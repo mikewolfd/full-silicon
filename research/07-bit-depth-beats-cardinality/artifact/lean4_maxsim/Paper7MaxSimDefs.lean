@@ -5,9 +5,9 @@
   (`research/07-bit-depth-beats-cardinality/artifact/verify_stdlib.py` and
    companion T2A ellipsoid/DC-MaxSim suite incl. patched Theorem 4.2(3)):
     - E1 Thms. 1 & 2: Exact spherical-cap MaxSim upper bound, zero-sqrt predicate,
-      and universal Euclidean-ball dominance
+      and Euclidean-ball ρ-factorization & finite tangency core
     - T2A Thms. 1, 1.3, 1.4, Prop. 1.1: Enclosing ellipsoid support bound, naive box
-      trap, high-D Min-Trace (κ = D - r) dual & KKT optimality, oracle dominance
+      trap, high-D Min-Trace (κ = D - r) weak duality & KKT objective identity, oracle dominance
     - T2A Thm. 1.5: INT8 / FP16 quantized-frame re-enclosure
     - T2A Thm. 4.2 (patched): DC sound envelopes, Bhatia–Davis centered enclosure
       lower bound under explicit (H1)–(H3), single-max linear impossibility, and

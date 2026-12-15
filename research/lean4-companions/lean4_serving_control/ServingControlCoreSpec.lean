@@ -15,13 +15,15 @@ Covers all Pure-`Init` theorems in `W3-Core-3`:
 3. `U7.1(1),(2)`: Dinkelbach fractional equivalence (Dinkelbach 1967), repaired `ΔC > 0`
    convex-cost unimodality & global optimality of marginal-ratio stopping, Red A's `(10,5,5,10)`
    non-monotone negative control, 4-point concave-MoE strict interior non-unimodality witness,
-   Schur-concave Zipf active-expert fan-out (referencing `SparsityBPESpec.thm_5c` for uniform
-   monotonicity/convexity), and exact universal speculative bound `S < (K+1)/(Kr+1)` with
-   fixed quantifier iff `(∀ α ∈ (0,1), ∀ K ≥ 1, S(α,K,r) < 1/r) ↔ r ≤ 1`.
+   Jensen uniform-maximum active-expert fan-out (extreme-point corollary of Schur-concavity;
+   referencing `SparsityBPESpec.thm_5c` for uniform monotonicity/convexity), and exact universal
+   speculative bound `S < (K+1)/(Kr+1)` with fixed quantifier iff
+   `(∀ α ∈ (0,1), ∀ K ≥ 1, S(α,K,r) < 1/r) ↔ r ≤ 1`.
 4. `U7.2(3b),(4)`: Rescued `L2` Pure-`Init` concave inverted-U retry optimality (`p* = 1/(k+1)`),
    tightened `Int`-safe TWO-CAP 5-Bucket UMA ceilings & strict cap-independence witnesses,
-   inductive zero-swap safety via `ExactPrelude.invariant_induction`, and explicit negative controls
-   (`ceil(W_hi)` swap breach + downward `ef4 -> FP32` `B: 8 -> 7` `+170 MB` `S_fix` spike).
+   inductive budget-ceiling safety on the abstract static-`hDyn` `Int` transition model via
+   `ExactPrelude.invariant_induction`, and explicit negative controls
+   (`ceil(W_hi)` breach + downward `ef4 -> FP32` `B: 8 -> 7` `+170 MB` `S_fix` spike).
 5. Rescued `H7.2(1)`: Hardware-independent list-recency LRU distinct-window characterization
    and cyclic sub-`kL` MoE exact `0%` hit-rate theorem.
 -/
@@ -65,10 +67,11 @@ theorem u5_1_supermartingale_nonvacuous_witness :
       IsProbDist p ∧ IsRefining obs 2 ∧ IsSupermartingale obs p E 2 ∧
       expect p (E 0) = 1 := by sorry
 
-/-- `U5.1(2)` (Repaired `R11`): Exact one-step Markov breakdown of i.i.d. e-factors under
-stay probability `ρ > 1/2` and predictable betting fraction `λ ∈ (0, 1)`, paired with
-unconditional marginal neutrality at `1/2` and the `R11` negative-control witness (`ρ = 3/5, λ = 1/2`)
-refuting unconditional exponential growth alongside the Kelly-optimal `λ* = 2ρ - 1 = 1/5` growth witness. -/
+/-- `U5.1(2)` (Repaired `R11`): Closed-form scalar one-step Markov expectation breakdown
+`markovOneStepCondExp ρ lam = 1 + lam * (2ρ - 1) > 1` under stay probability `ρ > 1/2` and
+betting fraction `λ ∈ (0, 1)`, paired with neutrality at `ρ = 1/2` and concrete rational
+trajectory-product witnesses at `(ρ = 3/5, λ = 1/2)` (`27/32 < 1`) vs. `λ* = 1/5` (`3456/3125 > 1`).
+(Operates on the closed-form scalar expressions rather than constructing a Markov chain on `Fin n`.) -/
 theorem u5_1_r11_markov_onestep_breakdown :
     (∀ ρ lam : Rat, (1 / 2 : Rat) < ρ → ρ ≤ 1 → 0 < lam → lam < 1 →
       markovOneStepCondExp ρ lam = 1 + lam * (2 * ρ - 1) ∧
@@ -81,8 +84,9 @@ theorem u5_1_r11_markov_onestep_breakdown :
       (1 : Rat) < 3456 / 3125) := by sorry
 
 /-- `U5.1(3a)`: Deterministic bounded-betting ceiling (`E_k ≤ M^k`, in particular `E_k ≤ 2^k`)
-and exact uniform `Beta(1,1)`-mixture small-`k` vacuity wall: `2^k/(k+1) < 20` for all `k ≤ 7`,
-and `2^k/(k+1) ≥ 20` for all `k ≥ 8` (with `betaMixMax 8 = 256 / 9 > 20`). -/
+and exact small-`k` threshold on the closed-form uniform `Beta(1,1)`-mixture formula
+`betaMixMax k := 2^k/(k+1)`: `< 20` for all `k ≤ 7`, and `≥ 20` for all `k ≥ 8`
+(with `betaMixMax 8 = 256 / 9 > 20`; the `Beta(1,1)` integral derivation lies outside pure `Init`). -/
 theorem u5_1_bounded_betting_and_beta_mixture_floor :
     (∀ (e : Nat → Rat) (M : Rat) (k : Nat), 0 ≤ M →
       (∀ s < k, 0 ≤ e s ∧ e s ≤ M) → eProd e k ≤ rpow M k) ∧
@@ -125,9 +129,10 @@ theorem u5_2_pareto_ltt_fst_exact_fwer {M n : Nat} {p : Fin n → Rat}
       (∀ ω j, sel ω = some j → fstRej pval α j ω = true) →
       probEvent p (selectorNullEvent isNull sel) ≤ α) := by sorry
 
-/-- `U5.2(1c)`: Unadjusted independent `K`-stage FWER `1 - (1 - α)^K` strictly inflates above `α`
-for all `K ≥ 2` and `α ∈ (0, 1)`, reaching `0.45964... ∈ (459/1000, 460/1000)` at `K = 12, α = 1/20`
-(correcting prose `0.4545 → 0.45964`). -/
+/-- `U5.2(1c)`: Closed-form unadjusted independent `K`-stage FWER formula `1 - (1 - α)^K`
+strictly inflates above `α` for all `K ≥ 2` and `α ∈ (0, 1)`, reaching
+`0.45964... ∈ (459/1000, 460/1000)` at `K = 12, α = 1/20` (correcting prose `0.4545 → 0.45964`;
+operates directly on the closed-form formula rather than a `K`-fold product space). -/
 theorem u5_2_unadjusted_fwer_inflation :
     (∀ α : Rat, unadjFwer α 1 = α) ∧
     (∀ α : Rat, 0 < α → α < 1 → ∀ K : Nat, unadjFwer α K < unadjFwer α (K + 1)) ∧
@@ -185,11 +190,13 @@ theorem u7_1_concave_moe_nonunimodality_witness :
       throughput R C_moe ⟨2, by decide⟩ < throughput R C_moe ⟨1, by decide⟩ ∧
       throughput R C_moe ⟨1, by decide⟩ < throughput R C_moe ⟨3, by decide⟩ := by sorry
 
-/-- `U7.1(2c)` (Schur-Concave Zipf Fan-Out): For any `E ≥ 1` experts with routing probabilities
-`p ∈ (0, 1)^E`, mean active experts `k = ∑ p_e`, and verify length `T ≥ 2`:
-`k < ∑ (1 - (1 - p_e)^T) ≤ E (1 - (1 - k / E)^T)`, with strict inequality on the right whenever
-`p` is non-uniform. (Uniform-routing monotonicity/convexity of `fUnion` is DRY-reused from
-`SparsityBPESpec.thm_5c_batch_union_monotonicity_and_bounds` and NOT re-proved here.) -/
+/-- `U7.1(2c)` (Jensen Uniform-Maximum Fan-Out — Extreme-Point Corollary of Schur-Concavity):
+For any `E ≥ 1` experts with routing probabilities `p ∈ (0, 1)^E`, mean active experts
+`k = ∑ p_e`, and verify length `T ≥ 2`: `k < ∑ (1 - (1 - p_e)^T) ≤ E (1 - (1 - k / E)^T)`,
+with strict inequality on the right whenever `p` is non-uniform (proves the uniform-ceiling
+Jensen bound rather than general Hardy–Littlewood–Pólya majorization `p ≺ q`; uniform-routing
+monotonicity/convexity of `fUnion` is DRY-reused from
+`SparsityBPESpec.thm_5c_batch_union_monotonicity_and_bounds` and NOT re-proved here). -/
 theorem u7_1_schur_concave_zipf_fanout {E : Nat} (hE : 0 < E)
     (p : Fin E → Rat) (hp0 : ∀ e, 0 < p e) (hp1 : ∀ e, p e < 1)
     (T : Nat) (hT : 2 ≤ T) :
@@ -256,12 +263,13 @@ theorem u7_2_two_cap_uma_ceilings_and_separation :
     (∃ peak hDyn : Int,
       peak ≤ wiredPolicyBytes 24 ∧ peak ≤ decimalBucketCapBytes .gb24 .pct78 ∧ hDyn < peak) := by sorry
 
-/-- `U7.2(4b)` (TWO-CAP Inductive Zero-Swap Safety):
-Under floored `W_hi`, un-clamped KV growth/release, sticky non-increasing `S_fix`, and
-Band-2 non-reclaimable accounting (`uNonRecl`), every finite trace `tr : List UmaAction`
-inductively preserves BOTH independent static ceilings (`wiredPeak ≤ wiredCap` AND
-`combinedPeak ≤ bucketCap`), live headroom (`uPeak ≤ hDyn`), `uNonRecl ≤ effectiveCeiling`,
-and `kvTok ≤ wHiFloor + chunkTok + bMax`, with zero `Nat.sub` underflow. -/
+/-- `U7.2(4b)` (TWO-CAP Inductive Budget Safety on the Abstract `Int` Transition Model):
+Under floored `W_hi`, un-clamped KV growth/release, sticky non-increasing `S_fix`, static `hDyn`,
+constant `nonWiredBytes`, and Band-2 non-reclaimable accounting (`uNonRecl`; `uPeak` excludes
+`uRecl`), every finite trace `tr : List UmaAction` inductively preserves BOTH independent static
+ceilings (`wiredPeak ≤ wiredCap` AND `combinedPeak ≤ bucketCap`), live headroom (`uPeak ≤ hDyn`),
+`uNonRecl ≤ effectiveCeiling`, and `kvTok ≤ wHiFloor + chunkTok + bMax`, with zero `Nat.sub`
+underflow. (Mid-trace external `hDyn` drops and OS-level swap telemetry lie outside the model.) -/
 theorem u7_2_two_cap_uma_inductive_safety (cfg : UmaConfig) (hvalid : cfg.Valid)
     (st₀ : UmaState) (h0 : UmaSafeInv cfg st₀) (tr : List UmaAction) :
     UmaSafeInv cfg (tr.foldl (umaStep cfg) st₀) := by sorry

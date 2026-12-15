@@ -10,7 +10,8 @@
   ],
   "toolchain": {
     "lean_version": "leanprover/lean4:v4.36.0",
-    "mathlib_rev": "v4.36.0",
+    "mathlib_tag": "v4.36.0",
+    "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
     "mathlib_rebuilds": 0,
     "more_lean_args": ["-j1"],
     "worker_profile": "mem-heavy",
@@ -63,11 +64,39 @@
       "opaque_conclusion_compile_exit_code": 1,
       "non_vacuous_verified": true
     },
+    "thm_4b_two_tier_rate_impossibility": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4b_integer_tier_corollaries": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4b_linear_kl_escape_threshold": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
     "thm_4a_softmax_tilt_bridge": {
       "opaque_conclusion_compile_exit_code": 1,
       "non_vacuous_verified": true
     },
+    "thm_4a_softmax_psi_identity_and_jensen": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4a_output_decomp_and_spectral_chi2": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
     "thm_4a_chi2_box_duality": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4a_chi2_uniform_kantorovich": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4c2_causal_zero_error_converse": {
       "opaque_conclusion_compile_exit_code": 1,
       "non_vacuous_verified": true
     },
@@ -79,7 +108,23 @@
       "opaque_conclusion_compile_exit_code": 1,
       "non_vacuous_verified": true
     },
+    "thm_4c2_query_first_counterexample": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_lance_williams_ward_monotone": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
     "thm_5a_greedy_ward_sequence_monotone": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_raht_ac_energy_and_support": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_raht_ac_pairwise_orthogonal": {
       "opaque_conclusion_compile_exit_code": 1,
       "non_vacuous_verified": true
     },
@@ -95,7 +140,19 @@
       "opaque_conclusion_compile_exit_code": 1,
       "non_vacuous_verified": true
     },
+    "thm_5a_kyfan_max_principle": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_entropy_kl_effective_rank_wall": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
     "thm_5a_orthogonal_kyfan_kl_wall": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_two_tier_distortion_fcrit": {
       "opaque_conclusion_compile_exit_code": 1,
       "non_vacuous_verified": true
     }
@@ -103,14 +160,14 @@
   "scope_card": {
     "formally_verified_in_lean4": [
       "4B: Half-bit pairwise variance dominance (weak, strict, boundary equality, and pairwise SNR degradation), 2-tier rate specialization, exact closed-form integer-tier corollaries (6,3,3.75), (8,3,4.0), (5,3,3.5) + sub-half-bit escape (6,3.75,3.975), and exact linear-value/KL/MGF thresholds (0 < rho < r_KL^* < r_MGF^* < 1).",
-      "4A-det: Softmax logit-tilt bridge, exact all-orders 1/Z + psi(delta) centered-value identity, Jensen Z >= exp(sum a_hat_i delta_i), exact attention-output decomposition, weighted spectral-chi^2 bound (squared & sqrt), exact chi^2 box-duality bound <= lam^2 / (-Phi(lam)) - 1, and uniform Kantorovich sinh^2(eta) bound + exact 2-point attainment.",
+      "4A-det: Softmax logit-tilt bridge, exact all-orders 1/Z + psi(delta) centered-value identity, Jensen Z >= exp(sum a_hat_i delta_i), exact attention-output decomposition, weighted spectral-chi^2 bound (squared & sqrt), weak chi^2 box-duality upper bound <= lam^2 / (-Phi(lam)) - 1 for general heterogeneous radii eta_i, and uniform Kantorovich sinh^2(eta0) bound + exact 2-point attainment.",
       "4C-2: Causal pre-query zero-error counting converse (m*b <= B_kv + B_rec), sharp & linear finite-alphabet Fano converses (both deterministic and arbitrary finite randomized mixtures), and constructive streaming-fold query-first counterexample achieving exact 0 average error for all m >= 1 with B_kv = 0, B_rec = b.",
       "5A-alg: Exact Euclidean Lance-Williams Ward identity & 1-step/multi-step greedy monotonicity, single-merge RAHT AC unit norm / zero sum / exact Ward energy / exact support, pairwise laminar orthogonality, full (n-1)-row AC basis orthonormality, exact centered RAHT synthesis & 2-tier 1-bit reconstruction error = raht1BitLeakage, exact Parseval total energy conservation sum E_t = ||R||_F^2, centroid merge consistency + greedy Ward Finset-to-RAHT monotonicity & bidirectional 0-pre-echo leakage iff, discrete Ky Fan maximum principle, Shannon entropy / binaryKL effective-rank wall, orthogonal Ky Fan + KL barrier, and 2-tier f_crit = (c_lo - c_bar)/(c_lo - c_hi) (with 48/63 high-rate check)."
     ],
     "outside_formal_artifact": [
       "4B: Gaussian extreme-value floor and Birnbaum-Komatsu Mill's-ratio tail brackets (numerically verified in math_probe_4_kv_qoi).",
-      "4A-prob: Probabilistic HKZ / Pinelis-Bernstein high-probability bounds (Proposition 4A.5).",
-      "4C-2: Continuous Gaussian Berger reverse water-filling asymptotics.",
+      "4A-prob: Heterogeneous strong box-duality attainment and probabilistic HKZ / Pinelis-Bernstein high-probability bounds (Proposition 4A.5).",
+      "4C-2: Wyner-Ziv decoder side-information coding (R_{X|Y}(D)) and continuous Gaussian Berger reverse water-filling asymptotics.",
       "5A-alg: Spectral-theorem diagonalization of raw centered Gram matrix R R^T into orthonormal eigenpairs (v, lam) and Marchenko-Pastur empirical constant."
     ]
   },

@@ -5,11 +5,13 @@ import ServingControlAnalyticDefs
 
 Frozen signatures for the two transcendental theorems in `W3-Core-3`:
 1. `U5.2(1)`: Exact split-sample crossover `M_crit^FST = α^(-ρ/(1-ρ))`, numeric bracket
-   `2.71 < M_crit^FST(0.05, 0.25) < 2.72 < 3`, and cyclic inflation `M_crit^cyclic > M_crit^FST`.
+   `2.71 < M_crit^FST(0.05, 0.25) < 2.72 < 3`, and strict `L > 1` scaling
+   `M_crit^cyclic > M_crit^FST` for the defined factor `L^(1/(1-ρ)) * M_crit^FST`.
 2. `U7.2(1)` (`I2`): `ψ(x)` derivative & unique global max `2/√e - 1`, exact derivative and
    stationarity `P'_p(B) = 0 ↔ r = Ψ_p(B)`, universal distribution-free upper envelope
    `r_crit(p) ≤ 2/√e - 1` (attained iff uniform; strict uniform drop under unequal `λ_e`),
-   and concrete 80/20 6:1 Zipf witness `< 13/100` (while exceeding `Qwen4-35B`'s `0.1148`!).
+   and a concrete two-tier 6:1 skewed 5-expert witness (`< 13/100` globally, `> 1148/10000`
+   at `B = 17/(100c)`).
 -/
 
 open ServingControlAnalytic
@@ -27,8 +29,8 @@ theorem u5_2_fst_split_crossover_iff (α ρ M S : ℝ)
     (fstExponent ρ S α < gridExponent S M α ↔ M < mCritFst α ρ) := by sorry
 
 /-- `U5.2(1e)`: Exact numerical instantiation at `α = 1/20, ρ = 1/4` (`(M_crit^FST)^3 = 20`,
-`2.71 < M_crit^FST < 2.72 < 3`, beating Bonferroni for every grid `M ≥ 3`) and strict
-inflation of cyclic frontier crossover `M_crit^cyclic > M_crit^FST` whenever `L > 1`. -/
+`2.71 < M_crit^FST < 2.72 < 3`, beating Bonferroni for every grid `M ≥ 3`) and strict `L > 1`
+growth `M_crit^cyclic > M_crit^FST` for the explicitly defined scaling `L^(1/(1-ρ)) * M_crit^FST`. -/
 theorem u5_2_fst_crossover_numeric_and_cyclic :
     ((mCritFst (1 / 20) (1 / 4)) ^ 3 = 20 ∧
      (271 / 100 : ℝ) < mCritFst (1 / 20) (1 / 4) ∧
@@ -76,11 +78,12 @@ theorem u7_2_zipf_kleinrock_universal_envelope_and_strict_drop {E : ℕ} (hE : 0
     ((∃ e₁ e₂ : Fin E, p e₁ ≠ p e₂) →
       ∃ r_max : ℝ, r_max < rCritUniform ∧ ∀ B : ℝ, 0 ≤ B → zipfPsiAvg p B ≤ r_max) := by sorry
 
-/-- `U7.2(1d)`: Concrete 80/20 6:1 Zipf routing witness (`zipf6to1 c`, `c > 0`):
-routing probabilities lie strictly in `(0, 1)`, `zipfPsiAvg (zipf6to1 c) B < 13 / 100` for
-ALL `B ≥ 0` (proving `r_crit < 0.13 < 0.2034`, placing `Gemma-4-26B` past the ridge), while
-`1148 / 10000 < zipfPsiAvg (zipf6to1 c) (17 / (100 * c))` (keeping `Qwen4-35B` below the
-6:1 Zipf bifurcation). -/
+/-- `U7.2(1d)`: Concrete two-tier 6:1 skewed 5-expert routing witness (`zipf6to1 c`, `c > 0`:
+1 hot expert [20% of experts] at hazard rate `6c` and 4 cold [80% of experts] at `c`, giving
+`60%` hot hazard share and `< 60%` routing probability share): routing probabilities lie
+strictly in `(0, 1)`, `zipfPsiAvg (zipf6to1 c) B < 13 / 100` for ALL `B ≥ 0`, and
+`1148 / 10000 < zipfPsiAvg (zipf6to1 c) (17 / (100 * c))` (external empirical model overhead
+comparisons, e.g., `0.2034` vs. `0.1148`, lie outside Lean). -/
 theorem u7_2_zipf_6to1_witness_below_013 (c : ℝ) (hc : 0 < c) :
     (∀ e : Fin 5, 0 < zipf6to1 c e ∧ zipf6to1 c e < 1) ∧
     (∀ B : ℝ, 0 ≤ B → zipfPsiAvg (zipf6to1 c) B < (13 / 100 : ℝ)) ∧

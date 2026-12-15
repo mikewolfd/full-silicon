@@ -17,7 +17,7 @@ structure PartialRoPEVec where
 def rot2 (c s x y : Rat) : Rat × Rat :=
   (c * x - s * y, s * x + c * y)
 
-/-- Iterated 2D complex phasor `(cos(n*θ), sin(n*θ))` starting from `(1, 0)` using 2-FMA recurrence. -/
+/-- Iterated 2D rational phasor `(c, s)^n` starting from `(1, 0)` via 2-FMA recurrence (polynomial analog of `(cos(n*θ), sin(n*θ))` over `Rat`). -/
 def phasorPow (c s : Rat) : Nat → Rat × Rat
   | 0 => (1, 0)
   | n + 1 => (c * (phasorPow c s n).1 - s * (phasorPow c s n).2,
@@ -68,7 +68,7 @@ def applyPartialRoPE (cs : Nat → List (Rat × Rat)) (s_idx : Nat) (v : Partial
 def partialDot (q k : PartialRoPEVec) : Rat :=
   dotPairs q.rope k.rope + dotList q.nope k.nope
 
-/-- Normalized attention weights `w_i / ∑_j w_j` from positive unnormalized exponentials `w`. -/
+/-- Normalized rational weights `w_i / ∑_j w_j` for positive inputs `w` (representing unnormalized exponentials; `Real.exp` is external to pure `Init.Data.Rat`). -/
 def softmaxWeights (w : List Rat) : List Rat :=
   w.map (fun x => x / listSum w)
 
@@ -84,11 +84,11 @@ def sqEnergy (ks : List Rat) (c : Rat) : Rat :=
 def qDenom (b : Nat) : Rat :=
   (((2 ^ b : Nat) : Rat) - 1) * (((2 ^ b : Nat) : Rat) - 1)
 
-/-- Uniform `b`-bit affine quantization MSE for a block of variance/sensitivity weight `w`. -/
+/-- Uniform `b`-bit affine quantization MSE proxy `w / (2^b - 1)^2` for block weight `w` (theorems restrict to `b ∈ {3, 4, 5, 6}`; `qDenom 0 = 0` totalizes to `0`). -/
 def blockMSE (w : Rat) (b : Nat) : Rat :=
   w / qDenom b
 
-/-- Sum of uniform affine quantization MSE across 4 equal-sized blocks (e.g. 1 RoPE + 3 NoPE blocks of 64 dims). -/
+/-- Sum of uniform affine quantization MSE proxy across 4 equal-sized blocks (e.g. 1 RoPE + 3 NoPE blocks of 64 dims). -/
 def totalMSE4 (w0 w1 w2 w3 : Rat) (b0 b1 b2 b3 : Nat) : Rat :=
   blockMSE w0 b0 + blockMSE w1 b1 + blockMSE w2 b2 + blockMSE w3 b3
 
@@ -362,7 +362,7 @@ theorem partial_rope_carrier_decomp
   have h2 := dotList_sub q.nope k.nope c_pre.nope h_nope_len
   grind
 
-/-- Theorem 2a: Exact Softmax Shift-Invariance Cancellation (entrywise). -/
+/-- Theorem 2a: Exact Positive-Scale Invariance of Rational Normalization (entrywise; yields NoPE softmax logit-shift cancellation via external `exp(z + Δ) = exp(Δ) * exp(z)`). -/
 theorem nope_carrier_cancels_in_softmax
     (w : List Rat) (i : Nat) (hi : i < w.length)
     (hpos : ∀ x ∈ w, 0 < x) (a : Rat) (ha : 0 < a) :
@@ -376,7 +376,7 @@ theorem nope_carrier_cancels_in_softmax
   rw [listSum_map_mul]
   exact rat_div_cancel_left ha_ne hsum_ne
 
-/-- Theorem 2b: Exact Softmax Shift-Invariance Cancellation (full distribution vector & normalization). -/
+/-- Theorem 2b: Exact Positive-Scale Invariance & Unit-Sum Normalization of `softmaxWeights` (full vector; yields NoPE softmax logit-shift cancellation via external `exp(z + Δ) = exp(Δ) * exp(z)`). -/
 theorem nope_carrier_cancels_in_softmax_vec
     (w : List Rat) (hne : w ≠ [])
     (hpos : ∀ x ∈ w, 0 < x) (a : Rat) (ha : 0 < a) :
@@ -401,7 +401,7 @@ theorem rope_phasor_group_law (c1 s1 c2 s2 x y : Rat) :
   simp only [rot2]
   apply Prod.ext <;> grind
 
-/-- Theorem 3b: Exact Orthogonal Norm Preservation of 2D RoPE Rotation. -/
+/-- Theorem 3b: Exact Orthogonal Norm Preservation of 2D Rotation over `Rat` (`c^2 + s^2 = 1`; polynomial identity lifting to `ℝ`). -/
 theorem rot2_preserves_norm_sq (c s x y : Rat) (h_unit : c * c + s * s = 1) :
     (rot2 c s x y).1 * (rot2 c s x y).1 + (rot2 c s x y).2 * (rot2 c s x y).2 =
       x * x + y * y := by
@@ -412,7 +412,7 @@ theorem rot2_preserves_norm_sq (c s x y : Rat) (h_unit : c * c + s * s = 1) :
   rw [hexp, h_unit]
   grind
 
-/-- Theorem 3c: Exact 2-FMA Step Recurrence & Unit-Circle Invariance Across Key Positions `n -> n + 1`. -/
+/-- Theorem 3c: Exact 2-FMA Step Recurrence & Unit-Circle Invariance over `Rat` Across Key Positions `n -> n + 1` (polynomial identity lifting to `ℝ`). -/
 theorem rope_phasor_step_recurrence (c s x y : Rat) (h_unit : c * c + s * s = 1) (n : Nat) :
     rot2 (phasorPow c s (n + 1)).1 (phasorPow c s (n + 1)).2 x y =
       rot2 c s (rot2 (phasorPow c s n).1 (phasorPow c s n).2 x y).1
@@ -504,7 +504,7 @@ private theorem rat_div_eq_iff {a b c : Rat} (hb : b ≠ 0) : a / b = c ↔ a = 
     rw [hinv] at h0
     grind
 
-/-- Theorem 6a: Exact Uniform Affine Quantization MSE Ratios Across Bit-Widths `{3, 4, 5, 6}`. -/
+/-- Theorem 6a: Exact Uniform Affine Quantization MSE-Proxy Ratios Across Bit-Widths `{3, 4, 5, 6}`. -/
 theorem opus_mse_ratios_exact (w : Rat) (hw : 0 < w) :
     blockMSE w 3 / blockMSE w 4 = 225 / 49 ∧
       blockMSE w 5 / blockMSE w 4 = 225 / 961 ∧
@@ -524,7 +524,7 @@ theorem opus_mse_ratios_exact (w : Rat) (hw : 0 < w) :
   · rw [rat_div_eq_iff hw225_ne]
     grind
 
-/-- Theorem 6b: Exact Necessary & Sufficient Reverse Water-Filling Threshold for Iso-4-Bit `(6, 4, 3, 3)` vs `(4, 4, 4, 4)`. -/
+/-- Theorem 6b: Exact Necessary & Sufficient Reverse Water-Filling Threshold for Iso-4-Bit `(6, 4, 3, 3)` vs `(4, 4, 4, 4)` under `totalMSE4`. -/
 theorem opus_6433_threshold_exact
     (w0 w1 w2 w3 : Rat) (hw0 : 0 < w0) (hw1 : 0 < w1) (hw2 : 0 < w2) (hw3 : 0 < w3) :
     totalMSE4 w0 w1 w2 w3 6 4 3 3 < totalMSE4 w0 w1 w2 w3 4 4 4 4 ↔
@@ -539,7 +539,7 @@ theorem opus_6433_threshold_exact
   rw [rat_div_gt_iff havg_pos]
   grind
 
-/-- Theorem 6c: Exact Necessary & Sufficient Reverse Water-Filling Threshold for Iso-4-Bit `(5, 4, 4, 3)` vs `(4, 4, 4, 4)`. -/
+/-- Theorem 6c: Exact Necessary & Sufficient Reverse Water-Filling Threshold for Iso-4-Bit `(5, 4, 4, 3)` vs `(4, 4, 4, 4)` under `totalMSE4`. -/
 theorem opus_5443_threshold_exact
     (w0 w1 w2 w3 : Rat) (hw0 : 0 < w0) (hw1 : 0 < w1) (hw2 : 0 < w2) (hw3 : 0 < w3) :
     totalMSE4 w0 w1 w2 w3 5 4 4 3 < totalMSE4 w0 w1 w2 w3 4 4 4 4 ↔
@@ -550,7 +550,7 @@ theorem opus_5443_threshold_exact
   rw [rat_div_gt_iff hw3]
   grind
 
-/-- Theorem 6d: Exact Equal-Variance MSE Blowup Factors for Opus/SpectrumQuant Splits vs Uniform 4-Bit. -/
+/-- Theorem 6d: Exact Equal-Variance `totalMSE4` Blowup Factors for Opus/SpectrumQuant Splits vs Uniform 4-Bit. -/
 theorem opus_equal_variance_blowup (w : Rat) (hw : 0 < w) :
     totalMSE4 w w w w 6 4 3 3 / totalMSE4 w w w w 4 4 4 4 = 1129 / 441 ∧
       totalMSE4 w w w w 6 3 3 3 / totalMSE4 w w w w 4 4 4 4 = 1525 / 441 ∧
@@ -569,7 +569,7 @@ theorem opus_equal_variance_blowup (w : Rat) (hw : 0 < w) :
   · rw [rat_div_eq_iff hbase_ne]; simp only [totalMSE4, blockMSE, hd3, hd4, hd5]; grind
   · rw [rat_div_eq_iff hbase_ne]; simp only [totalMSE4, blockMSE, hd3, hd4]; grind
 
-/-- Theorem 6e: Exact Symmetric-NoPE Sensitivity Ratio Formula for Iso-4-Bit `(6, 4, 3, 3)` (explains Layer-3 vs Mean Split). -/
+/-- Theorem 6e: Exact Symmetric-NoPE `totalMSE4` Ratio Formula for Iso-4-Bit `(6, 4, 3, 3)` (algebraic proxy behind Layer-3 vs Mean Split). -/
 theorem opus_6433_symmetric_nope_ratio (w_n r : Rat) (hwn : 0 < w_n) (hr : 0 < r) :
     totalMSE4 (r * w_n) w_n w_n w_n 6 4 3 3 / totalMSE4 (r * w_n) w_n w_n w_n 4 4 4 4 =
       ((25 / 441 : Rat) * r + (499 / 49 : Rat)) / (r + 3) ∧

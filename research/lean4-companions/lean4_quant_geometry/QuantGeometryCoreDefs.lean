@@ -2,7 +2,7 @@ import ExactPrelude
 
 /-!
 # QuantGeometryCoreDefs
-Pure-`Init` definitions (ZERO Mathlib) for Wave-3 Core-2 (Paper #9 Core):
+Pure-`Init` definitions (ZERO Mathlib) for Quantization Geometry (`quant_geometry`; `U1.2(1,2)` backs Paper #10 Thm. 2):
   - `U1.2(1,2)`: Finite-box `BW16 = RM(1,4) + 2 D_16`, `GF(32)` dual `eBCH[32,21,6]^⊥`
     MacWilliams weight enumerator & `L_5` mod-8 parity / corrected `R2` `norm^2=32` shell
     (`2,432,448`), and corrected `R3` 5-bit quotient `16Z^8 / 16φ_8(D_8) ≅ Z^8 / φ_8(D_8)`
@@ -74,7 +74,7 @@ def gl42Count : Nat :=
 def agl42Count : Nat :=
   sumFinNat (fun _t : Fin 16 => gl42Count)
 
-/-- Exact cardinality of affine `[0..7]^16`-preserving group `AGL(4, 2) ⋉ RM(1, 4)`. -/
+/-- Exact cardinality of affine `[0..7]^16`-preserving subgroup `AGL(4, 2) ⋉ RM(1, 4)`. -/
 def affineBW16BoxCount : Nat :=
   sumFinNat (fun _a : Fin 32 => agl42Count)
 

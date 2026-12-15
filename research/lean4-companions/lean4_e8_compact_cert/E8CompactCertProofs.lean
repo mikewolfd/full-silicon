@@ -1,7 +1,7 @@
 /-
-  E8CompactCertTest.lean
-  ======================
-  Unconditional Pure-Kernel Lean 4.36 Discharge of E_8 Bloch-Hessian Coercivity
+  E8CompactCertProofs.lean
+  ========================
+  Unconditional Pure-Kernel Lean 4.36 Discharge of E_8 Bloch-Hessian Alcove Coercivity (mu = 1000)
   (ZERO `native_decide`, ZERO `sorry`, ZERO `admit`, ZERO custom `axiom`,
    axioms strictly within `[propext, Classical.choice, Quot.sound]`).
 -/
@@ -2227,7 +2227,7 @@ lemma dyadDivPos_sound {sN : Nat} (hsN : 0 < sN) {a b : DyadIv} {x y : ℝ}
         nlinarith
       exact le_trans h3 h2
 
-/-- Structural recursive outward-rounded dyadic `LDL^T` (pivot-by-pivot Schur elimination). -/
+/-- Structural recursive outward-rounded dyadic `LDL^T` (retained general lemma; unused by the `mu = 1000` checker, which uses Part 5A's `checkSym8DD`). -/
 def ldltSchurCheck (scaleN : Nat) : ∀ {n : Nat}, (Fin n → Fin n → DyadIv) → Bool
   | 0, _ => true
   | _ + 1, B =>
@@ -4455,7 +4455,7 @@ theorem checkVertexBST_sound {D_V D_T : Nat} (hDV : 0 < D_V) (hDT : D_T = 4 * D_
     have hne : (D_V : ℝ) ≠ 0 := hDVR.ne'
     field_simp; ring
 
-/-! #### 6G. Fast Loewner Leaf Checker (`rootLU`, `rootCU`, `buildD8List`, `buildHi9`, `checkLeafFWHT`) & Soundness -/
+/-! #### 6G. Fast Loewner Leaf Checker (`rootLU`, `rootCU`, `buildD8List`, `buildHi9`, `checkLoewnerLeaf`) & Soundness -/
 
 def rootLU (D_T : Nat) (trig : BST TrigVal) (mix : BST MixVal)
     (d0 d1 d2 d3 d4 d5 d6 d7 d8 : DotTrig) : Option (Vec9I × Vec9I) :=

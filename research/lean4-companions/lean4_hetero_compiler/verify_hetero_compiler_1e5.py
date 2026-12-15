@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""10^5-trial numerical falsification & operating-point non-vacuity verifier for fs-yyqg.
+"""10^5-trial IEEE-754 float64 Monte Carlo falsification & operating-point non-vacuity verifier for fs-yyqg.
 
 Tests ALL 12 theorems across Clusters A, B, and C (randomized 10^5 trials + explicit
-degenerate/boundary cases + real Qwen4-35B-A3B, GPT-OSS-20B, and Qwen3.5-4B operating points).
+degenerate/boundary cases + Qwen4-35B-A3B, GPT-OSS-20B, and Qwen3.5-4B operating points).
+Read-only by default (prints JSON receipt to stdout); pass `--write-receipt` to update
+`nonvacuity_1e5_receipt.json` on disk.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
@@ -213,6 +216,13 @@ def verify_cluster_c(rng: random.Random, n_trials: int) -> dict:
         rhs = B * ((1.0 - p0) ** (B - 1)) * dp
         if not (lhs - 1e-12 <= mid <= rhs + 1e-12):
             t7_violations += 1
+        denom = B * ((1.0 - p0) ** (B - 1))
+        if denom > 0.0:
+            eps_tight = denom * dp
+            bm0 = 1.0 - (1.0 - p0) ** B
+            bm1 = 1.0 - (1.0 - p1) ** B
+            if dp <= eps_tight / denom + 1e-15 and bm1 > bm0 + eps_tight + 1e-12:
+                t7_violations += 1
 
         # Theorem 8: Multi-domain dilution (general M in {2,3,4}, E=8, strict for B >= 2)
         M_dom = 2 if trial % 2 == 0 else rng.choice((3, 4))
@@ -278,6 +288,10 @@ def verify_cluster_c(rng: random.Random, n_trials: int) -> dict:
     m_t, m_e, p_bar, delta_b = 2.87, 9.50, 8.0 / 256.0, 0.97
     moe_speedup = (m_t + p_bar * m_e) / ((m_t - delta_b) + p_bar * (m_e + delta_b))
     assert moe_speedup > 1.42
+
+    # 4. Theorem C3 concrete B = 16 amplification wall (HeteroMoESLCSpec.lean:75-76)
+    assert (1.0 - (1.0 - 1.0 / 200.0) ** 16) > 76.0 / 1000.0
+    assert (1.0 - (1.0 - 1.0 / 3200.0) ** 16) <= 1.0 / 200.0
 
     assert t5_violations == 0
     assert t6_violations == 0
@@ -442,7 +456,23 @@ def verify_cluster_a(rng: random.Random, n_trials: int) -> dict:
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run 10^5-trial float64 falsification and operating-point checks for hetero_compiler."
+    )
+    parser.add_argument(
+        "--write-receipt",
+        action="store_true",
+        help="Write the generated JSON receipt to nonvacuity_1e5_receipt.json (default: stdout only).",
+    )
+    parser.add_argument(
+        "--receipt",
+        type=Path,
+        default=None,
+        help="Optional explicit path to write the JSON receipt.",
+    )
+    args = parser.parse_args(argv)
+
     rng = random.Random(20261214)
     n_trials = 100_000
     receipt = {
@@ -453,9 +483,14 @@ def main() -> int:
         "cluster_c": verify_cluster_c(rng, n_trials),
         "cluster_a": verify_cluster_a(rng, n_trials),
     }
-    out_path = Path(__file__).with_name("nonvacuity_1e5_receipt.json")
-    out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(receipt, indent=2))
+    payload = json.dumps(receipt, indent=2) + "\n"
+    if args.receipt is not None:
+        args.receipt.write_text(payload, encoding="utf-8")
+    elif args.write_receipt:
+        Path(__file__).with_name("nonvacuity_1e5_receipt.json").write_text(
+            payload, encoding="utf-8"
+        )
+    print(payload, end="")
     return 0
 
 

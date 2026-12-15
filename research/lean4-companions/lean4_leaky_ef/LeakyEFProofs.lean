@@ -14,11 +14,11 @@ Covers BOTH update architectures in contractive dynamical systems `S_t = A_t S_{
 2. **Model II (Post-Transition Leaky Error Feedback / ΣΔ)**:
    `U_t = A_t X_{t-1} + B_t + γ e_{t-1}`, `X_t = Q_b(U_t)`, `e_t = Q_{b_ef}(U_t - X_t)`.
 
-Includes exact IEEE-754 round-half-to-even `qRoundEven` (matching Metal `precise::rint`),
-exact piecewise-integral residual moment verification (`131/132` for `/14`, `1` for `/15`),
-steady-state Loewner PSD dominance (`Q_II(γ) - Q_I(α) ⪰ 0`), Lyapunov steady-state
-`γ_SS,II⋆ = α · tr(MA) / tr(M)`, rounding-mode-invariant non-normal limit cycles with full
-extinction at `γ⋆`, and the honest high-`g` (`g = 19/20 > 15/16`) Model-I fixed-point boundary.
+Includes fixed unit-step unbounded-integer `qRoundEven` (ties-to-even over `Rat`, abstracting
+BF16 block scales/`[-127, 127]` clamping), cell-list antiderivative moments (`131/132` for `/14`,
+`1` for `/15`, without measure theory), 2×2 rational Loewner PSD (`Q_II(γ) - Q_I(α) ⪰ 0`) &
+algebraic Lyapunov `γ_SS,II⋆ = α · tr(MA) / tr(M)` (no `D×D`/`ρ(A)<1` series), non-normal limit
+cycles + `m=1` 10-step extinction at `γ⋆`, and high-`g` (`19/20 > 15/16`) Model-I fixed point.
 -/
 
 /-! ## Section 0: Elementary `Rat` Absolute Value, Power, and Order Helpers -/
@@ -143,7 +143,7 @@ theorem int_le_of_rat_lt_add_one {a b : Int} (h : (a : Rat) < (b : Rat) + 1) : a
 
 /-! ## Section 1: Exact Rational Quantizers (`qRoundEven` [IEEE-754 `rint`], `qRound`, `qEf4Even`, `qEf4C15`) -/
 
-/-- Exact IEEE-754 round-half-to-even (matching Metal `precise::rint` and NumPy `np.rint`). -/
+/-- Fixed unit-step unbounded-integer IEEE-754 round-half-to-even over `Rat` (abstracting BF16 scales/`[-127, 127]` clamping). -/
 def qRoundEven (x : Rat) : Int :=
   let f := x.floor
   let rem := x - (f : Rat)
@@ -248,15 +248,15 @@ theorem qRoundEven_int_add_half (k : Int) :
 def clampInt (x lo hi : Int) : Int :=
   if x < lo then lo else if hi < x then hi else x
 
-/-- Shipped `gdn_kernels.py` 15-level residual quantizer with step `1/14` (`{-7..7}/14`, IEEE `rint`). -/
+/-- Unit-step `Rat` model of `gdn_kernels.py` 15-level residual quantizer with step `1/14` (`{-7..7}/14`, IEEE `rint`). -/
 def qEf4Even (eta : Rat) : Rat :=
   (clampInt (qRoundEven (eta * 14)) (-7) 7 : Rat) / 14
 
-/-- Shipped `gdn_kernels.py` 15-level `/14` residual quantizer under `qRound` (away-from-zero). -/
+/-- Unit-step `Rat` model of `gdn_kernels.py` 15-level `/14` residual quantizer under `qRound` (away-from-zero). -/
 def qEf4Away (eta : Rat) : Rat :=
   (clampInt (qRound (eta * 14)) (-7) 7 : Rat) / 14
 
-/-- Promoted sentinel-safe centered 15-level residual quantizer with step `1/15` (`{-7..7}/15`, IEEE `rint`). -/
+/-- Unit-step `Rat` model of sentinel-safe centered 15-level residual quantizer with step `1/15` (`{-7..7}/15`, IEEE `rint`). -/
 def qEf4C15 (eta : Rat) : Rat :=
   (clampInt (qRoundEven (eta * 15)) (-7) 7 : Rat) / 15
 
@@ -704,12 +704,12 @@ private theorem moments_15 :
   dsimp only [piecewiseMoments]
   refine Prod.ext (by grind) (Prod.ext (by grind) (by grind))
 
-/-- Theorem 2.2(a): Exact piecewise-integral verification for shipped `gdn_kernels.py` 15-level `/14`
-    (`M = 7`, denominator `14`) AND promoted centered 15-level `/15` (`M = 7`, denominator `15`).
-    Proves directly from cell integrals (zero hardcoded magic numbers!):
-    - Shipped `/14`: `Var(e) = 33/392`, `Cov(η, e) = 131/1568`, `α_ef = 131/132`, `Cov(η, ζ) = -1/4704 ≠ 0`.
-    - Centered `/15`: `Var(e) = 56/675`, `Cov(η, e) = 56/675`, `α_ef = 1`, `MSE_15(1) = 1/2700`.
-    - Strict MSE hierarchy: `MSE_15(1) < MSE_14(131/132) < MSE_14(1) < MSE_14(95/100)`. -/
+/-- Theorem 2.2(a): Exact rational cell-antiderivative moments over explicit lists `uniformOddCells 7 14`
+    and `uniformOddCells 7 15` (no Mathlib measure theory or formal open-interior bridge to `qEf4Even`/`qEf4C15`):
+    - Shipped `/14` cell list: `Var(e) = 33/392`, `Cov(η, e) = 131/1568`, `α_ef = 131/132`, `Cov(η, ζ) = -1/4704 ≠ 0`.
+    - Centered `/15` cell list: `Var(e) = 56/675`, `Cov(η, e) = 56/675`, `α_ef = 1`, `MSE_15(1) = 1/2700`.
+    - Strict MSE hierarchy: `MSE_15(1) < MSE_14(131/132) < MSE_14(1) < MSE_14(95/100)`.
+    (Open-interior equivalence with `qEf4Even`/`qEf4C15` up to measure-0 half-grid boundaries holds externally.) -/
 theorem exact_piecewise_ef4_moments_and_hierarchy :
     let m14 := piecewiseMoments (uniformOddCells 7 14)
     let m15 := piecewiseMoments (uniformOddCells 7 15)
@@ -739,12 +739,12 @@ theorem exact_piecewise_ef4_moments_and_hierarchy :
           by grind, by grind, by grind⟩
 
 /-- Theorem 2.2(b): Exact 2×2 Loewner PSD Pre-vs-Post Architectural Dominance Factorization.
-    For ANY 2×2 matrix `A`, ANY scalar `γ`, ANY vector `v ∈ ℚ²`, and moments `σ_e² > 0, ρ ≠ 0`
+    For ANY 2×2 rational matrix `A`, ANY scalar `γ`, ANY vector `v ∈ ℚ²`, and `σ_e² > 0`
     (`α = ρ / σ_e²`, `σ_eff² = σ_b² - ρ² / σ_e²`):
       `vᵀ (Q_II(γ) - Q_I(α)) v = σ_e² · ‖(α A - γ I)ᵀ v‖₂² ≥ 0`,
-    strictly positive whenever `(α A - γ I)ᵀ v ≠ 0`.
-    Consequently `Q_II(γ) ⪰ Q_I(α)` in Loewner order, implying steady-state Lyapunov dominance
-    `P_II(γ) = ∑ A^k Q_II(γ) (Aᵀ)^k ⪰ ∑ A^k Q_I(α) (Aᵀ)^k = P_I(α)` for EVERY `γ` and EVERY `A`! -/
+    strictly positive whenever `(α A - γ I)ᵀ v ≠ 0` (nonzero PSD / strictly larger trace unless `α A = γ I`).
+    Thus `Q_II(γ) ⪰ Q_I(α)` in 2×2 Loewner order; informally, with congruence (`lyapunov_trace_duality_2x2`),
+    for any stable `A` (`ρ(A) < 1`; `D×D` & series convergence outside Lean), `P_II(γ) ⪰ P_I(α)` for every `γ`. -/
 theorem pre_vs_post_loewner_psd_2x2 (A : Mat2) (v : Vec2) (sigma_b2 sigma_e2 rho gamma : Rat)
     (he : 0 < sigma_e2) :
     let alpha := rho / sigma_e2
@@ -819,14 +819,14 @@ def Mat2.smul (c : Rat) (A : Mat2) : Mat2 :=
 
 def Mat2.eye : Mat2 := ⟨1, 0, 0, 1⟩
 
-/-- Theorem 2.2(c): Exact Steady-State Lyapunov Minimizer for Model II on arbitrary 2×2 matrix `A`.
-    Given symmetric observability Gramian `M` (`M.a12 = M.a21`, solving `Aᵀ M A + I = M`) with
-    `tr(M) > 0`, and innovation covariance `Q_II(γ) = σ_b² A Aᵀ - ρ γ (A + Aᵀ) + σ_e² γ² I`,
-    we prove BOTH:
-    (1) `tr(M Q_II(γ)) = σ_e² tr(M) γ² - 2 ρ tr(M A) γ + σ_b² tr(M A Aᵀ)` (using symmetry `M = Mᵀ`), and
+/-- Theorem 2.2(c): Exact 2×2 Algebraic Steady-State Lyapunov Minimizer for Model II on `A : Mat2`.
+    Given symmetric `M` (`M.a12 = M.a21`, `tr(M) > 0`; algebraic Lyapunov equation `M = Aᵀ M A + I` is
+    coupled via `lyapunov_trace_duality_2x2` without formalizing `D×D` or `ρ(A) < 1` series convergence)
+    and innovation covariance `Q_II(γ) = σ_b² A Aᵀ - ρ γ (A + Aᵀ) + σ_e² γ² I`, we prove BOTH:
+    (1) `tr(M Q_II(γ)) = σ_e² tr(M) γ² - 2 ρ tr(M A) γ + σ_b² tr(M A Aᵀ)` (using `M = Mᵀ`), and
     (2) `tr(M Q_II(γ))` is uniquely minimized at `γ_SS,II⋆(A, M) = (ρ / σ_e²) · tr(M A) / tr(M)`.
-    (Coincides with the one-step innovation minimizer `(ρ / σ_e²) · tr(A) / 2` precisely when `M = c I`,
-    e.g., scaled orthogonal `A = g R(θ)`!) -/
+    (Coincides with the one-step innovation minimizer `(ρ / σ_e²) · tr(A) / 2` in particular when `M = c I`,
+    e.g., scaled orthogonal `A = g R(θ)`.) -/
 theorem model2_lyapunov_ss_gamma_star_2x2 (A M : Mat2) (sigma_b2 sigma_e2 rho gamma : Rat)
     (he : 0 < sigma_e2) (hMsym : M.a12 = M.a21) (hMtr : 0 < M.trace) :
     let Q_II := fun gam =>
@@ -873,9 +873,9 @@ theorem model2_lyapunov_ss_gamma_star_2x2 (A M : Mat2) (sigma_b2 sigma_e2 rho ga
   · intro hne; rw [htrace, htrace]; have := hq.2.2 hne; grind
 
 /-- Theorem 2.2(b2): Exact 2×2 Algebraic Lyapunov Trace-Duality & Congruence Preservation.
-    (1) If `P = A P Aᵀ + Q` and `M = Aᵀ M A + I`, then `tr(P) = tr(M Q)`.
+    (1) For algebraic fixed points `P = A P Aᵀ + Q` and `M = Aᵀ M A + I`, `tr(P) = tr(M Q)`.
     (2) Quadratic congruence preserves PSD: if `∀ w, 0 ≤ wᵀ D w`, then `∀ v, 0 ≤ vᵀ (B D Bᵀ) v`
-        (so `Q_II(γ) - Q_I(α) ⪰ 0` implies every term `A^k (Q_II - Q_I) (A^k)ᵀ ⪰ 0` in the Lyapunov series!). -/
+        (for stable `A`, `ρ(A) < 1`, every finite term `A^k (Q_II - Q_I) (A^k)ᵀ ⪰ 0`; `D×D`/series outside Lean). -/
 theorem lyapunov_trace_duality_2x2 (A P Q M B D : Mat2)
     (hP : P = (A.mul (P.mul A.transpose)).add Q)
     (hM : M = ((A.transpose.mul M).mul A).add Mat2.eye)
@@ -993,7 +993,7 @@ def gamma0ScalarTrajEven (g c : Rat) : Nat → Int
   | 0 => 0
   | n + 1 => qRoundEven (g * (gamma0ScalarTrajEven g c n : Rat) + c)
 
-/-- Theorem 2.3(a): Under `γ = 0` (IEEE-754 `qRoundEven`), any constant sub-LSB input `0 < c < 1/2`
+/-- Theorem 2.3(c): Under `γ = 0` (IEEE-754 `qRoundEven`), any constant sub-LSB input `0 < c < 1/2`
     locks `X_t = 0` for all `t : Nat`, while `S_t* = c * (1 - g^t) / (1 - g) → c / (1 - g)`. -/
 theorem gamma0_deadband_lock (g c : Rat) (hg1 : g ≠ 1) (hc0 : 0 < c) (hc_half : c < (1 : Rat) / 2) :
     (∀ n, gamma0ScalarTrajEven g c n = 0) ∧
@@ -1342,10 +1342,10 @@ private theorem ext_s5_to_z :
       (by omega) (by omega) (qRoundEven_unique (by grind) (by grind)) (by grind)
   simp only [iterStep, h56, h67, h78, h89, h9z]
 
-/-- Theorem 2.4(b) — Full Extinction to Exact Zero at Optimal `γ⋆ = g = -1/2` (IEEE-754 `qRoundEven`).
-    Starting from the EXACT SAME initial state `s0 = ⟨-12, 2, 0, -1/2⟩` (`m = 1`),
+/-- Theorem 2.4(b) — Single-Point (`m = 1`) Witness for Full Extinction at Optimal `γ⋆ = g = -1/2` (`qRoundEven`).
+    Starting from the `m = 1` initial state `s0 = ⟨-12, 2, 0, -1/2⟩` of Theorem 2.4(a),
     `stepM2 A (-1/2) qRoundEven qEf4Even` reaches exact `⟨0, 0, 0, 0⟩` in 10 steps
-    and remains exact zero for all `t ≥ 10`! -/
+    and remains exact zero for all `t ≥ 10`. -/
 theorem nonnormal_ef4_even_full_extinction :
     let A : Mat2 := ⟨-((1 : Rat) / 2), 3, 0, -((1 : Rat) / 2)⟩
     let s0 : State2 := ⟨-12, 2, 0, -((1 : Rat) / 2)⟩

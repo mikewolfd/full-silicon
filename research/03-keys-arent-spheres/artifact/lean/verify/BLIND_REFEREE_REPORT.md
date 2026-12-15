@@ -1,5 +1,7 @@
 # Layer D Blind Referee Audit Report (Comment-Stripped Back-Translation)
 
+> **Directory Archival Scope Note:** This report is retained verbatim from the combined multi-deliverable `4D-1` blind-referee campaign. **Only Suite 1 (`Thm4D1Defs.lean`, `Thm4D1Spec.lean`, `Thm4D1Proofs.lean` — `PASS WITH SCOPE NOTES`, `0 P0`, `0 P1`, `SC-1`–`SC-6`) is bundled in `research/03-keys-arent-spheres/artifact/lean/`.** Sections 2–3 (`D4LiuSpec` and `BW16FarkasShard*`, including the initial `P1-1` / `REJECT_NEEDS_PHASE_C_FIX` verdict later resolved in the Phase C Addendum to `ACCEPT_WITH_SCOPE_NOTES`) and the pre-archival `verify/stripped/` scratch files pertain to unrelated Paper #5/#6 suites not shipped in this directory.
+
 **Auditor:** `4D-Ref` (Fresh-Context Adversarial Blind Referee)  
 **Epistemic Isolation:** Audited strictly from comment-stripped Lean files in `verify/stripped/` against source research manuscripts (`research/02-routers-cut-your-bits-in-half/main.tex`, `research/03-keys-arent-spheres/main.tex`, `research/05-crystallization-beyond-e8/artifact/exact_f12_bfs_farkas.py`, `research/06-barnes-wall-tower-and-64d-zador-wall/artifact/bw128_zero_mc_lb.py`). No uncommented Lean files, planning docs, or Lean build commands were touched.
 

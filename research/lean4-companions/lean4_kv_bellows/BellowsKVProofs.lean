@@ -14,11 +14,11 @@ Audited against frozen specification `BellowsKVSpec.lean`.
 def bellowsRatio (n kappa n_kv d_head H : Nat) : Rat :=
   ((n * kappa * n_kv * d_head : Nat) : Rat) / (H : Rat)
 
-/-- Per-layer full SDPA FLOPs across `L` cached tokens (`Q·K^T` + `P·V` = `4 * L * n_q * d_head`). -/
+/-- Per-layer single-query (`q = 1`) full SDPA FLOPs across `L` cached tokens (`Q·K^T` + `P·V` = `4 * L * n_q * d_head`). -/
 def sdpaFlops (L n_q d_head : Nat) : Rat :=
   ((4 * L * n_q * d_head : Nat) : Rat)
 
-/-- Per-layer K-only attention-score FLOPs across `L` cached tokens (`Q·K^T` = `2 * L * n_q * d_head`). -/
+/-- Per-layer single-query (`q = 1`) K-only attention-score FLOPs across `L` cached tokens (`Q·K^T` = `2 * L * n_q * d_head`). -/
 def sdpaKeyOnlyFlops (L n_q d_head : Nat) : Rat :=
   ((2 * L * n_q * d_head : Nat) : Rat)
 
@@ -52,8 +52,8 @@ def xkvFiniteRatio (L n kappa n_kv d_head r : Nat) : Rat :=
   ((L * n * kappa * n_kv * d_head : Nat) : Rat) /
     ((r * (L + n * kappa * n_kv * d_head) : Nat) : Rat)
 
-/-- Single-pass matrix-multiply FLOPs (`2 * L * r * (n * kappa * n_kv * d_head)`) to reconstruct `n` KV layers
-    across `L` tokens from a rank-`r` SVD latent (identical for one-shot offline `.pfxd` reload or one online pass). -/
+/-- Single-pass reconstruction GEMM FLOPs (`2 * L * r * (n * kappa * n_kv * d_head)`) for `n` KV layers across
+    `L` tokens from a rank-`r` SVD latent (omits SVD construction cost; applies to offline `.pfxd` reload or one online pass). -/
 def xkvReloadFlops (L n kappa n_kv d_head r : Nat) : Rat :=
   ((2 * L * r * n * kappa * n_kv * d_head : Nat) : Rat)
 
@@ -342,9 +342,9 @@ theorem bellows_min_span_for_1p8x :
   · simp only [bellowsRatio]; rw [rat_div_eq_iff (by grind)]; grind
   · simp only [bellowsRatio]; rw [rat_div_ge_iff (by decide)]; grind
 
-/-- Theorem 2a: Exact PLE-Independent Decode Compute-Blowup Identity (`d_head` and `L` Cancel Identically).
-    Conjunct 1 compares full `(W_K [+ W_V])` expansion against full `(Q·K^T + P·V)` SDPA;
-    Conjunct 2 compares apples-to-apples K-only (`W_K`, `kappa = 1`) expansion against K-only (`Q·K^T`) SDPA. -/
+/-- Theorem 2a: Exact PLE-Independent Single-Query (`q = 1`) Decode Compute-Blowup Identity (`d_head`, `L` Cancel).
+    Conjunct 1 compares full `(W_K [+ W_V])` expansion against single-query `(Q·K^T + P·V)` SDPA;
+    Conjunct 2 compares K-only (`W_K`, `kappa = 1`) expansion against single-query (`Q·K^T`) SDPA. -/
 theorem bellows_mac_blowup_exact
     (L kappa H n_kv n_q d_head : Nat) (hL : 0 < L) (hd : 0 < d_head) (hnq : 0 < n_q) :
     expandFlops L kappa H n_kv d_head / sdpaFlops L n_q d_head =
@@ -444,7 +444,7 @@ theorem bellows_mac_blowup_models (L : Nat) (hL : 0 < L) :
   · rw [h7, rat_div_eq_iff (by grind)]; grind
   · rw [h8, rat_div_eq_iff (by grind)]; grind
 
-/-- Theorem 2d: Exact Compute-Wall vs KV-Bandwidth-Wall Slowdown Theorem (PLE-Independent, `n`/`L`/`D_kv` Cancel). -/
+/-- Theorem 2d: Exact Single-Query (`q = 1`) Compute-Wall vs KV-Bandwidth-Wall Slowdown (`n`/`L`/`D_kv` Cancel; independent-prompt `B`-invariant). -/
 theorem bellows_compute_wall_exceeds_bw
     (n L D_kv H : Nat) (hn : 0 < n) (hL : 0 < L) (hD : 0 < D_kv)
     (b_kv P B_mem : Rat) (hb : 0 < b_kv) (hP : 0 < P) (hB : 0 < B_mem) :
@@ -488,7 +488,7 @@ theorem bellows_compute_wall_exceeds_bw
     grind
   rw [h1, hratio, h2]
 
-/-- Theorem 2e: Universal Apple Silicon M4/M5 Compute-Roof Impossibility Bound (`H ≥ 1536`, `b_kv ≤ 4`, `ridge ≤ 180 FLOP/B`). -/
+/-- Theorem 2e: Parameterized Compute-Roof Bound (`H ≥ 1536`, `b_kv ≤ 4`, `ridge ≤ 180 FLOP/B`; Apple Silicon M4/M5 ridges grounded externally). -/
 theorem bellows_exceeds_apple_silicon_ridge
     (H : Nat) (hH : 1536 ≤ H)
     (b_kv ridge : Rat) (hb0 : 0 < b_kv) (hb4 : b_kv ≤ 4) (hr0 : 0 < ridge) (hr180 : ridge ≤ 180) :

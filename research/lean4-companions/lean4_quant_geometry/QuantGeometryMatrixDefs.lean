@@ -8,7 +8,7 @@ import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 /-!
 # QuantGeometryMatrixDefs
 Lightweight Mathlib Matrix definitions (ZERO `Spectrum`, ZERO `MeasureTheory`) for
-Wave-3 Core-2 (`Paper #9 Core`):
+Quantization Geometry (`quant_geometry`, cross-cutting matrix companion):
   - `U2.2(1)`: Unified Block-`B` Reverse-Cholesky Schur Complement `S_b = L_{rev,bb}ᵀ L_{rev,bb}`
     and `H_ii` vs `D_ii` uncorrelated `wCVP` vs sequential `LDLQ` + water-filling regret gap.
   - `U4.1(1),(2)`: Exact closed-form 2×2 Ruiz spectral norm `(S + √(S² + 4(1 - β))) / 2`

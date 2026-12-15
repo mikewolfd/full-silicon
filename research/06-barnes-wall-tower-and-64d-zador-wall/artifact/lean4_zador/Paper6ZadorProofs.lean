@@ -1,17 +1,17 @@
 /-
   Paper6ZadorProofs.lean
   ======================
-  Complete 100% pure-kernel Lean 4.36 proofs of all 15 frozen theorems in
+  Complete 100% pure-kernel Lean 4.36 proofs of all 17 frozen theorems in
   `Paper6ZadorSpec.lean` for Paper #6 (`research/06-barnes-wall-tower-and-64d-zador-wall/`):
     - Group 1 (Theorem 2, 5 theorems): All-m Barnes–Wall pair spectrum, 7-design closure,
       uniqueness & norm-40 divisibility obstruction, (R_32, R_48) cross-shell & B_H
       harmonic 7-design collapse, and modular form rings M_{32}^+(Gamma_0(2)) &
       M_{32}^{(3,+)}(Gamma_0(3)).
-    - Group 2 (Theorem 3, 6 theorems): Sound 128-bit outward-rounded integer interval
-      engine, Bernstein/Prékopa–Leindler calculus, probability-space Dawson–Sankoff /
-      Chung–Erdős / 2-variable Boros–Prékopa bounds, and zero-MC lower bounds for
-      BW_64, BW_128 (both unconditional monotone and Prékopa–Leindler + phase transition),
-      N_64^(2), and Ne_64 (incl. sub-Poisson E_1 < 1).
+    - Group 2 (Theorem 3, 8 theorems): Sound 128-bit outward-rounded integer interval
+      engine, unconditional Bernstein/log-concavity (`PrekopaLogConcave`) calculus,
+      probability-space Dawson–Sankoff / Chung–Erdős / 2-variable Boros–Prékopa bounds, and
+      unconditional zero-MC lower bounds for BW_64, BW_128 (monotone and log-concave +
+      phase transition), sub-Poisson E_1 < 1, N_64^(2), and Ne_64.
     - Group 3 (Theorem 4, 4 theorems): Universal BW tower determinant, 64/64 BW_64
       generator columns in Lambda_6, Z_4-Preparata Hensel lift & Minkowski collapse
       32 -> 8, eBCH[64,51,6] exact dual enumeration & ratio 31/15, eBCH[64,16,24]
@@ -693,6 +693,7 @@ theorem sphereCapI_bernstein_and_p2_calculus :
         (p2MarginalDeriv m (Real.sqrt (1 - cosA ^ 2) / cosA) cosA ξ) ξ) ∧
     (∀ (m : ℕ), 1 ≤ m → ∀ {cosA : ℝ}, 0 < cosA → cosA < 1 →
       AntitoneOn (p2Marginal m (Real.sqrt (1 - cosA ^ 2) / cosA)) (Set.Icc (0 : ℝ) cosA)) ∧
+    (∀ (m : ℕ) (cosTh : ℝ), PrekopaLogConcave m cosTh) ∧
     (∀ {f : ℝ → ℝ} {a b f' : ℝ}, a < b → ContinuousOn f (Set.Icc a b) →
       (∀ x ∈ Set.Ico a b, 0 < f x) →
       ConcaveOn ℝ (Set.Ico a b) (fun x => Real.log (f x)) →
@@ -703,6 +704,7 @@ theorem sphereCapI_bernstein_and_p2_calculus :
    sphereCapI_recurrence,
    fun m hm {_ _} h0 h1 hx0 hxlt => hasDerivAt_p2Marginal m hm h0 h1 hx0 hxlt,
    fun m hm {_} h0 h1 => antitoneOn_p2Marginal m hm h0 h1,
+   prekopaLogConcave_uncond,
    fun hab hcont hpos hconc hderiv =>
      log_concave_integral_le_sinh hab hcont hpos hconc hderiv⟩
 
@@ -1594,9 +1596,7 @@ theorem bw64_zero_mc_lb_062240544
     (hSpec : HasMinimalShellSpectrum 32 M 9694080 (Real.sqrt (Real.sqrt 2))
       [((1 / 2 : ℚ), 5208), ((1 / 4 : ℚ), 666624), ((1 / 8 : ℚ), 2 ^ 21),
        ((0 : ℚ), 4156110),
-       ((-(1 / 8) : ℚ), 2 ^ 21), ((-(1 / 4) : ℚ), 666624), ((-(1 / 2) : ℚ), 5208)])
-    (hLC : ∀ c ∈ ([1 / 2, 1 / 4, 1 / 8, 0, -(1 / 8), -(1 / 4), -(1 / 2)] : List ℝ),
-      PrekopaLogConcave 30 c) :
+       ((-(1 / 8) : ℚ), 2 ^ 21), ((-(1 / 4) : ℚ), 666624), ((-(1 / 2) : ℚ), 5208)]) :
     (62240544 / 1000000000 : ℝ) ≤ M.G ∧
     (∃ g, IsLiuBoundEven 32 g) ∧
     (∀ g, IsLiuBoundEven 32 g → g < (617619195 / 10000000000 : ℝ)) ∧
@@ -1630,33 +1630,19 @@ theorem bw64_zero_mc_lb_062240544
     have hi7 : i < 7 := hi1
     interval_cases i
     · have hs := mkIvAngleEntry_rat_sound (c := 1 / 2) (p := 1) (q := 2) (by omega) (by omega) (by omega) (by norm_num) 5208 8 hposA.1
-      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-        change PrekopaLogConcave 30 ((1 / 2 : ℚ) : ℝ)
-        rw [show ((1 / 2 : ℚ) : ℝ) = 1 / 2 by norm_num]; exact hLC _ (by simp)⟩
+      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 30 _⟩
     · have hs := mkIvAngleEntry_rat_sound (c := 1 / 4) (p := 1) (q := 4) (by omega) (by omega) (by omega) (by norm_num) 666624 6 hposA.2.1
-      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-        change PrekopaLogConcave 30 ((1 / 4 : ℚ) : ℝ)
-        rw [show ((1 / 4 : ℚ) : ℝ) = 1 / 4 by norm_num]; exact hLC _ (by simp)⟩
+      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 30 _⟩
     · have hs := mkIvAngleEntry_rat_sound (c := 1 / 8) (p := 1) (q := 8) (by omega) (by omega) (by omega) (by norm_num) (2 ^ 21) 4 hposA.2.2.1
-      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-        change PrekopaLogConcave 30 ((1 / 8 : ℚ) : ℝ)
-        rw [show ((1 / 8 : ℚ) : ℝ) = 1 / 8 by norm_num]; exact hLC _ (by simp)⟩
+      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 30 _⟩
     · have hs := mkIvAngleEntry_rat_sound (c := 0) (p := 0) (q := 1) (by omega) (by omega) (by omega) (by norm_num) 4156110 3 hposA.2.2.2.1
-      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-        change PrekopaLogConcave 30 ((0 : ℚ) : ℝ)
-        rw [show ((0 : ℚ) : ℝ) = 0 by norm_num]; exact hLC _ (by simp)⟩
+      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 30 _⟩
     · have hs := mkIvAngleEntry_rat_sound (c := -(1 / 8)) (p := -1) (q := 8) (by omega) (by omega) (by omega) (by norm_num) (2 ^ 21) 2 hposA.2.2.2.2.1
-      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-        change PrekopaLogConcave 30 ((-(1 / 8) : ℚ) : ℝ)
-        rw [show ((-(1 / 8) : ℚ) : ℝ) = -(1 / 8) by norm_num]; exact hLC _ (by simp)⟩
+      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 30 _⟩
     · have hs := mkIvAngleEntry_rat_sound (c := -(1 / 4)) (p := -1) (q := 4) (by omega) (by omega) (by omega) (by norm_num) 666624 1 hposA.2.2.2.2.2.1
-      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-        change PrekopaLogConcave 30 ((-(1 / 4) : ℚ) : ℝ)
-        rw [show ((-(1 / 4) : ℚ) : ℝ) = -(1 / 4) by norm_num]; exact hLC _ (by simp)⟩
+      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 30 _⟩
     · have hs := mkIvAngleEntry_rat_sound (c := -(1 / 2)) (p := -1) (q := 2) (by omega) (by omega) (by omega) (by norm_num) 5208 1 hposA.2.2.2.2.2.2
-      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-        change PrekopaLogConcave 30 ((-(1 / 2) : ℚ) : ℝ)
-        rw [show ((-(1 / 2) : ℚ) : ℝ) = -(1 / 2) by norm_num]; exact hLC _ (by simp)⟩
+      exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 30 _⟩
   have hG := iv_voronoiCDFGridLB_sound 32 (by omega) M (le_of_lt iv_pi_lo_pos) iv_pi_sound hh2_iv
     (fun t tIv pInHi ht_gt ht_iv hstep =>
       iv_stepPInSpectrum_sound 32 50 (by omega) (by omega) (by decide +kernel) hh0 hSpec
@@ -1938,9 +1924,7 @@ theorem bw128_zero_mc_lb_and_vol_scaling_lemma
       (∀ g, IsLiuBoundEven 64 g → g < (604521865 / 10000000000 : ℝ)) ∧
       (604154013 / 10000000000 : ℝ) < (604521865 / 10000000000 : ℝ) ∧
       (604521865 / 10000000000 : ℝ) < (60495 / 1000000 : ℝ)) ∧
-    ((∀ c ∈ ([1 / 2, 1 / 4, 1 / 8, 0, -(1 / 8), -(1 / 4), -(1 / 2)] : List ℝ),
-      PrekopaLogConcave 62 c) →
-      (60579 / 1000000 : ℝ) ≤ M.G) ∧
+    ((60579 / 1000000 : ℝ) ≤ M.G) ∧
     (∀ (n : ℕ), 2 ≤ n → ∀ (ε : ℝ), 0 ≤ ε → ε ≤ 1 / 4 →
       (1 - ε) ^ (-(2 : ℝ) / (n : ℝ)) - 1 ≤ (3 / (n : ℝ)) * ε) := by
   have hh0 : 0 < Real.sqrt 2 := Real.sqrt_pos.mpr (by norm_num)
@@ -1992,8 +1976,7 @@ theorem bw128_zero_mc_lb_and_vol_scaling_lemma
       hev
     have hres := rat_le_of_iv_gLo (p := 60495) (q := 1000000) (by omega) hG hchk
     simpa only [Int.cast_ofNat] using hres
-  · -- (2) Tight Prékopa–Leindler lower bound (useLC = true)
-    intro hLC
+  · -- (2) Tight unconditional log-concave lower bound (useLC = true, PrekopaLogConcave proved)
     obtain ⟨gLo, hev, hchk⟩ := checkGOpt_sound bw128CheckLC_eq_true
     unfold bw128EvalLC at hev
     have hang : ∀ i (hi1 : i < [((1 / 2 : ℚ), 21336), ((1 / 4 : ℚ), 12094464), ((1 / 8 : ℚ), 266338304),
@@ -2011,33 +1994,19 @@ theorem bw128_zero_mc_lb_and_vol_scaling_lemma
       have hi7 : i < 7 := hi1
       interval_cases i
       · have hs := mkIvAngleEntry_rat_sound (c := 1 / 2) (p := 1) (q := 2) (by omega) (by omega) (by omega) (by norm_num) 21336 5 hposA.2.2.2.2.2.2.2.1
-        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-          change PrekopaLogConcave 62 ((1 / 2 : ℚ) : ℝ)
-          rw [show ((1 / 2 : ℚ) : ℝ) = 1 / 2 by norm_num]; exact hLC _ (by simp)⟩
+        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 62 _⟩
       · have hs := mkIvAngleEntry_rat_sound (c := 1 / 4) (p := 1) (q := 4) (by omega) (by omega) (by omega) (by norm_num) 12094464 4 hposA.2.2.2.2.2.2.2.2
-        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-          change PrekopaLogConcave 62 ((1 / 4 : ℚ) : ℝ)
-          rw [show ((1 / 4 : ℚ) : ℝ) = 1 / 4 by norm_num]; exact hLC _ (by simp)⟩
+        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 62 _⟩
       · have hs := mkIvAngleEntry_rat_sound (c := 1 / 8) (p := 1) (q := 8) (by omega) (by omega) (by omega) (by norm_num) 266338304 3 hposA.2.2.1
-        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-          change PrekopaLogConcave 62 ((1 / 8 : ℚ) : ℝ)
-          rw [show ((1 / 8 : ℚ) : ℝ) = 1 / 8 by norm_num]; exact hLC _ (by simp)⟩
+        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 62 _⟩
       · have hs := mkIvAngleEntry_rat_sound (c := 0) (p := 0) (q := 1) (by omega) (by omega) (by omega) (by norm_num) 703322190 2 hposA.2.2.2.1
-        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-          change PrekopaLogConcave 62 ((0 : ℚ) : ℝ)
-          rw [show ((0 : ℚ) : ℝ) = 0 by norm_num]; exact hLC _ (by simp)⟩
+        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 62 _⟩
       · have hs := mkIvAngleEntry_rat_sound (c := -(1 / 8)) (p := -1) (q := 8) (by omega) (by omega) (by omega) (by norm_num) 266338304 1 hposA.2.2.2.2.1
-        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-          change PrekopaLogConcave 62 ((-(1 / 8) : ℚ) : ℝ)
-          rw [show ((-(1 / 8) : ℚ) : ℝ) = -(1 / 8) by norm_num]; exact hLC _ (by simp)⟩
+        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 62 _⟩
       · have hs := mkIvAngleEntry_rat_sound (c := -(1 / 4)) (p := -1) (q := 4) (by omega) (by omega) (by omega) (by norm_num) 12094464 1 hposA.2.2.2.2.2.1
-        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-          change PrekopaLogConcave 62 ((-(1 / 4) : ℚ) : ℝ)
-          rw [show ((-(1 / 4) : ℚ) : ℝ) = -(1 / 4) by norm_num]; exact hLC _ (by simp)⟩
+        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 62 _⟩
       · have hs := mkIvAngleEntry_rat_sound (c := -(1 / 2)) (p := -1) (q := 2) (by omega) (by omega) (by omega) (by norm_num) 21336 1 hposA.2.2.2.2.2.2.1
-        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => by
-          change PrekopaLogConcave 62 ((-(1 / 2) : ℚ) : ℝ)
-          rw [show ((-(1 / 2) : ℚ) : ℝ) = -(1 / 2) by norm_num]; exact hLC _ (by simp)⟩
+        exact ⟨hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2, fun _ => prekopaLogConcave_uncond 62 _⟩
     have hG := iv_voronoiCDFGridLB_sound 64 (by omega) M (le_of_lt iv_pi_lo_pos) iv_pi_sound hh2_iv
       (fun t tIv pInHi ht_gt ht_iv hstep =>
         iv_stepPInSpectrum_sound 64 65 (by omega) (by omega) (by decide +kernel) hh0 hSpec
@@ -2521,10 +2490,7 @@ theorem n64_2modular_zero_mc_beats_gliu64
     (M_n64 : VoronoiCDFModel 32)
     (hN64 : HasMinimalShellDesignBound 32 M_n64 310210560
       (Real.sqrt ((5 / 2 : ℝ) / Real.sqrt 2))
-      [(1 / 10 : ℚ), 2 / 10, 3 / 10, 4 / 10, 5 / 10] N64DesignConstraint)
-    (hLC : ∀ c ∈ ([0, 1 / 10, -(1 / 10), 2 / 10, -(2 / 10), 3 / 10, -(3 / 10),
-                    4 / 10, -(4 / 10), 5 / 10, -(5 / 10)] : List ℝ),
-      PrekopaLogConcave 30 c) :
+      [(1 / 10 : ℚ), 2 / 10, 3 / 10, 4 / 10, 5 / 10] N64DesignConstraint) :
     (61763 / 1000000 : ℝ) ≤ M_n64.G ∧
     (∃ g, IsLiuBoundEven 32 g) ∧
     (∀ g, IsLiuBoundEven 32 g → g < (617619195 / 10000000000 : ℝ)) ∧
@@ -2550,7 +2516,8 @@ theorem n64_2modular_zero_mc_beats_gliu64
     iv_sqrt_nonneg_sound hh2_lo (by rw [← hh2_eq]; exact hh2_iv)
   have hG := iv_voronoiCDFGridLB_sound 32 (by omega) M_n64 (le_of_lt iv_pi_lo_pos) iv_pi_sound hh2_iv
     (fun t tIv pInHi ht_gt ht_iv hstep =>
-      iv_stepPInN64Dual_sound 50 (by omega) hh0 hN64 hLC hh_iv hnp1.1 hnp1.2 hnp2.1 hnp2.2
+      iv_stepPInN64Dual_sound 50 (by omega) hh0 hN64 (fun c _ => prekopaLogConcave_uncond 30 c)
+        hh_iv hnp1.1 hnp1.2 hnp2.1 hnp2.2
         ht_gt ht_iv hstep)
     hev
   have hres := rat_le_of_iv_gLo (p := 61763) (q := 1000000) (by omega) hG hchk
@@ -2560,10 +2527,7 @@ theorem ne64_3modular_zero_mc_beats_gb64
     (M_ne64 : VoronoiCDFModel 32)
     (hNe64 : HasMinimalShellDesignBound 32 M_ne64 138458880
       (Real.sqrt (Real.sqrt 3))
-      [(1 / 12 : ℚ), 2 / 12, 3 / 12, 4 / 12, 5 / 12, 6 / 12] Ne64DesignConstraint)
-    (hLC : ∀ c ∈ ([0, 1 / 12, -(1 / 12), 2 / 12, -(2 / 12), 3 / 12, -(3 / 12),
-                    4 / 12, -(4 / 12), 5 / 12, -(5 / 12), 6 / 12, -(6 / 12)] : List ℝ),
-      PrekopaLogConcave 30 c) :
+      [(1 / 12 : ℚ), 2 / 12, 3 / 12, 4 / 12, 5 / 12, 6 / 12] Ne64DesignConstraint) :
     (61689 / 1000000 : ℝ) ≤ M_ne64.G ∧
     (∀ t : ℝ, 0 ≤ t → unitBallVolEven 32 * t ^ 32 = 1 →
       t / 66 < (616859929 / 10000000000 : ℝ)) ∧
@@ -2585,7 +2549,8 @@ theorem ne64_3modular_zero_mc_beats_gb64
       iv_sqrt_nonneg_sound (iv_sqrt_nonneg_lo_nonneg _) (by rw [← hh2_eq]; exact hh2_iv)
     have hG := iv_voronoiCDFGridLB_sound 32 (by omega) M_ne64 (le_of_lt iv_pi_lo_pos) iv_pi_sound hh2_iv
       (fun t tIv pInHi ht_gt ht_iv hstep =>
-        iv_stepPInNe64Dual_sound 50 (by omega) hh0 hNe64 hLC hh_iv hnp1.1 hnp1.2 hnp2.1 hnp2.2
+        iv_stepPInNe64Dual_sound 50 (by omega) hh0 hNe64 (fun c _ => prekopaLogConcave_uncond 30 c)
+          hh_iv hnp1.1 hnp1.2 hnp2.1 hnp2.2
           ht_gt ht_iv hstep)
       hev
     have hres := rat_le_of_iv_gLo (p := 61689) (q := 1000000) (by omega) hG hchk

@@ -322,8 +322,8 @@ def dfaRun {Q Tok Obs : Type} (D : PureDFA Q Tok Obs) (q : Q) : List Tok → Q
   | [] => q
   | t :: ts => dfaRun D (D.step q t) ts
 
-/-- Concrete 3-state mutating-peek matcher reproducing `fast_gemma4/per_doc_grammar.py:99`
-    (`SyncMatcher.compute_ff_tokens` setting `self._synced = False` on peek!).
+/-- Concrete 3-state mutating-peek matcher modeling the historical `SyncMatcher.compute_ff_tokens`
+    mutating-peek bug (`self._synced = False`; now fixed in `fast_shared/grammar.py`).
     - State `0`: synced initial state (valid observation = `true`)
     - State `1`: stepped state after push (observation = `true`)
     - State `2`: desynced poisoned state after mutating `peek` (observation = `false`) -/
@@ -465,10 +465,10 @@ def noCrossSeamAlongTraceAux (rules : List BPERule) : Nat → List Nat → List 
 def NoCrossSeamAlongTrace (rules : List BPERule) (raw_u raw_v : List Nat) : Bool :=
   noCrossSeamAlongTraceAux rules (raw_u.length + raw_v.length + 1) raw_u raw_v
 
-/-- Layered causal `EarlyExit14` / `YOCO` network:
-    - Layers `ℓ < L_s` update causally from previous layers and prefix positions `τ ≤ t`.
-    - Layers `ℓ ≥ L_s` depend ONLY on lower-layer KV states `(ℓ' < L_s, τ ≤ t)` and
-      pointwise previous-layer state `(ℓ - 1, t)` at the SAME position `t`! -/
+/-- Layered causal `EarlyExit14` / `YOCO` network (`0` = embedding, `ℓ + 1` = output of layer `ℓ`):
+    - Lower layers `ℓ < L_s` update causally from activation states `0..ℓ` at prefix positions `τ ≤ t`.
+    - Upper layers `ℓ ≥ L_s` depend ONLY on lower-layer activation/KV states `0..L_s` (`Fin (L_s + 1)`)
+      at causal positions `τ ≤ t` and pointwise previous activation state `(ℓ, t)` at the SAME position `t`! -/
 structure EarlyExitNet (Val : Type) where
   L_s       : Nat
   embed     : Nat → Val

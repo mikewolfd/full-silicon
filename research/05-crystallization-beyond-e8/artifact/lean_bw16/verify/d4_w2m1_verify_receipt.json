@@ -61,16 +61,16 @@
     "swap_delta_mib": -1217.57
   },
   "stripped_wave2_files": [
-    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasShardDefs.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasNormals.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasS00.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasS09.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasAll1007Data.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasAll1007Spec.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasAll1007.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/D4LiuDefs.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/D4LiuW2M1Spec.stripped.lean",
-    "scratch/thm_4d_lean4/verify/stripped_wave2/D4LiuW2M1Proofs.stripped.lean"
+    "BW16FarkasShardDefs.stripped.lean",
+    "BW16FarkasNormals.stripped.lean",
+    "BW16FarkasS00.stripped.lean",
+    "BW16FarkasS09.stripped.lean",
+    "BW16FarkasAll1007Data.stripped.lean",
+    "BW16FarkasAll1007Spec.stripped.lean",
+    "BW16FarkasAll1007.stripped.lean",
+    "D4LiuDefs.stripped.lean",
+    "D4LiuW2M1Spec.stripped.lean",
+    "D4LiuW2M1Proofs.stripped.lean"
   ],
   "final_swap_mib": 26269.81
 }

@@ -13,9 +13,9 @@ Matches `BF16RooflineSpec.lean` declaration-for-declaration up to `:=`.
   normal magnitudes `≥ 2^{-7}`, `128..254` for `|x| ≥ 2.0`), so lossless base+offset bitwidths satisfy `bw ≤ 8`.
 - In `gaac_zero_fraction_critical_threshold`, the contamination formula `q = 1 - (1 - p)^64` assumes
   **i.i.d. uniform zero placement** across the 64 elements of each block (structured/clustered zeros can
-  produce smaller `q`). Both the `bwZero = 8` regime (`∃ j, exps j ≥ 128` in each zero block, killed at
-  `p ≥ 1/1600`) and the weaker `bwZero = 7` regime (`∃ j, exps j ≥ 120` in each zero block, killed at
-  `p ≥ 1/1450` via Bernoulli bound and `p ≥ 1/1500` exact) are formalized explicitly.
+  produce smaller `q`). In Lean, both `bwZero = 8` (`∃ j, exps j ≥ 128` per zero block, `p ≥ 1/1600`)
+  and `bwZero = 7` (`∃ j, exps j ≥ 120` per zero block, `p ≥ 1/1450` via Bernoulli bound) are proved;
+  the tighter `bwZero = 7` exact point `p = 1/1500` is additionally checked in `verify_bf16_exact_q.py`.
 - `loomBytes` and `splitzipBytes` model asymptotic per-element payload bytes (omitting fixed per-slab
   palette/header overhead, negligible on multi-MiB slabs).
 - `tPipe` models steady-state double-buffered pipelined I/O + decode wall time (omitting 1-chunk
@@ -40,7 +40,7 @@ def gaacBlkBits (bw hdr off : Nat) : Nat :=
 def gaacMeanBlkBits (bwBar hdr off : Rat) : Rat :=
   hdr + off + 64 * (bwBar + 8)
 
-/-- Power-of-two SIMD-aligned exponent-delta bitwidth rounding into `{0, 1, 2, 4, 8}`. -/
+/-- Power-of-two SIMD-aligned exponent-delta bitwidth rounding into `{0, 1, 2, 4, 8}` (valid for BF16 `bw ≤ 8`). -/
 def pow2Bw (bw : Nat) : Nat :=
   if bw = 0 then 0
   else if bw ≤ 1 then 1
@@ -48,16 +48,16 @@ def pow2Bw (bw : Nat) : Nat :=
   else if bw ≤ 4 then 4
   else 8
 
-/-- Exact `LoomKV v1` (3-bit Top-7 + inline 1-byte raw-exponent escape) storage in bytes/element. -/
+/-- Asymptotic per-element payload of `LoomKV v1` (3-bit Top-7 + inline 1-byte raw-exponent escape) in bytes/element. -/
 def loomBytes (e7 : Rat) : Rat :=
   (11 : Rat) / 8 + e7
 
-/-- Exact `SplitZip Top-16` (4-bit uniform nibble + 3-byte `(uint16 pos, uint8 exp)` sparse escape)
-    storage in bytes/element. -/
+/-- Asymptotic per-element payload of `SplitZip Top-16` (4-bit uniform nibble + 3-byte `(uint16 pos, uint8 exp)`
+    sparse escape) in bytes/element. -/
 def splitzipBytes (e16 : Rat) : Rat :=
   (3 : Rat) / 2 + 3 * e16
 
-/-- Pipelined end-to-end read+decode wall time for `N` uncompressed bytes, compression ratio `c`,
+/-- Steady-state pipelined end-to-end read+decode wall time for `N` uncompressed bytes, compression ratio `c`,
     backing source bandwidth `R_src`, and decoder throughput `R_dec`. -/
 def tPipe (N c R_src R_dec : Rat) : Rat :=
   rmax (N / (c * R_src)) (N / R_dec)
@@ -212,8 +212,8 @@ private theorem nat_pow_two_mono {a b : Nat} (h : a ≤ b) : 2 ^ a ≤ 2 ^ b := 
 
 /-! ## Section 1: `GAAC blk64` Framed Bit-Budget & `1.30x` Kill Gate -/
 
-/-- Exact rational criterion: compression ratio `1024 / B ≥ 13/10` iff `13 * B ≤ 10240`,
-    and for integer block bits `B : Nat`, iff `B ≤ 787`. -/
+/-- Exact rational criterion: compression ratio `1024 / B ≥ 13/10` iff `13 * B ≤ 10240`
+    (integer `B : Nat` corollary `B ≤ 787` is proved separately in `gaac_nat_blk_bits_le_787_iff`). -/
 theorem gaac_ratio_ge_1p30_iff (B : Rat) (hB : 0 < B) :
     ((13 : Rat) / 10 ≤ (1024 : Rat) / B ↔ 13 * B ≤ 10240) := by
   rw [rat_le_div_iff hB]

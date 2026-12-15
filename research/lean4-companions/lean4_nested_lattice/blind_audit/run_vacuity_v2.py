@@ -4,6 +4,7 @@ import concurrent.futures
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ SUITE_DIR = OUT_DIR.parent
 ROOT = SUITE_DIR.parents[2]
 AUDIT_SCRIPT = ROOT / "packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py"
 CAND = SUITE_DIR / "NestedLatticeProofs.lean"
+TMP_ROOT = "/private/tmp" if Path("/private/tmp").is_dir() else None
 
 sys.path.insert(0, str(AUDIT_SCRIPT.parent))
 import audit_lean_proof as alp
@@ -19,6 +21,8 @@ import audit_lean_proof as alp
 ENV = os.environ.copy()
 ENV["ELAN_TOOLCHAIN"] = "leanprover/lean4:v4.36.0"
 ENV["PATH"] = f"{Path.home() / '.elan/bin'}:{ENV.get('PATH', '')}"
+if TMP_ROOT:
+    ENV.setdefault("TMPDIR", TMP_ROOT)
 
 NEW_THEOREMS = [
     "zd_dyadic_voronoi_reptile_disjoint",
@@ -35,13 +39,13 @@ def run_single_probe(thm: str, src: str) -> dict:
     span = probe_decls.get(thm) or probe_decls[f"NestedLatticeObstruction.{thm}"]
     end_pos = int(span["end"])
     truncated = probe[:end_pos].rstrip() + "\nend NestedLatticeObstruction\n"
-    probe_path = OUT_DIR / f"vac_v2_{thm}.lean"
-    probe_path.write_text(truncated, encoding="utf-8")
-    t0 = time.time()
-    p = subprocess.run(["lean", str(probe_path)], env=ENV, capture_output=True, text=True)
-    dt = time.time() - t0
+    with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
+        probe_path = Path(td) / f"vac_v2_{thm}.lean"
+        probe_path.write_text(truncated, encoding="utf-8")
+        t0 = time.time()
+        p = subprocess.run(["lean", str(probe_path)], env=ENV, capture_output=True, text=True)
+        dt = time.time() - t0
     out = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
-    probe_path.unlink(missing_ok=True)
     return {
         "theorem": thm,
         "rc": p.returncode,
@@ -142,12 +146,12 @@ theorem witness_E8_any_sqrt2 :
 
 end AuditWitnessesV2
 """
-    wpath = OUT_DIR / "check_witnesses_v2.lean"
-    wpath.write_text(witness_code, encoding="utf-8")
-    t0 = time.time()
-    p = subprocess.run(["lean", str(wpath)], env=ENV, capture_output=True, text=True)
-    dt = time.time() - t0
-    wpath.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
+        wpath = Path(td) / "check_witnesses_v2.lean"
+        wpath.write_text(witness_code, encoding="utf-8")
+        t0 = time.time()
+        p = subprocess.run(["lean", str(wpath)], env=ENV, capture_output=True, text=True)
+        dt = time.time() - t0
     print(f"  Witness file rc={p.returncode} in {dt:.2f}s", flush=True)
     if p.returncode != 0:
         print("  WITNESS ERROR:\n", (p.stdout + "\n" + p.stderr)[:2500])

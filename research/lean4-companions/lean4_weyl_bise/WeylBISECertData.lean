@@ -7,7 +7,7 @@
     1. `2D4 ⊂ D4` (`M = 16`), `4D4 ⊂ D4` (`M = 256`), and `2E8 ⊂ E8` (`M = 256`,
        doubled coordinates `2 E8 ⊂ ℤ^8`) alcove, origin, and deep-hole certificates
     2. BISE Diophantine minimality certificates (`q = 3, 5, 7`)
-    3. Depth-3 `16D` `HiDM` (`Full E8 ⊕ E8`, `2^40` cardinality, `2,372 B` SRAM) schedule
+    3. Depth-3 `16D` `HiDM` (`Full E8 ⊕ E8`, `2^40` cardinality, `1,216 B` L1+L2 / `4,080 B` honest signed-`u16` L0 / `5,296 B > 4,096 B` total SRAM) schedule
 -/
 
 namespace WeylBISECert

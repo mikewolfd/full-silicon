@@ -8,7 +8,7 @@
       and diagonal positive-correlation Cauchy–Schwarz floor.
     - Group 2 (`2B`): Exact Kantorovich inequality, universal existence of unit `LDLᵀ`,
       unconditional Cholesky–Kantorovich `LDLQ` bound, `ρ < 1` tightening, and
-      Loewner-order Block-LDLQ(B) Schur Kantorovich sandwich.
+      Loewner-order Block-LDLQ(B) Schur Kantorovich sandwich (given block `LDLᵀ`).
     - Group 3 (`3B`): Exact Kronecker von Neumann entropy additivity, exact Marchenko–Pastur
       Fourier identity `I(γ) = γ / 2` for all `γ ∈ [0, 1]` (refuting `2 - 2 ln 2`),
       and both exact Mode-1 Tucker-3 diagnostic counterexamples.
@@ -267,7 +267,7 @@ theorem thm_2a_diag_positive_corr_lower_bound {G B : ℕ} (hG : 0 < G) (hB : 0 <
     _ ≤ (c * (B : ℝ)) * ∑ g : Fin G, (hbar g) ^ 2 := mul_le_mul_of_nonneg_left hsq hcB
 
 /-! ============================================================================
-    GROUP 2 (`2B`): Unconditional Cholesky–Kantorovich Identity for `VR-FD` / `LDLQ`
+    GROUP 2 (`2B`): Unconditional Cholesky–Kantorovich Bounds for Perturbed `LDLQ` / `Block-LDLQ`
     ============================================================================ -/
 
 lemma real_unitary_mul_transpose {n : Type*} [Fintype n] [DecidableEq n]

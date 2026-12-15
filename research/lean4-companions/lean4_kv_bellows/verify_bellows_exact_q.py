@@ -5,9 +5,10 @@ BellowsKV Cross-Layer Hidden-State Sharing Capacity & Decode-Compute Impossibili
 
 Executes under `python3 -S -B` with pure stdlib only (`ast`, `fractions`, `pathlib`, `sys`),
 ZERO float literals, ZERO `float()` calls, AST self-audit, exact rational verification of
-all 4 Gemma-4 + Llama-3.1-8B + Qwen2.5-7B capacity ratios, apples-to-apples decode MAC blowups,
-Apple9/Apple10 ridge-point comparisons, iso-regime & factored cross-regime low-rank `xKV`
-separation bounds, and deliberate negative controls.
+all 4 Gemma-4 + Llama-3.1-8B + Qwen2.5-7B capacity ratios, idealized single-query (q = 1)
+decode MAC blowups, Apple9/Apple10 ridge-point comparisons, iso-regime & factored cross-regime
+low-rank `xKV` reconstruction-FLOP separation bounds (omitting SVD build cost), and deliberate
+negative controls.
 """
 
 from __future__ import annotations
@@ -118,7 +119,7 @@ def check_models_and_rooflines() -> None:
         assert r_min >= gate_1p8
         layer_span = (exp_n_min - 1) * stride
 
-        # Exact apples-to-apples full SDPA MAC blowup: W_K(+W_V) / (Q·K^T + P·V) = kappa * H / (2 * G)
+        # Exact single-query (q=1) full SDPA MAC blowup: W_K(+W_V) / (Q·K^T + P·V) = kappa * H / (2 * G)
         blowup_full = expand_flops(L_ref, kappa, H, n_kv, d_head) / sdpa_flops(L_ref, n_q, d_head)
         blowup_gqa = Fraction(kappa * H, 2 * G)
         assert blowup_full == blowup_gqa == exp_full
@@ -175,7 +176,7 @@ def check_xkv_separation() -> None:
     assert xkv_finite_ratio(L, n, kappa, n_kv, d_head, r_fin) >= rho
     assert xkv_finite_ratio(L, n, kappa, n_kv, d_head, r_fin + 1) < rho
 
-    # Iso-regime single-pass compute ratio = r / H (intrinsic rank separation, no serving-regime switch)
+    # Iso-regime single-pass reconstruction GEMM ratio = r / H (intrinsic rank separation; omits SVD build cost)
     r_test = 256
     xkv_single_pass = xkv_reload_flops(L, n, kappa, n_kv, d_head, r_test)
     bellows_single_pass = Fraction(n) * expand_flops(L, kappa, H, n_kv, d_head)

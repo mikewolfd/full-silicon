@@ -2,8 +2,8 @@ import ExactPrelude.FinVec
 
 /-!
 # ExactPrelude.DiscreteSimplex
-Finite probability distributions on `Fin n`, expectation, variance, total variation,
-and exact `EAR` overlap in Pure-`Init` `Rat` (zero Mathlib).
+Finite probability distributions on `Fin n`, expectation, indicator event probabilities,
+`L₁`/total variation distance, and exact `EAR` overlap in Pure-`Init` `Rat` (zero Mathlib).
 -/
 
 namespace ExactPrelude
@@ -21,7 +21,7 @@ def expect {n : Nat} (p f : Fin n → Rat) : Rat :=
 def probEvent {n : Nat} (p : Fin n → Rat) (E : Fin n → Bool) : Rat :=
   sumFin (fun i => if E i then p i else 0)
 
-/-- Rational minimum and maximum. -/
+/-- Rational minimum and maximum (`rmax` is exported as a helper for downstream suites). -/
 def rmin (a b : Rat) : Rat := if a ≤ b then a else b
 def rmax (a b : Rat) : Rat := if a ≤ b then b else a
 
@@ -73,7 +73,7 @@ theorem probEvent_le_one {n : Nat} {p : Fin n → Rat} (hp : IsProbDist p) (E : 
   unfold probEvent
   exact sumFin_le_sumFin (fun i => by cases E i <;> simp [hp.nonneg i])
 
-/-- Finite-horizon expectation additivity. -/
+/-- Expectation additivity on `Fin n`. -/
 theorem expect_add {n : Nat} (p f g : Fin n → Rat) :
     expect p (fun i => f i + g i) = expect p f + expect p g := by
   unfold expect

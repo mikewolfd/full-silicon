@@ -119,7 +119,8 @@ def check_carrier_kv_identities() -> None:
         nope_bias = sum(qx * cx for qx, cx in zip(q_nope, c_nope))
         assert lhs == res_part + rope_bias + nope_bias
 
-    # Theorem 2: Exact Softmax Shift-Invariance Cancellation
+    # Theorem 2: Exact Positive-Scale Invariance of Rational Normalization
+    # (algebraic core of NoPE softmax logit-shift cancellation via external exp(z + Delta) = exp(Delta) * exp(z))
     w = [Fraction(3, 7), Fraction(11, 5), Fraction(1, 13), Fraction(19, 4)]
     a = Fraction(17, 6)
     z = sum(w)
@@ -213,7 +214,8 @@ def check_opus_convexity_barrier() -> None:
           "x vs exact theory " + fmt_dec(eq_6433) + "x; (6,3,3,3)=" + fmt_dec(emp_ratio_6333) +
           "x vs exact theory " + fmt_dec(eq_6333) + "x")
 
-    # Per-layer KL sensitivity inversion via exact formula:
+    # Per-layer KL sensitivity inversion via exact symmetric-NoPE MSE-proxy formula
+    # (treating empirical KL ratios as proportional to totalMSE4 is an external modeling bridge):
     # rho = ((25/441)*r + 499/49) / (r + 3)  ==>  r = (499/49 - 3*rho) / (rho - 25/441)
     qwen35_layers = [
         ("L3",   Fraction(15761, 1000000), Fraction(14330, 1000000), True),
@@ -289,7 +291,7 @@ def main() -> int:
     ast_audit_zero_float(Path(__file__))
     print("[PASS] AST zero-float & pure-stdlib audit passed.")
     check_carrier_kv_identities()
-    print("[PASS] Exact-Q CarrierKV partial-RoPE, softmax, 2-FMA phasor, V-epilogue & bias-variance identities passed.")
+    print("[PASS] Exact-Q CarrierKV partial-RoPE, positive-scale normalization, 2-FMA phasor, V-epilogue & bias-variance identities passed.")
     check_opus_convexity_barrier()
     check_negative_controls()
     print("ALL PACKAGE 3 (fs-xt2u) EXACT-Q REPLAY CHECKS PASSED.")

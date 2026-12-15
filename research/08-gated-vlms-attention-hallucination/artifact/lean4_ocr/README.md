@@ -21,11 +21,13 @@ Aligned **1-to-1** with Section 2 and Appendix A of `research/08-gated-vlms-atte
 | 11 | `scrc_pac_dkw_layer_cake_and_ratio` | Proposition 2.1(2b) exact $M$-slice layer-cake upper step quantization & uniform ratio bound of `SCRC-PAC-DKW` |
 | 12 | `oracle_selective_risk_impossibility` | Proposition 2.2 exact oracle selective-risk floor $\max(0, 1-(1-p_{\mathrm{err}})/\xi)$ & impossibility threshold |
 
-- **Honest Formalization Boundary:** All 12 algebraic, finite-sample exchangeable, and event-level reductions above are machine-checked directly in the Lean 4.36 kernel. Measure-theoretic i.i.d. concentration primitives (Massart–DKW uniform CDF tail bounds and Clopper–Pearson / Hoeffding–Chernoff KL conditional tail bounds) enter Lean theorems 9–11 (Proposition 2.1) as explicit event-probability hypotheses and are independently stress-tested in `artifact/test_wave2b_pipeline_cpu.py`.
+- **Honest Formalization Boundary:** All 12 algebraic, finite-sample exchangeable, and event-level reductions above are machine-checked directly in the Lean 4.36 kernel. Specifically, Theorem 2 (`split_crc_finite_sample_exchangeable_bound`) formalizes the exact deterministic leave-one-out bag average over `Fin (n + 1)` (the combinatorial core of exchangeability), Proposition 2.2 (`oracle_selective_risk_impossibility`) is over finite `Fin Ω`, and measure-theoretic i.i.d. concentration primitives (Massart–DKW uniform CDF tail bounds and Clopper–Pearson / Hoeffding–Chernoff KL conditional tail bounds) enter Lean theorems 9–11 (Proposition 2.1) as explicit finite-`Ω` event-probability hypotheses; numerical and exact-rational verification lives in `artifact/verify_stdlib.py --check` (AST-audited zero-float Tier-1 verifier) and `artifact/test_wave2b_pipeline_cpu.py`.
 
 ## 2. Companion T2B Track Suite (`Paper8T2BCompanionSpec.lean` / `Paper8T2BCompanionProofs.lean`, 9/9 theorems)
 
 Preserves the 9 companion T2B-track theorems (`le_cam_silent_recall_floor`, `emitted_token_blindness_auroc_ceiling`, `emitted_token_blindness_3point_attainment`, `emitted_token_blindness_mixture_ceiling`, `emitted_token_blindness_fpr_and_escalation_floor`, `single_head_softmax_tv_perturbation`, `async_ane_overlap_roofline`, `raw_multiset_deficit_antitone`, `catalan_dyck_subcritical_bound`) that lie outside Paper #8's published `main.tex`.
+
+- **Companion Scope Notes:** `async_ane_overlap_roofline` proves algebraic identities and inequalities directly on the `asyncANELatency` roofline formula (not a hardware execution model); `catalan_dyck_subcritical_bound` proves the scalar central-binomial upper bound (not the graph/tree cluster-counting bijection); `le_cam_silent_recall_floor` is named `_recall_floor` while stating the equivalent recall ceiling `E_Q[φ] ≤ min 1 (E_{P₀}[φ] + η)` (FPR floor).
 
 ## 3. Audit Status & Replay
 

@@ -198,8 +198,8 @@ def buggyVecEnd (W : ℕ) : ℕ :=
 def bugW125Img : ℕ → ℕ → Bool :=
   fun y x => decide (y = 1 ∧ (x = 123 ∨ x = 124))
 
-/-- Row-wise byte-packed `CC4` accumulator parametrized by `vecEnd` (matching
-    `cc4_despeckle_neon_exact` in `probe_gap_cpu_vimage_dual.mm:135-179`). Returns `(ink, hv, dg)`. -/
+/-- Row-wise byte-packed `CC4` accumulator parametrized by `vecEnd` (standalone formal model of
+    the `fs-z8il` `cc4_despeckle_neon_exact` algorithm; not yet promoted into `packages/fast-ocr/`). Returns `(ink, hv, dg)`. -/
 def packedCC4WithVecEnd (cln : ℕ → ℕ → Bool) (H W vecEnd : ℕ) : ℕ × ℕ × ℕ :=
   let rb := rowBytes W
   let lastByte := (W - 1) / 8

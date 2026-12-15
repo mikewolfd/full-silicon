@@ -2,13 +2,13 @@
   SparsityBPESpec.lean
   ====================
   Frozen challenge signatures for Wave 2 Open-Math Clusters 5 & 6
-  (ticket `fs-ohy7`, Suite 2: Universal `B > 8` Sparsity & BPE/MIPS Barriers):
-    - Target 6A: Universal `B > 8` dense activation sparsity bundle (6 theorems)
-    - Target 5B-alg: Exact BWT/`Ψ` run-count identity & Fibonacci BPE merge-rank
-      blowup — both all-`m` inductive `Ω(m)` theorem and kernel-verified exact
-      finite-family witnesses (5 theorems)
-    - Target 5C-alg: Batch-union screening collapse, convexity/exponential lower
-      bound, `B = 16` collapse & IVF floor, and Shannon RD ceiling (3 theorems)
+  (ticket `fs-ohy7`, Suite 2: Dense Sparsity Roofline & BPE/MIPS Barriers):
+    - Target 6A: Idealized zero-overhead dense sparsity roofline, Amdahl gates,
+      and topic-capacity bundle (6 theorems; empirical `U = 1` M4 Pro / M5 Max gates)
+    - Target 5B-alg: Exact symbol-bounded `r_Ψ = r_BWT` identity, all-`m` inductive
+      `2m + 2 ≤ r_Ψ(merge_aa(F_{2m})$)` bound, and 12 exact witnesses (5 theorems)
+    - Target 5C-alg: Independent batch-union collapse, convexity/exponential lower
+      bound, `B = 16` IVF floor, and `shannonIvfRhoSqMax` monotonicity (3 theorems)
 
   Matches `SparsityBPEProofs.lean` declaration-for-declaration up to `:=`.
 -/
@@ -17,7 +17,7 @@ import SparsityBPEDefs
 
 open scoped BigOperators
 
-/-! ### Group 1: Target 6A — Universal `B > 8` Dense Activation Sparsity Bundle -/
+/-! ### Group 1: Target 6A — Dense Activation Sparsity Roofline & Amdahl Bundle (`B > 0`) -/
 
 theorem thm_6a_amdahl_requirement (f_down s_down s_target : ℝ)
     (hf0 : 0 < f_down) (hf1 : f_down ≤ 1) (hs0 : 0 < s_down)
@@ -91,7 +91,7 @@ theorem thm_6a_pigeonhole_topic_capacity {I K : ℕ}
     p_bar ≤ ω + (1 - ω) / (K : ℝ) ∧
     (ω < p_bar → (K : ℝ) ≤ (1 - ω) / (p_bar - ω)) := by sorry
 
-/-! ### Group 2: Target 5B-alg — BWT / `Ψ` Run-Count Identity & Fibonacci BPE Blowup -/
+/-! ### Group 2: Target 5B-alg — Symbol-Bounded BWT / `Ψ` Run Identity & Fibonacci BPE Growth -/
 
 theorem thm_5b_sentinel_unique_suffix_array {n : ℕ} {α : Type*} [LinearOrder α]
     (S : Fin (n + 1) → α) (hsent : HasUniqueMinSentinel S) :

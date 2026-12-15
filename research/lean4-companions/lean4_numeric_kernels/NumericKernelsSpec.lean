@@ -9,7 +9,7 @@
       freeze/escape (`R13` repaired: $e > e_{\min}$, min-normal witness, subnormal freeze) +
       BF16/FP16 instantiations, `Hist11Exact` `BitVec 32` order isomorphism, `MaxAbsRMSNorm` +
       exact $2^{-k}$ zero-rounding shift (`P7B(2)`) + FP16 `2048` freeze, SWAR `(2a)/(2b)` split
-      + sharp 3-op vs. 2-op `FP4 E2M1`, ANE `FP16` $2^{-14}$ FTZ floor, `MXFP4` `UE8M0` overflow
+      + sharp 3-op vs. 2-op `FP4 E2M1` (`Circuit2OpImm4`: 7-op ALU, `Fin 16` imm), ANE `FP16` $2^{-14}$ FTZ floor, `MXFP4` `UE8M0` overflow
       (`e ≥ 143` / `e ≥ 241`), Magic Bit-OR Q4 unpack (`0x6400 | n - 1032`), and MSL `Inf * 0`
       vs. `if (gv)` guard + `maxNum` NaN-swallowing law.
     - Group 3 (`U8.3` + Promoted `S0` SWA, 5 theorems): Concrete bounded undo-stack DFA

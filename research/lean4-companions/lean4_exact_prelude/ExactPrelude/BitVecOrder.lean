@@ -2,14 +2,14 @@ import ExactPrelude.RatCore
 
 /-!
 # ExactPrelude.BitVecOrder
-Exact IEEE-754 ties-to-even integer rounding (`qRoundEven`, matching `LeakyEFProofs.lean` &
-Metal `precise::rint`), and IEEE-754 sign-magnitude `BitVec 32` order-isomorphism primitives
-(100% Pure-`Init`, zero Mathlib, zero `bv_decide`).
+Exact ties-to-even integer rounding on `Rat` (`qRoundEven`) and the Herf (2001) `BitVec 32`
+sign-magnitude bit-flip bijection (`float32ToOrderedUInt` / `orderedUIntToFloat32`; bijectivity
+only here — IEEE-754 ordering, monotonicity, and `-0`/NaN semantics live downstream; Pure-`Init`).
 -/
 
 namespace ExactPrelude
 
-/-- Exact IEEE-754 round-to-nearest-even (`precise::rint`) on `Rat`, returning `Int`. -/
+/-- Exact ties-to-even rounding on `Rat` (rational model of round-to-nearest-even), returning `Int`. -/
 def qRoundEven (x : Rat) : Int :=
   let k : Int := x.floor
   let frac : Rat := x - (k : Rat)
@@ -87,12 +87,12 @@ theorem qRoundEven_half : qRoundEven ((1 : Rat) / 2) = 0 :=
 theorem qRoundEven_neg_half : qRoundEven (-((1 : Rat) / 2)) = 0 :=
   qRoundEven_eq_zero_of_rabs_le_half (by unfold rabs; grind)
 
-/-- IEEE-754 float32 bit-flip mapping (Herf 2001 / `Hist11Exact`): maps IEEE-754 sign-magnitude
-    `BitVec 32` to monotone unsigned `BitVec 32`. -/
+/-- Herf (2001) `BitVec 32` sign-magnitude bit-flip encoding (`Hist11Exact`); this prelude proves
+    only the two-sided bijection (IEEE-754 ordering, monotonicity, and `-0`/NaN semantics live downstream). -/
 def float32ToOrderedUInt (b : BitVec 32) : BitVec 32 :=
   if b.msb then ~~~b else b ^^^ (0x80000000#32)
 
-/-- Exact inverse of `float32ToOrderedUInt`. -/
+/-- Exact two-sided inverse of `float32ToOrderedUInt` on `BitVec 32`. -/
 def orderedUIntToFloat32 (u : BitVec 32) : BitVec 32 :=
   if u.msb then u ^^^ (0x80000000#32) else ~~~u
 

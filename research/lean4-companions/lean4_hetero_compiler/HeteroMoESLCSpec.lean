@@ -108,9 +108,9 @@ theorem moe_multi_domain_mixed_batch_dilution
            SLC-spill crossover `B_star ≥ 1` such that `∀ B ≤ B_star, W(B) ≤ C_SLC` and
            `∀ B > B_star, C_SLC < W(B)`;
       (iii) **Chip-Stratified `16 MiB` (M5) vs. `24 MiB` (M4 Pro) Separation (`Qwen4-35B`
-            `w_E = 884,736 B`):** `8` active experts (`B = 1`) fit strictly inside `16 MiB` SLC
-            (`7.08 MB < 16 MiB`), whereas `20` active experts strictly spill `16 MiB` M5 SLC
-            while remaining strictly resident inside `24 MiB` M4 Pro SLC. -/
+            single-layer expert-only `W_trunk = 0`, `w_E = 884,736 B = 0.84375 MiB`, `B = 1`, `π ≡ 1`):**
+            `8` active experts fit strictly inside `16 MiB` SLC (`6.75 MiB < 16 MiB`), whereas `20`
+            active experts (`16.875 MiB`) strictly spill `16 MiB` M5 SLC while fitting inside `24 MiB` M4 Pro SLC. -/
 theorem moe_slc_spill_monotonicity_and_crossover
     {E : ℕ} (W_trunk w_E C_SLC : ℝ)
     (pi : Fin E → ℝ)

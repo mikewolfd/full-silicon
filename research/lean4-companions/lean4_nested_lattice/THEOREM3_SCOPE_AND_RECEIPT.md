@@ -1,15 +1,18 @@
 # Theorem #3 — Formal Scope Boundaries, Canonical Artifacts, and Repaired Stage-0 Receipt
 
 ## Canonical Artifacts (Audited)
-1. **Lean 4.36.0 Formal Proof (pure `Init`, zero Mathlib, zero `sorry`, zero `native_decide`, zero custom axioms):**
+1. **Lean 4.36.0 Formal Proof (pure `Init`, zero Mathlib, zero `sorry`, zero `native_decide`, zero custom axioms; single-module layout with no separate frozen `*Spec.lean` file):**
    - `research/lean4-companions/lean4_nested_lattice/NestedLatticeProofs.lean`
-2. **Repaired Stage-0 Empirical Harness & JSON Receipt (strict zero-OOB, exact cardinality assertions `<= 2^{d*R}`, Newton-converged Lloyd–Max `< 1e-10`, exact basis-coordinate `A_2` Pareto deduplication, paired CRN Pareto, matched global scale):**
-   - `stage0_v2_complete.py` (archived in original Stage-0 run; receipt preserved below)
+2. **Deterministic Replay Verifier & Vacuity/Satisfiability Probes (pure Python stdlib + local Lean 4.36.0):**
+   - `research/lean4-companions/lean4_nested_lattice/verify_theorem3_stdlib.py` (runs static hygiene, Lean compile, exhaustive `#print axioms`, `blind_audit/run_vacuity_v2.py` opaque-conclusion & hypothesis-satisfiability probes in a temp dir, and float-tolerance `>= -1e-6` receipt checks on the `finite_rate` block of `stage0_v2_results.json`; pure stdlib, not zero-float)
+   - `research/lean4-companions/lean4_nested_lattice/blind_audit/run_vacuity_v2.py`
+3. **Repaired Stage-0 Empirical Harness & JSON Receipt (strict zero-OOB, exact cardinality assertions `<= 2^{d*R}`, Newton-converged Lloyd–Max `< 1e-10`, exact basis-coordinate `A_2` Pareto deduplication, paired CRN Pareto, matched global scale):**
+   - `research/lean4-companions/lean4_nested_lattice/stage0_v2_complete.py`
    - `research/lean4-companions/lean4_nested_lattice/stage0_v2_results.json`
-3. **Exact Fraction & Strict Spill Verification Helper:**
+4. **Exact Fraction & Strict Spill Verification Helper:**
    - `research/lean4-companions/lean4_nested_lattice/check_var_bounds_and_z8.py`
 
-*(Note: `stage0_nested_lattices.py` and `stage0_results.json` are superseded legacy exploratory v1 drafts kept only for provenance; do NOT cite finite-rate numbers from `stage0_results.json`. All canonical granular and finite-rate empirical numbers come exclusively from `stage0_v2_complete.py` / `stage0_v2_results.json`.)*
+*(Note: `stage0_nested_lattices.py` and `stage0_results.json` were superseded legacy exploratory v1 drafts kept outside this promoted suite directory; do NOT cite finite-rate numbers from `stage0_results.json`. All canonical granular and finite-rate empirical numbers come exclusively from `stage0_v2_complete.py` / `stage0_v2_results.json`.)*
 
 ---
 
@@ -38,5 +41,5 @@
 - `phi4_D4_sharp_excess_mse` (`>= 71/52`, `+1.3526 dB`), `phi8_E8_sharp_excess_mse` (`>= 2549/1858`, `+1.3732 dB`, SHARP!), and `phi8_E8_excess_mse` (`>= 9791/7432`) combine our pure-Lean sharp discrete variance theorems with exact rational arithmetic under the classical high-rate uniform Fine-First parallel-axis identity $\mathbb{E}_{U \sim \mathrm{Unif}(S_0)}[\|U - \bar{C}\|^2] = \mathrm{Var}(C) + \sigma_{\mathrm{vor}}^2(\Lambda)$.
 
 ### C. Explicitly Outside Lean Formalization Scope
-- Irrational shifts $s \in \mathbb{R}^d \setminus \mathbb{Q}^d$, irrational scaling factors $\alpha \in \mathbb{R}_{>1} \setminus \mathbb{Q}$ (beyond $\sqrt{2}$-similarities), non-$\sqrt{2}$ orthogonal similarities (e.g. $\sqrt{3}$-similarities), non-lattice-aligned tilings of $\alpha V(D_4)$ / $\alpha V(E_8)$, and $A_2 / BW_{32} / L_5$ (verified algebraically/empirically in Python, not in Lean).
+- Irrational shifts $s \in \mathbb{R}^d \setminus \mathbb{Q}^d$, irrational scaling factors $\alpha \in \mathbb{R}_{>1} \setminus \mathbb{Q}$ (beyond $\sqrt{2}$-similarities), non-$\sqrt{2}$ orthogonal similarities (e.g. $\sqrt{3}$-similarities), non-lattice-aligned tilings of $\alpha V(D_4)$ / $\alpha V(E_8)$, and $A_2 / BW_{32} / L_5$ (empirically evaluated via Monte Carlo / finite-rate Python scripts in `stage0_v2_complete.py`, neither formalized in `NestedLatticeProofs.lean` nor checked by `verify_theorem3_stdlib.py`; the $L_5$ 31/31 similarity belongs to sibling `fs-iu9u` deliverables outside this Lean suite).
 - Non-lattice fine reconstruction (e.g. shrunk-coset residual decoding $q_c + \beta(r - \bar{r})$ cuts granular Coarse-First excess by `41%–47%`, explicitly reported as `cf_nonlattice_shrunk` in `stage0_v2_results.json`), companded/dithered/entropy-coded schemes, and non-nested residual VQ sit outside the pure-lattice deterministic nested-Voronoi barrier.

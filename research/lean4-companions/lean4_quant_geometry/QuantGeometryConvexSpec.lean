@@ -2,7 +2,7 @@ import QuantGeometryConvexDefs
 
 /-!
 # QuantGeometryConvexSpec
-Frozen Mathlib Convex / Transcendental specifications for Wave-3 Core-2 (`Paper #9 Core`):
+Frozen Mathlib Convex / Transcendental specifications for Quantization Geometry (`quant_geometry`; `U1.2(3)` backs Paper #10 Thm. 2):
   - `U1.2(3)`: `thm_u1_2_uniform_half_bit_vs_two_tier_crossover`
   - `U2.3(3)`: `thm_u2_3_router_alignment_rpow`
   - `U2.3(4)`: `thm_u2_3_shape_free_convex_pullback`,

@@ -237,7 +237,7 @@ For any finite probability distribution `(w, x)` with zero mean `∑ w_i x_i = 0
 (1) `cantelliBound σ² Δ = 1 / (1 + marginSnrSq σ² Δ)`,
 (2) `σ_r² < σ_0² ↔ cantelliBound σ_r² Δ < cantelliBound σ_0² Δ` (strict monotonicity of the
     Cantelli upper bound; note actual tail probabilities `P(X ≥ Δ)` need not be monotone in `σ²`),
-(3) tail probability of margin reversal `x_i ≥ Δ` is strictly bounded by `σ² / (σ² + Δ²)`. -/
+(3) tail probability of margin reversal `x_i ≥ Δ` is bounded above (`≤`) by `σ² / (σ² + Δ²)` (equality attained on the symmetric 2-point law). -/
 theorem cantelli_margin_survival_monotone
     {n : Nat} (w x : Fin n → Rat) (sigSq sigSq0 delta : Rat)
     (hSig : 0 < sigSq) (hSig0 : 0 < sigSq0) (hDelta : 0 < delta)

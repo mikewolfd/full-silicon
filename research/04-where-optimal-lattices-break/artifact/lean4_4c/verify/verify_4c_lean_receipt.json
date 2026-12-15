@@ -187,22 +187,27 @@
     "deep_count": 23,
     "shallow_count": 284,
     "uncounted21_count": 21,
+    "checked_orbits_21": 21,
+    "total_vol_sum_exact": "74613",
+    "share_21_exact": "719/162792",
+    "source_audit21_receipt": "../thm_4c/audit_21_orbits_receipt.json",
     "exact_match_audit21": true
   },
-  "stripped_files": [
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CCensusData.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CWitnessData.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CDefs.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CSpec.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CProofs.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GolayLeech.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupI.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupII.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupIII.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupIV.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupV.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_Co0.stripped.lean",
-    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_Closure.stripped.lean"
+  "stripped_modules": [
+    "Leech4CCensusData",
+    "Leech4CWitnessData",
+    "Leech4CDefs",
+    "Leech4CSpec",
+    "Leech4CProofs",
+    "Leech4C_GolayLeech",
+    "Leech4C_GroupI",
+    "Leech4C_GroupII",
+    "Leech4C_GroupIII",
+    "Leech4C_GroupIV",
+    "Leech4C_GroupV",
+    "Leech4C_Co0",
+    "Leech4C_Closure"
   ],
+  "stripped_files_note": "Transient comment-stripped files written to verify/stripped/ during Layer D audit are not committed to git; regenerate via verify/verify_4c_lean.py or audit_lean_proof.py --strip-comments.",
   "final_swap_mib": 24157.19
 }

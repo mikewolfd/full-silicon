@@ -2,7 +2,7 @@ import QuantGeometryCoreDefs
 
 /-!
 # QuantGeometryCoreSpec
-Frozen Pure-`Init` challenge specifications (ZERO Mathlib) for Wave-3 Core-2 (`Paper #9 Core`):
+Frozen Pure-`Init` challenge specifications (ZERO Mathlib) for Quantization Geometry (`quant_geometry`; `U1.2(1,2)` backs Paper #10 Thm. 2):
   1. `U1.2(1,2)`: `thm_u1_2_bw16_finite_box_and_truncation`,
      `thm_u1_2_l5_mod8_and_shell_count`, `thm_u1_2_phi_d8_quotient_single_flip`
   2. `U2.1`: `thm_u2_1_three_scale_trichotomy`,

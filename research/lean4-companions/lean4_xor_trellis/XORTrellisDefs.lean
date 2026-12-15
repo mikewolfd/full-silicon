@@ -6,12 +6,12 @@ Shared Pure-`Init` definitions for the Flagship `XOR-Trellis` Lean 4.36.0 formal
 (`fs-nf8i`):
   1. Finite-block causal & cyclic rate-1/1 linear convolutional filters over `F_2^N`
      (modeling decoupled MSB plane `b2` in `xort3_g128` `ub2_L12`).
-  2. Live production `xort_g128` (`L ∈ {12, 14, 16}`) and `xort3_g128` (`L_c01 = 12`)
-     bit-sliced parity masks, coset/palette occupancy counters, and wire-rate formulas.
-  3. Apple Silicon `M = 1` exact rational lane-cycle roofline model (`XOR-Trellis` vs.
-     `CPTC-63` `simd_shuffle` / `2×16b IMUL` integer pipes).
-  4. Two-level `FP16 Row Super-Scale + UFP8_E4M4 Block Scale` overhead & normal-binade
-     relative precision comparison vs. `E8M0`.
+  2. Live production `xort3_g128` `ub2_L12` (`L_c01 = 12`) coset (`xort3CosetIdx16`) and
+     `PAL32_SP` palette (`xort3PalIdx32`) maps plus transition occupancy counters.
+  3. Exact rational lane-cycle roofline definitions (`dramReqWeightRate`, `aluWeightRate`,
+     `ellMax`, `aluBandwidth`, `effBandwidth`, `pipeBandwidth`).
+  4. Two-level scale overhead formulas (`scaleOverhead1`, `scaleOverhead2`) and the
+     single-binade `ufp8Grid` (`1 + m/16`) abstraction.
 
 100% Pure-`Init` (`Init.Data.Rat` only — ZERO Mathlib, ZERO `sorry`, ZERO `partial def`).
 -/
@@ -104,7 +104,7 @@ def cyclicStride3Sum (q : Nat) (y : Fin (3 * q + 2) → Bool) (t : Fin (3 * q + 
 def cyclicInv3q2 (q : Nat) (y : Fin (3 * q + 2) → Bool) (t : Fin (3 * q + 2)) : Bool :=
   xorFin y ^^ cyclicStride3Sum q y t
 
-/-! ## Section 3: Live `xort_g128` & `xort3_g128` Masks, Occupancy & Packing -/
+/-! ## Section 3: Live `xort3_g128` `ub2_L12` Coset & Palette Occupancy Definitions -/
 
 /-- Live `xort3_g128` `ub2_L12` (`L_c01 = 12`, `4,096` transitions) 4-bit coset index `(P << 2) | Bp01`
     matching `packages/fast-shared/src/fast_shared/xort3_metal.py:125-136`. -/
@@ -171,7 +171,7 @@ def scaleOverhead1 (b_blk g : Rat) : Rat :=
 def scaleOverhead2 (b_sup b_sub g K : Rat) : Rat :=
   b_sup / K + b_sub / g
 
-/-- Uniform 16-step `UFP8_E4M4` grid value in the normal binade `[1, 2)`: `1 + m/16`. -/
+/-- Uniform 1/16-step `UFP8_E4M4` normal-binade grid value `1 + m/16` (`m ∈ 0..16` spans `[1, 2]`). -/
 def ufp8Grid (m : Nat) : Rat :=
   ((16 + m : Nat) : Rat) / 16
 

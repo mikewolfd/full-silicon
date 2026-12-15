@@ -1,18 +1,18 @@
 /-!
 # ExactPrelude.TransitionBisim
-Generic Pure-`Init` deterministic transition-system & reversible undo-stack bisimulation
-plus `Int`-safe invariant induction harness (zero Mathlib).
+Pure-`Init` reversible undo-stack rollback (`ReversibleMatcher`, `rollbackN_applyTokens`) and
+polymorphic `List.foldl` invariant induction (zero Mathlib; bisimulation relations live downstream).
 -/
 
 namespace ExactPrelude
 
-/-- Abstract deterministic matcher supporting push, undo-stack rollback, and pure peek. -/
+/-- Deterministic push/pop/peek matcher interface (`init`/`peek` are exported for downstream suites). -/
 structure ReversibleMatcher (State Tok Obs : Type) where
   init : State
   push : State → Tok → State
   pop : State → Option State
   peek : State → Obs
-  /-- Axiom A1: `pop` is a strict left-inverse of `push`. -/
+  /-- Field law: `pop` is a left-inverse of `push` for all `s : State` (bundle reachability in `State` if needed). -/
   pop_push : ∀ s t, pop (push s t) = some s
 
 /-- Apply a token list sequentially. -/
@@ -63,7 +63,7 @@ theorem rollbackN_applyTokens {State Tok Obs : Type}
         simp [rollbackN, M.pop_push]
       simpa [applyTokens, List.length] using hadd ts.length 1 (applyTokens M (M.push s t) ts) (M.push s t) s ih hstep
 
-/-- Generic `Int`-safe discrete transition invariant induction harness (avoids `Nat.sub` underflow). -/
+/-- Polymorphic `List.foldl` invariant induction over arbitrary state/action types `S Act : Type`. -/
 theorem invariant_induction {S Act : Type} (Inv : S → Prop) (step : S → Act → S)
     (hstep : ∀ s a, Inv s → Inv (step s a)) :
     ∀ (tr : List Act) (s : S), Inv s → Inv (tr.foldl step s)

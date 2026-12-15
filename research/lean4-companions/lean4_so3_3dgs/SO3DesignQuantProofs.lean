@@ -1,3 +1,5 @@
+import SO3DesignQuantDefs
+
 /-
   SO3DesignQuantProofs.lean
   ===================
@@ -9,6 +11,8 @@
   ZERO external dependencies (pure Lean 4.36 `Init` + built-in `Lean.Grind`),
   ZERO `sorry`, ZERO `admit`, ZERO `native_decide`, ZERO custom axioms.
   Axioms strictly within `[propext, Classical.choice, Quot.sound]`.
+  Shared definitions live in `SO3DesignQuantDefs.lean` and are imported by both
+  `SO3DesignQuantSpec.lean` and this proof module.
 
   Formalization Scope Card (Exact Boundary Between Machine-Checked Lean and External Steps):
   1. PROVED IN LEAN 4 (this file):
@@ -38,9 +42,10 @@
        `ycocg_not_orthogonal`), and the Finite-Rate Even-`M` Central-Symmetry Impossibility Theorem
        (`even_cardinality_centrally_symmetric_with_zero_impossible`).
      - Concrete `Rat` non-vacuity instantiation (`rat_nonvacuity_witness`).
-  2. VERIFIED EXTERNALLY (Exact Rational Python/SymPy — NOT proved in Lean):
-     - Exact Voronoi simplex integrations producing the rational literals (`929/12960`, etc.) in
-       `phase1_falsify.py` and `blind_review/audit_exact_math.py`.
+  2. VERIFIED EXTERNALLY (Exact Rational Python — NOT proved in Lean):
+     - Exact Voronoi simplex integrations producing the rational literals (`929/12960`, `110567/8553600`,
+       `15018865/4483454976`, `251/26880`, `173/20160`) are replayed in pure-stdlib exact `Q` by
+       `verify_so3_exact_q.py` (affine Weyl alcove for `E_8`, 24-cell fundamental simplex for `D_4`).
      - Measure-theoretic bridge: defining `V(Lambda)` and Lebesgue expectation `T_{2m} = E_{V(Lambda)}[e^{⊗2m}]`,
        inheritance of `Aut(Lambda)` invariance by `T_{2m}`, and high-rate subtractive-dither block independence.
      - Monte Carlo / representation-theoretic values for `BW_16`, `BW_32`, `L_5`, and `Lambda_24` (Paper #5).
@@ -51,11 +56,6 @@ open Lean.Grind
 namespace SO3DesignQuant
 
 /-! ### Part 1: Finite Sums over `Fin d` and Ordered-Field Lemmas -/
-
-/-- Exact finite sum `∑_{i : Fin d} f i` in any additive monoid (pure `Init`). -/
-def finSum {α : Type} [Add α] [OfNat α 0] : {d : Nat} → (Fin d → α) → α
-  | 0, _ => 0
-  | d + 1, f => finSum (fun i : Fin d => f i.castSucc) + f ⟨d, Nat.lt_succ_self d⟩
 
 section FieldAlgebra
 variable {K : Type} [Field K]
@@ -96,10 +96,6 @@ theorem finSum_congr {d : Nat} {f g : Fin d → K} (h : ∀ i, f i = g i) :
   | succ d ih =>
     simp only [finSum]
     rw [ih (fun i => h i.castSucc), h ⟨d, Nat.lt_succ_self d⟩]
-
-/-- Natural-number cast into any `Lean.Grind.Field K`. -/
-def natK {K : Type} [Field K] (n : Nat) : K :=
-  @NatCast.natCast K Semiring.natCast n
 
 theorem natK_zero {K : Type} [Field K] : natK (K := K) 0 = 0 := by
   unfold natK; exact (Semiring.ofNat_eq_natCast 0).symm
@@ -178,11 +174,6 @@ theorem finSum_swap {d1 d2 : Nat} (M : Fin d1 → Fin d2 → K) :
   | succ d1 ih =>
     simp only [finSum]
     rw [finSum_add, ih (fun i j => M i.castSucc j)]
-
-/-- Norm-squared, 4th-power sum, and 6th-power sum of a vector `u : Fin d → K`. -/
-def normSq {d : Nat} (u : Fin d → K) : K := finSum (fun i => (u i) ^ 2)
-def sumPow4 {d : Nat} (u : Fin d → K) : K := finSum (fun i => (u i) ^ 4)
-def sumPow6 {d : Nat} (u : Fin d → K) : K := finSum (fun i => (u i) ^ 6)
 
 /-- Ordered-pair double sum `∑_{i,j} f i j`. -/
 def finSum2 {d : Nat} (f : Fin d → Fin d → K) : K :=
@@ -364,67 +355,6 @@ end OrderedFieldLemmas
 section DesignTheory
 variable {K : Type} [Field K]
 
-/-- Directional 2nd, 4th, and 6th moment forms associated to symmetric tensors `T2`, `T4`, `T6`. -/
-def moment2 {d : Nat} (T : Fin d → Fin d → K) (u : Fin d → K) : K :=
-  finSum (fun i => finSum (fun j => T i j * u i * u j))
-
-def moment4 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → K) (u : Fin d → K) : K :=
-  finSum (fun i => finSum (fun j => finSum (fun k => finSum (fun l =>
-    T i j k l * u i * u j * u k * u l))))
-
-def moment6 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → Fin d → Fin d → K) (u : Fin d → K) : K :=
-  finSum (fun i1 => finSum (fun i2 => finSum (fun i3 =>
-    finSum (fun i4 => finSum (fun i5 => finSum (fun i6 =>
-      T i1 i2 i3 i4 i5 i6 * u i1 * u i2 * u i3 * u i4 * u i5 * u i6))))))
-
-/-- Total symmetry predicates for 2-, 4-, and 6-tensors. -/
-def Sym2 {d : Nat} (T : Fin d → Fin d → K) : Prop :=
-  ∀ i j, T i j = T j i
-
-def Sym4 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → K) : Prop :=
-  (∀ i j k l, T i j k l = T j i k l) ∧
-  (∀ i j k l, T i j k l = T i k j l) ∧
-  (∀ i j k l, T i j k l = T i j l k)
-
-def Sym6 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → Fin d → Fin d → K) : Prop :=
-  (∀ a b c e f g, T a b c e f g = T b a c e f g) ∧
-  (∀ a b c e f g, T a b c e f g = T a c b e f g) ∧
-  (∀ a b c e f g, T a b c e f g = T a b e c f g) ∧
-  (∀ a b c e f g, T a b c e f g = T a b c f e g) ∧
-  (∀ a b c e f g, T a b c e f g = T a b c e g f)
-
-/-- Even-multiplicity support conditions. -/
-def EvenMult2 {d : Nat} (T : Fin d → Fin d → K) : Prop :=
-  ∀ i j, i ≠ j → T i j = 0
-
-def EvenMult4 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → K) : Prop :=
-  ∀ i j k l,
-    (¬ ((i = j ∧ k = l) ∨ (i = k ∧ j = l) ∨ (i = l ∧ j = k))) → T i j k l = 0
-
-def hasOddMult6 {d : Nat} (i1 i2 i3 i4 i5 i6 : Fin d) : Prop :=
-  ∃ a : Fin d,
-    ((if i1 = a then 1 else 0) + (if i2 = a then 1 else 0) + (if i3 = a then 1 else 0) +
-     (if i4 = a then 1 else 0) + (if i5 = a then 1 else 0) + (if i6 = a then 1 else 0)) % 2 = 1
-
-def EvenMult6 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → Fin d → Fin d → K) : Prop :=
-  ∀ i1 i2 i3 i4 i5 i6, hasOddMult6 i1 i2 i3 i4 i5 i6 → T i1 i2 i3 i4 i5 i6 = 0
-
-/-- 1-, 2-, and 3-transitive coordinate invariance on even-multiplicity index patterns. -/
-def Trans1On2 {d : Nat} (T : Fin d → Fin d → K) : Prop :=
-  ∀ i j, T i i = T j j
-
-def Trans2On4 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → K) : Prop :=
-  (∀ i j, T i i i i = T j j j j) ∧
-  (∀ i j i' j', i ≠ j → i' ≠ j' → T i i j j = T i' i' j' j')
-
-def Trans3On6 {d : Nat} (T : Fin d → Fin d → Fin d → Fin d → Fin d → Fin d → K) : Prop :=
-  (∀ i j, T i i i i i i = T j j j j j j) ∧
-  (∀ i j i' j', i ≠ j → i' ≠ j' → T i i i i j j = T i' i' i' i' j' j') ∧
-  (∀ i j k i' j' k', i ≠ j → i ≠ k → j ≠ k → i' ≠ j' → i' ≠ k' → j' ≠ k' →
-    T i i j j k k = T i' i' j' j' k' k')
-
-def signVal (b : Bool) : K := if b then (-1 : K) else 1
-
 theorem signVal_mul_neg [IsCharP K 0] {a : K} (h : (-1 : K) * a = a) : a = 0 :=
   eq_zero_of_mul_nat_eq_zero 2 (by omega) (by grind)
 
@@ -433,7 +363,7 @@ theorem signVal_xor (b1 b2 : Bool) :
   cases b1 <;> cases b2 <;> simp [signVal] <;> grind
 
 /-- Step 2 Reduction (Degree 2): EvenMult2 + Trans1On2 => `moment2 T u = c * normSq u`. -/
-theorem moment2_of_even_trans {d : Nat} (hd : 0 < d) (T : Fin d → Fin d → K)
+theorem moment2_of_even_trans {K : Type} [Field K] {d : Nat} (hd : 0 < d) (T : Fin d → Fin d → K)
     (he : EvenMult2 T) (ht : Trans1On2 T) (u : Fin d → K) :
     moment2 T u = T ⟨0, hd⟩ ⟨0, hd⟩ * normSq u := by
   unfold moment2 normSq
@@ -450,7 +380,7 @@ theorem moment2_of_even_trans {d : Nat} (hd : 0 < d) (T : Fin d → Fin d → K)
   grind
 
 /-- Step 2 Reduction (Degree 4): Sym4 + EvenMult4 + Trans2On4 => `moment4 T u = 3*B*normSq^2 + (A - 3*B)*sumPow4`. -/
-theorem moment4_of_even_trans {d : Nat} (hd : 1 < d)
+theorem moment4_of_even_trans {K : Type} [Field K] {d : Nat} (hd : 1 < d)
     (T : Fin d → Fin d → Fin d → Fin d → K)
     (hs : Sym4 T) (he : EvenMult4 T) (ht : Trans2On4 T) (u : Fin d → K) :
     let i0 : Fin d := ⟨0, by omega⟩
@@ -1101,7 +1031,7 @@ private theorem moment6_p42 {d : Nat} (u : Fin d → K) :
 
 /-- Step 2 Reduction (Degree 6): Sym6 + EvenMult6 + Trans3On6 =>
     `moment6 T u = 15*C*(normSq u)^3 + (15*B - 45*C)*(normSq u)*(sumPow4 u) + (A - 15*B + 30*C)*(sumPow6 u)`. -/
-theorem moment6_of_even_trans {d : Nat} (hd : 2 < d)
+theorem moment6_of_even_trans {K : Type} [Field K] {d : Nat} (hd : 2 < d)
     (T : Fin d → Fin d → Fin d → Fin d → Fin d → Fin d → K)
     (hs : Sym6 T) (he : EvenMult6 T) (ht : Trans3On6 T) (u : Fin d → K) :
     let i0 : Fin d := ⟨0, by omega⟩
@@ -1223,26 +1153,9 @@ end DesignTheory
 section ConcreteLattices
 variable {K : Type} [Field K] [IsCharP K 0]
 
-/-- Explicit Hadamard automorphism `H_4 / 2 ∈ Aut(D_4) = W(F_4)`. -/
-def H4 (u : Fin 4 → K) : Fin 4 → K
-  | ⟨0, _⟩ => (u 0 + u 1 + u 2 + u 3) / 2
-  | ⟨1, _⟩ => (u 0 - u 1 + u 2 - u 3) / 2
-  | ⟨2, _⟩ => (u 0 + u 1 - u 2 - u 3) / 2
-  | ⟨3, _⟩ => (u 0 - u 1 - u 2 + u 3) / 2
-
-theorem H4_orth (u : Fin 4 → K) : normSq (H4 u) = normSq u := by
+theorem H4_orth {K : Type} [Field K] [IsCharP K 0] (u : Fin 4 → K) :
+    normSq (H4 u) = normSq u := by
   unfold normSq; rw [finSum_4, finSum_4]; dsimp only [H4]; grind
-
-/-- Exact integer membership predicate for `2*D_4`: all coordinates even and sum ≡ 0 (mod 4). -/
-def In2D4 (w : Fin 4 → Int) : Prop :=
-  (∀ i : Fin 4, w i % 2 = 0) ∧ (w 0 + w 1 + w 2 + w 3) % 4 = 0
-
-/-- Exact integer action of `H_4 / 2` on `2*D_4`. -/
-def H4Int (w : Fin 4 → Int) : Fin 4 → Int
-  | ⟨0, _⟩ => (w 0 + w 1 + w 2 + w 3) / 2
-  | ⟨1, _⟩ => (w 0 - w 1 + w 2 - w 3) / 2
-  | ⟨2, _⟩ => (w 0 + w 1 - w 2 - w 3) / 2
-  | ⟨3, _⟩ => (w 0 - w 1 - w 2 + w 3) / 2
 
 theorem H4Int_preserves_D4 (w : Fin 4 → Int) (hw : In2D4 w) : In2D4 (H4Int w) := by
   rcases hw with ⟨he, hsum⟩
@@ -1298,35 +1211,9 @@ theorem swap_preserves_D4 (a b : Fin 4) (w : Fin 4 → Int) (hw : In2D4 w) :
     | 3, _, 2, _ => simp; omega
     | 3, _, 3, _ => simp; omega
 
-/-- Explicit block-Hadamard automorphism `Q_{E8} = diag(H_4/2, H_4/2) ∈ W(E_8)`. -/
-def QE8 (u : Fin 8 → K) : Fin 8 → K
-  | ⟨0, _⟩ => (u 0 + u 1 + u 2 + u 3) / 2
-  | ⟨1, _⟩ => (u 0 - u 1 + u 2 - u 3) / 2
-  | ⟨2, _⟩ => (u 0 + u 1 - u 2 - u 3) / 2
-  | ⟨3, _⟩ => (u 0 - u 1 - u 2 + u 3) / 2
-  | ⟨4, _⟩ => (u 4 + u 5 + u 6 + u 7) / 2
-  | ⟨5, _⟩ => (u 4 - u 5 + u 6 - u 7) / 2
-  | ⟨6, _⟩ => (u 4 + u 5 - u 6 - u 7) / 2
-  | ⟨7, _⟩ => (u 4 - u 5 - u 6 + u 7) / 2
-
-theorem QE8_orth (u : Fin 8 → K) : normSq (QE8 u) = normSq u := by
+theorem QE8_orth {K : Type} [Field K] [IsCharP K 0] (u : Fin 8 → K) :
+    normSq (QE8 u) = normSq u := by
   unfold normSq; rw [finSum_8, finSum_8]; dsimp only [QE8]; grind
-
-/-- Exact membership predicate for `2*E_8`: all coords share parity mod 2 and sum ≡ 0 (mod 4). -/
-def In2E8 (w : Fin 8 → Int) : Prop :=
-  (∀ i : Fin 8, w i % 2 = w 0 % 2) ∧
-  (w 0 + w 1 + w 2 + w 3 + w 4 + w 5 + w 6 + w 7) % 4 = 0
-
-/-- Exact integer action of `Q_{E8}` on `2*E_8`. -/
-def QE8Int (w : Fin 8 → Int) : Fin 8 → Int
-  | ⟨0, _⟩ => (w 0 + w 1 + w 2 + w 3) / 2
-  | ⟨1, _⟩ => (w 0 - w 1 + w 2 - w 3) / 2
-  | ⟨2, _⟩ => (w 0 + w 1 - w 2 - w 3) / 2
-  | ⟨3, _⟩ => (w 0 - w 1 - w 2 + w 3) / 2
-  | ⟨4, _⟩ => (w 4 + w 5 + w 6 + w 7) / 2
-  | ⟨5, _⟩ => (w 4 - w 5 + w 6 - w 7) / 2
-  | ⟨6, _⟩ => (w 4 + w 5 - w 6 - w 7) / 2
-  | ⟨7, _⟩ => (w 4 - w 5 - w 6 + w 7) / 2
 
 theorem qe8_half_block (a b c d p q0 q1 q2 q3 : Int)
     (ha : a = 2 * q0 + p) (hb : b = 2 * q1 + p) (hc : c = 2 * q2 + p) (hd : d = 2 * q3 + p) :
@@ -1509,14 +1396,6 @@ theorem swapInt_preserves_E8 (a b : Fin 8) (w : Fin 8 → Int) (hw : In2E8 w) :
     change (f 0 + f 1 + f 2 + f 3 + f 4 + f 5 + f 6 + f 7) % 4 = 0
     rw [htot]; exact hsum
 
-/-- Explicit Walsh-Hadamard automorphism `H_{16} / 4 ∈ Aut(BW_{16})`. -/
-def popParity4 (x : Nat) : Bool :=
-  xor (xor ((x &&& 1) == 1) (((x >>> 1) &&& 1) == 1))
-      (xor (((x >>> 2) &&& 1) == 1) (((x >>> 3) &&& 1) == 1))
-
-def H16 (u : Fin 16 → K) (i : Fin 16) : K :=
-  (finSum (fun j : Fin 16 => (if popParity4 (i.val &&& j.val) then (-1 : K) else 1) * u j)) / 4
-
 private theorem popParity4_xor_and (i j k : Fin 16) :
     xor (popParity4 (i.val &&& j.val)) (popParity4 (i.val &&& k.val)) =
     popParity4 (i.val &&& (j.val ^^^ k.val)) := by
@@ -1582,7 +1461,8 @@ private theorem finSum_H16_gram {K : Type} [Field K] (j k : Fin 16) :
     simp [hm, hjk]
 
 /-- Exact orthogonality of `H16`: `‖H16 u‖² = ‖u‖²` for every vector `u : Fin 16 → K`. -/
-theorem H16_orth (u : Fin 16 → K) : normSq (H16 u) = normSq u := by
+theorem H16_orth {K : Type} [Field K] [IsCharP K 0] (u : Fin 16 → K) :
+    normSq (H16 u) = normSq u := by
   have h4i : (4 : K)⁻¹ * 4 = 1 := Field.inv_mul_cancel (ofNat_ne_zero 4 (by omega))
   have h16i : (16 : K)⁻¹ * 16 = 1 := Field.inv_mul_cancel (ofNat_ne_zero 16 (by omega))
   unfold normSq H16
@@ -1619,26 +1499,6 @@ theorem H16_orth (u : Fin 16 → K) : normSq (H16 u) = normSq u := by
       · have hjk : j ≠ k := fun h => hkj h.symm; simp [hkj, hjk]; grind
     rw [finSum_congr hinner, finSum_ite_eq j (fun _ => 16 * (u j) ^ 2)]
   rw [finSum_congr hmid, finSum_const_mul]; grind
-
-/-- Exact Reed-Muller `RM(1, 4)` codeword evaluator (`32` affine linear Boolean functions on `F_2^4`). -/
-def rm1Eval (b0 a0 a1 a2 a3 : Bool) (i : Fin 16) : Int :=
-  if xor b0 (xor (a0 && ((i.val &&& 1) == 1))
-      (xor (a1 && (((i.val >>> 1) &&& 1) == 1))
-        (xor (a2 && (((i.val >>> 2) &&& 1) == 1))
-             (a3 && (((i.val >>> 3) &&& 1) == 1))))) then 1 else 0
-
-/-- Exact membership predicate for `sqrt(2) * BW_16 ⊂ Z^16`:
-    `w mod 2 ∈ RM(1, 4)` and `∑ w_i ≡ 0 (mod 4)` (covolume `2^12`, `4320` minimal vectors of norm `8`). -/
-def InSqrt2BW16 (w : Fin 16 → Int) : Prop :=
-  (∃ b0 a0 a1 a2 a3 : Bool, ∀ i : Fin 16, w i % 2 = rm1Eval b0 a0 a1 a2 a3 i) ∧
-  (finSum w) % 4 = 0
-
-/-- Exact integer action of `H_{16} / 4` on `sqrt(2) * BW_16`. -/
-def h16SignInt (i j : Fin 16) : Int :=
-  if popParity4 (i.val &&& j.val) then -1 else 1
-
-def H16Int (w : Fin 16 → Int) (i : Fin 16) : Int :=
-  (finSum (fun j : Fin 16 => h16SignInt i j * w j)) / 4
 
 private theorem finSum_int_add {d : Nat} (f g : Fin d → Int) :
     finSum (fun i => f i + g i) = finSum f + finSum g := by
@@ -1937,11 +1797,6 @@ theorem H16Int_involutive (w : Fin 16 → Int) (hw : InSqrt2BW16 w) (k : Fin 16)
     rw [finSum_int_congr hinner, finSum_int_ite_eq k (fun j => 16 * w j)]
   omega
 
-/-- Dual Reed-Muller code `RM(2, 4) = RM(1, 4)⊥`: sign masks orthogonal mod 2 to all 32 `RM(1,4)` words. -/
-def InRM2 (s : Fin 16 → Bool) : Prop :=
-  ∀ b0 a0 a1 a2 a3 : Bool,
-    (finSum (fun i : Fin 16 => (if s i then (1 : Int) else 0) * rm1Eval b0 a0 a1 a2 a3 i)) % 2 = 0
-
 /-- Every sign flip with mask `s ∈ RM(2, 4)` preserves `sqrt(2) * BW_16`! -/
 theorem rm2_sign_flips_preserve_BW16 (s : Fin 16 → Bool) (hs : InRM2 s)
     (w : Fin 16 → Int) (hw : InSqrt2BW16 w) :
@@ -1964,11 +1819,6 @@ theorem rm2_sign_flips_preserve_BW16 (s : Fin 16 → Bool) (hs : InRM2 s)
     have hrm2 := hs b0 a0 a1 a2 a3
     omega
 
-/-- Explicit weight-4 affine 2-flat in `F_2^4`: `{a, a⊕u, a⊕v, a⊕u⊕v}` (`u ≠ 0, v ≠ 0, u ≠ v`). -/
-def twoFlatRM2 (a u v : Fin 16) (i : Fin 16) : Bool :=
-  (i.val == a.val) || (i.val == (a.val ^^^ u.val)) ||
-  (i.val == (a.val ^^^ v.val)) || (i.val == (a.val ^^^ u.val ^^^ v.val))
-
 private theorem rm1Eval_eq_pop (b0 a0 a1 a2 a3 : Bool) (x : Fin 16) :
     rm1Eval b0 a0 a1 a2 a3 x =
     if xor b0 (popParity4
@@ -1980,10 +1830,6 @@ private theorem nat_xor_cancel_left (a b c : Nat) (h : a ^^^ b = a ^^^ c) : b = 
   have h1 : a ^^^ (a ^^^ b) = a ^^^ (a ^^^ c) := congrArg (a ^^^ ·) h
   rw [← Nat.xor_assoc, ← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, Nat.zero_xor] at h1
   exact h1
-
-private theorem nat_xor_lt16 {x y : Nat} (hx : x < 16) (hy : y < 16) : (x ^^^ y) < 16 := by
-  have h : ∀ p q : Fin 16, (p.val ^^^ q.val) < 16 := by decide
-  exact h ⟨x, hx⟩ ⟨y, hy⟩
 
 private theorem twoFlatRM2_orth (a u v : Fin 16) (b0 a0 a1 a2 a3 : Bool) :
     u ≠ 0 → v ≠ 0 → u ≠ v →
@@ -2285,7 +2131,7 @@ theorem exists_disjoint_2flat_fin16 (a j1 j2 j3 j4 j5 : Fin 16)
   unfold twoFlatRM2; simp
 
 /-- `RM(2, 4)` sign-flip invariance derives `EvenMult6` for `BW_16` tensors (zero assumed `EvenMult6`)! -/
-theorem rm2_sign_flips_kill_odd_mult6_bw16
+theorem rm2_sign_flips_kill_odd_mult6_bw16 {K : Type} [Field K] [IsCharP K 0]
     (T : Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hsign : ∀ s : Fin 16 → Bool, InRM2 s →
       ∀ i1 i2 i3 i4 i5 i6,
@@ -2409,9 +2255,6 @@ theorem rm2_sign_flips_kill_odd_mult6_bw16
   exact signVal_mul_neg hinv
 
 /-- Sign-flip elimination lemma for `E_8`: even-weight sign flips (weight 2) kill all odd-mult tuples of degree ≤ 6! -/
-def flipPair {d : Nat} (a b : Fin d) : Fin d → Bool :=
-  fun i => decide (i = a ∨ i = b)
-
 theorem exists_unused_fin8 (i1 i2 i3 i4 i5 i6 : Fin 8) :
     ∃ b : Fin 8, b ≠ i1 ∧ b ≠ i2 ∧ b ≠ i3 ∧ b ≠ i4 ∧ b ≠ i5 ∧ b ≠ i6 := by
   let a1 := i1.val; let a2 := i2.val; let a3 := i3.val
@@ -2490,7 +2333,7 @@ theorem even_sign_flips_kill_odd_mult6_e8
 /-- Theorem 1.1 (Algebraic Sufficiency for `D_4` / `W(F_4)` Degree-4 Isotropy):
     Any symmetric degree-4 tensor satisfying `EvenMult4`, `Trans2On4`, and `H4`-invariance
     (all preserved by `Aut(2*D_4)` as proved above) is strictly isotropic (`c4 * ‖u‖^4`). -/
-theorem d4_spherical_5_design_isotropy
+theorem d4_spherical_5_design_isotropy {K : Type} [Field K] [IsCharP K 0]
     (T4 : Fin 4 → Fin 4 → Fin 4 → Fin 4 → K)
     (hs : Sym4 T4) (he : EvenMult4 T4) (ht : Trans2On4 T4)
     (hH4 : ∀ u : Fin 4 → K, moment4 T4 (H4 u) = moment4 T4 u) :
@@ -2511,14 +2354,13 @@ theorem d4_spherical_5_design_isotropy
   rw [hform u, hAB]; grind
 
 /-- Theorem 1.2: `D_4` BREAKS at Degree 6 — explicit `W(F_4)`-invariant degree-6 polynomial `I6_F4`. -/
-def I6_F4 (u : Fin 4 → K) : K := 4 * sumPow6 u - 5 * normSq u * sumPow4 u
-
-theorem d4_deg6_invariant_H4 (u : Fin 4 → K) : I6_F4 (H4 u) = I6_F4 u := by
+theorem d4_deg6_invariant_H4 {K : Type} [Field K] [IsCharP K 0] (u : Fin 4 → K) :
+    I6_F4 (H4 u) = I6_F4 u := by
   unfold I6_F4 sumPow6 sumPow4 normSq
   rw [finSum_4, finSum_4, finSum_4, finSum_4, finSum_4, finSum_4]
   dsimp only [H4]; grind
 
-theorem d4_deg6_anisotropy_witness :
+theorem d4_deg6_anisotropy_witness {K : Type} [Field K] [IsCharP K 0] :
     let e0 : Fin 4 → K := fun i => if i = 0 then 1 else 0
     let rt : Fin 4 → K := fun i => if i = 0 ∨ i = 1 then 1 else 0
     I6_F4 e0 / (normSq e0) ^ 3 = -1 ∧
@@ -2540,7 +2382,7 @@ theorem d4_deg6_anisotropy_witness :
 /-- Theorem 1.3a & 1.3b (Algebraic Sufficiency for `E_8` / `W(E_8)` Degree-4 & Degree-6 Isotropy):
     Derives `EvenMult6` from weight-2 sign flips (`flipPairInt_preserves_E8`) and eliminates all
     anisotropic invariants using `QE8` (`QE8Int_preserves_E8`, `QE8Int_involutive`). -/
-theorem e8_spherical_7_design_isotropy_deg4
+theorem e8_spherical_7_design_isotropy_deg4 {K : Type} [Field K] [IsCharP K 0]
     (T4 : Fin 8 → Fin 8 → Fin 8 → Fin 8 → K)
     (hs : Sym4 T4) (he : EvenMult4 T4) (ht : Trans2On4 T4)
     (hQ : ∀ u : Fin 8 → K, moment4 T4 (QE8 u) = moment4 T4 u) :
@@ -2566,7 +2408,7 @@ theorem sumPow6_QE8_e04 {K : Type} [Field K] [IsCharP K 0] :
   have h8i : (8 : K)⁻¹ * 8 = 1 := Field.inv_mul_cancel (ofNat_ne_zero 8 (by omega))
   unfold sumPow6; rw [finSum_8]; simp [QE8]; grind
 
-theorem e8_spherical_7_design_isotropy_deg6
+theorem e8_spherical_7_design_isotropy_deg6 {K : Type} [Field K] [IsCharP K 0]
     (T6 : Fin 8 → Fin 8 → Fin 8 → Fin 8 → Fin 8 → Fin 8 → K)
     (hs : Sym6 T6)
     (hsign : ∀ a b : Fin 8, a ≠ b →
@@ -2709,7 +2551,7 @@ theorem sumPow6_H16_e01 {K : Type} [Field K] [IsCharP K 0] :
     Uses `H16` (`H16Int_preserves_BW16`, `H16Int_involutive`) to eliminate all degree-4 and
     degree-6 anisotropic invariants; `bw16_spherical_7_design_isotropy_deg6_from_rm2` below
     additionally derives `EvenMult6` directly from `RM(2,4)` sign-flip invariance! -/
-theorem bw16_spherical_7_design_isotropy_deg4
+theorem bw16_spherical_7_design_isotropy_deg4 {K : Type} [Field K] [IsCharP K 0]
     (T4 : Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hs : Sym4 T4) (he : EvenMult4 T4) (ht : Trans2On4 T4)
     (hH : ∀ u : Fin 16 → K, moment4 T4 (H16 u) = moment4 T4 u) :
@@ -2736,7 +2578,7 @@ theorem bw16_spherical_7_design_isotropy_deg4
   refine ⟨3 * B, fun u => ?_⟩
   rw [hform u, hAB]; grind
 
-theorem bw16_spherical_7_design_isotropy_deg6
+theorem bw16_spherical_7_design_isotropy_deg6 {K : Type} [Field K] [IsCharP K 0]
     (T6 : Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hs : Sym6 T6) (he : EvenMult6 T6) (ht : Trans3On6 T6)
     (hH : ∀ u : Fin 16 → K, moment6 T6 (H16 u) = moment6 T6 u) :
@@ -2795,7 +2637,7 @@ theorem bw16_spherical_7_design_isotropy_deg6
 
 /-- Theorem 1.4c (`BW_{16}` Degree-6 Isotropy Directly from `RM(2,4)` Sign-Flip Invariance):
     Derives `EvenMult6` from `InRM2` sign-flip invariance (`rm2_sign_flips_preserve_BW16`) rather than assuming it! -/
-theorem bw16_spherical_7_design_isotropy_deg6_from_rm2
+theorem bw16_spherical_7_design_isotropy_deg6_from_rm2 {K : Type} [Field K] [IsCharP K 0]
     (T6 : Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hs : Sym6 T6)
     (hsign : ∀ s : Fin 16 → Bool, InRM2 s →
@@ -2848,7 +2690,7 @@ private theorem exists_odd_of_not_paired4 {d : Nat} (i j k l : Fin d)
         simp [hji, hki, hli]
 
 /-- `RM(2, 4)` sign-flip invariance derives `EvenMult4` for `BW_16` degree-4 tensors! -/
-theorem rm2_sign_flips_kill_odd_mult4_bw16
+theorem rm2_sign_flips_kill_odd_mult4_bw16 {K : Type} [Field K] [IsCharP K 0]
     (T : Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hsign : ∀ s : Fin 16 → Bool, InRM2 s →
       ∀ i1 i2 i3 i4,
@@ -2890,29 +2732,6 @@ theorem rm2_sign_flips_kill_odd_mult4_bw16
   rw [hxor_true] at hinv
   simp only [signVal, ↓reduceIte] at hinv
   exact signVal_mul_neg hinv
-
-/-- Elementary generators of `GA(4, 2)` on `F_2^4 ≅ Fin 16`: translations `x ↦ x ⊕ t` and bit-shears. -/
-def gaTrans (t x : Fin 16) : Fin 16 := ⟨x.val ^^^ t.val, nat_xor_lt16 x.isLt t.isLt⟩
-
-private theorem gaShear_lt16 (p q : Fin 4) (x : Fin 16) :
-    (x.val ^^^ (if ((x.val >>> q.val) &&& 1) == 1 then (1 <<< p.val) else 0)) < 16 := by
-  revert p q x; decide
-
-def gaShear (p q : Fin 4) (x : Fin 16) : Fin 16 :=
-  ⟨x.val ^^^ (if ((x.val >>> q.val) &&& 1) == 1 then (1 <<< p.val) else 0), gaShear_lt16 p q x⟩
-
-inductive GA42Gen where
-  | trans (t : Fin 16)
-  | shear (p q : Fin 4) (hpq : p ≠ q)
-  deriving DecidableEq
-
-def ga42GenApply : GA42Gen → Fin 16 → Fin 16
-  | .trans t, x => gaTrans t x
-  | .shear p q _, x => gaShear p q x
-
-def ga42Apply : List GA42Gen → Fin 16 → Fin 16
-  | [], x => x
-  | g :: gs, x => ga42Apply gs (ga42GenApply g x)
 
 private theorem gaTrans_invol (t x : Fin 16) : gaTrans t (gaTrans t x) = x := by
   revert t x; decide
@@ -3076,9 +2895,8 @@ private theorem exists_third_fin16 (i j : Fin 16) : ∃ k : Fin 16, i ≠ k ∧ 
   have c2 : i = 2 ∨ j = 2 := by by_cases a : i = 2; exact Or.inl a; by_cases b : j = 2; exact Or.inr b; exact False.elim (h2 ⟨a, b⟩)
   rcases c0 with rfl | rfl <;> rcases c1 with h | h <;> rcases c2 with h' | h' <;> simp_all
 
-omit [Field K] [IsCharP K 0] in
 /-- `GA(4, 2)` permutation invariance derives `Trans2On4` directly! -/
-theorem ga42_inv_implies_trans2_bw16
+theorem ga42_inv_implies_trans2_bw16 {K : Type}
     (T4 : Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hga : ∀ ws : List GA42Gen, ∀ i1 i2 i3 i4 : Fin 16,
       T4 (ga42Apply ws i1) (ga42Apply ws i2) (ga42Apply ws i3) (ga42Apply ws i4) = T4 i1 i2 i3 i4) :
@@ -3101,9 +2919,8 @@ theorem ga42_inv_implies_trans2_bw16
     have a2 := hga ws' 0 0 1 1; rw [h0', h1'] at a2
     rw [a1, a2]
 
-omit [Field K] [IsCharP K 0] in
 /-- `GA(4, 2)` permutation invariance derives `Trans3On6` directly! -/
-theorem ga42_inv_implies_trans3_bw16
+theorem ga42_inv_implies_trans3_bw16 {K : Type}
     (T6 : Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hga : ∀ ws : List GA42Gen, ∀ i1 i2 i3 i4 i5 i6 : Fin 16,
       T6 (ga42Apply ws i1) (ga42Apply ws i2) (ga42Apply ws i3)
@@ -3134,7 +2951,7 @@ theorem ga42_inv_implies_trans3_bw16
     rw [a1, a2]
 
 /-- Theorem 1.4d (`BW_{16}` Degree-4 Isotropy SOLELY from `Aut(BW_16)` Generators: `RM(2,4)`, `GA(4,2)`, `H16`)! -/
-theorem bw16_spherical_7_design_isotropy_deg4_from_aut
+theorem bw16_spherical_7_design_isotropy_deg4_from_aut {K : Type} [Field K] [IsCharP K 0]
     (T4 : Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hs : Sym4 T4)
     (hsign : ∀ s : Fin 16 → Bool, InRM2 s →
@@ -3150,7 +2967,7 @@ theorem bw16_spherical_7_design_isotropy_deg4_from_aut
     (ga42_inv_implies_trans2_bw16 T4 hga) hH
 
 /-- Theorem 1.4e (`BW_{16}` Degree-6 Isotropy SOLELY from `Aut(BW_16)` Generators: `RM(2,4)`, `GA(4,2)`, `H16`)! -/
-theorem bw16_spherical_7_design_isotropy_deg6_from_aut
+theorem bw16_spherical_7_design_isotropy_deg6_from_aut {K : Type} [Field K] [IsCharP K 0]
     (T6 : Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → Fin 16 → K)
     (hs : Sym6 T6)
     (hsign : ∀ s : Fin 16 → Bool, InRM2 s →
@@ -3174,12 +2991,6 @@ end ConcreteLattices
 section USQSeparation
 variable {K : Type} [Field K] [LE K] [LT K] [Std.LawfulOrderLT K] [Std.IsLinearOrder K] [OrderedRing K]
 
-/-- Exact closed-form directional L^2, L^4, L^6 moments of `Unif([-1/2, 1/2]^d)` (`USQ` / `Z^d`). -/
-def usqM2 {d : Nat} (u : Fin d → K) : K := normSq u / 12
-def usqM4 {d : Nat} (u : Fin d → K) : K := (normSq u) ^ 2 / 48 - sumPow4 u / 120
-def usqM6 {d : Nat} (u : Fin d → K) : K :=
-  5 * (normSq u) ^ 3 / 576 - normSq u * sumPow4 u / 96 + sumPow6 u / 252
-
 /-- Theorem 2.1 (The L^2 Isotropy Trap): `USQ` (`Z^d`) is ALREADY strictly `O(d)`-isotropic at `2m = 2`! -/
 theorem usq_m2_isotropic_trap {K : Type} [Field K] {d : Nat} (u v : Fin d → K)
     (hu : normSq u = 1) (hv : normSq v = 1) :
@@ -3189,7 +3000,9 @@ theorem usq_m2_isotropic_trap {K : Type} [Field K] {d : Nat} (u v : Fin d → K)
 /-- Theorem 2.2 (Exact `USQ` `L^4` Anisotropy Envelope):
     For ALL `d ≥ 1` and ALL unit vectors `u ∈ S^{d-1}`,
       `1/80 ≤ M_4(Z^d; u) ≤ (5*d - 2) / (240*d)` (exact ratio `(5*d - 2) / (3*d)`). -/
-theorem usq_m4_exact_bounds {d : Nat} (hd : 0 < d) (u : Fin d → K) (hu : normSq u = 1) :
+theorem usq_m4_exact_bounds {K : Type} [Field K] [LE K] [LT K]
+    [Std.LawfulOrderLT K] [Std.IsLinearOrder K] [OrderedRing K]
+    {d : Nat} (hd : 0 < d) (u : Fin d → K) (hu : normSq u = 1) :
     (1 : K) / 80 ≤ usqM4 u ∧ usqM4 u ≤ (5 * natK d - 2) / (240 * natK d) := by
   unfold usqM4
   rw [hu]
@@ -3252,7 +3065,9 @@ theorem usq_m4_exact_bounds {d : Nat} (hd : 0 < d) (u : Fin d → K) (hu : normS
 /-- Theorem 2.2b (Exact `USQ` `L^6` Global Anisotropy Envelope on `S^{d-1}` for ALL `d ≥ 1`!):
     Pure sum-of-squares proof (zero calculus / zero KKT):
       `1/448 ≤ M_6(Z^d; u) ≤ 5/576 - 1/(96*d) + 1/(252*d^2)` for ALL `d ≥ 1` and `‖u‖² = 1`! -/
-theorem usq_m6_exact_bounds {d : Nat} (hd : 0 < d) (u : Fin d → K) (hu : normSq u = 1) :
+theorem usq_m6_exact_bounds {K : Type} [Field K] [LE K] [LT K]
+    [Std.LawfulOrderLT K] [Std.IsLinearOrder K] [OrderedRing K]
+    {d : Nat} (hd : 0 < d) (u : Fin d → K) (hu : normSq u = 1) :
     (1 : K) / 448 ≤ usqM6 u ∧
     usqM6 u ≤ (5 : K) / 576 - 1 / (96 * natK d) + 1 / (252 * (natK d) ^ 2) := by
   unfold usqM6
@@ -3453,8 +3268,9 @@ theorem usq_m6_exact_bounds {d : Nat} (hd : 0 < d) (u : Fin d → K) (hu : normS
 
 /-- Theorem 2.3 (Exact Rational Arithmetic Certificates on Externally-Integrated Voronoi Constants):
     Verifies all 12 inequalities/identities on the exact rational Voronoi simplex moments
-    (derived in `phase1_falsify.py` & `blind_review/audit_exact_math.py`) and `Z^d` `M_4`/`M_6` bounds. -/
-theorem e8_vs_usq_exact_moment_certificates :
+    (replayed in pure-stdlib exact `Q` by `verify_so3_exact_q.py`) and `Z^d` `M_4`/`M_6` bounds. -/
+theorem e8_vs_usq_exact_moment_certificates {K : Type} [Field K] [LE K] [LT K]
+    [Std.LawfulOrderLT K] [Std.IsLinearOrder K] [OrderedRing K] :
     let m2_e8 : K := 929 / 12960
     let m4_e8 : K := 110567 / 8553600
     let m6_e8 : K := 15018865 / 4483454976
@@ -3484,34 +3300,6 @@ end USQSeparation
 section SHDefs
 variable {K : Type} [Field K]
 
-/-- Squared real orthonormal spherical harmonics `4*pi * Y_{l,m}(x, y, z)^2` for `l = 0..3`. -/
-def shSq16 (x y z : K) (i : Fin 16) : K :=
-  match i.val with
-  | 0  => 1
-  | 1  => 3 * y ^ 2
-  | 2  => 3 * z ^ 2
-  | 3  => 3 * x ^ 2
-  | 4  => 15 * x ^ 2 * y ^ 2
-  | 5  => 15 * y ^ 2 * z ^ 2
-  | 6  => 5 * (3 * z ^ 2 - 1) ^ 2 / 4
-  | 7  => 15 * x ^ 2 * z ^ 2
-  | 8  => 15 * (x ^ 2 - y ^ 2) ^ 2 / 4
-  | 9  => 35 * y ^ 2 * (3 * x ^ 2 - y ^ 2) ^ 2 / 8
-  | 10 => 105 * x ^ 2 * y ^ 2 * z ^ 2
-  | 11 => 21 * y ^ 2 * (5 * z ^ 2 - 1) ^ 2 / 8
-  | 12 => 7 * z ^ 2 * (5 * z ^ 2 - 3) ^ 2 / 4
-  | 13 => 21 * x ^ 2 * (5 * z ^ 2 - 1) ^ 2 / 8
-  | 14 => 105 * z ^ 2 * (x ^ 2 - y ^ 2) ^ 2 / 4
-  | _  => 35 * x ^ 2 * (x ^ 2 - 3 * y ^ 2) ^ 2 / 8
-
-def shBandNormSq0 (x y z : K) : K := shSq16 x y z 0
-def shBandNormSq1 (x y z : K) : K := shSq16 x y z 1 + shSq16 x y z 2 + shSq16 x y z 3
-def shBandNormSq2 (x y z : K) : K :=
-  shSq16 x y z 4 + shSq16 x y z 5 + shSq16 x y z 6 + shSq16 x y z 7 + shSq16 x y z 8
-def shBandNormSq3 (x y z : K) : K :=
-  shSq16 x y z 9 + shSq16 x y z 10 + shSq16 x y z 11 + shSq16 x y z 12 +
-  shSq16 x y z 13 + shSq16 x y z 14 + shSq16 x y z 15
-
 theorem shSq16_0 (x y z : K) : shSq16 x y z 0 = 1 := rfl
 theorem shSq16_1 (x y z : K) : shSq16 x y z 1 = 3 * y ^ 2 := rfl
 theorem shSq16_2 (x y z : K) : shSq16 x y z 2 = 3 * z ^ 2 := rfl
@@ -3534,8 +3322,9 @@ end SHDefs
 section SO3RadianceField
 variable {K : Type} [Field K] [IsCharP K 0]
 
-/-- Theorem 3.1 (Exact Real SH Addition Theorem for Degrees `l = 0, 1, 2, 3`). -/
-theorem sh_addition_theorem_l0_to_3 (x y z : K) (h : x ^ 2 + y ^ 2 + z ^ 2 = 1) :
+/-- Theorem 3.1 (Exact Real SH Addition Theorem — Diagonal Band-Norm Form for Degrees `l = 0, 1, 2, 3`). -/
+theorem sh_addition_theorem_l0_to_3 {K : Type} [Field K] [IsCharP K 0]
+    (x y z : K) (h : x ^ 2 + y ^ 2 + z ^ 2 = 1) :
     shBandNormSq0 x y z = 1 ∧
     shBandNormSq1 x y z = 3 ∧
     shBandNormSq2 x y z = 5 ∧
@@ -3547,30 +3336,8 @@ theorem sh_addition_theorem_l0_to_3 (x y z : K) (h : x ^ 2 + y ^ 2 + z ^ 2 = 1) 
       shSq16_8, shSq16_9, shSq16_10, shSq16_11, shSq16_12, shSq16_13, shSq16_14, shSq16_15]
   refine ⟨by grind, by grind, by grind, by grind⟩
 
-def weightedNormSq16 (s0 s1 s2 s3 x y z : K) : K :=
-  s0 ^ 2 * shBandNormSq0 x y z + s1 ^ 2 * shBandNormSq1 x y z +
-  s2 ^ 2 * shBandNormSq2 x y z + s3 ^ 2 * shBandNormSq3 x y z
-
-def alignedE8NormSqA (s0 s3 x y z : K) : K :=
-  s0 ^ 2 * shBandNormSq0 x y z + s3 ^ 2 * shBandNormSq3 x y z
-
-def alignedE8NormSqB (s1 s2 x y z : K) : K :=
-  s1 ^ 2 * shBandNormSq1 x y z + s2 ^ 2 * shBandNormSq2 x y z
-
-def naiveE8NormSqLo (s0 s1 s2 x y z : K) : K :=
-  s0 ^ 2 * shBandNormSq0 x y z + s1 ^ 2 * shBandNormSq1 x y z +
-  s2 ^ 2 * (shSq16 x y z 4 + shSq16 x y z 5 + shSq16 x y z 6 + shSq16 x y z 7)
-
-def naiveE8NormSqHi (s2 s3 x y z : K) : K :=
-  s2 ^ 2 * shSq16 x y z 8 + s3 ^ 2 * shBandNormSq3 x y z
-
-def twoBlockM2 (m2 rA rB : K) : K := m2 * (rA + rB)
-def twoBlockM4 (m2 m4 rA rB : K) : K := m4 * (rA ^ 2 + rB ^ 2) + 6 * m2 ^ 2 * rA * rB
-def twoBlockM6 (m2 m4 m6 rA rB : K) : K :=
-  m6 * (rA ^ 3 + rB ^ 3) + 15 * m4 * m2 * (rA ^ 2 * rB + rA * rB ^ 2)
-
 /-- Theorem 3.2 (Exact `SO(3)` View-Angle `L^2, L^4, L^6` Isotropy of `BW_16` AND Aligned `E_8 × E_8`). -/
-theorem so3_view_angle_isotropy_bw16_and_aligned_e8
+theorem so3_view_angle_isotropy_bw16_and_aligned_e8 {K : Type} [Field K] [IsCharP K 0]
     (m2 m4 m6 s0 s1 s2 s3 x1 y1 z1 x2 y2 z2 : K)
     (h1 : x1 ^ 2 + y1 ^ 2 + z1 ^ 2 = 1) (h2 : x2 ^ 2 + y2 ^ 2 + z2 ^ 2 = 1) :
     let r16_1 := weightedNormSq16 s0 s1 s2 s3 x1 y1 z1
@@ -3589,13 +3356,10 @@ theorem so3_view_angle_isotropy_bw16_and_aligned_e8
   rw [hb1.1, hb1.2.1, hb1.2.2.1, hb1.2.2.2, hb2.1, hb2.2.1, hb2.2.2.1, hb2.2.2.2]
   exact ⟨⟨rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩⟩
 
-def shSumPow4_16 (x y z : K) : K :=
-  finSum (fun i : Fin 16 => (shSq16 x y z i) ^ 2)
-
 /-- Theorem 3.3 (`USQ` Breaks `SO(3)` View-Angle `L^4` Isotropy on 3DGS SH):
     Exact concrete rational unit directions `(0, 0, 1)` vs `(3/5, 4/5, 0)` on `S^2`
     yield identical `L^2` (`w1_r2 = w2_r2 = 16`) yet strictly separated `L^4` (`m4_pole < m4_obliq`)! -/
-theorem usq_breaks_so3_sh_l4_isotropy
+theorem usq_breaks_so3_sh_l4_isotropy {K : Type} [Field K] [IsCharP K 0]
     [LE K] [LT K] [Std.LawfulOrderLT K] [Std.IsLinearOrder K] [OrderedRing K] :
     let w1_r2 : K := shBandNormSq0 0 0 1 + shBandNormSq1 0 0 1 + shBandNormSq2 0 0 1 + shBandNormSq3 0 0 1
     let w2_r2 : K := shBandNormSq0 (3/5) (4/5) 0 + shBandNormSq1 (3/5) (4/5) 0 +
@@ -3626,7 +3390,7 @@ theorem usq_breaks_so3_sh_l4_isotropy
     grind
 
 /-- Theorem 3.4 (Naive `[0..7] | [8..15]` `E_8 × E_8` Blocking ALSO Breaks `SO(3)` `L^4` Isotropy!). -/
-theorem naive_e8_blocking_breaks_so3_l4_isotropy
+theorem naive_e8_blocking_breaks_so3_l4_isotropy {K : Type} [Field K] [IsCharP K 0]
     (m2 m4 s0 s1 s2 s3 : K)
     (hs2 : s2 ≠ 0) (hkurt : m4 - 3 * m2 ^ 2 ≠ 0)
     (hswap : (s0 ^ 2 + 3 * s1 ^ 2 + 5 * s2 ^ 2) - (7 * s3 ^ 2) ≠ (15 : K) * s2 ^ 2 / 4) :
@@ -3679,7 +3443,7 @@ theorem naive_e8_blocking_breaks_so3_l4_isotropy
     For EVERY choice of weights `(s0, s1, s2, s3)` with `s2 ≠ 0` and non-zero excess kurtosis `m4 - 3*m2^2 ≠ 0`,
     there exist two unit view directions `(x1,y1,z1), (x2,y2,z2) ∈ S^2` with IDENTICAL `L^2` yet STRICTLY DIFFERENT `L^4`!
     Proof: a non-constant quadratic in `t = shSq16 8` cannot agree at 3 distinct values `0`, `15/4`, `147/500`. -/
-theorem naive_e8_blocking_breaks_so3_l4_isotropy_unconditional
+theorem naive_e8_blocking_breaks_so3_l4_isotropy_unconditional {K : Type} [Field K] [IsCharP K 0]
     (m2 m4 s0 s1 s2 s3 : K) (hs2 : s2 ≠ 0) (hkurt : m4 - 3 * m2 ^ 2 ≠ 0) :
     ∃ x1 y1 z1 x2 y2 z2 : K,
       x1 ^ 2 + y1 ^ 2 + z1 ^ 2 = 1 ∧ x2 ^ 2 + y2 ^ 2 + z2 ^ 2 = 1 ∧
@@ -3739,33 +3503,12 @@ end SO3RadianceField
 section SO3E816BFoundations
 variable {K : Type} [Field K] [IsCharP K 0]
 
-/-- Matrix multiplication of a `3 × 3` color transform `U` on the left of a `3 × d` SH block `C`. -/
-def matColorMul {d : Nat} (U : Fin 3 → Fin 3 → K) (C : Fin 3 → Fin d → K) : Fin 3 → Fin d → K :=
-  fun c k => finSum (fun c' : Fin 3 => U c c' * C c' k)
-
-/-- Right action of an orthogonal view-rotation matrix `D` (`C ↦ C D^T`) on a `3 × d` SH block `C`. -/
-def matViewMulT {d : Nat} (C : Fin 3 → Fin d → K) (D : Fin d → Fin d → K) : Fin 3 → Fin d → K :=
-  fun c j => finSum (fun k : Fin d => C c k * D j k)
-
-/-- `3 × 3` channel covariance matrix `C C^T` of a `3 × d` SH AC block. -/
-def colorCov3 {d : Nat} (C : Fin 3 → Fin d → K) : Fin 3 → Fin 3 → K :=
-  fun c1 c2 => finSum (fun k : Fin d => C c1 k * C c2 k)
-
-/-- Frobenius norm squared `‖C‖_F^2 = ∑_{c,k} C_{c,k}^2`. -/
-def frobNormSq3 {d : Nat} (C : Fin 3 → Fin d → K) : K :=
-  finSum (fun c : Fin 3 => finSum (fun k : Fin d => (C c k) ^ 2))
-
-/-- Orthogonality predicate `M^T M = I` (`∑_r M_{r,i} M_{r,j} = δ_{ij}`). -/
-def IsOrthMat {n : Nat} (M : Fin n → Fin n → K) : Prop :=
-  ∀ i j : Fin n, finSum (fun r : Fin n => M r i * M r j) = if i = j then 1 else 0
-
-omit [IsCharP K 0] in
 /-- Theorem 4.1 (`O(3)_color × SO(3)_view` Commutativity, Exact `3×3` AC Covariance Invariance, & Energy Conservation):
     For ANY `3 × 3` color matrix `U`, ANY `d × d` orthogonal SH view rotation `D`, and ANY `3 × d` SH block `C`:
       1. `U (C D^T) = (U C) D^T` (exact color/view equivariance commutativity),
       2. `(C D^T)(C D^T)^T = C C^T` (so scene-global `3×3` AC-KLT is identically `SO(3)`-invariant!),
       3. If `U ∈ O(3)` (`IsOrthMat U`), then `‖U C‖_F^2 = ‖C‖_F^2` (exact radiance distortion preservation). -/
-theorem o3_color_so3_view_commutativity_and_cov_invariance {d : Nat}
+theorem o3_color_so3_view_commutativity_and_cov_invariance {K : Type} [Field K] {d : Nat}
     (U : Fin 3 → Fin 3 → K) (D : Fin d → Fin d → K) (C : Fin 3 → Fin d → K)
     (hD : IsOrthMat D) (hU : IsOrthMat U) :
     (∀ c j, matColorMul U (matViewMulT C D) c j = matViewMulT (matColorMul U C) D c j) ∧
@@ -3836,12 +3579,8 @@ theorem o3_color_so3_view_commutativity_and_cov_invariance {d : Nat}
     rw [finSum_congr hk, finSum_swap]
 
 /-- Standard `YCoCg` matrix (`[[1/4, 1/2, 1/4], [1/2, 0, -1/2], [-1/4, 1/2, -1/4]]`) is NOT orthogonal! -/
-def matYCoCg : Fin 3 → Fin 3 → K
-  | ⟨0, _⟩, ⟨0, _⟩ => 1 / 4 | ⟨0, _⟩, ⟨1, _⟩ => 1 / 2 | ⟨0, _⟩, ⟨2, _⟩ => 1 / 4
-  | ⟨1, _⟩, ⟨0, _⟩ => 1 / 2 | ⟨1, _⟩, ⟨1, _⟩ => 0     | ⟨1, _⟩, ⟨2, _⟩ => -(1 / 2)
-  | ⟨2, _⟩, ⟨0, _⟩ => -(1 / 4) | ⟨2, _⟩, ⟨1, _⟩ => 1 / 2 | ⟨2, _⟩, ⟨2, _⟩ => -(1 / 4)
-
-theorem ycocg_not_orthogonal : ¬ IsOrthMat (matYCoCg (K := K)) := by
+theorem ycocg_not_orthogonal {K : Type} [Field K] [IsCharP K 0] :
+    ¬ IsOrthMat (matYCoCg (K := K)) := by
   intro h
   have h00 := h 0 0
   have h16i : (16 : K)⁻¹ * 16 = 1 := Field.inv_mul_cancel (ofNat_ne_zero 16 (by omega))
@@ -3852,39 +3591,6 @@ theorem ycocg_not_orthogonal : ¬ IsOrthMat (matYCoCg (K := K)) := by
   exact ofNat_ne_zero (K := K) 5 (by omega) h0
 
 /-! #### Exact 240-Root `E_8` First-Shell (`E8-Shell1`) Spherical 7-Design Theorem -/
-
-/-- Family-A (112 roots `(±1, ±1, 0^6)`) exact `p`-th directional moment sum. -/
-def e8ShellASum (p : Nat) (u : Fin 8 → K) : K :=
-  finSum (fun i : Fin 8 => finSum (fun j : Fin 8 =>
-    if i.val < j.val then
-      (u i + u j) ^ p + (u i - u j) ^ p + (-u i + u j) ^ p + (-u i - u j) ^ p
-    else 0))
-
-/-- Recursive sum over the full `2^d` sign hypercube `s ∈ {±1}^d`. -/
-def hypercubeSum : (d : Nat) → ((Fin d → Bool) → K) → K
-  | 0, f => f (fun i => Fin.elim0 i)
-  | d + 1, f =>
-    hypercubeSum d (fun s => f (fun i => if h : i.val < d then s ⟨i.val, h⟩ else false)) +
-    hypercubeSum d (fun s => f (fun i => if h : i.val < d then s ⟨i.val, h⟩ else true))
-
-/-- Signed inner product `∑_{i : Fin d} signVal(s i) * u i`. -/
-def signedDot {d : Nat} (s : Fin d → Bool) (u : Fin d → K) : K :=
-  finSum (fun i : Fin d => signVal (s i) * u i)
-
-/-- Parity sign `∏_{i : Fin d} signVal(s i) ∈ {+1, -1}`. -/
-def signProd : {d : Nat} → (Fin d → Bool) → K
-  | 0, _ => 1
-  | d + 1, s => signProd (fun i : Fin d => s i.castSucc) * signVal (s ⟨d, Nat.lt_succ_self d⟩)
-
-/-- Family-B (128 roots `(±1/2)^8` with even number of minuses) exact `p`-th directional moment sum.
-    Each `s : Fin 7 → Bool` determines `s_0..s_6` freely and forces `s_7 = signProd s`! -/
-def e8ShellBSum (p : Nat) (u : Fin 8 → K) : K :=
-  hypercubeSum 7 (fun s =>
-    ((signedDot s (fun i : Fin 7 => u i.castSucc) + signProd s * u ⟨7, by omega⟩) / 2) ^ p)
-
-/-- Total 240-root `E_8` first-shell `p`-th directional moment sum (`112` Family A + `128` Family B). -/
-def e8Shell240Sum (p : Nat) (u : Fin 8 → K) : K :=
-  e8ShellASum p u + e8ShellBSum p u
 
 omit [IsCharP K 0] in
 private theorem hypercubeSum_add {d : Nat} (f g : (Fin d → Bool) → K) :
@@ -4182,7 +3888,7 @@ private theorem natK_8 : natK (K := K) 8 = 8 := by
       `∑_{r ∈ Φ(E_8)} ⟨r, u⟩^4 = 36 * ‖u‖^4`,
       `∑_{r ∈ Φ(E_8)} ⟨r, u⟩^6 = 30 * ‖u‖^6`.
     Proves that the finite zero-CVP 240-root codebook used in `SO3-E8-16B` is an exact spherical 7-design! -/
-theorem e8_first_shell_240_spherical_7_design (u : Fin 8 → K) :
+theorem e8_first_shell_240_spherical_7_design {K : Type} [Field K] [IsCharP K 0] (u : Fin 8 → K) :
     e8Shell240Sum 2 u = 60 * normSq u ∧
     e8Shell240Sum 4 u = 36 * (normSq u) ^ 2 ∧
     e8Shell240Sum 6 u = 30 * (normSq u) ^ 3 := by
@@ -4342,12 +4048,12 @@ theorem even_pow_is_even (k d : Nat) (hd : 1 ≤ d) : ∃ n : Nat, (2 * k) ^ d =
     For ANY even codebook cardinality `2 * n` (including `M^d` for EVERY even `M ≥ 2` and `d ≥ 1`)
     and ANY dimension `d`, NO injective codebook `f : Fin (2 * n) → (Fin d → Int)` can simultaneously
     contain the origin `0` AND be centrally symmetric (`-S = S`)! -/
-theorem even_cardinality_centrally_symmetric_with_zero_impossible {n d : Nat}
-    (f : Fin (2 * n) → (Fin d → Int))
-    (hinj : ∀ i j, f i = f j → i = j)
-    (hzero : ∃ i0, ∀ c, f i0 c = 0)
-    (hsym : ∀ i, ∃ j, ∀ c, f j c = -(f i c)) :
-    False := by
+theorem even_cardinality_centrally_symmetric_with_zero_impossible {n d : Nat} :
+    ¬ (∃ f : Fin (2 * n) → (Fin d → Int),
+      (∀ i j, f i = f j → i = j) ∧
+      (∃ i0, ∀ c, f i0 c = 0) ∧
+      (∀ i, ∃ j, ∀ c, f j c = -(f i c))) := by
+  rintro ⟨f, hinj, hzero, hsym⟩
   let σ : Fin (2 * n) → Fin (2 * n) := fun i => Classical.choose (hsym i)
   have hσ_spec : ∀ i c, f (σ i) c = -(f i c) := fun i => Classical.choose_spec (hsym i)
   have hσ_invol : ∀ i, σ (σ i) = i := by

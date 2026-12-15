@@ -413,7 +413,7 @@ theorem u7_2_zipf_kleinrock_universal_envelope_and_strict_drop {E : ℕ} (hE : 0
     · exact le_trans (hBStar_max ⟨hB, hle⟩) (le_max_left _ _)
     · exact le_trans (htail B (le_of_not_ge hle)) (le_max_right _ _)
 
-/-! ### 3. Concrete 80/20 6:1 Zipf Witness (`< 13/100`, separating Gemma-4-26B from Qwen4-35B) -/
+/-! ### 3. Concrete Two-Tier 6:1 Skewed 5-Expert Witness (`< 13/100` globally, `> 1148/10000` at `17/(100c)`) -/
 
 private theorem psi_le_of_taylor5 {u : ℝ} (hu : 0 ≤ u) :
     psi u ≤ (1 + 2 * u) / (1 + u + u ^ 2 / 2 + u ^ 3 / 6 + u ^ 4 / 24 + u ^ 5 / 120) - 1 := by

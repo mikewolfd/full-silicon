@@ -3,13 +3,13 @@
   ======================
   Pure-kernel Lean 4.36 machine-checked proofs for all 14 frozen theorems in
   `SparsityBPESpec.lean` (Wave 2 Open-Math Clusters 5 & 6, ticket `fs-ohy7`):
-    - Group 1 (Target 6A): Universal `B > 8` dense activation sparsity bundle
-    - Group 2 (Target 5B-alg): Exact `r_Ψ = r_BWT` identity, alternating chain
+    - Group 1 (Target 6A): Dense activation sparsity roofline & Amdahl bundle (`B > 0`)
+    - Group 2 (Target 5B-alg): Exact symbol-bounded `r_Ψ = r_BWT` identity, chain
       lower bound, all-`m` inductive `2m + 2 ≤ r_Ψ(merge_aa(F_{2m})$)` theorem,
       and 12 pure-kernel `decide +kernel` Fibonacci BPE witnesses
-    - Group 3 (Target 5C-alg): Batch-union screening monotonicity, exact
+    - Group 3 (Target 5C-alg): Independent batch-union monotonicity, exact
       convexity/concavity, exponential lower bound, `B = 16` collapse & IVF
-      bandwidth floor, and Shannon rate-distortion monotonicity
+      bandwidth floor, and closed-form `shannonIvfRhoSqMax` monotonicity
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
 -/
@@ -23,7 +23,7 @@ private lemma sum_div_real {ι : Type*} (s : Finset ι) (f : ι → ℝ) (a : �
     (∑ i ∈ s, f i) / a = ∑ i ∈ s, f i / a := by
   simp_rw [div_eq_mul_inv, Finset.sum_mul]
 
-/-! ### Group 1: Target 6A — Universal `B > 8` Dense Activation Sparsity Bundle -/
+/-! ### Group 1: Target 6A — Dense Activation Sparsity Roofline & Amdahl Bundle (`B > 0`) -/
 
 theorem thm_6a_amdahl_requirement (f_down s_down s_target : ℝ)
     (hf0 : 0 < f_down) (hf1 : f_down ≤ 1) (hs0 : 0 < s_down)
@@ -501,7 +501,7 @@ theorem thm_6a_pigeonhole_topic_capacity {I K : ℕ}
   have h2 : (p_bar - ω) * (K : ℝ) ≤ 1 - ω := (le_div_iff₀ hKpos).mp h1
   linarith
 
-/-! ### Group 2: Target 5B-alg — BWT / `Ψ` Run-Count Identity & Fibonacci BPE Blowup -/
+/-! ### Group 2: Target 5B-alg — Symbol-Bounded BWT / `Ψ` Run Identity & Fibonacci BPE Growth -/
 
 private lemma list_cons_lt_cons_iff {α : Type*} [LinearOrder α] (a b : α) (l₁ l₂ : List α) :
     (a :: l₁ < b :: l₂) ↔ a < b ∨ (a = b ∧ l₁ < l₂) := by
@@ -1013,7 +1013,7 @@ theorem thm_5b_alternating_chain_lower_bound {n k : ℕ} {α : Type*} [LinearOrd
     unfold rBWT; omega
   exact ⟨hrBWT, hr_eq ▸ hrBWT⟩
 
-/-! #### General All-`m` Inductive Proof of Fibonacci BPE Merge-Rank `Ω(m)` Blowup -/
+/-! #### General All-`m` Inductive Proof of Single-Rule Fibonacci BPE (`aa ↦ 3`) `Ω(m)` Growth -/
 
 private def phiSq : List ℕ → List ℕ
   | [] => []

@@ -9,12 +9,19 @@
   "modules": {
     "WeylBISECertData.lean": {
       "lines": 1081,
-      "sha256": "7c27a4b2159b9db746c2adec24f6686076afd432f8a403447e31c10a83acdb56",
+      "sha256": "01e84f2757db5c0bb7eec21881154733c9c60488c088f5aa0d5097dee1fe64dd",
       "imports": "pure Init (zero Mathlib imports)",
       "theorem_count": 39,
+      "decide_kernel_count": 36,
+      "decide_kernel_breakdown": {
+        "weyl_alcove_2D4_4D4_2E8": 22,
+        "bise_diophantine": 4,
+        "hidm_16d": 10
+      },
+      "inductive_soundness_lemmas": 3,
       "audit_static": "AUDIT PASSED (0 errors, 0 warning(s))",
       "leanchecker": "PASS (exit 0)",
-      "kernel_reduction": "decide +kernel (zero native_decide, zero Lean.ofReduceBool)"
+      "kernel_reduction": "36 decide +kernel certificates + 3 structural-induction soundness lemmas (zero native_decide, zero Lean.ofReduceBool)"
     },
     "WeylBISEDefs.lean": {
       "lines": 376,
@@ -215,9 +222,16 @@
   ],
   "certdata_axioms_summary": {
     "total_theorems": 39,
+    "decide_kernel_count": 36,
+    "inductive_soundness_lemmas": 3,
     "axiom_free_count": 32,
     "propext_only_count": 4,
     "propext_quot_sound_count": 3,
     "zero_ofReduceBool_sorryAx_trustCompiler": true
-  }
+  },
+  "scope_boundaries": [
+    "Discrete finite-set fundamental-domain variance `fdVar R` and coset energy `F(t)` are proved unconditionally for `2D_4 ⊂ D_4`, `4D_4 ⊂ D_4`, and `2E_8 ⊂ E_8`; continuous Voronoi second moments `G(Lambda)` and uniqueness up to affine Weyl symmetry are not exported in the concrete certificate theorems.",
+    "16D HiDM (`hidm_e8_glue_embedding_and_witness`) witnesses a `2^40`-element subset of `E_8 x E_8` using the 1D-ray glue-coset witness `gluePt c k = glueBase c + (2k, 0, 0, 0)` rather than minimum-norm spherical shells; spherical-shell quantization MSE/energy, concrete coordinate bit-width packing, and GPU microarchitectural effects remain outside Lean.",
+    "`hidmL0HonestSignedBytes = 4080` and `hidmTotalHonestBytes = 5296 > 4096` are proved for the algebraic 2-byte/entry SRAM model (backed by the 8+8 odd-4-tuple half-integer sign-orbit split proved in `hidm_e8_glue_embedding_and_witness` and schedule-derived zero-remainder L1/L2 slot counts)."
+  ]
 }

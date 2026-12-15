@@ -4,7 +4,7 @@ import Mathlib.Analysis.SpecialFunctions.Log.Base
 /-!
 # QuantGeometryConvexDefs
 Lightweight Mathlib Convex / Transcendental definitions (ZERO `Spectrum`, ZERO `MeasureTheory`)
-for Wave-3 Core-2 (`Paper #9 Core`):
+for Quantization Geometry (`quant_geometry`; `U1.2(3)` backs Paper #10 Thm. 2):
   - `U1.2(3)`: Equalized uniform half-bit vs optimal 2-tier `{R_0, R_0 + 1}` crossover
     & top-`θ` rearrangement optimality.
   - `U2.3(3)`: Exact `Real.rpow` Router-Alignment Inversion threshold.

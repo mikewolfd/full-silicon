@@ -87,11 +87,11 @@ theorem thm_u2_4_sylvester_kronecker_cancellation
 theorem thm_u2_4_sylvester_H2_witness :
     ∀ i j : Fin 2, matMulInt H2Int H2Int i j = scaleMatInt 2 (idMatInt 2) i j := by sorry
 
-/-- `U2.4(1b)`: Rational squared Hadamard spike bound `(dot u w)² ≤ (M + a)²`
-    (for `a ≥ 0` with `(g - 1) S_tail ≤ a²`) and sharp spike-dominance peak contraction:
-    for `g = n + 1 ≥ 4` and `(g - 1) S_tail ≤ (g / 4) M²`, weak contraction `(dot u w)² / g ≤ M²`
-    holds unconditionally, strict contraction `< M²` holds whenever `g ≥ 5` OR the tail inequality
-    is strict (`(g - 1) S_tail < (g / 4) M²`), and `g = 4, w = (3, 1, 1, 1)` attains equality. -/
+/-- `U2.4(1b)` Unnormalized Spike Bound: Rational squared Hadamard spike bound
+    `(dot u w)² ≤ (M + a)²` for `u_i² = 1`, `|w 0| ≤ M`, and `n · S_tail ≤ a²` (`a ≥ 0`).
+    Normalized peak contraction `(dot u w)² / g ≤ M²` (strict for `g ≥ 5` or strict tail)
+    and the `g = 4, w = (3, 1, 1, 1)` equality witness are proved immediately below in
+    `thm_u2_4_hadamard_spike_contraction_sharp` and `thm_u2_4_hadamard_g4_boundary_witness`. -/
 theorem thm_u2_4_hadamard_spike_bound_and_contraction
     {n : Nat} (u w : Fin (n + 1) → Rat) (M a : Rat)
     (hu : ∀ i, u i * u i = 1)
@@ -100,7 +100,7 @@ theorem thm_u2_4_hadamard_spike_bound_and_contraction
     (h_tail : (n : Rat) * normSq (fun j : Fin n => w j.succ) ≤ a * a) :
     dot u w * dot u w ≤ (M + a) * (M + a) := by sorry
 
-/-- `U2.4(1b)` Peak Contraction & Exact `g = 4` Sharpness Boundary. -/
+/-- `U2.4(1b)` Peak Contraction (`g = n+1 ≥ 4`, weak `≤ M²`, strict `< M²` if `g ≥ 5` or strict tail). -/
 theorem thm_u2_4_hadamard_spike_contraction_sharp
     {n : Nat} (u w : Fin (n + 1) → Rat) (M : Rat)
     (hn : 3 ≤ n) (hu : ∀ i, u i * u i = 1)
@@ -219,8 +219,8 @@ theorem thm_u3_3_dual_gate_feasibility_iff
 
 /-! ## Group 4: `U4.3` (+ Rescued `U4.2(2)` & `int8_ef4` Matched-Pole Discovery `I1`) -/
 
-/-- `U4.3(1)`: State-blind half-integer mixed-rate contamination via strict rational convexity
-    of `2^{-k}` (`a < m < b`) divided by `1 - g² > 0`. -/
+/-- `U4.3(1)`: State-blind half-bit (`k = 2 B`, `4^{-B} = 2^{-k}`) mixed-rate contamination via
+    strict convexity of `2^{-k}` (`a < m < b`) times scalar stationary AR(1) gain `c / (1 - g²)`. -/
 theorem thm_u4_3_state_blind_mixed_rate_contamination
     (a m b : Nat) (ham : a < m) (hmb : m < b)
     (c g : Rat) (hc : 0 < c) (hg : rabs g < 1) :
@@ -280,10 +280,10 @@ theorem thm_u4_3_negctrl_r10bis_oscillation_bounded :
       distSq (multLoopStep zeroMat2 negTwoId2 e0Vec2 r) e0Vec2 ≤ 4 := by sorry
 
 /-- `U4.3(3b)` (Repaired `R10-ter` + Fixed-Vector Negative Control):
-    (a) For ANY `d × d` matrix `W_hat` (`d ≥ 1`) with nonzero rows and ANY row-isotropic residual
-        ensemble `E_k` (`∑_k E_{k,i,j} E_{k,i,l} = R_i δ_{j,l}`), per-row diagonal scaling removes
-        at most (and at optimum exactly) fraction `1 / d` of total residual Frobenius energy,
-        leaving `≥ (1 - 1 / d) ∑_k ‖E_k‖_F²`.
+    (a) For ANY `d × d` matrix `W_hat` (`d ≥ 1`) with nonzero rows and any `d`-sample
+        row-isotropic residual ensemble `E : Fin d → Fin d → Fin d → Rat` (`∑_k E_{k,i,j} E_{k,i,l} = R_i δ_{j,l}`),
+        per-row diagonal scaling removes at most (and at optimum exactly) fraction `1 / d` of total
+        residual Frobenius energy, leaving `≥ (1 - 1 / d) ∑_k ‖E_k‖_F²`.
     (b) Explicit `R10-ter` fixed-vector negative control: on any fixed vector `y, y_hat` with
         nonzero entries, diagonal scaling `s_i = y_i / y_hat_i` achieves exact `0` error. -/
 theorem thm_u4_3_matrix_diag_scaling_ceiling_and_r10ter_negctrl
@@ -446,9 +446,9 @@ theorem thm_u6_1_pessimistic_min_fpr_and_tpr_dual
     probEvent p_val (fun i => decide (τ ≤ minFin (fun j => R j i))) ≤
       minFin (fun j => probEvent p_val (fun i => decide (τ ≤ R j i))) := by sorry
 
-/-- `U6.1(3b)`: Exact product contraction under independent binary verifiers over the full `2^m`
-    outcome space (`sumBoolVec (indepWeight q) = 1`, unanimous acceptance probability `= prodFin q`,
-    and strict contraction `prodFin q < minFin q` for `m ≥ 2` and `0 < q_j < 1`). -/
+/-- `U6.1(3b)`: Independent binary verifiers over `{0, 1}^m`: `0 ≤ indepWeight q b`,
+    `sumBoolVec (indepWeight q) = 1`, and unanimous acceptance probability `= prodFin q`
+    (strict contraction `prodFin q < minFin q` for `m ≥ 2` is proved immediately below). -/
 theorem thm_u6_1_pessimistic_min_independent_product
     {m : Nat} (q : Fin m → Rat)
     (hq0 : ∀ j, 0 ≤ q j) (hq1 : ∀ j, q j ≤ 1) :

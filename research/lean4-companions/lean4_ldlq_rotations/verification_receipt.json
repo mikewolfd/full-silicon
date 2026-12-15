@@ -1,5 +1,6 @@
 {
-  "suite": "wave2_lean4_suite4_ldlq_rotations",
+  "suite": "ldlq_rotations",
+  "legacy_suite": "wave2_lean4_suite4_ldlq_rotations",
   "ticket": "fs-ohy7",
   "round": 2,
   "workspace": "research/lean4-companions/lean4_ldlq_rotations",
@@ -227,15 +228,12 @@
     }
   ],
   "explicit_scope_outside_lean": [
-    "Cluster 2A (outside 2A-alg target): S_4 mixed-partition evaluation (134431/1700 in frozen_cluster2_proofs_v2.md); Theorem 2A.1(4) Karamata/majorization strict maximality of monotonic sorting; Theorem 2A.2 (rank-r Woodbury formula, log-det concavity telescope, r=1 constancy, asymptotic Gaussian spiked-covariance counterexample); Theorem 2A.3 (general G-block precision-diagonal and last-block bounds).",
-    "Cluster 2B (outside Suite 4 target list): Block-LDL^T factorization existence theorem on Fin G x Fin B (scalar existence is proved in thm_2b_posDef_exists_unit_ldl) and reverse-block U_b convention bridge; Theorem 2B.1 (PROUD right-whitening spectral-norm isometry bound); Proposition 2B.2 (2x2 diag(E)=0 surrogate-drift counterexample and smooth-path derivative cancellation); Theorem 2B.3(3) (2x2 PSD Frequent Directions residual family attaining lim E_LDLQ = rho^2/(1-rho^2)).",
+    "Cluster 2A (outside 2A-alg target): S_4 mixed-partition evaluation (134431/1700); Theorem 2A.1(4) Karamata/majorization strict maximality of monotonic sorting; Theorem 2A.2 (rank-r Woodbury formula, log-det concavity telescope, r=1 constancy, asymptotic Gaussian spiked-covariance counterexample); Theorem 2A.3 (general G-block precision-diagonal and last-block bounds); general permutation-rule predicate for col_rms_desc.",
+    "Cluster 2B (outside Suite 4 target list): Frequent Directions / VR-FD sketching algorithms and spectral-error guarantees (Group 2B proves abstract SPD-perturbation Cholesky-Kantorovich inequalities for arbitrary H_hat, H_true satisfying m*H_hat <= H_true <= M*H_hat or |x^T(H_true - H_hat)x| <= rho*x^T H_hat x); Block-LDL^T factorization existence theorem on Fin G x Fin B (scalar existence is proved in thm_2b_posDef_exists_unit_ldl) and reverse-block U_b convention bridge; Theorem 2B.1 (PROUD right-whitening spectral-norm isometry bound); Proposition 2B.2 (2x2 diag(E)=0 surrogate-drift counterexample and smooth-path derivative cancellation); Theorem 2B.3(3) (2x2 PSD Frequent Directions residual family attaining lim E_LDLQ = rho^2/(1-rho^2)).",
     "Cluster 3B (asymptotic RMT & x-coordinate substitution): Asymptotic random-matrix convergence of Theorem 3B.1 (MP weak convergence, Bai-Yin top eigenvalue, Vitali uniform integrability); x-coordinate substitution x(phi) = 1 + gamma - 2*sqrt(gamma)*cos(phi) into mpFourierIntegral; matrix Kronecker-product gramVnEntropy bridge beyond discrete product distributions; general Eckart-Young-Mirsky for arbitrary tensors.",
     "Cluster 3A (Clifford group quotient & continuous-sphere instantiation): Real Clifford quotient isomorphism C_n^R / P_n^R ~= O^+(2n, F_2), stabilizer support-size characterization, O^+(2n, F_2) transitivity on M_n, and infinite-product numerical limit lim mu(B_n) = 0.209711...; Haar-sphere 4th moment 3/(D(D+2)) derivation from O(D) Haar measure; explicit specialization of thm_3a_rht_fourth_moment_and_crossover row sign h to a row of sylvesterHadamard n; specialization of Hunt-Stein to (O(D), S^{D-1}, sigma) and the M_Haar = +infinity Tonelli case."
   ],
   "blind_referee_status": "CLEAN",
   "blind_referee_clean_round": 2,
-  "blind_referee_round1_receipt": "blind_referee_round1_receipt.json",
-  "blind_referee_round2_receipt": "blind_referee_round2_receipt.json",
-  "steal_audit_status": "COMPLETE",
-  "steal_harvest_report": "steal_harvest_report.md"
+  "steal_audit_status": "COMPLETE"
 }

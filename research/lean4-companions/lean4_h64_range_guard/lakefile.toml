@@ -7,6 +7,11 @@ moreLeanArgs = ["-j1"]
 [leanOptions]
 pp.unicode.fun = true
 
+# Only the three proof modules are buildable Lake libraries.
+# H64RangeEntrySpec.lean, H64RangeNormSpec.lean, and H64RangeGuardSpec.lean end
+# with bare `:= by` (no `sorry`) and serve as textual frozen-signature templates
+# for `audit_lean_proof.py --spec`.
+
 [[lean_lib]]
 name = "H64RangeEntry"
 
@@ -15,12 +20,3 @@ name = "H64RangeNorm"
 
 [[lean_lib]]
 name = "H64RangeGuard"
-
-[[lean_lib]]
-name = "H64RangeEntrySpec"
-
-[[lean_lib]]
-name = "H64RangeNormSpec"
-
-[[lean_lib]]
-name = "H64RangeGuardSpec"

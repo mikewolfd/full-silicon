@@ -81,7 +81,7 @@ theorem rpow_strict_mono_base {x y : Rat} (hx : 0 ≤ x) (hxy : x < y) :
 theorem rat_mul_div_cancel {a b : Rat} (ha : a ≠ 0) : a * (b / a) = b := by
   rw [Rat.mul_comm, Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel a ha, Rat.mul_one]
 
-/-- Exact completion-of-square identity for a strictly convex quadratic `a * t^2 - 2 * b * t + c`. -/
+/-- Exact completion-of-square identity for any nondegenerate quadratic `a * t^2 - 2 * b * t + c` (`a ≠ 0`). -/
 theorem quad_vertex_identity (a b c t : Rat) (ha : a ≠ 0) :
     a * (t * t) - 2 * b * t + c =
       a * ((t - b / a) * (t - b / a)) + (c - (b * b) / a) := by

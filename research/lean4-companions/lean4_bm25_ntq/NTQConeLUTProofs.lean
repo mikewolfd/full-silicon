@@ -1,12 +1,12 @@
 import Init.Data.Rat
 
 /-!
-# Package 6 (`fs-sh6e`): Exact Centered-Cone Unbiased `alpha*(q)` + `-0.5||d-mu||^2` Identity,
-# Zero-Norm Sentinel Conservation, & `256 B`/`1 KiB` FP16 LUT Exactness
+# Package 6 (`fs-sh6e`): Deterministic Centered-Cone `alpha*(q)` Vector Algebra,
+# Zero-Norm Sentinel, `256 B`/`1 KiB` FP16 LUT Footprints, & Sign-XOR Preservation
 
 Pure-kernel Lean 4.36 proof matching frozen `NTQConeLUTSpec.lean`
 (`Init.Data.Rat` only, zero Mathlib, zero `sorry`, zero `native_decide`,
-zero custom axioms).
+zero custom axioms; Gaussian SQNR & LUT-vs-Horner live in `verify_ntq_exact_q.py`).
 -/
 
 /-- Exact rational absolute value. -/
@@ -49,10 +49,10 @@ def rawCenteredScore (q_const alpha bias_d scale_d dot_qc : Rat) : Rat :=
 def maskedCenteredScore (is_zero : Bool) (q_const alpha bias_d scale_d dot_qc : Rat) : Rat :=
   if is_zero then 0 else rawCenteredScore q_const alpha bias_d scale_d dot_qc
 
-/-- Positive-half FP16 LUT footprint in bytes: 8 coarse cells × `2^k_fine` fine levels × 2 B FP16. -/
+/-- Positive-half 2 B FP16 LUT footprint (`8 * 2^k_fine * 2` B; 4 B FP32 LUT is `2×` larger). -/
 def ntqPosTableBytes (k_fine : Nat) : Nat := 8 * (2 ^ k_fine) * 2
 
-/-- Apple Silicon M4/M5 P-core L1 data cache size (`128 KiB = 131072` bytes). -/
+/-- Apple Silicon M4/M5 P-core L1D (`128 KiB = 131072` B; excludes `64 KiB` E-core L1D). -/
 def appleL1DBytes : Nat := 131072
 
 /-- Branchless sign-XOR reconstruction from a positive-magnitude LUT entry. -/
@@ -259,9 +259,9 @@ private theorem energy_ratio_bound {q mu : List Rat} {c m_ub : Rat}
 
 /-! ## Frozen Target Theorems -/
 
-/-- Theorem 6.1: Exact Centered-Cone Unbiased Inner-Product Identity unifying `osq_4b`
-    (`alpha = 1`), `fs-1e93` (`alpha = alpha*(q)`), and unbiased centered `NTQ-4b`,
-    together with the exact vector decomposition `q = (q - alpha μ) + alpha μ`. -/
+/-- Theorem 6.1: Deterministic rational unit-sphere centered-cone inner-product identity over
+    `List Rat` (specializing to `alpha = 1` and `alpha ≠ 0`) with `q = (q - alpha μ) + alpha μ`.
+    Formalizes exact vector algebra only (no 4-bit quantizer, expectation, or SQNR in Lean). -/
 theorem centered_cone_alpha_identity (q d mu : List Rat) (alpha : Rat)
     (hqm : q.length = mu.length) (hdm : d.length = mu.length)
     (hq : vnorm2 q = 1) (hd : vnorm2 d = 1) :
@@ -422,7 +422,7 @@ theorem centered_beats_uncentered_on_narrow_cone (q mu : List Rat)
     rw [hval] at hratio
     grind
 
-/-- Theorem 6.3a: Per-doc `zero_mask` gating preserves exact `0 = ⟨q, 0⟩` under ANY finite `alpha`. -/
+/-- Theorem 6.3a: Interface check (`vdot q (vzero n) = 0` & `maskedCenteredScore true = 0`); substantive leakage proof is 6.3b. -/
 theorem zero_mask_preserves_exact_zero (q : List Rat) (n : Nat)
     (q_const alpha bias_d scale_d dot_qc : Rat) :
     vdot q (vzero n) = 0 ∧
@@ -463,25 +463,25 @@ theorem unmasked_interior_zero_leaks_q_const (q mu : List Rat) (alpha dot_qc : R
     rw [h0_sub, hcross]
     grind
 
-/-- Theorem 6.4a: Exact positive-half FP16 LUT byte footprints (`256 B` and `1024 B`). -/
+/-- Theorem 6.4a: Exact positive-half 2 B FP16 LUT sizes (`256 B`, `1024 B`; 4 B FP32 LUT is `512 B`, `2048 B`). -/
 theorem ntq_lut_exact_bytes :
     ntqPosTableBytes 4 = 256 ∧ ntqPosTableBytes 6 = 1024 := by
   decide +kernel
 
-/-- Theorem 6.4b: Both `256 B` (`< 0.2%`) and `1 KiB` (`< 0.8%`) LUTs occupy `< 1%` of `128 KiB` L1D. -/
+/-- Theorem 6.4b: FP16 LUTs occupy `< 1%` of `128 KiB` P-core L1D (not `64 KiB` E-core or `2048 B` FP32 `k_fine=6`: `1.5625%`). -/
 theorem ntq_lut_under_1pct_l1d :
     ((ntqPosTableBytes 4 : Rat) / (appleL1DBytes : Rat)) < (2 / 1000 : Rat) ∧
     ((ntqPosTableBytes 6 : Rat) / (appleL1DBytes : Rat)) < (8 / 1000 : Rat) ∧
     ((ntqPosTableBytes 6 : Rat) / (appleL1DBytes : Rat)) < (1 / 100 : Rat) := by
   decide +kernel
 
-/-- Theorem 6.4c: Sign-XOR LUT error preservation & polynomial accuracy-dominance criterion.
-    Separates true codebook `exactTable` from stored table `storedTable` (e.g., FP16 or FP32 LUT)
-    and polynomial approximation `poly`:
-    - Sign-XOR reconstruction preserves any table storage error bound `eps_lut` without amplification;
-    - When `storedTable = exactTable`, LUT reconstruction achieves exact `0` polynomial-fit error;
-    - LUT strictly beats `poly` on entry accuracy iff `|storedTable[idx] - exactTable[idx]| < |poly[idx] - exactTable[idx]|`
-      (honestly separating FP16 half-ULP rounding from FP32 LUT's `> 200×` accuracy win over Horner). -/
+/-- Theorem 6.4c: Sign-invariance of rational absolute error (`|±a - ±b| = |a - b|`) for arbitrary
+    uninterpreted functions `exactTable, storedTable, poly : Nat → Rat`:
+    - Sign-XOR reconstruction preserves any pointwise bound `|storedTable idx - exactTable idx| ≤ eps_lut`;
+    - Pointwise equality `storedTable idx = exactTable idx` gives `0` reconstructed error;
+    - Reconstructed error comparison reduces iff to unsigned error `|storedTable idx - exactTable idx| < |poly idx - exactTable idx|`.
+    Scope: Lean formalizes no Horner polynomial or IEEE-754 rounding; concrete FP16 (`≤ 1/512`, worse than Horner)
+    and FP32 (`> 200×` better than Horner) LUT-vs-Horner checks live in `verify_ntq_exact_q.py` + `receipt_fs_sh6e.json`. -/
 theorem ntq_lut_zero_poly_error (exactTable storedTable poly : Nat → Rat)
     (eps_lut : Rat) (neg : Bool) (idx : Nat)
     (hstore : rabs (storedTable idx - exactTable idx) ≤ eps_lut) :

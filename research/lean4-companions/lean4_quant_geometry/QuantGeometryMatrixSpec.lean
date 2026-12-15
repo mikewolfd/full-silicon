@@ -2,7 +2,7 @@ import QuantGeometryMatrixDefs
 
 /-!
 # QuantGeometryMatrixSpec
-Frozen Mathlib Matrix-leaf specifications for Wave-3 Core-2 (`Paper #9 Core`):
+Frozen Mathlib Matrix-leaf specifications for Quantization Geometry (`quant_geometry`):
   - `U2.2(1)`: `thm_u2_2_reverse_cholesky_block_schur`,
     `thm_u2_2_hii_vs_dii_separation_and_waterfilling_regret`
   - `U4.1(1),(2)`: `thm_u4_1_ruiz_exact_spectral_norm`,

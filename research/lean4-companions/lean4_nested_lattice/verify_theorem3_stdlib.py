@@ -7,8 +7,9 @@ Verifies in ~20 seconds (zero third-party deps beyond Python stdlib + local elan
   3. Exhaustive #print axioms audit of EVERY public theorem strictly in
      [propext, Classical.choice, Quot.sound].
   4. Independent vacuity + hypothesis-satisfiability probe replay (blind_audit/run_vacuity_v2.py).
-  5. Canonical receipt integrity check on stage0_v2_results.json (zero OOB, unique <= 2^{d*R},
-     Newton-converged NTQ, exact A_2 Pareto endpoints).
+  5. Canonical receipt integrity check on the `finite_rate` block of stage0_v2_results.json
+     (zero OOB, cardinality <= 2^{d*R}, matched shared-gain shrunk field, and float-tolerance
+     NTQ excess_fine_loss_db >= -1e-6; pure stdlib receipt check, not zero-float).
 """
 
 from __future__ import annotations
@@ -34,7 +35,8 @@ def lean_env() -> dict[str, str]:
     elan_bin = str(Path.home() / ".elan" / "bin")
     env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
     env["ELAN_TOOLCHAIN"] = "leanprover/lean4:v4.36.0"
-    env.setdefault("TMPDIR", "/private/tmp")
+    if Path("/private/tmp").is_dir():
+        env.setdefault("TMPDIR", "/private/tmp")
     return env
 
 
@@ -88,7 +90,8 @@ def main() -> None:
     print(f"[1/5] Static hygiene PASS ({len(theorems)} public theorems, 0 sorry/axiom/native_decide)")
 
     # 2. Pure-Init Lean 4.36.0 compile + 3. #print axioms for ALL public theorems
-    with tempfile.TemporaryDirectory(dir="/private/tmp") as td:
+    tmp_root = "/private/tmp" if Path("/private/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         tmp_lean = Path(td) / "VerifyAllAxioms.lean"
         print_block = "\n".join(f"#print axioms {name}" for name in theorems)
         tmp_lean.write_text(src + "\n\n-- Automated Axiom Check\n" + print_block + "\n", encoding="utf-8")
@@ -128,7 +131,7 @@ def main() -> None:
     # 4. Vacuity & witness probes
     if VACUITY_SCRIPT.exists():
         vproc = subprocess.run(
-            [sys.executable, str(VACUITY_SCRIPT)],
+            [sys.executable, "-B", str(VACUITY_SCRIPT)],
             env=env,
             capture_output=True,
             text=True,

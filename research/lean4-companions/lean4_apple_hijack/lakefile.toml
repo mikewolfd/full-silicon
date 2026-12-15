@@ -1,7 +1,14 @@
 name = "apple_hijack"
 version = "0.1.0"
 keywords = ["math"]
-defaultTargets = ["AppleHijackProofs", "AppleHijackExtProofs", "AppleHijackGroupIProofs"]
+defaultTargets = [
+  "AppleHijackProofs",
+  "AppleHijackExtProofs",
+  "AppleHijackGroupIProofs",
+  "AppleHijackChecks",
+  "AppleHijackExtChecks",
+  "AppleHijackGroupIChecks",
+]
 moreLeanArgs = ["-j1"]
 
 [leanOptions]
@@ -39,3 +46,12 @@ name = "AppleHijackGroupISpec"
 
 [[lean_lib]]
 name = "AppleHijackGroupIProofs"
+
+[[lean_lib]]
+name = "AppleHijackChecks"
+
+[[lean_lib]]
+name = "AppleHijackExtChecks"
+
+[[lean_lib]]
+name = "AppleHijackGroupIChecks"

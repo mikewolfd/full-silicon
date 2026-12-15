@@ -8,6 +8,9 @@ moreLeanArgs = ["-j1"]
 pp.unicode.fun = true
 
 [[lean_lib]]
+name = "SO3DesignQuantDefs"
+
+[[lean_lib]]
 name = "SO3DesignQuantSpec"
 
 [[lean_lib]]

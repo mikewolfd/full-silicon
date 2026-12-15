@@ -12,9 +12,9 @@ Matches `BF16RooflineProofs.lean` declaration-for-declaration up to `:=`.
   normal magnitudes `≥ 2^{-7}`, `128..254` for `|x| ≥ 2.0`), so lossless base+offset bitwidths satisfy `bw ≤ 8`.
 - In `gaac_zero_fraction_critical_threshold`, the contamination formula `q = 1 - (1 - p)^64` assumes
   **i.i.d. uniform zero placement** across the 64 elements of each block (structured/clustered zeros can
-  produce smaller `q`). Both the `bwZero = 8` regime (`∃ j, exps j ≥ 128` in each zero block, killed at
-  `p ≥ 1/1600`) and the weaker `bwZero = 7` regime (`∃ j, exps j ≥ 120` in each zero block, killed at
-  `p ≥ 1/1450` via Bernoulli bound and `p ≥ 1/1500` exact) are formalized explicitly.
+  produce smaller `q`). In Lean, both `bwZero = 8` (`∃ j, exps j ≥ 128` per zero block, `p ≥ 1/1600`)
+  and `bwZero = 7` (`∃ j, exps j ≥ 120` per zero block, `p ≥ 1/1450` via Bernoulli bound) are proved;
+  the tighter `bwZero = 7` exact point `p = 1/1500` is additionally checked in `verify_bf16_exact_q.py`.
 - `loomBytes` and `splitzipBytes` model asymptotic per-element payload bytes (omitting fixed per-slab
   palette/header overhead, negligible on multi-MiB slabs).
 - `tPipe` models steady-state double-buffered pipelined I/O + decode wall time (omitting 1-chunk

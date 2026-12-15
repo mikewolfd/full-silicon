@@ -9,13 +9,13 @@ zero `sorry`, zero `native_decide`, zero custom axioms).
 Matches `ECE8Spec.lean` declaration-for-declaration up to `:=`.
 
 ## Explicit Modeling Scope
-- `e8ShellCount k` encodes the classical Jacobi theta-series identity `Θ_{E₈}(q) = E₄(q)`
-  (`N_{E₈}(0) = 1`, `N_{E₈}(2k) = 240 · σ₃(k)` for `k ≥ 1`) by definition; direct lattice
-  enumeration parity for `k = 0..6` is additionally cross-checked in `verify_ec_e8_exact_q.py`.
-- In `plugin_ceiling_violates_shannon_rd_327680`, `(381/500) * log₂(10) > (381/500) * (93/28) > 2.53`
-  is specifically the **i.i.d. Gaussian** Shannon rate-distortion lower bound `R_N(15.24 dB)`
-  (which maximizes `R(D)` under MSE at fixed variance; for non-Gaussian/correlated weights `X`,
-  the plug-in violation applies whenever `D_KL(p_X || N) + I_corr < 253/100 - 55/24 = 143/600 ≈ 0.238 bpw`).
+- `e8ShellCount k` encodes Jacobi `Θ_{E₈}(q) = E₄(q)` (`1` at `0`, `240·σ₃(k)` for `k ≥ 1`) by
+  definition; direct lattice DP parity for `k = 0..6` is cross-checked in `verify_ec_e8_exact_q.py`.
+- In `plugin_ceiling_violates_shannon_rd_327680`, `(381/500)·log₂(10) > 2.53` is the **i.i.d. Gaussian**
+  Shannon RD floor `R_N(15.24 dB)` (violation holds whenever `D_KL(p_X || N) + I_corr < 143/600 ≈ 0.238 bpw`).
+- `finProdCodeLen` models idealized / Benford-stationary quantized-frequency ANS cross-entropy
+  `∑ (c_i/M) log₂(L/F_i)` (exact for rANS and asymptotic tANS; omits `< 0.002 bpw` `O(1/L)` finite-state
+  spread residual at `L = 512`). Per-weight Pair-tANS bounds divide per-pair bounds by `2` weights/pair.
 -/
 
 /-- Exact rational natural-number power. -/
@@ -48,7 +48,7 @@ def finSumWhere {K : Nat} (p : Fin K → Bool) (f : Fin K → Nat) : Nat :=
 def finCountWhere {K : Nat} (p : Fin K → Bool) : Nat :=
   finSum (fun i => if p i then 1 else 0)
 
-/-- Exact log-free exponentiated tANS code length `∏_{p i, c_i > 0} (L / F_i)^(c_i)` over subset `p`. -/
+/-- Exact log-free exponentiated idealized quantized-frequency ANS code length `∏_{p i, c_i > 0} (L / F_i)^(c_i)` over subset `p`. -/
 def finProdCodeLen (L : Nat) : {K : Nat} → (Fin K → Bool) → (Fin K → Nat) → (Fin K → Nat) → Rat
   | 0, _, _, _ => 1
   | _ + 1, p, c, F =>

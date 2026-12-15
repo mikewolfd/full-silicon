@@ -20,7 +20,7 @@ def exactPayloadBits (df b : Nat) : Nat := df * b
     to a `B`-element block at `b` bits/slot plus `h`-bit header. -/
 def padWasteBits (B h df b : Nat) : Nat := h + (B - df) * b
 
-/-- Exact VByte bit cost for a single unsigned `b`-bit gap (`b ≥ 1`, 7 payload bits/byte). -/
+/-- VByte bit cost for an unsigned `b`-bit gap (`b ≥ 1`, 7 payload bits/byte; `vbyteBits 0 = 0`, all theorems guard `b ≥ 2`). -/
 def vbyteBits (b : Nat) : Nat := 8 * ((b + 6) / 7)
 
 /-- Total postings across a list of `(df, b)` posting-list descriptors. -/
@@ -186,9 +186,9 @@ theorem corpus_pad16_waste_lower_bound (h b_min b_avg P_tot : Nat) (lists : List
       omega
     exact rat_div_le_div_of_le_pos (nat_cast_le_rat hnat) hP_pos
 
-/-- Theorem 5.1c: Exact FiQA corpus integer certificate using FiQA's live-verified counts
-    (`N_terms = 78280`, `N_short = 66373`, `P_short = 170499`, `N_long = 11907`, `P_tot = 4849319`)
-    and per-bitwidth histograms (`original` and `rgp_ginger`). Certifies:
+/-- Theorem 5.1c: Pure rational arithmetic certificate (`decide +kernel`) on hardcoded FiQA
+    integer literals (`N_short = 66373`, `P_short = 170499`, `P_tot = 4849319`, histogram sums)
+    backed by bundled snapshots (`fiqa_exact_histogram.json`, `receipts/*.json`), not raw FiQA corpus parsing:
     - exact dummy-slot count (`891469`) and weighted-average bitwidth `≥ 15` (discharging
       `corpus_pad16_waste_lower_bound`'s `b_avg` precondition for both orderings),
     - parametric lower bounds `> 1.1` (at `b_avg = 6`) and `> 2.2` b/id (for any `b_avg ≥ 12`),
@@ -238,10 +238,10 @@ theorem fiqa_pad16_bloat_certificate (b_avg : Nat) (hb12 : 12 ≤ b_avg) :
     decide +kernel
   exact ⟨h0, havg_rgp, havg_orig, h1, h2, h3, h4, h5, h6, h7, h8⟩
 
-/-- Theorem 5.1d: Naive 16-pad strictly exceeds VByte on short lists (both per-list for all
-    `1 ≤ df ≤ 4`, `b ≥ 2` and `1 ≤ df ≤ 8`, `b ≥ 8`, and on FiQA's exact `N_short = 66373`,
-    `P_short = 170499` corpus: worst-case 24-bit VByte saves `> 2.65` b/id over just the
-    `64285` `b = 16` short lists, and exact RGP VByte saves `> 2.97` b/id over all short lists). -/
+/-- Theorem 5.1d: Naive 16-pad (`h = 4`) exceeds 0-header docID-gap VByte strictly on the scoped
+    regimes `(1 ≤ df ≤ 4, b ≥ 2)` and `(1 ≤ df ≤ 8, b ≥ 8)` (fails outside, e.g. `df = 5, b = 2`,
+    see `verify_bm25_exact_q.py` NC1), plus rational arithmetic on hardcoded FiQA snapshot literals
+    (`> 2.65` b/id over `64285` `b = 16` short lists; `> 2.97` b/id over all RGP short lists). -/
 theorem naive_pad16_exceeds_vbyte_on_short_lists (df b : Nat) :
     (1 ≤ df → df ≤ 4 → 2 ≤ b → df * vbyteBits b < padBlockBits 16 4 b) ∧
     (1 ≤ df → df ≤ 8 → 8 ≤ b → df * vbyteBits b < padBlockBits 16 4 b) ∧
@@ -310,14 +310,14 @@ theorem optpfd128_beats_bp128_on_jump (b b_out b_exc e : Nat)
     subst he
     constructor <;> omega
 
-/-- Theorem 5.2c: Exact `OptPFD128` vs `AdaptiveGap-16` dominance:
+/-- Theorem 5.2c: Exact `OptPFD128` (16-bit packed header) vs `AdaptiveGap-16` dominance:
     - Conjunct 1: symmetric equal-skip comparison (identical `skip_bits` on both codecs,
       matching `run_probes_bcde.py` / `blind_audit_bcde_receipt.json` where both pay `+32b`
       per `W = 128` block);
     - Conjunct 2: asymmetric comparison when `AdaptiveGap-16` pays an external 32-bit `W = 128`
       skip-offset while `OptPFD128` is evaluated without external skip offset;
-    - Conjuncts 3–4: strict dominance regimes (`b_exc ≤ 16, b_out - b ≥ 2`, and universal
-      byte-aligned `b_exc = 8 * ceil((b_out - b)/8)` for all `1 ≤ e = s ≤ 8, b < b_out`). -/
+    - Conjuncts 3–4: strict dominance requires distinct sub-blocks (`1 ≤ e = s ≤ 8`; fails when
+      exceptions cluster with `s < e`, see NC2) and `b_exc ≤ 16, b_out - b ≥ 2` or byte-aligned `b_exc`. -/
 theorem optpfd128_beats_ag16_on_jumps (b b_out b_exc e s skip_bits : Nat)
     (hb : b ≤ b_out) (hs : s ≤ 8) :
     (optpfd128Bits b b_exc e + skip_bits < ag16WithSkipBits b b_out s skip_bits ↔

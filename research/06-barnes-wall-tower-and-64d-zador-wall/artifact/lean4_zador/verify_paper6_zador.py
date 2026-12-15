@@ -38,7 +38,13 @@ sys.path.insert(0, str(AUDIT.parent))
 import audit_lean_proof as alp  # noqa: E402
 
 ENV = os.environ.copy()
-ENV["PATH"] = str(Path.home() / ".elan/bin") + ":" + ENV.get("PATH", "")
+_TC_BIN = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+ENV["PATH"] = (
+    (str(_TC_BIN) + ":" if _TC_BIN.exists() else "")
+    + str(Path.home() / ".elan/bin")
+    + ":/usr/bin:/bin:/usr/sbin:/sbin:"
+    + ENV.get("PATH", "")
+)
 ENV["RAYON_NUM_THREADS"] = "1"
 ENV["TMPDIR"] = "/private/tmp"
 
@@ -46,7 +52,7 @@ HEADLINE_VACUITY_THM = "bw64_zero_mc_lb_062240544"
 
 
 def swap_used_mb() -> float:
-    out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True)
+    out = subprocess.check_output(["/usr/sbin/sysctl", "-n", "vm.swapusage"], text=True)
     m = re.search(r"used\s*=\s*([0-9.]+)M", out)
     return float(m.group(1)) if m else -1.0
 
@@ -249,7 +255,7 @@ def main() -> None:
         # Step 0: Ensure all 4 modules are built
         builds = {}
         for mod in ["Paper6ZadorDefs", "Paper6ZadorInterval", "Paper6ZadorSpec", "Paper6ZadorProofs"]:
-            r = run_timed(["lake", "build", mod])
+            r = run_timed(["lake", "--offline", "build", mod])
             assert r["rc"] == 0, f"lake build {mod} failed:\n{r['stdout']}\n{r['stderr']}"
             builds[mod] = slim_metrics(r)
             print(f"[PASS] lake build {mod}: wall={r['wall_s']}s rss={r['max_rss_gib']}GiB fp={r['peak_fp_mib']}MiB swaps={r['proc_swaps']}", flush=True)
@@ -294,7 +300,7 @@ def main() -> None:
                 tf.write(code)
                 p = Path(tf.name)
             try:
-                r = run_timed(["lake", "env", "lean", "-j1", str(p)])
+                r = run_timed(["lake", "--offline", "env", "lean", "-j1", str(p)])
                 assert r["rc"] == 0, f"dump_exprs({target_mod}) failed:\n{r['stdout']}\n{r['stderr']}"
                 return [ln for ln in r["stdout"].splitlines() if "|" in ln]
             finally:
@@ -311,7 +317,7 @@ def main() -> None:
             tf.write(ax_code)
             ax_p = Path(tf.name)
         try:
-            r_ax = run_timed(["lake", "env", "lean", "-j1", str(ax_p)])
+            r_ax = run_timed(["lake", "--offline", "env", "lean", "-j1", str(ax_p)])
             assert r_ax["rc"] == 0, r_ax["stdout"] + r_ax["stderr"]
             allowed = {"propext", "Classical.choice", "Quot.sound"}
             ax_map = {}
@@ -344,7 +350,7 @@ def main() -> None:
                 "--theorem", HEADLINE_VACUITY_THM,
             ], capture_output=True, text=True)
             assert p_emit.returncode == 0 and hl_probe.exists(), p_emit.stdout + p_emit.stderr
-            r_hl = run_timed(["lake", "env", "lean", "-j1", str(hl_probe)])
+            r_hl = run_timed(["lake", "--offline", "env", "lean", "-j1", str(hl_probe)])
             assert r_hl["rc"] != 0, f"Official --emit-vacuity-probe unexpectedly succeeded for {HEADLINE_VACUITY_THM}!"
             receipt["layer1_official_vacuity_headline"] = {
                 "theorem": HEADLINE_VACUITY_THM,
@@ -363,7 +369,7 @@ def main() -> None:
             tf.write(vac_src)
             vac_path = Path(tf.name)
         try:
-            r_vac = run_timed(["lake", "env", "lean", "-j1", str(vac_path)])
+            r_vac = run_timed(["lake", "--offline", "env", "lean", "-j1", str(vac_path)])
             assert r_vac["rc"] != 0, "Batched vacuity file unexpectedly succeeded!"
             err_lines = []
             for ln in (r_vac["stdout"] + "\n" + r_vac["stderr"]).splitlines():
@@ -389,7 +395,7 @@ def main() -> None:
 
     if "layer2" in stages:
         # Layer 2: leanchecker
-        r_lc = run_timed(["lake", "env", "leanchecker", "Paper6ZadorProofs"])
+        r_lc = run_timed(["lake", "--offline", "env", "leanchecker", "Paper6ZadorProofs"])
         assert r_lc["rc"] == 0, f"leanchecker failed:\n{r_lc['stdout']}\n{r_lc['stderr']}"
         receipt["layer2_leanchecker"] = slim_metrics(r_lc)
         print(f"[PASS] Layer 2 leanchecker Paper6ZadorProofs: wall={r_lc['wall_s']}s rss={r_lc['max_rss_gib']}GiB swaps={r_lc['proc_swaps']}", flush=True)
@@ -399,7 +405,7 @@ def main() -> None:
         # Layer 3: leanchecker-paranoid on Defs, Interval, Proofs
         lcp_map = {}
         for mod in ["Paper6ZadorDefs", "Paper6ZadorInterval", "Paper6ZadorProofs"]:
-            r_lcp = run_timed(["lake", "env", "leanchecker-paranoid", mod])
+            r_lcp = run_timed(["lake", "--offline", "env", "leanchecker-paranoid", mod])
             assert r_lcp["rc"] == 0, f"leanchecker-paranoid {mod} failed:\n{r_lcp['stdout']}\n{r_lcp['stderr']}"
             lcp_map[mod] = slim_metrics(r_lcp)
             print(f"[PASS] Layer 3 leanchecker-paranoid {mod}: wall={r_lcp['wall_s']}s rss={r_lcp['max_rss_gib']}GiB swaps={r_lcp['proc_swaps']}", flush=True)
@@ -412,7 +418,7 @@ def main() -> None:
         nanoda_cfg = Path("/private/tmp/nanoda_paper6_zador.json")
         try:
             r_exp = run_timed(
-                ["lake", "env", "leanexport", "Paper6ZadorProofs", "--"] + thms,
+                ["lake", "--offline", "env", "leanexport", "Paper6ZadorProofs", "--"] + thms,
                 stdout_file=ndjson_path,
             )
             assert r_exp["rc"] == 0, f"leanexport failed:\n{r_exp['stderr']}"
@@ -430,7 +436,7 @@ def main() -> None:
                 "string_extension": True,
                 "pp_decl_max_length": 200,
             }, indent=2) + "\n")
-            r_nan = run_timed(["lake", "env", "nanoda_bin", str(nanoda_cfg)])
+            r_nan = run_timed(["lake", "--offline", "env", "nanoda_bin", str(nanoda_cfg)])
             assert r_nan["rc"] == 0, f"nanoda_bin failed:\n{r_nan['stdout']}\n{r_nan['stderr']}"
             nan_stdout = (r_nan["stdout"] or "").strip()[-400:]
             receipt["layer4_nanoda_rust"] = {

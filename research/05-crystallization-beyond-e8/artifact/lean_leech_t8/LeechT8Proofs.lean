@@ -1,7 +1,7 @@
 /-
   LeechT8Proofs.lean
   ==================
-  Complete 0-`sorry`, pure-kernel Lean 4.36 proofs of ALL 7 theorems in `LeechT8Spec.lean`
+  Complete 0-`sorry`, pure-kernel Lean 4.36 proofs of ALL 9 theorems in `LeechT8Spec.lean`
   for Paper #5 Leech Lattice `Λ₂₄` `T₈` Crystallization (`fs-55ym` Part B):
     - `leech_t8_phase8_collapse`           (Theorem L1: exact `P = 8` finite-phase collapse)
     - `leech_t8_voronoi_directional_caps`  (Theorem L2: `R₄ ≤ 1/4`, `R₆ ≤ 3/8` Voronoi caps)
@@ -10,7 +10,9 @@
     - `leech_t8_zero_mc_3box_dominance`    (Theorem L5: `dsBox0/1/2` cover all 8 polytope vertices)
     - `leech_t8_r4_half_shell_exact`       (Theorem L6: all `98,280` `R₄⁺` vectors in `Λ₂₄^int`, `‖v‖²=32`)
     - `leech_t8_orbit_cert_sound`          (Theorem L7: end-to-end pure-`Nat` Kronecker Cholesky-Gershgorin
-                                            → `0 < blochHessianQuad_Leech` algebraic soundness bridge!)
+                                            → `0 < blochHessianQuad_Leech` algebraic soundness bridge)
+    - `leech_t8_universal_envelopes_sound` (Theorem L8: unconditional `UniversalEnvelopesSound` over `ℝ`)
+    - `leech_t8_orbit_cert_sound_uncond`   (Theorem L7': unconditional orbit certificate soundness)
 
   ZERO `sorry`, ZERO `admit`, ZERO `native_decide`, ZERO custom axioms.
 -/
@@ -21,7 +23,7 @@ import LeechT8InnerBallData
 import LeechT8CertKernel
 import Mathlib.Tactic.IntervalCases
 
-namespace LeechT8Proofs
+namespace LeechT8Spec
 
 open LeechT8
 
@@ -2612,7 +2614,7 @@ theorem leech_t8_orbit_cert_sound
         · subst hij; simp; push_cast; ring
         · have hne : i.val ≠ j.val := fun h => hij (Fin.ext h)
           have hji : j ≠ i := fun h => hij h.symm
-          simp [hne, hji]; push_cast; ring
+          simp [hne, hji]; ring
       rw [sumFin_congr (fun i => sumFin_congr (fun j => hpt i j))]
       simp only [sumFin_sub, sumFin_single]
       have hQ : sumFin 24 (fun i => sumFin 24 (fun j =>
@@ -2656,10 +2658,10 @@ theorem leech_t8_orbit_cert_sound
           rcases b with ⟨bv, hbv⟩; interval_cases bv <;> rfl
         simp only [hi0, him, hbq, hjm, beq_self_eq_true, beq_iff_eq, Nat.succ_ne_zero, Bool.and_false, ↓reduceIte, Nat.add_sub_cancel, hkne]
         by_cases hij : i = j
-        · subst hij; simp; push_cast; ring
+        · subst hij; simp; ring
         · have hne : i.val ≠ j.val := fun h => hij (Fin.ext h)
           have hji : j ≠ i := fun h => hij h.symm
-          simp [hne, hji]; push_cast; ring
+          simp [hne, hji]; ring
       rw [sumFin_congr (fun b => sumFin_congr (fun i => sumFin_congr (fun j => hpt b i j)))]
       simp only [sumFin_sub, sumFin_single]
       have hQ :
@@ -2723,22 +2725,22 @@ theorem leech_t8_orbit_cert_sound
         have him : (24 * (a.val + 1) + i.val) % 24 = i.val := by omega
         have hbb : (24 * (b.val + 1) + j.val) / 24 = b.val + 1 := by omega
         have hjm : (24 * (b.val + 1) + j.val) % 24 = j.val := by omega
-        simp only [hba, him, hbb, hjm, beq_iff_eq, Nat.succ_ne_zero, Bool.and_self, ↓reduceIte, Nat.add_sub_cancel]
+        simp only [hba, him, hbb, hjm, beq_iff_eq, Nat.succ_ne_zero, ↓reduceIte, Nat.add_sub_cancel]
         by_cases hij : i = j <;> by_cases hab : a = b
-        · subst hij; subst hab; simp; push_cast; ring
+        · subst hij; subst hab; simp; ring
         · subst hij
           have hne_ab : a.val ≠ b.val := fun h => hab (Fin.ext h)
           have hba_ne : b ≠ a := fun h => hab h.symm
-          simp [hne_ab, hba_ne]; push_cast; ring
+          simp [hne_ab, hba_ne]; ring
         · subst hab
           have hne_ij : i.val ≠ j.val := fun h => hij (Fin.ext h)
           have hji_ne : j ≠ i := fun h => hij h.symm
-          simp [hne_ij, hji_ne]; push_cast; ring
+          simp [hne_ij, hji_ne]; ring
         · have hne_ab : a.val ≠ b.val := fun h => hab (Fin.ext h)
           have hba_ne : b ≠ a := fun h => hab h.symm
           have hne_ij : i.val ≠ j.val := fun h => hij (Fin.ext h)
           have hji_ne : j ≠ i := fun h => hij h.symm
-          simp [hne_ab, hba_ne, hne_ij, hji_ne]; push_cast; ring
+          simp [hne_ab, hba_ne, hne_ij, hji_ne]; ring
       rw [sumFin_congr (fun a => sumFin_congr (fun i => sumFin_congr (fun b => sumFin_congr (fun j => hpt a i b j))))]
       simp only [sumFin_add, sumFin_sub, sumFin_mul_left]
       -- Skew-PT `N_A` vanishes IDENTICALLY!
@@ -2871,4 +2873,4 @@ theorem leech_t8_orbit_cert_sound_uncond
       0 < blochHessianQuad_Leech Wvv4 WI4 Δ6 (fun i => t8Point cert.k0Num i + δ i) u :=
   leech_t8_orbit_cert_sound leech_t8_universal_envelopes_sound cert hbase hchk Wvv4 WI4 Δ6 hbox
 
-end LeechT8Proofs
+end LeechT8Spec

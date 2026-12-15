@@ -46,8 +46,8 @@ theorem slq_ear_tv_pinsker_fisher_rao_rtaq_chain {V : ℕ}
            `</think>` termination `Q(T) ≥ P(T) - ε_OOD`);
       (iii) operating-point evaluation at `c_H = 1, κ_shift = 2, E_cal = 1/2000, ε_OOD = 1/20`
             gives exact `alphaStar = 1/5` (`20%` general anchor, matching `fs-u0nb`'s `15–25%`);
-      (iv) **Negative Control (`α = 0` Lobotomy):** for every target `M > 0`, choosing
-           `E_dom = 0` and `E_gen = M + 1` gives `E_cal(α = 0) = 0` while `E_ood > M`. -/
+      (iv) **Negative Control (`α = 0` Lobotomy):** for every target `M : ℝ`, there exist
+           `e_dom, e_gen ≥ 0` giving `E_cal(α = 0) = 0` while `M < e_gen` (unbounded OOD bound). -/
 theorem anti_lobotomy_anchor_weight_alpha_star_and_negctrl
     (α E_dom E_gen E_ood c_H kappa_shift eps_OOD : ℝ)
     (hα0 : 0 < α) (hα1 : α ≤ 1)
@@ -66,8 +66,8 @@ theorem anti_lobotomy_anchor_weight_alpha_star_and_negctrl
 /-- **Theorem A3 (Domain-Divergence Geometric-Mean Phase Boundary & Exact 2-Domain Threshold):**
     For `L ≥ 1` layers, `M ≥ 1` domains, and strictly positive sensitivity profiles
     `s : Fin M → Fin L → ℝ`:
-      (i) **Exact KKT Waterfilling Lower Bound & Attainment:** for every `w > 0` and bit budget
-          `B`, `waterfillMin w B ≤ rdDistortion w R` for all `∑ R = B`, with exact attainment;
+      (i) **Exact Unconstrained KKT Waterfilling Lower Bound & Attainment:** for every `w > 0`
+          and `B : ℝ`, `waterfillMin w B ≤ rdDistortion w R` for all `R : Fin L → ℝ` (`∑ R = B`), attained;
       (ii) **Universal-vs-Specialized Concavity Inequality:**
            `(1/M) ∑_m waterfillMin (s m) B ≤ waterfillMin (avgDomainSens s) B`, with exact
            equality (`0` specialization gain!) whenever domains are proportional (`s m l = c m * s0 l`);

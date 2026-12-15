@@ -54,10 +54,10 @@
   "paranoid": false,
   "jobs": 1
  },
- "started_unix": 1797279626,
- "wall_sec": 4.3,
- "swap_used_mib_before": 4350.56,
- "swap_used_mib_after": 4350.56,
+ "started_unix": 1797302597,
+ "wall_sec": 4.9,
+ "swap_used_mib_before": 8379.75,
+ "swap_used_mib_after": 8371.75,
  "summary": {
   "suites": 35,
   "passed": 35,
@@ -260,9 +260,9 @@
      "ok": true,
      "errors": [],
      "warnings": [],
-     "files": 2,
+     "files": 3,
      "spec_files": 1,
-     "loc": 4708
+     "loc": 4789
     }
    },
    "ok": true,
@@ -398,7 +398,7 @@
      "warnings": [],
      "files": 6,
      "spec_files": 2,
-     "loc": 3880
+     "loc": 3894
     }
    },
    "ok": true,
@@ -572,7 +572,7 @@
     }
    },
    "ok": true,
-   "sec": 2.3
+   "sec": 2.4
   },
   {
    "id": "paper5_leech_t8",
@@ -583,13 +583,13 @@
      "ok": true,
      "errors": [],
      "warnings": [],
-     "files": 9,
+     "files": 13,
      "spec_files": 1,
-     "loc": 13366
+     "loc": 19939
     }
    },
    "ok": true,
-   "sec": 0.5
+   "sec": 1.0
   },
   {
    "id": "paper6_zador",
@@ -602,7 +602,7 @@
      "warnings": [],
      "files": 4,
      "spec_files": 1,
-     "loc": 10899
+     "loc": 11088
     }
    },
    "ok": true,

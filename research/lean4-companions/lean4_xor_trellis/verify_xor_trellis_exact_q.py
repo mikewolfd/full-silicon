@@ -184,7 +184,7 @@ def verify_part1_filters_and_masks() -> None:
     # Byte-packing invariants
     assert Fraction(32 + 4, 128) * 8 == Fraction(9, 4)  # xort_g128 = 2.25 bpw
     assert Fraction(32 + 16 + 4, 128) * 8 == Fraction(13, 4)  # xort3_g128 = 3.25 bpw
-    # Exact 8x state waste: 2^(s_c01 + 3) = 8 * 2^s_c01
+    # Standalone state-count arithmetic (modeling a 3-bit MSB state factor): 2^(s_c01 + 3) = 8 * 2^s_c01
     assert 2 ** (10 + 3) == 8 * (2 ** 10)
     assert 2 ** 10 == 1024 and 2 ** 7 == 128 and 1024 == 8 * 128
     print("[PASS] Part 1: Causal/Cyclic F_2^N filters, cyclic obstructions, production masks & 256/256 occupancy")
@@ -219,7 +219,7 @@ def verify_part2_roofline() -> None:
     lmax_m5 = ell_max(m5_lanes, m5_freq, m5_bw, bpw)
     assert lmax_m5 == Fraction(243, 50), f"Expected 243/50 = 4.86 lc/w, got {lmax_m5}"
 
-    # XOR-Trellis L=14 bit-ops = 9/16 = 0.5625, L=12 = 3/8 = 0.375
+    # External kernel bit-op/w inputs (xor_trellis_metal.py): L=14 -> 9/16, L=12 -> 3/8
     xort_l14_bitops = Fraction(9, 16)
     xort_l12_bitops = Fraction(3, 8)
     assert lmax_m5 / xort_l14_bitops == Fraction(216, 25)  # 8.64x headroom
@@ -289,8 +289,8 @@ def verify_part3_ufp8_scales() -> None:
     assert oh1(Fraction(16, 1), g64) - oh2(Fraction(16, 1), Fraction(8, 1), g64, Fraction(128, 1)) == 0
     assert oh1(Fraction(16, 1), g64) - oh2(Fraction(16, 1), Fraction(8, 1), g64, Fraction(64, 1)) < 0
 
-    # UFP8_E4M4 normal binade [1, 2) uniform step 1/16 -> max abs err <= 1/32 -> max rel err <= 1/32
-    # vs E8M0 binade [1, 2) midpoint 3/2 -> at x = 3/2, |x - 1|/x = 1/3 and |x - 2|/x = 1/3 (exact minimax rel err = 1/3!)
+    # Single normal binade [1, 2] abstraction: UFP8_E4M4 step 1/16 -> conservative rel err <= 1/32 (exact max 1/33),
+    # vs E8M0 {1, 2} at x = 3/2 -> |x - 1|/x = 1/3 and |x - 2|/x = 1/3 (exact ratio 32/3)
     ufp8_max_rel = Fraction(1, 32)
     e8m0_mid_rel = Fraction(1, 3)
     assert e8m0_mid_rel / ufp8_max_rel == Fraction(32, 3)  # > 10.66x tighter relative precision

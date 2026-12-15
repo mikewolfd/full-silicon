@@ -12,13 +12,13 @@
     5. `gated_attention_output_perturbation_bound`  (Thm. 1(3) fixed-gate output perturbation bound)
     6. `gated_attention_output_perturbation_with_gate_drift` (Thm. 1(3) full softmax + widened `M_V` + `+ Δ_g M_V`)
 
-  Group 2 — Theorem 2 & Proposition 2.1 (Split-CRC, SCRC-I-DKW, SCRC-PAC, Oracle Impossibility):
-    7. `split_crc_finite_sample_exchangeable_bound` (Thm. 2(1) exact tie-safe Split-CRC `+B/(n+1)`)
-    8. `split_crc_negative_controls_violate`        (Thm. 2(1) negative controls: no `+B/(n+1)` and non-strict `≤`)
-    9. `scrc_i_dkw_event_reduction`                 (Thm. 2(2) exact finite-event reduction of `SCRC-I-DKW`)
-   10. `scrc_pac_rcps_event_reduction`              (Thm. 2(3a) event & union-bound PAC reduction of `SCRC-PAC-RCPS`)
-   11. `scrc_pac_dkw_layer_cake_and_ratio`          (Thm. 2(3b) `M`-slice layer-cake quantization & uniform ratio bound)
-   12. `oracle_selective_risk_impossibility`        (Prop. 2.1 exact oracle selective-risk floor & impossibility)
+  Group 2 — Theorem 2 & Propositions 2.1–2.2 (Split-CRC, SCRC-I-DKW, SCRC-PAC, Oracle Impossibility):
+    7. `split_crc_finite_sample_exchangeable_bound` (Thm. 2 exact tie-safe Split-CRC `+B/(n+1)`)
+    8. `split_crc_negative_controls_violate`        (Thm. 2 negative controls: no `+B/(n+1)` and non-strict `≤`)
+    9. `scrc_i_dkw_event_reduction`                 (Prop. 2.1(1) exact finite-event reduction of `SCRC-I-DKW`)
+   10. `scrc_pac_rcps_event_reduction`              (Prop. 2.1(2a) event & union-bound PAC reduction of `SCRC-PAC-RCPS`)
+   11. `scrc_pac_dkw_layer_cake_and_ratio`          (Prop. 2.1(2b) `M`-slice layer-cake quantization & uniform ratio bound)
+   12. `oracle_selective_risk_impossibility`        (Prop. 2.2 exact oracle selective-risk floor & impossibility)
 
   Companion T2B-track theorems (outside Paper #8's published `main.tex`) are preserved in
   `Paper8T2BCompanionSpec.lean` and `Paper8T2BCompanionProofs.lean`.
@@ -98,7 +98,7 @@ theorem gated_attention_output_perturbation_with_gate_drift {V d : ℕ} [NeZero 
       g_tilde * ((∑ j ∈ S_vis, p8Softmax (fun i => z i + Δz i) j) * Δ_V +
         2 * M_V * phiEnvelope (∑ j ∈ S_vis, p8Softmax z j) Δ_z) + Δ_g * M_V := by sorry
 
-/-! ### Group 2: Theorem 2 & Proposition 2.1 — Split-CRC, SCRC-I-DKW, SCRC-PAC & Oracle Floor -/
+/-! ### Group 2: Theorem 2 & Propositions 2.1–2.2 — Split-CRC, SCRC-I-DKW, SCRC-PAC & Oracle Floor -/
 
 theorem split_crc_finite_sample_exchangeable_bound (n : ℕ)
     (s l : Fin (n + 1) → ℝ) (α B : ℝ)

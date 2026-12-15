@@ -2,15 +2,15 @@
   SparsityBPEDefs.lean
   ====================
   Self-contained pure-math definitions for Wave 2 Open-Math Clusters 5 & 6
-  (ticket `fs-ohy7`, Suite 2: Universal `B > 8` Sparsity & BPE/MIPS Barriers):
-    - Target 6A: Exact Amdahl gate, finite-set activation supports, clustered
-      and shared-hot roofline cost models (`tPlain`, `tSerial`, `tGlobal`,
-      `sDownPlain`, `sDownGlobal`), and topic-capacity density ratios
+  (ticket `fs-ohy7`, Suite 2: Dense Sparsity Roofline & BPE/MIPS Barriers):
+    - Target 6A: Exact Amdahl gate, finite-set activation supports, idealized
+      zero-overhead clustered/shared-hot roofline models (`tPlain`, `tSerial`,
+      `tGlobal`, `sDownPlain`, `sDownGlobal`), and topic-capacity density ratios
     - Target 5B-alg: Cyclic rotations, unique-minimum sentinel termination,
       suffix arrays, BWT / `F` / `Ψ` / `LF` maps, exact run counts `rBWT` and
-      `rPsi`, Fibonacci words, greedy BPE merges, and token-ID order encodings
-    - Target 5C-alg: Batch-union screening fraction `fUnion`, amortized IVF
-      bandwidth, and Shannon rate-distortion correlation ceiling
+      symbol-bounded `rPsi`, Fibonacci words, BPE pair merges, and ID orderings
+    - Target 5C-alg: Independent batch-union fraction `fUnion`, amortized IVF
+      bandwidth, and closed-form Shannon Gaussian RD expression `shannonIvfRhoSqMax`
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
 -/
@@ -26,7 +26,7 @@ import Mathlib.GroupTheory.Perm.Basic
 
 open scoped BigOperators
 
-/-! ### 1. Target 6A: Universal `B > 8` Dense Activation Sparsity Models -/
+/-! ### 1. Target 6A: Dense Activation Sparsity Roofline & Amdahl Models (`B > 0`) -/
 
 /-- Amdahl end-to-end speedup `S_E2E(f_down, S_down) = 1 / (1 - f_down * (1 - 1 / S_down))`. -/
 noncomputable def amdahlE2E (f_down s_down : ℝ) : ℝ :=
@@ -189,7 +189,7 @@ def bpeSingleUtf8Lex (w : List ℕ) : List ℕ :=
 def bpe4MergeRank (w : List ℕ) : List ℕ :=
   mergePair 4 5 6 (mergePair 4 3 5 (mergePair 1 3 4 (mergePair 2 1 3 w)))
 
-/-- Relabel 4-merge BPE tokens `{ababa=5, abaababa=6}` into UTF-8 lex order (`abaababa < ababa`). -/
+/-- Relabel 4-merge BPE tokens `{ababa=5, abaababa=6}` into UTF-8 lex order (`abaababa < ababa`; exact on `{5, 6}` images for `k ≥ 6`). -/
 def bpe4Utf8Lex (w : List ℕ) : List ℕ :=
   (bpe4MergeRank w).map (fun c => if c = 5 then 6 else if c = 6 then 5 else c)
 
@@ -203,6 +203,6 @@ def fUnion (f : ℝ) (B : ℕ) : ℝ :=
 noncomputable def ivfAmortizedBytes (c_cent w_full f_probe : ℝ) (B : ℕ) : ℝ :=
   (c_cent + fUnion f_probe B * w_full) / (B : ℝ)
 
-/-- Shannon isotropic Gaussian rate-distortion correlation ceiling `ρ_max² = 1 - K_c^{-2 / D_eff}`. -/
+/-- Closed-form Shannon isotropic Gaussian RD expression `ρ_max² = 1 - K_c^{-2 / D_eff}` (monotonicity/range proved; RD derivation external). -/
 noncomputable def shannonIvfRhoSqMax (K_c : ℕ) (D_eff : ℝ) : ℝ :=
   1 - (K_c : ℝ) ^ (-(2 : ℝ) / D_eff)
