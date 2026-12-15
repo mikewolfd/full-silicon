@@ -655,9 +655,11 @@ def _source_module(name):
     return name.rsplit(".", 1)[0] if tail in ("weight", "weight_scale_inv") else name
 
 
-def _fill(config, module, weights, names, prefix=""):
+def _fill(config, module, weights, names, prefix="", *, skip_paths=None):
     for key, obj in list(module.items()):
         path = prefix + key
+        if skip_paths is not None and path in skip_paths:
+            continue
         if isinstance(obj, (nn.Linear, nn.Embedding, nn.Conv1d, _ExpertProjection)):
             params = _take_fields(weights, path)
             if "weight" not in params:
@@ -668,7 +670,7 @@ def _fill(config, module, weights, names, prefix=""):
         elif isinstance(obj, _SwitchGLU) and (obj._offload is not None or obj.is_mixed_bit):
             continue
         elif isinstance(obj, nn.Module):
-            _fill(config, obj, weights, names, path + ".")
+            _fill(config, obj, weights, names, path + ".", skip_paths=skip_paths)
         elif isinstance(obj, mx.array):
             value = weights.pop(path, None)
             if value is None or value.shape != obj.shape:
@@ -933,6 +935,9 @@ def _complete(
     l5_layer_set=None,
     l5_backend="auto",
     l5_fused_swiglu_min_rows=128,
+    xort_manifest=None,
+    xort_moe_layer_set=None,
+    xort_dense_fields_by_layer=None,
     omx_meta=None,
     omx_layer_set=None,
 ):
@@ -973,7 +978,24 @@ def _complete(
                 and omx_layer_set is not None
                 and int(leaf) in omx_layer_set
             )
-            is_custom_adapter_layer = is_e8_layer or is_l5_layer or is_omx_layer
+            is_xort_moe_layer = (
+                parts == ["layers", leaf]
+                and xort_manifest is not None
+                and xort_moe_layer_set is not None
+                and int(leaf) in xort_moe_layer_set
+            )
+            xort_dense_fields = (
+                xort_dense_fields_by_layer.get(int(leaf))
+                if (
+                    parts == ["layers", leaf]
+                    and xort_manifest is not None
+                    and xort_dense_fields_by_layer
+                )
+                else None
+            )
+            is_custom_adapter_layer = (
+                is_e8_layer or is_l5_layer or is_omx_layer or is_xort_moe_layer
+            )
             omx_values: dict[str, mx.array] = {}
             if is_omx_layer:
                 for k in list(values):
@@ -1019,7 +1041,18 @@ def _complete(
                     _bind_mixed_switch_glu(
                         c, module.mlp.switch_mlp, layer_idx, values, names
                     )
-            _fill(c, module, values, names)
+            xort_retained_biases: dict[str, mx.array] = {}
+            if xort_dense_fields:
+                for rel in xort_dense_fields:
+                    bk = f"{rel}.bias"
+                    if bk in values:
+                        target = module
+                        for part in rel.split("."):
+                            target = getattr(target, part, None)
+                        if getattr(target, "bias", None) is not None:
+                            xort_retained_biases[rel] = values.pop(bk)
+                            names.pop(bk, None)
+            _fill(c, module, values, names, skip_paths=xort_dense_fields)
             if values:
                 raise ValueError(
                     f"Unrecognized tensors in {component}: {sorted(values)}"
@@ -1052,6 +1085,44 @@ def _complete(
                 )
             elif is_omx_layer:
                 _bind_omx_switch_glu(c, module, int(leaf), omx_values, omx_meta)
+            if is_xort_moe_layer or xort_dense_fields:
+                from fast_shared.xort_io import (
+                    _build_xort_switch_glu_from_tensors,
+                    load_xort_layer_tensors,
+                    load_xort_linear,
+                )
+
+                layer_idx = int(leaf)
+                xort_tensors = load_xort_layer_tensors(
+                    xort_manifest.root, layer_idx, xort_manifest.layer_files[layer_idx]
+                )
+                try:
+                    if is_xort_moe_layer:
+                        module.mlp.switch_mlp = _build_xort_switch_glu_from_tensors(
+                            xort_tensors,
+                            layer_idx,
+                            manifest=xort_manifest,
+                            act="swiglu",
+                        )
+                    if xort_dense_fields:
+                        if "self_attn.o_proj" in xort_dense_fields:
+                            module.self_attn.o_proj = load_xort_linear(
+                                xort_tensors,
+                                f"layers.{layer_idx}.self_attn.o_proj",
+                                manifest=xort_manifest,
+                                fallback_bias=xort_retained_biases.get("self_attn.o_proj"),
+                            )
+                        if "mlp.shared_expert.down_proj" in xort_dense_fields:
+                            module.mlp.shared_expert.down_proj = load_xort_linear(
+                                xort_tensors,
+                                f"layers.{layer_idx}.mlp.shared_expert.down_proj",
+                                manifest=xort_manifest,
+                                fallback_bias=xort_retained_biases.get(
+                                    "mlp.shared_expert.down_proj"
+                                ),
+                            )
+                finally:
+                    del xort_tensors
     _materialize(module)
 
 
@@ -1332,6 +1403,7 @@ def load_qwen4_model(
     l5_dir=None,
     l5_backend="auto",
     l5_fused_swiglu_min_rows=128,
+    xort_dir=None,
     resident_lm_head: bool | None = None,
     mmap_embeddings: bool | None = None,
     mmap_embeddings_cache_bytes: int = 8 * 1024 * 1024,
@@ -1471,6 +1543,67 @@ def load_qwen4_model(
                 f"Conflicting e8_dir and l5_dir both cover layer indices: {overlap}"
             )
 
+    xort_manifest = None
+    xort_layer_set: set[int] = set()
+    xort_moe_layer_set: set[int] = set()
+    xort_dense_fields_by_layer: dict[int, set[str]] = {}
+    xort_dense_bias_fields_by_layer: dict[int, set[str]] = {}
+    xort_projection_count = 0
+    if xort_dir is not None:
+        from fast_shared.xort_io import (
+            discover_xort_layer_files,
+            discover_xort_layer_projections,
+        )
+
+        xort_manifest = discover_xort_layer_files(
+            xort_dir, num_hidden_layers=config.num_hidden_layers
+        )
+        xort_weight_by_layer, xort_bias_by_layer = discover_xort_layer_projections(
+            xort_manifest, num_hidden_layers=config.num_hidden_layers
+        )
+        xort_layer_set = set(xort_manifest.layer_files)
+        for li, stems in sorted(xort_weight_by_layer.items()):
+            pfx = f"layers.{li}."
+            xort_projection_count += len(stems)
+            if f"{pfx}mlp.switch_mlp.gate_up_proj" in stems:
+                xort_moe_layer_set.add(li)
+            dense_fields = {
+                s[len(pfx) :]
+                for s in stems
+                if not s.startswith(f"{pfx}mlp.switch_mlp.")
+            }
+            if dense_fields:
+                is_lin = config.layer_types[li] == "linear_attention"
+                allowed_dense = {"mlp.shared_expert.down_proj"}
+                if not is_lin:
+                    allowed_dense.add("self_attn.o_proj")
+                unexpected_dense = sorted(dense_fields - allowed_dense)
+                if unexpected_dense:
+                    raise ValueError(
+                        f"Unsupported Qwen4 packed-loader XORT projection(s) on layer {li} "
+                        f"(layer_type={config.layer_types[li]!r}): {unexpected_dense}; "
+                        f"supported dense fields: {sorted(allowed_dense)}"
+                    )
+                xort_dense_fields_by_layer[li] = dense_fields
+                xort_dense_bias_fields_by_layer[li] = {
+                    s[len(pfx) :]
+                    for s in xort_bias_by_layer.get(li, ())
+                    if s[len(pfx) :] in dense_fields
+                }
+
+    if xort_moe_layer_set and e8_layer_set:
+        overlap = sorted(xort_moe_layer_set & e8_layer_set)
+        if overlap:
+            raise ValueError(
+                f"Conflicting xort_dir and e8_dir both cover layer indices: {overlap}"
+            )
+    if xort_moe_layer_set and l5_layer_set:
+        overlap = sorted(xort_moe_layer_set & l5_layer_set)
+        if overlap:
+            raise ValueError(
+                f"Conflicting xort_dir and l5_dir both cover layer indices: {overlap}"
+            )
+
     omx_meta = None
     if config.omx_xort:
         from fast_shared.moe_xort_mixed_metal import validate_omx_xort_metadata
@@ -1504,11 +1637,11 @@ def load_qwen4_model(
             f"Layers {sorted(omx_layer_set)} contain oMX-XORT expert tensors without "
             "config.json['omx_xort'] metadata"
         )
-    if omx_layer_set and (e8_layer_set or l5_layer_set):
-        overlap = sorted(omx_layer_set & (e8_layer_set | l5_layer_set))
+    if omx_layer_set and (e8_layer_set or l5_layer_set or xort_moe_layer_set):
+        overlap = sorted(omx_layer_set & (e8_layer_set | l5_layer_set | xort_moe_layer_set))
         if overlap:
             raise ValueError(
-                f"Conflicting oMX-XORT and e8_dir/l5_dir both cover layer indices: {overlap}"
+                f"Conflicting oMX-XORT and e8_dir/l5_dir/xort_dir both cover layer indices: {overlap}"
             )
     if omx_layer_set and mixed_layer_set:
         overlap = sorted(omx_layer_set & mixed_layer_set)
@@ -1517,7 +1650,7 @@ def load_qwen4_model(
                 f"Conflicting oMX-XORT and mixed-bit SwitchGLU tensors cover layer indices: {overlap}"
             )
 
-    custom_adapter_layers = e8_layer_set | l5_layer_set
+    custom_adapter_layers = e8_layer_set | l5_layer_set | xort_moe_layer_set
     all_layers_resident_custom = (
         len(custom_adapter_layers | mixed_layer_set | omx_layer_set) == config.num_hidden_layers
     )
@@ -1592,6 +1725,9 @@ def load_qwen4_model(
     model._l5_dir = None
     model._l5_backend = None
     model._l5_load_stats = None
+    model._xort_dir = None
+    model._xort_installed_layers = ()
+    model._xort_load_stats = None
     # Release placeholder lazy `_SwitchGLU` tensors on E8/L5/oMX layers BEFORE any shard eval.
     for li in custom_adapter_layers | omx_layer_set:
         model.layers[li].mlp.switch_mlp = None
@@ -1655,6 +1791,8 @@ def load_qwen4_model(
         lm_head_sources: dict[str, tuple[Path, str]] = {}
         skipped_e8_moe_keys = 0
         skipped_l5_moe_keys = 0
+        skipped_xort_moe_keys = 0
+        skipped_xort_dense_keys = 0
         for original, path in index.items():
             all_base_shards.add(path)
             key = _canonical(original)
@@ -1692,6 +1830,30 @@ def load_qwen4_model(
                 if layer_idx in l5_layer_set:
                     skipped_l5_moe_keys += 1
                     continue
+            if xort_layer_set and component.startswith("layers."):
+                layer_idx = int(component.split(".", 1)[1])
+                if layer_idx in xort_moe_layer_set and field.startswith(
+                    ("mlp.switch_mlp.", "mlp.experts.")
+                ):
+                    skipped_xort_moe_keys += 1
+                    continue
+                xort_dense = xort_dense_fields_by_layer.get(layer_idx)
+                if xort_dense:
+                    if (
+                        field.endswith(
+                            (".weight", ".scales", ".biases", ".weight_scale_inv")
+                        )
+                        and field.rsplit(".", 1)[0] in xort_dense
+                    ):
+                        skipped_xort_dense_keys += 1
+                        continue
+                    if (
+                        field.endswith(".bias")
+                        and field.rsplit(".", 1)[0]
+                        in xort_dense_bias_fields_by_layer.get(layer_idx, ())
+                    ):
+                        skipped_xort_dense_keys += 1
+                        continue
             if (
                 offload_layer_caps
                 and component.startswith("layers.")
@@ -1931,6 +2093,9 @@ def load_qwen4_model(
                         l5_layer_set=l5_layer_set,
                         l5_backend=l5_backend,
                         l5_fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
+                        xort_manifest=xort_manifest,
+                        xort_moe_layer_set=xort_moe_layer_set,
+                        xort_dense_fields_by_layer=xort_dense_fields_by_layer,
                         omx_meta=omx_meta,
                         omx_layer_set=omx_layer_set,
                     )
@@ -1982,6 +2147,29 @@ def load_qwen4_model(
                 "total_base_shards": len(all_base_shards),
                 "opened_base_shards": len(opened_base_shards),
                 "skipped_moe_only_shards": skipped_moe_only_shards,
+            }
+        if xort_manifest is not None:
+            opened_base_shards = sorted(p.name for p in by_shard.keys())
+            skipped_base_shards = sorted(
+                p.name for p in (all_base_shards - set(by_shard.keys()))
+            )
+            model._xort_dir = xort_manifest.root
+            model._xort_installed_layers = tuple(sorted(xort_layer_set))
+            model._xort_load_stats = {
+                "format_version": xort_manifest.format_version,
+                "codec": xort_manifest.codec,
+                "kind": xort_manifest.kind,
+                "L": xort_manifest.L,
+                "loaded_xort_layers": sorted(xort_layer_set),
+                "loaded_xort_layer_count": len(xort_layer_set),
+                "loaded_xort_moe_layers": sorted(xort_moe_layer_set),
+                "loaded_xort_projection_count": xort_projection_count,
+                "skipped_moe_tensor_count": skipped_xort_moe_keys,
+                "skipped_dense_tensor_count": skipped_xort_dense_keys,
+                "skipped_tensor_count": skipped_xort_moe_keys + skipped_xort_dense_keys,
+                "total_base_shards": len(all_base_shards),
+                "opened_base_shards": len(opened_base_shards),
+                "skipped_base_shards": skipped_base_shards,
             }
         return model
     except BaseException:

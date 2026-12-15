@@ -1972,3 +1972,89 @@ def test_ptq_freerun_import_blocks_mlx_and_runner_forwards_parity_kwargs_cpu(
     assert seen_kl[-1]["ref_logits_np"] is rl
     assert seen_kl[-1]["ref_hidden_np"] is None
 
+
+def test_ptq_freerun_forwards_xort_dir_directly_without_post_eval_install_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`run_ptq_freerun_qwen3_eval` passes `xort_dir` directly into `FastQwen3Model.from_pretrained` (fs-cjbb)."""
+    import types
+    import fast_qwen3.engine as q3_eng_mod
+    import fast_qwen3.model as q3_mod
+    import fast_shared.xort_io as xort_io_mod
+
+    model_dir = tmp_path / "base_q3"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    xort_dir = tmp_path / "xort_ov"
+    xort_dir.mkdir()
+    prompts_p = tmp_path / "prompts.json"
+    prompts_p.write_text(
+        json.dumps(
+            {
+                "eval_mmlu_nothink": [{"id": "m0", "subject": "s", "answer_letter": "A", "prompt": "p"}],
+                "eval_cat4_json": [{"id": "c0", "schema": {"required": ["x"]}, "gold": {"x": 1}, "prompt": "p"}],
+                "eval_math500": [{"id": "t0", "level": 1, "answer": "1", "prompt": "p"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyEngine:
+        default_max_b_slots = 4
+
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+    def _fake_gen(_eng: Any, prompts: list[str], **_kw: Any) -> tuple[list[dict[str, Any]], int]:
+        return [{"text": 'Answer: A {"x": 1} </think>\\boxed{1}', "finish_reason": "stop", "token_ids": [1]} for _ in prompts], 1
+
+    monkeypatch.setattr(q3_eng_mod, "FastQwen3Engine", _DummyEngine)
+    monkeypatch.setattr(ptq_mod, "_batched_free_generate_qwen3", _fake_gen)
+    stub_tok = types.SimpleNamespace(think_close_id=99, decode=lambda ids, **_k: "")
+
+    seen_load_kw: list[dict[str, Any]] = []
+    install_calls: list[Path] = []
+    stamp_xort_dir = [True]
+
+    def _fake_from_pretrained(_mdir: Path, **kw: Any) -> tuple[Any, dict[str, Any]]:
+        seen_load_kw.append(dict(kw))
+        return (
+            types.SimpleNamespace(
+                _xort_dir=(xort_dir.resolve() if stamp_xort_dir[0] else None),
+                parameters=lambda: {},
+            ),
+            {},
+        )
+
+    def _fake_install(_m: Any, xd: Path) -> list[int]:
+        install_calls.append(Path(xd))
+        return [0]
+
+    monkeypatch.setattr(q3_mod.FastQwen3Model, "from_pretrained", staticmethod(_fake_from_pretrained))
+    monkeypatch.setattr(xort_io_mod, "install_xort_adapters_from_dir", _fake_install)
+
+    ptq_mod.run_ptq_freerun_qwen3_eval(
+        model_dir=model_dir,
+        tokenizer=stub_tok,
+        prompts_json=prompts_p,
+        xort_dir=xort_dir,
+        run_kl=False,
+        run_sampled_math=False,
+    )
+    assert seen_load_kw[-1]["xort_dir"] == xort_dir
+    assert install_calls == []
+
+    # Fallback: if a custom/mocked loader returns `_xort_dir=None`, install still runs once.
+    stamp_xort_dir[0] = False
+    ptq_mod.run_ptq_freerun_qwen3_eval(
+        model_dir=model_dir,
+        tokenizer=stub_tok,
+        prompts_json=prompts_p,
+        xort_dir=xort_dir,
+        run_kl=False,
+        run_sampled_math=False,
+    )
+    assert seen_load_kw[-1]["xort_dir"] == xort_dir
+    assert install_calls == [xort_dir]
+
+

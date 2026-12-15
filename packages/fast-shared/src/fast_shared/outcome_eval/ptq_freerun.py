@@ -3385,9 +3385,11 @@ def run_ptq_freerun_qwen3_eval(
         load_kw: dict[str, Any] = {"enable_fusion": False, "load_mtp_tensors": False}
         if l5_dir is not None:
             load_kw["l5_dir"] = Path(l5_dir)
+        if xort_dir is not None:
+            load_kw["xort_dir"] = Path(xort_dir)
         model, _ = FastQwen3Model.from_pretrained(eff_model_dir, **load_kw)
         mx.eval(model.parameters())
-        if xort_dir is not None:
+        if xort_dir is not None and getattr(model, "_xort_dir", None) is None:
             from fast_shared.xort_io import install_xort_adapters_from_dir  # noqa: PLC0415
 
             install_xort_adapters_from_dir(model, Path(xort_dir))

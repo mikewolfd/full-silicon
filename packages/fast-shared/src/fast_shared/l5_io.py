@@ -22,11 +22,14 @@ Standalone persistence module for bit-planed fused-g64 ``L_5`` weights (``R=3/4/
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import struct
 from typing import Any
 import uuid
@@ -217,11 +220,36 @@ def _validate_l5_rel_filename(rel: Any) -> str:
 
 def _ensure_within_root(root: Path, rel: str) -> Path:
     validated = _validate_l5_rel_filename(rel)
-    root_abs = os.path.abspath(str(root))
-    target_abs = os.path.abspath(os.path.join(root_abs, validated))
-    if os.path.commonpath([root_abs, target_abs]) != root_abs or target_abs == root_abs:
+    root_res = root.expanduser().resolve(strict=False)
+    cur = root_res
+    for part in Path(validated).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink rejected for L5 safetensors path: {rel!r}")
+    target_res = cur.resolve(strict=False)
+    if not target_res.is_relative_to(root_res) or target_res == root_res:
         raise ValueError(f"L5 safetensors path escapes manifest root: {rel!r}")
-    return Path(target_abs)
+    return target_res
+
+
+def _open_l5_regular_nofollow(path: Path, *, label: str) -> tuple[int, int]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Missing {label}: {path}") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(f"Symlink rejected for {label}: {path.name!r}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file for {label}: {path.name!r}")
+        return fd, int(st.st_size)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _normalize_l5_stem(key_prefix: str) -> str:
@@ -332,29 +360,105 @@ class L5LayerManifest:
 # ---------------------------------------------------------------------------
 
 
+_L5_LAYER_KEY_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_L5_NEG_LAYER_KEY_RE = re.compile(r"^-[0-9]+$")
+
+
+def _reject_l5_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"Duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_l5_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is disallowed")
+
+
 def inspect_l5_safetensor_header_keys(path: str | Path) -> set[str]:
-    """Read only the 8-byte + JSON safetensors header (``0`` tensor bytes read from disk)."""
-    with open(path, "rb") as fp:
-        raw_len = fp.read(8)
-        if len(raw_len) != 8:
-            return set()
-        hdr_len = struct.unpack("<Q", raw_len)[0]
-        if hdr_len <= 0 or hdr_len > (64 << 20):
-            return set()
-        hdr = json.loads(fp.read(hdr_len).decode("utf-8"))
+    """Read and validate only the 8-byte + JSON safetensors header via ``O_NOFOLLOW`` (``0`` tensor bytes)."""
+    fp_path = Path(path)
+    fd, file_size = _open_l5_regular_nofollow(fp_path, label="L5 safetensors file")
+    try:
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            raw_len = fp.read(8)
+            if len(raw_len) != 8:
+                raise ValueError(f"Truncated L5 safetensors header in {fp_path}")
+            hdr_len = struct.unpack("<Q", raw_len)[0]
+            if hdr_len <= 0 or hdr_len > (64 << 20) or 8 + hdr_len > file_size:
+                raise ValueError(f"Invalid L5 safetensors header length ({hdr_len}) in {fp_path}")
+            hdr_bytes = fp.read(hdr_len)
+            if len(hdr_bytes) != hdr_len:
+                raise ValueError(f"Truncated L5 safetensors header payload in {fp_path}")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        hdr = json.loads(
+            hdr_bytes.decode("utf-8"),
+            object_pairs_hook=_reject_l5_duplicate_json_keys,
+            parse_constant=_reject_l5_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt L5 safetensors header JSON in {fp_path}: {exc}") from exc
     if not isinstance(hdr, dict):
-        return set()
-    return {str(k) for k in hdr.keys() if k != "__metadata__"}
+        raise ValueError(f"Invalid L5 safetensors header in {fp_path}: expected JSON object")
+    payload_size = file_size - 8 - hdr_len
+    keys: set[str] = set()
+    for raw_k, entry in hdr.items():
+        if raw_k == "__metadata__":
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"Corrupt L5 safetensors header entry for {raw_k!r} in {fp_path}")
+        dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        offsets = entry.get("data_offsets")
+        if not isinstance(dtype, str) or not dtype:
+            raise ValueError(f"Corrupt L5 safetensors dtype for {raw_k!r} in {fp_path}")
+        if not isinstance(shape, list) or any(
+            isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape
+        ):
+            raise ValueError(f"Corrupt L5 safetensors shape for {raw_k!r} in {fp_path}")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+            or offsets[0] < 0
+            or offsets[1] < offsets[0]
+            or offsets[1] > payload_size
+        ):
+            raise ValueError(f"Corrupt L5 safetensors data_offsets for {raw_k!r} in {fp_path}")
+        keys.add(str(raw_k))
+    return keys
 
 
 def discover_l5_layer_projections(
     manifest: L5LayerManifest,
+    *,
+    num_hidden_layers: int | None = None,
 ) -> tuple[dict[int, set[str]], dict[int, set[str]]]:
     """Inspect layer safetensors headers (``0`` tensor bytes) to map ``layer_idx -> stems``.
 
     Returns ``(fused_stems_by_layer, bias_stems_by_layer)`` with canonical ``layers.{li}...``
     stems (leading ``"model."`` stripped).
     """
+    for raw_li in manifest.layer_files:
+        li_val = _validate_int_not_bool(raw_li, "layer_idx", str(manifest.root))
+        if li_val < 0:
+            raise ValueError(f"Negative layer index {li_val} in {manifest.root}")
+    if num_hidden_layers is not None:
+        nhl = _validate_int_not_bool(num_hidden_layers, "num_hidden_layers", str(manifest.root))
+        if nhl < 0:
+            raise ValueError(f"num_hidden_layers must be >= 0, got {nhl} in {manifest.root}")
+        bad_layers = [li for li in manifest.layer_files if int(li) >= nhl]
+        if bad_layers:
+            raise ValueError(
+                f"L5 manifest contains layer indices out of range "
+                f"[0, {nhl}): {sorted(bad_layers)}"
+            )
     fused_by_layer: dict[int, set[str]] = {}
     bias_by_layer: dict[int, set[str]] = {}
     for li, rel in manifest.layer_files.items():
@@ -362,6 +466,7 @@ def discover_l5_layer_projections(
         hdr_keys = inspect_l5_safetensor_header_keys(fp)
         f_stems: set[str] = set()
         b_stems: set[str] = set()
+        rht_stems: set[str] = set()
         expected_pfx = f"layers.{li}."
         for raw_k in hdr_keys:
             nk = _normalize_l5_stem(raw_k)
@@ -373,11 +478,42 @@ def discover_l5_layer_projections(
                 f_stems.add(nk[: -len(".fused")])
             elif nk.endswith(".bias"):
                 b_stems.add(nk[: -len(".bias")])
+            elif nk.endswith(".rht_sign_bits"):
+                rht_stems.add(nk[: -len(".rht_sign_bits")])
+            else:
+                raise ValueError(
+                    f"L5 layer {li} safetensors file {fp} contains unexpected tensor key {raw_k!r}"
+                )
         if not f_stems:
             raise ValueError(f"L5 layer {li} safetensors file {fp} has no '*.fused' tensors")
+        orphan_bias = sorted(b_stems - f_stems)
+        orphan_rht = sorted(rht_stems - f_stems)
+        if orphan_bias or orphan_rht:
+            raise ValueError(
+                f"L5 layer {li} safetensors file {fp} has orphan tensors "
+                f"(bias={orphan_bias}, rht_sign_bits={orphan_rht})"
+            )
         fused_by_layer[li] = f_stems
         bias_by_layer[li] = b_stems
     return fused_by_layer, bias_by_layer
+
+
+def l5_manifest_skip_keys(
+    manifest: L5LayerManifest,
+    base_keys: Iterable[str],
+    *,
+    num_hidden_layers: int | None = None,
+    architecture: str = "generic",
+) -> set[str]:
+    """Return the exact subset of ``base_keys`` safely skippable because ``manifest`` replaces them."""
+    from .xort_io import _match_overlay_skipped_base_keys
+
+    fused_by_layer, bias_by_layer = discover_l5_layer_projections(
+        manifest, num_hidden_layers=num_hidden_layers
+    )
+    return _match_overlay_skipped_base_keys(
+        fused_by_layer, bias_by_layer, base_keys, architecture=architecture
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -390,13 +526,35 @@ def discover_l5_layer_files(
     *,
     layers: Sequence[int] | None = None,
 ) -> L5LayerManifest:
-    """Discover and validate ``l5_manifest.json`` and per-layer L5 safetensors files."""
+    """Discover and validate ``l5_manifest.json`` and per-layer L5 safetensors files.
+
+    Both the manifest and every referenced layer file must be regular files contained
+    within ``l5_dir``; symlinks inside the overlay directory are rejected.
+    """
     l5_root = Path(l5_dir).expanduser().resolve()
     manifest_p = l5_root / L5_MANIFEST_FILENAME
-    if not manifest_p.is_file():
-        raise FileNotFoundError(f"Missing {L5_MANIFEST_FILENAME} in {l5_root}")
-
-    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    m_fd, m_size = _open_l5_regular_nofollow(
+        manifest_p, label=f"{L5_MANIFEST_FILENAME} in {l5_root}"
+    )
+    try:
+        if m_size > (16 << 20):
+            raise ValueError(f"Manifest {manifest_p} exceeds size limit ({16 << 20} B)")
+        with os.fdopen(m_fd, "rb") as m_fp:
+            m_fd = -1
+            m_bytes = m_fp.read((16 << 20) + 1)
+    finally:
+        if m_fd >= 0:
+            os.close(m_fd)
+    if len(m_bytes) > (16 << 20):
+        raise ValueError(f"Manifest {manifest_p} exceeds size limit ({16 << 20} B)")
+    try:
+        manifest = json.loads(
+            m_bytes.decode("utf-8"),
+            object_pairs_hook=_reject_l5_duplicate_json_keys,
+            parse_constant=_reject_l5_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {manifest_p}: {exc}") from exc
     if not isinstance(manifest, dict):
         raise ValueError(f"Invalid {L5_MANIFEST_FILENAME} in {l5_root}: expected JSON object")
 
@@ -472,24 +630,27 @@ def discover_l5_layer_files(
 
     parsed_files: dict[int, str] = {}
     for k, v in raw_files.items():
-        try:
-            li = int(k)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid layer index {k!r} in {manifest_p}") from exc
-        if li < 0:
-            raise ValueError(f"Negative layer index {li} in {manifest_p}")
+        if not isinstance(k, str):
+            raise ValueError(f"Invalid layer index {k!r} in {manifest_p}")
+        if _L5_NEG_LAYER_KEY_RE.fullmatch(k) is not None:
+            raise ValueError(f"Negative layer index {k!r} in {manifest_p}")
+        if _L5_LAYER_KEY_RE.fullmatch(k) is None:
+            raise ValueError(f"Invalid layer index {k!r} in {manifest_p}")
+        li = int(k)
+        if li in parsed_files:
+            raise ValueError(f"Duplicate layer index {li} in {manifest_p}")
         rel = _validate_l5_rel_filename(v)
         _ensure_within_root(l5_root, rel)
         parsed_files[li] = rel
 
     if layers is not None:
-        want = {int(i) for i in layers}
+        want = {_validate_int_not_bool(i, "layers", str(manifest_p)) for i in layers}
         parsed_files = {li: rel for li, rel in parsed_files.items() if li in want}
 
     for li, rel in sorted(parsed_files.items()):
         fp = _ensure_within_root(l5_root, rel)
-        if not fp.is_file():
-            raise FileNotFoundError(f"Missing L5 layer {li} safetensors file: {fp}")
+        l_fd, _ = _open_l5_regular_nofollow(fp, label=f"L5 layer {li} safetensors file")
+        os.close(l_fd)
 
     raw_proj_specs = manifest.get("projection_specs") or {}
     if not isinstance(raw_proj_specs, dict):
@@ -996,8 +1157,8 @@ def load_l5_layer_tensors(
         raise ValueError(f"layer_idx must be >= 0, got {li}")
     l5_root = Path(l5_dir).expanduser().resolve()
     fp = _ensure_within_root(l5_root, rel_file)
-    if not fp.is_file():
-        raise FileNotFoundError(f"Missing L5 layer {li} safetensors file: {fp}")
+    l_fd, _ = _open_l5_regular_nofollow(fp, label=f"L5 layer {li} safetensors file")
+    os.close(l_fd)
 
     raw = mx.load(str(fp))
     if not isinstance(raw, dict) or not raw:
@@ -3110,6 +3271,7 @@ __all__ = [
     "install_l5_adapters_from_dir",
     "interleave_l5_q_gate_to_q_proj",
     "l5_linear_spec_key",
+    "l5_manifest_skip_keys",
     "load_l5_layer_tensors",
     "load_l5_linear",
     "load_l5_switch_glu_adapter",

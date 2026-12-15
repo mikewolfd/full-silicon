@@ -2053,6 +2053,7 @@ class SparseMoeBlock(nn.Module):
         quantize_bf16_bits: int | None = None,
         quantize_group_size: int = 64,
         fp32_router: bool = True,
+        shared_expert: nn.Module | None = None,
     ) -> None:
         super().__init__()
         self.num_experts = int(cfg.num_experts)
@@ -2080,14 +2081,18 @@ class SparseMoeBlock(nn.Module):
             quantize_bf16_bits=None,
         )
 
-        self.shared_expert = SwiGLUMLP(
-            self.hidden_size,
-            int(cfg.shared_expert_intermediate_size),
-            weights,
-            f"{prefix}.shared_expert",
-            enable_fusion=enable_fusion,
-            quantize_bf16_bits=quantize_bf16_bits,
-            quantize_group_size=quantize_group_size,
+        self.shared_expert: nn.Module = (
+            shared_expert
+            if shared_expert is not None
+            else SwiGLUMLP(
+                self.hidden_size,
+                int(cfg.shared_expert_intermediate_size),
+                weights,
+                f"{prefix}.shared_expert",
+                enable_fusion=enable_fusion,
+                quantize_bf16_bits=quantize_bf16_bits,
+                quantize_group_size=quantize_group_size,
+            )
         )
 
         self._mixed_n_hot: int | None = None
@@ -3524,6 +3529,8 @@ class FastQwen3Model(nn.Module):
         self._l5_dir: Path | None = None
         self._l5_backend: str | None = None
         self._l5_load_stats: dict[str, Any] | None = None
+        self._xort_dir: Path | None = None
+        self._xort_load_stats: dict[str, Any] | None = None
 
     def clear_mpp_packed_weights(self) -> int:
         """Release cached Apple10 NAX packed weight buffers under memory pressure."""
@@ -4260,20 +4267,22 @@ class FastQwen3Model(nn.Module):
         use_cold_lm_head: bool = True,
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
         fp32_router: bool = True,
     ) -> tuple[FastQwen3Model, dict[str, mx.array]]:
-        """Stream-load Qwen3.5/3.6 shards skipping `vision_tower`/`visual` (and optional `l5_dir`) shards."""
+        """Stream-load Qwen3.5/3.6 shards skipping `vision_tower`/`visual` (and optional `l5_dir`/`xort_dir`) tensors."""
         if l5_backend not in ("auto", "nax", "simdgroup"):
             raise ValueError(
                 f"Unsupported l5_backend={l5_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
             )
-        if l5_dir is not None:
-            from ._l5_loader import load_qwen3_model_with_l5_dir
+        if l5_dir is not None or xort_dir is not None:
+            from ._l5_loader import load_qwen3_model_with_overlays
 
-            return load_qwen3_model_with_l5_dir(
+            return load_qwen3_model_with_overlays(
                 model_dir,
                 l5_dir=l5_dir,
                 l5_backend=l5_backend,
+                xort_dir=xort_dir,
                 vocab_remap=vocab_remap,
                 enable_fusion=enable_fusion,
                 quantize_bf16_bits=quantize_bf16_bits,
