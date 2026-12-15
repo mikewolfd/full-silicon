@@ -2,7 +2,7 @@
 id: fs-kkvm
 status: open
 deps: []
-links: [fs-4bh2]
+links: [fs-4bh2, fs-j5us]
 created: 2026-12-11T20:54:52Z
 type: task
 priority: 2
