@@ -1436,3 +1436,135 @@ def test_omx_xort32_gpu_parity_xort2_l14_cold() -> None:
     )
     got = np.asarray(out.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
     assert float(np.max(np.abs(got - ref))) <= 2e-3
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="Apple Silicon Metal GPU required")
+def test_omx_adapter_exact_single_launch_zero_ulp_and_xort3_slices_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify exact=True single-launch 0.0 ULP parity (B=1..16, m_tasks=128>64, K=2048 BF16) and xort3 slices/all-sparse."""
+    import mlx.core as mx
+    from fast_shared.xort_io import OmxXortSwitchGLUAdapter
+
+    rng = np.random.default_rng(2048)
+    k_dim, i_dim, n_hot, e_cold, top_k = 2048, 128, 6, 6, 8
+    gu_wh, gu_sh, _, _ = _make_random_xort3_tensors(rng, n_hot, 2 * i_dim, k_dim, scale_std=0.008)
+    dn_wh, dn_sh, _, _ = _make_random_xort3_tensors(rng, n_hot, k_dim, i_dim, scale_std=0.008)
+    gu_xp_np, gu_xm_np = _make_random_xort_tensors(rng, e_cold, 2 * i_dim, k_dim, L=12, scale_std=0.006)
+    dn_xp_np, dn_xm_np = _make_random_xort_tensors(rng, e_cold, k_dim, i_dim, L=12, scale_std=0.006)
+
+    adapter = OmxXortSwitchGLUAdapter(
+        k_dim=k_dim,
+        interm_dim=i_dim,
+        num_experts=n_hot + e_cold,
+        n_hot=n_hot,
+        hot_format="xort3_g128",
+        L=12,
+        act="swiglu",
+        gu_layout="split",
+        gu_w_hot=gu_wh,
+        gu_s_hot=gu_sh,
+        gu_xort_packed=mx.array(gu_xp_np, dtype=mx.uint32),
+        gu_xort_meta=mx.array(gu_xm_np, dtype=mx.uint32),
+        dn_w_hot=dn_wh,
+        dn_s_hot=dn_sh,
+        dn_xort_packed=mx.array(dn_xp_np, dtype=mx.uint32),
+        dn_xort_meta=mx.array(dn_xm_np, dtype=mx.uint32),
+        group_decode_tasks=True,
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+    orig_switch = omx.moe_xort_mixed_switch_glu
+
+    def _spy_switch(*args: Any, **kwargs: Any) -> Any:
+        seen_calls.append(dict(kwargs))
+        return orig_switch(*args, **kwargs)
+
+    monkeypatch.setattr(omx, "moe_xort_mixed_switch_glu", _spy_switch)
+    # 1. Single-launch exact=True vs per-row B=1 loop across B in {1, 2, 4, 8, 16} (B=16 -> m_tasks=128 > 64).
+    zipf_rows = np.array(
+        [
+            [0, 1, 2, 6, 7, 8, 0, 6],
+            [0, 1, 3, 6, 7, 9, 1, 7],
+            [0, 2, 4, 6, 8, 10, 0, 2],
+            [1, 3, 5, 7, 9, 11, 1, 3],
+        ],
+        dtype=np.uint32,
+    )
+    for b_sz in (1, 2, 4, 8, 16):
+        eids_np = np.tile(zipf_rows, ((b_sz + 3) // 4, 1))[:b_sz]
+        logits = rng.standard_normal((b_sz, top_k)).astype(np.float32) * 1.5
+        scores_np = np.exp(logits - logits.max(axis=-1, keepdims=True))
+        scores_np /= scores_np.sum(axis=-1, keepdims=True)
+        x_bf = mx.array((rng.standard_normal((b_sz, k_dim)) * 0.08).astype(np.float32), dtype=mx.bfloat16)
+        eids_mx = mx.array(eids_np, dtype=mx.uint32)
+        scores_mx = mx.array(scores_np, dtype=mx.float32)
+        mx.eval(x_bf, eids_mx, scores_mx)  # guard: allow-eval
+
+        seen_calls.clear()
+        y_single = adapter(x_bf, eids_mx, scores=scores_mx, exact=True)
+        mx.eval(y_single)  # guard: allow-eval
+        assert len(seen_calls) == 1, f"B={b_sz}: expected 1 launch, got {len(seen_calls)}"
+        assert seen_calls[0]["group_decode_tasks"] is False
+        assert seen_calls[0]["fused_gu_max_m"] == max(64, b_sz * top_k)
+
+        rows_ref = [
+            adapter(x_bf[t : t + 1], eids_mx[t : t + 1], scores=scores_mx[t : t + 1], exact=True)
+            for t in range(b_sz)
+        ]
+        y_ref = mx.concatenate(rows_ref, axis=0)
+        mx.eval(y_ref)  # guard: allow-eval
+        np.testing.assert_array_equal(
+            np.asarray(y_single.view(mx.uint16)), np.asarray(y_ref.view(mx.uint16))
+        )
+
+    # 2. xort3_g128 e0 > 0 contiguous slices ([1, 2], [3]) and all-sparse early return at K=2048 BF16.
+    monkeypatch.setattr(omx, "moe_xort_mixed_switch_glu", orig_switch)
+    u_hot = 4
+    u_gu_w, u_gu_s, u_gu_w_np, u_gu_s_np = _make_random_xort3_tensors(rng, u_hot, 2 * i_dim, k_dim, scale_std=0.008)
+    u_dn_w, u_dn_s, u_dn_w_np, u_dn_s_np = _make_random_xort3_tensors(rng, u_hot, k_dim, i_dim, scale_std=0.008)
+    mx.eval(u_gu_w, u_gu_s, u_dn_w, u_dn_s)  # guard: allow-eval
+    for e_rows, min_toks in (
+        ([[1, 2]] * 4, 2),       # e0=1 contiguous [1, 2]
+        ([[3, 3]] * 3, 2),       # e0=3 singleton [3]
+        ([[0, 1], [2, 3]], 4),   # all-sparse early return (1 tok/expert < 4)
+    ):
+        e_arr = np.array(e_rows, dtype=np.int32)
+        x_u = mx.array((rng.standard_normal((len(e_rows), k_dim)) * 0.08).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(x_u)  # guard: allow-eval
+        got_u = omx.moe_xort_mixed_switch_glu(
+            x_u,
+            mx.array(e_arr.astype(np.uint32)),
+            k_dim=k_dim,
+            interm_dim=i_dim,
+            n_hot=u_hot,
+            hot_format="xort3_g128",
+            L=12,
+            act="swiglu",
+            gu_layout="split",
+            gu_w_hot=u_gu_w,
+            gu_s_hot=u_gu_s,
+            dn_w_hot=u_dn_w,
+            dn_s_hot=u_dn_s,
+            prefill_dequant_min_m=1,
+            prefill_min_toks_per_expert=min_toks,
+        )
+        mx.eval(got_u)  # guard: allow-eval
+        ref_u = omx.reference_omx_xort_moe_np(
+            np.asarray(x_u.astype(mx.float32), dtype=np.float32),  # guard: allow-fp32
+            e_arr,
+            k_dim=k_dim,
+            interm_dim=i_dim,
+            n_hot=u_hot,
+            hot_format="xort3_g128",
+            L=12,
+            act="swiglu",
+            gu_layout="split",
+            gu_w_hot=u_gu_w_np,
+            gu_s_hot=u_gu_s_np,
+            dn_w_hot=u_dn_w_np,
+            dn_s_hot=u_dn_s_np,
+        )
+        got_np = np.asarray(got_u.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        assert np.all(np.isfinite(got_np))
+        assert float(np.max(np.abs(got_np - ref_u))) <= 2e-3

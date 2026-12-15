@@ -54,6 +54,7 @@ from dataclasses import dataclass
 import math
 import os
 import struct
+import threading
 from typing import Any
 
 import numpy as np
@@ -155,10 +156,14 @@ def normalize_gu_layout(gu_layout: str) -> str:
     )
 
 
+def _validate_int_not_bool(val: Any, name: str) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be an int, got {type(val).__name__}")
+    return int(val)
+
+
 def _validate_max_dequant_bytes(max_bytes: int) -> int:
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, (int, np.integer)):
-        raise ValueError(f"prefill_dequant_max_bytes must be an int, got {type(max_bytes).__name__}")
-    val = int(max_bytes)
+    val = _validate_int_not_bool(max_bytes, "prefill_dequant_max_bytes")
     if val <= 0:
         raise ValueError(f"prefill_dequant_max_bytes must be > 0, got {val}")
     if val > HARD_MAX_PREFILL_DEQUANT_BYTES:
@@ -168,10 +173,9 @@ def _validate_max_dequant_bytes(max_bytes: int) -> int:
     return val
 
 
-def _validate_min_toks_per_expert(val: Any) -> int:
-    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
-        raise ValueError(f"prefill_min_toks_per_expert must be an int, got {type(val).__name__}")
-    return max(1, int(val))
+def validate_prefill_min_toks_per_expert(val: Any) -> int:
+    """Validate a non-bool integer `prefill_min_toks_per_expert` value (clamped to `>= 1`)."""
+    return max(1, _validate_int_not_bool(val, "prefill_min_toks_per_expert"))
 
 
 def resolve_prefill_min_toks_per_expert(
@@ -180,10 +184,22 @@ def resolve_prefill_min_toks_per_expert(
     hot_format: str = "none",
     n_hot: int = 0,
 ) -> int:
-    """Resolve minimum routed tokens/expert before dense dequant (`None` -> format default; explicit int preserved)."""
+    """Resolve minimum routed tokens/expert before dense dequant (`None` -> format default; explicit int preserved).
+
+    When ``prefill_min_toks_per_expert is None``, callers use ``eff_min_toks = 16``
+    (``DEFAULT_MIXED_PREFILL_MIN_TOKS_PER_EXPERT``) for mixed / ``xort3_g128`` (``n_hot > 0``)
+    per-expert routing (and ``8`` for uniform ``"none"``), while keeping the
+    :func:`resolve_prefill_dequant_min_m` entry crossover ``eff_min_m`` anchored at
+    ``DEFAULT_PREFILL_MIN_TOKS_PER_EXPERT`` (``8``, e.g. ``256`` on ``256E, top_k=8``
+    ``xort3_g128``). Passing an explicit ``int`` preserves it for per-expert routing **and**
+    scales ``eff_min_m`` directly in :func:`moe_xort_mixed_qmv` /
+    :func:`moe_xort_mixed_switch_glu` (so e.g. ``10**6`` still raises ``eff_min_m`` unless
+    ``prefill_dequant_min_m`` is set explicitly).
+    """
     if prefill_min_toks_per_expert is not None:
-        return _validate_min_toks_per_expert(prefill_min_toks_per_expert)
-    if int(n_hot) > 0 and normalize_hot_format(hot_format) != "none":
+        return validate_prefill_min_toks_per_expert(prefill_min_toks_per_expert)
+    nh = _validate_int_not_bool(n_hot, "n_hot")
+    if nh > 0 and normalize_hot_format(hot_format) != "none":
         return DEFAULT_MIXED_PREFILL_MIN_TOKS_PER_EXPERT
     return DEFAULT_PREFILL_MIN_TOKS_PER_EXPERT
 
@@ -197,10 +213,11 @@ def resolve_prefill_dequant_max_bytes(
     """Resolve shared prefill dequant scratch budget (`None` -> format default; explicit int preserved)."""
     if prefill_dequant_max_bytes is not None:
         return _validate_max_dequant_bytes(prefill_dequant_max_bytes)
+    nh = _validate_int_not_bool(n_hot, "n_hot")
     hfmt = normalize_hot_format(hot_format)
-    if int(n_hot) > 0 and hfmt == "xort3_g128":
+    if nh > 0 and hfmt == "xort3_g128":
         return DEFAULT_XORT3_PREFILL_DEQUANT_MAX_BYTES
-    if int(n_hot) > 0 and hfmt in _NATIVE_GATHER_QMM_HOT_FORMATS:
+    if nh > 0 and hfmt in _NATIVE_GATHER_QMM_HOT_FORMATS:
         return DEFAULT_MIXED_PREFILL_DEQUANT_MAX_BYTES
     return DEFAULT_PREFILL_DEQUANT_MAX_BYTES
 
@@ -517,6 +534,8 @@ _METAL_AVAILABLE: bool | None = None
 _DTYPE_TAG_MAP: dict[Any, str] | None = None
 _PARAMS_CACHE_MAX: int = 512
 _LHS_REPEAT_CACHE_MAX: int = 128
+_PARAMS_CACHE_LOCK = threading.Lock()
+_LHS_REPEAT_CACHE_LOCK = threading.Lock()
 _PARAMS_CACHE: OrderedDict[tuple[int, ...], Any] = OrderedDict()
 _LHS_REPEAT_CACHE: OrderedDict[tuple[int, int], Any] = OrderedDict()
 _OMX_QMV_KERNELS: dict[tuple[Any, ...], Any] = {}
@@ -554,6 +573,35 @@ def _metal_active(mx: Any | None = None) -> bool:
     return _METAL_AVAILABLE and mx.default_device() == mx.gpu
 
 
+_MAX_SINGLE_LAUNCH_EXACT_TASKS: int = 65535
+
+
+def can_single_launch_exact_omx(
+    mx: Any,
+    *,
+    weights: Any,
+    x_dtype: Any,
+    m_tasks: int,
+) -> bool:
+    """Return whether ``exact=True`` can run in one ungrouped Metal QMV launch at 0.0 ULP.
+
+    Mirrors the low-batch QMV gate in :func:`moe_xort_mixed_switch_glu` and checks the
+    actual loaded cold XORT tensors rather than ``num_experts - n_hot``.
+    """
+    tasks = _validate_int_not_bool(m_tasks, "m_tasks")
+    if tasks <= 0 or tasks > _MAX_SINGLE_LAUNCH_EXACT_TASKS:
+        return False
+    if not _metal_active(mx):
+        return False
+    hfmt = normalize_hot_format(weights.hot_format)
+    if x_dtype == mx.float32 and hfmt == "xort3_g128":
+        return False
+    gu_xp = weights.gu_xort_packed
+    gu_xm = weights.gu_xort_meta
+    has_cold = gu_xp is not None and gu_xm is not None and gu_xp.ndim >= 1 and int(gu_xp.shape[0]) > 0
+    return has_cold or hfmt == "xort3_g128"
+
+
 def supports_windowed_xort_prefill(mx: Any) -> bool:
     """Only the M4 Pro Metal path has end-to-end parity and timing coverage."""
     return _metal_active(mx) and mx.device_info().get("device_name") == "Apple M4 Pro"
@@ -579,29 +627,35 @@ def _f32_to_u32_bits(val: float) -> int:
 
 def _get_u32_params(mx: Any, *vals: int) -> Any:
     key = tuple(int(v) for v in vals)
-    arr = _PARAMS_CACHE.get(key)
-    if arr is not None:
-        _PARAMS_CACHE.move_to_end(key)
-        return arr
+    with _PARAMS_CACHE_LOCK:
+        arr = _PARAMS_CACHE.get(key)
+        if arr is not None:
+            _PARAMS_CACHE.move_to_end(key)
+            return arr
     arr = mx.array(list(key), dtype=mx.uint32)
     mx.eval(arr)  # guard: allow-eval
-    _PARAMS_CACHE[key] = arr
-    if len(_PARAMS_CACHE) > _PARAMS_CACHE_MAX:
-        _PARAMS_CACHE.popitem(last=False)
+    with _PARAMS_CACHE_LOCK:
+        _PARAMS_CACHE[key] = arr
+        _PARAMS_CACHE.move_to_end(key)
+        while len(_PARAMS_CACHE) > _PARAMS_CACHE_MAX:
+            _PARAMS_CACHE.popitem(last=False)
     return arr
 
 
 def _get_lhs_repeat(mx: Any, b_dim: int, top_k: int) -> Any:
     key = (int(b_dim), int(top_k))
-    arr = _LHS_REPEAT_CACHE.get(key)
-    if arr is not None:
-        _LHS_REPEAT_CACHE.move_to_end(key)
-        return arr
+    with _LHS_REPEAT_CACHE_LOCK:
+        arr = _LHS_REPEAT_CACHE.get(key)
+        if arr is not None:
+            _LHS_REPEAT_CACHE.move_to_end(key)
+            return arr
     arr = mx.repeat(mx.arange(b_dim, dtype=mx.uint32), top_k)
     mx.eval(arr)  # guard: allow-eval
-    _LHS_REPEAT_CACHE[key] = arr
-    if len(_LHS_REPEAT_CACHE) > _LHS_REPEAT_CACHE_MAX:
-        _LHS_REPEAT_CACHE.popitem(last=False)
+    with _LHS_REPEAT_CACHE_LOCK:
+        _LHS_REPEAT_CACHE[key] = arr
+        _LHS_REPEAT_CACHE.move_to_end(key)
+        while len(_LHS_REPEAT_CACHE) > _LHS_REPEAT_CACHE_MAX:
+            _LHS_REPEAT_CACHE.popitem(last=False)
     return arr
 
 
@@ -2571,19 +2625,26 @@ class _DequantScratchBudget:
     (``gu`` hot/cold + ``dn`` hot/cold) simultaneously when each phase fits in one chunk.
     """
 
-    __slots__ = ("max_bytes", "pending_bytes", "_pending")
+    __slots__ = ("max_bytes", "pending_bytes", "flushed", "_pending")
 
     def __init__(self, max_bytes: int) -> None:
         self.max_bytes = max(1, int(max_bytes))
         self.pending_bytes = 0
+        self.flushed = False
         self._pending: list[Any] = []
 
     def flush(self, mx: Any, extra: Any | None = None) -> None:
         items = self._pending if extra is None else [*self._pending, extra]
         if items:
             mx.eval(*items)  # guard: allow-eval
+            self.flushed = True
         self._pending.clear()
         self.pending_bytes = 0
+
+    def flush_trailing(self, mx: Any) -> None:
+        """Flush a trailing partial chunk when an earlier flush occurred in this budget."""
+        if self.flushed and self.pending_bytes > 0:
+            self.flush(mx)
 
     def reserve(self, mx: Any, chunk_bytes: int) -> None:
         if self.pending_bytes > 0 and self.pending_bytes + int(chunk_bytes) > self.max_bytes:
@@ -2753,6 +2814,9 @@ def _cold_xort_chunked_active_prefill(
         del w_sub
         budget.record(mx, y_sub, chunk_bytes)
         parts.append((chunk_pos, y_sub))
+
+    if _scratch_budget is None:
+        budget.flush_trailing(mx)
 
     # Fast zero-scatter path when there is only 1 contiguous segment covering [0..m_cold)
     if len(parts) == 1 and int(parts[0][0].size) == m_cold:
@@ -2930,6 +2994,9 @@ def _xort3_chunked_active_prefill(
         else:
             parts.append((chunk_pos, y_sub))
 
+    if _scratch_budget is None:
+        budget.flush_trailing(mx)
+
     if dense_pos is None:
         return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
     all_pos = np.concatenate([p[0] for p in parts])
@@ -3054,14 +3121,19 @@ def moe_xort_mixed_qmv(
       - Low-batch decode (`M_tok < prefill_dequant_min_m`): zero-SRAM, zero-spill Metal QMV.
       - Prefill (`M_tok >= prefill_dequant_min_m`): native `mx.gather_qmm` for hot tasks +
         strictly `<= prefill_dequant_max_bytes` (`<= 512 MiB`) active-expert-only chunked
-        dequantization for dense cold experts (and zero-dequant QMV for sparse cold tails).
+        dequantization for dense experts (and zero-dequant QMV for sparse tails).
+      - `prefill_min_toks_per_expert=None` resolves `eff_min_toks=16` for mixed / `xort3_g128`
+        per-expert routing (`8` for uniform `"none"`) while keeping the `eff_min_m` entry
+        crossover anchored at `8` (`256` on `256E, top_k=8` `xort3_g128`); passing an explicit
+        `int` also scales `eff_min_m` directly (e.g. `10**6` still raises `eff_min_m` unless
+        `prefill_dequant_min_m` is passed explicitly).
     """
     mx = _import_mlx()
     hfmt = normalize_hot_format(hot_format)
     depth = _validate_depth(L)
     k_i = _validate_positive_int(k_dim, "k_dim")
     n_i = _validate_positive_int(n_dim, "n_dim")
-    nh = int(n_hot)
+    nh = _validate_int_not_bool(n_hot, "n_hot")
     if nh < 0:
         raise ValueError(f"n_hot must be >= 0, got {nh}")
     if nh > 0 and hfmt == "none":
@@ -3213,6 +3285,8 @@ def moe_xort_mixed_qmv(
             y = ys[inv]
             if bias_mx is not None:
                 y = y + bias_mx[rhs_flat].astype(y.dtype)
+        if _scratch_budget is None and hot_budget is not None:
+            hot_budget.flush_trailing(mx)
         return y if len(out_prefix) == 1 else y.reshape(*out_prefix, n_i)
 
     # Low-batch Metal QMV path (zero dequant scratch, zero host sync)
@@ -3302,6 +3376,9 @@ def moe_xort_mixed_qmv(
         )
         y_parts.append(y_cold)
 
+    if _scratch_budget is None and scratch_budget is not None:
+        scratch_budget.flush_trailing(mx)
+
     y_sorted = y_parts[0] if len(y_parts) == 1 else mx.concatenate(y_parts, axis=0)
     if bias_mx is not None:
         y_sorted = y_sorted + bias_mx[rhs_s].astype(y_sorted.dtype)
@@ -3357,7 +3434,12 @@ def moe_xort_mixed_switch_glu(
       - **Prefill (`M_tok >= prefill_dequant_min_m` or CPU):**
         Single hoisted `argsort` + single hoisted hot/cold `split` across `gate_up` & `down`,
         with strictly `<= prefill_dequant_max_bytes` (`<= 512 MiB`) active-expert-only chunked
-        dequantization on cold XORT experts (NEVER full-`E` dense dequantization).
+        dequantization under a shared scratch budget (NEVER full-`E` dense dequantization).
+      - `prefill_min_toks_per_expert=None` uses `eff_min_toks=16` for mixed / `xort3_g128`
+        per-expert routing (`8` for uniform `"none"`) while keeping the `eff_min_m` entry
+        crossover anchored at `8` (`256` on `256E, top_k=8` `xort3_g128`); passing an explicit
+        `int` also scales `eff_min_m` directly (e.g. `10**6` still raises `eff_min_m` unless
+        `prefill_dequant_min_m` is passed explicitly).
     """
     mx = _import_mlx()
     hfmt = normalize_hot_format(hot_format)
@@ -3366,7 +3448,8 @@ def moe_xort_mixed_switch_glu(
     depth = _validate_depth(L)
     k_i = _validate_positive_int(k_dim, "k_dim")
     i_i = _validate_positive_int(interm_dim, "interm_dim")
-    nh = int(n_hot)
+    nh = _validate_int_not_bool(n_hot, "n_hot")
+    fgm = _validate_int_not_bool(fused_gu_max_m, "fused_gu_max_m")
     if nh < 0:
         raise ValueError(f"n_hot must be >= 0, got {nh}")
     if nh > 0 and hfmt == "none":
@@ -3460,14 +3543,14 @@ def moe_xort_mixed_switch_glu(
                 output_shapes=[(m_tasks,)], output_dtypes=[mx.uint32],
             )[0]
 
-        if decode_routes is not None and m_tasks <= int(fused_gu_max_m):
+        if decode_routes is not None and m_tasks <= fgm:
             act_params = (swiglu_limit, swiglu_alpha) if act_n == "clamped_swiglu" else ()
             mid = _launch_grouped_decode(
                 mx, x_2d, lhs_gu, eid_flat, decode_routes, gu_xp, gu_xm, gu_b_mx,
                 2 * i_i, k_i, act_params,
                 n_hot=nh, hot_format=hfmt, w_hot=gu_wh, s_hot=gu_sh, b_hot=gu_bh, act=act_n,
             )
-        elif m_tasks <= int(fused_gu_max_m):
+        elif m_tasks <= fgm:
             mid = _launch_omx_fused_gu_act_metal(
                 mx,
                 x_2d,
@@ -3657,6 +3740,8 @@ def moe_xort_mixed_switch_glu(
         _is_windowed=is_windowed,
         _scratch_budget=shared_budget,
     )
+    if shared_budget is not None:
+        shared_budget.flush_trailing(mx)
     dn_per_exp = dn_s[inv_order].reshape(*exp_mx.shape, k_i)
     if scores_mx is None:
         return dn_per_exp
@@ -3763,6 +3848,7 @@ __all__ = [
     "VALID_HOT_FORMATS",
     "VALID_MOE_ACTS",
     "apply_moe_act_np",
+    "can_single_launch_exact_omx",
     "dequantize_affine_q4_g64_np",
     "dequantize_mxfp4_np",
     "moe_xort_mixed_qmv",
@@ -3776,4 +3862,5 @@ __all__ = [
     "resolve_prefill_min_toks_per_expert",
     "supports_windowed_xort_prefill",
     "validate_omx_xort_metadata",
+    "validate_prefill_min_toks_per_expert",
 ]

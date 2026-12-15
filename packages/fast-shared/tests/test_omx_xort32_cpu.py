@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from typing import Any
 
 import mlx.core as mx
@@ -164,12 +166,20 @@ def test_resolve_prefill_dequant_min_m_cpu() -> None:
     assert omx.resolve_prefill_min_toks_per_expert(0, hot_format="xort3_g128", n_hot=32) == 1
     with pytest.raises(ValueError, match="prefill_min_toks_per_expert"):
         omx.resolve_prefill_min_toks_per_expert(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="prefill_min_toks_per_expert"):
+        omx.validate_prefill_min_toks_per_expert(np.bool_(True))
+    with pytest.raises(ValueError, match="n_hot"):
+        omx.resolve_prefill_min_toks_per_expert(None, hot_format="xort3_g128", n_hot=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_hot"):
+        omx.resolve_prefill_dequant_max_bytes(None, hot_format="xort3_g128", n_hot=np.bool_(True))  # type: ignore[arg-type]
 
     assert omx.resolve_prefill_dequant_max_bytes(None, hot_format="none", n_hot=0) == 256 * 1024 * 1024
     assert omx.resolve_prefill_dequant_max_bytes(None, hot_format="affine_q4_g64", n_hot=112) == 128 * 1024 * 1024
     assert omx.resolve_prefill_dequant_max_bytes(None, hot_format="mxfp4", n_hot=32) == 128 * 1024 * 1024
     assert omx.resolve_prefill_dequant_max_bytes(None, hot_format="xort3_g128", n_hot=32) == 64 * 1024 * 1024
     assert omx.resolve_prefill_dequant_max_bytes(32 * 1024 * 1024, hot_format="xort3_g128", n_hot=32) == 32 * 1024 * 1024
+    with pytest.raises(ValueError, match="prefill_dequant_max_bytes"):
+        omx.resolve_prefill_dequant_max_bytes(np.bool_(True))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="exceeds hard ceiling"):
         omx.resolve_prefill_dequant_max_bytes(omx.HARD_MAX_PREFILL_DEQUANT_BYTES + 1)
 
@@ -563,6 +573,72 @@ def test_bounded_lru_caches_evict_lru_and_stay_bounded_cpu() -> None:
         assert (omx._LHS_REPEAT_CACHE_MAX + 5, 8) in omx._LHS_REPEAT_CACHE
         assert omx._get_lhs_repeat(mx, 1, 4) is lhs1
         assert omx._get_lhs_repeat(mx, omx._LHS_REPEAT_CACHE_MAX + 5, 8) is lhs_new
+
+        # Verify mx.array / mx.eval execute outside the cache locks and concurrent re-insert refreshes MRU order.
+        omx._PARAMS_CACHE.clear()
+        omx._LHS_REPEAT_CACHE.clear()
+        k0 = (77, 1, 0, 0)
+        k1 = (77, 1, 1, 0)
+        injected = {"done": False}
+
+        class _LockCheckMx:
+            uint32 = mx.uint32
+
+            @staticmethod
+            def array(vals: Any, dtype: Any = None) -> mx.array:
+                assert not omx._PARAMS_CACHE_LOCK.locked()
+                return mx.array(vals, dtype=dtype)
+
+            @staticmethod
+            def arange(n: int, dtype: Any = None) -> mx.array:
+                assert not omx._LHS_REPEAT_CACHE_LOCK.locked()
+                return mx.arange(n, dtype=dtype)
+
+            @staticmethod
+            def repeat(a: mx.array, r: int) -> mx.array:
+                assert not omx._LHS_REPEAT_CACHE_LOCK.locked()
+                return mx.repeat(a, r)
+
+            @staticmethod
+            def eval(*args: Any) -> None:
+                assert not omx._PARAMS_CACHE_LOCK.locked()
+                assert not omx._LHS_REPEAT_CACHE_LOCK.locked()
+                mx.eval(*args)
+                # Simulate another thread inserting k0 at oldest slot before filling remaining slots while we missed.
+                if not injected["done"] and args and tuple(int(v) for v in np.asarray(args[0]).tolist()) == k0:
+                    injected["done"] = True
+                    with omx._PARAMS_CACHE_LOCK:
+                        omx._PARAMS_CACHE[k0] = mx.array(list(k0), dtype=mx.uint32)
+                        for j in range(1, omx._PARAMS_CACHE_MAX):
+                            omx._PARAMS_CACHE[(77, 1, j, 0)] = mx.array([77, 1, j, 0], dtype=mx.uint32)
+
+        _ = omx._get_u32_params(_LockCheckMx, *k0)
+        assert injected["done"] is True
+        assert next(iter(omx._PARAMS_CACHE)) == k1, "Re-insert must move k0 to MRU tail"
+        _ = omx._get_u32_params(_LockCheckMx, 77, 1, 99999, 0)
+        assert k0 in omx._PARAMS_CACHE and k1 not in omx._PARAMS_CACHE
+        assert len(omx._PARAMS_CACHE) == omx._PARAMS_CACHE_MAX
+        _ = omx._get_lhs_repeat(_LockCheckMx, 3, 2)
+
+        # Concurrent multi-thread hammer across > max_size keys for both caches.
+        omx._PARAMS_CACHE.clear()
+        omx._LHS_REPEAT_CACHE.clear()
+        barrier = threading.Barrier(6)
+
+        def _worker(tid: int) -> None:
+            barrier.wait(timeout=5.0)
+            for j in range(220):
+                p = omx._get_u32_params(mx, 1024, tid, j, j % 27)
+                assert p.shape == (4,)
+                l_arr = omx._get_lhs_repeat(mx, (j % 180) + 1, 2)
+                assert l_arr.shape == (((j % 180) + 1) * 2,)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_worker, t) for t in range(6)]
+            for f in futs:
+                f.result()
+        assert len(omx._PARAMS_CACHE) <= omx._PARAMS_CACHE_MAX
+        assert len(omx._LHS_REPEAT_CACHE) <= omx._LHS_REPEAT_CACHE_MAX
     finally:
         omx._PARAMS_CACHE.clear()
         omx._PARAMS_CACHE.update(saved_params)
@@ -597,15 +673,25 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
         gu_bpe = (2 * i_dim) * k_dim * 2
         budget_bytes = 3 * gu_bpe  # 96 KiB
 
-        live_chunks: list[tuple[int, int]] = []  # (n_dim, chunk_bytes)
+        # Track live lazy chunks by exact array identity (strong refs kept until flushed so ids cannot recycle).
+        live_by_id: dict[int, tuple[mx.array, int]] = {}
+        untagged_alloc_bytes = 0
         peak_live = 0
-        eval_flushes = 0
+        eval_calls = 0
         cold_active_flags: list[tuple[int, int]] = []  # (packed.shape[0], active_experts.size)
         xort3_deq_e_counts: list[int] = []
         sparse_qmv_calls: list[tuple[str, int]] = []
 
         orig_eval = mx.eval
         orig_gather_mm = mx.gather_mm
+        orig_record = omx._DequantScratchBudget.record
+
+        def _reset_tracker() -> None:
+            nonlocal untagged_alloc_bytes, peak_live, eval_calls
+            live_by_id.clear()
+            untagged_alloc_bytes = 0
+            peak_live = 0
+            eval_calls = 0
 
         def _cpu_gather_mm(a: mx.array, b: mx.array, **kwargs: Any) -> mx.array:
             # MLX CPU gather_mm only supports float32; cast for simulated-Metal BF16 test.
@@ -614,21 +700,28 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
             return res if res.dtype == out_dt else res.astype(out_dt)
 
         def _spy_eval(*args: Any, **kwargs: Any) -> Any:
-            nonlocal eval_flushes
+            nonlocal eval_calls
+            hit = False
             for a in args:
-                if isinstance(a, mx.array) and a.ndim == 2:
-                    n_out = int(a.shape[1])
-                    for idx, (nd, _) in enumerate(live_chunks):
-                        if nd == n_out:
-                            live_chunks.pop(idx)
-                            eval_flushes += 1
-                            break
+                if isinstance(a, mx.array) and id(a) in live_by_id:
+                    live_by_id.pop(id(a))
+                    hit = True
+            if hit:
+                eval_calls += 1
             return orig_eval(*args, **kwargs)
 
-        def _record_alloc(n_out: int, n_bytes: int) -> None:
-            nonlocal peak_live
-            live_chunks.append((n_out, n_bytes))
-            cur = sum(b for _, b in live_chunks)
+        def _spy_record(self_b: Any, mx_mod: Any, out: Any, chunk_bytes: int) -> None:
+            nonlocal untagged_alloc_bytes
+            cb = int(chunk_bytes)
+            untagged_alloc_bytes -= cb
+            assert untagged_alloc_bytes >= 0
+            live_by_id[id(out)] = (out, cb)
+            orig_record(self_b, mx_mod, out, cb)
+
+        def _record_alloc(n_bytes: int) -> None:
+            nonlocal untagged_alloc_bytes, peak_live
+            untagged_alloc_bytes += int(n_bytes)
+            cur = untagged_alloc_bytes + sum(b for _, b in live_by_id.values())
             if cur > peak_live:
                 peak_live = cur
 
@@ -639,7 +732,7 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
             cold_active_flags.append((int(packed.shape[0]), int(active_experts.size)))
             n_out = int(packed.shape[1])
             eb = 4 if dtype == mx.float32 else 2
-            _record_alloc(n_out, int(active_experts.size) * n_out * int(K) * eb)
+            _record_alloc(int(active_experts.size) * n_out * int(K) * eb)
             return mx.zeros((int(active_experts.size), n_out, int(K)), dtype=dtype or mx.bfloat16)
 
         def _fake_deq_xort3(packed: Any, meta: Any, *, K: int, dtype: Any | None = None) -> mx.array:
@@ -647,7 +740,7 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
             n_out = int(packed.shape[1])
             eb = 4 if dtype == mx.float32 else 2
             xort3_deq_e_counts.append(e_sub)
-            _record_alloc(n_out, e_sub * n_out * int(K) * eb)
+            _record_alloc(e_sub * n_out * int(K) * eb)
             return mx.zeros((e_sub, n_out, int(K)), dtype=dtype or mx.bfloat16)
 
         def _fake_qmv(_mx: Any, x_2d: Any, lhs: Any, rhs: Any, **kwargs: Any) -> mx.array:
@@ -658,6 +751,7 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
         monkeypatch.setattr(omx, "dequantize_xor_trellis_metal", _fake_deq_xort2)
         monkeypatch.setattr(omx, "dequantize_xort3_metal", _fake_deq_xort3)
         monkeypatch.setattr(omx, "_launch_omx_qmv_metal", _fake_qmv)
+        monkeypatch.setattr(omx._DequantScratchBudget, "record", _spy_record)
         monkeypatch.setattr(mx, "gather_mm", _cpu_gather_mm)
         monkeypatch.setattr(mx, "eval", _spy_eval)
 
@@ -698,31 +792,87 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
             ("xort3_g128", 1),
             ("none", 1),
         ]
-        # Peak live lazy dequant bytes across all 4 phases stayed <= 96 KiB (not 192 KiB!).
+        # Peak live lazy dequant bytes across all 4 phases stayed <= 96 KiB (not 192 KiB!),
+        # AND the trailing partial dn_cold chunk (32 KiB) was flushed on exit (P1 fix).
         assert peak_live <= budget_bytes, f"Peak live {peak_live} B exceeded shared budget {budget_bytes} B"
-        assert eval_flushes >= 1
+        assert eval_calls >= 2
+        assert live_by_id == {} and untagged_alloc_bytes == 0
+
+        # Standalone moe_xort_mixed_qmv (both cold and uniform xort3) flushes trailing partial chunk on exit.
+        rows3 = mx.array(np.array([[0, 1], [0, 1], [2, 2]], dtype=np.uint32))  # 3 experts -> 64 + 32 KiB
+        x3 = mx.zeros((3, k_dim), dtype=mx.bfloat16)
+        orig_eval(rows3, x3)
+        _reset_tracker()
+        _ = omx.moe_xort_mixed_qmv(
+            x3,
+            rows3,
+            k_dim=k_dim,
+            n_dim=2 * i_dim,
+            n_hot=0,
+            hot_format="none",
+            L=12,
+            xort_packed=gu_xp,
+            xort_meta=gu_xm,
+            prefill_dequant_min_m=1,
+            prefill_min_toks_per_expert=2,
+            prefill_dequant_max_bytes=2 * gu_bpe,  # 64 KiB
+        )
+        assert peak_live == 2 * gu_bpe and live_by_id == {} and untagged_alloc_bytes == 0
+
+        _reset_tracker()
+        _ = omx.moe_xort_mixed_qmv(
+            x3,
+            rows3,
+            k_dim=k_dim,
+            n_dim=2 * i_dim,
+            n_hot=n_hot,
+            hot_format="xort3_g128",
+            L=12,
+            w_hot=gu_wh,
+            s_hot=gu_sh,
+            prefill_dequant_min_m=1,
+            prefill_min_toks_per_expert=2,
+            prefill_dequant_max_bytes=2 * gu_bpe,  # 64 KiB
+        )
+        assert peak_live == 2 * gu_bpe and live_by_id == {} and untagged_alloc_bytes == 0
+
+        # Single-chunk > max_bytes (1 expert = 32 KiB, budget = 16 KiB) flushes every expert so they never overlap.
+        _reset_tracker()
+        _ = omx.moe_xort_mixed_qmv(
+            x3,
+            rows3,
+            k_dim=k_dim,
+            n_dim=2 * i_dim,
+            n_hot=n_hot,
+            hot_format="xort3_g128",
+            L=12,
+            w_hot=gu_wh,
+            s_hot=gu_sh,
+            prefill_dequant_min_m=1,
+            prefill_min_toks_per_expert=2,
+            prefill_dequant_max_bytes=gu_bpe // 2,  # 16 KiB < 32 KiB single expert
+        )
+        assert peak_live == gu_bpe and eval_calls == 3 and live_by_id == {} and untagged_alloc_bytes == 0
 
         # Also verify FP32 input keeps xort3 on decoupled dequant (no sparse QMV call).
         sparse_qmv_calls.clear()
         xort3_deq_e_counts.clear()
-        live_chunks.clear()
+        _reset_tracker()
         _ = adapter(x_bf.astype(mx.float32), eids)
         assert all(fmt != "xort3_g128" for fmt, _ in sparse_qmv_calls)
         assert sum(xort3_deq_e_counts) >= 6  # experts {0, 1, 2} for gu and dn
+        assert live_by_id == {}
 
-        # Verify large budget (total 192 KiB <= 512 KiB) performs 0 premature eval flushes.
-        live_chunks.clear()
-        eval_flushes = 0
-        peak_live = 0
+        # Verify large budget (total 192 KiB < 512 KiB) performs 0 premature eval flushes.
+        _reset_tracker()
         w_obj = adapter.as_weights()
         _ = w_obj(x_bf, eids, prefill_dequant_min_m=4, prefill_min_toks_per_expert=4, prefill_dequant_max_bytes=512 * 1024)
-        assert eval_flushes == 0
+        assert eval_calls == 0
         assert peak_live == 192 * 1024
+        assert sum(b for _, b in live_by_id.values()) == 192 * 1024
 
         # Verify uniform xort3_g128 (e_cold=0) also shares budget across gu + dn (64 + 32 = 96 > 64 KiB -> flushes).
-        live_chunks.clear()
-        eval_flushes = 0
-        peak_live = 0
+        _reset_tracker()
         u_rows = [[0, 1]] * 4
         u_x = mx.zeros((4, k_dim), dtype=mx.bfloat16)
         u_e = mx.array(np.array(u_rows, dtype=np.uint32))
@@ -743,10 +893,15 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
         )
         _ = ad_uni(u_x, u_e)
         assert peak_live <= 2 * gu_bpe
-        assert eval_flushes >= 1
+        assert eval_calls >= 1 and live_by_id == {}
 
-        # Verify interleaved sparse + dense xort3 scatter reassembly order (and non-contiguous dense hole {1, 3}).
+        # Verify interleaved sparse + dense xort3 scatter reassembly, e0>0 contiguous slices,
+        # all-sparse early return, and multi-chunk interleaved scatter (max_chunk_e=1).
+        tagged_deq_calls = 0
+
         def _tagged_deq_xort3(packed: Any, meta: Any, *, K: int, dtype: Any | None = None) -> mx.array:
+            nonlocal tagged_deq_calls
+            tagged_deq_calls += 1
             # packed[i, 0, 0] holds sentinel expert id encoded below.
             e_sub, n_out = int(packed.shape[0]), int(packed.shape[1])
             vals = np.asarray(packed[:, 0, 0], dtype=np.float32)[:, None, None]
@@ -759,30 +914,70 @@ def test_shared_dequant_scratch_budget_active_experts_and_xort3_sparse_filter_cp
             out = np.broadcast_to(r_np[:, None], (len(r_np), int(kwargs["n_dim"]))).copy()
             return mx.array(out, dtype=x_2d.dtype)
 
+        class _SliceSpyArray:
+            def __init__(self, inner: mx.array, keys: list[Any]) -> None:
+                self._inner = inner
+                self._keys = keys
+                self.shape = inner.shape
+                self.size = inner.size
+                self.dtype = inner.dtype
+                self.ndim = inner.ndim
+
+            def __getitem__(self, key: Any) -> mx.array:
+                self._keys.append(key)
+                return self._inner[key]
+
         monkeypatch.setattr(omx, "dequantize_xort3_metal", _tagged_deq_xort3)
         monkeypatch.setattr(omx, "_launch_omx_qmv_metal", _tagged_qmv)
+        monkeypatch.setattr(omx._DequantScratchBudget, "record", orig_record)
         tag_p_np = gu_wh_np.copy()
         for ei in range(n_hot):
             tag_p_np[ei, 0, 0] = ei + 10
+        tag_p_mx = mx.array(tag_p_np)
+        orig_eval(tag_p_mx)
         rhs_sorted = mx.array([0, 1, 1, 2, 3, 3], dtype=mx.uint32)
         lhs_sorted = mx.arange(6, dtype=mx.uint32)
         x_ones = mx.ones((6, k_dim), dtype=mx.bfloat16)
         orig_eval(rhs_sorted, lhs_sorted, x_ones)
-        y_mix = omx._xort3_chunked_active_prefill(
-            mx,
-            x_ones,
-            mx.array(tag_p_np),
-            gu_sh,
-            lhs_sorted,
-            rhs_sorted,
-            n_dim=2 * i_dim,
-            k_dim=k_dim,
-            max_dequant_bytes=512 * 1024,
-            min_toks_per_expert=2,
+        for cap_b, exp_calls in ((512 * 1024, 1), (gu_bpe, 2)):
+            tagged_deq_calls = 0
+            y_mix = omx._xort3_chunked_active_prefill(
+                mx, x_ones, tag_p_mx, gu_sh, lhs_sorted, rhs_sorted,
+                n_dim=2 * i_dim, k_dim=k_dim, max_dequant_bytes=cap_b, min_toks_per_expert=2,
+            )
+            orig_eval(y_mix)
+            assert tagged_deq_calls == exp_calls
+            assert np.asarray(y_mix[:, 0].astype(mx.float32)).tolist() == [100.0, 11.0, 11.0, 102.0, 13.0, 13.0]
+
+        # e0 > 0 contiguous slice [1, 2] -> slice(1, 3), and singleton [3] -> slice(3, 4) (zero-copy view, not gather).
+        for rhs_vals, exp_slice, exp_out in (
+            ([1, 1, 2, 2], slice(1, 3), [11.0, 11.0, 12.0, 12.0]),
+            ([3, 3], slice(3, 4), [13.0, 13.0]),
+        ):
+            keys: list[Any] = []
+            r_m = mx.array(rhs_vals, dtype=mx.uint32)
+            l_m = mx.arange(len(rhs_vals), dtype=mx.uint32)
+            orig_eval(r_m, l_m)
+            y_sl = omx._xort3_chunked_active_prefill(
+                mx, x_ones[: len(rhs_vals)], _SliceSpyArray(tag_p_mx, keys), gu_sh, l_m, r_m,
+                n_dim=2 * i_dim, k_dim=k_dim, max_dequant_bytes=512 * 1024, min_toks_per_expert=2,
+            )
+            orig_eval(y_sl)
+            assert keys == [exp_slice]
+            assert np.asarray(y_sl[:, 0].astype(mx.float32)).tolist() == exp_out
+
+        # All-sparse xort3_g128 early return -> 0 dequant calls, all routed via QMV.
+        tagged_deq_calls = 0
+        r_sp = mx.array([0, 1, 2, 3], dtype=mx.uint32)
+        l_sp = mx.arange(4, dtype=mx.uint32)
+        orig_eval(r_sp, l_sp)
+        y_sp = omx._xort3_chunked_active_prefill(
+            mx, x_ones[:4], tag_p_mx, gu_sh, l_sp, r_sp,
+            n_dim=2 * i_dim, k_dim=k_dim, max_dequant_bytes=512 * 1024, min_toks_per_expert=2,
         )
-        orig_eval(y_mix)
-        # Sparse experts 0, 2 -> 100, 102 (QMV); dense experts 1, 3 -> 11, 13 (dequant+gather_mm).
-        assert np.asarray(y_mix[:, 0].astype(mx.float32)).tolist() == [100.0, 11.0, 11.0, 102.0, 13.0, 13.0]
+        orig_eval(y_sp)
+        assert tagged_deq_calls == 0
+        assert np.asarray(y_sp[:, 0].astype(mx.float32)).tolist() == [100.0, 101.0, 102.0, 103.0]
 
         # Verify adapter format-aware default prefill_dequant_max_bytes when None is passed.
         ad_x3 = OmxXortSwitchGLUAdapter(
@@ -910,6 +1105,51 @@ def test_omx_adapter_exact_single_launch_and_zero_ulp_parity_cpu(monkeypatch: py
         seen_calls.clear()
         _ = ad_pure_q4(mx.zeros((4, k_dim), dtype=mx.bfloat16), e4, exact=True)
         assert len(seen_calls) == 4
+
+        # num_experts > n_hot WITHOUT loaded cold tensors (or meta=None, or E_cold=0) falls back to per-row loop.
+        for bad_cold_kw in (
+            {},
+            {"gu_xort_packed": mx.zeros((e_cold, 2 * i_dim, 8), dtype=mx.uint32), "gu_xort_meta": None},
+            {
+                "gu_xort_packed": mx.zeros((0, 2 * i_dim, 8), dtype=mx.uint32),
+                "gu_xort_meta": mx.zeros((0, 2 * i_dim, 1), dtype=mx.uint32),
+            },
+        ):
+            ad_no_cold = OmxXortSwitchGLUAdapter(
+                k_dim=k_dim, interm_dim=i_dim, num_experts=n_hot + e_cold, n_hot=n_hot,
+                hot_format="affine_q4_g64", **bad_cold_kw,
+            )
+            assert not omx.can_single_launch_exact_omx(mx, weights=ad_no_cold.as_weights(), x_dtype=mx.bfloat16, m_tasks=16)
+            seen_calls.clear()
+            _ = ad_no_cold(mx.zeros((4, k_dim), dtype=mx.bfloat16), e4, exact=True)
+            assert len(seen_calls) == 4
+
+        # Uniform xort3_g128 (no cold tensors) IS eligible; m_tasks > 65535 and singleton=True, exact=False are NOT.
+        ad_uni_x3 = OmxXortSwitchGLUAdapter(
+            k_dim=k_dim, interm_dim=i_dim, num_experts=n_hot, n_hot=n_hot, hot_format="xort3_g128"
+        )
+        assert omx.can_single_launch_exact_omx(mx, weights=ad_uni_x3.as_weights(), x_dtype=mx.bfloat16, m_tasks=65535)
+        assert not omx.can_single_launch_exact_omx(mx, weights=ad_uni_x3.as_weights(), x_dtype=mx.bfloat16, m_tasks=65536)
+        assert not omx.can_single_launch_exact_omx(mx, weights=ad_uni_x3.as_weights(), x_dtype=mx.bfloat16, m_tasks=0)
+
+        seen_calls.clear()
+        monkeypatch.setattr(
+            omx, "moe_xort_mixed_switch_glu", lambda *a, **kw: (seen_calls.append(kw) or mx.zeros((1, int(a[1].shape[1]), k_dim)))
+        )
+        _ = adapter(mx.zeros((2, k_dim), dtype=mx.bfloat16), mx.zeros((2, 32768), dtype=mx.uint32), exact=True)
+        assert len(seen_calls) == 2
+
+        seen_calls.clear()
+        _ = adapter(mx.zeros((4, k_dim), dtype=mx.bfloat16), e4, exact=False, singleton=True)
+        assert len(seen_calls) == 4 and all(c["group_decode_tasks"] is False for c in seen_calls)
+
+        # bool / np.bool_ rejected for n_hot and fused_gu_max_m.
+        monkeypatch.setattr(omx, "moe_xort_mixed_switch_glu", orig_switch)
+        for bad_b in (True, np.bool_(True)):
+            with pytest.raises(ValueError, match="n_hot"):
+                omx.moe_xort_mixed_switch_glu(mx.zeros((1, k_dim)), mx.zeros((1, 1), dtype=mx.uint32), k_dim=k_dim, interm_dim=i_dim, n_hot=bad_b)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="fused_gu_max_m"):
+                omx.moe_xort_mixed_switch_glu(mx.zeros((1, k_dim)), mx.zeros((1, 1), dtype=mx.uint32), k_dim=k_dim, interm_dim=i_dim, fused_gu_max_m=bad_b)  # type: ignore[arg-type]
 
         # 2. CPU fallback: exact=True stays per-row and matches B=1 loop bit-for-bit across B in {1, 2, 4, 8}.
         monkeypatch.setattr(omx, "_metal_active", lambda _mx=None: False)

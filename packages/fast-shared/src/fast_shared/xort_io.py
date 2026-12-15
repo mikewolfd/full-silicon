@@ -773,7 +773,14 @@ _OMX_ADAPTER_TENSOR_FIELDS: tuple[str, ...] = (
 
 
 class OmxXortSwitchGLUAdapter(nn.Module):
-    """Drop-in ``_SwitchGLU`` / ``Gemma4SwitchGLU`` replacement backed by `oMX-XORT` (`fs-6h8e`)."""
+    """Drop-in ``_SwitchGLU`` / ``Gemma4SwitchGLU`` replacement backed by `oMX-XORT` (`fs-6h8e`).
+
+    When ``prefill_min_toks_per_expert`` is ``None``, mixed / ``xort3_g128`` layers use
+    ``eff_min_toks=16`` for per-expert routing (``8`` for uniform ``"none"``) while keeping the
+    ``eff_min_m`` entry crossover anchored at ``8`` (``256`` on ``256E, top_k=8``
+    ``xort3_g128``); passing an explicit ``int`` also scales ``eff_min_m`` directly (e.g.
+    ``10**6`` still raises ``eff_min_m`` unless ``prefill_dequant_min_m`` is set explicitly).
+    """
 
     is_omx_xort: bool = True
 
@@ -809,14 +816,18 @@ class OmxXortSwitchGLUAdapter(nn.Module):
     ) -> None:
         super().__init__()
         from .moe_xort_mixed_metal import (
-            _validate_min_toks_per_expert,
+            DEFAULT_FUSED_GU_MAX_M,
+            can_single_launch_exact_omx,
             normalize_gu_layout,
             normalize_hot_format,
             normalize_moe_act,
             resolve_prefill_dequant_max_bytes,
+            validate_prefill_min_toks_per_expert,
         )
 
         self._offload = None
+        self._default_fused_gu_max_m = int(DEFAULT_FUSED_GU_MAX_M)
+        self._can_single_launch_exact_omx = can_single_launch_exact_omx
         self.k_dim = int(k_dim)
         self.interm_dim = int(interm_dim)
         self.num_experts = int(num_experts)
@@ -831,7 +842,7 @@ class OmxXortSwitchGLUAdapter(nn.Module):
         self.prefill_min_toks_per_expert = (
             None
             if prefill_min_toks_per_expert is None
-            else _validate_min_toks_per_expert(prefill_min_toks_per_expert)
+            else validate_prefill_min_toks_per_expert(prefill_min_toks_per_expert)
         )
         self.prefill_dequant_max_bytes = resolve_prefill_dequant_max_bytes(
             prefill_dequant_max_bytes,
@@ -931,21 +942,17 @@ class OmxXortSwitchGLUAdapter(nn.Module):
             idx_2d = indices.reshape(-1, top_k)
             m_tokens = int(idx_2d.shape[0])
             if exact or singleton:
-                from .moe_xort_mixed_metal import DEFAULT_FUSED_GU_MAX_M, _metal_active
-
                 m_tasks = int(idx_2d.size)
-                e_cold = self.num_experts - self.n_hot
                 can_single_launch_exact = (
                     exact
                     and not singleton
-                    and _metal_active(mx)
-                    and (e_cold > 0 or self.hot_format == "xort3_g128")
-                    and not (x.dtype == mx.float32 and self.hot_format == "xort3_g128")
-                    and m_tasks <= 65535
+                    and self._can_single_launch_exact_omx(
+                        mx, weights=w, x_dtype=x.dtype, m_tasks=m_tasks
+                    )
                 )
                 if m_tokens > 1 and not can_single_launch_exact:
                     x_2d = x if x.ndim == 2 else x.reshape(-1, self.k_dim)
-                    row_fused_gu_max_m = max(DEFAULT_FUSED_GU_MAX_M, top_k)
+                    row_fused_gu_max_m = max(self._default_fused_gu_max_m, top_k)
                     rows = [
                         w(
                             x_2d[t : t + 1],
@@ -967,7 +974,7 @@ class OmxXortSwitchGLUAdapter(nn.Module):
                         x,
                         indices,
                         scores=None,
-                        fused_gu_max_m=max(DEFAULT_FUSED_GU_MAX_M, m_tasks),
+                        fused_gu_max_m=max(self._default_fused_gu_max_m, m_tasks),
                         group_decode_tasks=False,
                         prefill_dequant_min_m=m_tokens + 1,
                         prefill_min_toks_per_expert=self.prefill_min_toks_per_expert,
