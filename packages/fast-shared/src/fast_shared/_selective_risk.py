@@ -1593,6 +1593,53 @@ def calibrate_scrc_pac_dkw(
 # ---------------------------------------------------------------------------
 
 
+def _require_strict_int(val: Any, *, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an int (not bool/float), got {val!r}.")
+    return val
+
+
+def _require_strict_bool(val: Any, *, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a bool, got {val!r}.")
+    return val
+
+
+def _require_real_float(val: Any, *, name: str, allow_pos_inf: bool = False) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a real number (not bool), got {val!r}.")
+    fv = float(val)
+    if math.isnan(fv):
+        raise ValueError(f"{name} cannot be NaN, got {val!r}.")
+    if math.isinf(fv):
+        if allow_pos_inf and fv > 0.0:
+            return math.inf
+        raise ValueError(f"{name} must be finite, got {val!r}.")
+    return fv
+
+
+def _validate_alpha_in_bound(alpha: float, bound_b: float) -> float:
+    """Validate `0 < alpha < bound_b` strictly, using exact `Fraction` when subnormal (`< 1e-290`)."""
+    a_val = _require_real_float(alpha, name="alpha", allow_pos_inf=False)
+    if a_val <= 0.0:
+        raise ValueError(f"alpha must lie strictly in (0, loss_upper_bound={bound_b!r}), got {alpha!r}.")
+    if a_val >= 1e-290 and bound_b >= 1e-290:
+        in_range = a_val < bound_b
+    else:
+        in_range = Fraction(str(a_val)) < Fraction(str(bound_b))
+    if not in_range:
+        raise ValueError(f"alpha must lie strictly in (0, loss_upper_bound={bound_b!r}), got {alpha!r}.")
+    return a_val
+
+
+def _fraction_to_float_or_pos_inf(frac: Fraction) -> float:
+    """Convert a non-negative `Fraction` to `float64`, saturating to `+inf` on overflow."""
+    try:
+        return float(frac)
+    except OverflowError:
+        return math.inf
+
+
 @dataclass(frozen=True)
 class ScoreSDRSelectionResult:
     """Audited batch selection result from SCoRE-SDR risk-adjusted e-values + e-BH."""
@@ -1610,27 +1657,74 @@ class ScoreSDRSelectionResult:
     feasible: bool
 
     def __post_init__(self) -> None:
-        if isinstance(self.n_calibration, bool) or self.n_calibration < 1:
-            raise ValueError(f"n_calibration must be an integer >= 1, got {self.n_calibration!r}.")
-        if isinstance(self.n_test, bool) or self.n_test < 0:
-            raise ValueError(f"n_test must be an integer >= 0, got {self.n_test!r}.")
-        if len(self.selected_mask) != self.n_test:
-            raise ValueError(f"selected_mask length ({len(self.selected_mask)}) != n_test ({self.n_test}).")
-        if len(self.e_values) != self.n_test:
-            raise ValueError(f"e_values length ({len(self.e_values)}) != n_test ({self.n_test}).")
-        if len(self.selected_indices) != self.n_selected:
+        n_cal = _require_strict_int(self.n_calibration, name="n_calibration")
+        if n_cal < 1:
+            raise ValueError(f"n_calibration must be >= 1, got {self.n_calibration!r}.")
+        n_test = _require_strict_int(self.n_test, name="n_test")
+        if n_test < 0:
+            raise ValueError(f"n_test must be >= 0, got {self.n_test!r}.")
+        n_sel = _require_strict_int(self.n_selected, name="n_selected")
+        if n_sel < 0 or n_sel > n_test:
+            raise ValueError(f"n_selected must lie in [0, n_test={n_test}], got {self.n_selected!r}.")
+        _require_strict_bool(self.feasible, name="feasible")
+
+        if not isinstance(self.selected_indices, tuple):
+            raise ValueError(f"selected_indices must be a tuple of ints, got {type(self.selected_indices).__name__}.")
+        if len(self.selected_indices) != n_sel:
             raise ValueError(
-                f"selected_indices length ({len(self.selected_indices)}) != n_selected ({self.n_selected})."
+                f"selected_indices length ({len(self.selected_indices)}) != n_selected ({n_sel})."
             )
-        _validate_unit_open_float(self.alpha, name="alpha")
-        _validate_positive_float(self.loss_upper_bound, name="loss_upper_bound")
-        if isinstance(self.ebh_threshold, bool) or math.isnan(float(self.ebh_threshold)):
-            raise ValueError(f"ebh_threshold cannot be bool or NaN, got {self.ebh_threshold!r}.")
-        if float(self.ebh_threshold) <= 0.0:
-            raise ValueError(f"ebh_threshold must be > 0 or +inf, got {self.ebh_threshold!r}.")
+        prev_idx = -1
+        for pos, idx_val in enumerate(self.selected_indices):
+            iv = _require_strict_int(idx_val, name=f"selected_indices[{pos}]")
+            if iv < 0 or iv >= n_test:
+                raise ValueError(f"selected_indices[{pos}]={iv} out of bounds for n_test={n_test}.")
+            if iv <= prev_idx:
+                raise ValueError(
+                    f"selected_indices must be strictly increasing without duplicates, got {self.selected_indices!r}."
+                )
+            prev_idx = iv
+
+        if not isinstance(self.selected_mask, tuple):
+            raise ValueError(f"selected_mask must be a tuple of bools, got {type(self.selected_mask).__name__}.")
+        if len(self.selected_mask) != n_test:
+            raise ValueError(f"selected_mask length ({len(self.selected_mask)}) != n_test ({n_test}).")
+        mask_indices: list[int] = []
+        for idx, flag in enumerate(self.selected_mask):
+            if _require_strict_bool(flag, name=f"selected_mask[{idx}]"):
+                mask_indices.append(idx)
+        if tuple(mask_indices) != self.selected_indices:
+            raise ValueError(
+                f"selected_mask true positions {tuple(mask_indices)!r} do not match "
+                f"selected_indices {self.selected_indices!r}."
+            )
+
+        if not isinstance(self.e_values, tuple):
+            raise ValueError(f"e_values must be a tuple of floats, got {type(self.e_values).__name__}.")
+        if len(self.e_values) != n_test:
+            raise ValueError(f"e_values length ({len(self.e_values)}) != n_test ({n_test}).")
         for idx, ev in enumerate(self.e_values):
-            if isinstance(ev, bool) or math.isnan(float(ev)) or float(ev) < 0.0:
-                raise ValueError(f"e_values[{idx}] must be non-negative and non-NaN, got {ev!r}.")
+            ef = _require_real_float(ev, name=f"e_values[{idx}]", allow_pos_inf=True)
+            if ef < 0.0:
+                raise ValueError(f"e_values[{idx}] must be >= 0, got {ev!r}.")
+
+        sel_rate = _require_real_float(self.selection_rate, name="selection_rate", allow_pos_inf=False)
+        if not (0.0 <= sel_rate <= 1.0):
+            raise ValueError(f"selection_rate must lie in [0, 1], got {self.selection_rate!r}.")
+        expected_rate = (float(n_sel) / float(n_test)) if n_test > 0 else 0.0
+        if n_test == 0:
+            if sel_rate != 0.0:
+                raise ValueError(f"selection_rate must be 0.0 when n_test == 0, got {self.selection_rate!r}.")
+        elif abs(sel_rate - expected_rate) > 1e-12:
+            raise ValueError(
+                f"selection_rate={sel_rate!r} inconsistent with n_selected/n_test={expected_rate!r}."
+            )
+
+        b_val = _validate_positive_float(self.loss_upper_bound, name="loss_upper_bound")
+        _validate_alpha_in_bound(self.alpha, b_val)
+        thr = _require_real_float(self.ebh_threshold, name="ebh_threshold", allow_pos_inf=True)
+        if thr <= 0.0:
+            raise ValueError(f"ebh_threshold must be > 0 or +inf, got {self.ebh_threshold!r}.")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize losslessly to an RFC 8259 JSON-compatible dictionary."""
@@ -1643,13 +1737,18 @@ class ScoreSDRSelectionResult:
             thr_val = None
         else:
             raise ValueError(f"Unsupported ebh_threshold for RFC 8259 serialization: {self.ebh_threshold!r}.")
-        e_vals_json: list[float] = []
+        e_vals_json: list[float | None] = []
+        pos_inf_indices: list[int] = []
         for idx, ev in enumerate(self.e_values):
             ef = float(ev)
-            if not math.isfinite(ef):
-                raise ValueError(f"Non-finite e_values[{idx}]={ev!r} cannot be serialized to strict RFC 8259 JSON.")
-            e_vals_json.append(ef)
-        return {
+            if math.isfinite(ef):
+                e_vals_json.append(ef)
+            elif math.isinf(ef) and ef > 0.0:
+                e_vals_json.append(None)
+                pos_inf_indices.append(idx)
+            else:
+                raise ValueError(f"Unsupported e_values[{idx}]={ev!r} for strict RFC 8259 JSON.")
+        out: dict[str, Any] = {
             "schema_version": 1,
             "selected_indices": [int(i) for i in self.selected_indices],
             "selected_mask": [bool(flag) for flag in self.selected_mask],
@@ -1664,34 +1763,114 @@ class ScoreSDRSelectionResult:
             "loss_upper_bound": float(self.loss_upper_bound),
             "feasible": bool(self.feasible),
         }
+        if pos_inf_indices:
+            out["e_values_pos_inf_indices"] = pos_inf_indices
+        return out
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ScoreSDRSelectionResult":
-        ver = int(payload.get("schema_version", 1))
+        if not isinstance(payload, Mapping):
+            raise ValueError("Expected mapping payload for ScoreSDRSelectionResult.")
+        ver = _require_strict_int(payload.get("schema_version", 1), name="schema_version")
         if ver != 1:
             raise ValueError(f"Unsupported ScoreSDRSelectionResult schema_version={ver!r}.")
+        for req_key in (
+            "selected_indices",
+            "selected_mask",
+            "e_values",
+            "n_calibration",
+            "n_test",
+            "n_selected",
+            "selection_rate",
+            "alpha",
+            "loss_upper_bound",
+            "feasible",
+        ):
+            if req_key not in payload:
+                raise ValueError(f"Missing required field {req_key!r} in ScoreSDRSelectionResult payload.")
+
         thr_kind = payload.get("ebh_threshold_kind")
         thr_raw = payload.get("ebh_threshold")
-        if thr_kind == "pos_inf" or (thr_kind is None and thr_raw is None):
+        if thr_kind == "pos_inf":
+            if thr_raw is not None:
+                raise ValueError(f"ebh_threshold_kind='pos_inf' requires ebh_threshold=None, got {thr_raw!r}.")
             ebh_thr = math.inf
-        elif thr_kind in (None, "finite"):
+        elif thr_kind == "finite":
             if thr_raw is None:
                 raise ValueError("ebh_threshold_kind='finite' requires a finite float ebh_threshold.")
-            ebh_thr = float(thr_raw)
+            ebh_thr = _require_real_float(thr_raw, name="ebh_threshold", allow_pos_inf=False)
+        elif thr_kind is None:
+            if thr_raw is None:
+                ebh_thr = math.inf
+            else:
+                ebh_thr = _require_real_float(thr_raw, name="ebh_threshold", allow_pos_inf=True)
         else:
             raise ValueError(f"Unsupported ebh_threshold_kind={thr_kind!r}.")
+
+        raw_indices = payload["selected_indices"]
+        if not isinstance(raw_indices, (list, tuple)):
+            raise ValueError(f"selected_indices must be a list/tuple, got {type(raw_indices).__name__}.")
+        sel_indices = tuple(
+            _require_strict_int(i, name=f"selected_indices[{pos}]") for pos, i in enumerate(raw_indices)
+        )
+
+        raw_mask = payload["selected_mask"]
+        if not isinstance(raw_mask, (list, tuple)):
+            raise ValueError(f"selected_mask must be a list/tuple, got {type(raw_mask).__name__}.")
+        sel_mask = tuple(
+            _require_strict_bool(flag, name=f"selected_mask[{pos}]") for pos, flag in enumerate(raw_mask)
+        )
+
+        raw_e = payload["e_values"]
+        if not isinstance(raw_e, (list, tuple)):
+            raise ValueError(f"e_values must be a list/tuple, got {type(raw_e).__name__}.")
+
+        pos_inf_set: set[int] = set()
+        if "e_values_pos_inf_indices" in payload and payload["e_values_pos_inf_indices"] is not None:
+            raw_pos_inf = payload["e_values_pos_inf_indices"]
+            if not isinstance(raw_pos_inf, (list, tuple)):
+                raise ValueError(
+                    f"e_values_pos_inf_indices must be a list/tuple, got {type(raw_pos_inf).__name__}."
+                )
+            prev_pi = -1
+            for pos, pi in enumerate(raw_pos_inf):
+                piv = _require_strict_int(pi, name=f"e_values_pos_inf_indices[{pos}]")
+                if piv < 0 or piv >= len(raw_e):
+                    raise ValueError(f"e_values_pos_inf_indices[{pos}]={piv} out of bounds for len(e_values)={len(raw_e)}.")
+                if piv <= prev_pi:
+                    raise ValueError("e_values_pos_inf_indices must be strictly increasing without duplicates.")
+                prev_pi = piv
+                pos_inf_set.add(piv)
+
+        e_vals_parsed: list[float] = []
+        for idx, ev in enumerate(raw_e):
+            if idx in pos_inf_set:
+                if ev is not None:
+                    raise ValueError(
+                        f"e_values[{idx}] must be None when index {idx} is listed in e_values_pos_inf_indices, got {ev!r}."
+                    )
+                e_vals_parsed.append(math.inf)
+            elif ev is None:
+                raise ValueError(
+                    f"e_values[{idx}] is None without {idx} listed in e_values_pos_inf_indices."
+                )
+            else:
+                e_vals_parsed.append(_require_real_float(ev, name=f"e_values[{idx}]", allow_pos_inf=True))
+
         return cls(
-            selected_indices=tuple(int(i) for i in payload["selected_indices"]),
-            selected_mask=tuple(bool(flag) for flag in payload["selected_mask"]),
-            e_values=tuple(float(ev) for ev in payload["e_values"]),
-            n_calibration=int(payload["n_calibration"]),
-            n_test=int(payload["n_test"]),
-            n_selected=int(payload["n_selected"]),
-            selection_rate=float(payload["selection_rate"]),
-            alpha=float(payload["alpha"]),
+            selected_indices=sel_indices,
+            selected_mask=sel_mask,
+            e_values=tuple(e_vals_parsed),
+            n_calibration=_require_strict_int(payload["n_calibration"], name="n_calibration"),
+            n_test=_require_strict_int(payload["n_test"], name="n_test"),
+            n_selected=_require_strict_int(payload["n_selected"], name="n_selected"),
+            selection_rate=_require_real_float(payload["selection_rate"], name="selection_rate", allow_pos_inf=False),
+            alpha=_require_real_float(payload["alpha"], name="alpha", allow_pos_inf=False),
             ebh_threshold=ebh_thr,
-            loss_upper_bound=float(payload["loss_upper_bound"]),
-            feasible=bool(payload["feasible"]),
+            loss_upper_bound=_require_real_float(
+                payload["loss_upper_bound"], name="loss_upper_bound", allow_pos_inf=False
+            ),
+            feasible=_require_strict_bool(payload["feasible"], name="feasible"),
         )
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -1751,24 +1930,28 @@ def _score_sdr_fr_le(
     c_u: int,
     m: int,
     n: int,
-    gamma_val: float,
     gamma_scale: float,
     rel_band: float,
+    use_fast_f64: bool,
+    gamma_frac_fn: Any,
+    b_frac_fn: Any,
 ) -> bool:
     """Exact fail-closed predicate `(ell + sum(sorted_l[:cal_end])) * m <= gamma * (n + 1) * c_u`."""
-    lhs = (ell + sum_l) * float(m)
-    rhs = gamma_scale * float(c_u)
-    band = rel_band * max(lhs, rhs)
-    if lhs < rhs - band:
-        return True
-    if lhs > rhs + band:
-        return False
+    if use_fast_f64:
+        lhs = (ell + sum_l) * float(m)
+        rhs = gamma_scale * float(c_u)
+        if math.isfinite(lhs) and math.isfinite(rhs):
+            band = rel_band * max(lhs, rhs)
+            if lhs < rhs - band:
+                return True
+            if lhs > rhs + band:
+                return False
     exact_sum = sum((Fraction(str(lv)) for lv in sorted_l[:cal_end]), Fraction(0))
-    exact_ell = Fraction(0) if ell == 0.0 else Fraction(str(ell))
-    return (exact_ell + exact_sum) * m <= Fraction(str(gamma_val)) * (n + 1) * c_u
+    exact_ell = Fraction(0) if ell == 0.0 else b_frac_fn()
+    return (exact_ell + exact_sum) * m <= gamma_frac_fn() * (n + 1) * c_u
 
 
-def _compute_score_sdr_evalues_with_meta(
+def _compute_score_sdr_core(
     cal_scores: Sequence[float] | Any,
     cal_losses: Sequence[float] | Any,
     test_scores: Sequence[float | None] | Any,
@@ -1777,10 +1960,15 @@ def _compute_score_sdr_evalues_with_meta(
     loss_upper_bound: float = 1.0,
     gamma: float | None = None,
     is_binary: bool | None = None,
-) -> tuple[list[float], int, int, float, float, bool]:
-    """Compute exact Bai & Jin (2026) Eq. 5.1 / Cor. 5.4 e-values plus feasibility metadata."""
+) -> tuple[list[float], tuple[int, ...], float, int, int, float, float, bool]:
+    """Exact Bai & Jin (2026) Eq. 5.1 / Cor. 5.4 e-values + dimensionless exact e-BH selection.
+
+    Performs all feasibility, cutoff, and e-BH comparisons in exact `B`-normalized / rational
+    arithmetic when subnormal (`< 1e-290`), huge (`> 1e290`), or near the `1e-12` tie band so
+    extreme scales can never fail open or drop exact `0.9 * alpha` ties by 1 ULP.
+    """
     scores, losses, b_val = _validate_scores_and_losses(cal_scores, cal_losses, bound_b=loss_upper_bound)
-    a_val = _validate_unit_open_float(alpha, name="alpha")
+    a_val = _validate_alpha_in_bound(alpha, b_val)
     parsed_ts, finite_ts, all_finite = _parse_test_scores_fail_closed(test_scores)
     n = len(scores)
     m = len(parsed_ts)
@@ -1788,45 +1976,86 @@ def _compute_score_sdr_evalues_with_meta(
 
     is_binary_eff = _resolve_is_binary(losses, b_val, is_binary)
     if gamma is None:
-        gamma_val = a_val if (is_binary_eff or m <= 1) else (_DEFAULT_SCORE_SDR_CONTINUOUS_GAMMA_FRAC * a_val)
+        if is_binary_eff or m <= 1:
+            gamma_val = a_val
+            gamma_mult_num, gamma_mult_den = 1, 1
+        else:
+            gamma_val = _DEFAULT_SCORE_SDR_CONTINUOUS_GAMMA_FRAC * a_val
+            gamma_mult_num, gamma_mult_den = 9, 10
     else:
         gamma_val = _validate_positive_float(gamma, name="gamma")
+        gamma_mult_num, gamma_mult_den = 0, 0
 
     if m == 0 or m_finite == 0:
-        return [0.0] * m, n, m, a_val, b_val, False
+        return [0.0] * m, (), math.inf, n, m, a_val, b_val, False
+
+    alpha_frac_cache: list[Fraction | None] = [None]
+    b_frac_cache: list[Fraction | None] = [None]
+    gamma_frac_cache: list[Fraction | None] = [None]
+
+    def _get_alpha_frac() -> Fraction:
+        if alpha_frac_cache[0] is None:
+            alpha_frac_cache[0] = Fraction(str(a_val))
+        return alpha_frac_cache[0]
+
+    def _get_b_frac() -> Fraction:
+        if b_frac_cache[0] is None:
+            b_frac_cache[0] = Fraction(str(b_val))
+        return b_frac_cache[0]
+
+    def _get_gamma_frac() -> Fraction:
+        if gamma_frac_cache[0] is None:
+            if gamma_mult_den > 0:
+                fa = _get_alpha_frac()
+                gamma_frac_cache[0] = (
+                    fa if gamma_mult_num == gamma_mult_den else (fa * Fraction(gamma_mult_num, gamma_mult_den))
+                )
+            else:
+                gamma_frac_cache[0] = Fraction(str(gamma_val))
+        return gamma_frac_cache[0]
+
+    use_fast_f64 = (
+        b_val >= 1e-290
+        and gamma_val >= 1e-290
+        and a_val >= 1e-290
+        and b_val <= 1e290
+        and gamma_val <= 1e290
+        and a_val <= 1e290
+        and n < (1 << 50)
+        and m < (1 << 50)
+    )
 
     gamma_scale = gamma_val * float(n + 1)
     rel_band = max(_EXACT_TIE_REL_BAND, 4.0 * float(n + 2) * 2.220446049250313e-16)
-    # Exact structural feasibility: zero calibration loss with all finite test points can satisfy FR <= gamma.
-    lhs_feas = b_val * float(m)
-    rhs_feas = gamma_scale * float(m_finite)
-    band_feas = rel_band * max(lhs_feas, rhs_feas)
-    if lhs_feas < rhs_feas - band_feas:
-        feasible = True
-    elif lhs_feas > rhs_feas + band_feas:
-        feasible = False
-    else:
-        feasible = Fraction(str(b_val)) * m <= Fraction(str(gamma_val)) * (n + 1) * m_finite
+
+    # Exact structural feasibility: zero calibration loss with all finite test points satisfies FR <= gamma.
+    feasible: bool | None = None
+    if use_fast_f64:
+        lhs_feas = b_val * float(m)
+        rhs_feas = gamma_scale * float(m_finite)
+        if math.isfinite(lhs_feas) and math.isfinite(rhs_feas):
+            band_feas = rel_band * max(lhs_feas, rhs_feas)
+            if lhs_feas < rhs_feas - band_feas:
+                feasible = True
+            elif lhs_feas > rhs_feas + band_feas:
+                feasible = False
+    if feasible is None:
+        feasible = _get_b_frac() * m <= _get_gamma_frac() * (n + 1) * m_finite
 
     if not feasible:
-        return [0.0] * m, n, m, a_val, b_val, False
+        return [0.0] * m, (), math.inf, n, m, a_val, b_val, False
 
     sorted_cs, sorted_cl, pref_l = _sort_scores_and_prefix_sums(scores, losses)
     sorted_ts = sorted(finite_ts)
 
     # Backward two-pointer merge over unique scores in M = cal_scores union finite_test_scores.
-    # For any cutoff t >= s_{n+j}, FR_{n+j}(t; ell) = ((ell + A(t)) / C(t)) * (m / (n + 1)) is
-    # independent of j, so T_global(ell) = max{t in M : C(t) >= 1 and FR(t; ell) <= gamma} is
-    # global across all surviving test points:
-    #   - Binary {0, B} (Cor. 5.4) or T_global(B) == T_global(0): E = (n + 1) / (B + A(T_global(B)))
-    #   - General bounded [0, B] with T_global(B) < T_global(0) (Eq. 5.1 exact infimum):
-    #     attained at ell* = bar_ell(T_global(0)) in [0, B), yielding E = m / (gamma * C(T_global(0))).
     ic = n
     it = m_finite
     r0_u: float | None = None
     r0_c = 0
     r1_u: float | None = None
     r1_cal_end = 0
+    r1_c = 0
 
     while it > 0:
         if ic > 0 and sorted_cs[ic - 1] > sorted_ts[it - 1]:
@@ -1847,9 +2076,11 @@ def _compute_score_sdr_evalues_with_meta(
                 c_u=c_u,
                 m=m,
                 n=n,
-                gamma_val=gamma_val,
                 gamma_scale=gamma_scale,
                 rel_band=rel_band,
+                use_fast_f64=use_fast_f64,
+                gamma_frac_fn=_get_gamma_frac,
+                b_frac_fn=_get_b_frac,
             ):
                 r0_u = u
                 r0_c = c_u
@@ -1862,12 +2093,15 @@ def _compute_score_sdr_evalues_with_meta(
             c_u=c_u,
             m=m,
             n=n,
-            gamma_val=gamma_val,
             gamma_scale=gamma_scale,
             rel_band=rel_band,
+            use_fast_f64=use_fast_f64,
+            gamma_frac_fn=_get_gamma_frac,
+            b_frac_fn=_get_b_frac,
         ):
             r1_u = u
             r1_cal_end = cal_end
+            r1_c = c_u
             if r0_u is None:
                 r0_u = u
                 r0_c = c_u
@@ -1879,19 +2113,85 @@ def _compute_score_sdr_evalues_with_meta(
             it -= 1
 
     if r1_u is None:
-        return [0.0] * m, n, m, a_val, b_val, True
+        return [0.0] * m, (), math.inf, n, m, a_val, b_val, True
 
+    # Dimensionless B-normalized computation (e_norm = B * E in [0, m*(n+1)] never overflows float64),
+    # exact rational e-BH selection, and graceful +inf overflow for dimensional e_values / ebh_threshold.
     if is_binary_eff or r1_u == r0_u:
-        denom = b_val + math.fsum(sorted_cl[:r1_cal_end])
-        e_global = float(n + 1) / denom
+        if use_fast_f64:
+            sum_cl = math.fsum(sorted_cl[:r1_cal_end])
+            e_norm = float(n + 1) / (1.0 + (sum_cl / b_val))
+            e_global = e_norm / b_val
+        else:
+            fb = _get_b_frac()
+            exact_a = sum((Fraction(str(lv)) for lv in sorted_cl[:r1_cal_end]), Fraction(0))
+            denom_frac = fb + exact_a
+            e_global = _fraction_to_float_or_pos_inf(Fraction(n + 1, 1) / denom_frac)
+
+        # Exact e-BH condition for Branch 1: (B + A(T(B))) * m <= alpha * (n + 1) * r1_c.
+        if gamma is None:
+            # Default gamma <= alpha, and r1 already passed exact FR(r1; B) <= gamma.
+            passes_ebh = True
+        else:
+            passes_ebh = _score_sdr_fr_le(
+                pref_l[r1_cal_end],
+                b_val,
+                sorted_cl,
+                r1_cal_end,
+                c_u=r1_c,
+                m=m,
+                n=n,
+                gamma_scale=a_val * float(n + 1),
+                rel_band=rel_band,
+                use_fast_f64=use_fast_f64,
+                gamma_frac_fn=_get_alpha_frac,
+                b_frac_fn=_get_b_frac,
+            )
     else:
-        e_global = float(m) / (gamma_val * float(r0_c))
+        if use_fast_f64:
+            if gamma_mult_den > 0:
+                e_global = float(m * gamma_mult_den) / (float(gamma_mult_num * r0_c) * a_val)
+            else:
+                e_global = float(m) / (gamma_val * float(r0_c))
+        else:
+            e_global = _fraction_to_float_or_pos_inf(Fraction(m, 1) / (_get_gamma_frac() * r0_c))
+
+        # Exact e-BH condition for Branch 2: e_norm * (alpha / B) * r1_c >= m  <=>  alpha * r1_c >= gamma * r0_c.
+        if gamma_mult_den > 0:
+            passes_ebh = (gamma_mult_den * r1_c) >= (gamma_mult_num * r0_c)
+        elif use_fast_f64:
+            lhs_ebh = a_val * float(r1_c)
+            rhs_ebh = gamma_val * float(r0_c)
+            band_ebh = _EXACT_TIE_REL_BAND * max(lhs_ebh, rhs_ebh)
+            if lhs_ebh > rhs_ebh + band_ebh:
+                passes_ebh = True
+            elif lhs_ebh < rhs_ebh - band_ebh:
+                passes_ebh = False
+            else:
+                passes_ebh = _get_alpha_frac() * r1_c >= _get_gamma_frac() * r0_c
+        else:
+            passes_ebh = _get_alpha_frac() * r1_c >= _get_gamma_frac() * r0_c
 
     if all_finite:
         e_values = [e_global if s <= r1_u else 0.0 for s in finite_ts]
     else:
         e_values = [e_global if (s is not None and s <= r1_u) else 0.0 for s in parsed_ts]
-    return e_values, n, m, a_val, b_val, True
+
+    if not passes_ebh:
+        return e_values, (), math.inf, n, m, a_val, b_val, True
+
+    if all_finite:
+        selected_indices = tuple(idx for idx, s in enumerate(finite_ts) if s <= r1_u)
+    else:
+        selected_indices = tuple(idx for idx, s in enumerate(parsed_ts) if s is not None and s <= r1_u)
+    k_star = len(selected_indices)
+    if use_fast_f64:
+        denom_thr = a_val * float(k_star)
+        ebh_threshold = float(m) / denom_thr if denom_thr > 0.0 else math.inf
+    else:
+        ebh_threshold = _fraction_to_float_or_pos_inf(Fraction(m, 1) / (_get_alpha_frac() * k_star))
+
+    return e_values, selected_indices, ebh_threshold, n, m, a_val, b_val, True
 
 
 def score_sdr_evalues(
@@ -1908,17 +2208,17 @@ def score_sdr_evalues(
 
     Each returned e-value `E_{n+j} >= 0` obeys `E[L_{n+j} * E_{n+j}] <= 1` under exchangeability
     (Theorem 5.1), for both binary `{0, B}` (Corollary 5.4) and general bounded `[0, B]` losses
-    (`B = loss_upper_bound`), with lower score = safer and conservative tie inclusion (`<=`).
-    `None` or non-finite (`NaN`/`inf`) test scores fail closed to `0.0`.
+    (`B = loss_upper_bound`, `0 < alpha < B`), with lower score = safer and conservative tie
+    inclusion (`<=`). `None` or non-finite (`NaN`/`inf`) test scores fail closed to `0.0`.
 
     Note: If continuous `[0, B]` losses can take exact `0` or `B` with non-negligible probability,
     pass `is_binary=False` explicitly so bound selection never depends on `cal_losses`.
     When `gamma` is omitted, binary losses and single-item batches (`m <= 1`) use `gamma = alpha`
     (exact Cor. 5.4(ii) Conformal Selection equivalence); general continuous multi-item batches
-    use `gamma = 0.9 * alpha` per Theorem 5.8(ii) to avoid boundary cliff collapse while keeping
-    exact finite-sample Theorem 5.1 validity.
+    use exact rational `gamma = (9/10) * alpha` per Theorem 5.8(ii) to avoid boundary cliff
+    collapse while keeping exact finite-sample Theorem 5.1 validity.
     """
-    e_values, _, _, _, _, _ = _compute_score_sdr_evalues_with_meta(
+    e_values, _, _, _, _, _, _, _ = _compute_score_sdr_core(
         cal_scores,
         cal_losses,
         test_scores,
@@ -1936,13 +2236,22 @@ def _ebh_ge_exact(e_val: float, *, k: int, m: int, a_val: float, alpha_frac_cach
         return e_val > 0.0
     if e_val <= 0.0:
         return False
-    lhs = e_val * a_val * float(k)
-    rhs = float(m)
-    band = _EXACT_TIE_REL_BAND * max(lhs, rhs)
-    if lhs > rhs + band:
-        return True
-    if lhs < rhs - band:
-        return False
+    if (
+        a_val >= 1e-290
+        and e_val >= 1e-290
+        and a_val <= 1e290
+        and e_val <= 1e290
+        and k < (1 << 50)
+        and m < (1 << 50)
+    ):
+        lhs = e_val * a_val * float(k)
+        if math.isfinite(lhs) and lhs > 0.0:
+            rhs = float(m)
+            band = _EXACT_TIE_REL_BAND * max(lhs, rhs)
+            if lhs > rhs + band:
+                return True
+            if lhs < rhs - band:
+                return False
     fa = alpha_frac_cache[0]
     if fa is None:
         fa = Fraction(str(a_val))
@@ -1954,16 +2263,19 @@ def ebh_select(
     e_values: Sequence[float | None] | Any,
     *,
     alpha: float,
+    loss_upper_bound: float = 1.0,
 ) -> tuple[tuple[int, ...], float]:
     """Exact deterministic e-BH procedure (Wang & Ramdas 2022; Bai & Jin 2026 Thm 3.3).
 
-    Sorts e-values descending `e_(1) >= ... >= e_(m)`, finds the largest `k in {1..m}` with
+    Validates `0 < alpha < loss_upper_bound` (default `loss_upper_bound=1.0`), sorts e-values
+    descending `e_(1) >= ... >= e_(m)`, finds the largest `k in {1..m}` with
     `e_(k) >= m / (alpha * k)` (exact `Fraction` boundary verification), and returns
     `(selected_indices, ebh_threshold)` with `selected_indices` sorted ascending.
     Fails closed to `((), math.inf)` when empty or no item passes. `None`, `NaN`, and
     negative e-values are sanitized fail-closed to `0.0`; `+inf` is eligible.
     """
-    a_val = _validate_unit_open_float(alpha, name="alpha")
+    b_val = _validate_positive_float(loss_upper_bound, name="loss_upper_bound")
+    a_val = _validate_alpha_in_bound(alpha, b_val)
     raw = _materialize_list(e_values)
     m = len(raw)
     if m == 0:
@@ -1993,7 +2305,14 @@ def ebh_select(
     if k_star == 0:
         return (), math.inf
 
-    threshold = float(m) / (a_val * float(k_star))
+    if a_val >= 1e-290 and a_val <= 1e290 and k_star < (1 << 50) and m < (1 << 50):
+        denom = a_val * float(k_star)
+        threshold = float(m) / denom if denom > 0.0 else math.inf
+    else:
+        fa = alpha_frac_cache[0]
+        if fa is None:
+            fa = Fraction(str(a_val))
+        threshold = _fraction_to_float_or_pos_inf(Fraction(m, 1) / (fa * k_star))
     selected = tuple(sorted(idx for _, idx in pairs[:k_star]))
     return selected, threshold
 
@@ -2008,13 +2327,13 @@ def select_batch_score_sdr(
     gamma: float | None = None,
     is_binary: bool | None = None,
 ) -> ScoreSDRSelectionResult:
-    """End-to-end SCoRE-SDR batch selector composing `score_sdr_evalues` + `ebh_select`.
+    """End-to-end SCoRE-SDR batch selector composing `score_sdr_evalues` + exact dimensionless e-BH.
 
     Guarantees finite-sample Selective Deployment Risk (SDR) control under exchangeability:
       `E[(sum_{j in R} L_{n+j}) / max(1, |R|)] <= alpha`
-    for both binary `{0, B}` and general bounded `[0, B]` losses (`B = loss_upper_bound`).
+    for both binary `{0, B}` and general bounded `[0, B]` losses (`B = loss_upper_bound`, `0 < alpha < B`).
     """
-    e_values, n_cal, n_test, a_val, b_val, feasible = _compute_score_sdr_evalues_with_meta(
+    e_values, selected_indices, ebh_threshold, n_cal, n_test, a_val, b_val, feasible = _compute_score_sdr_core(
         cal_scores,
         cal_losses,
         test_scores,
@@ -2023,7 +2342,6 @@ def select_batch_score_sdr(
         gamma=gamma,
         is_binary=is_binary,
     )
-    selected_indices, ebh_threshold = ebh_select(e_values, alpha=a_val)
     mask_list = [False] * n_test
     for idx in selected_indices:
         mask_list[idx] = True
