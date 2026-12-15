@@ -2728,6 +2728,46 @@ def _best_trunk_upgrade_step(
     return best
 
 
+DEFAULT_RCO_MAX_ITERS: int = 200
+DEFAULT_RCO_LR: float = 0.05
+DEFAULT_RCO_BETAS: tuple[float, float] = (0.9, 0.999)
+DEFAULT_RCO_EPS: float = 1e-8
+DEFAULT_RCO_VIOL_TOL: float = 1e-10
+DEFAULT_RCO_NEWTON_ITERS: int = 20
+DEFAULT_RCO_MAX_POLISH_SWAPS: int = 500
+DEFAULT_RCO_MIN_PROB: float = 1e-9
+
+
+def _check_rushton_wave0b_guard(
+    *,
+    has_moe: bool,
+    expert_source_format: str | None,
+    src_fmt_norm: str | None,
+    allow_lossy_cold_repack: bool,
+    n_total_experts: int,
+    total_hot_slots: int,
+    cold_bpw: float,
+    hot_bpw: float,
+) -> None:
+    """Fail closed when any active MoE tier drops below quantized source native bpw (Wave 0B)."""
+    if has_moe and src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
+        src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
+        n_cold_slots = n_total_experts - total_hot_slots
+        offending: list[str] = []
+        if n_cold_slots > 0 and cold_bpw < src_bpw:
+            offending.append(f"cold tier ({n_cold_slots} experts at expert_cold_bpw={cold_bpw} < {src_bpw})")
+        if total_hot_slots > 0 and hot_bpw < src_bpw:
+            offending.append(f"hot tier ({total_hot_slots} experts at expert_hot_bpw={hot_bpw} < {src_bpw})")
+        if offending:
+            raise ValueError(
+                f"Refusing lossy expert repack plan from quantized expert_source_format="
+                f"{expert_source_format!r} (native {src_bpw} bpw) on {', '.join(offending)} "
+                "(Wave 0B guard: E4/E2_step=0.1169, +10.57% excess MSE at L=12 for "
+                "oQ4e -> xort2; cascaded repack is disallowed). Stream experts directly from BF16, "
+                "or pass allow_lossy_cold_repack=True strictly for synthetic/ablation runs."
+            )
+
+
 def allocate_joint_trunk_moe_rushton(
     trunk_blocks: Sequence[Mapping[str, Any]],
     *,
@@ -2761,6 +2801,10 @@ def allocate_joint_trunk_moe_rushton(
     dense_collinearity_warn: bool = True,
     expert_source_format: str | None = None,
     allow_lossy_cold_repack: bool = False,
+    solver: str = "rushton",
+    latency_budgets_ms: Mapping[int, float] | None = None,
+    h12_edges: Sequence[tuple[int, int, np.ndarray]] | None = None,
+    max_polish_swaps: int = DEFAULT_RCO_MAX_POLISH_SWAPS,
 ) -> dict[str, Any]:
     """Concave MM router-aware joint dense-trunk + 2-tier MoE Rushton allocator (`fs-b06y`).
 
@@ -2787,6 +2831,9 @@ def allocate_joint_trunk_moe_rushton(
         MSE at ``L=12`` for ``oQ4e -> xort2``; stream experts directly from BF16 instead).
     """
     import heapq
+
+    if not isinstance(solver, str) or solver not in ("rushton", "rco"):
+        raise ValueError(f"solver must be 'rushton' or 'rco', got {solver!r}")
 
     blocks_seq = _require_sequence_not_bytes(trunk_blocks, name="trunk_blocks")
     if len(blocks_seq) == 0:
@@ -3387,22 +3434,17 @@ def allocate_joint_trunk_moe_rushton(
             break
 
     total_hot_slots = n_pinned_moe + extra_hot_slots
-    if has_moe and src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
-        src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
-        n_cold_slots = n_total_experts - total_hot_slots
-        offending: list[str] = []
-        if n_cold_slots > 0 and cold_bpw < src_bpw:
-            offending.append(f"cold tier ({n_cold_slots} experts at expert_cold_bpw={cold_bpw} < {src_bpw})")
-        if total_hot_slots > 0 and hot_bpw < src_bpw:
-            offending.append(f"hot tier ({total_hot_slots} experts at expert_hot_bpw={hot_bpw} < {src_bpw})")
-        if offending:
-            raise ValueError(
-                f"Refusing lossy expert repack plan from quantized expert_source_format="
-                f"{expert_source_format!r} (native {src_bpw} bpw) on {', '.join(offending)} "
-                "(Wave 0B guard: E4/E2_step=0.1169, +10.57% excess MSE at L=12 for "
-                "oQ4e -> xort2; cascaded repack is disallowed). Stream experts directly from BF16, "
-                "or pass allow_lossy_cold_repack=True strictly for synthetic/ablation runs."
-            )
+    if solver == "rushton":
+        _check_rushton_wave0b_guard(
+            has_moe=has_moe,
+            expert_source_format=expert_source_format,
+            src_fmt_norm=src_fmt_norm,
+            allow_lossy_cold_repack=allow_lossy_cold_repack,
+            n_total_experts=n_total_experts,
+            total_hot_slots=total_hot_slots,
+            cold_bpw=cold_bpw,
+            hot_bpw=hot_bpw,
+        )
 
     trunk_bpw: dict[str, float] = {}
     unpinned_bytes = 0
@@ -3539,7 +3581,7 @@ def allocate_joint_trunk_moe_rushton(
         est_latency_ms_by_b[b_sz] = lat_ms
         est_speedup_vs_q8_trunk_by_b[b_sz] = speedup
 
-    return {
+    result: dict[str, Any] = {
         "trunk_bpw": trunk_bpw,
         "trunk_layer_mean_bpw": trunk_layer_mean_bpw,
         "trunk_bytes": int(trunk_bytes),
@@ -3570,6 +3612,3828 @@ def allocate_joint_trunk_moe_rushton(
         "early_gt_late_bpw_delta": float(early_gt_late_bpw_delta),
         "is_dense_collinear": bool(is_dense_collinear),
         "bucket_fits": _compute_bucket_fits(total_bytes),
+    }
+    if solver == "rushton":
+        return result
+    return _apply_rco_to_rushton_result(
+        result,
+        parsed_blocks=parsed_blocks,
+        unpin_indices=unpin_indices,
+        cur_opt_idx=cur_opt_idx,
+        layer_block_ids=layer_block_ids,
+        block_layer_weight=block_layer_weight,
+        pinned_bytes=pinned_bytes,
+        has_moe=has_moe,
+        pi_prob=pi_prob,
+        moe_scores=moe_scores,
+        pinned_moe_mask=pinned_moe_mask,
+        hot_mask_base=hot_mask,
+        n_moe_layers=n_moe_layers,
+        n_experts=n_experts,
+        n_total_experts=n_total_experts,
+        hot_slot_bytes=hot_slot_bytes,
+        cold_slot_bytes=cold_slot_bytes,
+        hot_bpw=hot_bpw,
+        cold_bpw=cold_bpw,
+        hot_bw_scale=hot_bw_scale,
+        cold_bw_scale=cold_bw_scale,
+        bw_bytes_per_ms=bw_bytes_per_ms,
+        coupling=coupling,
+        router_aware=router_aware,
+        eta=eta_f,
+        concavity_f=f_val,
+        lambda_t=lt_f,
+        budget_int=budget_int,
+        latency_budgets_ms=latency_budgets_ms,
+        h12_edges=h12_edges,
+        max_polish_swaps=max_polish_swaps,
+        base_trunk_bytes=base_trunk_bytes,
+        base_slot_eff_b=base_slot_eff_b,
+        expert_source_format=expert_source_format,
+        src_fmt_norm=src_fmt_norm,
+        allow_lossy_cold_repack=allow_lossy_cold_repack,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure-CPU Multi-Budget Riemannian Manifold Allocator & Pareto Front-End
+# (`fs-pof0` + `fs-smqq`, clean-room RCO arXiv:2605.00649 Alg 1 + App A.8)
+# ---------------------------------------------------------------------------
+
+_RCO_LOSS_EPS: float = 1e-12
+_RCO_EXACT_F64_INT_LIMIT: float = 9_007_199_254_740_992.0  # 2**53
+
+SHIPPED_V1_ALLOC_MENU: dict[str, dict[str, Any]] = {
+    "xort2_g128": {
+        "bpw": 2.25,
+        "group_size": 128,
+        "bytes_per_group": 36,
+        "payload_bytes_per_group": 32,
+        "aux_bytes_per_group": 4,
+        "tile_align_k": 128,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "e8": {
+        "bpw": 2.25,
+        "group_size": 64,
+        "bytes_per_group": 18,
+        "payload_bytes_per_group": 16,
+        "aux_bytes_per_group": 2,
+        "tile_align_k": 64,
+        "tile_align_n": 1,
+        "requires_fwht": True,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "l5_d8_g128_3bpw": {
+        "bpw": 3.0,
+        "group_size": 128,
+        "bytes_per_group": 48,
+        "payload_bytes_per_group": 48,
+        "aux_bytes_per_group": 0,
+        "tile_align_k": 128,
+        "tile_align_n": 1,
+        "requires_fwht": True,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "xort3_g128": {
+        "bpw": 3.25,
+        "group_size": 128,
+        "bytes_per_group": 52,
+        "payload_bytes_per_group": 48,
+        "aux_bytes_per_group": 4,
+        "tile_align_k": 128,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "l5_d8_g128_4bpw": {
+        "bpw": 4.0,
+        "group_size": 128,
+        "bytes_per_group": 64,
+        "payload_bytes_per_group": 64,
+        "aux_bytes_per_group": 0,
+        "tile_align_k": 128,
+        "tile_align_n": 1,
+        "requires_fwht": True,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "affine_q4_g128": {
+        "bpw": 4.25,
+        "group_size": 128,
+        "bytes_per_group": 68,
+        "payload_bytes_per_group": 64,
+        "aux_bytes_per_group": 4,
+        "tile_align_k": 128,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "mxfp4": {
+        "bpw": 4.25,
+        "group_size": 32,
+        "bytes_per_group": 17,
+        "payload_bytes_per_group": 16,
+        "aux_bytes_per_group": 1,
+        "tile_align_k": 32,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "affine_q4_g64": {
+        "bpw": 4.5,
+        "group_size": 64,
+        "bytes_per_group": 36,
+        "payload_bytes_per_group": 32,
+        "aux_bytes_per_group": 4,
+        "tile_align_k": 64,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "affine_q6_g64": {
+        "bpw": 6.5,
+        "group_size": 64,
+        "bytes_per_group": 52,
+        "payload_bytes_per_group": 48,
+        "aux_bytes_per_group": 4,
+        "tile_align_k": 64,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "affine_q8_g128": {
+        "bpw": 8.25,
+        "group_size": 128,
+        "bytes_per_group": 132,
+        "payload_bytes_per_group": 128,
+        "aux_bytes_per_group": 4,
+        "tile_align_k": 128,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "affine_q8_g64": {
+        "bpw": 8.5,
+        "group_size": 64,
+        "bytes_per_group": 68,
+        "payload_bytes_per_group": 64,
+        "aux_bytes_per_group": 4,
+        "tile_align_k": 64,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+    "bf16": {
+        "bpw": 16.0,
+        "group_size": 1,
+        "bytes_per_group": 2,
+        "payload_bytes_per_group": 2,
+        "aux_bytes_per_group": 0,
+        "tile_align_k": 1,
+        "tile_align_n": 1,
+        "requires_fwht": False,
+        "metadata_overhead_bytes_default": 31,
+    },
+}
+
+_RCO_KILLED_CODECS: frozenset[str] = frozenset(
+    {"bw16", "bw16_r3", "bw16_r4", "ec_e8", "pair_tans", "hidm_16d"}
+)
+_RCO_CODEC_ALIASES: dict[str, str] = {
+    "xort_g128": "xort2_g128",
+}
+
+
+def _resolve_shipped_v1_codec(codec: Any) -> str:
+    if not isinstance(codec, str) or not codec.strip():
+        raise ValueError(f"codec must be a non-empty string, got {codec!r}")
+    norm = codec.strip().lower().replace("-", "_")
+    if norm in _RCO_KILLED_CODECS or "bw16" in norm:
+        raise ValueError(
+            f"Codec {codec!r} is permanently killed and disallowed in the shipped V1 non-BW16 menu "
+            "(see dead-ends-registry.md Row 267)."
+        )
+    canon = _RCO_CODEC_ALIASES.get(norm, norm)
+    if canon not in SHIPPED_V1_ALLOC_MENU:
+        raise ValueError(
+            f"Unsupported or unshipped codec {codec!r}; expected one of {sorted(SHIPPED_V1_ALLOC_MENU)}."
+        )
+    return canon
+
+
+def compute_tile_aligned_codec_cost(
+    n_out: int,
+    k_in: int,
+    codec: str,
+    *,
+    tile_align: int = 128,
+    metadata_bytes: int = 31,
+    num_copies: int = 1,
+    active_prob: float = 1.0,
+    dram_bw_gbs: float = 123.4,
+    bw_scale: float = 1.0,
+    transform_overhead_ms: float = 0.0,
+) -> dict[str, Any]:
+    """Compute exact integer tile-aligned byte and expected-latency costs for a shipped V1 codec.
+
+    Pure stdlib (zero MLX/scipy). Rejects killed codecs (``BW16``, ``ec_e8``, ``pair_tans``,
+    ``hidm_16d``), unshipped codecs, and ``k_in`` misaligned with the codec's native
+    ``tile_align_k`` (``group_size``). Counts packed payload, per-group scales/biases/meta,
+    padding up to ``lcm(tile_align_k, tile_align)``, per-copy ``metadata_bytes``, and
+    ``num_copies``.
+    """
+    canon = _resolve_shipped_v1_codec(codec)
+    spec = SHIPPED_V1_ALLOC_MENU[canon]
+
+    n_i = _require_pos_int(n_out, name="n_out")
+    k_i = _require_pos_int(k_in, name="k_in")
+    ta_i = _require_pos_int(tile_align, name="tile_align")
+    meta_i = _require_nonneg_int(metadata_bytes, name="metadata_bytes")
+    copies_i = _require_pos_int(num_copies, name="num_copies")
+    p_act = _require_finite_float(active_prob, name="active_prob", min_val=0.0, max_val=1.0)
+    bw_f = _require_finite_float(dram_bw_gbs, name="dram_bw_gbs", min_val=0.0, min_exclusive=True)
+    bws_f = _require_finite_float(bw_scale, name="bw_scale", min_val=0.0, min_exclusive=True)
+    xform_ms = _require_finite_float(transform_overhead_ms, name="transform_overhead_ms", min_val=0.0)
+
+    gs = int(spec["group_size"])
+    align_k = int(spec["tile_align_k"])
+    align_n = int(spec["tile_align_n"])
+    if k_i % align_k != 0:
+        raise ValueError(
+            f"Invalid K alignment for codec {canon!r}: k_in={k_i} is not divisible by "
+            f"tile_align_k={align_k}."
+        )
+
+    eff_align_k = math.lcm(align_k, ta_i)
+    k_padded = ((k_i + eff_align_k - 1) // eff_align_k) * eff_align_k
+    n_padded = ((n_i + align_n - 1) // align_n) * align_n
+
+    logical_groups = n_i * (k_i // gs)
+    padded_groups = n_padded * (k_padded // gs)
+    extra_groups = padded_groups - logical_groups
+
+    bpg = int(spec["bytes_per_group"])
+    payload_bpg = int(spec["payload_bytes_per_group"])
+    aux_bpg = int(spec["aux_bytes_per_group"])
+
+    payload_bytes = copies_i * logical_groups * payload_bpg
+    aux_bytes = copies_i * logical_groups * aux_bpg
+    padding_bytes = copies_i * extra_groups * bpg
+    meta_total = copies_i * meta_i
+    total_bytes = payload_bytes + aux_bytes + padding_bytes + meta_total
+
+    effective_bpw = float(total_bytes * 8) / float(n_i * k_i)
+    active_bytes = p_act * float(total_bytes)
+    eff_bw_bytes_per_ms = bw_f * bws_f * 1_000_000.0
+    est_latency_ms = (active_bytes / eff_bw_bytes_per_ms) + p_act * xform_ms
+
+    return {
+        "codec": canon,
+        "n_out": n_i,
+        "k_in": k_i,
+        "payload_bytes": int(payload_bytes),
+        "aux_bytes": int(aux_bytes),
+        "padding_bytes": int(padding_bytes),
+        "metadata_bytes": int(meta_total),
+        "total_bytes": int(total_bytes),
+        "effective_bpw": float(effective_bpw),
+        "active_bytes": float(active_bytes),
+        "est_latency_ms": float(est_latency_ms),
+    }
+
+
+def _rco_require_int(value: Any, *, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must be an integer (not bool), got {type(value).__name__}")
+    return int(value)
+
+
+def _rco_parse_costs_and_budgets(
+    costs: Any,
+    budgets: Any,
+    n_units: int,
+    n_opts: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    list[list[list[int]] | None],
+    list[int | None],
+    bool,
+]:
+    """Validate costs/budgets and detect rows that support exact Python-int comparison."""
+    raw_costs_np = np.asarray(costs)
+    if raw_costs_np.dtype == object or np.issubdtype(raw_costs_np.dtype, np.str_):
+        raise TypeError(f"costs must have real numeric dtype, got {raw_costs_np.dtype}")
+    costs_is_int_dtype = bool(
+        raw_costs_np.dtype != np.bool_ and np.issubdtype(raw_costs_np.dtype, np.integer)
+    )
+    c_f64 = _require_real_f64_array(costs, name="costs")
+    if c_f64.ndim == 2:
+        if c_f64.shape != (n_units, n_opts):
+            raise ValueError(f"costs shape {c_f64.shape} must match distortions {(n_units, n_opts)}")
+        c_f64 = c_f64[None, :, :]
+        raw_costs_3d = raw_costs_np[None, :, :]
+    elif c_f64.ndim == 3:
+        if c_f64.shape[1:] != (n_units, n_opts) or c_f64.shape[0] < 1:
+            raise ValueError(
+                f"costs shape {c_f64.shape} must be (q, {n_units}, {n_opts}) with q >= 1"
+            )
+        raw_costs_3d = raw_costs_np
+    else:
+        raise ValueError(f"costs must be 2D or 3D, got ndim={c_f64.ndim}")
+    c_f64 = np.ascontiguousarray(c_f64, dtype=np.float64)
+    q = int(c_f64.shape[0])
+
+    if isinstance(budgets, (str, bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(f"budgets must be a 1D numeric sequence, not {type(budgets).__name__}")
+    raw_budgets_np = np.asarray(budgets)
+    b_f64 = _require_real_f64_array(budgets, name="budgets")
+    if b_f64.ndim != 1 or b_f64.shape[0] != q:
+        raise ValueError(f"budgets shape {b_f64.shape} must match ({q},)")
+    b_f64 = np.ascontiguousarray(b_f64, dtype=np.float64)
+
+    costs_int_rows: list[list[list[int]] | None] = [None] * q
+    budgets_int_floor: list[int | None] = [None] * q
+    for r in range(q):
+        if costs_is_int_dtype:
+            costs_int_rows[r] = raw_costs_3d[r].tolist()
+            if (
+                raw_budgets_np.dtype != np.bool_
+                and np.issubdtype(raw_budgets_np.dtype, np.integer)
+            ):
+                budgets_int_floor[r] = int(raw_budgets_np[r])
+            else:
+                budgets_int_floor[r] = int(math.floor(float(b_f64[r])))
+        else:
+            row = c_f64[r]
+            if bool(np.all(np.abs(row) <= _RCO_EXACT_F64_INT_LIMIT)) and bool(
+                np.all(row == np.floor(row))
+            ):
+                costs_int_rows[r] = row.astype(np.int64).tolist()
+                budgets_int_floor[r] = int(math.floor(float(b_f64[r])))
+    return c_f64, b_f64, costs_int_rows, budgets_int_floor, costs_is_int_dtype
+
+
+def _rco_parse_h12_edges(
+    h12_edges: Sequence[tuple[int, int, np.ndarray]] | None,
+    n_units: int,
+    n_opts: int,
+) -> dict[tuple[int, int], np.ndarray]:
+    """Validate and merge pairwise cross-Hessian edges into canonical ``u < v`` matrices.
+
+    Each input edge ``(u, v, M)`` contributes ``+p_u^T M p_v`` to the objective (so
+    ``grad_u += M @ p_v`` and ``grad_v += M.T @ p_u``). Opposite-direction pairs
+    ``(u, v, M1)`` and ``(v, u, M2)`` combine as ``(u, v, M1 + M2.T)``.
+    """
+    merged: dict[tuple[int, int], np.ndarray] = {}
+    if h12_edges is None:
+        return merged
+    edges_seq = _require_sequence_not_bytes(h12_edges, name="h12_edges")
+    expected_shape = (n_opts, n_opts)
+    for idx, item in enumerate(edges_seq):
+        if type(item) is tuple and len(item) == 3:
+            ru, rv, rmat = item
+        elif isinstance(item, (tuple, list)) and len(item) == 3:
+            ru, rv, rmat = item[0], item[1], item[2]
+        else:
+            raise ValueError(f"h12_edges[{idx}] must be a (u, v, M) 3-tuple")
+        if type(ru) is int and 0 <= ru < n_units:
+            u = ru
+        else:
+            u = _require_nonneg_int(ru, name=f"h12_edges[{idx}][0]")
+            if u >= n_units:
+                raise ValueError(f"h12_edges[{idx}] indices ({u}, {rv}) out of range [0, {n_units})")
+        if type(rv) is int and 0 <= rv < n_units:
+            v = rv
+        else:
+            v = _require_nonneg_int(rv, name=f"h12_edges[{idx}][1]")
+            if v >= n_units:
+                raise ValueError(f"h12_edges[{idx}] indices ({u}, {v}) out of range [0, {n_units})")
+        if u == v:
+            raise ValueError(f"h12_edges[{idx}] self-loop ({u}, {v}) is disallowed")
+        if type(rmat) is np.ndarray and rmat.dtype == np.float64 and rmat.shape == expected_shape:
+            mat = rmat
+            if not math.isfinite(float(mat.sum())):
+                raise ValueError(f"h12_edges[{idx}][2] must contain only finite values")
+        else:
+            mat = _require_real_f64_array(rmat, name=f"h12_edges[{idx}][2]")
+            if mat.shape != expected_shape:
+                raise ValueError(
+                    f"h12_edges[{idx}][2] shape {mat.shape} must be {expected_shape}"
+                )
+        if u < v:
+            key = (u, v)
+            add_m = mat
+        else:
+            key = (v, u)
+            add_m = mat.T
+        prev = merged.get(key)
+        if prev is None:
+            merged[key] = add_m
+        else:
+            comb = prev + add_m
+            if not math.isfinite(float(comb.sum())):
+                raise ValueError(f"Merged h12_edges matrix for {key} overflowed to non-finite values")
+            merged[key] = comb
+    return merged
+
+
+def _rco_parse_pinned(
+    pinned_choices: Mapping[int, int] | None,
+    n_units: int,
+    n_opts: int,
+) -> dict[int, int]:
+    pinned: dict[int, int] = {}
+    if pinned_choices is None:
+        return pinned
+    if not isinstance(pinned_choices, Mapping):
+        raise TypeError(f"pinned_choices must be a mapping or None, got {type(pinned_choices).__name__}")
+    for rk, rv in pinned_choices.items():
+        u = _require_nonneg_int(rk, name="pinned_choices key")
+        k = _require_nonneg_int(rv, name=f"pinned_choices[{u}]")
+        if u >= n_units:
+            raise ValueError(f"pinned_choices unit {u} out of range [0, {n_units})")
+        if k >= n_opts:
+            raise ValueError(f"pinned_choices[{u}]={k} out of range [0, {n_opts})")
+        pinned[u] = k
+    return pinned
+
+
+def _rco_parse_layers_and_coupling(
+    unit_layers: Sequence[int] | None,
+    moe_coupling: np.ndarray | None,
+    n_units: int,
+) -> tuple[np.ndarray, np.ndarray, int, bool]:
+    has_explicit_layers = unit_layers is not None
+    if unit_layers is None:
+        layers = np.arange(n_units, dtype=np.int64)
+    else:
+        if isinstance(unit_layers, np.ndarray):
+            if unit_layers.dtype == np.bool_ or not np.issubdtype(unit_layers.dtype, np.integer):
+                raise TypeError(f"unit_layers must have integer dtype, got {unit_layers.dtype}")
+            if unit_layers.ndim != 1 or unit_layers.shape[0] != n_units:
+                raise ValueError(f"unit_layers length {unit_layers.shape} must match ({n_units},)")
+            if bool(np.any(unit_layers < 0)):
+                raise ValueError("unit_layers entries must be non-negative")
+            layers = np.ascontiguousarray(unit_layers, dtype=np.int64)
+        else:
+            seq = _require_sequence_not_bytes(unit_layers, name="unit_layers")
+            if len(seq) != n_units:
+                raise ValueError(f"unit_layers length {len(seq)} must match N={n_units}")
+            layers = np.array(
+                [_require_nonneg_int(v, name=f"unit_layers[{i}]") for i, v in enumerate(seq)],
+                dtype=np.int64,
+            )
+    max_layer = int(np.max(layers)) if n_units > 0 else 0
+    if moe_coupling is None:
+        n_layers = max_layer + 1
+        coupling = np.zeros((n_layers,), dtype=np.float64)
+    else:
+        coup = _require_real_f64_array(moe_coupling, name="moe_coupling")
+        if coup.ndim != 1:
+            raise ValueError(f"moe_coupling must be 1D, got shape {coup.shape}")
+        if bool(np.any(coup < 0.0)):
+            raise ValueError("moe_coupling must be non-negative")
+        if not has_explicit_layers and coup.shape[0] != n_units:
+            raise ValueError(
+                f"moe_coupling length {coup.shape[0]} must match N={n_units} when unit_layers is None"
+            )
+        if coup.shape[0] <= max_layer:
+            raise ValueError(
+                f"moe_coupling length {coup.shape[0]} must exceed max(unit_layers)={max_layer}"
+            )
+        n_layers = int(coup.shape[0])
+        coupling = np.ascontiguousarray(coup, dtype=np.float64)
+    return layers, coupling, n_layers, has_explicit_layers
+
+
+def _rco_eval_coupled_loss_and_grad(
+    p: np.ndarray,
+    d_free: np.ndarray,
+    cd_free: np.ndarray,
+    d_const: float,
+    *,
+    layer_free: np.ndarray,
+    d_pin_layer: np.ndarray,
+    coupling: np.ndarray,
+    zeros_l: np.ndarray,
+    eta: float,
+    concavity_f: float,
+    eps_d: float,
+    has_coupling: bool,
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    edge_m: np.ndarray,
+    edge_mt: np.ndarray,
+    need_grad: bool = True,
+    edge_u_flat: np.ndarray | None = None,
+    edge_v_flat: np.ndarray | None = None,
+) -> tuple[float, np.ndarray | None]:
+    """Exact float64 coupled objective and analytic Euclidean gradient ``dL/dp``."""
+    loss = d_const + float(p.ravel() @ d_free.ravel())
+    grad = d_free.copy() if need_grad else None
+    n_layers = coupling.shape[0]
+    nf, k_opt = p.shape
+
+    if has_coupling and n_layers > 1:
+        if nf > 0:
+            d_exp = (p * cd_free).sum(1)
+            d_layer = d_pin_layer + np.bincount(layer_free, weights=d_exp, minlength=n_layers)
+        else:
+            d_layer = d_pin_layer
+        d_pos = np.maximum(d_layer, 0.0)
+        d_prev = d_pos[:-1].cumsum()
+        c_tail = coupling[1:]
+        dp_tail = np.maximum(d_prev, eps_d)
+        if concavity_f == 1.0:
+            loss += eta * float(c_tail @ dp_tail)
+            slope_tail = np.where(d_prev > eps_d, c_tail * eta, 0.0) if need_grad else None
+        else:
+            with np.errstate(over="ignore", invalid="ignore"):
+                dp_pow = np.power(dp_tail, concavity_f)
+                loss += eta * float(c_tail @ dp_pow)
+                if need_grad:
+                    # Matches compute_mm_router_pullback exact majorizer slope (x^f / x == x^(f-1)),
+                    # zeroed on the flat clamp region d_prev <= eps_d.
+                    slope_tail = np.where(
+                        (c_tail > 0.0) & (d_prev > eps_d),
+                        c_tail * (eta * concavity_f) * (dp_pow / dp_tail),
+                        0.0,
+                    )
+                else:
+                    slope_tail = None
+        if need_grad and grad is not None and nf > 0 and slope_tail is not None:
+            pullback = np.empty((n_layers,), dtype=np.float64)
+            pullback[:-1] = slope_tail[::-1].cumsum()[::-1]
+            pullback[-1] = 0.0
+            pb_masked = np.where(d_layer > 0.0, pullback, 0.0)
+            grad += pb_masked[layer_free, None] * cd_free
+
+    if edge_u.size > 0:
+        pu = p[edge_u]
+        pv = p[edge_v]
+        mp_v = np.matmul(edge_m, pv[:, :, None])[:, :, 0]
+        loss += float(pu.ravel() @ mp_v.ravel())
+        if need_grad and grad is not None:
+            mtp_u = np.matmul(edge_mt, pu[:, :, None])[:, :, 0]
+            nk = nf * k_opt
+            gf = grad.ravel()
+            if edge_u_flat is not None and edge_v_flat is not None:
+                gf += np.bincount(edge_u_flat, weights=mp_v.ravel(), minlength=nk)
+                gf += np.bincount(edge_v_flat, weights=mtp_u.ravel(), minlength=nk)
+            else:
+                for k in range(k_opt):
+                    grad[:, k] += np.bincount(edge_u, weights=mp_v[:, k], minlength=nf)
+                    grad[:, k] += np.bincount(edge_v, weights=mtp_u[:, k], minlength=nf)
+
+    if not math.isfinite(loss):
+        raise ValueError("Non-finite coupled objective encountered; reduce distortion/coupling scale")
+    if need_grad and grad is not None and not math.isfinite(float(grad.sum())):
+        raise ValueError("Non-finite coupled gradient encountered; reduce distortion/coupling scale")
+    return loss, grad
+
+
+def _rco_softmax_lse(
+    z: np.ndarray,
+    allowed_mask: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Return ``(p, shifted, log_s, sum_logsumexp)`` without allocating ``log_p`` until needed."""
+    z_eff = np.where(allowed_mask, z, -np.inf) if allowed_mask is not None else z
+    z_max = z_eff.max(1, keepdims=True)
+    shifted = z_eff - z_max
+    w = np.exp(shifted)
+    s = w.sum(1, keepdims=True)
+    log_s = np.log(s)
+    return w / s, shifted, log_s, float(z_max.sum() + log_s.sum())
+
+
+def _rco_log_softmax_masked(
+    z: np.ndarray,
+    allowed_mask: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Numerically stable row-wise ``(p, log_p, sum_logsumexp)`` with optional boolean mask."""
+    p, shifted, log_s, lse = _rco_softmax_lse(z, allowed_mask)
+    return p, shifted - log_s, lse
+
+
+def _rco_gram_factors(
+    p: np.ndarray,
+    c_act: np.ndarray,
+    *,
+    ct_buf: np.ndarray | None = None,
+    w_buf: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute centered normals ``Ct_flat``, Fisher-weighted ``wCt``, and ``q x q`` Gram ``G``."""
+    qa, nf, k_opt = c_act.shape
+    nk = nf * k_opt
+    if ct_buf is not None and w_buf is not None:
+        np.multiply(c_act, p, out=w_buf)
+        c_bar = w_buf.sum(2, keepdims=True)
+        np.subtract(c_act, c_bar, out=ct_buf)
+        np.multiply(ct_buf, p, out=w_buf)
+        ct_flat = ct_buf.reshape(qa, nk)
+        w_ct = w_buf.reshape(qa, nk)
+    else:
+        c_bar = (c_act * p).sum(2, keepdims=True)
+        ct_flat = (c_act - c_bar).reshape(qa, nk)
+        w_ct = ct_flat * p.ravel()
+    gram = w_ct @ ct_flat.T
+    return gram, ct_flat, w_ct
+
+
+def _rco_solve_spd(
+    gram: np.ndarray,
+    rhs: np.ndarray,
+    *,
+    require_descent: bool = False,
+) -> np.ndarray | None:
+    """Solve tiny ``q x q`` SPD system (closed-form for ``q <= 3``) with adaptive ridge."""
+    qa = gram.shape[0]
+    if qa == 0:
+        return np.empty((0,), dtype=np.float64)
+    if qa == 1:
+        g00 = float(gram[0, 0])
+        if not math.isfinite(g00) or g00 <= 1e-30:
+            return None
+        r0 = float(rhs[0])
+        x0 = r0 / g00
+        if not math.isfinite(x0):
+            return None
+        return np.array([x0], dtype=np.float64)
+    if qa == 2:
+        a = float(gram[0, 0])
+        b = float(gram[0, 1])
+        d = float(gram[1, 1])
+        dmax = a if a >= d else d
+        if not math.isfinite(dmax) or dmax <= 1e-30:
+            return None
+        r0 = float(rhs[0])
+        r1 = float(rhs[1])
+        for rel in (0.0, 1e-14, 1e-11, 1e-8, 1e-5):
+            reg = max(1e-30, rel * dmax) if rel > 0.0 else 0.0
+            aa = a + reg
+            dd = d + reg
+            det = aa * dd - b * b
+            if det <= 1e-30 * dmax * dmax or not math.isfinite(det):
+                continue
+            inv = 1.0 / det
+            x0 = (dd * r0 - b * r1) * inv
+            x1 = (aa * r1 - b * r0) * inv
+            if math.isfinite(x0) and math.isfinite(x1):
+                if (not require_descent) or (r0 * x0 + r1 * x1 > 0.0):
+                    return np.array([x0, x1], dtype=np.float64)
+        return None
+    if qa == 3:
+        a = float(gram[0, 0])
+        b = float(gram[0, 1])
+        c = float(gram[0, 2])
+        e = float(gram[1, 1])
+        f = float(gram[1, 2])
+        i = float(gram[2, 2])
+        dmax = max(a, e, i)
+        if not math.isfinite(dmax) or dmax <= 1e-30:
+            return None
+        r0 = float(rhs[0])
+        r1 = float(rhs[1])
+        r2 = float(rhs[2])
+        # Symmetric 3x3 LL^T Cholesky (4x faster than np.linalg.solve, strictly SPD).
+        for rel in (0.0, 1e-14, 1e-11, 1e-8, 1e-5):
+            reg = max(1e-30, rel * dmax) if rel > 0.0 else 0.0
+            a0 = a + reg
+            if a0 <= 0.0:
+                continue
+            l00 = math.sqrt(a0)
+            l10 = b / l00
+            l20 = c / l00
+            t11 = (e + reg) - l10 * l10
+            if t11 <= 1e-30 * dmax:
+                continue
+            l11 = math.sqrt(t11)
+            l21 = (f - l20 * l10) / l11
+            t22 = (i + reg) - l20 * l20 - l21 * l21
+            if t22 <= 1e-30 * dmax:
+                continue
+            l22 = math.sqrt(t22)
+            y0 = r0 / l00
+            y1 = (r1 - l10 * y0) / l11
+            y2 = (r2 - l20 * y0 - l21 * y1) / l22
+            x2 = y2 / l22
+            x1 = (y1 - l21 * x2) / l11
+            x0 = (y0 - l10 * x1 - l20 * x2) / l00
+            if math.isfinite(x0) and math.isfinite(x1) and math.isfinite(x2):
+                if (not require_descent) or (r0 * x0 + r1 * x1 + r2 * x2 > 0.0):
+                    return np.array([x0, x1, x2], dtype=np.float64)
+        return None
+    diag_max = float(gram.diagonal().max())
+    if not math.isfinite(diag_max) or diag_max <= 1e-30:
+        return None
+    eye = np.eye(qa, dtype=np.float64)
+    for rel in (0.0, 1e-15, 1e-13, 1e-10, 1e-7, 1e-4):
+        reg = max(1e-30, rel * diag_max) if rel > 0.0 else 0.0
+        try:
+            sol = np.linalg.solve(gram + reg * eye if reg > 0.0 else gram, rhs)
+        except np.linalg.LinAlgError:
+            continue
+        if not math.isfinite(float(sol.sum())):
+            continue
+        if (not require_descent) or float(rhs @ sol) > 0.0:
+            return sol
+    return None
+
+
+def _rco_project_tangent(
+    vec: np.ndarray,
+    p: np.ndarray,
+    gram: np.ndarray,
+    ct_flat: np.ndarray,
+    w_ct: np.ndarray,
+    allowed_mask: np.ndarray | None,
+) -> np.ndarray:
+    """Project ``vec`` onto the Fisher-Rao constraint tangent space ``T_p M``."""
+    v_eff = np.where(allowed_mask, vec, 0.0) if allowed_mask is not None else vec
+    v_delta = v_eff - (p * v_eff).sum(1, keepdims=True)
+    if gram.shape[0] == 0:
+        return np.where(allowed_mask, v_delta, 0.0) if allowed_mask is not None else v_delta
+    rhs = w_ct @ v_delta.ravel()
+    alpha = _rco_solve_spd(gram, rhs, require_descent=False)
+    if alpha is None:
+        return np.zeros_like(vec)
+    v_tan = v_delta - (alpha @ ct_flat).reshape(vec.shape)
+    if allowed_mask is not None:
+        v_tan = np.where(allowed_mask, v_tan, 0.0)
+    return v_tan
+
+
+def _rco_entropic_retract(
+    log_p_base: np.ndarray,
+    c_act: np.ndarray,
+    c_act_flat: np.ndarray,
+    b_act: np.ndarray,
+    allowed_mask: np.ndarray | None,
+    *,
+    max_newton: int,
+    viol_tol: float,
+    inequality: bool = False,
+    c_entry_max: float | None = None,
+    init_gram: np.ndarray | None = None,
+    ct_buf: np.ndarray | None = None,
+    w_buf: np.ndarray | None = None,
+) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Exponential-family retraction via damped ``q x q`` SPD Newton on the strictly convex dual.
+
+    Minimizes ``psi(lam) = sum_i logsumexp(log_p_base_i - lam^T C_i) + lam^T b`` over
+    ``lam in R^q`` (or ``lam >= 0`` when ``inequality=True``). Returns
+    ``(converged, p, log_p, lam, max_viol)``.
+    """
+    qa = c_act.shape[0]
+    nf, k_opt = log_p_base.shape
+    if qa == 0:
+        p, log_p, _ = _rco_log_softmax_masked(log_p_base, allowed_mask)
+        return True, p, log_p, np.empty((0,), dtype=np.float64), 0.0
+
+    lam = np.zeros((qa,), dtype=np.float64)
+    ce_max = (
+        c_entry_max
+        if c_entry_max is not None
+        else max(abs(float(c_act_flat.max())), abs(float(c_act_flat.min())), 1e-30)
+    )
+    p, shifted_cur, logs_cur, lse_sum = _rco_softmax_lse(log_p_base, allowed_mask)
+    psi = lse_sum
+    res = (c_act_flat @ p.ravel()) - b_act
+    if inequality:
+        rmax = float(res.max())
+        viol = rmax if rmax > 0.0 else 0.0
+    else:
+        viol = max(abs(float(res.max())), abs(float(res.min())))
+    stop_tol = min(viol_tol * 0.05, 1e-12) if nf <= 32 else min(viol_tol * 0.2, 2e-11)
+    if viol <= stop_tol:
+        return True, p, shifted_cur - logs_cur, lam, viol
+
+    if ct_buf is not None and w_buf is not None and ct_buf.shape == c_act.shape:
+        r_ct_buf = ct_buf
+        r_w_buf = w_buf
+    elif nf > 0 and k_opt > 0:
+        r_ct_buf = np.empty_like(c_act)
+        r_w_buf = np.empty_like(c_act)
+    else:
+        r_ct_buf = None
+        r_w_buf = None
+    for n_it in range(max_newton):
+        # Reuse cached Gram matrix on Newton step 0 (chord step) when perturbation is tiny,
+        # falling back to an exact Gram factor whenever the chord direction is not accepted.
+        used_chord = (n_it == 0) and (init_gram is not None) and (not inequality) and (viol < 1e-2)
+        if used_chord:
+            assert init_gram is not None
+            gram = init_gram
+        else:
+            gram, _, _ = _rco_gram_factors(p, c_act, ct_buf=r_ct_buf, w_buf=r_w_buf)
+        if inequality:
+            free = (lam > 0.0) | (res > 0.0)
+            if not free.any():
+                break
+            d_sub = _rco_solve_spd(gram[np.ix_(free, free)], res[free], require_descent=True)
+            if d_sub is None:
+                break
+            d_lam = np.zeros((qa,), dtype=np.float64)
+            d_lam[free] = d_sub
+        else:
+            d_lam = _rco_solve_spd(gram, res, require_descent=True)
+            if d_lam is None:
+                if used_chord:
+                    gram, _, _ = _rco_gram_factors(p, c_act)
+                    d_lam = _rco_solve_spd(gram, res, require_descent=True)
+                if d_lam is None:
+                    break
+
+        max_step = max(abs(float(d_lam.max())), abs(float(d_lam.min())))
+        if max_step <= 0.0 or not math.isfinite(max_step):
+            break
+        alpha = min(1.0, 100.0 / (max_step * ce_max))
+        dir_deriv = float(res @ d_lam)
+        accepted = False
+        for _bt in range(20):
+            cand_lam = lam + alpha * d_lam
+            if inequality:
+                cand_lam = np.maximum(cand_lam, 0.0)
+            z = log_p_base - (cand_lam @ c_act_flat).reshape(nf, k_opt)
+            p_c, sh_c, ls_c, lse_c = _rco_softmax_lse(z, allowed_mask)
+            psi_c = lse_c + float(cand_lam @ b_act)
+            if not math.isfinite(psi_c):
+                alpha *= 0.5
+                continue
+            res_c = (c_act_flat @ p_c.ravel()) - b_act
+            if inequality:
+                rc_max = float(res_c.max())
+                viol_c = rc_max if rc_max > 0.0 else 0.0
+                act_dd = float(res @ (cand_lam - lam))
+                armijo_ok = act_dd > 0.0 and psi_c <= psi - 1e-4 * act_dd
+            else:
+                viol_c = max(abs(float(res_c.max())), abs(float(res_c.min())))
+                armijo_ok = psi_c <= psi - 1e-4 * alpha * dir_deriv
+            if armijo_ok or viol_c < viol * (1.0 - 1e-6):
+                lam, p, shifted_cur, logs_cur, psi, res, viol = (
+                    cand_lam, p_c, sh_c, ls_c, psi_c, res_c, viol_c
+                )
+                accepted = True
+                break
+            alpha *= 0.5
+        if viol <= stop_tol:
+            break
+        if not accepted:
+            if used_chord:
+                continue
+            break
+    return bool(viol <= viol_tol), p, shifted_cur - logs_cur, lam, viol
+
+
+def _rco_normalize_costs(
+    c_free: np.ndarray,
+    rem_b: np.ndarray,
+    allowed_mask: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Shift- and span-normalize each constraint row into ``sum_i C_norm in [0, 1]``."""
+    q, nf, k_opt = c_free.shape
+    c_norm = np.zeros((q, nf, k_opt), dtype=np.float64)
+    b_norm = np.zeros((q,), dtype=np.float64)
+    spans = np.zeros((q,), dtype=np.float64)
+    for r in range(q):
+        row = c_free[r]
+        with np.errstate(over="ignore", invalid="ignore"):
+            r_scale = max(float(np.max(np.abs(row))), abs(float(rem_b[r])), 1e-300)
+            row_s = row / r_scale
+            if allowed_mask is not None:
+                row_min_s = np.min(np.where(allowed_mask, row_s, np.inf), axis=1, keepdims=True)
+                row_max_s = np.max(np.where(allowed_mask, row_s, -np.inf), axis=1, keepdims=True)
+                shift_s = np.where(allowed_mask, row_s - row_min_s, 0.0)
+            else:
+                row_min_s = np.min(row_s, axis=1, keepdims=True)
+                row_max_s = np.max(row_s, axis=1, keepdims=True)
+                shift_s = row_s - row_min_s
+            span_s = float(np.sum(row_max_s - row_min_s))
+            c_min_s = float(np.sum(row_min_s))
+            target_s = (float(rem_b[r]) / r_scale) - c_min_s
+        spans[r] = span_s * r_scale if math.isfinite(span_s * r_scale) else float("inf")
+        if span_s > 0.0:
+            c_norm[r] = shift_s / span_s
+            b_norm[r] = target_s / span_s
+            if allowed_mask is not None:
+                c_norm[r] = np.where(allowed_mask, c_norm[r], 0.0)
+    return np.ascontiguousarray(c_norm), b_norm, spans
+
+
+def _rco_compute_totals(
+    a_free: np.ndarray,
+    c_free: np.ndarray,
+    c_free_int: list[list[list[int]] | None],
+) -> tuple[np.ndarray, list[int | None]]:
+    q, nf, _ = c_free.shape
+    totals = np.zeros((q,), dtype=np.float64)
+    totals_int: list[int | None] = [None] * q
+    if nf == 0:
+        for r in range(q):
+            if c_free_int[r] is not None:
+                totals_int[r] = 0
+        return totals, totals_int
+    idx = np.arange(nf)
+    a_list = a_free.tolist()
+    for r in range(q):
+        ir = c_free_int[r]
+        if ir is not None:
+            ti = sum(ir[i][a_list[i]] for i in range(nf))
+            totals_int[r] = ti
+            totals[r] = float(ti)
+        else:
+            totals[r] = float(np.sum(c_free[r, idx, a_free]))
+    return totals, totals_int
+
+
+def _rco_is_feasible(
+    totals: np.ndarray,
+    totals_int: list[int | None],
+    rem_b: np.ndarray,
+    rem_b_int: list[int | None],
+) -> bool:
+    for r in range(rem_b.shape[0]):
+        ti = totals_int[r]
+        bi = rem_b_int[r]
+        if ti is not None and bi is not None:
+            if ti > bi:
+                return False
+        elif float(totals[r]) > float(rem_b[r]):
+            return False
+    return True
+
+
+def _rco_repair_discrete(
+    a_init: np.ndarray,
+    *,
+    c_free: np.ndarray,
+    c_free_int: list[list[list[int]] | None],
+    c_norm: np.ndarray,
+    rem_b: np.ndarray,
+    rem_b_int: list[int | None],
+    spans: np.ndarray,
+    g_linear: np.ndarray,
+    allowed_mask: np.ndarray | None,
+    loss_scale: float,
+) -> np.ndarray | None:
+    """Greedily repair a discrete assignment until every constraint satisfies ``<= rem_b``."""
+    q, nf, k_opt = c_free.shape
+    a = np.array(a_init, dtype=np.int64, copy=True)
+    if nf == 0 or k_opt <= 1:
+        t_f, t_i = _rco_compute_totals(a, c_free, c_free_int)
+        return a if _rco_is_feasible(t_f, t_i, rem_b, rem_b_int) else None
+
+    idx = np.arange(nf)
+    max_steps = max(200, 4 * nf)
+    tiny_l = max(1e-18 * loss_scale, 1e-300)
+    span_safe = np.where(np.isfinite(spans) & (spans > 0.0), spans, 1.0)
+    # Use c_free/span_safe when c_norm row is active; compute exact residual against rem_b.
+    for _step in range(max_steps):
+        totals, totals_int = _rco_compute_totals(a, c_free, c_free_int)
+        if _rco_is_feasible(totals, totals_int, rem_b, rem_b_int):
+            return a
+        viol_mask = np.zeros((q,), dtype=bool)
+        v_norm = np.zeros((q,), dtype=np.float64)
+        for r in range(q):
+            ti = totals_int[r]
+            bi = rem_b_int[r]
+            if ti is not None and bi is not None:
+                diff = float(ti - bi)
+                viol_mask[r] = ti > bi
+            else:
+                diff = float(totals[r]) - float(rem_b[r])
+                viol_mask[r] = float(totals[r]) > float(rem_b[r])
+            v_norm[r] = diff / float(span_safe[r])
+
+        # Normalized cost delta when moving unit i from a[i] to k': positive reduces cost.
+        cur_cn = c_norm[:, idx, a][:, :, None]
+        dc_n = cur_cn - c_norm  # (q, nf, k)
+        cur_pos_v = np.maximum(v_norm, 0.0)
+        new_pos_v = np.maximum(v_norm[:, None, None] - dc_n, 0.0)
+        net_drop = float(np.sum(cur_pos_v)) - np.sum(new_pos_v, axis=0)  # (nf, k)
+        net_drop[idx, a] = -1.0
+        if allowed_mask is not None:
+            net_drop = np.where(allowed_mask, net_drop, -1.0)
+
+        dg = g_linear - g_linear[idx, a][:, None]
+        dg_pos = np.maximum(dg, 0.0) + tiny_l
+        improving = net_drop > 0.0
+        if bool(np.any(improving)):
+            ratio = np.where(improving, dg_pos / np.maximum(net_drop, 1e-300), np.inf)
+            flat_best = int(np.argmin(ratio))
+            bi, bk = divmod(flat_best, k_opt)
+            a[bi] = bk
+            continue
+
+        # Fallback: minimize worst remaining normalized violation across moves relieving a violated row.
+        relief = np.sum(np.maximum(dc_n[viol_mask], 0.0), axis=0)
+        relief[idx, a] = 0.0
+        if allowed_mask is not None:
+            relief = np.where(allowed_mask, relief, 0.0)
+        if not bool(np.any(relief > 0.0)):
+            return None
+        worst_new = np.max(new_pos_v, axis=0)
+        score = np.where(relief > 0.0, worst_new, np.inf)
+        flat_best = int(np.argmin(score))
+        bi, bk = divmod(flat_best, k_opt)
+        if score[bi, bk] >= float(np.max(cur_pos_v)) - 1e-18:
+            # Take largest raw relief to try escaping a tie.
+            flat_best = int(np.argmax(relief))
+            bi, bk = divmod(flat_best, k_opt)
+        a[bi] = bk
+
+    totals, totals_int = _rco_compute_totals(a, c_free, c_free_int)
+    return a if _rco_is_feasible(totals, totals_int, rem_b, rem_b_int) else None
+
+
+def _rco_fast_additive_baseline(
+    *,
+    d_free: np.ndarray,
+    c_free: np.ndarray,
+    c_free_int: list[list[list[int]] | None],
+    c_norm: np.ndarray,
+    rem_b: np.ndarray,
+    rem_b_int: list[int | None],
+    spans: np.ndarray,
+    allowed_mask: np.ndarray | None,
+    loss_scale: float,
+    nu_hint: np.ndarray | None,
+    seed: int,
+) -> np.ndarray | None:
+    """Fast feasible additive-KKT baseline for monotone fallback and ``loss_baseline``."""
+    q, nf, k_opt = c_free.shape
+    if nf == 0:
+        return np.empty((0,), dtype=np.int64)
+    seeds_a: list[np.ndarray] = []
+    weights_list: list[np.ndarray] = [np.full((q,), 1.0 / float(q), dtype=np.float64)]
+    if nu_hint is not None and nu_hint.shape == (q,):
+        w_nu = np.maximum(nu_hint, 1e-3)
+        weights_list.append(w_nu / float(np.sum(w_nu)))
+    for r in range(q):
+        e_r = np.zeros((q,), dtype=np.float64)
+        e_r[r] = 1.0
+        weights_list.append(e_r)
+    for w in weights_list:
+        comb = np.tensordot(w, c_norm, axes=(0, 0))
+        if allowed_mask is not None:
+            comb = np.where(allowed_mask, comb, np.inf)
+        seeds_a.append(np.argmin(comb, axis=1).astype(np.int64))
+
+    rng = np.random.default_rng(seed)
+    base_a: np.ndarray | None = None
+    for cand in seeds_a:
+        rep = _rco_repair_discrete(
+            cand,
+            c_free=c_free,
+            c_free_int=c_free_int,
+            c_norm=c_norm,
+            rem_b=rem_b,
+            rem_b_int=rem_b_int,
+            spans=spans,
+            g_linear=d_free,
+            allowed_mask=allowed_mask,
+            loss_scale=loss_scale,
+        )
+        if rep is not None:
+            base_a = rep
+            break
+    if base_a is None and q >= 2:
+        for _ in range(16):
+            w_rand = rng.dirichlet(np.ones((q,), dtype=np.float64))
+            comb = np.tensordot(w_rand, c_norm, axes=(0, 0))
+            if allowed_mask is not None:
+                comb = np.where(allowed_mask, comb, np.inf)
+            rep = _rco_repair_discrete(
+                np.argmin(comb, axis=1).astype(np.int64),
+                c_free=c_free,
+                c_free_int=c_free_int,
+                c_norm=c_norm,
+                rem_b=rem_b,
+                rem_b_int=rem_b_int,
+                spans=spans,
+                g_linear=d_free,
+                allowed_mask=allowed_mask,
+                loss_scale=loss_scale,
+            )
+            if rep is not None:
+                base_a = rep
+                break
+    if base_a is None or k_opt <= 1:
+        return base_a
+
+    # Lazy O(NK log N) heap multi-step greedy additive-KKT upgrade loop (ignores coupling/h12).
+    import heapq
+
+    a = base_a.copy()
+    totals, totals_int = _rco_compute_totals(a, c_free, c_free_int)
+    a_list = a.tolist()
+    rem_b_l = rem_b.tolist()
+    tot_l = totals.tolist()
+    c_l = c_free.tolist()
+    cn_l = c_norm.tolist()
+    d_l = d_free.tolist()
+    mask_l = allowed_mask.tolist() if allowed_mask is not None else None
+    g_eps = 1e-15 * loss_scale
+
+    def _fits_mv(bi: int, old_k: int, bk: int) -> bool:
+        for r in range(q):
+            ir = c_free_int[r]
+            if ir is not None and totals_int[r] is not None and rem_b_int[r] is not None:
+                if totals_int[r] + (ir[bi][bk] - ir[bi][old_k]) > rem_b_int[r]:
+                    return False
+            elif tot_l[r] + (c_l[r][bi][bk] - c_l[r][bi][old_k]) > rem_b_l[r]:
+                return False
+        return True
+
+    def _best_for(bi: int, cur_k: int) -> tuple[float, int] | None:
+        best_dens = -1.0
+        best_k = -1
+        d_cur = d_l[bi][cur_k]
+        for bk in range(k_opt):
+            if bk == cur_k or (mask_l is not None and not mask_l[bi][bk]):
+                continue
+            gain = d_cur - d_l[bi][bk]
+            if gain <= g_eps or not _fits_mv(bi, cur_k, bk):
+                continue
+            dc_pos = 0.0
+            for r in range(q):
+                diff = cn_l[r][bi][bk] - cn_l[r][bi][cur_k]
+                if diff > 0.0:
+                    dc_pos += diff
+            dens = gain / (dc_pos if dc_pos > 1e-18 else 1e-18)
+            if dens > best_dens:
+                best_dens = dens
+                best_k = bk
+        return (best_dens, best_k) if best_k >= 0 else None
+
+    heap: list[tuple[float, int, int, int]] = []
+    for bi in range(nf):
+        ck = a_list[bi]
+        bm = _best_for(bi, ck)
+        if bm is not None:
+            heapq.heappush(heap, (-bm[0], bi, ck, bm[1]))
+
+    while heap:
+        _, bi, old_k, bk = heapq.heappop(heap)
+        if a_list[bi] != old_k:
+            continue
+        if not _fits_mv(bi, old_k, bk):
+            bm = _best_for(bi, old_k)
+            if bm is not None:
+                heapq.heappush(heap, (-bm[0], bi, old_k, bm[1]))
+            continue
+        a_list[bi] = bk
+        for r in range(q):
+            ir = c_free_int[r]
+            if ir is not None and totals_int[r] is not None:
+                totals_int[r] += ir[bi][bk] - ir[bi][old_k]
+                tot_l[r] = float(totals_int[r])
+            else:
+                tot_l[r] += c_l[r][bi][bk] - c_l[r][bi][old_k]
+        bm = _best_for(bi, bk)
+        if bm is not None:
+            heapq.heappush(heap, (-bm[0], bi, bk, bm[1]))
+
+    a_cand = np.array(a_list, dtype=np.int64)
+    ct_f, ct_i = _rco_compute_totals(a_cand, c_free, c_free_int)
+    if _rco_is_feasible(ct_f, ct_i, rem_b, rem_b_int):
+        a = a_cand
+    return a
+
+
+def _rco_build_coupled_pairs(
+    nf: int,
+    p_ref: np.ndarray,
+    groups: np.ndarray | None,
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    *,
+    max_group_members: int = 48,
+    max_total_pairs: int = 2048,
+) -> list[tuple[int, int]]:
+    """Collect intra-block / intra-layer and ``h12_edges`` free unit pairs (``i < j``)."""
+    edge_pairs: set[tuple[int, int]] = set()
+    for u, v in zip(edge_u.tolist(), edge_v.tolist()):
+        edge_pairs.add((u, v) if u < v else (v, u))
+    if nf < 2:
+        return sorted(edge_pairs)
+
+    p_max = np.max(p_ref, axis=1)
+    uncert = np.abs(p_max - 0.5)  # smaller = more fractional / boundary-sensitive
+    extra_pairs: set[tuple[int, int]] = set()
+    if groups is not None:
+        by_g: dict[int, list[int]] = {}
+        for i, g in enumerate(groups.tolist()):
+            by_g.setdefault(int(g), []).append(i)
+        for members in by_g.values():
+            if len(members) < 2:
+                continue
+            if len(members) > max_group_members:
+                members = sorted(members, key=lambda i: (float(uncert[i]), i))[:max_group_members]
+            else:
+                members.sort()
+            m_len = len(members)
+            for a_i in range(m_len):
+                u = members[a_i]
+                for b_i in range(a_i + 1, m_len):
+                    pair = (u, members[b_i])
+                    if pair not in edge_pairs:
+                        extra_pairs.add(pair)
+
+    ordered_edges = sorted(edge_pairs)
+    rem_cap = max(0, max_total_pairs - len(ordered_edges))
+    if len(extra_pairs) > rem_cap:
+        ordered_extra = sorted(
+            extra_pairs, key=lambda pr: (float(uncert[pr[0]] + uncert[pr[1]]), pr[0], pr[1])
+        )[:rem_cap]
+    else:
+        ordered_extra = sorted(extra_pairs)
+    return ordered_edges + ordered_extra
+
+
+def _rco_polish_discrete(
+    a_start: np.ndarray,
+    p_ref: np.ndarray,
+    *,
+    d_free: np.ndarray,
+    cd_free: np.ndarray,
+    c_free: np.ndarray,
+    c_free_int: list[list[list[int]] | None],
+    rem_b: np.ndarray,
+    rem_b_int: list[int | None],
+    allowed_mask: np.ndarray | None,
+    layer_free: np.ndarray,
+    d_pin_layer: np.ndarray,
+    coupling: np.ndarray,
+    zeros_l: np.ndarray,
+    eta: float,
+    concavity_f: float,
+    eps_d: float,
+    has_coupling: bool,
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    edge_m: np.ndarray,
+    edge_mt: np.ndarray,
+    edge_map: dict[tuple[int, int], np.ndarray],
+    pair_groups: np.ndarray | None,
+    max_polish_swaps: int,
+    d_const: float,
+) -> tuple[np.ndarray, float, int, int]:
+    """Run up to ``max_polish_swaps`` strictly improving 1-unit and intra-block 2-unit swaps."""
+    q, nf, k_opt = c_free.shape
+    a = np.array(a_start, dtype=np.int64, copy=True)
+
+    def _exact_loss(a_vec: np.ndarray) -> float:
+        p_oh = np.zeros((nf, k_opt), dtype=np.float64)
+        if nf > 0:
+            p_oh[np.arange(nf), a_vec] = 1.0
+        val, _ = _rco_eval_coupled_loss_and_grad(
+            p_oh,
+            d_free,
+            cd_free,
+            d_const,
+            layer_free=layer_free,
+            d_pin_layer=d_pin_layer,
+            coupling=coupling,
+            zeros_l=zeros_l,
+            eta=eta,
+            concavity_f=concavity_f,
+            eps_d=eps_d,
+            has_coupling=has_coupling,
+            edge_u=edge_u,
+            edge_v=edge_v,
+            edge_m=edge_m,
+            edge_mt=edge_mt,
+            need_grad=False,
+        )
+        return val
+
+    cur_loss = _exact_loss(a)
+    if max_polish_swaps <= 0 or nf == 0 or k_opt <= 1:
+        return a, cur_loss, 0, 0
+
+    idx = np.arange(nf)
+    totals, totals_int = _rco_compute_totals(a, c_free, c_free_int)
+    n_layers = coupling.shape[0]
+    c_tail = coupling[1:]
+    c_tail_nz = has_coupling and n_layers > 1 and bool(np.any(c_tail > 0.0))
+
+    d_layer = d_pin_layer + np.bincount(layer_free, weights=cd_free[idx, a], minlength=n_layers)
+    h12_nbrs: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(nf)]
+    for (u, v), mat in edge_map.items():
+        h12_nbrs[u].append((v, mat))
+        h12_nbrs[v].append((u, mat.T))
+    h12_row = np.zeros((nf, k_opt), dtype=np.float64)
+    if edge_u.size > 0:
+        for (u, v), mat in edge_map.items():
+            h12_row[u] += mat[:, int(a[v])]
+            h12_row[v] += mat[int(a[u]), :]
+
+    def _couple_loss_from_layer(dl: np.ndarray) -> float:
+        if not c_tail_nz:
+            return 0.0
+        dp = np.cumsum(np.maximum(dl[:-1], 0.0))
+        dp_c = np.maximum(dp, eps_d)
+        if concavity_f == 1.0:
+            return eta * float(np.sum(c_tail * dp_c))
+        return eta * float(np.sum(c_tail * np.power(dp_c, concavity_f)))
+
+    cur_couple = _couple_loss_from_layer(d_layer)
+
+    def _linear_grad_at_a() -> np.ndarray:
+        g = d_free + h12_row
+        if c_tail_nz:
+            d_pos = np.maximum(d_layer, 0.0)
+            d_prev = np.empty_like(d_pos)
+            d_prev[0] = 0.0
+            np.cumsum(d_pos[:-1], out=d_prev[1:])
+            c_eff = np.zeros_like(coupling)
+            c_eff[1:] = np.where(d_prev[1:] > eps_d, c_tail, 0.0)
+            _, pb = compute_mm_router_pullback(
+                zeros_l, c_eff, d_pos, eta=eta, concavity_f=concavity_f, eps=eps_d
+            )
+            g = g + np.where(d_layer > 0.0, pb, 0.0)[layer_free, None] * cd_free
+        return g
+
+    def _fits_1(i: int, k0: int, k1: int) -> bool:
+        for r in range(q):
+            ir = c_free_int[r]
+            if ir is not None and totals_int[r] is not None and rem_b_int[r] is not None:
+                if totals_int[r] + (ir[i][k1] - ir[i][k0]) > rem_b_int[r]:
+                    return False
+            elif totals[r] + (float(c_free[r, i, k1]) - float(c_free[r, i, k0])) > float(rem_b[r]):
+                return False
+        return True
+
+    def _fits_2(i: int, k0: int, k1: int, j: int, m0: int, m1: int) -> bool:
+        for r in range(q):
+            ir = c_free_int[r]
+            if ir is not None and totals_int[r] is not None and rem_b_int[r] is not None:
+                if totals_int[r] + (ir[i][k1] - ir[i][k0]) + (ir[j][m1] - ir[j][m0]) > rem_b_int[r]:
+                    return False
+            else:
+                dc = (float(c_free[r, i, k1]) - float(c_free[r, i, k0])) + (
+                    float(c_free[r, j, m1]) - float(c_free[r, j, m0])
+                )
+                if totals[r] + dc > float(rem_b[r]):
+                    return False
+        return True
+
+    def _apply_unit(i: int, k0: int, k1: int) -> None:
+        a[i] = k1
+        if c_tail_nz:
+            d_layer[int(layer_free[i])] += float(cd_free[i, k1]) - float(cd_free[i, k0])
+        for nbr, mat_in in h12_nbrs[i]:
+            h12_row[nbr] += mat_in[k1, :] - mat_in[k0, :]
+
+    tried = 0
+    accepted = 0
+    a_list = a.tolist()
+
+    # Phase 1: strictly improving feasible 1-unit upgrades (prioritized by linearized gain).
+    while tried < max_polish_swaps:
+        g_cur = _linear_grad_at_a()
+        slack = rem_b - totals
+        dc = c_free - c_free[:, idx, a][:, :, None]
+        feas = np.all(dc <= slack[:, None, None], axis=0)
+        feas[idx, a] = False
+        if allowed_mask is not None:
+            feas &= allowed_mask
+        est_delta = g_cur - g_cur[idx, a][:, None]
+        feas &= est_delta < -1e-16
+        cand_flat = np.flatnonzero(feas)
+        if cand_flat.size == 0:
+            break
+        order = cand_flat[np.argsort(est_delta.ravel()[cand_flat])]
+        pass_acc = 0
+        for flat in order.tolist():
+            if tried >= max_polish_swaps:
+                break
+            i, k1 = divmod(flat, k_opt)
+            k0 = a_list[i]
+            if k0 == k1 or not _fits_1(i, k0, k1):
+                continue
+            tried += 1
+            dl_lin = (float(d_free[i, k1]) - float(d_free[i, k0])) + (
+                float(h12_row[i, k1]) - float(h12_row[i, k0])
+            )
+            dl_coup = 0.0
+            if c_tail_nz:
+                li = int(layer_free[i])
+                dd_c = float(cd_free[i, k1]) - float(cd_free[i, k0])
+                if dd_c != 0.0 and li < n_layers - 1:
+                    d_layer[li] += dd_c
+                    new_coup = _couple_loss_from_layer(d_layer)
+                    d_layer[li] -= dd_c
+                    dl_coup = new_coup - cur_couple
+            delta_l = dl_lin + dl_coup
+            if delta_l < -1e-15:
+                a[i] = k1
+                chk_t, chk_ti = _rco_compute_totals(a, c_free, c_free_int)
+                if not _rco_is_feasible(chk_t, chk_ti, rem_b, rem_b_int):
+                    a[i] = k0
+                    continue
+                _apply_unit(i, k0, k1)
+                a_list[i] = k1
+                totals, totals_int = chk_t, chk_ti
+                cur_couple += dl_coup
+                cur_loss += delta_l
+                accepted += 1
+                pass_acc += 1
+        if pass_acc == 0:
+            break
+
+    # Phase 2: intra-block / intra-layer / h12_edges 2-unit coupled swaps.
+    pairs = _rco_build_coupled_pairs(nf, p_ref, pair_groups, edge_u, edge_v)
+    if pairs and tried < max_polish_swaps:
+        pu = np.array([pr[0] for pr in pairs], dtype=np.int64)
+        pv = np.array([pr[1] for pr in pairs], dtype=np.int64)
+        pair_m = np.zeros((len(pairs), k_opt, k_opt), dtype=np.float64)
+        for p_idx, (u, v) in enumerate(pairs):
+            mat = edge_map.get((u, v))
+            if mat is not None:
+                pair_m[p_idx] = mat
+        n_pairs = len(pairs)
+        kk = k_opt * k_opt
+
+        while tried < max_polish_swaps:
+            g_cur = _linear_grad_at_a()
+            slack = rem_b - totals
+            au = a[pu]
+            av = a[pv]
+            p_arange = np.arange(n_pairs)
+            dc_u = c_free[:, pu, :] - c_free[:, pu, au][:, :, None]  # (q, P, K)
+            dc_v = c_free[:, pv, :] - c_free[:, pv, av][:, :, None]  # (q, P, K)
+            feas2 = np.all(
+                (dc_u[:, :, :, None] + dc_v[:, :, None, :]) <= slack[:, None, None, None],
+                axis=0,
+            )  # (P, K, K)
+            feas2[p_arange, au, :] = False
+            feas2[p_arange, :, av] = False
+            if allowed_mask is not None:
+                feas2 &= allowed_mask[pu, :, None] & allowed_mask[pv, None, :]
+
+            dg_u = g_cur[pu, :] - g_cur[pu, au][:, None]
+            dg_v = g_cur[pv, :] - g_cur[pv, av][:, None]
+            cross = (
+                pair_m
+                - pair_m[p_arange, :, av][:, :, None]
+                - pair_m[p_arange, au, :][:, None, :]
+                + pair_m[p_arange, au, av][:, None, None]
+            )
+            est2 = dg_u[:, :, None] + dg_v[:, None, :] + cross
+            feas2 &= est2 < -1e-16
+            cand_flat = np.flatnonzero(feas2)
+            if cand_flat.size == 0:
+                break
+            rem_budget = max_polish_swaps - tried
+            flat_vals = est2.ravel()[cand_flat]
+            if cand_flat.size > rem_budget * 2:
+                take = np.argpartition(flat_vals, rem_budget * 2)[: rem_budget * 2]
+                cand_flat = cand_flat[take]
+                flat_vals = flat_vals[take]
+            order = cand_flat[np.argsort(flat_vals)]
+            pass_acc = 0
+            for flat in order.tolist():
+                if tried >= max_polish_swaps:
+                    break
+                p_idx, rem_km = divmod(flat, kk)
+                k1, m1 = divmod(rem_km, k_opt)
+                i, j = pairs[p_idx]
+                k0 = a_list[i]
+                m0 = a_list[j]
+                if k0 == k1 or m0 == m1 or not _fits_2(i, k0, k1, j, m0, m1):
+                    continue
+                tried += 1
+                dl_lin = (
+                    (float(d_free[i, k1]) - float(d_free[i, k0]))
+                    + (float(d_free[j, m1]) - float(d_free[j, m0]))
+                    + (float(h12_row[i, k1]) - float(h12_row[i, k0]))
+                    + (float(h12_row[j, m1]) - float(h12_row[j, m0]))
+                )
+                mat_ij = edge_map.get((i, j))
+                if mat_ij is not None:
+                    dl_lin += (
+                        float(mat_ij[k1, m1])
+                        - float(mat_ij[k1, m0])
+                        - float(mat_ij[k0, m1])
+                        + float(mat_ij[k0, m0])
+                    )
+                dl_coup = 0.0
+                if c_tail_nz:
+                    li = int(layer_free[i])
+                    lj = int(layer_free[j])
+                    dd_i = float(cd_free[i, k1]) - float(cd_free[i, k0])
+                    dd_j = float(cd_free[j, m1]) - float(cd_free[j, m0])
+                    if (dd_i != 0.0 and li < n_layers - 1) or (dd_j != 0.0 and lj < n_layers - 1):
+                        d_layer[li] += dd_i
+                        d_layer[lj] += dd_j
+                        new_coup = _couple_loss_from_layer(d_layer)
+                        d_layer[li] -= dd_i
+                        d_layer[lj] -= dd_j
+                        dl_coup = new_coup - cur_couple
+                delta_l = dl_lin + dl_coup
+                if delta_l < -1e-15:
+                    a[i] = k1
+                    a[j] = m1
+                    chk_t, chk_ti = _rco_compute_totals(a, c_free, c_free_int)
+                    if not _rco_is_feasible(chk_t, chk_ti, rem_b, rem_b_int):
+                        a[i] = k0
+                        a[j] = m0
+                        continue
+                    _apply_unit(i, k0, k1)
+                    _apply_unit(j, m0, m1)
+                    a_list[i] = k1
+                    a_list[j] = m1
+                    totals, totals_int = chk_t, chk_ti
+                    cur_couple += dl_coup
+                    cur_loss += delta_l
+                    accepted += 1
+                    pass_acc += 1
+            if pass_acc == 0:
+                break
+
+    # Final exact recomputation to guard against incremental float64 drift.
+    final_t, final_ti = _rco_compute_totals(a, c_free, c_free_int)
+    if not _rco_is_feasible(final_t, final_ti, rem_b, rem_b_int):
+        a = np.array(a_start, dtype=np.int64, copy=True)
+        return a, _exact_loss(a), tried, 0
+    return a, _exact_loss(a), tried, accepted
+
+
+def _solve_rco_core(
+    distortions: np.ndarray,
+    costs: np.ndarray,
+    budgets: Sequence[float] | np.ndarray,
+    *,
+    is_moe: bool = True,
+    unit_layers: Sequence[int] | None = None,
+    unit_blocks: Sequence[int] | None = None,
+    moe_coupling: np.ndarray | None = None,
+    eta: float = 0.0,
+    concavity_f: float = 0.55,
+    h12_edges: Sequence[tuple[int, int, np.ndarray]] | None = None,
+    pinned_choices: Mapping[int, int] | None = None,
+    baseline_assignment: Sequence[int] | np.ndarray | None = None,
+    max_iters: int = DEFAULT_RCO_MAX_ITERS,
+    lr: float = DEFAULT_RCO_LR,
+    betas: tuple[float, float] = DEFAULT_RCO_BETAS,
+    eps: float = DEFAULT_RCO_EPS,
+    viol_tol: float = DEFAULT_RCO_VIOL_TOL,
+    newton_iters: int = DEFAULT_RCO_NEWTON_ITERS,
+    max_polish_swaps: int = DEFAULT_RCO_MAX_POLISH_SWAPS,
+    strict_interior: bool = True,
+    general_anchor_weight: float | None = None,
+    seed: int = 0,
+    couple_distortions: np.ndarray | None = None,
+    allowed_mask_full: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Internal core for ``solve_rco_multibudget_allocation`` and the Rushton hook."""
+    t0 = time.perf_counter()
+
+    if not isinstance(is_moe, (bool, np.bool_)):
+        raise TypeError(f"is_moe must be a bool, got {type(is_moe).__name__}")
+    if not isinstance(strict_interior, (bool, np.bool_)):
+        raise TypeError(f"strict_interior must be a bool, got {type(strict_interior).__name__}")
+    is_moe_b = bool(is_moe)
+    strict_b = bool(strict_interior)
+
+    if general_anchor_weight is not None:
+        gaw = _require_finite_float(
+            general_anchor_weight, name="general_anchor_weight", min_val=0.0, max_val=1.0
+        )
+        if gaw < DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT - 1e-12:
+            raise ValueError(
+                f"general_anchor_weight={gaw:.4f} violates anti-lobotomy floor "
+                f"DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT={DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT:.2f}."
+            )
+
+    d_f64 = _require_real_f64_array(distortions, name="distortions")
+    if d_f64.ndim != 2 or d_f64.shape[0] < 1 or d_f64.shape[1] < 1:
+        raise ValueError(f"distortions must be non-empty 2D (N, K), got shape {d_f64.shape}")
+    d_f64 = np.ascontiguousarray(d_f64, dtype=np.float64)
+    n_units, n_opts = int(d_f64.shape[0]), int(d_f64.shape[1])
+
+    if couple_distortions is None:
+        cd_f64 = d_f64
+    else:
+        cd_f64 = np.ascontiguousarray(
+            _require_real_f64_array(couple_distortions, name="couple_distortions"),
+            dtype=np.float64,
+        )
+        if cd_f64.shape != (n_units, n_opts):
+            raise ValueError(f"couple_distortions shape {cd_f64.shape} must match {(n_units, n_opts)}")
+
+    c_f64, b_f64, costs_int_rows, budgets_int_floor, costs_is_int_dtype = (
+        _rco_parse_costs_and_budgets(costs, budgets, n_units, n_opts)
+    )
+    q = int(c_f64.shape[0])
+
+    if (not is_moe_b) and q >= 2:
+        raise ValueError(
+            f"Multi-budget allocation (q={q} >= 2) is strictly MoE-only; dense models have "
+            "collinear latency/UMA costs and must use q=1 (Dead-End #124, fs-pof0)."
+        )
+
+    eta_f = _require_finite_float(eta, name="eta", min_val=0.0)
+    f_val = _require_finite_float(
+        concavity_f, name="concavity_f", min_val=0.0, min_exclusive=True, max_val=1.0
+    )
+    max_it = _require_nonneg_int(max_iters, name="max_iters")
+    lr_f = _require_finite_float(lr, name="lr", min_val=0.0, min_exclusive=True)
+    betas_seq = _require_sequence_not_bytes(betas, name="betas")
+    if len(betas_seq) != 2:
+        raise ValueError(f"betas must be a 2-tuple (beta1, beta2), got length {len(betas_seq)}")
+    beta1 = _require_finite_float(betas_seq[0], name="betas[0]", min_val=0.0, max_val=1.0, max_exclusive=True)
+    beta2 = _require_finite_float(betas_seq[1], name="betas[1]", min_val=0.0, max_val=1.0, max_exclusive=True)
+    eps_f = _require_finite_float(eps, name="eps", min_val=0.0, min_exclusive=True)
+    vtol_f = _require_finite_float(viol_tol, name="viol_tol", min_val=0.0, min_exclusive=True)
+    n_newton = _require_pos_int(newton_iters, name="newton_iters")
+    max_swaps = _require_nonneg_int(max_polish_swaps, name="max_polish_swaps")
+    seed_i = _rco_require_int(seed, name="seed")
+
+    layers, coupling, n_layers, has_explicit_layers = _rco_parse_layers_and_coupling(
+        unit_layers, moe_coupling, n_units
+    )
+    has_coupling = eta_f > 0.0 and bool(np.any(coupling[1:] > 0.0))
+
+    blocks_arr: np.ndarray | None = None
+    if unit_blocks is not None:
+        if isinstance(unit_blocks, np.ndarray):
+            if unit_blocks.dtype == np.bool_ or not np.issubdtype(unit_blocks.dtype, np.integer):
+                raise TypeError(f"unit_blocks must have integer dtype, got {unit_blocks.dtype}")
+            if unit_blocks.ndim != 1 or unit_blocks.shape[0] != n_units:
+                raise ValueError(f"unit_blocks shape {unit_blocks.shape} must match ({n_units},)")
+            blocks_arr = np.ascontiguousarray(unit_blocks, dtype=np.int64)
+        else:
+            bseq = _require_sequence_not_bytes(unit_blocks, name="unit_blocks")
+            if len(bseq) != n_units:
+                raise ValueError(f"unit_blocks length {len(bseq)} must match N={n_units}")
+            blocks_arr = np.array(
+                [_rco_require_int(v, name=f"unit_blocks[{i}]") for i, v in enumerate(bseq)],
+                dtype=np.int64,
+            )
+
+    edge_map_full = _rco_parse_h12_edges(h12_edges, n_units, n_opts)
+    pinned = _rco_parse_pinned(pinned_choices, n_units, n_opts)
+
+    if allowed_mask_full is not None:
+        mask_work = np.array(allowed_mask_full, dtype=bool, copy=True)
+        if mask_work.shape != (n_units, n_opts):
+            raise ValueError(f"allowed_mask_full shape {mask_work.shape} must match {(n_units, n_opts)}")
+    else:
+        mask_work = np.ones((n_units, n_opts), dtype=bool)
+    for u, k in pinned.items():
+        if not bool(mask_work[u, k]):
+            raise ValueError(f"pinned_choices[{u}]={k} is disallowed")
+        mask_work[u, :] = False
+        mask_work[u, k] = True
+    if n_opts == 1:
+        for u in range(n_units):
+            pinned[u] = 0
+
+    base_arr: np.ndarray | None = None
+    if baseline_assignment is not None:
+        if isinstance(baseline_assignment, np.ndarray):
+            if baseline_assignment.dtype == np.bool_ or not np.issubdtype(
+                baseline_assignment.dtype, np.integer
+            ):
+                raise TypeError(
+                    f"baseline_assignment must have integer dtype, got {baseline_assignment.dtype}"
+                )
+            if baseline_assignment.ndim != 1 or baseline_assignment.shape[0] != n_units:
+                raise ValueError(
+                    f"baseline_assignment shape {baseline_assignment.shape} must match ({n_units},)"
+                )
+            base_arr = np.ascontiguousarray(baseline_assignment, dtype=np.int64)
+        else:
+            bseq = _require_sequence_not_bytes(baseline_assignment, name="baseline_assignment")
+            if len(bseq) != n_units:
+                raise ValueError(f"baseline_assignment length {len(bseq)} must match N={n_units}")
+            base_arr = np.array(
+                [_require_nonneg_int(v, name=f"baseline_assignment[{i}]") for i, v in enumerate(bseq)],
+                dtype=np.int64,
+            )
+        if bool(np.any((base_arr < 0) | (base_arr >= n_opts))):
+            raise ValueError(f"baseline_assignment entries must lie in [0, {n_opts})")
+        for u, k in pinned.items():
+            if int(base_arr[u]) != k:
+                raise ValueError(
+                    f"baseline_assignment[{u}]={int(base_arr[u])} conflicts with pinned_choices[{u}]={k}"
+                )
+
+    def _full_totals_and_report(
+        a_full: np.ndarray,
+    ) -> tuple[list[float], list[float], float, dict[str, dict[str, bool]] | None]:
+        t_list: list[float] = []
+        s_list: list[float] = []
+        max_ov = 0.0
+        a_l = a_full.tolist()
+        row0_int_total: int | None = None
+        for r in range(q):
+            ir = costs_int_rows[r]
+            bi = budgets_int_floor[r]
+            if ir is not None and bi is not None:
+                ti = sum(ir[i][a_l[i]] for i in range(n_units))
+                if r == 0:
+                    row0_int_total = ti
+                tf = float(ti)
+                ov = 0.0 if ti <= bi else max(0.0, tf - float(b_f64[r]))
+                if ti > bi and ov == 0.0:
+                    ov = float(ti - bi)
+                sl = (
+                    float(bi - ti)
+                    if float(b_f64[r]) == float(bi) and abs(float(b_f64[r])) <= _RCO_EXACT_F64_INT_LIMIT
+                    else max(0.0, float(b_f64[r]) - tf) if ti <= bi else float(bi - ti)
+                )
+            else:
+                tf = float(np.sum(c_f64[r, np.arange(n_units), a_full]))
+                diff = tf - float(b_f64[r])
+                ov = max(0.0, diff)
+                sl = -diff if diff <= 0.0 else -ov
+            t_list.append(tf)
+            s_list.append(sl)
+            if ov > max_ov:
+                max_ov = ov
+        bfits: dict[str, dict[str, bool]] | None = None
+        if row0_int_total is not None and row0_int_total >= 0:
+            if costs_is_int_dtype or float(np.max(c_f64[0])) >= 1024.0:
+                if bool(np.all(c_f64[0] >= 0.0)):
+                    bfits = _compute_bucket_fits(row0_int_total)
+        return t_list, s_list, max_ov, bfits
+
+    # Iteratively freeze single-option units and check feasibility.
+    # For strict_interior=False, B_r == c_min forces minimum-cost options on r; B_r >= c_max drops r.
+    active_rows = list(range(q))
+    while True:
+        changed = False
+        for u in range(n_units):
+            if u in pinned:
+                continue
+            opts_u = np.flatnonzero(mask_work[u])
+            if opts_u.size == 0:
+                raise ValueError(f"infeasible budget: unit {u} has no allowed options remaining")
+            if opts_u.size == 1:
+                pinned[u] = int(opts_u[0])
+                changed = True
+        free_idx = [u for u in range(n_units) if u not in pinned]
+        nf = len(free_idx)
+
+        pin_totals = np.zeros((q,), dtype=np.float64)
+        pin_totals_int: list[int | None] = [None] * q
+        for r in range(q):
+            ir = costs_int_rows[r]
+            if ir is not None:
+                pt_i = sum(ir[u][k] for u, k in pinned.items())
+                pin_totals_int[r] = pt_i
+                pin_totals[r] = float(pt_i)
+            else:
+                pin_totals[r] = sum(float(c_f64[r, u, k]) for u, k in pinned.items())
+
+        rem_b = b_f64 - pin_totals
+        rem_b_int: list[int | None] = [
+            (budgets_int_floor[r] - pin_totals_int[r])
+            if (budgets_int_floor[r] is not None and pin_totals_int[r] is not None)
+            else None
+            for r in range(q)
+        ]
+
+        if nf == 0:
+            for r in range(q):
+                ri = rem_b_int[r]
+                if ri is not None:
+                    if ri < 0:
+                        raise ValueError(f"infeasible budget on constraint {r}: pinned cost exceeds budget")
+                elif float(rem_b[r]) < 0.0:
+                    raise ValueError(f"infeasible budget on constraint {r}: pinned cost exceeds budget")
+            break
+
+        free_arr = np.array(free_idx, dtype=np.int64)
+        new_active: list[int] = []
+        for r in active_rows:
+            ir = costs_int_rows[r]
+            ri = rem_b_int[r]
+            if ir is not None and ri is not None:
+                cmin_i = 0
+                cmax_i = 0
+                for u in free_idx:
+                    vals_u = [ir[u][k] for k in range(n_opts) if bool(mask_work[u, k])]
+                    cmin_i += min(vals_u)
+                    cmax_i += max(vals_u)
+                if ri < cmin_i:
+                    raise ValueError(
+                        f"infeasible budget on constraint {r}: remaining budget {ri} < min_cost {cmin_i}"
+                    )
+                if strict_b:
+                    if ri <= cmin_i or ri >= cmax_i:
+                        raise ValueError(
+                            f"budget outside strict interior (min_cost, max_cost) on constraint {r}: "
+                            f"remaining={ri}, min_cost={cmin_i}, max_cost={cmax_i}"
+                        )
+                    new_active.append(r)
+                else:
+                    if ri == cmin_i:
+                        for u in free_idx:
+                            mv = min(ir[u][k] for k in range(n_opts) if bool(mask_work[u, k]))
+                            for k in range(n_opts):
+                                if bool(mask_work[u, k]) and ir[u][k] > mv:
+                                    mask_work[u, k] = False
+                                    changed = True
+                    elif ri < cmax_i:
+                        new_active.append(r)
+            else:
+                sub = c_f64[r, free_arr, :]
+                m_sub = mask_work[free_arr, :]
+                r_min = np.min(np.where(m_sub, sub, np.inf), axis=1)
+                r_max = np.max(np.where(m_sub, sub, -np.inf), axis=1)
+                cmin_f = float(np.sum(r_min))
+                cmax_f = float(np.sum(r_max))
+                rb_f = float(rem_b[r])
+                if rb_f < cmin_f:
+                    raise ValueError(
+                        f"infeasible budget on constraint {r}: remaining budget {rb_f} < min_cost {cmin_f}"
+                    )
+                if strict_b:
+                    if rb_f <= cmin_f or rb_f >= cmax_f:
+                        raise ValueError(
+                            f"budget outside strict interior (min_cost, max_cost) on constraint {r}: "
+                            f"remaining={rb_f}, min_cost={cmin_f}, max_cost={cmax_f}"
+                        )
+                    new_active.append(r)
+                else:
+                    if rb_f == cmin_f:
+                        for pos, u in enumerate(free_idx):
+                            mv = float(r_min[pos])
+                            for k in range(n_opts):
+                                if bool(mask_work[u, k]) and float(c_f64[r, u, k]) > mv:
+                                    mask_work[u, k] = False
+                                    changed = True
+                    elif rb_f < cmax_f:
+                        new_active.append(r)
+        active_rows = new_active
+        if not changed:
+            break
+
+    # Pre-fold pinned units into constant loss, pinned layer distortion, and linear h12 shift.
+    free_arr = np.array(free_idx, dtype=np.int64)
+    nf = len(free_idx)
+    free_pos = {u: pos for pos, u in enumerate(free_idx)}
+
+    d_const = sum(float(d_f64[u, k]) for u, k in pinned.items())
+    d_pin_layer = np.zeros((n_layers,), dtype=np.float64)
+    for u, k in pinned.items():
+        d_pin_layer[int(layers[u])] += float(cd_f64[u, k])
+
+    d_free_raw = d_f64[free_arr, :].copy() if nf > 0 else np.empty((0, n_opts), dtype=np.float64)
+    cd_free_raw = cd_f64[free_arr, :].copy() if nf > 0 else np.empty((0, n_opts), dtype=np.float64)
+    edge_map_free: dict[tuple[int, int], np.ndarray] = {}
+    for (u, v), mat in edge_map_full.items():
+        u_pin = u in pinned
+        v_pin = v in pinned
+        if u_pin and v_pin:
+            d_const += float(mat[pinned[u], pinned[v]])
+        elif u_pin:
+            d_free_raw[free_pos[v]] += mat[pinned[u], :]
+        elif v_pin:
+            d_free_raw[free_pos[u]] += mat[:, pinned[v]]
+        else:
+            pu_i, pv_i = free_pos[u], free_pos[v]
+            if pu_i < pv_i:
+                edge_map_free[(pu_i, pv_i)] = mat
+            else:
+                edge_map_free[(pv_i, pu_i)] = mat.T
+
+    # Extreme objective scaling guard (prevents overflow when distortions ~ 1e200+).
+    max_d_mag = max(
+        float(np.max(np.abs(d_free_raw))) if nf > 0 else 0.0,
+        abs(d_const),
+        max((float(np.max(np.abs(m))) for m in edge_map_free.values()), default=0.0),
+    )
+    obj_scale = max_d_mag if max_d_mag > 1e100 else 1.0
+    d_free = d_free_raw / obj_scale
+    d_const_s = d_const / obj_scale
+    cd_free = cd_free_raw / obj_scale
+    d_pin_s = d_pin_layer / obj_scale
+    coupling_s = coupling * (obj_scale ** (f_val - 1.0)) if obj_scale != 1.0 else coupling
+    eps_d_s = max(_RCO_LOSS_EPS / obj_scale, 1e-300)
+    zeros_l = np.zeros((n_layers,), dtype=np.float64)
+
+    if edge_map_free:
+        ekeys = sorted(edge_map_free)
+        edge_u = np.array([k[0] for k in ekeys], dtype=np.int64)
+        edge_v = np.array([k[1] for k in ekeys], dtype=np.int64)
+        k_offs = np.arange(n_opts, dtype=np.int64)[None, :]
+        edge_u_flat = np.ascontiguousarray((edge_u[:, None] * n_opts + k_offs).ravel())
+        edge_v_flat = np.ascontiguousarray((edge_v[:, None] * n_opts + k_offs).ravel())
+        edge_m = np.ascontiguousarray(
+            np.stack([edge_map_free[k] / obj_scale for k in ekeys], axis=0), dtype=np.float64
+        )
+        edge_mt = np.ascontiguousarray(np.swapaxes(edge_m, 1, 2), dtype=np.float64)
+        edge_map_s = {k: edge_map_free[k] / obj_scale for k in ekeys}
+    else:
+        edge_u = np.empty((0,), dtype=np.int64)
+        edge_v = np.empty((0,), dtype=np.int64)
+        edge_u_flat = None
+        edge_v_flat = None
+        edge_m = np.empty((0, n_opts, n_opts), dtype=np.float64)
+        edge_mt = np.empty((0, n_opts, n_opts), dtype=np.float64)
+        edge_map_s = {}
+
+    layer_free = layers[free_arr] if nf > 0 else np.empty((0,), dtype=np.int64)
+
+    def _eval_full_discrete_loss(a_full: np.ndarray) -> float:
+        p_oh = np.zeros((nf, n_opts), dtype=np.float64)
+        if nf > 0:
+            p_oh[np.arange(nf), a_full[free_arr]] = 1.0
+        val, _ = _rco_eval_coupled_loss_and_grad(
+            p_oh,
+            d_free,
+            cd_free,
+            d_const_s,
+            layer_free=layer_free,
+            d_pin_layer=d_pin_s,
+            coupling=coupling_s,
+            zeros_l=zeros_l,
+            eta=eta_f,
+            concavity_f=f_val,
+            eps_d=eps_d_s,
+            has_coupling=has_coupling,
+            edge_u=edge_u,
+            edge_v=edge_v,
+            edge_m=edge_m,
+            edge_mt=edge_mt,
+            need_grad=False,
+        )
+        return val * obj_scale
+
+    def _build_full_a(a_free_vec: np.ndarray) -> np.ndarray:
+        out = np.zeros((n_units,), dtype=np.int64)
+        for u, k in pinned.items():
+            out[u] = k
+        if nf > 0:
+            out[free_arr] = a_free_vec
+        return out
+
+    # Trivial all-pinned fast exit.
+    if nf == 0:
+        final_a = _build_full_a(np.empty((0,), dtype=np.int64))
+        p_full = np.zeros((n_units, n_opts), dtype=np.float64)
+        p_full[np.arange(n_units), final_a] = 1.0
+        loss_val = _eval_full_discrete_loss(final_a)
+        t_list, s_list, max_ov, bfits = _full_totals_and_report(final_a)
+        return {
+            "assignment": final_a.tolist(),
+            "continuous_probs": p_full,
+            "loss_discrete": float(loss_val),
+            "loss_continuous": float(loss_val),
+            "loss_baseline": float(loss_val),
+            "used_fallback": False,
+            "constraint_totals": t_list,
+            "constraint_slack": s_list,
+            "max_continuous_viol": 0.0,
+            "max_discrete_overshoot": float(max_ov),
+            "iters_run": 0,
+            "polish_swaps_tried": 0,
+            "polish_swaps_accepted": 0,
+            "wall_ms": float((time.perf_counter() - t0) * 1000.0),
+            "q": q,
+            "is_moe": is_moe_b,
+            "bucket_fits": bfits,
+        }
+
+    mask_free = mask_work[free_arr, :]
+    allowed_free: np.ndarray | None = None if bool(np.all(mask_free)) else np.ascontiguousarray(mask_free)
+    c_free = np.ascontiguousarray(c_f64[:, free_arr, :], dtype=np.float64)
+    c_free_int: list[list[list[int]] | None] = [
+        ([costs_int_rows[r][u] for u in free_idx] if costs_int_rows[r] is not None else None)
+        for r in range(q)
+    ]
+    c_norm, b_norm, spans = _rco_normalize_costs(c_free, rem_b, allowed_free)
+    c_norm_flat = c_norm.reshape(q, nf * n_opts)
+
+    # Uniform interior reference for collinearity check and entropic initialization.
+    p_unif = (
+        mask_free.astype(np.float64) / np.sum(mask_free, axis=1, keepdims=True)
+        if allowed_free is not None
+        else np.full((nf, n_opts), 1.0 / float(n_opts), dtype=np.float64)
+    )
+    if len(active_rows) >= 1:
+        g0, _, _ = _rco_gram_factors(p_unif, c_norm[active_rows])
+        eigs0 = np.linalg.eigvalsh(g0)
+        e_max = float(eigs0[-1])
+        e_min = float(eigs0[0])
+        if e_max <= 0.0 or e_min <= 0.0 or (e_max / e_min) > 1e14:
+            if strict_b:
+                raise ValueError(
+                    "Rank-deficient or collinear constraint rows detected (cond(G) > 1e14)."
+                )
+            # Prune redundant rows under strict_interior=False (keeping tighter independent ones).
+            # Sort by b_norm ascending so tighter constraints take precedence.
+            cand_rows = sorted(active_rows, key=lambda r: float(b_norm[r]))
+            kept: list[int] = []
+            for r in cand_rows:
+                trial = kept + [r]
+                gt, _, _ = _rco_gram_factors(p_unif, c_norm[trial])
+                et = np.linalg.eigvalsh(gt)
+                if float(et[-1]) > 0.0 and float(et[0]) > 0.0 and (float(et[-1]) / float(et[0])) <= 1e14:
+                    kept.append(r)
+            active_rows = kept
+
+    # Strictly interior initialization p^(0) via damped q x q entropic Newton.
+    log_p_unif = np.where(mask_free, 0.0, -np.inf) if allowed_free is not None else np.zeros((nf, n_opts))
+    init_newton_cap = max(n_newton * 5, 100)
+    nu_hint = np.zeros((q,), dtype=np.float64)
+    if active_rows:
+        act_idx = list(active_rows)
+        c_act = np.ascontiguousarray(c_norm[act_idx])
+        c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
+        b_act = b_norm[act_idx]
+        ok_init, p, log_p, lam_init, init_viol = _rco_entropic_retract(
+            log_p_unif,
+            c_act,
+            c_act_flat,
+            b_act,
+            allowed_free,
+            max_newton=init_newton_cap,
+            viol_tol=vtol_f,
+            inequality=False,
+        )
+        if not ok_init:
+            if strict_b:
+                raise ValueError(
+                    f"infeasible or non-interior joint budget intersection "
+                    f"(entropic Newton max_viol={init_viol:.3e} > viol_tol={vtol_f:.3e})."
+                )
+            ok_ineq, p_iq, lp_iq, lam_iq, viol_iq = _rco_entropic_retract(
+                log_p_unif,
+                c_act,
+                c_act_flat,
+                b_act,
+                allowed_free,
+                max_newton=init_newton_cap,
+                viol_tol=vtol_f,
+                inequality=True,
+            )
+            if not ok_ineq:
+                raise ValueError(
+                    f"infeasible joint budget intersection "
+                    f"(inequality Newton max_viol={viol_iq:.3e} > viol_tol={vtol_f:.3e})."
+                )
+            res_iq = (c_act_flat @ p_iq.reshape(-1)) - b_act
+            p, log_p = p_iq, lp_iq
+            for loc_r, glob_r in enumerate(act_idx):
+                nu_hint[glob_r] = float(lam_iq[loc_r])
+            act_idx = [
+                glob_r
+                for loc_r, glob_r in enumerate(act_idx)
+                if float(lam_iq[loc_r]) > 0.0 or float(res_iq[loc_r]) >= -vtol_f
+            ]
+            c_act = np.ascontiguousarray(c_norm[act_idx]) if act_idx else np.empty((0, nf, n_opts))
+            c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
+            b_act = b_norm[act_idx]
+        else:
+            for loc_r, glob_r in enumerate(act_idx):
+                nu_hint[glob_r] = float(lam_init[loc_r])
+        if not strict_b:
+            # Verify pruned/inactive constraints (e.g. anti-correlated collinear rows) are also satisfied.
+            pf0 = p.reshape(-1)
+            for r in range(q):
+                if r not in act_idx and spans[r] > 0.0 and float(c_norm_flat[r] @ pf0) > float(b_norm[r]) + vtol_f:
+                    ok_all, p_all, lp_all, lam_all, v_all = _rco_entropic_retract(
+                        log_p_unif,
+                        c_norm,
+                        c_norm_flat,
+                        b_norm,
+                        allowed_free,
+                        max_newton=init_newton_cap,
+                        viol_tol=vtol_f,
+                        inequality=True,
+                    )
+                    if not ok_all:
+                        raise ValueError(
+                            f"infeasible joint budget intersection across collinear/all constraints "
+                            f"(max_viol={v_all:.3e} > viol_tol={vtol_f:.3e})."
+                        )
+                    p, log_p = p_all, lp_all
+                    res_all = (c_norm_flat @ p.reshape(-1)) - b_norm
+                    nu_hint = lam_all.copy()
+                    act_idx = [
+                        rr for rr in range(q) if spans[rr] > 0.0 and (float(lam_all[rr]) > 0.0 or float(res_all[rr]) >= -vtol_f)
+                    ]
+                    c_act = np.ascontiguousarray(c_norm[act_idx]) if act_idx else np.empty((0, nf, n_opts))
+                    c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
+                    b_act = b_norm[act_idx]
+                    break
+    else:
+        act_idx = []
+        c_act = np.empty((0, nf, n_opts), dtype=np.float64)
+        c_act_flat = np.empty((0, nf * n_opts), dtype=np.float64)
+        b_act = np.empty((0,), dtype=np.float64)
+        p, log_p, _ = _rco_log_softmax_masked(log_p_unif, allowed_free)
+
+    def _cont_viol(p_mat: np.ndarray) -> float:
+        if not active_rows and strict_b:
+            return 0.0
+        pf = p_mat.reshape(-1)
+        if strict_b:
+            res_all = (c_norm_flat @ pf) - b_norm
+            return float(np.max(np.abs(res_all))) if res_all.size > 0 else 0.0
+        mv = 0.0
+        act_set = set(act_idx)
+        for r in range(q):
+            if spans[r] <= 0.0:
+                continue
+            diff = float(c_norm_flat[r] @ pf) - float(b_norm[r])
+            mv = max(mv, abs(diff) if r in act_set else max(0.0, diff))
+        return mv
+
+    # Riemannian Adam loop in Fisher-Rao natural tangent coordinates with exact retraction & transport.
+    loss_cur, g_cur = _rco_eval_coupled_loss_and_grad(
+        p,
+        d_free,
+        cd_free,
+        d_const_s,
+        layer_free=layer_free,
+        d_pin_layer=d_pin_s,
+        coupling=coupling_s,
+        zeros_l=zeros_l,
+        eta=eta_f,
+        concavity_f=f_val,
+        eps_d=eps_d_s,
+        has_coupling=has_coupling,
+        edge_u=edge_u,
+        edge_v=edge_v,
+        edge_m=edge_m,
+        edge_mt=edge_mt,
+        need_grad=True,
+    )
+    assert g_cur is not None
+    g_scale = float(np.max(np.abs(g_cur))) if g_cur.size > 0 else 0.0
+    loss_scale = max(g_scale, 1e-300)
+
+    best_p = p.copy()
+    best_loss = loss_cur
+    best_viol = _cont_viol(p)
+    iters_run = 0
+
+    if max_it > 0 and g_scale > 0.0:
+        m_buf = np.zeros((nf, n_opts), dtype=np.float64)
+        v_buf = np.zeros((nf, n_opts), dtype=np.float64)
+        ct_work = np.empty_like(c_act) if act_idx else None
+        w_work = np.empty_like(c_act) if act_idx else None
+        gram, ct_flat, w_ct = (
+            _rco_gram_factors(p, c_act, ct_buf=ct_work, w_buf=w_work)
+            if act_idx
+            else (
+                np.empty((0, 0), dtype=np.float64),
+                np.empty((0, nf * n_opts), dtype=np.float64),
+                np.empty((0, nf * n_opts), dtype=np.float64),
+            )
+        )
+        inactive_check = [r for r in range(q) if r not in act_idx and spans[r] > 0.0]
+        c_act_emax = (
+            max(abs(float(c_act_flat.max())), abs(float(c_act_flat.min())), 1e-30)
+            if act_idx
+            else 1.0
+        )
+        b1_pow = 1.0
+        b2_pow = 1.0
+        one_m_b1 = 1.0 - beta1
+        one_m_b2 = 1.0 - beta2
+        prev_argmax = np.argmax(p, axis=1)
+        stable_argmax = 0
+        loss_hist: list[float] = [best_loss]
+
+        for it in range(1, max_it + 1):
+            # Scale gradient safely so g_tan**2 never overflows float64 or gets masked by eps.
+            cur_g_max = max(abs(float(g_cur.max())), abs(float(g_cur.min())))
+            if cur_g_max > 1e140 * loss_scale:
+                ratio_s = loss_scale / cur_g_max
+                m_buf *= ratio_s
+                v_buf *= ratio_s * ratio_s
+                loss_scale = cur_g_max
+            if strict_b:
+                g_tan = _rco_project_tangent(
+                    g_cur * (1.0 / loss_scale), p, gram, ct_flat, w_ct, allowed_free
+                )
+            else:
+                g_s = g_cur * (1.0 / loss_scale)
+                if allowed_free is not None:
+                    g_s = np.where(allowed_free, g_s, 0.0)
+                g_tan = g_s - (p * g_s).sum(1, keepdims=True)
+                if allowed_free is not None:
+                    g_tan = np.where(allowed_free, g_tan, 0.0)
+            if max(abs(float(g_tan.max())), abs(float(g_tan.min()))) <= 1e-13:
+                break
+
+            m_buf *= beta1
+            m_buf += one_m_b1 * g_tan
+            v_buf *= beta2
+            v_buf += one_m_b2 * (g_tan * g_tan)
+            b1_pow *= beta1
+            b2_pow *= beta2
+            sqrt_bc2 = math.sqrt(1.0 - b2_pow)
+            adam_lr = (-lr_f) * sqrt_bc2 / (1.0 - b1_pow)
+            step_raw = (adam_lr * m_buf) / (np.sqrt(v_buf) + eps_f * sqrt_bc2)
+            # Under strict_interior=True stay on the exact equality tangent space; under
+            # strict_interior=False allow inward movement so slack constraints leave the active set
+            # during inequality (lam >= 0) retraction.
+            if strict_b:
+                step = _rco_project_tangent(step_raw, p, gram, ct_flat, w_ct, allowed_free)
+            else:
+                step = np.where(allowed_free, step_raw, 0.0) if allowed_free is not None else step_raw
+            step_max = max(abs(float(step.max())), abs(float(step.min())))
+            if step_max <= 1e-14:
+                break
+            if step_max > 10.0:
+                step *= 10.0 / step_max
+
+            step_scale = 1.0
+            moved = False
+            p_new = p
+            lp_new = log_p
+            cv_new = best_viol
+            for _bt in range(10):
+                lp_base = log_p + step_scale * step
+                if strict_b:
+                    ok_r, p_c, lp_c, _, cv_c = _rco_entropic_retract(
+                        lp_base,
+                        c_act,
+                        c_act_flat,
+                        b_act,
+                        allowed_free,
+                        max_newton=n_newton,
+                        viol_tol=vtol_f,
+                        inequality=False,
+                        c_entry_max=c_act_emax,
+                        init_gram=gram if (_bt == 0 and act_idx) else None,
+                        ct_buf=ct_work,
+                        w_buf=w_work,
+                    )
+                else:
+                    # Inequality retraction over active constraints enforces KKT complementary
+                    # slackness (lam_r >= 0), releasing any constraint the objective moves strictly
+                    # inside its budget without pinning p to an equality boundary.
+                    ok_r, p_c, lp_c, lam_c, cv_c = _rco_entropic_retract(
+                        lp_base,
+                        c_act,
+                        c_act_flat,
+                        b_act,
+                        allowed_free,
+                        max_newton=n_newton,
+                        viol_tol=vtol_f,
+                        inequality=True,
+                        c_entry_max=c_act_emax,
+                    )
+                    if ok_r and act_idx:
+                        res_a = (c_act_flat @ p_c.ravel()) - b_act
+                        if bool(np.any((lam_c <= 0.0) & (res_a < -vtol_f))):
+                            act_idx = [
+                                gr
+                                for lr_i, gr in enumerate(act_idx)
+                                if float(lam_c[lr_i]) > 0.0 or float(res_a[lr_i]) >= -vtol_f
+                            ]
+                            c_act = (
+                                np.ascontiguousarray(c_norm[act_idx])
+                                if act_idx
+                                else np.empty((0, nf, n_opts), dtype=np.float64)
+                            )
+                            c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
+                            b_act = b_norm[act_idx]
+                            c_act_emax = (
+                                max(abs(float(c_act_flat.max())), abs(float(c_act_flat.min())), 1e-30)
+                                if act_idx
+                                else 1.0
+                            )
+                            inactive_check = [
+                                r for r in range(q) if r not in act_idx and spans[r] > 0.0
+                            ]
+                if ok_r and (not strict_b) and inactive_check:
+                    pf_c = p_c.ravel()
+                    violated_inact = [
+                        r for r in inactive_check if float(c_norm_flat[r] @ pf_c) > float(b_norm[r]) + vtol_f
+                    ]
+                    if violated_inact:
+                        trial_act = sorted(set(act_idx) | set(violated_inact))
+                        c_ta = np.ascontiguousarray(c_norm[trial_act])
+                        c_taf = c_ta.reshape(len(trial_act), nf * n_opts)
+                        ok_ta, p_ta, lp_ta, lam_ta, cv_ta = _rco_entropic_retract(
+                            lp_base,
+                            c_ta,
+                            c_taf,
+                            b_norm[trial_act],
+                            allowed_free,
+                            max_newton=n_newton,
+                            viol_tol=vtol_f,
+                            inequality=True,
+                        )
+                        if ok_ta:
+                            res_ta = (c_taf @ p_ta.ravel()) - b_norm[trial_act]
+                            act_idx = [
+                                gr
+                                for lr_i, gr in enumerate(trial_act)
+                                if float(lam_ta[lr_i]) > 0.0 or float(res_ta[lr_i]) >= -vtol_f
+                            ]
+                            c_act = (
+                                np.ascontiguousarray(c_norm[act_idx])
+                                if act_idx
+                                else np.empty((0, nf, n_opts), dtype=np.float64)
+                            )
+                            c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
+                            b_act = b_norm[act_idx]
+                            c_act_emax = (
+                                max(abs(float(c_act_flat.max())), abs(float(c_act_flat.min())), 1e-30)
+                                if act_idx
+                                else 1.0
+                            )
+                            inactive_check = [
+                                r for r in range(q) if r not in act_idx and spans[r] > 0.0
+                            ]
+                            p_c, lp_c, cv_c = p_ta, lp_ta, cv_ta
+                        else:
+                            ok_r = False
+                if ok_r:
+                    p_new, lp_new, cv_new = p_c, lp_c, cv_c
+                    moved = True
+                    break
+                step_scale *= 0.5
+
+            if not moved:
+                break
+            iters_run = it
+            p, log_p = p_new, lp_new
+
+            if act_idx and (ct_work is None or ct_work.shape != c_act.shape):
+                ct_work = np.empty_like(c_act)
+                w_work = np.empty_like(c_act)
+            gram, ct_flat, w_ct = (
+                _rco_gram_factors(p, c_act, ct_buf=ct_work, w_buf=w_work)
+                if act_idx
+                else (
+                    np.empty((0, 0), dtype=np.float64),
+                    np.empty((0, nf * n_opts), dtype=np.float64),
+                    np.empty((0, nf * n_opts), dtype=np.float64),
+                )
+            )
+            # Exact momentum vector transport onto T_{p_new} M (simplex-only when strict_interior=False).
+            if strict_b:
+                m_buf = _rco_project_tangent(m_buf, p, gram, ct_flat, w_ct, allowed_free)
+            else:
+                if allowed_free is not None:
+                    m_buf = np.where(allowed_free, m_buf, 0.0)
+                m_buf -= (p * m_buf).sum(1, keepdims=True)
+
+            loss_cur, g_next = _rco_eval_coupled_loss_and_grad(
+                p,
+                d_free,
+                cd_free,
+                d_const_s,
+                layer_free=layer_free,
+                d_pin_layer=d_pin_s,
+                coupling=coupling_s,
+                zeros_l=zeros_l,
+                eta=eta_f,
+                concavity_f=f_val,
+                eps_d=eps_d_s,
+                has_coupling=has_coupling,
+                edge_u=edge_u,
+                edge_v=edge_v,
+                edge_m=edge_m,
+                edge_mt=edge_mt,
+                need_grad=True,
+                edge_u_flat=edge_u_flat,
+                edge_v_flat=edge_v_flat,
+            )
+            assert g_next is not None
+            g_cur = g_next
+            cv = cv_new if strict_b else _cont_viol(p)
+            if cv <= vtol_f and loss_cur < best_loss:
+                best_loss = loss_cur
+                best_p = p.copy()
+                best_viol = cv
+            loss_hist.append(best_loss)
+            # Early-stop only on larger instances once continuous loss plateaus and at most the
+            # q extreme-point boundary units change argmax (keep full max_iters for small nf <= 32).
+            if nf > 32 and it >= 60 and (it & 3) == 0:
+                cur_argmax = np.argmax(p, axis=1)
+                n_flip = int((cur_argmax != prev_argmax).sum())
+                prev_argmax = cur_argmax
+                if n_flip <= max(q, nf // 64):
+                    stable_argmax += 1
+                    ref_l = loss_hist[-11]
+                    rel_imp = (ref_l - best_loss) / max(abs(ref_l), 1e-12)
+                    if stable_argmax >= 1 and rel_imp < 2e-3:
+                        break
+                else:
+                    stable_argmax = 0
+            if (it & 7) == 0 and (1.0 - float(p.max(1).min())) <= DEFAULT_RCO_MIN_PROB:
+                break
+            if act_idx and float(gram.diagonal().max()) <= 1e-26:
+                break
+
+    # Compute linearized gradient at best_p for cost-aware discrete repair.
+    _, g_best = _rco_eval_coupled_loss_and_grad(
+        best_p,
+        d_free,
+        cd_free,
+        d_const_s,
+        layer_free=layer_free,
+        d_pin_layer=d_pin_s,
+        coupling=coupling_s,
+        zeros_l=zeros_l,
+        eta=eta_f,
+        concavity_f=f_val,
+        eps_d=eps_d_s,
+        has_coupling=has_coupling,
+        edge_u=edge_u,
+        edge_v=edge_v,
+        edge_m=edge_m,
+        edge_mt=edge_mt,
+        need_grad=True,
+    )
+    assert g_best is not None
+
+    # Build discrete candidates: argmax(p*), cost-biased rounding, and baseline (if provided).
+    p_masked = np.where(allowed_free, best_p, -1.0) if allowed_free is not None else best_p
+    a_argmax = np.argmax(p_masked, axis=1).astype(np.int64)
+    avg_cn = np.mean(c_norm, axis=0)
+    p_row_max = np.max(p_masked, axis=1, keepdims=True)
+    near_top = (p_masked >= 0.25 * p_row_max) & (p_masked > 0.0)
+    if allowed_free is not None:
+        near_top &= allowed_free
+    a_cost_biased = np.argmin(np.where(near_top, avg_cn, np.inf), axis=1).astype(np.int64)
+
+    candidates_raw: list[np.ndarray] = [a_argmax, a_cost_biased]
+    if q >= 2:
+        w_nu = np.maximum(nu_hint, 1e-3)
+        nu_cn = np.tensordot(w_nu / float(np.sum(w_nu)), c_norm, axes=(0, 0))
+        candidates_raw.append(
+            np.argmin(np.where(near_top, nu_cn, np.inf), axis=1).astype(np.int64)
+        )
+
+    best_disc_a: np.ndarray | None = None
+    best_disc_loss = float("inf")
+    seen_cands: set[bytes] = set()
+
+    def _consider_feasible(cand_a: np.ndarray) -> None:
+        nonlocal best_disc_a, best_disc_loss
+        key = cand_a.tobytes()
+        if key in seen_cands:
+            return
+        seen_cands.add(key)
+        p_oh = np.zeros((nf, n_opts), dtype=np.float64)
+        p_oh[np.arange(nf), cand_a] = 1.0
+        lv, _ = _rco_eval_coupled_loss_and_grad(
+            p_oh,
+            d_free,
+            cd_free,
+            d_const_s,
+            layer_free=layer_free,
+            d_pin_layer=d_pin_s,
+            coupling=coupling_s,
+            zeros_l=zeros_l,
+            eta=eta_f,
+            concavity_f=f_val,
+            eps_d=eps_d_s,
+            has_coupling=has_coupling,
+            edge_u=edge_u,
+            edge_v=edge_v,
+            edge_m=edge_m,
+            edge_mt=edge_mt,
+            need_grad=False,
+        )
+        if lv < best_disc_loss:
+            best_disc_loss = lv
+            best_disc_a = cand_a
+
+    # Fast O(q) incremental feasibility check over the <= 2^4 exact extreme-point roundings of
+    # the most fractional units (never invokes repair on infeasible masks).
+    if n_opts >= 2 and nf >= 1:
+        frac_gap = 1.0 - p_row_max[:, 0]
+        frac_ids = np.flatnonzero(frac_gap > 1e-3)
+        if frac_ids.size > 0:
+            if frac_ids.size > 4:
+                frac_ids = frac_ids[np.argsort(frac_gap[frac_ids])[::-1][:4]]
+            fr_list = frac_ids.tolist()
+            base_k = [int(a_argmax[fi]) for fi in fr_list]
+            alt_k: list[int] = []
+            for fi, ka in zip(fr_list, base_k):
+                row_ord = np.argsort(p_masked[fi])[::-1]
+                kb = ka
+                for kc in row_ord.tolist():
+                    if kc != ka and (allowed_free is None or bool(allowed_free[fi, kc])):
+                        kb = kc
+                        break
+                alt_k.append(kb)
+            am_t, am_ti = _rco_compute_totals(a_argmax, c_free, c_free_int)
+            n_fr = len(fr_list)
+            for mask_bits in range(1 << n_fr):
+                ok_m = True
+                for r in range(q):
+                    ir = c_free_int[r]
+                    bi = rem_b_int[r]
+                    if ir is not None and am_ti[r] is not None and bi is not None:
+                        tot_m = am_ti[r]
+                        for bit in range(n_fr):
+                            if (mask_bits >> bit) & 1:
+                                fi = fr_list[bit]
+                                tot_m += ir[fi][alt_k[bit]] - ir[fi][base_k[bit]]
+                        if tot_m > bi:
+                            ok_m = False
+                            break
+                    else:
+                        tot_mf = float(am_t[r])
+                        for bit in range(n_fr):
+                            if (mask_bits >> bit) & 1:
+                                fi = fr_list[bit]
+                                tot_mf += float(c_free[r, fi, alt_k[bit]]) - float(c_free[r, fi, base_k[bit]])
+                        if tot_mf > float(rem_b[r]):
+                            ok_m = False
+                            break
+                if ok_m:
+                    cand_f = a_argmax.copy()
+                    for bit in range(n_fr):
+                        if (mask_bits >> bit) & 1:
+                            cand_f[fr_list[bit]] = alt_k[bit]
+                    # Re-verify exact float totals without incremental drift.
+                    ct_f, ct_i = _rco_compute_totals(cand_f, c_free, c_free_int)
+                    if _rco_is_feasible(ct_f, ct_i, rem_b, rem_b_int):
+                        _consider_feasible(cand_f)
+
+    for cand in candidates_raw:
+        if cand.tobytes() in seen_cands:
+            continue
+        rep = _rco_repair_discrete(
+            cand,
+            c_free=c_free,
+            c_free_int=c_free_int,
+            c_norm=c_norm,
+            rem_b=rem_b,
+            rem_b_int=rem_b_int,
+            spans=spans,
+            g_linear=g_best,
+            allowed_mask=allowed_free,
+            loss_scale=loss_scale,
+        )
+        if rep is not None:
+            _consider_feasible(rep)
+
+    # Compute/validate baseline assignment for monotone fallback guarantee.
+    base_free_feasible: np.ndarray | None = None
+    loss_baseline_full = float("inf")
+    if base_arr is not None:
+        bf = base_arr[free_arr]
+        bt_f, bt_i = _rco_compute_totals(bf, c_free, c_free_int)
+        if _rco_is_feasible(bt_f, bt_i, rem_b, rem_b_int) and (
+            allowed_free is None or bool(np.all(allowed_free[np.arange(nf), bf]))
+        ):
+            base_free_feasible = bf
+            loss_baseline_full = _eval_full_discrete_loss(base_arr)
+    else:
+        int_base = _rco_fast_additive_baseline(
+            d_free=d_free,
+            c_free=c_free,
+            c_free_int=c_free_int,
+            c_norm=c_norm,
+            rem_b=rem_b,
+            rem_b_int=rem_b_int,
+            spans=spans,
+            allowed_mask=allowed_free,
+            loss_scale=loss_scale,
+            nu_hint=nu_hint,
+            seed=seed_i,
+        )
+        if int_base is not None:
+            base_free_feasible = int_base
+            loss_baseline_full = _eval_full_discrete_loss(_build_full_a(int_base))
+
+    if best_disc_a is None:
+        if base_free_feasible is not None:
+            best_disc_a = base_free_feasible.copy()
+        else:
+            # Final attempt with randomized multi-constraint repair before failing closed.
+            rng = np.random.default_rng(seed_i + 17)
+            for _ in range(max(20, min(64, 2 * nf))):
+                u_rand = rng.random((nf, 1))
+                cdf = np.cumsum(np.where(allowed_free, best_p, 0.0) if allowed_free is not None else best_p, axis=1)
+                cdf /= np.maximum(cdf[:, -1:], 1e-300)
+                samp = np.argmax(cdf >= u_rand, axis=1).astype(np.int64)
+                rep = _rco_repair_discrete(
+                    samp,
+                    c_free=c_free,
+                    c_free_int=c_free_int,
+                    c_norm=c_norm,
+                    rem_b=rem_b,
+                    rem_b_int=rem_b_int,
+                    spans=spans,
+                    g_linear=g_best,
+                    allowed_mask=allowed_free,
+                    loss_scale=loss_scale,
+                )
+                if rep is not None:
+                    best_disc_a = rep
+                    break
+        if best_disc_a is None:
+            raise ValueError(
+                "infeasible discrete budget: no discrete assignment satisfies all constraints <= budgets."
+            )
+
+    # Bounded <= max_polish_swaps 1-unit + intra-block 2-unit coupled swap polish.
+    if blocks_arr is not None:
+        pair_groups: np.ndarray | None = blocks_arr[free_arr]
+    elif has_explicit_layers:
+        pair_groups = layer_free
+    else:
+        pair_groups = None
+
+    pol_a, pol_loss_s, swaps_tried, swaps_acc = _rco_polish_discrete(
+        best_disc_a,
+        best_p,
+        d_free=d_free,
+        cd_free=cd_free,
+        c_free=c_free,
+        c_free_int=c_free_int,
+        rem_b=rem_b,
+        rem_b_int=rem_b_int,
+        allowed_mask=allowed_free,
+        layer_free=layer_free,
+        d_pin_layer=d_pin_s,
+        coupling=coupling_s,
+        zeros_l=zeros_l,
+        eta=eta_f,
+        concavity_f=f_val,
+        eps_d=eps_d_s,
+        has_coupling=has_coupling,
+        edge_u=edge_u,
+        edge_v=edge_v,
+        edge_m=edge_m,
+        edge_mt=edge_mt,
+        edge_map=edge_map_s,
+        pair_groups=pair_groups,
+        max_polish_swaps=max_swaps,
+        d_const=d_const_s,
+    )
+    loss_disc_full = pol_loss_s * obj_scale
+    used_fallback = False
+    final_free = pol_a
+
+    if base_free_feasible is not None and loss_disc_full > loss_baseline_full:
+        final_free = base_free_feasible.copy()
+        loss_disc_full = loss_baseline_full
+        used_fallback = True
+    elif base_arr is None and base_free_feasible is None:
+        loss_baseline_full = loss_disc_full
+
+    final_a = _build_full_a(final_free)
+    t_list, s_list, max_ov, bfits = _full_totals_and_report(final_a)
+    if max_ov > 0.0:
+        if base_free_feasible is not None:
+            cand_fb = _build_full_a(base_free_feasible)
+            t_fb, s_fb, ov_fb, bf_fb = _full_totals_and_report(cand_fb)
+            if ov_fb == 0.0:
+                final_a, t_list, s_list, max_ov, bfits = cand_fb, t_fb, s_fb, ov_fb, bf_fb
+                loss_disc_full = loss_baseline_full
+                used_fallback = True
+        if max_ov > 0.0:
+            raise ValueError(
+                f"infeasible discrete budget: final assignment overshoots budget by {max_ov:.3e}."
+            )
+
+    p_full = np.zeros((n_units, n_opts), dtype=np.float64)
+    for u, k in pinned.items():
+        p_full[u, k] = 1.0
+    p_full[free_arr, :] = best_p
+
+    return {
+        "assignment": final_a.tolist(),
+        "continuous_probs": p_full,
+        "loss_discrete": float(loss_disc_full),
+        "loss_continuous": float(best_loss * obj_scale),
+        "loss_baseline": float(loss_baseline_full),
+        "used_fallback": bool(used_fallback),
+        "constraint_totals": t_list,
+        "constraint_slack": s_list,
+        "max_continuous_viol": float(best_viol),
+        "max_discrete_overshoot": float(max_ov),
+        "iters_run": int(iters_run),
+        "polish_swaps_tried": int(swaps_tried),
+        "polish_swaps_accepted": int(swaps_acc),
+        "wall_ms": float((time.perf_counter() - t0) * 1000.0),
+        "q": q,
+        "is_moe": is_moe_b,
+        "bucket_fits": bfits,
+    }
+
+
+def solve_rco_multibudget_allocation(
+    distortions: np.ndarray,
+    costs: np.ndarray,
+    budgets: Sequence[float] | np.ndarray,
+    *,
+    is_moe: bool = True,
+    unit_layers: Sequence[int] | None = None,
+    unit_blocks: Sequence[int] | None = None,
+    moe_coupling: np.ndarray | None = None,
+    eta: float = 0.0,
+    concavity_f: float = 0.55,
+    h12_edges: Sequence[tuple[int, int, np.ndarray]] | None = None,
+    pinned_choices: Mapping[int, int] | None = None,
+    baseline_assignment: Sequence[int] | np.ndarray | None = None,
+    max_iters: int = DEFAULT_RCO_MAX_ITERS,
+    lr: float = DEFAULT_RCO_LR,
+    betas: tuple[float, float] = DEFAULT_RCO_BETAS,
+    eps: float = DEFAULT_RCO_EPS,
+    viol_tol: float = DEFAULT_RCO_VIOL_TOL,
+    newton_iters: int = DEFAULT_RCO_NEWTON_ITERS,
+    max_polish_swaps: int = DEFAULT_RCO_MAX_POLISH_SWAPS,
+    strict_interior: bool = True,
+    general_anchor_weight: float | None = None,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Pure-CPU multi-budget Riemannian manifold allocator (RCO, ``fs-pof0``).
+
+    Clean-room implementation of Riemannian Adam on the constrained product-simplex manifold
+    (arXiv:2605.00649 Alg 1 + App A.8) using Fisher-Rao natural tangent projection, damped
+    ``q x q`` SPD exponential-family Newton retraction, exact momentum vector transport,
+    exact feasibility repair, and bounded ``<= max_polish_swaps`` 1-unit + intra-block
+    2-unit coupled swaps (zero MLX, zero ``scipy``, zero GPU Gumbel-STE loop).
+
+    Objective::
+
+        L(p) = sum_i <p_i, d_i>
+             + eta * sum_{j >= 1} c_j * max(sum_{l < j} max(D_l(p), 0), 1e-12)^f
+             + sum_{(u, v, M) in h12_edges} p_u^T M p_v
+
+    where each ``h12_edges`` entry ``(u, v, M)`` adds ``+p_u^T M p_v`` directly
+    (``grad_u += M @ p_v``, ``grad_v += M.T @ p_u``; pass ``0.5 * M`` on both ``(u, v)``
+    and ``(v, u)`` when supplying symmetric doubled lists).
+
+    Guards:
+      - ``q >= 2`` is strictly MoE-only (``is_moe=False, q >= 2`` raises ``ValueError``).
+      - ``general_anchor_weight`` (when given) must satisfy ``>= DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT``.
+      - Fail-fast on infeasible budgets, strict-interior violations (when ``strict_interior=True``),
+        rank-deficient/collinear constraint rows (``cond(G) > 1e14``), and empty joint intersections.
+      - Guarantees ``max_discrete_overshoot == 0.0`` (exact Python ``int`` for integer-valued rows)
+        and ``loss_discrete <= loss_baseline`` via deterministic fallback.
+    """
+    return _solve_rco_core(
+        distortions,
+        costs,
+        budgets,
+        is_moe=is_moe,
+        unit_layers=unit_layers,
+        unit_blocks=unit_blocks,
+        moe_coupling=moe_coupling,
+        eta=eta,
+        concavity_f=concavity_f,
+        h12_edges=h12_edges,
+        pinned_choices=pinned_choices,
+        baseline_assignment=baseline_assignment,
+        max_iters=max_iters,
+        lr=lr,
+        betas=betas,
+        eps=eps,
+        viol_tol=viol_tol,
+        newton_iters=newton_iters,
+        max_polish_swaps=max_polish_swaps,
+        strict_interior=strict_interior,
+        general_anchor_weight=general_anchor_weight,
+        seed=seed,
+    )
+
+
+def solve_exact_exhaustive_allocation(
+    distortions: np.ndarray,
+    costs: np.ndarray,
+    budgets: Sequence[float] | np.ndarray,
+    *,
+    unit_layers: Sequence[int] | None = None,
+    moe_coupling: np.ndarray | None = None,
+    eta: float = 0.0,
+    concavity_f: float = 0.55,
+    h12_edges: Sequence[tuple[int, int, np.ndarray]] | None = None,
+    pinned_choices: Mapping[int, int] | None = None,
+    max_states: int = 200_000,
+) -> dict[str, Any]:
+    """Exact brute-force optimum over ``K ** N_free <= max_states`` discrete assignments."""
+    d_f64 = np.ascontiguousarray(_require_real_f64_array(distortions, name="distortions"))
+    if d_f64.ndim != 2 or d_f64.shape[0] < 1 or d_f64.shape[1] < 1:
+        raise ValueError(f"distortions must be non-empty 2D (N, K), got shape {d_f64.shape}")
+    n_units, n_opts = int(d_f64.shape[0]), int(d_f64.shape[1])
+    c_f64, b_f64, costs_int_rows, budgets_int_floor, _ = _rco_parse_costs_and_budgets(
+        costs, budgets, n_units, n_opts
+    )
+    q = int(c_f64.shape[0])
+    eta_f = _require_finite_float(eta, name="eta", min_val=0.0)
+    f_val = _require_finite_float(
+        concavity_f, name="concavity_f", min_val=0.0, min_exclusive=True, max_val=1.0
+    )
+    cap_states = _require_pos_int(max_states, name="max_states")
+    layers, coupling, n_layers, _ = _rco_parse_layers_and_coupling(unit_layers, moe_coupling, n_units)
+    has_coupling = eta_f > 0.0 and bool(np.any(coupling[1:] > 0.0)) and n_layers > 1
+    edge_map_full = _rco_parse_h12_edges(h12_edges, n_units, n_opts)
+    pinned = _rco_parse_pinned(pinned_choices, n_units, n_opts)
+
+    free_idx = [u for u in range(n_units) if u not in pinned]
+    nf = len(free_idx)
+    if n_opts > 1 and nf > 0 and nf * math.log(float(n_opts)) > math.log(float(cap_states)) + 1e-9:
+        raise ValueError(
+            f"Exhaustive state space {n_opts}^{nf} exceeds max_states={cap_states}."
+        )
+    total_states = int(n_opts ** nf) if nf > 0 else 1
+    if total_states > cap_states:
+        raise ValueError(
+            f"Exhaustive state space {total_states} ({n_opts}^{nf}) exceeds max_states={cap_states}."
+        )
+
+    free_arr = np.array(free_idx, dtype=np.int64)
+    d_const = sum(float(d_f64[u, k]) for u, k in pinned.items())
+    d_pin_layer = np.zeros((n_layers,), dtype=np.float64)
+    for u, k in pinned.items():
+        d_pin_layer[int(layers[u])] += float(d_f64[u, k])
+    pin_c = np.array(
+        [sum(float(c_f64[r, u, k]) for u, k in pinned.items()) for r in range(q)],
+        dtype=np.float64,
+    )
+    pin_c_int = [
+        (sum(costs_int_rows[r][u][k] for u, k in pinned.items()) if costs_int_rows[r] is not None else None)
+        for r in range(q)
+    ]
+
+    if nf == 0:
+        a_full = [pinned[u] for u in range(n_units)]
+        for r in range(q):
+            if pin_c_int[r] is not None and budgets_int_floor[r] is not None:
+                if pin_c_int[r] > budgets_int_floor[r]:
+                    raise ValueError(f"infeasible budget on constraint {r}")
+            elif float(pin_c[r]) > float(b_f64[r]):
+                raise ValueError(f"infeasible budget on constraint {r}")
+        loss = d_const
+        if has_coupling:
+            dp = np.cumsum(np.maximum(d_pin_layer[:-1], 0.0))
+            loss += eta_f * float(np.sum(coupling[1:] * np.power(np.maximum(dp, _RCO_LOSS_EPS), f_val)))
+        for (u, v), mat in edge_map_full.items():
+            loss += float(mat[a_full[u], a_full[v]])
+        return {
+            "assignment": a_full,
+            "loss": float(loss),
+            "constraint_totals": [float(x) for x in pin_c],
+            "constraint_slack": [float(b_f64[r] - pin_c[r]) for r in range(q)],
+            "num_states_checked": 1,
+            "num_feasible": 1,
+        }
+
+    free_pos = {u: pos for pos, u in enumerate(free_idx)}
+    d_free = d_f64[free_arr, :].copy()
+    cd_free = d_f64[free_arr, :]
+    edges_free: list[tuple[int, int, np.ndarray]] = []
+    for (u, v), mat in edge_map_full.items():
+        up, vp = u in pinned, v in pinned
+        if up and vp:
+            d_const += float(mat[pinned[u], pinned[v]])
+        elif up:
+            d_free[free_pos[v]] += mat[pinned[u], :]
+        elif vp:
+            d_free[free_pos[u]] += mat[:, pinned[v]]
+        else:
+            edges_free.append((free_pos[u], free_pos[v], mat))
+
+    c_free = c_f64[:, free_arr, :]
+    c_tail = coupling[1:]
+    layer_free = layers[free_arr]
+    chunk = 16_384
+    divisors = np.array([n_opts ** (nf - 1 - p) for p in range(nf)], dtype=np.int64)
+    best_loss = float("inf")
+    best_a_free: np.ndarray | None = None
+    num_feas = 0
+
+    for start in range(0, total_states, chunk):
+        end = min(total_states, start + chunk)
+        s_ids = np.arange(start, end, dtype=np.int64)
+        grid = (s_ids[:, None] // divisors[None, :]) % n_opts  # (B, nf)
+        bsz = end - start
+        feas = np.ones((bsz,), dtype=bool)
+        for r in range(q):
+            tot_r = np.full((bsz,), pin_c[r], dtype=np.float64)
+            for p_i in range(nf):
+                tot_r += c_free[r, p_i, grid[:, p_i]]
+            feas &= tot_r <= float(b_f64[r]) + (1e-9 if costs_int_rows[r] is not None else 0.0)
+        f_rows = np.flatnonzero(feas)
+        if f_rows.size == 0:
+            continue
+        g_f = grid[f_rows]
+        # Exact integer-row verification for candidates surviving the float64 screen.
+        if any(ir is not None for ir in costs_int_rows):
+            keep: list[int] = []
+            for loc_i in range(g_f.shape[0]):
+                row_a = g_f[loc_i].tolist()
+                ok = True
+                for r in range(q):
+                    ir = costs_int_rows[r]
+                    bi = budgets_int_floor[r]
+                    if ir is not None and bi is not None and pin_c_int[r] is not None:
+                        ti = pin_c_int[r] + sum(ir[free_idx[p_i]][row_a[p_i]] for p_i in range(nf))
+                        if ti > bi:
+                            ok = False
+                            break
+                if ok:
+                    keep.append(loc_i)
+            if not keep:
+                continue
+            g_f = g_f[keep]
+        m_f = g_f.shape[0]
+        num_feas += m_f
+        losses = np.full((m_f,), d_const, dtype=np.float64)
+        for p_i in range(nf):
+            losses += d_free[p_i, g_f[:, p_i]]
+        for eu, ev, mat in edges_free:
+            losses += mat[g_f[:, eu], g_f[:, ev]]
+        if has_coupling:
+            dl = np.broadcast_to(d_pin_layer[None, :], (m_f, n_layers)).copy()
+            for p_i in range(nf):
+                dl[:, int(layer_free[p_i])] += cd_free[p_i, g_f[:, p_i]]
+            dp = np.cumsum(np.maximum(dl[:, :-1], 0.0), axis=1)
+            losses += eta_f * np.sum(c_tail[None, :] * np.power(np.maximum(dp, _RCO_LOSS_EPS), f_val), axis=1)
+        loc_best = int(np.argmin(losses))
+        loc_val = float(losses[loc_best])
+        if loc_val < best_loss:
+            best_loss = loc_val
+            best_a_free = g_f[loc_best].copy()
+
+    if best_a_free is None:
+        raise ValueError("infeasible budget: no discrete assignment satisfies all constraints <= budgets.")
+    out_a = [0] * n_units
+    for u, k in pinned.items():
+        out_a[u] = k
+    for p_i, u in enumerate(free_idx):
+        out_a[u] = int(best_a_free[p_i])
+    totals = []
+    slacks = []
+    for r in range(q):
+        ir = costs_int_rows[r]
+        bi = budgets_int_floor[r]
+        if ir is not None and bi is not None:
+            ti = sum(ir[u][out_a[u]] for u in range(n_units))
+            totals.append(float(ti))
+            slacks.append(float(bi - ti) if float(b_f64[r]) == float(bi) else float(b_f64[r]) - float(ti))
+        else:
+            tf = sum(float(c_f64[r, u, out_a[u]]) for u in range(n_units))
+            totals.append(tf)
+            slacks.append(float(b_f64[r]) - tf)
+    return {
+        "assignment": out_a,
+        "loss": float(best_loss),
+        "constraint_totals": totals,
+        "constraint_slack": slacks,
+        "num_states_checked": total_states,
+        "num_feasible": num_feas,
+    }
+
+
+def _apply_rco_to_rushton_result(
+    rushton_res: dict[str, Any],
+    *,
+    parsed_blocks: list[dict[str, Any]],
+    unpin_indices: list[int],
+    cur_opt_idx: list[int],
+    layer_block_ids: list[list[int]],
+    block_layer_weight: np.ndarray,
+    pinned_bytes: int,
+    has_moe: bool,
+    pi_prob: np.ndarray,
+    moe_scores: np.ndarray,
+    pinned_moe_mask: np.ndarray,
+    hot_mask_base: np.ndarray,
+    n_moe_layers: int,
+    n_experts: int,
+    n_total_experts: int,
+    hot_slot_bytes: int,
+    cold_slot_bytes: int,
+    hot_bpw: float,
+    cold_bpw: float,
+    hot_bw_scale: float,
+    cold_bw_scale: float,
+    bw_bytes_per_ms: float,
+    coupling: np.ndarray,
+    router_aware: bool,
+    eta: float,
+    concavity_f: float,
+    lambda_t: float,
+    budget_int: int | None,
+    latency_budgets_ms: Mapping[int, float] | None,
+    h12_edges: Sequence[tuple[int, int, np.ndarray]] | None,
+    max_polish_swaps: int,
+    base_trunk_bytes: int,
+    base_slot_eff_b: np.ndarray,
+    expert_source_format: str | None,
+    src_fmt_norm: str | None,
+    allow_lossy_cold_repack: bool,
+) -> dict[str, Any]:
+    """Refine a Wave 2A Rushton baseline with joint multi-budget RCO (``solver='rco'``)."""
+    lat_caps: list[tuple[int, float]] = []
+    if latency_budgets_ms is not None:
+        if not isinstance(latency_budgets_ms, Mapping):
+            raise TypeError(
+                f"latency_budgets_ms must be a mapping or None, got {type(latency_budgets_ms).__name__}"
+            )
+        for bk, bv in sorted(latency_budgets_ms.items(), key=lambda kv: _require_pos_int(kv[0], name="latency_budgets_ms key")):
+            b_i = _require_pos_int(bk, name="latency_budgets_ms key")
+            cap_ms = _require_finite_float(bv, name=f"latency_budgets_ms[{b_i}]", min_val=0.0)
+            lat_caps.append((b_i, cap_ms))
+
+    if budget_int is None and not lat_caps:
+        _check_rushton_wave0b_guard(
+            has_moe=has_moe,
+            expert_source_format=expert_source_format,
+            src_fmt_norm=src_fmt_norm,
+            allow_lossy_cold_repack=allow_lossy_cold_repack,
+            n_total_experts=n_total_experts,
+            total_hot_slots=int(rushton_res["total_hot_slots"]),
+            cold_bpw=cold_bpw,
+            hot_bpw=hot_bpw,
+        )
+        out = dict(rushton_res)
+        out["solver"] = "rco"
+        out["rco_report"] = {"skipped": True, "reason": "no budgets provided"}
+        return out
+
+    n_trunk = len(parsed_blocks)
+    n_units = n_trunk + (n_total_experts if has_moe else 0)
+    k_candidates = [len(pb["opts_bpw"]) for pb in parsed_blocks if not pb["pinned"]]
+    if has_moe:
+        k_candidates.append(2)
+    k_max = max(k_candidates) if k_candidates else 1
+
+    dist_mat = np.zeros((n_units, k_max), dtype=np.float64)
+    cdist_mat = np.zeros((n_units, k_max), dtype=np.float64)
+    allowed_mat = np.zeros((n_units, k_max), dtype=bool)
+    unit_layers_arr = np.zeros((n_units,), dtype=np.int64)
+    pinned_map: dict[int, int] = {}
+    base_assign = np.zeros((n_units,), dtype=np.int64)
+    unpin_pos_of = {bi: pos for pos, bi in enumerate(unpin_indices)}
+
+    q_list_costs: list[np.ndarray] = []
+    q_list_budgets: list[float] = []
+    has_uma = budget_int is not None
+    if has_uma:
+        c_uma = np.zeros((n_units, k_max), dtype=np.float64)
+        q_list_costs.append(c_uma)
+        q_list_budgets.append(float(budget_int))
+    else:
+        c_uma = None
+
+    lat_mats: list[np.ndarray] = []
+    p_by_b: list[np.ndarray] = []
+    for b_i, cap_ms in lat_caps:
+        lm = np.zeros((n_units, k_max), dtype=np.float64)
+        lat_mats.append(lm)
+        q_list_costs.append(lm)
+        q_list_budgets.append(cap_ms)
+        p_by_b.append(_expected_active_prob_f64(pi_prob, b_i) if has_moe else np.empty((0, 0)))
+
+    for bi, pb in enumerate(parsed_blocks):
+        unit_layers_arr[bi] = int(pb["layer"])
+        if pb["pinned"]:
+            allowed_mat[bi, 0] = True
+            pinned_map[bi] = 0
+            base_assign[bi] = 0
+            pb_b = float(pb["pinned_bytes"])
+            dist_mat[bi, 0] = float(pb["lambda_base"]) * float(pb["pinned_dist"]) + lambda_t * (
+                pb_b / bw_bytes_per_ms
+            )
+            cdist_mat[bi, 0] = float(block_layer_weight[bi]) * float(pb["pinned_dist"])
+            if c_uma is not None:
+                c_uma[bi, 0] = pb_b
+            for lm in lat_mats:
+                lm[bi, 0] = pb_b / bw_bytes_per_ms
+        else:
+            m_opts = len(pb["opts_bpw"])
+            allowed_mat[bi, :m_opts] = True
+            base_assign[bi] = int(cur_opt_idx[unpin_pos_of[bi]])
+            lam_b = float(pb["lambda_base"])
+            w_l = float(block_layer_weight[bi])
+            for k in range(m_opts):
+                ob = float(pb["opts_bytes"][k])
+                od = float(pb["opts_dists"][k])
+                dist_mat[bi, k] = lam_b * od + lambda_t * (ob / bw_bytes_per_ms)
+                cdist_mat[bi, k] = w_l * od
+                if c_uma is not None:
+                    c_uma[bi, k] = ob
+                for lm in lat_mats:
+                    lm[bi, k] = ob / bw_bytes_per_ms
+
+    eff_cold_ms = (float(cold_slot_bytes) / cold_bw_scale) / bw_bytes_per_ms
+    eff_hot_ms = (float(hot_slot_bytes) / hot_bw_scale) / bw_bytes_per_ms
+    if has_moe:
+        u_idx = n_trunk
+        for l_id in range(n_moe_layers):
+            for e_id in range(n_experts):
+                unit_layers_arr[u_idx] = l_id
+                allowed_mat[u_idx, 0] = True
+                if k_max > 1:
+                    allowed_mat[u_idx, 1] = True
+                if bool(pinned_moe_mask[l_id, e_id]):
+                    pinned_map[u_idx] = 1 if k_max > 1 else 0
+                base_assign[u_idx] = 1 if bool(hot_mask_base[l_id, e_id]) else 0
+                dist_mat[u_idx, 0] = float(moe_scores[l_id, e_id])
+                if k_max > 1:
+                    dist_mat[u_idx, 1] = 0.0
+                if c_uma is not None:
+                    c_uma[u_idx, 0] = float(cold_slot_bytes)
+                    if k_max > 1:
+                        c_uma[u_idx, 1] = float(hot_slot_bytes)
+                for lm, pb_arr in zip(lat_mats, p_by_b):
+                    pe = float(pb_arr[l_id, e_id])
+                    lm[u_idx, 0] = pe * eff_cold_ms
+                    if k_max > 1:
+                        lm[u_idx, 1] = pe * eff_hot_ms
+                u_idx += 1
+
+    costs_stack = np.stack(q_list_costs, axis=0)
+    budgets_arr = np.array(q_list_budgets, dtype=np.float64)
+    # Give trunk and MoE separate block IDs so 2-unit swaps target intra-layer trunk or h12_edges cleanly.
+    blocks_arr = unit_layers_arr.copy()
+    if has_moe:
+        blocks_arr[n_trunk:] = int(len(layer_block_ids)) + unit_layers_arr[n_trunk:]
+
+    rco_res = _solve_rco_core(
+        dist_mat,
+        costs_stack,
+        budgets_arr,
+        is_moe=has_moe,
+        unit_layers=unit_layers_arr,
+        unit_blocks=blocks_arr,
+        moe_coupling=coupling if router_aware else None,
+        eta=eta if router_aware else 0.0,
+        concavity_f=concavity_f,
+        h12_edges=h12_edges,
+        pinned_choices=pinned_map,
+        baseline_assignment=base_assign,
+        max_polish_swaps=max_polish_swaps,
+        strict_interior=False,
+        couple_distortions=cdist_mat,
+        allowed_mask_full=allowed_mat,
+    )
+
+    assign = rco_res["assignment"]
+    trunk_bpw: dict[str, float] = {}
+    unpinned_bytes = 0
+    for bi, pb in enumerate(parsed_blocks):
+        if pb["pinned"]:
+            trunk_bpw[pb["name"]] = float(pb["pinned_bpw"])
+        else:
+            opt_i = min(int(assign[bi]), len(pb["opts_bpw"]) - 1)
+            trunk_bpw[pb["name"]] = float(pb["opts_bpw"][opt_i])
+            unpinned_bytes += int(pb["opts_bytes"][opt_i])
+    trunk_bytes = pinned_bytes + unpinned_bytes
+
+    trunk_layer_mean_bpw: list[float] = []
+    for b_ids in layer_block_ids:
+        if not b_ids:
+            trunk_layer_mean_bpw.append(0.0)
+            continue
+        tot_p = sum(parsed_blocks[bi]["n_params"] for bi in b_ids)
+        if tot_p > 0:
+            mean_b = sum(
+                parsed_blocks[bi]["n_params"] * trunk_bpw[parsed_blocks[bi]["name"]] for bi in b_ids
+            ) / float(tot_p)
+        else:
+            mean_b = sum(trunk_bpw[parsed_blocks[bi]["name"]] for bi in b_ids) / float(len(b_ids))
+        trunk_layer_mean_bpw.append(float(mean_b))
+
+    n_layers_total = len(layer_block_ids)
+    if n_layers_total < 2:
+        early_gt_late = 0.0
+    else:
+        mid = n_layers_total // 2
+        early_gt_late = float(np.mean(trunk_layer_mean_bpw[:mid]) - np.mean(trunk_layer_mean_bpw[mid:]))
+
+    if has_moe:
+        hot_mask = np.zeros((n_moe_layers, n_experts), dtype=bool)
+        u_idx = n_trunk
+        for l_id in range(n_moe_layers):
+            for e_id in range(n_experts):
+                hot_mask[l_id, e_id] = bool(pinned_moe_mask[l_id, e_id]) or (int(assign[u_idx]) == 1)
+                u_idx += 1
+        total_hot_slots = int(np.sum(hot_mask))
+        _check_rushton_wave0b_guard(
+            has_moe=True,
+            expert_source_format=expert_source_format,
+            src_fmt_norm=src_fmt_norm,
+            allow_lossy_cold_repack=allow_lossy_cold_repack,
+            n_total_experts=n_total_experts,
+            total_hot_slots=total_hot_slots,
+            cold_bpw=cold_bpw,
+            hot_bpw=hot_bpw,
+        )
+        n_hot = np.zeros((n_moe_layers,), dtype=np.int32)
+        new_to_old = np.zeros((n_moe_layers, n_experts), dtype=np.int32)
+        old_to_new = np.zeros((n_moe_layers, n_experts), dtype=np.int32)
+        for l_id in range(n_moe_layers):
+            h_ids = np.where(hot_mask[l_id])[0]
+            c_ids = np.where(~hot_mask[l_id])[0]
+            h_ids = h_ids[np.argsort(moe_scores[l_id, h_ids])[::-1]]
+            c_ids = c_ids[np.argsort(moe_scores[l_id, c_ids])[::-1]]
+            order = np.concatenate([h_ids, c_ids]).astype(np.int32)
+            n_hot[l_id] = len(h_ids)
+            new_to_old[l_id] = order
+            old_to_new[l_id] = np.argsort(order).astype(np.int32)
+        base_moe = rushton_res["moe_allocation"] or {}
+        moe_allocation: dict[str, Any] | None = {
+            "n_hot": n_hot,
+            "new_to_old": new_to_old,
+            "old_to_new": old_to_new,
+            "scores": moe_scores,
+            "hot_mask": hot_mask,
+            "avg_bits": round(
+                cold_bpw + (hot_bpw - cold_bpw) * float(total_hot_slots) / float(n_total_experts),
+                4,
+            )
+            if n_total_experts > 0
+            else 0.0,
+            "unvisited_count": int(base_moe.get("unvisited_count", 0)),
+            "pinned_count": int(np.sum(pinned_moe_mask)),
+            "budget_regime": "rco_multibudget",
+        }
+        moe_bytes = total_hot_slots * hot_slot_bytes + (n_total_experts - total_hot_slots) * cold_slot_bytes
+        alloc_slot_b = np.where(hot_mask, float(hot_slot_bytes), float(cold_slot_bytes))
+        alloc_slot_eff_b = np.where(
+            hot_mask, float(hot_slot_bytes) / hot_bw_scale, float(cold_slot_bytes) / cold_bw_scale
+        )
+    else:
+        total_hot_slots = 0
+        moe_allocation = None
+        moe_bytes = 0
+        alloc_slot_b = np.empty((0, 0), dtype=np.float64)
+        alloc_slot_eff_b = np.empty((0, 0), dtype=np.float64)
+
+    total_bytes = trunk_bytes + moe_bytes
+    slack_bytes = (budget_int - total_bytes) if budget_int is not None else None
+    report_bs = sorted(set(_RUSHTON_REPORT_BATCH_SIZES) | {b_i for b_i, _ in lat_caps})
+    active_bytes_by_b: dict[int, float] = {}
+    est_latency_ms_by_b: dict[int, float] = {}
+    est_speedup_by_b: dict[int, float] = {}
+    for b_sz in report_bs:
+        if has_moe:
+            p_b = _expected_active_prob_f64(pi_prob, b_sz)
+            act_b = float(trunk_bytes) + float(np.sum(p_b * alloc_slot_b))
+            lat_ms = (float(trunk_bytes) + float(np.sum(p_b * alloc_slot_eff_b))) / bw_bytes_per_ms
+            base_lat_ms = (float(base_trunk_bytes) + float(np.sum(p_b * base_slot_eff_b))) / bw_bytes_per_ms
+            spd = (base_lat_ms / lat_ms) if lat_ms > 0.0 else 1.0
+        else:
+            act_b = float(total_bytes)
+            lat_ms = float(total_bytes) / bw_bytes_per_ms
+            spd = 1.0
+        active_bytes_by_b[b_sz] = act_b
+        est_latency_ms_by_b[b_sz] = lat_ms
+        est_speedup_by_b[b_sz] = spd
+
+    out = dict(rushton_res)
+    out.update(
+        {
+            "trunk_bpw": trunk_bpw,
+            "trunk_layer_mean_bpw": trunk_layer_mean_bpw,
+            "trunk_bytes": int(trunk_bytes),
+            "unpinned_bytes": int(unpinned_bytes),
+            "moe_allocation": moe_allocation,
+            "moe_bytes": int(moe_bytes),
+            "total_hot_slots": int(total_hot_slots),
+            "total_bytes": int(total_bytes),
+            "slack_bytes": slack_bytes,
+            "active_bytes_by_b": active_bytes_by_b,
+            "est_latency_ms_by_b": est_latency_ms_by_b,
+            "est_speedup_vs_q8_trunk_by_b": est_speedup_by_b,
+            "early_gt_late_bpw_delta": float(early_gt_late),
+            "bucket_fits": _compute_bucket_fits(total_bytes),
+            "solver": "rco",
+            "rco_report": rco_res,
+        }
+    )
+    return out
+
+
+def score_allocation_pareto_frontier(
+    unit_specs: Sequence[Mapping[str, Any]],
+    codecs: Sequence[str],
+    distortions: np.ndarray,
+    byte_budgets: Sequence[int],
+    *,
+    is_moe: bool = True,
+    latency_budgets_by_b: Mapping[int, Sequence[float] | float] | None = None,
+    unit_layers: Sequence[int] | None = None,
+    unit_blocks: Sequence[int] | None = None,
+    moe_coupling: np.ndarray | None = None,
+    eta: float = 0.0,
+    concavity_f: float = 0.55,
+    h12_edges: Sequence[tuple[int, int, np.ndarray]] | None = None,
+    pinned_choices: Mapping[int, int] | None = None,
+    tile_align: int = 128,
+    metadata_bytes: int = 31,
+    dram_bw_gbs: float = _RUSHTON_DEFAULT_DRAM_BW_GBS,
+    bw_scale_by_codec: Mapping[str, float] | None = None,
+    transform_overhead_ms_by_codec: Mapping[str, float] | None = None,
+    expert_source_format: str | None = None,
+    allow_lossy_cold_repack: bool = False,
+    run_exact_check: bool = True,
+    max_exact_states: int = 200_000,
+    exact_gap_tol: float = 0.005,
+    general_anchor_weight: float | None = None,
+    max_polish_swaps: int = DEFAULT_RCO_MAX_POLISH_SWAPS,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Evaluate ``(uniform, sensitivity_only, rushton, rco)`` Pareto frontier (``fs-smqq`` Part A).
+
+    Uses :func:`compute_tile_aligned_codec_cost` (shipped V1 non-BW16 menu only) and
+    :func:`solve_gcd_byte_budget` across matched-cost integer byte budgets, optionally
+    cross-checks against :func:`solve_exact_exhaustive_allocation` when
+    ``K ** N_free <= max_exact_states``, returns the non-dominated Pareto front over
+    ``(total_bytes, est_latency_ms_b1, loss)``, and applies the ``fs-smqq`` hindsight gate
+    (``< 5%`` KL reduction AND ``< 1.10x`` work/s -> ``"KILL"``).
+    """
+    specs_seq = _require_sequence_not_bytes(unit_specs, name="unit_specs")
+    codecs_seq = _require_sequence_not_bytes(codecs, name="codecs")
+    budgets_seq = _require_sequence_not_bytes(byte_budgets, name="byte_budgets")
+    if len(specs_seq) == 0 or len(codecs_seq) == 0 or len(budgets_seq) == 0:
+        raise ValueError("unit_specs, codecs, and byte_budgets must all be non-empty")
+
+    if general_anchor_weight is not None:
+        gaw = _require_finite_float(
+            general_anchor_weight, name="general_anchor_weight", min_val=0.0, max_val=1.0
+        )
+        if gaw < DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT - 1e-12:
+            raise ValueError(
+                f"general_anchor_weight={gaw:.4f} violates anti-lobotomy floor "
+                f"{DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT:.2f}."
+            )
+
+    canon_codecs = [_resolve_shipped_v1_codec(c) for c in codecs_seq]
+    n_units = len(specs_seq)
+    n_opts = len(canon_codecs)
+    d_f64 = np.ascontiguousarray(_require_real_f64_array(distortions, name="distortions"))
+    if d_f64.shape != (n_units, n_opts):
+        raise ValueError(f"distortions shape {d_f64.shape} must match {(n_units, n_opts)}")
+    budgets_int = [_require_nonneg_int(b, name=f"byte_budgets[{i}]") for i, b in enumerate(budgets_seq)]
+    n_budgets = len(budgets_int)
+
+    eta_f = _require_finite_float(eta, name="eta", min_val=0.0)
+    f_val = _require_finite_float(
+        concavity_f, name="concavity_f", min_val=0.0, min_exclusive=True, max_val=1.0
+    )
+    layers, coupling, n_layers, _ = _rco_parse_layers_and_coupling(unit_layers, moe_coupling, n_units)
+    has_coupling = eta_f > 0.0 and bool(np.any(coupling[1:] > 0.0)) and n_layers > 1
+    edge_map_full = _rco_parse_h12_edges(h12_edges, n_units, n_opts)
+    pinned = _rco_parse_pinned(pinned_choices, n_units, n_opts)
+
+    src_fmt_norm: str | None = None
+    if expert_source_format is not None:
+        if not isinstance(expert_source_format, str) or not expert_source_format.strip():
+            raise ValueError("expert_source_format must be a non-empty string or None")
+        src_fmt_norm = expert_source_format.strip().lower().replace("-", "_")
+        if (
+            src_fmt_norm not in _RUSHTON_NATIVE_EXPERT_FORMATS
+            and src_fmt_norm not in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW
+        ):
+            raise ValueError(f"Unsupported expert_source_format={expert_source_format!r}")
+
+    lat_grid: dict[int, list[float]] = {}
+    if latency_budgets_by_b is not None:
+        if not isinstance(latency_budgets_by_b, Mapping):
+            raise TypeError("latency_budgets_by_b must be a mapping or None")
+        if (not is_moe) and len(latency_budgets_by_b) >= 1:
+            raise ValueError(
+                "Multi-budget latency constraints alongside byte budgets are strictly MoE-only "
+                "(Dead-End #124)."
+            )
+        for bk, bv in latency_budgets_by_b.items():
+            b_i = _require_pos_int(bk, name="latency_budgets_by_b key")
+            if isinstance(bv, (int, float, np.floating, np.integer)) and not isinstance(bv, (bool, np.bool_)):
+                lat_grid[b_i] = [_require_finite_float(bv, name=f"latency_budgets_by_b[{b_i}]", min_val=0.0)] * n_budgets
+            else:
+                bseq = _require_sequence_not_bytes(bv, name=f"latency_budgets_by_b[{b_i}]")
+                if len(bseq) != n_budgets:
+                    raise ValueError(
+                        f"latency_budgets_by_b[{b_i}] length {len(bseq)} must match byte_budgets ({n_budgets})"
+                    )
+                lat_grid[b_i] = [
+                    _require_finite_float(v, name=f"latency_budgets_by_b[{b_i}][{j}]", min_val=0.0)
+                    for j, v in enumerate(bseq)
+                ]
+
+    track_bs = sorted(set(lat_grid.keys()) | {1})
+    byte_costs = np.zeros((n_units, n_opts), dtype=np.int64)
+    lat_costs_by_b: dict[int, np.ndarray] = {b_i: np.zeros((n_units, n_opts), dtype=np.float64) for b_i in track_bs}
+    is_expert_unit: list[bool] = []
+    for i, sp in enumerate(specs_seq):
+        if not isinstance(sp, Mapping):
+            raise TypeError(f"unit_specs[{i}] must be a mapping")
+        n_out_i = sp["n_out"]
+        k_in_i = sp["k_in"]
+        copies_i = sp.get("num_copies", 1)
+        p_map = sp.get("active_prob_by_b")
+        p_def = sp.get("active_prob", 1.0)
+        is_expert_unit.append(bool(sp.get("is_expert", False)))
+        for k, cname in enumerate(canon_codecs):
+            bws = 1.0 if bw_scale_by_codec is None else bw_scale_by_codec.get(cname, 1.0)
+            xf = 0.0 if transform_overhead_ms_by_codec is None else transform_overhead_ms_by_codec.get(cname, 0.0)
+            for b_i in track_bs:
+                pa = p_map.get(b_i, p_def) if isinstance(p_map, Mapping) else p_def
+                rep = compute_tile_aligned_codec_cost(
+                    n_out_i,
+                    k_in_i,
+                    cname,
+                    tile_align=tile_align,
+                    metadata_bytes=metadata_bytes,
+                    num_copies=copies_i,
+                    active_prob=pa,
+                    dram_bw_gbs=dram_bw_gbs,
+                    bw_scale=bws,
+                    transform_overhead_ms=xf,
+                )
+                byte_costs[i, k] = rep["total_bytes"]
+                lat_costs_by_b[b_i][i, k] = rep["est_latency_ms"]
+
+    if src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
+        src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
+        for i, is_exp in enumerate(is_expert_unit):
+            if not is_exp:
+                continue
+            bad = [
+                f"{canon_codecs[k]} ({SHIPPED_V1_ALLOC_MENU[canon_codecs[k]]['bpw']} bpw)"
+                for k in range(n_opts)
+                if float(SHIPPED_V1_ALLOC_MENU[canon_codecs[k]]["bpw"]) < src_bpw
+            ]
+            if len(bad) == n_opts:
+                raise ValueError(
+                    f"Wave 0B guard: expert unit {i} from {expert_source_format!r} (native {src_bpw} bpw) "
+                    f"has only lossy codecs {bad}; stream from BF16 or pass allow_lossy_cold_repack=True."
+                )
+
+    def _check_assign_wave0b(assign: Sequence[int]) -> None:
+        if src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
+            src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
+            for i, k in enumerate(assign):
+                if is_expert_unit[i]:
+                    cbpw = float(SHIPPED_V1_ALLOC_MENU[canon_codecs[k]]["bpw"])
+                    if cbpw < src_bpw:
+                        raise ValueError(
+                            f"Wave 0B guard: refusing lossy codec {canon_codecs[k]!r} ({cbpw} bpw < "
+                            f"{src_bpw} bpw native {expert_source_format!r}) on expert unit {i}."
+                        )
+
+    def _eval_loss(assign: Sequence[int]) -> float:
+        a = np.asarray(assign, dtype=np.int64)
+        loss = float(np.sum(d_f64[np.arange(n_units), a]))
+        if has_coupling:
+            dl = np.bincount(layers, weights=d_f64[np.arange(n_units), a], minlength=n_layers)
+            dp = np.cumsum(np.maximum(dl[:-1], 0.0))
+            loss += eta_f * float(np.sum(coupling[1:] * np.power(np.maximum(dp, _RCO_LOSS_EPS), f_val)))
+        for (u, v), mat in edge_map_full.items():
+            loss += float(mat[int(a[u]), int(a[v])])
+        return loss
+
+    def _greedy_policy(
+        mode: str,
+        b_cap: int,
+        lat_caps: list[tuple[int, float]],
+    ) -> list[int] | None:
+        # Start from cheapest byte option per free unit (or pinned choice).
+        a = np.array(
+            [pinned[i] if i in pinned else int(np.argmin(byte_costs[i])) for i in range(n_units)],
+            dtype=np.int64,
+        )
+        # If latency-infeasible at byte-min, try minimum-latency choice.
+        def _ok(av: np.ndarray) -> bool:
+            if sum(int(byte_costs[i, int(av[i])]) for i in range(n_units)) > b_cap:
+                return False
+            for b_i, cap_ms in lat_caps:
+                if float(np.sum(lat_costs_by_b[b_i][np.arange(n_units), av])) > cap_ms:
+                    return False
+            return True
+
+        if not _ok(a):
+            c_rows = [byte_costs.astype(np.float64)] + [lat_costs_by_b[b_i] for b_i, _ in lat_caps]
+            b_rows = [float(b_cap)] + [cap_ms for _, cap_ms in lat_caps]
+            c_st = np.stack(c_rows, axis=0)
+            b_st = np.array(b_rows, dtype=np.float64)
+            free_u = [i for i in range(n_units) if i not in pinned]
+            if not free_u:
+                return None
+            fa = np.array(free_u, dtype=np.int64)
+            pin_b = np.array(
+                [sum(float(c_st[r, u, k]) for u, k in pinned.items()) for r in range(c_st.shape[0])]
+            )
+            rem = b_st - pin_b
+            cf = c_st[:, fa, :]
+            cn, _, sp = _rco_normalize_costs(cf, rem, None)
+            cfi = [byte_costs[fa].tolist()] + [None] * len(lat_caps)
+            rbi = [b_cap - sum(int(byte_costs[u, k]) for u, k in pinned.items())] + [None] * len(lat_caps)
+            rep = _rco_fast_additive_baseline(
+                d_free=d_f64[fa],
+                c_free=cf,
+                c_free_int=cfi,
+                c_norm=cn,
+                rem_b=rem,
+                rem_b_int=rbi,
+                spans=sp,
+                allowed_mask=None,
+                loss_scale=max(float(np.max(np.abs(d_f64))), 1e-300),
+                nu_hint=None,
+                seed=seed,
+            )
+            if rep is None:
+                return None
+            a[fa] = rep
+            if not _ok(a):
+                return None
+
+        # Sensitivity weights: unit-only raw d for sensitivity_only; MM pullback for rushton.
+        eff_d = d_f64.copy()
+        if mode == "rushton" and has_coupling:
+            dl0 = np.bincount(layers, weights=d_f64[np.arange(n_units), a], minlength=n_layers)
+            _, pb = compute_mm_router_pullback(
+                np.zeros((n_layers,), dtype=np.float64),
+                coupling,
+                np.maximum(dl0, 0.0),
+                eta=eta_f,
+                concavity_f=f_val,
+                eps=_RCO_LOSS_EPS,
+            )
+            eff_d = d_f64 * (1.0 + pb[layers, None])
+
+        free_u = [i for i in range(n_units) if i not in pinned]
+        cur_b = sum(int(byte_costs[i, int(a[i])]) for i in range(n_units))
+        cur_lats = {
+            b_i: float(np.sum(lat_costs_by_b[b_i][np.arange(n_units), a])) for b_i, _ in lat_caps
+        }
+        for _ in range(n_units * max(n_opts - 1, 1)):
+            best_mv: tuple[float, int, int] | None = None
+            for i in free_u:
+                k0 = int(a[i])
+                for k1 in range(n_opts):
+                    if k1 == k0:
+                        continue
+                    db = int(byte_costs[i, k1]) - int(byte_costs[i, k0])
+                    if cur_b + db > b_cap:
+                        continue
+                    gain = float(eff_d[i, k0]) - float(eff_d[i, k1])
+                    if gain <= 1e-15:
+                        continue
+                    score = gain if mode == "sensitivity_only" else (gain / float(max(db, 1)))
+                    if best_mv is None or score > best_mv[0]:
+                        lat_ok = True
+                        for b_i, cap_ms in lat_caps:
+                            lm = lat_costs_by_b[b_i]
+                            if cur_lats[b_i] + (float(lm[i, k1]) - float(lm[i, k0])) > cap_ms:
+                                lat_ok = False
+                                break
+                        if lat_ok:
+                            best_mv = (score, i, k1)
+            if best_mv is None:
+                break
+            _, bi, bk = best_mv
+            old_k = int(a[bi])
+            cur_b += int(byte_costs[bi, bk]) - int(byte_costs[bi, old_k])
+            for b_i, _ in lat_caps:
+                lm = lat_costs_by_b[b_i]
+                cur_lats[b_i] += float(lm[bi, bk]) - float(lm[bi, old_k])
+            a[bi] = bk
+        return a.tolist()
+
+    free_u_all = [i for i in range(n_units) if i not in pinned]
+    nf_all = len(free_u_all)
+    can_exact = run_exact_check and (
+        nf_all == 0 or n_opts == 1 or (nf_all * math.log(float(n_opts)) <= math.log(float(max_exact_states)) + 1e-9)
+    )
+    if can_exact and int(n_opts ** nf_all) > max_exact_states:
+        can_exact = False
+
+    exact_checks: list[bool] = []
+    has_infeasible = False
+    per_budget: list[dict[str, Any]] = []
+    all_candidates: list[dict[str, Any]] = []
+    upside_by_budget: list[dict[str, Any]] = []
+    max_kl_red = 0.0
+    max_wps_ratio = 1.0
+    kill_reasons: list[str] = []
+
+    base_min_bytes = sum(int(byte_costs[i, pinned[i]]) for i in pinned) + sum(
+        int(np.min(byte_costs[i])) for i in free_u_all
+    )
+    gcd_deltas: list[int] = []
+    for i in free_u_all:
+        mn = int(np.min(byte_costs[i]))
+        pos = sorted({int(byte_costs[i, k]) - mn for k in range(n_opts) if int(byte_costs[i, k]) > mn})
+        if pos:
+            gcd_deltas.append(pos[0])
+
+    for b_idx, b_cap in enumerate(budgets_int):
+        lat_caps = [(b_i, lat_grid[b_i][b_idx]) for b_i in sorted(lat_grid)]
+        try:
+            gcd_rep = solve_gcd_byte_budget(
+                gcd_deltas, b_cap, base_bytes=base_min_bytes, return_selection=False, max_dp_bytes=16 << 20
+            )
+        except ValueError:
+            gcd_rep = {
+                "feasible": bool(b_cap >= base_min_bytes),
+                "budget_bytes": b_cap,
+                "base_bytes": base_min_bytes,
+                "unit_bytes": math.gcd(*gcd_deltas) if gcd_deltas else 1,
+                "gcd_dp_skipped": True,
+            }
+
+        c_rows = [byte_costs.astype(np.float64)] + [lat_costs_by_b[b_i] for b_i, _ in lat_caps]
+        b_rows = [float(b_cap)] + [cap_ms for _, cap_ms in lat_caps]
+        c_stack = np.stack(c_rows, axis=0)
+        b_vec = np.array(b_rows, dtype=np.float64)
+
+        methods_out: dict[str, dict[str, Any] | None] = {}
+        # 1. uniform
+        best_unif: list[int] | None = None
+        best_unif_loss = float("inf")
+        for k in range(n_opts):
+            cand = [pinned[i] if i in pinned else k for i in range(n_units)]
+            if sum(int(byte_costs[i, cand[i]]) for i in range(n_units)) > b_cap:
+                continue
+            lat_ok = True
+            for b_i, cap_ms in lat_caps:
+                if sum(float(lat_costs_by_b[b_i][i, cand[i]]) for i in range(n_units)) > cap_ms:
+                    lat_ok = False
+                    break
+            if not lat_ok:
+                continue
+            lv = _eval_loss(cand)
+            if lv < best_unif_loss:
+                best_unif_loss = lv
+                best_unif = cand
+
+        # 2. sensitivity_only, 3. rushton
+        a_sens = _greedy_policy("sensitivity_only", b_cap, lat_caps)
+        a_rush = _greedy_policy("rushton", b_cap, lat_caps)
+
+        # 4. rco
+        a_rco: list[int] | None = None
+        rco_wall_ms = 0.0
+        try:
+            rco_r = solve_rco_multibudget_allocation(
+                d_f64,
+                c_stack,
+                b_vec,
+                is_moe=is_moe,
+                unit_layers=unit_layers,
+                unit_blocks=unit_blocks,
+                moe_coupling=moe_coupling,
+                eta=eta_f,
+                concavity_f=f_val,
+                h12_edges=h12_edges,
+                pinned_choices=pinned,
+                baseline_assignment=a_rush,
+                strict_interior=False,
+                general_anchor_weight=general_anchor_weight,
+                max_polish_swaps=max_polish_swaps,
+                seed=seed + b_idx,
+            )
+            a_rco = rco_r["assignment"]
+            rco_wall_ms = float(rco_r["wall_ms"])
+        except ValueError:
+            a_rco = None
+
+        budget_cands: list[dict[str, Any]] = []
+        for mname, massign in (
+            ("uniform", best_unif),
+            ("sensitivity_only", a_sens),
+            ("rushton", a_rush),
+            ("rco", a_rco),
+        ):
+            if massign is None:
+                methods_out[mname] = None
+                continue
+            _check_assign_wave0b(massign)
+            tb = sum(int(byte_costs[i, massign[i]]) for i in range(n_units))
+            lat_map = {
+                b_i: float(sum(float(lat_costs_by_b[b_i][i, massign[i]]) for i in range(n_units)))
+                for b_i in track_bs
+            }
+            rec: dict[str, Any] = {
+                "method": mname,
+                "budget_bytes": b_cap,
+                "assignment": list(massign),
+                "total_bytes": int(tb),
+                "est_latency_ms_b1": lat_map[1],
+                "est_latency_ms_by_b": lat_map,
+                "loss": float(_eval_loss(massign)),
+                "bucket_fits": _compute_bucket_fits(tb),
+            }
+            if mname == "rco":
+                rec["wall_ms"] = rco_wall_ms
+            methods_out[mname] = rec
+            budget_cands.append(rec)
+            all_candidates.append(rec)
+
+        feasible_any = len(budget_cands) > 0
+        if not feasible_any or b_cap < base_min_bytes:
+            has_infeasible = True
+
+        exact_rec: dict[str, Any] | None = None
+        if can_exact and feasible_any and methods_out["rco"] is not None:
+            try:
+                ex = solve_exact_exhaustive_allocation(
+                    d_f64,
+                    c_stack,
+                    b_vec,
+                    unit_layers=unit_layers,
+                    moe_coupling=moe_coupling,
+                    eta=eta_f,
+                    concavity_f=f_val,
+                    h12_edges=h12_edges,
+                    pinned_choices=pinned,
+                    max_states=max_exact_states,
+                )
+                ex_loss = float(ex["loss"])
+                rco_loss = float(methods_out["rco"]["loss"])
+                scale_e = max(abs(ex_loss), 1.0)
+                ok_ex = (rco_loss <= ex_loss + exact_gap_tol * scale_e + 1e-12) and (
+                    ex_loss <= rco_loss + 1e-12 * scale_e
+                )
+                exact_checks.append(ok_ex)
+                exact_rec = {
+                    "loss": ex_loss,
+                    "assignment": ex["assignment"],
+                    "passed": ok_ex,
+                    "gap": rco_loss - ex_loss,
+                }
+            except ValueError:
+                exact_checks.append(False)
+                exact_rec = {"passed": False, "error": "exhaustive solver found no feasible state"}
+
+        unif_rec = methods_out["uniform"]
+        if unif_rec is not None:
+            u_loss = float(unif_rec["loss"])
+            u_lat = float(unif_rec["est_latency_ms_b1"])
+            best_loss_here = min(float(c["loss"]) for c in budget_cands)
+            kl_red = ((u_loss - best_loss_here) / u_loss) if u_loss > 0.0 else 0.0
+            qual_lats = [float(c["est_latency_ms_b1"]) for c in budget_cands if float(c["loss"]) <= u_loss + 1e-12]
+            wps_ratio = (u_lat / min(qual_lats)) if (qual_lats and min(qual_lats) > 0.0) else 1.0
+            max_kl_red = max(max_kl_red, kl_red)
+            max_wps_ratio = max(max_wps_ratio, wps_ratio)
+            upside_by_budget.append(
+                {"budget_bytes": b_cap, "kl_reduction_frac": float(kl_red), "work_per_s_ratio": float(wps_ratio)}
+            )
+
+        per_budget.append(
+            {
+                "budget_bytes": b_cap,
+                "feasible": feasible_any,
+                "gcd_check": gcd_rep,
+                "methods": methods_out,
+                "exact": exact_rec,
+            }
+        )
+
+    # Non-dominated Pareto front over (total_bytes, est_latency_ms_b1, loss).
+    pareto_front: list[dict[str, Any]] = []
+    for i, ci in enumerate(all_candidates):
+        dominated = False
+        bi, li, oi = int(ci["total_bytes"]), float(ci["est_latency_ms_b1"]), float(ci["loss"])
+        for j, cj in enumerate(all_candidates):
+            if i == j:
+                continue
+            bj, lj, oj = int(cj["total_bytes"]), float(cj["est_latency_ms_b1"]), float(cj["loss"])
+            if bj <= bi and lj <= li + 1e-15 and oj <= oi + 1e-15 and (bj < bi or lj < li - 1e-15 or oj < oi - 1e-15):
+                dominated = True
+                break
+        if not dominated:
+            pareto_front.append(ci)
+    pareto_front.sort(key=lambda r: (int(r["total_bytes"]), float(r["est_latency_ms_b1"]), float(r["loss"])))
+
+    exact_check_passed: bool | None = (all(exact_checks) if exact_checks else None)
+    if has_infeasible:
+        kill_reasons.append("infeasible_budget")
+    if exact_check_passed is False:
+        kill_reasons.append("exact_check_failed")
+    if upside_by_budget and max_kl_red < 0.05 and max_wps_ratio < 1.10:
+        kill_reasons.append("insufficient_hindsight_upside")
+    elif not upside_by_budget and not has_infeasible:
+        # No uniform baseline fits, but mixed candidates do — mixed unlocks a previously infeasible budget.
+        pass
+    verdict = "KILL" if kill_reasons else "PASS"
+
+    return {
+        "codecs": canon_codecs,
+        "byte_costs": byte_costs,
+        "budgets": per_budget,
+        "candidates": all_candidates,
+        "pareto_front": pareto_front,
+        "exact_check_passed": exact_check_passed,
+        "hindsight_upside": {
+            "max_kl_reduction_frac": float(max_kl_red),
+            "max_work_per_s_ratio": float(max_wps_ratio),
+            "by_budget": upside_by_budget,
+        },
+        "verdict": verdict,
+        "kill_reasons": kill_reasons,
     }
 
 
