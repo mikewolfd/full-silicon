@@ -28,6 +28,32 @@ def _min_int(low: int):
     return _parse
 
 
+def _parse_prefix_disk_budget_mb(raw: str) -> int | str:
+    norm = str(raw).strip().lower()
+    if norm == "auto":
+        return "auto"
+    try:
+        val = int(norm)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"must be 'auto' or an integer >= 0, got {raw!r}"
+        ) from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"must be 'auto' or >= 0, got {val}")
+    return val
+
+
+def _resolve_cli_prefix_disk_budget_mb(args: argparse.Namespace) -> int:
+    from .paths import resolve_prefix_disk_budget_mb
+
+    # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
+    raw = getattr(args, "prefix_disk_budget_mb", 2048)
+    try:
+        return resolve_prefix_disk_budget_mb(raw)
+    except ValueError as exc:
+        raise ValueError(f"--prefix-disk-budget-mb: {exc}") from exc
+
+
 def _parse_nonneg_float(raw: str) -> float:
     try:
         val = float(raw)
@@ -46,9 +72,10 @@ def _add_prefix_disk_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--prefix-disk-budget-mb",
-        type=_min_int(0),
+        type=_parse_prefix_disk_budget_mb,
+        # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
         default=2048,
-        help="Maximum L2 SSD prefix cache budget in MiB (default: 2048)",
+        help="Maximum L2 SSD prefix cache budget in MiB, or opt-in 'auto' (8192 on >=24 GB, 4096 on <=16 GB; 0 disables writes; default: 2048)",
     )
     parser.add_argument(
         "--prefix-disk-min-tokens",
@@ -81,7 +108,7 @@ def _format_prefix_disk_status(args: argparse.Namespace) -> str:
     snap_codec = str(getattr(args, "prefix_disk_snapshot_codec", "auto"))
     codec_part = "" if snap_codec == "auto" else f",snapshot_codec={snap_codec}"
     return (
-        f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
+        f"on(budget_mb={_resolve_cli_prefix_disk_budget_mb(args)},"
         f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
         f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
         f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))}"
@@ -295,7 +322,7 @@ def _validate_common_args(args: argparse.Namespace) -> None:
     if hasattr(args, "port") and not (0 <= args.port <= 65535):
         raise ValueError(f"--port must be in 0..65535, got {args.port}")
     if getattr(args, "prefix_disk_dir", None):
-        budget_mb = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        budget_mb = _resolve_cli_prefix_disk_budget_mb(args)
         min_tok = int(getattr(args, "prefix_disk_min_tokens", 2048))
         min_hits = int(getattr(args, "prefix_disk_admission_min_hits", 2))
         if budget_mb < 0:
@@ -420,7 +447,7 @@ def _engine_kwargs(
         kwargs["xort_dir"] = str(args.xort_dir)
     if getattr(args, "prefix_disk_dir", None):
         kwargs["prefix_disk_dir"] = str(args.prefix_disk_dir)
-        kwargs["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        kwargs["prefix_disk_budget_mb"] = _resolve_cli_prefix_disk_budget_mb(args)
         kwargs["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
         kwargs["prefix_disk_admission_min_hits"] = int(
             getattr(args, "prefix_disk_admission_min_hits", 2)
@@ -780,7 +807,7 @@ def _cmd_serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             idle_kw["max_concurrent_streams"] = int(args.max_concurrent_streams)
         if getattr(args, "prefix_disk_dir", None):
             idle_kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
-            idle_kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+            idle_kw["prefix_disk_budget_mb"] = _resolve_cli_prefix_disk_budget_mb(args)
         eng: Any = SubprocessIdleEngineManager(
             "fast_qwen4.engine:FastQwen4Engine",
             **idle_kw,

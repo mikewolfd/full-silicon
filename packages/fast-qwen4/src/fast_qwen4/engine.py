@@ -5,9 +5,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from threading import RLock
 from typing import Any
+import warnings
 
 import mlx.core as mx
 import numpy as np
@@ -59,7 +61,13 @@ from .chat import (
 )
 from .grammar import Qwen4GrammarHelper
 from .model import load_qwen4_model
-from .paths import resolve_paths
+from .paths import (
+    _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB,
+    _DEFAULT_PREFIX_DISK_BUDGET_MB,
+    _normalize_prefix_disk_budget_policy,
+    resolve_paths,
+    resolve_prefix_disk_budget_mb,
+)
 from .ple import (
     PrefillPLEPrefetcher,
     ZipfianPackedPLECache,
@@ -679,7 +687,8 @@ class FastQwen4Engine:
         proud_basis: str | Path | None = None,
         prefix_cache_mb: int | str | None = "auto",
         prefix_disk_dir: str | Path | None = None,
-        prefix_disk_budget_mb: int = 2048,
+        # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
+        prefix_disk_budget_mb: int | str = 2048,
         prefix_disk_min_tokens: int = 2048,
         prefix_disk_admission_min_hits: int = 2,
         prefix_disk_pin_sessions: bool = False,
@@ -747,10 +756,9 @@ class FastQwen4Engine:
             raise ValueError(
                 f"l5_fused_swiglu_min_rows must be >= 0; got {l5_fused_swiglu_min_rows!r}"
             )
-        if isinstance(prefix_disk_budget_mb, bool) or int(prefix_disk_budget_mb) < 0:
-            raise ValueError(
-                f"prefix_disk_budget_mb must be >= 0; got {prefix_disk_budget_mb!r}"
-            )
+        prefix_disk_budget_req = _normalize_prefix_disk_budget_policy(
+            prefix_disk_budget_mb
+        )
         if isinstance(prefix_disk_snapshot_stride, bool) or int(prefix_disk_snapshot_stride) < 0:
             raise ValueError(
                 f"prefix_disk_snapshot_stride must be >= 0; got {prefix_disk_snapshot_stride!r}"
@@ -781,10 +789,17 @@ class FastQwen4Engine:
             resolved_prefix_budget_bytes = int(prefix_cache_mb) << 20
         self.prefix_cache_mb = prefix_cache_mb
         self._prefix_budget_bytes: int | None = resolved_prefix_budget_bytes
+        host_bytes = int(host_phys_memory_bytes(default=0) or 0)
         self.prefix_disk_dir: Path | None = (
             Path(prefix_disk_dir) if prefix_disk_dir is not None else None
         )
-        self.prefix_disk_budget_mb: int = int(prefix_disk_budget_mb)
+        self._prefix_disk_budget_mb_policy: int | str = prefix_disk_budget_mb
+        self.prefix_disk_budget_mb: int = (
+            prefix_disk_budget_req
+            if prefix_disk_budget_req is not None
+            else resolve_prefix_disk_budget_mb("auto", host_bytes=host_bytes)
+        )
+        self._warned_prefix_disk_bytes: int = 0
         self.prefix_disk_min_tokens: int = int(prefix_disk_min_tokens)
         self.prefix_disk_admission_min_hits: int = int(prefix_disk_admission_min_hits)
         self.prefix_disk_pin_sessions: bool = bool(prefix_disk_pin_sessions)
@@ -806,7 +821,6 @@ class FastQwen4Engine:
                 pin_session=self.prefix_disk_pin_sessions,
                 snapshot_codec=self.prefix_disk_snapshot_codec,
             )
-        host_bytes = int(host_phys_memory_bytes(default=0) or 0)
         raw_resident_head = load_options.get("resident_lm_head")
         resident_head_opt = raw_resident_head if isinstance(raw_resident_head, bool) else None
         init_low_mem = _is_low_mem_qwen4_profile(
@@ -1071,14 +1085,149 @@ class FastQwen4Engine:
             pds.pin_session(fkey, pinned=pinned)
             return True
 
+    def _estimate_prefix_snapshot_bytes(
+        self,
+        n_tokens: int,
+        *,
+        b_slots: int = 1,
+        mode_capacity: int | None = None,
+    ) -> int:
+        """Estimate L2 prefix disk bytes (QSA chain + GDN snapshot) captured during prefill for `n_tokens`."""
+        cfg = getattr(self.model, "config", None)
+        if cfg is None or n_tokens <= 0:
+            return 0
+        layer_types = getattr(cfg, "layer_types", None) or ()
+        if not layer_types:
+            return 0
+        slots = max(1, int(b_slots))
+        cap_for_mode = n_tokens if mode_capacity is None else max(int(mode_capacity), n_tokens)
+        n_gdn = sum(1 for lt in layer_types if lt == "linear_attention")
+        n_qsa = len(layer_types) - n_gdn
+        total = 0
+        if n_qsa > 0:
+            from .mtp import estimate_mtp_cache_bytes
+
+            kv_mode = self.resolve_kv_mode(cap_for_mode, b_slots=slots)
+            idx_mode = self.resolve_indexer_mode(cap_for_mode, b_slots=slots)
+            act_fn = getattr(self.model, "_activation_dtype", None)
+            act_dt = act_fn() if callable(act_fn) else None
+            dtype_bytes = int(getattr(act_dt, "size", 2))
+            transient_bf16 = bool(self.indexer_transient_bf16_prefill) and slots == 1
+            try:
+                per_layer = estimate_mtp_cache_bytes(
+                    n_tokens,
+                    config=cfg,
+                    batch_size=1,
+                    dtype_bytes=dtype_bytes,
+                    kv_mode=kv_mode,
+                    indexer_mode=idx_mode,
+                    indexer_transient_bf16_prefill=transient_bf16,
+                    metal_32b_available=_metal_active(),
+                )
+            except ValueError:
+                return 0
+            # `rolling.py` captures snapshots during prefill before `release_prefill_pooled_bf16()`.
+            total += n_qsa * (per_layer.peak_bytes if slots == 1 else per_layer.steady_bytes)
+        if n_gdn > 0:
+            nv = int(getattr(cfg, "linear_num_value_heads", 0) or 0)
+            dk = int(getattr(cfg, "linear_key_head_dim", 0) or 0)
+            dv = int(getattr(cfg, "linear_value_head_dim", 0) or 0)
+            elems = n_gdn * nv * dk * dv
+            gdn_mode = str(self.gdn_state_mode or "fp32").strip().lower()
+            if gdn_mode == "int8_ef4":
+                total += elems + (elems // 32) * 2 + (elems // 4) * 2
+            elif gdn_mode == "int8_blk32":
+                total += elems + (elems // 32) * 2
+            else:
+                total += elems * 4
+        return int(total)
+
+    def _warn_if_prefix_snapshot_exceeds_budget(
+        self,
+        n_tokens: int | None,
+        *,
+        estimated_bytes: int | None = None,
+        b_slots: int = 1,
+        mode_capacity: int | None = None,
+        queued_total: bool = False,
+    ) -> bool:
+        """Emit a `UserWarning` when a persisted prefix snapshot/chain exceeds `prefix_disk_budget_mb`."""
+        if self.prefix_disk_store is None or self.prefix_disk_budget_mb <= 0:
+            return False
+        budget_bytes = self.prefix_disk_budget_mb << 20
+        if estimated_bytes is None:
+            if n_tokens is None or n_tokens < self.prefix_disk_min_tokens:
+                return False
+            est_bytes = self._estimate_prefix_snapshot_bytes(
+                n_tokens, b_slots=b_slots, mode_capacity=mode_capacity
+            )
+        else:
+            est_bytes = int(estimated_bytes)
+        if est_bytes <= budget_bytes or est_bytes <= self._warned_prefix_disk_bytes:
+            return False
+        self._warned_prefix_disk_bytes = est_bytes
+        est_mib = est_bytes / float(1 << 20)
+        rec_mib = math.ceil(est_bytes / float(1 << 20))
+        policy_is_auto = (
+            isinstance(self._prefix_disk_budget_mb_policy, str)
+            and self._prefix_disk_budget_mb_policy.strip().lower() == "auto"
+        )
+        auto_mib = resolve_prefix_disk_budget_mb(
+            "auto", host_bytes=int(host_phys_memory_bytes(default=0) or 0)
+        )
+        hint = (
+            f"use 'auto' or >= {rec_mib}"
+            if (not policy_is_auto and rec_mib <= auto_mib)
+            else f"use >= {rec_mib}"
+        )
+        if queued_total:
+            warnings.warn(
+                f"Prefix disk flush saw admission rejections while total queued PrefixTree "
+                f"bytes (~{est_mib:.1f} MiB across all cached nodes) exceeded "
+                f"prefix_disk_budget_mb={self.prefix_disk_budget_mb} MiB; some entries may "
+                f"have been skipped due to budget limits or admission policy (e.g. hits < "
+                f"min_hits). Raise prefix_disk_budget_mb ({hint}) if oversize chains are "
+                f"being rejected.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return True
+        scope = (
+            f"for {n_tokens} tokens (~{est_mib:.1f} MiB)"
+            if n_tokens is not None
+            else f"(~{est_mib:.1f} MiB)"
+        )
+        warnings.warn(
+            f"Estimated prefix disk snapshot {scope} exceeds "
+            f"prefix_disk_budget_mb={self.prefix_disk_budget_mb} MiB; "
+            f"L2 SSD persistence will be skipped unless prefix_disk_budget_mb is raised "
+            f"({hint}).",
+            UserWarning,
+            stacklevel=2,
+        )
+        return True
+
     def flush_prefix_disk(self) -> int:
         """Flush all eligible RAM prefix chains across cached rolling schedulers to L2 SSD."""
         with self._lock:
             flushed = 0
+            budget_bytes = self.prefix_disk_budget_mb << 20
             for rolling_obj in list(self._rolling_cache.values()):
                 ptree = getattr(rolling_obj, "prefix_tree", None)
-                if ptree is not None and getattr(ptree, "disk_store", None) is not None:
+                ds = getattr(ptree, "disk_store", None) if ptree is not None else None
+                if ptree is not None and ds is not None:
+                    rejects_before = int(getattr(ds, "disk_admission_rejects", 0))
+                    held_before = int((ptree.stats() or {}).get("bytes_held", 0))
                     flushed += int(ptree.flush_to_disk())
+                    rejects_after = int(getattr(ds, "disk_admission_rejects", 0))
+                    if (
+                        budget_bytes > 0
+                        and rejects_after > rejects_before
+                        and held_before > budget_bytes
+                    ):
+                        self._warn_if_prefix_snapshot_exceeds_budget(
+                            None, estimated_bytes=held_before, queued_total=True
+                        )
             return flushed
 
     def clear_prefix_cache(self, *, clear_disk: bool = False) -> int:
@@ -3422,6 +3571,18 @@ class FastQwen4Engine:
             )
             req_slots = _default_b_slots(host_gib) if batch_size is None else int(batch_size)
             eff_b_slots = max(1, min(req_slots, max_slots, n_docs))
+            if self.prefix_disk_store is not None and self.prefix_disk_budget_mb > 0:
+                max_prompt_tokens = max((len(p) for p in encoded_prompts), default=0)
+                self._warn_if_prefix_snapshot_exceeds_budget(
+                    max_prompt_tokens,
+                    b_slots=eff_b_slots,
+                    mode_capacity=(
+                        max_prompt_tokens
+                        + (eff_think_budget or 0)
+                        + (1 if eff_enable else 0)
+                        + eff_ans_max
+                    ),
+                )
             if (trace := engine_trace(self)) is not None:
                 trace.requested_slots = req_slots
                 trace.result["slot_ceiling"] = max_slots
@@ -3624,7 +3785,7 @@ class FastQwen4Engine:
                 matcher = helper.new_matcher()
                 upfront = list(helper.upfront_ff[:eff_ans_max])
 
-            cache = self._make_b1_cache(max(cap, 1))
+            cache = None
 
             think_ids: list[int] = []
             generated_close = 0
@@ -3634,6 +3795,7 @@ class FastQwen4Engine:
             hidden = None
             if eff_enable:
                 assert eff_think_budget is not None and think_close_id is not None
+                cache = self._make_b1_cache(max(cap, 1))
                 hidden = self._prefill(prompt_ids, cache)
                 rng_think = np.random.default_rng(
                     None if seed is None else int(seed) ^ 0x51A7
@@ -3719,15 +3881,42 @@ class FastQwen4Engine:
                         speculative=speculative,
                     )
                 if stream_mtp_draft_k > 0:
-                    from .mtp import MAX_MTP_DRAFT_K, _MtpDraftTracker
+                    from .mtp import (
+                        MAX_MTP_DRAFT_K,
+                        _MtpDraftTracker,
+                        check_mtp_two_cap,
+                        mtp_cache_kwargs_from_target,
+                    )
 
+                    cache_cap = max(cap, 1)
+                    mtp_cap = cache_cap + MAX_MTP_DRAFT_K + 4
+                    two_cap = check_mtp_two_cap(
+                        self.model.config,
+                        mtp_cap,
+                        target_capacity=cache_cap,
+                        kv_mode=self.resolve_kv_mode(cache_cap, b_slots=1),
+                        indexer_mode=self.resolve_indexer_mode(cache_cap, b_slots=1),
+                        indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                        dtype_bytes=int(getattr(self.model._activation_dtype(), "size", 2)),
+                        wired_limit_bytes=_WIRED_LIMIT if self._limits._active else None,
+                    )
+                    if two_cap is not None and not two_cap.allow_mtp:
+                        stream_mtp_draft_k = 0
+                cache = self._make_b1_cache(max(cap, 1))
+                if stream_mtp_draft_k > 0:
                     prompt_in_stream = prompt_ids + upfront
                     stream_mtp_tracker = _MtpDraftTracker(
-                        self.model, cap + MAX_MTP_DRAFT_K + 4
+                        self.model,
+                        mtp_cap,
+                        **mtp_cache_kwargs_from_target(
+                            cache,
+                            indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                        ),
                     )
                     stream_last_streams = self._prefill_with_streams(
                         prompt_in_stream, cache, stream_mtp_tracker
                     )
+                    stream_mtp_tracker.release_prefill_pooled_bf16()
                 else:
                     hidden = self._prefill(prompt_ids + upfront, cache)
 

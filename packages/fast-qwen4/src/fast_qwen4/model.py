@@ -1954,7 +1954,16 @@ class Qwen4DecoderLayer(nn.Module):
         return self
 
     def decode_b1(
-        self, hidden, normed, cache, *, ple_state=None, ple_embeds=None, next_norm=None
+        self,
+        hidden,
+        normed,
+        cache,
+        *,
+        ple_state=None,
+        ple_embeds=None,
+        next_norm=None,
+        fast_attn_hc: bool | None = None,
+        fast_mlp_hc: bool | None = None,
     ):
         if self.ple is not None:
             hidden = hidden + self.ple(
@@ -1963,7 +1972,7 @@ class Qwen4DecoderLayer(nn.Module):
         attn_hc = self.attn_hyper_connection
         if normed is None:
             normed = b1.hc_norm(hidden, attn_hc.hc_norm)
-        mixed, gates = b1.hc_mix(attn_hc, normed)
+        mixed, gates = _mix_hc_b1(attn_hc, normed, use_fast=fast_attn_hc)
         if self.is_linear:
             branch = self.linear_attn(mixed, cache, fast_b1=True)
         else:
@@ -1971,7 +1980,7 @@ class Qwen4DecoderLayer(nn.Module):
 
         mlp_hc = self.mlp_hyper_connection
         hidden, normed = b1.hc_write_norm(hidden, branch, gates, mlp_hc.hc_norm)
-        mixed, gates = b1.hc_mix(mlp_hc, normed)
+        mixed, gates = _mix_hc_b1(mlp_hc, normed, use_fast=fast_mlp_hc)
         if next_norm is None:
             return hc_write(hidden, self.mlp(mixed, fast_b1=True), gates), None
         if self.mlp.fp32_router:
@@ -2162,6 +2171,14 @@ def _mixer(config, *, use_combine=True):
         config.rms_norm_eps,
         use_combine=use_combine,
     )
+
+
+def _mix_hc_b1(hc, normed, *, use_fast: bool | None = None):
+    """Run fused Q8 `b1.hc_mix` when supported, else fall back to `Qwen4GatedResidual`."""
+    if b1.supports_hc(hc) if use_fast is None else use_fast:
+        mixed, gates = b1.hc_mix(hc, normed)
+        return (mixed, gates) if hc.use_combine else mixed
+    return hc.mix_from_normed(normed)
 
 
 def _qsa_cache(
@@ -3172,6 +3189,7 @@ class Qwen4LanguageModel(nn.Module):
         self._cold_lm_head = None
         self.ple_embeddings = {}
         self._fast_b1_weights = None
+        self._fast_b1_hc = None
         self._model_dir = None
         self._fp32_router = eff_fp32_router
         self._expert_offload_pool = None
@@ -3358,6 +3376,7 @@ class Qwen4LanguageModel(nn.Module):
             layer.pack(release_sources=release_sources)
         self.hyper_connection_mixer.pack(release_sources=release_sources)
         self._fast_b1_weights = None
+        self._fast_b1_hc = None
         return self
 
     def can_use_fast_b1_decode(self, cache):
@@ -3382,13 +3401,11 @@ class Qwen4LanguageModel(nn.Module):
                 and (c.num_attention_heads, c.num_key_value_heads, c.head_dim)
                 == (16, 2, 256)
                 and c.output_gate_type == "sigmoid"
+                and self._activation_dtype() == mx.bfloat16
                 and self.layers
                 and self.layers[0].ple is None
-                and b1.supports_hc(self.hyper_connection_mixer)
                 and all(
-                    b1.supports_hc(layer.attn_hyper_connection)
-                    and b1.supports_hc(layer.mlp_hyper_connection)
-                    and (
+                    (
                         (
                             layer.linear_attn if layer.is_linear else layer.self_attn
                         )._packed
@@ -3399,6 +3416,20 @@ class Qwen4LanguageModel(nn.Module):
                 )
             )
             self._fast_b1_weights = bool(supported)
+            self._fast_b1_hc = (
+                (
+                    tuple(
+                        (
+                            bool(b1.supports_hc(layer.attn_hyper_connection)),
+                            bool(b1.supports_hc(layer.mlp_hyper_connection)),
+                        )
+                        for layer in self.layers
+                    ),
+                    bool(b1.supports_hc(self.hyper_connection_mixer)),
+                )
+                if self._fast_b1_weights
+                else None
+            )
         return self._fast_b1_weights and all(
             isinstance(entry, DeltaSlotCache)
             and entry.state_mode in ("fp32", "int8_ef4")
@@ -3417,6 +3448,10 @@ class Qwen4LanguageModel(nn.Module):
             if self.layers[i + 1].ple is None
             else None
         )
+        fast_hc = getattr(self, "_fast_b1_hc", None) if self._fast_b1_weights else None
+        fast_attn_hc, fast_mlp_hc = (
+            fast_hc[0][i] if fast_hc is not None else (None, None)
+        )
         return self.layers[i].decode_b1(
             h,
             normed,
@@ -3424,6 +3459,8 @@ class Qwen4LanguageModel(nn.Module):
             ple_state=cache.ple_states.get(i),
             ple_embeds=ple_embeds,
             next_norm=next_hc.hc_norm if next_hc is not None else None,
+            fast_attn_hc=fast_attn_hc,
+            fast_mlp_hc=fast_mlp_hc,
         )
 
     def start_decode_b1(self, inputs, cache):
@@ -3464,7 +3501,11 @@ class Qwen4LanguageModel(nn.Module):
             h, normed = self._decode_b1_layer(i, h, normed, cache, side)
             if i % 4 == 0:
                 mx.async_eval(h, normed) if normed is not None else mx.async_eval(h)
-        mixed, _ = b1.hc_mix(self.hyper_connection_mixer, normed)
+        fast_hc = getattr(self, "_fast_b1_hc", None) if self._fast_b1_weights else None
+        fast_mixer = fast_hc[1] if fast_hc is not None else None
+        if normed is None:
+            normed = b1.hc_norm(h, self.hyper_connection_mixer.hc_norm)
+        mixed = _mix_hc_b1(self.hyper_connection_mixer, normed, use_fast=fast_mixer)
         return (mixed, h) if return_streams else mixed
 
     def forward_streams(
