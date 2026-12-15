@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 import inspect
+import math
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -21,7 +22,11 @@ from fast_shared.grammar import (
     take_ff_prefix,
     validate_token_non_poisoning,
 )
-from fast_shared.hw_check import probe_host_hardware, supports_apple10_nax
+from fast_shared.hw_check import (
+    host_phys_memory_bytes,
+    probe_host_hardware,
+    supports_apple10_nax,
+)
 from fast_shared.mtp_breaker import (
     MtpCircuitBreaker as _MtpCircuitBreaker,
     MtpCircuitBreakerConfig,
@@ -57,6 +62,10 @@ if TYPE_CHECKING:
 MAX_MTP_DRAFT_K = 4
 MAX_MTP_VERIFY_ROWS = 5
 _TOP_M_CONSTRAINED = 16
+DECIMAL_MEMORY_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
+_DECIMAL_GB: int = 1_000_000_000
+_DECIMAL_BUCKET_MATCH_TOL_GIB: float = 0.5
+_INDEXER_32B_BYTES_PER_BLOCK: int = 32
 # Canonical Qwen4 vision control/pad IDs (`QWEN4_VISION_START_ID`, `QWEN4_VISION_END_ID`,
 # `QWEN4_IMAGE_TOKEN_ID` from `.vision`, kept inline here to avoid importing PIL on text paths).
 _QWEN4_VISION_TOKEN_IDS: frozenset[int] = frozenset((248053, 248054, 248056))
@@ -83,6 +92,444 @@ def _require_non_bool_int(val: Any, name: str) -> int:
     if isinstance(val, (bool, np.bool_)):
         raise ValueError(f"{name} must be an integer, not bool; got {val!r}")
     return int(val)
+
+
+@dataclass(frozen=True)
+class MtpCacheByteEstimate:
+    """Exact byte breakdown for a single-layer QSA MTP draft cache (`fs-mwzc`)."""
+
+    kv_bytes: int
+    bf16_window_bytes: int
+    index_keys_bytes: int
+    positions_bytes: int
+    pooled_keys_bytes: int
+    transient_pooled_bf16_bytes: int
+    indexer_32b_bytes: int
+
+    @property
+    def steady_bytes(self) -> int:
+        return (
+            self.kv_bytes
+            + self.bf16_window_bytes
+            + self.index_keys_bytes
+            + self.positions_bytes
+            + self.pooled_keys_bytes
+            + self.indexer_32b_bytes
+        )
+
+    @property
+    def peak_bytes(self) -> int:
+        return self.steady_bytes + self.transient_pooled_bf16_bytes
+
+
+@dataclass(frozen=True)
+class MtpTwoCapDecision:
+    """Two-Cap UMA gate decision for allocating a Qwen4 MTP draft cache (`fs-mwzc`)."""
+
+    allow_mtp: bool
+    bucket_gb: int
+    policy_fraction: float
+    wired_cap_bytes: int
+    decimal_cap_bytes: int | None
+    binding_cap_bytes: int
+    binding_source: str
+    target_bytes: int
+    mtp_bytes: int
+    mtp_steady_bytes: int
+    projected_total_bytes: int
+    headroom_bytes: int
+    target_fits_alone: bool
+
+
+def wired_policy_bytes(bucket_gb: int) -> int:
+    """Exact binary-GiB wired Metal ceiling matching Lean `wiredPolicyBytes` and `fast_worker.placement`."""
+    gb = _require_non_bool_int(bucket_gb, "bucket_gb")
+    if gb <= 0:
+        raise ValueError(f"bucket_gb must be positive, got {bucket_gb!r}")
+    gib_bytes = gb << 30
+    if gb <= 24:
+        return (gib_bytes * 72) // 100
+    if gb >= 48:
+        return (gib_bytes * 75) // 100
+    return (gib_bytes * (552 + gb)) // 800
+
+
+def match_decimal_memory_bucket_gb(host_bytes: int | None) -> int | None:
+    """Match `host_bytes` (binary GiB) to a canonical `8/16/24/36/48 GB` bucket, or `None`."""
+    if host_bytes is None:
+        return None
+    hb = _require_non_bool_int(host_bytes, "host_bytes")
+    if hb <= 0:
+        return None
+    ram_gib = hb / float(1 << 30)
+    for bucket in DECIMAL_MEMORY_BUCKETS_GB:
+        if abs(ram_gib - float(bucket)) <= _DECIMAL_BUCKET_MATCH_TOL_GIB:
+            return bucket
+    return None
+
+
+def _validate_policy_fraction(policy_fraction: float) -> tuple[float, int]:
+    if isinstance(policy_fraction, (bool, np.bool_)):
+        raise ValueError(f"policy_fraction must be a float, not bool; got {policy_fraction!r}")
+    pf = float(policy_fraction)
+    if not math.isfinite(pf) or not (0.78 - 1e-12 <= pf <= 0.80 + 1e-12):
+        raise ValueError(f"policy_fraction must be in [0.78, 0.80], got {policy_fraction!r}")
+    return pf, int(round(pf * 10_000.0))
+
+
+def two_cap_bucket_bytes(
+    bucket_gb: int,
+    *,
+    policy_fraction: float = 0.78,
+    wired_limit_bytes: int | None = None,
+) -> tuple[int, str, int, int]:
+    """Return `(binding_cap, binding_source, wired_cap, decimal_cap)` for `8/16/24/36/48 GB`.
+
+    Combines Lean `wiredPolicyBytes` (binary GiB piecewise `0.72..0.75`) with the
+    exact integer decimal bucket cap `bucket_gb * 1_000_000_000 * bps // 10_000`
+    (never binary `0.78 * host_bytes`).
+    """
+    gb = _require_non_bool_int(bucket_gb, "bucket_gb")
+    if gb not in DECIMAL_MEMORY_BUCKETS_GB:
+        raise ValueError(
+            f"bucket_gb must be one of {DECIMAL_MEMORY_BUCKETS_GB}, got {bucket_gb!r}"
+        )
+    _, bps = _validate_policy_fraction(policy_fraction)
+    decimal_cap = (gb * _DECIMAL_GB * bps) // 10_000
+    wired_cap = wired_policy_bytes(gb)
+    if wired_limit_bytes is not None:
+        wl = _require_non_bool_int(wired_limit_bytes, "wired_limit_bytes")
+        if wl < 0:
+            raise ValueError(f"wired_limit_bytes must be non-negative, got {wired_limit_bytes!r}")
+        if wl > 0:
+            wired_cap = min(wired_cap, wl)
+    if wired_cap <= decimal_cap:
+        return wired_cap, "wired_policy", wired_cap, decimal_cap
+    return decimal_cap, "decimal_bucket", wired_cap, decimal_cap
+
+
+def estimate_mtp_cache_bytes(
+    capacity: int,
+    *,
+    config: Any = None,
+    batch_size: int = 1,
+    n_kv_heads: int | None = None,
+    head_dim: int | None = None,
+    index_head_dim: int | None = None,
+    compress_ratio: int | None = None,
+    group_size: int = 64,
+    dtype_bytes: int = 2,
+    kv_mode: str = "bf16",
+    indexer_mode: str = "bf16",
+    indexer_transient_bf16_prefill: bool = False,
+    index_tail_ring: int | None = 32,
+    bf16_window: bool | None = None,
+    n_sinks: int = 8,
+    n_hot: int = 32,
+    metal_32b_available: bool = True,
+) -> MtpCacheByteEstimate:
+    """Estimate exact QSA cache byte allocation matching `BatchQSAKVCache` layout (`fs-mwzc`)."""
+    cap = _require_non_bool_int(capacity, "capacity")
+    b = _require_non_bool_int(batch_size, "batch_size")
+    h_kv = (
+        int(getattr(config, "num_key_value_heads", 2))
+        if n_kv_heads is None
+        else _require_non_bool_int(n_kv_heads, "n_kv_heads")
+    )
+    hd = (
+        int(getattr(config, "head_dim", 256))
+        if head_dim is None
+        else _require_non_bool_int(head_dim, "head_dim")
+    )
+    d_idx = (
+        int(getattr(config, "indexer_head_dim", getattr(config, "index_head_dim", 128)))
+        if index_head_dim is None
+        else _require_non_bool_int(index_head_dim, "index_head_dim")
+    )
+    ratio = (
+        int(getattr(config, "indexer_compress_ratio", 4))
+        if compress_ratio is None
+        else _require_non_bool_int(compress_ratio, "compress_ratio")
+    )
+    gs = _require_non_bool_int(group_size, "group_size")
+    elem = _require_non_bool_int(dtype_bytes, "dtype_bytes")
+    if min(cap, b, h_kv, hd, d_idx, ratio, elem) <= 0:
+        raise ValueError("MTP cache dimensions must be positive")
+    if (
+        kv_mode not in ("bf16", "q8", "q4_quarot")
+        or (kv_mode == "q8" and (gs not in (32, 64, 128) or hd % gs != 0))
+        or (kv_mode == "q4_quarot" and (gs != 64 or hd % 64 != 0))
+    ):
+        raise ValueError(f"invalid QSA KV quantization: kv_mode={kv_mode!r}, group_size={gs}")
+    if indexer_mode not in ("bf16", "rb2_112_32b", "composed_jensen_32b"):
+        raise ValueError(f"invalid QSA indexer_mode {indexer_mode!r}")
+    if indexer_mode != "bf16" and d_idx != 128:
+        raise ValueError("32B QSA indexer requires index_head_dim=128")
+    if index_tail_ring is not None:
+        ring = _require_non_bool_int(index_tail_ring, "index_tail_ring")
+        if ring < ratio or ring % ratio != 0:
+            raise ValueError("index_tail_ring must be None or a positive multiple of compress_ratio")
+    else:
+        ring = None
+    eff_sinks = _require_non_bool_int(n_sinks, "n_sinks")
+    eff_hot = _require_non_bool_int(n_hot, "n_hot")
+    if eff_sinks < 0 or eff_hot < 0:
+        raise ValueError(f"n_sinks and n_hot must be non-negative; got {(eff_sinks, eff_hot)}")
+
+    if kv_mode == "bf16":
+        kv_per_head_tok = hd * elem
+    else:
+        kv_bits = 4 if kv_mode == "q4_quarot" else 8
+        pack_d = (hd * kv_bits) // 32
+        kv_per_head_tok = pack_d * 4 + 2 * (hd // gs) * elem
+    kv_bytes = 2 * b * cap * h_kv * kv_per_head_tok
+
+    has_window = (kv_mode == "q4_quarot") if bf16_window is None else bool(bf16_window and kv_mode != "bf16")
+    bf16_window_bytes = 2 * b * (eff_sinks + eff_hot) * h_kv * hd * elem if has_window else 0
+
+    idx_cap = ring if (ring is not None and cap > ring) else cap
+    index_keys_bytes = b * idx_cap * d_idx * elem
+    positions_bytes = b * cap * 3 * 4
+
+    n_blocks = cap // ratio
+    full_pooled_bf16 = b * n_blocks * d_idx * elem
+    drop_pooled = bool(indexer_mode != "bf16" and metal_32b_available)
+    if drop_pooled:
+        pooled_keys_bytes = 0
+        transient_pooled_bf16_bytes = (
+            full_pooled_bf16 if (indexer_transient_bf16_prefill and b == 1) else 0
+        )
+    else:
+        pooled_keys_bytes = full_pooled_bf16
+        transient_pooled_bf16_bytes = 0
+    indexer_32b_bytes = (
+        b * n_blocks * _INDEXER_32B_BYTES_PER_BLOCK if indexer_mode != "bf16" else 0
+    )
+    return MtpCacheByteEstimate(
+        kv_bytes=kv_bytes,
+        bf16_window_bytes=bf16_window_bytes,
+        index_keys_bytes=index_keys_bytes,
+        positions_bytes=positions_bytes,
+        pooled_keys_bytes=pooled_keys_bytes,
+        transient_pooled_bf16_bytes=transient_pooled_bf16_bytes,
+        indexer_32b_bytes=indexer_32b_bytes,
+    )
+
+
+def evaluate_mtp_two_cap_gate(
+    target_bytes: int,
+    mtp_estimate: MtpCacheByteEstimate | int,
+    *,
+    bucket_gb: int,
+    policy_fraction: float = 0.78,
+    wired_limit_bytes: int | None = None,
+    include_transient_prefill: bool = True,
+) -> MtpTwoCapDecision:
+    """Evaluate whether `target_bytes + mtp_bytes <= binding_cap` for a canonical decimal bucket."""
+    tgt = _require_non_bool_int(target_bytes, "target_bytes")
+    if tgt < 0:
+        raise ValueError(f"target_bytes must be non-negative, got {target_bytes!r}")
+    if isinstance(mtp_estimate, MtpCacheByteEstimate):
+        mtp_peak = mtp_estimate.peak_bytes if include_transient_prefill else mtp_estimate.steady_bytes
+        mtp_steady = mtp_estimate.steady_bytes
+    else:
+        mtp_val = _require_non_bool_int(mtp_estimate, "mtp_estimate")
+        if mtp_val < 0:
+            raise ValueError(f"mtp_estimate must be non-negative, got {mtp_estimate!r}")
+        mtp_peak = mtp_val
+        mtp_steady = mtp_val
+    pf, _ = _validate_policy_fraction(policy_fraction)
+    binding_cap, binding_source, wired_cap, decimal_cap = two_cap_bucket_bytes(
+        bucket_gb,
+        policy_fraction=pf,
+        wired_limit_bytes=wired_limit_bytes,
+    )
+    projected = tgt + mtp_peak
+    return MtpTwoCapDecision(
+        allow_mtp=(projected <= binding_cap),
+        bucket_gb=int(bucket_gb),
+        policy_fraction=pf,
+        wired_cap_bytes=wired_cap,
+        decimal_cap_bytes=decimal_cap,
+        binding_cap_bytes=binding_cap,
+        binding_source=binding_source,
+        target_bytes=tgt,
+        mtp_bytes=mtp_peak,
+        mtp_steady_bytes=mtp_steady,
+        projected_total_bytes=projected,
+        headroom_bytes=binding_cap - projected,
+        target_fits_alone=(tgt <= binding_cap),
+    )
+
+
+def evaluate_mtp_two_cap_buckets(
+    target_bytes: int,
+    mtp_estimate: MtpCacheByteEstimate | int,
+    *,
+    buckets_gb: Sequence[int] = DECIMAL_MEMORY_BUCKETS_GB,
+    policy_fraction: float = 0.78,
+    wired_limit_bytes: int | None = None,
+    include_transient_prefill: bool = True,
+) -> dict[int, MtpTwoCapDecision]:
+    """Evaluate `evaluate_mtp_two_cap_gate` across the `8/16/24/36/48 GB` decimal buckets."""
+    return {
+        int(gb): evaluate_mtp_two_cap_gate(
+            target_bytes,
+            mtp_estimate,
+            bucket_gb=gb,
+            policy_fraction=policy_fraction,
+            wired_limit_bytes=wired_limit_bytes,
+            include_transient_prefill=include_transient_prefill,
+        )
+        for gb in buckets_gb
+    }
+
+
+def _current_metal_active_bytes() -> int:
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return 0
+    fn = getattr(mx, "get_active_memory", None)
+    return int(fn()) if callable(fn) else 0
+
+
+def check_mtp_two_cap(
+    config: Any,
+    capacity: int,
+    *,
+    target_capacity: int | None = None,
+    target_bytes: int | None = None,
+    kv_mode: str = "bf16",
+    indexer_mode: str = "bf16",
+    indexer_transient_bf16_prefill: bool = False,
+    dtype_bytes: int = 2,
+    batch_size: int = 1,
+    bucket_gb: int | None = None,
+    host_bytes: int | None = None,
+    policy_fraction: float = 0.78,
+    wired_limit_bytes: int | None = None,
+    metal_32b_available: bool | None = None,
+    include_transient_prefill: bool = True,
+) -> MtpTwoCapDecision | None:
+    """Auto-gate MTP draft-cache allocation against the active host/bucket Two-Cap ceiling.
+
+    Returns `None` only when neither `bucket_gb` nor a positive `host_bytes` can
+    be determined. Non-canonical RAM sizes (e.g. `64 GiB`) are bounded by
+    `wired_policy_bytes` without artificially clamping to the `48 GB` bucket.
+    """
+    eff_metal = (
+        bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+        if metal_32b_available is None
+        else bool(metal_32b_available)
+    )
+    mtp_cap = max(_require_non_bool_int(capacity, "capacity"), 16)
+    mtp_est = estimate_mtp_cache_bytes(
+        mtp_cap,
+        config=config,
+        batch_size=batch_size,
+        dtype_bytes=dtype_bytes,
+        kv_mode=kv_mode,
+        indexer_mode=indexer_mode,
+        indexer_transient_bf16_prefill=indexer_transient_bf16_prefill,
+        metal_32b_available=eff_metal,
+    )
+    if target_bytes is not None:
+        eff_target = _require_non_bool_int(target_bytes, "target_bytes")
+    else:
+        eff_target = _current_metal_active_bytes()
+        if target_capacity is not None:
+            tgt_cap = max(_require_non_bool_int(target_capacity, "target_capacity"), 1)
+            layer_types = getattr(config, "layer_types", None) or ()
+            n_qsa = sum(1 for lt in layer_types if lt != "linear_attention")
+            if n_qsa > 0:
+                per_layer = estimate_mtp_cache_bytes(
+                    tgt_cap,
+                    config=config,
+                    batch_size=batch_size,
+                    dtype_bytes=dtype_bytes,
+                    kv_mode=kv_mode,
+                    indexer_mode=indexer_mode,
+                    indexer_transient_bf16_prefill=indexer_transient_bf16_prefill,
+                    metal_32b_available=eff_metal,
+                )
+                eff_target += n_qsa * (
+                    per_layer.peak_bytes if include_transient_prefill else per_layer.steady_bytes
+                )
+
+    if bucket_gb is not None:
+        return evaluate_mtp_two_cap_gate(
+            eff_target,
+            mtp_est,
+            bucket_gb=bucket_gb,
+            policy_fraction=policy_fraction,
+            wired_limit_bytes=wired_limit_bytes,
+            include_transient_prefill=include_transient_prefill,
+        )
+
+    eff_host = host_phys_memory_bytes(default=0) if host_bytes is None else _require_non_bool_int(host_bytes, "host_bytes")
+    if eff_host <= 0:
+        return None
+    matched = match_decimal_memory_bucket_gb(eff_host)
+    if matched is not None:
+        return evaluate_mtp_two_cap_gate(
+            eff_target,
+            mtp_est,
+            bucket_gb=matched,
+            policy_fraction=policy_fraction,
+            wired_limit_bytes=wired_limit_bytes,
+            include_transient_prefill=include_transient_prefill,
+        )
+    pf, _ = _validate_policy_fraction(policy_fraction)
+    rounded_gib = max(1, int(round(eff_host / float(1 << 30))))
+    wired_cap = wired_policy_bytes(rounded_gib)
+    if wired_limit_bytes is not None:
+        wl = _require_non_bool_int(wired_limit_bytes, "wired_limit_bytes")
+        if wl < 0:
+            raise ValueError(f"wired_limit_bytes must be non-negative, got {wired_limit_bytes!r}")
+        if wl > 0:
+            wired_cap = min(wired_cap, wl)
+    mtp_used = mtp_est.peak_bytes if include_transient_prefill else mtp_est.steady_bytes
+    projected = eff_target + mtp_used
+    return MtpTwoCapDecision(
+        allow_mtp=(projected <= wired_cap),
+        bucket_gb=rounded_gib,
+        policy_fraction=pf,
+        wired_cap_bytes=wired_cap,
+        decimal_cap_bytes=None,
+        binding_cap_bytes=wired_cap,
+        binding_source="wired_policy",
+        target_bytes=eff_target,
+        mtp_bytes=mtp_used,
+        mtp_steady_bytes=mtp_est.steady_bytes,
+        projected_total_bytes=projected,
+        headroom_bytes=wired_cap - projected,
+        target_fits_alone=(eff_target <= wired_cap),
+    )
+
+
+def mtp_cache_kwargs_from_target(
+    target_cache: Any,
+    *,
+    indexer_transient_bf16_prefill: bool | None = None,
+) -> dict[str, Any]:
+    """Extract resolved QSA KV and indexer kwargs from the first target QSA layer cache."""
+    layers = getattr(target_cache, "layers", None)
+    if layers is None:
+        return {}
+    for entry in layers:
+        if isinstance(entry, BatchQSAKVCache):
+            out: dict[str, Any] = {"kv_mode": str(entry.kv_mode)}
+            indexer_mode = str(entry.indexer_mode)
+            if indexer_mode != "bf16":
+                out["indexer_mode"] = indexer_mode
+                out["indexer_jensen_beta"] = entry.indexer_jensen_beta
+                out["indexer_seed"] = entry.indexer_seed
+                out["indexer_transient_bf16_prefill"] = bool(
+                    getattr(entry, "_transient_bf16_prefill_init", False)
+                    if indexer_transient_bf16_prefill is None
+                    else indexer_transient_bf16_prefill
+                )
+            return out
+    return {}
 
 
 def _sanitize_suffix_tokens(
@@ -191,6 +638,11 @@ class _MtpDraftTracker:
         capacity: int,
         *,
         max_pending_catchup: int = 64,
+        kv_mode: str = "bf16",
+        indexer_mode: str = "bf16",
+        indexer_jensen_beta: float | None = None,
+        indexer_seed: int | None = None,
+        indexer_transient_bf16_prefill: bool = False,
     ) -> None:
         if model.mtp is None:
             raise ValueError("MTP tracker requires model.mtp to be loaded")
@@ -203,8 +655,22 @@ class _MtpDraftTracker:
                 f"max_pending_catchup must be positive, got {max_pending_catchup}"
             )
         self.model = model
-        self.cache = model.mtp.make_cache(
-            max(eff_capacity, 16), batch_size=1, dtype=model._activation_dtype()
+        make_cache_fn = model.mtp.make_cache
+        cache_kw: dict[str, Any] = {}
+        for name, (val, default_val) in (
+            ("kv_mode", (kv_mode, "bf16")),
+            ("indexer_mode", (indexer_mode, "bf16")),
+            ("indexer_jensen_beta", (indexer_jensen_beta, None)),
+            ("indexer_seed", (indexer_seed, None)),
+            ("indexer_transient_bf16_prefill", (bool(indexer_transient_bf16_prefill), False)),
+        ):
+            if val != default_val or _accepts_kwarg(make_cache_fn, name):
+                cache_kw[name] = val
+        self.cache = make_cache_fn(
+            max(eff_capacity, 16),
+            batch_size=1,
+            dtype=model._activation_dtype(),
+            **cache_kw,
         )
         self.max_pending_catchup: int = eff_max_pending
         self._catchup = LazyMtpCatchupTracker(max_pending=eff_max_pending)
@@ -252,6 +718,11 @@ class _MtpDraftTracker:
 
     def free_columns(self) -> int:
         return max(0, int(self.cache.cap) - int(self.cache.offsets[0]))
+
+    def release_prefill_pooled_bf16(self) -> int:
+        """Free transient BF16 `pooled_keys` on the MTP draft cache after prefill."""
+        rel = getattr(self.cache, "release_prefill_pooled_bf16", None)
+        return int(rel()) if callable(rel) else 0
 
     def warm_chunk(
         self,
@@ -783,7 +1254,13 @@ def _iter_decode_mtp(
             model,
             max(remaining + MAX_MTP_DRAFT_K + 4, 16),
             max_pending_catchup=eff_max_pending_catchup,
+            **mtp_cache_kwargs_from_target(
+                state.cache, indexer_transient_bf16_prefill=False
+            ),
         )
+        rel_mtp = getattr(tracker, "release_prefill_pooled_bf16", None)
+        if callable(rel_mtp):
+            rel_mtp()
         explicit_ple_caches = ple_packed_caches is not None
         if not explicit_ple_caches:
             get_ple_caches = getattr(engine, "_get_ple_packed_caches", None)
@@ -1939,9 +2416,12 @@ def _choose_verify_row(
 
 
 __all__ = [
+    "DECIMAL_MEMORY_BUCKETS_GB",
     "MAX_MTP_DRAFT_K",
     "MAX_MTP_VERIFY_ROWS",
+    "MtpCacheByteEstimate",
     "MtpCircuitBreakerConfig",
+    "MtpTwoCapDecision",
     "_ConstrainedMtpWalker",
     "_MtpCircuitBreaker",
     "_MtpDraftTracker",
@@ -1950,8 +2430,16 @@ __all__ = [
     "_verify_constrained_mtp_round",
     "build_prompt_ngrams",
     "can_use_single_submission_mtp",
+    "check_mtp_two_cap",
     "clear_mtp_probe_cache",
+    "estimate_mtp_cache_bytes",
+    "evaluate_mtp_two_cap_buckets",
+    "evaluate_mtp_two_cap_gate",
+    "match_decimal_memory_bucket_gb",
+    "mtp_cache_kwargs_from_target",
     "recommended_mtp_breaker_config",
     "recommended_mtp_draft_k",
     "run_decode_mtp",
+    "two_cap_bucket_bytes",
+    "wired_policy_bytes",
 ]

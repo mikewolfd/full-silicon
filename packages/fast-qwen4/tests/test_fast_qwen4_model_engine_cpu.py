@@ -136,7 +136,7 @@ def test_config_parsing_and_cached_metadata(cfg):
 
 @pytest.mark.parametrize("mode", ["fp32", "bf16", "int8_blk32", "int8_ef4"])
 def test_gdn_reference_and_storage(cfg, mode):
-    layer = Qwen4GatedDeltaNet(cfg, layer_idx=1)
+    layer = Qwen4GatedDeltaNet(cfg, layer_idx=2)
     layer.apply(lambda w: w.astype(mx.bfloat16))
     layer.norm.weight = mx.linspace(0.5, 1.5, layer.dv).astype(mx.bfloat16)
     layer.A_log = mx.array([-0.3, 0.15])
@@ -202,6 +202,7 @@ def test_gdn_reference_and_storage(cfg, mode):
             closish(cache.rec_state, state.astype(cache.rec_state.dtype), atol=3e-4)
             state = cache.rec_state.astype(mx.float32)
     assert Qwen4GatedDeltaNet(cfg, layer_idx=0).state_mode(mode) == "fp32"
+    assert Qwen4GatedDeltaNet(cfg, layer_idx=1).state_mode(mode) == "fp32"
 
 
 @pytest.mark.parametrize("bits", [None, 4])

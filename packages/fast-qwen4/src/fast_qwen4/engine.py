@@ -1578,12 +1578,39 @@ class FastQwen4Engine:
                     speculative=speculative,
                 )
                 if draft_k > 0:
-                    from .mtp import MAX_MTP_DRAFT_K, _MtpDraftTracker, run_decode_mtp
+                    from .mtp import (
+                        MAX_MTP_DRAFT_K,
+                        _MtpDraftTracker,
+                        check_mtp_two_cap,
+                        mtp_cache_kwargs_from_target,
+                        run_decode_mtp,
+                    )
                     from .rolling import Qwen4B1State
 
+                    mtp_cap = cap + MAX_MTP_DRAFT_K + 4
+                    two_cap = check_mtp_two_cap(
+                        self.model.config,
+                        mtp_cap,
+                        target_capacity=cap,
+                        kv_mode=self.resolve_kv_mode(cap, b_slots=1),
+                        indexer_mode=self.resolve_indexer_mode(
+                            cap, b_slots=1, mrope=True
+                        ),
+                        indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                        dtype_bytes=int(getattr(self.model._activation_dtype(), "size", 2)),
+                        wired_limit_bytes=_WIRED_LIMIT if self._limits._active else None,
+                    )
+                    if two_cap is not None and not two_cap.allow_mtp:
+                        draft_k = 0
+                if draft_k > 0:
                     cache = self._make_b1_cache(cap, mrope=True)
                     mtp_tracker = _MtpDraftTracker(
-                        self.model, cap + MAX_MTP_DRAFT_K + 4
+                        self.model,
+                        mtp_cap,
+                        **mtp_cache_kwargs_from_target(
+                            cache,
+                            indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                        ),
                     )
                     _, last_streams = qwen4_multimodal_prefill(
                         self.model,
@@ -1595,6 +1622,7 @@ class FastQwen4Engine:
                         mtp_tracker=mtp_tracker,
                         return_streams=True,
                     )
+                    mtp_tracker.release_prefill_pooled_bf16()
                     b1_state = Qwen4B1State(
                         doc_index=0,
                         phase="answer",
@@ -2621,18 +2649,40 @@ class FastQwen4Engine:
                         from .mtp import (
                             MAX_MTP_DRAFT_K,
                             _MtpDraftTracker,
+                            check_mtp_two_cap,
+                            mtp_cache_kwargs_from_target,
                             run_decode_mtp,
                         )
                         from .rolling import Qwen4B1State
 
+                        mtp_cap = cap + MAX_MTP_DRAFT_K + 4
+                        two_cap = check_mtp_two_cap(
+                            self.model.config,
+                            mtp_cap,
+                            target_capacity=cap,
+                            kv_mode=self.resolve_kv_mode(cap, b_slots=1),
+                            indexer_mode=self.resolve_indexer_mode(cap, b_slots=1),
+                            indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                            dtype_bytes=int(getattr(self.model._activation_dtype(), "size", 2)),
+                            wired_limit_bytes=_WIRED_LIMIT if self._limits._active else None,
+                        )
+                        if two_cap is not None and not two_cap.allow_mtp:
+                            draft_k = 0
+                    if draft_k > 0:
                         cache = self._make_b1_cache(cap)
                         prompt_in = tokens + output
                         mtp_tracker = _MtpDraftTracker(
-                            self.model, cap + MAX_MTP_DRAFT_K + 4
+                            self.model,
+                            mtp_cap,
+                            **mtp_cache_kwargs_from_target(
+                                cache,
+                                indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                            ),
                         )
                         last_streams = self._prefill_with_streams(
                             prompt_in, cache, mtp_tracker
                         )
+                        mtp_tracker.release_prefill_pooled_bf16()
                         eff_ignore_eos = bool(ignore_eos and helper is None)
                         b1_state = Qwen4B1State(
                             doc_index=0,

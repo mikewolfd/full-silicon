@@ -1082,8 +1082,8 @@ def test_p1_1_qwen4_lazy_flush_rec_state_layer0_fp32_and_collect_arrays_cpu() ->
 
     cfg = Qwen4Config(
         hidden_size=64,
-        num_hidden_layers=2,
-        layer_types=["linear_attention", "linear_attention"],
+        num_hidden_layers=3,
+        layer_types=["linear_attention", "linear_attention", "linear_attention"],
         num_attention_heads=4,
         num_key_value_heads=1,
         head_dim=16,
@@ -1102,16 +1102,19 @@ def test_p1_1_qwen4_lazy_flush_rec_state_layer0_fp32_and_collect_arrays_cpu() ->
     mx.random.seed(505)
     gdn0 = Qwen4GatedDeltaNet(cfg, layer_idx=0)
     gdn1 = Qwen4GatedDeltaNet(cfg, layer_idx=1)
+    gdn2 = Qwen4GatedDeltaNet(cfg, layer_idx=2)
 
-    # Deliberately construct BOTH caches with raw state_mode="int8_ef4" to test layer-0 FP32 guard!
+    # Deliberately construct ALL caches with raw state_mode="int8_ef4" to test L0+L1 FP32 guard (`fs-bt2u`)!
     c0 = DeltaSlotCache(state_mode="int8_ef4", replay_window=16)
     c1 = DeltaSlotCache(state_mode="int8_ef4", replay_window=16)
-    q4_cache = Qwen4Cache(layers=[c0, c1], ple_states={})
+    c2 = DeltaSlotCache(state_mode="int8_ef4", replay_window=16)
+    q4_cache = Qwen4Cache(layers=[c0, c1, c2], ple_states={})
 
     x = (mx.random.normal((1, 3, cfg.hidden_size)) * 0.2).astype(mx.bfloat16)
     sink: dict = {}
     _ = gdn0(x, c0, exact_verify=True, gdn_sink=sink, verify_exact_order=False, deferred_replay=True)
     _ = gdn1(x, c1, exact_verify=True, gdn_sink=sink, verify_exact_order=False, deferred_replay=True)
+    _ = gdn2(x, c2, exact_verify=True, gdn_sink=sink, verify_exact_order=False, deferred_replay=True)
     tx = _MtpTargetTransaction(q4_cache, 3, sink, {}, {})
     tx.commit(3)
 
@@ -1119,14 +1122,18 @@ def test_p1_1_qwen4_lazy_flush_rec_state_layer0_fp32_and_collect_arrays_cpu() ->
     arrs = _collect_cache_arrays(q4_cache)
     assert c0.replay_ring is not None and c0.replay_ring.length == 3
     assert c1.replay_ring is not None and c1.replay_ring.length == 3
-    assert len(arrs) >= 6  # conv states + ring k/vt/lg arrays
+    assert c2.replay_ring is not None and c2.replay_ring.length == 3
+    assert len(arrs) >= 9  # conv states + ring k/vt/lg arrays
 
-    # Accessing c0.rec_state lazily flushes layer 0 into dense FP32 (NEVER int8_ef4!)
+    # Accessing c0.rec_state / c1.rec_state lazily flushes L0 and L1 into dense FP32 (NEVER int8_ef4!)
     st0 = c0.rec_state
     assert c0.replay_ring.length == 0
     assert isinstance(st0, mx.array) and st0.dtype == mx.float32
+    st1 = c1.rec_state
+    assert c1.replay_ring.length == 0
+    assert isinstance(st1, mx.array) and st1.dtype == mx.float32
 
-    # flush_replay_rings() flushes layer 1 into int8_ef4 tuple AND keeps layer 0 FP32 even without _eff_state_mode
+    # flush_replay_rings() flushes layer 2 into int8_ef4 tuple AND keeps L0+L1 FP32 even without _eff_state_mode
     c0_fresh = DeltaSlotCache(state_mode="int8_ef4", replay_window=16)
     c0_fresh.replay_ring = ReplaySsmRingBuffer(window_size=16)
     c0_fresh.replay_ring.append(
@@ -1134,10 +1141,18 @@ def test_p1_1_qwen4_lazy_flush_rec_state_layer0_fp32_and_collect_arrays_cpu() ->
         mx.ones((1, 2, 4, 32), dtype=mx.float32) * 0.1,
         g=mx.full((1, 2, 4), 0.9, dtype=mx.float32),
     )
-    q4_cache_fresh = Qwen4Cache(layers=[c0_fresh, c1], ple_states={})
+    c1_fresh = DeltaSlotCache(state_mode="int8_ef4", replay_window=16)
+    c1_fresh.replay_ring = ReplaySsmRingBuffer(window_size=16)
+    c1_fresh.replay_ring.append(
+        mx.ones((1, 2, 2, 32), dtype=mx.bfloat16) * 0.1,
+        mx.ones((1, 2, 4, 32), dtype=mx.float32) * 0.1,
+        g=mx.full((1, 2, 4), 0.9, dtype=mx.float32),
+    )
+    q4_cache_fresh = Qwen4Cache(layers=[c0_fresh, c1_fresh, c2], ple_states={})
     q4_cache_fresh.flush_replay_rings()
     assert isinstance(c0_fresh._raw_rec_base(), mx.array) and c0_fresh._raw_rec_base().dtype == mx.float32
-    assert isinstance(c1._raw_rec_base(), tuple) and len(c1._raw_rec_base()) == 3  # (codes, scales, ef)
+    assert isinstance(c1_fresh._raw_rec_base(), mx.array) and c1_fresh._raw_rec_base().dtype == mx.float32
+    assert isinstance(c2._raw_rec_base(), tuple) and len(c2._raw_rec_base()) == 3  # (codes, scales, ef)
 
     # Overwriting rec_state resets pending replay_ring
     c0.replay_ring.append(

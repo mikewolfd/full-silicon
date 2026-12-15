@@ -545,12 +545,72 @@ class BatchQSAKVCache:
                     (self.b_slots, want_blocks, self.index_head_dim), dtype=self.dtype
                 )
 
+    def _can_release_shared_prefix_pooled_bf16(self) -> bool:
+        """Return True iff local BF16 `pooled_keys` can be dropped losslessly with `_shared_prefix` attached.
+
+        `_run_sparse` (`pre_len > 0`) and `snapshot_slot` currently score/export
+        local suffix blocks via BF16 `_ensure_pooled_bf16()` (mixed `sp.pooled_keys`
+        + `32 B/block` local scoring is a follow-up outside `release_prefill_pooled_bf16`).
+        Releasing local `pooled_keys` without mutating `_shared_prefix` or risking
+        `mu_s` mean-vector fallback drift in `_ensure_pooled_bf16()` is therefore
+        permitted iff:
+          1. `pre_len == 0`, or `indexer_mode == "rb2_112_32b"` (`composed_jensen_32b`
+             disables 32B indexing whenever `shared_prefix_len != 0`);
+          2. `sp.pooled_keys` still holds all `pre_len // compress_ratio` prefix blocks;
+          3. `_indexer_32b` covers every slot's completed local blocks and is populated
+             (at least one local block recorded or `sp.indexer_32b` matches); and
+          4. completed local blocks cannot be evicted past lossless reconstruction
+             (`not _use_index_ring`, or all slots stay uncalibrated with staged blocks
+             covering `comp_s` and `cap // compress_ratio < cal_blocks` so future
+             appends cannot cross calibration and discard staging buffers).
+        """
+        sp = self._shared_prefix
+        if sp is None:
+            return True
+        pre_len = int(sp.positions.shape[1])
+        if pre_len == 0:
+            return True
+        if self.indexer_mode != "rb2_112_32b":
+            return False
+        idx32 = self._indexer_32b
+        if idx32 is None:
+            return False
+        pre_comp = pre_len // self.compress_ratio
+        if pre_comp > 0 and int(sp.pooled_keys.shape[1]) != pre_comp:
+            return False
+        comp_counts = self.complete_counts
+        for s, comp_s in enumerate(comp_counts):
+            if int(idx32.slot_n_blocks[s]) < comp_s:
+                return False
+        sp_idx32 = sp.indexer_32b
+        sp_has_32b = (
+            sp_idx32 is not None
+            and sp_idx32.mode == self.indexer_mode
+            and int(sp_idx32.compress_ratio) == self.compress_ratio
+            and int(sp_idx32.n_blocks) == pre_comp
+        )
+        if not sp_has_32b and not any(int(n) > 0 for n in idx32.slot_n_blocks):
+            return False
+        if not self._use_index_ring:
+            return all(
+                int(self._tail_floor[s]) <= int(self.left_padding[s])
+                for s in range(self.b_slots)
+            )
+        if (self.cap // self.compress_ratio) >= int(idx32.cal_blocks):
+            return False
+        if any(idx32.slot_calibrated):
+            return False
+        for s, comp_s in enumerate(comp_counts):
+            if comp_s > 0 and int(idx32._slot_n_staged[s]) < comp_s:
+                return False
+        return True
+
     def release_prefill_pooled_bf16(self) -> int:
         """Free transient BF16 `pooled_keys` post-prefill so decode holds only `32 B/block` keys."""
         if (
             not self._drop_pooled_bf16
-            or self._shared_prefix is not None
             or not all(self._indexer_32b_slot_pos_ok)
+            or not self._can_release_shared_prefix_pooled_bf16()
         ):
             return 0
         self._transient_bf16_prefill = False
@@ -879,7 +939,11 @@ class BatchQSAKVCache:
             raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
         if any(o > p for o, p in zip(self.offsets, self.left_padding)):
             raise ValueError("Cannot attach shared prefix after local suffix tokens were appended")
-        if self._drop_pooled_bf16 and int(self.pooled_keys.shape[1]) == 0:
+        if (
+            self._drop_pooled_bf16
+            and int(self.pooled_keys.shape[1]) == 0
+            and not self._transient_bf16_prefill
+        ):
             raise ValueError(
                 "Cannot attach shared prefix onto a 32B QSA cache without materialized BF16 pooled_keys"
             )
