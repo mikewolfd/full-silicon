@@ -207,6 +207,7 @@ def test_rolling_scheduler_respects_auto_indexer_for_b1_vs_b4(monkeypatch: pytes
         raise RuntimeError("stop-after-alloc")
 
     monkeypatch.setattr(model, "make_rolling_cache", _spy_make_rolling_cache)
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="auto", kv_mode="auto") as eng:
         sched_b1 = FastQwen4RollingEngine(eng, b_slots=1)
         for cap_b1, expected_idx, expected_kv in (

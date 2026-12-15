@@ -13,26 +13,46 @@ import pytest
 
 from fast_qwen4 import Qwen4Config, Qwen4LanguageModel, engine as engine_mod
 from fast_qwen4.engine import FastQwen4Engine
+from fast_shared.cold_head import HeadRows
 
 
 def _stub_model(
     *,
     vocab: int = 32,
     cold_wrapper: bool = False,
+    cold_head_attr_none: bool = False,
+    use_head_rows: bool = False,
     fallback_cold_head: bool = False,
     cold_head_resident: bool | None = None,
     hot_format: str | None = None,
+    n_hot_per_layer: list[int] | None = None,
+    num_experts: int = 256,
     hidden_size: int = 2048,
 ) -> Any:
+    omx_xort: dict[str, Any] = {}
+    if hot_format:
+        omx_xort = {
+            "format": "omx_xort_v1",
+            "hot_format": hot_format,
+            "n_hot_per_layer": ([32, 32] if n_hot_per_layer is None else list(n_hot_per_layer)),
+        }
     cfg = SimpleNamespace(
         hidden_size=hidden_size,
         vocab_size=vocab,
         eos_id=0,
-        omx_xort=({"format": "omx_xort_v1", "hot_format": hot_format} if hot_format else {}),
+        omx_xort=omx_xort,
         cold_head_resident=cold_head_resident,
         bitwoven_lm_head=({"hi4_file": "hi.safetensors"} if cold_wrapper else None),
+        num_experts=num_experts,
     )
-    lm_head = SimpleNamespace(cold_head=object()) if cold_wrapper else SimpleNamespace()
+    if use_head_rows:
+        lm_head: Any = HeadRows(mx.zeros((vocab, 4), dtype=mx.bfloat16))
+    elif cold_wrapper:
+        lm_head = SimpleNamespace(cold_head=object())
+    elif cold_head_attr_none:
+        lm_head = SimpleNamespace(cold_head=None)
+    else:
+        lm_head = SimpleNamespace()
     return SimpleNamespace(
         config=cfg,
         lm_head=lm_head,
@@ -58,6 +78,16 @@ def _stub_tok() -> Any:
         (48, {"fallback_cold_head": True}, {}, 512, True),
         # modea (affine_q4_g64 hot, resident head) on 48 GB keeps 512 & True.
         (48, {"hot_format": "affine_q4_g64"}, {}, 512, True),
+        # Uniform xort3_g128 (256h, 0 cold) is NOT modeb -> keeps 512 & True on 48 GB.
+        (48, {"hot_format": "xort3_g128", "n_hot_per_layer": [256, 256], "num_experts": 256}, {}, 512, True),
+        # hot_format aliases normalized via normalize_hot_format -> 256 & False when cold experts exist.
+        (48, {"hot_format": "xort3"}, {}, 256, False),
+        (48, {"hot_format": "xort3_l12"}, {}, 256, False),
+        (48, {"hot_format": "xort3_g128_v1"}, {}, 256, False),
+        # cold_head=None, resident_lm_head=True, or HeadRows instance override static flags -> 512 & True.
+        (48, {"cold_head_attr_none": True}, {}, 512, True),
+        (48, {"cold_head_resident": False}, {"resident_lm_head": True}, 512, True),
+        (48, {"use_head_rows": True, "cold_head_resident": False}, {}, 512, True),
         # Explicit "auto" / "AUTO" matches default behavior.
         (48, {}, {"prefill_chunk_size": "AUTO", "indexer_transient_bf16_prefill": "auto"}, 512, True),
         # modeb (xort3_g128), non-resident cold_head, cold_head_resident=False, or <= 16 GB host -> 256 & False.
@@ -104,7 +134,7 @@ def test_prefill_defaults_deferred_load_and_validation_cpu(
 
     # Validation rejects bogus chunk sizes & transient BF16 flags before loading weights.
     for bad_chunk in (0, -4, True, "fast", 1.5, None):
-        with pytest.raises(ValueError, match="prefill_chunk_size"):
+        with pytest.raises(ValueError, match="prefill_chunk_size must be 'auto' or a positive integer"):
             FastQwen4Engine(
                 model=_stub_model(),
                 tokenizer=_stub_tok(),
@@ -251,6 +281,52 @@ def test_prefill_depth1_async_eval_drain_and_exact_parity_cpu(
             )[:, -1, :]
         real_eval(h_ref)
         np.testing.assert_array_equal(out_chunked, np.array(h_ref))
+
+        # Matching depth-1 drain ordering & exact 0.0 ULP parity in _prefill_with_streams.
+        class _StubMtpTracker:
+            def __init__(self) -> None:
+                self.warmed: list[tuple[list[int], int]] = []
+
+            def warm_chunk(self, token_ids: list[int], target_streams: mx.array, start_rotary_pos: int) -> None:
+                _ = target_streams
+                self.warmed.append((list(token_ids), int(start_rotary_pos)))
+
+        events.clear()
+        arr_tag.clear()
+        counter[0] = 0
+        monkeypatch.setattr(mx, "async_eval", _spy_async)
+        monkeypatch.setattr(mx, "eval", _spy_eval)
+        with FastQwen4Engine(model=model, tokenizer=tok, prefill_chunk_size=2, prefix_cache_mb=0) as eng_s:
+            cs = model.make_cache(16)
+            tracker = _StubMtpTracker()
+            s_chunked = eng_s._prefill_with_streams(ids, cs, tracker)
+            real_eval(s_chunked)
+            out_s_chunked = np.array(s_chunked)
+        assert events == [
+            ("async_eval", 0),
+            ("async_eval", 1),
+            ("eval", 0),
+            ("async_eval", 2),
+            ("eval", 1),
+            ("async_eval", 3),
+            ("eval", 2),
+        ]
+        assert tracker.warmed == [([2], 0), ([3, 4], 1), ([5, 6], 3), ([7, 8], 5)]
+
+        monkeypatch.setattr(mx, "async_eval", real_async)
+        monkeypatch.setattr(mx, "eval", real_eval)
+        cs_ref = model.make_cache(16)
+        for start in range(0, len(ids), 2):
+            sl = slice(start, start + 2)
+            _, st_ref = model.forward_hidden(
+                mx.array(toks_np[:, sl], dtype=mx.int32),
+                cs_ref,
+                host_token_ids=toks_np[:, sl],
+                return_streams=True,
+            )
+            s_ref = st_ref[:, -1:, :]
+        real_eval(s_ref)
+        np.testing.assert_array_equal(out_s_chunked, np.array(s_ref))
     finally:
         mx.synchronize()
         mx.set_default_device(prev_dev)

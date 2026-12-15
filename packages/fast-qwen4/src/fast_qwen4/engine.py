@@ -176,7 +176,10 @@ def _normalize_prefill_chunk_policy(prefill_chunk_size: int | str) -> int | None
         or not isinstance(prefill_chunk_size, (int, np.integer))
         or int(prefill_chunk_size) < 1
     ):
-        raise ValueError("prefill_chunk_size must be positive")
+        raise ValueError(
+            "prefill_chunk_size must be 'auto' or a positive integer; "
+            f"got {prefill_chunk_size!r}"
+        )
     return int(prefill_chunk_size)
 
 
@@ -2143,7 +2146,11 @@ class FastQwen4Engine:
                         chunk_ids[1:], streams_chunk[:, :-1, :], mtp_pos
                     )
                     mtp_pos += w - 1
-                prev_stream = streams_chunk[:, -1:, :]
+                next_stream = streams_chunk[:, -1:, :]
+                mx.async_eval(next_stream)
+                if prev_stream is not None:
+                    mx.eval(prev_stream)  # guard: allow-eval (bound _prefill_with_streams async_eval depth to 1)
+                prev_stream = next_stream
             self._release_prefill_pooled_bf16(cache)
             if trace is not None:
                 trace.phase = "decode"
