@@ -2845,6 +2845,7 @@ class LiveMemoryGovernor:
         self._last_adaptation: MemoryAdaptation | None = None
         self._clean_streak: int = 0
         self._last_applied_cache_mb: int | None = None
+        self._last_cache_preserved_external: bool = False
         self._cache_ceiling_mb: int | None = None
         self._last_applied_tier: ThrottleTier = "none"
         self._last_shed_mono: float = -1e9
@@ -2906,6 +2907,7 @@ class LiveMemoryGovernor:
                 cur_sev < prev_sev
                 and prev_applied_cache is not None
                 and adaptation.cache_limit_mb > prev_applied_cache
+                and not self._last_cache_preserved_external
             )
             eff_never_raise = (
                 bool(never_raise_existing)
@@ -2986,6 +2988,10 @@ class LiveMemoryGovernor:
                 applied_cache_mb = applied_mb
                 with self._lock:
                     self._last_applied_cache_mb = applied_mb
+                    self._last_cache_preserved_external = bool(
+                        (eff_never_raise or eff_min_existing_bytes is not None)
+                        and applied_mb < int(adaptation.cache_limit_mb)
+                    )
                     if (
                         eff_never_raise
                         and prev_applied_cache is None
@@ -3658,6 +3664,7 @@ class EngineMemoryLifecycle:
         mb = max(0, int(cache_mb))
         with self.governor._lock:
             self.governor._last_applied_cache_mb = mb
+            self.governor._last_cache_preserved_external = False
             if set_ceiling:
                 self.governor._cache_ceiling_mb = (
                     mb
@@ -3704,7 +3711,10 @@ class EngineMemoryLifecycle:
             prior_eff_cache = self.effective_cache_limit_bytes
             new_cap = self.cache_limit_bytes
             with self.governor._lock:
-                gov_throttled = self.governor._active_tier != "none"
+                gov_preserved_external = self.governor._last_cache_preserved_external
+                gov_throttled = (
+                    self.governor._last_applied_tier != "none" and not gov_preserved_external
+                )
                 gov_last_mb = self.governor._last_applied_cache_mb
             self.effective_cache_limit_bytes = None
             applied_cache, prev_cache = self._set_limit_guarded(
@@ -3813,13 +3823,16 @@ class EngineMemoryLifecycle:
             self.effective_cache_limit_bytes = None
             with self.governor._lock:
                 last_gov_cache_mb = self.governor._last_applied_cache_mb
+                last_gov_preserved_external = self.governor._last_cache_preserved_external
                 self.governor._cache_ceiling_mb = None
                 self.governor._last_applied_cache_mb = None
+                self.governor._last_cache_preserved_external = False
             restore_cl = prev_cl
             if (
                 restore_cl is None
                 and preserved_cl is not None
                 and last_gov_cache_mb is not None
+                and not last_gov_preserved_external
                 and int(last_gov_cache_mb) < max(0, int(preserved_cl) >> 20)
             ):
                 restore_cl = preserved_cl

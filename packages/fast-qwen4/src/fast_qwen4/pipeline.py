@@ -27,7 +27,7 @@ def _apply_default_collect_telemetry(
     *,
     emit_extractconf: bool,
 ) -> None:
-    """Keep `collect_telemetry=False` by default on Qwen4 pipelines unless explicitly requested or calibrated."""
+    """Keep `collect_telemetry=False` by default on opt-out engines (such as FastQwen4Engine) unless explicitly requested or calibrated."""
     if extra_gen_kwargs.get("collect_telemetry") is not None:
         return
     extra_gen_kwargs.pop("collect_telemetry", None)

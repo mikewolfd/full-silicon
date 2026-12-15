@@ -85,16 +85,16 @@ def _has_non_resident_cold_head(
     resident_lm_head: bool | None = None,
 ) -> bool:
     """Return True when `model` serves `lm_head` through a non-resident cold-head wrapper."""
-    if resident_lm_head is True or model is None:
+    if model is None:
         return False
     lm_head = getattr(model, "lm_head", None)
-    if isinstance(lm_head, HeadRows):
-        return False
     if lm_head is not None and (
         getattr(lm_head, "cold_head", None) is not None
         or getattr(lm_head, "_cold", None) is not None
     ):
         return True
+    if resident_lm_head is True or isinstance(lm_head, HeadRows):
+        return False
     cfg = getattr(model, "config", None)
     if cfg is not None:
         if getattr(cfg, "cold_head_resident", None) is False:

@@ -458,3 +458,70 @@ def test_scoped_zero_mib_does_not_poison_governor_and_enter_mlx_limits_np_int_cp
         assert calls == [256 << 20, 64 << 20, 64 << 20]
     finally:
         set_active_mlx_cache_limit_mb(prev_global)
+
+
+def test_preserved_external_cap_survives_relax_steps_and_lifecycle_close_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-review P1: `_last_cache_preserved_external` keeps external caps across in-scope relax and multi-step relax."""
+    prev_global = set_active_mlx_cache_limit_mb(None)
+    state, _, fake_core = _install_fake_mlx(monkeypatch, initial_cache_bytes=1 << 30)
+    monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda _mb=0: None)
+    healthy = _snap(uma_frac=0.25, pressure="normal")
+    warn = _snap(uma_frac=0.76, avail_gib=2.0, healthy_gib=1.2, pressure="warning")
+    crit = _snap(uma_frac=0.92, avail_gib=0.4, healthy_gib=0.3, pressure="critical")
+    try:
+        # (a) Still inside `_enter_mlx_limits(0)` during `warn -> none`: stays 0, then restores 256 on exit.
+        gov = LiveMemoryGovernor(poll_interval_sec=0.0, clean_polls_to_relax=1)
+        gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert state["cache"] == (256 << 20)
+        with ExitStack() as stack:
+            _enter_mlx_limits(stack, mlx_cache_limit_mb=0, use_wired_limit=False)
+            assert state["cache"] == 0
+            gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=warn)
+            assert state["cache"] == 0
+            assert gov._last_cache_preserved_external is True
+            ad_in_scope = gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+            assert ad_in_scope.cache_limit_mb == 0
+            assert state["cache"] == 0
+            assert gov._last_cache_preserved_external is True
+        assert state["cache"] == (256 << 20)
+        ad_after = gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert ad_after.cache_limit_mb == 256
+        assert state["cache"] == (256 << 20)
+        assert gov._last_cache_preserved_external is False
+
+        # (b) Two-step relax `critical -> warn -> none` with external 16 MiB stays 16 MiB through both steps.
+        gov2 = LiveMemoryGovernor(poll_interval_sec=0.0, clean_polls_to_relax=1)
+        gov2.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=crit)
+        assert state["cache"] == (64 << 20)
+        state["cache"] = 16 << 20
+        ad_w = gov2.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=warn)
+        assert ad_w.cache_limit_mb == 16
+        assert state["cache"] == (16 << 20)
+        assert gov2._last_cache_preserved_external is True
+        ad_n = gov2.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert ad_n.cache_limit_mb == 16
+        assert state["cache"] == (16 << 20)
+        assert gov2._last_cache_preserved_external is True
+
+        # (c) Lifecycle close() does not overwrite an active externally preserved cap observed during throttle,
+        #     and resets `_last_cache_preserved_external` to False.
+        state["cache"] = 128 << 20
+        lc = EngineMemoryLifecycle(
+            cache_limit_bytes=256 << 20,
+            apply_wired_limit=False,
+            never_raise_existing=True,
+            poll_interval_sec=0.0,
+            mx_mod=fake_core,
+        ).enter()
+        assert state["cache"] == (128 << 20)
+        state["cache"] = 16 << 20
+        lc.governor.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=crit)
+        assert state["cache"] == (16 << 20)
+        assert lc.governor._last_cache_preserved_external is True
+        lc.close()
+        assert state["cache"] == (16 << 20)
+        assert lc.governor._last_cache_preserved_external is False
+    finally:
+        set_active_mlx_cache_limit_mb(prev_global)
