@@ -22,19 +22,19 @@ Use this procedure for every ML idea, design review, optimization and validation
 
 Use the largest observed whole-job peak in **bytes**, including loading, warmup, prompt processing, generation and release. Include weights, mapped memory, caches, recurrent state, temporary buffers and co-resident application data. Avoid double counting overlapping measurements. Separate estimates from observed peaks. For multi-process harnesses, report `max(worker_pgrp_peak, child_lifetime_max_phys_footprint)`, because parent coordinators and periodic worker samplers can both miss a child process group's true peak. Conversely, measure model residency in a standalone process rather than a full-vocab KL harness (which adds logit buffers), and run heavy calibration phases in separate subprocesses to avoid spurious swap.
 
-| Bucket in decimal GB | 80% budget in GB | 78% budget in GB |
-|---:|---:|---:|
-| 8 | 6.40 | 6.24 |
-| 16 | 12.80 | 12.48 |
-| 24 | 19.20 | 18.72 |
-| 36 | 28.80 | 28.08 |
-| 48 | 38.40 | 37.44 |
+| Bucket in decimal GB | 80% budget in GB | 78% budget in GB | Binary `wiredPolicy` in GB *(fraction)* | Binding cap (`min(78%, wired)`) |
+|---:|---:|---:|---:|---:|
+| 8 | 6.40 | 6.24 | 6.185 *(0.72)* | **6.185** |
+| 16 | 12.80 | 12.48 | 12.370 *(0.72)* | **12.370** |
+| 24 | 19.20 | 18.72 | 18.554 *(0.72)* | **18.554** |
+| 36 | 28.80 | 28.08 | 28.411 *(0.735)* | **28.080** |
+| 48 | 38.40 | 37.44 | 38.655 *(0.75)* | **37.440** |
 
-Compare integer bytes with `bucket_GB × 1,000,000,000 × percent // 100`. Use the chosen policy consistently, normally 80%. Apply tighter host, job, wired-memory and live headroom limits separately. Keep binary GiB distinct. A peak exactly at the cap fits. Record the smallest fit and every larger fitting bucket for the same configuration. A measurement can inform all five buckets on one host. Chip-specific throughput and changes in execution under pressure need separate evidence.
+Compare integer bytes with `bucket_GB × 1,000,000,000 × percent // 100`. Use the chosen policy consistently, normally 80% (or 78% for tight residency gates). Apply the Two-Cap rule: `wiredPolicyBytes` (`placement.py` / `runtime_lessons.py`) bounds wired Metal memory using binary GiB (`mem_gb = hw.memsize / 2^30`, piecewise `0.72` for `<= 24 GiB`, `0.735` midpoint for `36 GiB`, `0.75` for `>= 48 GiB`), while decimal `78%`/`80%` bounds whole-job `phys_footprint` (and `runtime_lessons.py` also clamps with `min(recommendedMaxWorkingSetSize, safe_cap)` — e.g., `48 GiB` macOS 26.6 reports `40.201 GB = 78.00%` of `48 GiB`, `max_buffer_length = 30.151 GB`; note `48 GiB` `wiredPolicy` `38.655 GB` exceeds `37.44 GB` decimal `78%`, so always report the binding cap). Keep binary GiB distinct. A peak exactly at the cap fits. Record the smallest fit and every larger fitting bucket for the same configuration. A measurement can inform all five buckets on one host. Chip-specific throughput and changes in execution under pressure need separate evidence.
 
 ## Make two independent decisions
 
-Run matched, repeated comparisons in alternating order. Check every repeat for correctness, peak, service and evidence integrity. Preserve failures. Missing measurements, unmatched cases, timeouts, paging or swap growth prevent qualification. Report uncertainty and retain ties when the difference is within measurement noise.
+Run matched, repeated comparisons in alternating order after warming GPU clocks (single-order un-warmed microprobes can attribute `1.2–1.3×` cold-clock ramp-up to a complete no-op flag — always inspect the kernel dispatch predicate too, e.g., `gdn_kernels.py:1047`). Check every repeat for correctness, peak, service and evidence integrity. Preserve failures. Missing measurements, unmatched cases, timeouts, paging or swap growth prevent qualification. Report uncertainty and retain ties when the difference is within measurement noise.
 
 - **Speed** chooses the fastest qualified configuration within the memory cap. Use lower peak memory to break a demonstrated speed tie.
 - **Memory** chooses the lowest measured peak among qualified configurations meeting the service floor. Use speed to break a demonstrated memory tie.
