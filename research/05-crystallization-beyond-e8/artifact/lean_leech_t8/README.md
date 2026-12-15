@@ -40,7 +40,10 @@ lake exe cache get
 # 2. Build all proof modules + all-3-box tightest exterior canary (-j1)
 lake --offline build LeechT8Proofs LeechT8CertCanary
 
-# 3. Replay independent kernel checkers across all modules
-lake --offline env leanchecker LeechT8Proofs LeechT8CertCanaryBase LeechT8CertCanaryBox0 LeechT8CertCanaryBox1 LeechT8CertCanaryBox2 LeechT8CertCanary
-lake --offline env leanchecker-paranoid LeechT8Proofs LeechT8CertCanaryBase LeechT8CertCanaryBox0 LeechT8CertCanaryBox1 LeechT8CertCanaryBox2 LeechT8CertCanary
+# 3. Replay independent kernel checkers sequentially across all modules (one module per process;
+# Lean 4.36 multi-module `leanchecker M1 M2 ...` triggers SIGSEGV exit 139)
+for m in LeechT8Proofs LeechT8CertCanaryBase LeechT8CertCanaryBox0 LeechT8CertCanaryBox1 LeechT8CertCanaryBox2 LeechT8CertCanary; do
+  lake --offline env leanchecker "$m"
+  lake --offline env leanchecker-paranoid "$m"
+done
 ```

@@ -46,8 +46,11 @@ lake exe cache get
 # 2. Build all in-repo targets: Track 1 bridge, Track 2 pure-Nat canaries, 34-module interior ball, and periodicity glue (-j1)
 lake build BW16Half2Proofs BW16Half2CanaryVerified BW16Interior BW16InteriorGlue
 
-# 3. Replay independent kernel checkers on in-repo targets
-lake env leanchecker BW16Half2Proofs BW16Half2CanaryVerified BW16InteriorBall BW16InteriorWitness BW16InteriorGlue
-lake env leanchecker-paranoid BW16Half2Proofs BW16Half2CanaryVerified BW16InteriorBall BW16InteriorWitness BW16InteriorGlue
+# 3. Replay independent kernel checkers sequentially (one module per process;
+# Lean 4.36 multi-module `leanchecker M1 M2 ...` triggers SIGSEGV exit 139)
+for m in BW16Half2Proofs BW16Half2CanaryVerified BW16InteriorBall BW16InteriorWitness BW16InteriorGlue; do
+  lake env leanchecker "$m"
+  lake env leanchecker-paranoid "$m"
+done
 ```
 *(Compiling `BW16Half2Master` and `BW16InteriorMaster` additionally requires downloading [`BW16-global-positivity-source.tar.gz`](https://github.com/mikewolfd/full-silicon/releases/download/paper-5-bw16-positivity-v1/BW16-global-positivity-source.tar.gz) from GitHub Release [`paper-5-bw16-positivity-v1`](https://github.com/mikewolfd/full-silicon/releases/tag/paper-5-bw16-positivity-v1), verifying it against [`verify/positivity/BW16-global-positivity-source.sha256`](verify/positivity/BW16-global-positivity-source.sha256), extracting it into a separate empty directory as a standalone Lean 4.36 project, and following its bundled `README.md`.)*
