@@ -944,8 +944,11 @@ def _rotate_hessian_fwht_f64(H_f64: np.ndarray, fwht_block: int) -> np.ndarray:
     if fwht_block == 0:
         return H_f64
     h_r = _apply_fwht_np(H_f64, fwht_block)
-    h_rot = _apply_fwht_np(h_r.T, fwht_block).T
-    return np.ascontiguousarray(h_rot, dtype=np.float64)
+    h_rt = np.ascontiguousarray(h_r.T, dtype=np.float64)
+    del h_r
+    h_rot = _apply_fwht_np(h_rt, fwht_block)
+    del h_rt
+    return np.ascontiguousarray(h_rot.T, dtype=np.float64)
 
 
 def _prepare_d8_ldlq_factor_f64(
@@ -1035,6 +1038,7 @@ def quantize_l5_d8_g128_np(
     if h_np is not None:
         from .xort3_metal import _ldlq_block_target_and_diag_f64
 
+        del w_f64  # keep only w_proc (distinct copy when fwht_block > 0)
         h_rot = h_np if h_rot_flag else _rotate_hessian_fwht_f64(h_np, fwht_block)
         del h_np
         chosen_dir, factor = _prepare_d8_ldlq_factor_f64(
@@ -5164,10 +5168,10 @@ def quantize_l5_d8_g128_metal(
                 "H_rot = R H R^T and h_is_rotated=True"
             )
         if isinstance(H, mx.array):
-            h_f32 = H.astype(mx.float32)  # guard: allow-fp32
-            mx.eval(h_f32)  # guard: allow-eval
-            h_np = _validate_d8_hessian_np(h_f32, k_dim)
-            del h_f32
+            h_mx = H if H.dtype == mx.float64 else H.astype(mx.float32)  # guard: allow-fp32
+            mx.eval(h_mx)  # guard: allow-eval
+            h_np = _validate_d8_hessian_np(h_mx, k_dim)
+            del h_mx
         else:
             h_np = _validate_d8_hessian_np(H, k_dim)
 

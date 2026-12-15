@@ -634,12 +634,55 @@ def test_l5_d8_metal_cpu_fallback_rht4096_and_mocked_gpu_orchestration(
     assert isinstance(st_m, L5D8QuantStats)
     assert st_m.used_ldlq is True and st_m.ldlq_direction == st_np["ldlq_direction"]
 
-    # Also accept H as mx.array (converted to float64 without failing) and validate non-finite w.
+    # Also accept H as mx.array (preserving mx.float64 without FP32 downcast) and reject non-finite inputs.
     pk_mx_h = quantize_l5_d8_g128_metal(
-        mx.array(w[:2]), bpw=3, input_transform="none", H=mx.array(h.astype(np.float32)), ldlq_direction="fwd"
+        mx.array(w[:2]), bpw=3, input_transform="none", H=mx.array(h, dtype=mx.float64), ldlq_direction="fwd"
     )
+    pk_np_h = quantize_l5_d8_g128_np(w[:2], bpw=3, fwht_block=0, H=h, ldlq_direction="fwd")
     mx.eval(pk_mx_h)
-    assert pk_mx_h.shape == (2, 24)
+    np.testing.assert_array_equal(np.asarray(pk_mx_h), pk_np_h)
+
+    # Confirm tiny 1e-10 FP64-only perturbation in mx.float64 H is preserved rather than truncated to FP32.
+    seen_h_dtype: list[np.dtype[Any]] = []
+    seen_h_val: list[float] = []
+    orig_val_h = d8._validate_d8_hessian_np
+
+    def _spy_val_h(h_raw: Any, kd: int) -> np.ndarray:
+        out_h = orig_val_h(h_raw, kd)
+        seen_h_dtype.append(out_h.dtype)
+        seen_h_val.append(float(out_h[0, 0]))
+        return out_h
+
+    h_f64_precise = np.eye(128, dtype=np.float64)
+    h_f64_precise[0, 0] = 1.0 + 1e-10
+    with monkeypatch.context() as mp:
+        mp.setattr(d8, "_validate_d8_hessian_np", _spy_val_h)
+        quantize_l5_d8_g128_metal(
+            mx.zeros((0, 128), dtype=mx.float32), bpw=3, H=mx.array(h_f64_precise, dtype=mx.float64)
+        )
+    assert seen_h_dtype == [np.dtype(np.float64)]
+    assert seen_h_val[0] == 1.0 + 1e-10
+
+    w_nan = w[:2].copy()
+    w_nan[0, 1] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        quantize_l5_d8_g128_metal(mx.array(w_nan), bpw=3, H=h)
+    w_inf = w[:2].copy()
+    w_inf[1, 0] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        quantize_l5_d8_g128_metal(mx.array(w_inf), bpw=3, H=h)
+    with pytest.raises(ValueError, match="finite"):
+        select_ldlq_direction_f64(w_nan, np.eye(256), np.eye(256))
+    with pytest.raises(ValueError, match="finite"):
+        select_ldlq_direction_f64(w_inf, np.eye(256), np.eye(256))
+    lc_nan = np.eye(256, dtype=np.float64)
+    lc_nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        select_ldlq_direction_f64(w[:2], lc_nan, np.eye(256))
+    lr_inf = np.eye(256, dtype=np.float64)
+    lr_inf[0, 0] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        select_ldlq_direction_f64(w[:2], np.eye(256), lr_inf)
 
     # Positional 8-arg L5D8QuantStats compatibility + n_rows=0 / H=None telemetry.
     st_pos = L5D8QuantStats("l5_d8_g128_3bpw", 3.0, 1.0, 0.1, 10.0, 0.0, 0.0, 0.01)

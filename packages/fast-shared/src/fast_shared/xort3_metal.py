@@ -2107,7 +2107,9 @@ def _damp_hessian_f64(
             np.empty((0, 0), dtype=np.float64),
             np.empty((0,), dtype=np.float64),
         )
-    H_d = 0.5 * (H + H.T)  # freshly allocated; never mutates H_in
+    H_d = np.array(H, dtype=np.float64, copy=True)  # freshly allocated; never mutates H_in
+    H_d += H.T
+    H_d *= 0.5
     diag = np.diag(H_d)
     alive = diag > XORT3_DEAD_CHANNEL_EPS
     if not bool(np.any(alive)):
@@ -2180,6 +2182,7 @@ def _prepare_ldlq_factors_f64(
     try:
         l_rev = _reverse_cholesky_f64(h_d)
     except np.linalg.LinAlgError:
+        lc_bwd = None  # free stale factor before reverse-Cholesky retry (W2-S3)
         k_dim = int(h_d.shape[0])
         scale_ref = max(float(np.max(np.abs(np.diag(h_d)))), 1e-300)
         shift = 1e-12 * scale_ref
@@ -2192,6 +2195,8 @@ def _prepare_ldlq_factors_f64(
                 h_diag_eff = np.maximum(np.diag(h_d), 0.0)
                 break
             except np.linalg.LinAlgError:
+                l_rev_ok = None
+                lc_bwd = None
                 shift *= 10.0
         if l_rev_ok is None:
             raise np.linalg.LinAlgError(
@@ -2532,12 +2537,15 @@ def quantize_xort3_weights(
                 shared_factors: tuple[np.ndarray | None, np.ndarray | None, np.ndarray] | None = (
                     _prepare_ldlq_factors_f64(H_np, damp_frac=df, direction=eff_ldlq_dir)
                 )
+                h_per_expert: np.ndarray | None = None
             elif H_np.shape == (e_dim, k_dim, k_dim):
                 shared_factors = None
+                h_per_expert = H_np
             else:
                 raise ValueError(
                     f"Expected H shape {(k_dim, k_dim)} or {(e_dim, k_dim, k_dim)} for 3D weight, got {H_np.shape}"
                 )
+            del H_np
             codes_e = np.empty((e_dim, n_dim, n_g128, XORT3_GROUP_SIZE), dtype=np.uint8)
             bnd_e = np.empty((e_dim, n_dim, n_g128), dtype=np.uint32)
             sc_e = np.empty((e_dim, n_dim, n_g128), dtype=np.float16)
@@ -2547,12 +2555,15 @@ def quantize_xort3_weights(
             for e in range(e_dim):
                 if shared_factors is not None:
                     lc_e, lr_e, hd_pre = shared_factors
+                    if e == e_dim - 1:
+                        shared_factors = None  # release losing factor before final expert's Viterbi
                     chosen_e, factor_e = _select_ldlq_factor_f64(
                         w_np[e], lc_e, lr_e, direction=eff_ldlq_dir, block_size=XORT3_GROUP_SIZE
                     )
                 else:
+                    assert h_per_expert is not None
                     lc_e, lr_e, hd_pre = _prepare_ldlq_factors_f64(
-                        H_np[e], damp_frac=df, direction=eff_ldlq_dir
+                        h_per_expert[e], damp_frac=df, direction=eff_ldlq_dir
                     )
                     chosen_e, factor_e = _select_ldlq_factor_f64(
                         w_np[e], lc_e, lr_e, direction=eff_ldlq_dir, block_size=XORT3_GROUP_SIZE
@@ -2582,7 +2593,7 @@ def quantize_xort3_weights(
                 sc_e[e] = s_e
                 w_hat_parts.append(wr_e)
                 om_stat_parts.append(np.broadcast_to(hd_e[None, :], (n_dim, k_dim)))
-            del shared_factors, H_np
+            del shared_factors, h_per_expert
             packed_np, meta_np = pack_xort3_g128_np(codes_e, bnd_e, sc_e)
             w_hat_2d = np.concatenate(w_hat_parts, axis=0)
             om_stat = np.concatenate(om_stat_parts, axis=0)
