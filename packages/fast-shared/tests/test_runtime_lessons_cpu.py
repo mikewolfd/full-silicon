@@ -786,10 +786,10 @@ def test_mach_host_memory_sampling_and_estimate_arithmetic_cpu(monkeypatch: pyte
         page_size_bytes=ps,
         enable_compression_credit=True,
     )
-    # reclaimable = (100 - 10) + 20 + 5 = 115; comp_occ == 0 -> credit = 80 // 2 = 40
-    assert cred0 == 40 * ps
-    assert avail_no_comp == (115 + 40) * ps
-    assert healthy_no_comp == (115 + 20) * ps
+    # reclaimable = (100 - 10) + 20 + 5 = 115; comp_occ == 0 -> NO assumed 50% credit (fs-mwb1)
+    assert cred0 == 0
+    assert avail_no_comp == 115 * ps
+    assert healthy_no_comp == 115 * ps
 
     # High compression (comp_stored // 2 >= comp_occ) -> half anonymous pages credited
     avail_hi, _, cred_hi = estimate_host_memory_bytes(

@@ -222,10 +222,10 @@ def test_wave_memory_reclaimer_row210_decoupling_cpu(monkeypatch: pytest.MonkeyP
     assert rec.reclaim(batch_w=1, n_docs=1, host_memory_bytes=24 << 30, mx_mod=fake_mx) is True
     assert gc_calls == 1 and clear_calls == 3
 
-    # Large wave (batch_w=4) -> BOTH GC & clear
+    # Steady-state B > 1 wave (batch_w=4, low pressure) -> fast clear ONLY, no per-wave gc.collect() (fs-mwb1)
     fake_active[0] = 512 << 20
     assert rec.reclaim(batch_w=4, n_docs=4, mx_mod=fake_mx) is True
-    assert gc_calls == 2 and clear_calls == 4
+    assert gc_calls == 1 and clear_calls == 4
 
 
 def test_engine_wiring_invariants_laya_512mib_qwen4_symbols_and_ovis_close_cpu(
