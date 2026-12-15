@@ -830,3 +830,199 @@ def test_edge_cases_and_validation_guards_cpu() -> None:
     assert bool(res_h["fallback_mask"][0]) is False
     assert math.isfinite(float(res_h["alphas"][0]))
     assert math.isfinite(float(res_h["prior_weights"][0]))
+    assert 0.0 < float(res_h["xmins"][0]) <= 1.0  # unit-normalized when top_orig >= 1e154
+
+
+def test_wave0b_guard_per_format_native_bpw_and_hot_tier_cpu() -> None:
+    """P1-1: Per-format native bpw thresholds and rejection of lossy hot- or cold-tier repacks."""
+    pi = np.full((1, 4), 0.25, dtype=np.float64)
+    kl_m = np.array([2.0], dtype=np.float64)
+    exp_d = np.ones((1, 4), dtype=np.float64)
+    trunk = [{"name": "layers.1.linear_attn.out_proj.weight", "layer": 0, "n_params": 8000, "lambda_base": 0.0}]
+
+    def _run(fmt: str, hot: float, cold: float, *, all_hot: bool = True, allow: bool = False) -> dict:
+        slot_b = int(math.ceil(8000 * (hot if all_hot else cold) / 8.0))
+        return allocate_joint_trunk_moe_rushton(
+            trunk,
+            pi_counts_or_probs=pi,
+            kl_frozen_moe=kl_m,
+            expert_distortion=exp_d,
+            expert_params=8000,
+            expert_hot_bpw=hot,
+            expert_cold_bpw=cold,
+            uma_budget_bytes=4000 + 4 * slot_b,
+            trunk_options_bpw=(4.0,),
+            r_min_trunk=4.0,
+            r_max_trunk=4.0,
+            expert_source_format=fmt,
+            allow_lossy_cold_repack=allow,
+        )
+
+    # oQ4e all-hot 4.5 (pass, even though cold_bpw=2.25 because n_cold == 0)
+    res_ok_hot = _run("oQ4e", 4.5, 2.25, all_hot=True)
+    assert res_ok_hot["total_hot_slots"] == 4
+
+    # oQ4e and mxfp4 all-hot 3.25 (raise naming hot tier)
+    with pytest.raises(ValueError, match="hot tier.*Wave 0B guard"):
+        _run("oQ4e", 3.25, 2.25, all_hot=True)
+    with pytest.raises(ValueError, match="hot tier.*Wave 0B guard"):
+        _run("mxfp4", 3.25, 2.25, all_hot=True)
+
+    # Verbatim cold tiers matching native bpw (pass, including n_cold > 0)
+    assert _run("oQ4e", 4.5, 4.5, all_hot=False)["total_hot_slots"] == 4
+    assert _run("oQ4e", 6.5, 4.5, all_hot=False)["total_hot_slots"] == 0
+    assert _run("mxfp4", 4.25, 4.25, all_hot=False)["total_hot_slots"] == 4
+    assert _run("oq3e", 3.5, 3.5, all_hot=False)["total_hot_slots"] == 4
+    assert _run("oq3e", 4.5, 3.5, all_hot=False)["total_hot_slots"] == 0
+    assert _run("mxfp4", 4.5, 4.25, all_hot=False)["total_hot_slots"] == 0
+
+    # Lossy cold tiers below native bpw (raise naming cold tier)
+    with pytest.raises(ValueError, match="cold tier.*Wave 0B guard"):
+        _run("mxfp4", 4.25, 3.25, all_hot=False)
+    with pytest.raises(ValueError, match="cold tier.*Wave 0B guard"):
+        _run("oq3e", 3.5, 2.25, all_hot=False)
+
+    # Explicit opt-in still allows synthetic ablation
+    assert _run("mxfp4", 3.25, 2.25, all_hot=True, allow=True)["total_hot_slots"] == 4
+
+
+def test_unvisited_expert_median_imputation_latency_symmetry_cpu() -> None:
+    """P1-2: Unvisited experts under median imputation must not leapfrog pi=0.55 or yield inf lambda_t_crit."""
+    pi = np.array([[0.0, 0.0, 0.45, 0.55]], dtype=np.float64)
+    exp_d = np.ones((1, 4), dtype=np.float64)
+    exp_params = 8_000_000
+    cold_slot = 2_250_000
+    delta_slot = 1_000_000
+    trunk = [{"name": "layers.1.linear_attn.out_proj.weight", "layer": 0, "n_params": 8000, "lambda_base": 0.0}]
+    # Budget for exactly 1 hot slot
+    budget_1 = 4000 + 4 * cold_slot + delta_slot
+
+    # Case 1: lambda_t = 10000.0 with kl_m = 200.0 (all experts profitable; pi=0.55 must beat unvisited 0/1)
+    res_hi_kl = allocate_joint_trunk_moe_rushton(
+        trunk,
+        pi_counts_or_probs=pi,
+        kl_frozen_moe=np.array([200.0]),
+        expert_distortion=exp_d,
+        expert_params=exp_params,
+        expert_hot_bpw=3.25,
+        expert_cold_bpw=2.25,
+        uma_budget_bytes=budget_1,
+        batch_size=1,
+        lambda_t=10_000.0,
+        dram_bw_gbs=123.4,
+        impute_unvisited="median",
+        trunk_options_bpw=(4.0,),
+        r_min_trunk=4.0,
+        r_max_trunk=4.0,
+    )
+    assert math.isfinite(res_hi_kl["lambda_t_crit"])
+    assert res_hi_kl["total_hot_slots"] == 1
+    assert res_hi_kl["moe_allocation"]["hot_mask"].tolist() == [[False, False, False, True]]
+    # active_bytes_by_b reporting must still use un-imputed pi_prob
+    expected_act_b1 = 4000.0 + 0.45 * cold_slot + 0.55 * (cold_slot + delta_slot)
+    assert math.isclose(res_hi_kl["active_bytes_by_b"][1], expected_act_b1, rel_tol=1e-12)
+
+    # Case 2: lambda_t = 10000.0 with kl_m = 100.0 (unprofitable -> 0 hot slots, unvisited does NOT leapfrog)
+    res_lo_kl = allocate_joint_trunk_moe_rushton(
+        trunk,
+        pi_counts_or_probs=pi,
+        kl_frozen_moe=np.array([100.0]),
+        expert_distortion=exp_d,
+        expert_params=exp_params,
+        expert_hot_bpw=3.25,
+        expert_cold_bpw=2.25,
+        uma_budget_bytes=budget_1,
+        batch_size=1,
+        lambda_t=10_000.0,
+        dram_bw_gbs=123.4,
+        impute_unvisited="median",
+        trunk_options_bpw=(4.0,),
+        r_min_trunk=4.0,
+        r_max_trunk=4.0,
+    )
+    assert math.isfinite(res_lo_kl["lambda_t_crit"])
+    assert res_lo_kl["total_hot_slots"] == 0
+    assert not bool(np.any(res_lo_kl["moe_allocation"]["hot_mask"]))
+
+
+def test_p2_review_regressions_cpu() -> None:
+    """P2-1..P2-6 regressions: Q8_g64 baseline 1.0x, overflow guards, monotonic bytes, anchored classifier."""
+    # P2-1: full Q8_g64 (8.5 bpw) trunk reports exact 1.0x speedup against Q8 baseline
+    pi = np.full((1, 4), 0.25, dtype=np.float64)
+    q85_blk = [
+        {
+            "name": "layers.1.linear_attn.out_proj.weight",
+            "layer": 0,
+            "n_params": 8_000_000,
+            "lambda_base": 1.0,
+            "current_bpw": 8.5,
+            "bytes_by_bpw": {4.5: 4_500_000, 8.5: 8_500_000},
+        }
+    ]
+    res_q85 = allocate_joint_trunk_moe_rushton(
+        q85_blk,
+        pi_counts_or_probs=pi,
+        kl_frozen_moe=np.array([1.0]),
+        expert_distortion=np.ones((1, 4)),
+        expert_params=8000,
+        uma_budget_bytes=100_000_000,
+        trunk_options_bpw=(4.5, 8.5),
+        r_min_trunk=4.5,
+        r_max_trunk=8.5,
+    )
+    assert all(math.isclose(v, 1.0, rel_tol=1e-12) for v in res_q85["est_speedup_vs_q8_trunk_by_b"].values())
+
+    # P2-2: estimate_rushton_coupling_prior scales cleanly at 1e200 and falls back on non-finite overflow
+    d_ok = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]], dtype=np.float64)
+    c_huge = np.array([1e200, 1e200], dtype=np.float64)
+    y_huge = 1.2 * np.sum(c_huge[None, :] * np.array([[0.0, 0.1], [0.0, 0.3], [0.0, 0.5]]) ** 0.55, axis=1)
+    fit_huge = estimate_rushton_coupling_prior(d_ok, y_huge, np.zeros(3), c_huge)
+    assert fit_huge["used_nominal"] is False
+    assert fit_huge["eta"] == 1.2 and fit_huge["f"] == 0.55
+    assert math.isfinite(fit_huge["r2"]) and math.isclose(fit_huge["r2"], 1.0, rel_tol=1e-12)
+
+    fit_ovf = estimate_rushton_coupling_prior(d_ok, np.array([1e308, 1e308, 1e308]), np.array([-1e308, -1e308, -1e308]), np.ones(2))
+    assert fit_ovf["used_nominal"] is True
+    fit_x_ovf = estimate_rushton_coupling_prior(np.full((3, 2), 1e200), np.array([1.0, 2.0, 3.0]), np.zeros(3), np.full(2, 1e200))
+    assert fit_x_ovf["used_nominal"] is True
+
+    # P2-3: compute_mm_router_pullback rejects suffix-sum overflow
+    with pytest.raises(ValueError, match="Non-finite effective lambda"):
+        compute_mm_router_pullback(
+            np.array([0.0, 0.0, 0.0]),
+            np.array([0.0, 1e308, 1e308]),
+            np.array([0.1, 0.1, 0.1]),
+            eta=1.0,
+            concavity_f=1.0,
+        )
+
+    # P2-4: AlphaQ near-equal tail eigenvalues yield finite exact non-cancelled Hill sum
+    eigs_tight = 100.0 * (1.0 + np.linspace(0.0, 1e-6, 64))
+    res_t = compute_alphaq_htsr_prior([eigs_tight], is_eigenvalues=True)
+    assert bool(res_t["fallback_mask"][0]) is False
+    assert math.isfinite(float(res_t["alphas"][0])) and float(res_t["alphas"][0]) > 1e5
+
+    # P2-5: strictly decreasing bytes_by_bpw raises ValueError
+    bad_blk = [
+        {
+            "name": "layers.1.linear_attn.out_proj.weight",
+            "layer": 0,
+            "n_params": 8000,
+            "lambda_base": 1.0,
+            "bytes_by_bpw": {4.0: 5000, 8.0: 4000},
+        }
+    ]
+    with pytest.raises(ValueError, match="strictly decreasing byte cost"):
+        allocate_joint_trunk_moe_rushton(bad_blk, trunk_options_bpw=(4.0, 8.0), dense_collinearity_warn=False)
+
+    # P2-6: anchored router/QSA regexes, vision_tower/visual exclusions, convNd 3D guard
+    assert classify_protected_trunk_tensor("layers.2.mlp.gate_norm.weight") is None
+    assert classify_protected_trunk_tensor("layers.2.my_mlp.gate.weight") is None
+    assert classify_protected_trunk_tensor("layers.3.self_attn.q_proj_aux.weight") is None
+    assert classify_protected_trunk_tensor("layers.3.self_attn.my_o_proj.weight") is None
+    assert classify_protected_trunk_tensor("layers.3.cross_self_attn.q_proj.weight") is None
+    assert classify_protected_trunk_tensor("layers.3.self_attn.indexer.index_qk_proj.weight") == "qsa"
+    assert classify_protected_trunk_tensor("vision_tower.encoder.layers.0.self_attn.q_proj.weight") is None
+    assert classify_protected_trunk_tensor("model.visual.blocks.0.mlp.gate.weight") is None
+    assert classify_protected_trunk_tensor("layers.5.linear_attn.conv2d.weight", shape=(128, 3, 3)) is None
+    assert classify_protected_trunk_tensor("layers.5.converged_linear.weight", shape=(2, 32, 2048)) == "tiny_n"

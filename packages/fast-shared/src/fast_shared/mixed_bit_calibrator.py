@@ -1738,12 +1738,10 @@ _RUSHTON_CANON_PREFIXES: tuple[str, ...] = (
     "model.",
     "language_model.",
 )
-_RUSHTON_ROUTER_FORBIDDEN: tuple[str, ...] = (
-    "gate_proj",
-    "gate_up",
-    "shared_expert_gate",
-)
-_RUSHTON_QSA_PROJS: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
+_RUSHTON_ROUTER_GATE_RE = re.compile(r"(?:^|\.)mlp\.gate(?:\.|$)")
+_RUSHTON_SELF_ATTN_RE = re.compile(r"(?:^|\.)self_attn\.")
+_RUSHTON_QSA_PROJ_RE = re.compile(r"(?:^|\.)(?:q_proj|k_proj|v_proj|o_proj|index_qk_proj)(?:\.|$)")
+_RUSHTON_CONV_ND_RE = re.compile(r"conv\dd")
 _RUSHTON_TINY_N_RE = re.compile(
     r"(?:^|\.)(?:block_inject_weight|in_proj_a|in_proj_b|shared_expert_gate)(?:\.|$)"
 )
@@ -1756,20 +1754,18 @@ _RUSHTON_ERFC_UFUNC = np.frompyfunc(math.erfc, 1, 1)
 _RUSHTON_NATIVE_EXPERT_FORMATS: frozenset[str] = frozenset(
     {"bf16", "fp16", "fp32", "bfloat16", "float16", "float32"}
 )
-_RUSHTON_QUANTIZED_EXPERT_FORMATS: frozenset[str] = frozenset(
-    {
-        "oq4e",
-        "oq4e_mtp",
-        "q4",
-        "q4_g64",
-        "affine_q4_g64",
-        "mxfp4",
-        "mxfp4_q8",
-        "oq3e",
-        "q3_g64",
-        "quantized",
-    }
-)
+_RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW: dict[str, float] = {
+    "oq4e": 4.5,
+    "oq4e_mtp": 4.5,
+    "q4": 4.5,
+    "q4_g64": 4.5,
+    "affine_q4_g64": 4.5,
+    "quantized": 4.5,
+    "mxfp4": 4.25,
+    "mxfp4_q8": 4.25,
+    "oq3e": 3.5,
+    "q3_g64": 3.5,
+}
 
 
 def _require_pos_int(value: Any, *, name: str) -> int:
@@ -1906,7 +1902,7 @@ def classify_protected_trunk_tensor(
     Canonicalizes leading ``language_model.model.`` / ``model.language_model.`` / ``model.`` /
     ``language_model.`` prefixes and returns ``None`` for ``ple_embedding`` mmap tables,
     ``switch_mlp``, ``mlp.experts`` (or standalone ``.experts.``), ``embed_tokens``, ``lm_head``,
-    and ``mtp.`` tensors (including ``mtp.layers.0.*``).
+    ``vision_tower.`` / ``visual.``, and ``mtp.`` tensors (including ``mtp.layers.0.*``).
 
     Checked in strict order:
       1. ``"router"``: ``mlp.gate`` (excluding ``gate_proj``, ``gate_up*``, ``shared_expert_gate``),
@@ -1934,11 +1930,17 @@ def classify_protected_trunk_tensor(
     if not canon:
         return None
 
-    # Exclude non-trunk tables, routed MoE experts, embeddings, head, and isolated MTP namespace.
+    # Exclude non-trunk tables, routed MoE experts, embeddings, head, vision tower, and MTP namespace.
     if (
         canon == "mtp"
         or canon.startswith("mtp.")
         or ".mtp." in canon
+        or canon == "vision_tower"
+        or canon.startswith("vision_tower.")
+        or ".vision_tower." in canon
+        or canon == "visual"
+        or canon.startswith("visual.")
+        or ".visual." in canon
         or "ple_embedding" in canon
         or "switch_mlp" in canon
         or "mlp.experts" in canon
@@ -1952,7 +1954,7 @@ def classify_protected_trunk_tensor(
 
     # 1. Router
     if (
-        ("mlp.gate" in canon and not any(bad in canon for bad in _RUSHTON_ROUTER_FORBIDDEN))
+        _RUSHTON_ROUTER_GATE_RE.search(canon) is not None
         or ".router." in canon
         or canon.startswith("router.")
         or "router_weight" in canon
@@ -1964,20 +1966,18 @@ def classify_protected_trunk_tensor(
         return "shared_expert"
 
     # 3. Full/sparse self-attention projections (QSA)
-    if ("self_attn." in canon or canon.startswith("self_attn.")) and any(
-        proj in canon for proj in _RUSHTON_QSA_PROJS
-    ):
+    if _RUSHTON_SELF_ATTN_RE.search(canon) is not None and _RUSHTON_QSA_PROJ_RE.search(canon) is not None:
         return "qsa"
 
     # 4. Per-layer embedding projections (excluding ple_embedding already skipped above)
     if ".ple." in canon or canon.startswith("ple."):
         return "ple_proj"
 
-    # 5. Tiny-N projections (guard 3D depthwise conv1d kernels whose dim[-2] is kernel width, not N)
+    # 5. Tiny-N projections (guard >=3D convNd kernels whose dim[-2] is kernel width, not N)
     if _RUSHTON_TINY_N_RE.search(canon) is not None:
         return "tiny_n"
     if norm_shape is not None and len(norm_shape) >= 2 and norm_shape[-2] <= thresh:
-        if not (len(norm_shape) >= 3 and "conv" in canon):
+        if not (len(norm_shape) >= 3 and _RUSHTON_CONV_ND_RE.search(canon) is not None):
             return "tiny_n"
 
     # 6. Layer-0 GDN / linear_attn
@@ -2161,6 +2161,9 @@ def compute_alphaq_htsr_prior(
     (smaller ``alpha``) map to higher sensitivity weights ``clip((alpha_ref / max(alpha, 1))^beta,
     lo, hi)``. Small, rank-deficient, zero, or flat-spectrum matrices fall back safely to
     ``alpha = alpha_ref``, ``prior_weight = 1.0``, ``ks_stats = 1.0``, ``fallback_mask = True``.
+    When a weight matrix's top singular value satisfies ``top_orig >= 1e154`` (so squaring would
+    overflow ``float64``), ``xmins`` is returned in unit-normalized eigenvalue scale
+    (``lambda / lambda_max``); ``alphas`` and ``prior_weights`` remain exact and scale-invariant.
     """
     if isinstance(weights_or_eigs, (str, bytes, bytearray, memoryview, Mapping)):
         raise TypeError(f"weights_or_eigs must be a sequence of arrays, not {type(weights_or_eigs).__name__}")
@@ -2238,7 +2241,6 @@ def compute_alphaq_htsr_prior(
             continue
 
         log_lam = np.log(lam_scaled)
-        csum = np.concatenate(([0.0], np.cumsum(log_lam)))
         max_start = m - min_tail
         if max_start + 1 <= n_grid:
             cand_raw = np.arange(0, max_start + 1, dtype=np.int64)
@@ -2258,14 +2260,15 @@ def compute_alphaq_htsr_prior(
             if n_tail < min_tail:
                 continue
             log_x = float(log_lam[s_first])
-            sum_log = float(csum[m] - csum[s_first]) - float(n_tail) * log_x
+            tail_diff = log_lam[s_first:] - log_x
+            sum_log = float(np.sum(tail_diff))
             if sum_log <= 1e-15:
                 continue
             alpha_hat = 1.0 + float(n_tail) / sum_log
             if not math.isfinite(alpha_hat):
                 continue
             s_emp = np.arange(n_tail, dtype=np.float64) / float(n_tail)
-            p_cdf = -np.expm1(-(alpha_hat - 1.0) * (log_lam[s_first:] - log_x))
+            p_cdf = -np.expm1(-(alpha_hat - 1.0) * tail_diff)
             ks = float(np.max(np.abs(s_emp - p_cdf)))
             if ks < best_ks:
                 best_ks = ks
@@ -2357,45 +2360,67 @@ def estimate_rushton_coupling_prior(
     if n_obs < 2 or n_layers < 2:
         return nominal
 
-    y = kl_free - kl_frozen
-    if not bool(np.any(y > 0.0)):
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        y = kl_free - kl_frozen
+        if not bool(np.all(np.isfinite(y))) or not bool(np.any(y > 0.0)):
+            return nominal
+
+        y_scale = float(np.max(np.abs(y)))
+        if y_scale <= 0.0 or not math.isfinite(y_scale):
+            return nominal
+
+        d_nonneg = np.maximum(d_mat, 0.0)
+        c_nonneg = np.maximum(c_mat, 0.0)
+        d_prev = np.concatenate(
+            [np.zeros((n_obs, 1), dtype=np.float64), np.cumsum(d_nonneg[:, :-1], axis=1)],
+            axis=1,
+        )
+        if not bool(np.all(np.isfinite(d_prev))):
+            return nominal
+
+        # Use a single y-based scale across all (eta, f) so SSE comparisons stay exact without
+        # biasing toward larger |x_f| while preventing overflow/underflow at shared extreme scales.
+        y_s = y / y_scale
+        best_sse = float("inf")
+        best_eta = float(DEFAULT_RUSHTON_ETA)
+        best_f = float(DEFAULT_RUSHTON_CONCAVITY_F)
+        found_pos_corr = False
+
+        for fv in fs:
+            x_f = np.sum(c_nonneg * np.power(d_prev, fv), axis=1)
+            if not bool(np.all(np.isfinite(x_f))) or not bool(np.any(x_f > 0.0)):
+                continue
+            x_s = x_f / y_scale
+            if not bool(np.all(np.isfinite(x_s))):
+                continue
+            dot_xy = float(np.dot(x_s, y_s))
+            if not math.isfinite(dot_xy) or dot_xy <= 0.0:
+                continue
+            found_pos_corr = True
+            for ev in etas:
+                resid = y_s - ev * x_s
+                if not bool(np.all(np.isfinite(resid))):
+                    continue
+                sse = float(np.dot(resid, resid))
+                if not math.isfinite(sse):
+                    continue
+                if sse < best_sse:
+                    best_sse = sse
+                    best_eta = ev
+                    best_f = fv
+
+        if not found_pos_corr or not math.isfinite(best_sse):
+            return nominal
+
+        ss_tot = float(np.sum((y_s - float(np.mean(y_s))) ** 2))
+        if not math.isfinite(ss_tot):
+            return nominal
+        if ss_tot > 0.0:
+            r2 = 1.0 - best_sse / ss_tot
+        else:
+            r2 = 1.0 if best_sse <= 1e-24 * max(1.0, float(np.dot(y_s, y_s))) else 0.0
+    if not math.isfinite(r2):
         return nominal
-
-    d_nonneg = np.maximum(d_mat, 0.0)
-    c_nonneg = np.maximum(c_mat, 0.0)
-    d_prev = np.concatenate(
-        [np.zeros((n_obs, 1), dtype=np.float64), np.cumsum(d_nonneg[:, :-1], axis=1)],
-        axis=1,
-    )
-
-    best_sse = float("inf")
-    best_eta = float(DEFAULT_RUSHTON_ETA)
-    best_f = float(DEFAULT_RUSHTON_CONCAVITY_F)
-    found_pos_corr = False
-
-    for fv in fs:
-        x_f = np.sum(c_nonneg * np.power(d_prev, fv), axis=1)
-        if not bool(np.any(x_f > 0.0)):
-            continue
-        if float(np.dot(x_f, y)) <= 0.0:
-            continue
-        found_pos_corr = True
-        for ev in etas:
-            resid = y - ev * x_f
-            sse = float(np.dot(resid, resid))
-            if sse < best_sse:
-                best_sse = sse
-                best_eta = ev
-                best_f = fv
-
-    if not found_pos_corr:
-        return nominal
-
-    ss_tot = float(np.sum((y - float(np.mean(y))) ** 2))
-    if ss_tot > 0.0:
-        r2 = 1.0 - best_sse / ss_tot
-    else:
-        r2 = 1.0 if best_sse <= 1e-24 * max(1.0, float(np.dot(y, y))) else 0.0
     return {
         "eta": float(best_eta),
         "f": float(best_f),
@@ -2457,8 +2482,13 @@ def compute_mm_router_pullback(
                 )
     if not bool(np.all(np.isfinite(slope))):
         raise ValueError("Non-finite pullback slope encountered; increase eps or reduce eta/moe_coupling")
-    pullback = np.concatenate((np.cumsum(slope[:0:-1])[::-1], [0.0]))
-    eff_lambda = np.maximum(base, 0.0) + pullback
+    with np.errstate(over="ignore", invalid="ignore"):
+        pullback = np.concatenate((np.cumsum(slope[:0:-1])[::-1], [0.0]))
+        eff_lambda = np.maximum(base, 0.0) + pullback
+    if not bool(np.all(np.isfinite(eff_lambda))):
+        raise ValueError(
+            "Non-finite effective lambda encountered after suffix sum; reduce base_lambda, eta, or moe_coupling"
+        )
     return eff_lambda, pullback
 
 
@@ -2750,10 +2780,11 @@ def allocate_joint_trunk_moe_rushton(
       - Pinned trunk blocks (``pinned=True`` or matching :func:`classify_protected_trunk_tensor`)
         are locked to ``pinned_bpw`` (defaulting to ``current_bpw``) and are never downgraded.
       - **Wave 0B guard:** when ``expert_source_format`` is an already-quantized format (e.g.
-        ``"oQ4e"`` / ``"q4_g64"`` / ``"mxfp4"``), ``expert_cold_bpw < 4.5``, any expert remains in
-        the cold tier, and ``allow_lossy_cold_repack`` is False, raises ``ValueError`` citing the
-        Wave 0B finding (``E4/E2_step = 0.1169``, ``+10.57%`` excess MSE at ``L=12`` for
-        ``oQ4e -> xort2``; stream cold experts directly from BF16 instead).
+        ``"oQ4e"`` / ``"q4_g64"`` @ ``4.5 bpw``, ``"mxfp4"`` @ ``4.25 bpw``, ``"oq3e"`` @
+        ``3.5 bpw``), and any active cold or hot tier targets strictly fewer bits than the source's
+        native ``bpw`` while ``allow_lossy_cold_repack`` is False, raises ``ValueError`` naming the
+        offending tier and citing the Wave 0B finding (``E4/E2_step = 0.1169``, ``+10.57%`` excess
+        MSE at ``L=12`` for ``oQ4e -> xort2``; stream experts directly from BF16 instead).
     """
     import heapq
 
@@ -2798,8 +2829,11 @@ def allocate_joint_trunk_moe_rushton(
         if not isinstance(expert_source_format, str) or not expert_source_format.strip():
             raise ValueError(f"expert_source_format must be a non-empty string or None, got {expert_source_format!r}")
         src_fmt_norm = expert_source_format.strip().lower().replace("-", "_")
-        if src_fmt_norm not in _RUSHTON_NATIVE_EXPERT_FORMATS and src_fmt_norm not in _RUSHTON_QUANTIZED_EXPERT_FORMATS:
-            allowed_fmt = sorted(_RUSHTON_NATIVE_EXPERT_FORMATS | _RUSHTON_QUANTIZED_EXPERT_FORMATS)
+        if (
+            src_fmt_norm not in _RUSHTON_NATIVE_EXPERT_FORMATS
+            and src_fmt_norm not in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW
+        ):
+            allowed_fmt = sorted(_RUSHTON_NATIVE_EXPERT_FORMATS | _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW.keys())
             raise ValueError(f"Unsupported expert_source_format={expert_source_format!r}; expected one of {allowed_fmt}")
 
     bw_gbs, hot_bw_scale, cold_bw_scale = _resolve_rushton_chip_roofline(
@@ -2918,9 +2952,26 @@ def allocate_joint_trunk_moe_rushton(
                     f"for trunk_options_bpw={global_opts}"
                 )
             cand_bytes = [_blk_bytes(b) for b in cand_bpws]
+            for i_cb in range(len(cand_bytes) - 1):
+                if cand_bytes[i_cb] > cand_bytes[i_cb + 1]:
+                    raise ValueError(
+                        f"Unpinned trunk block {nm!r} has strictly decreasing byte cost as bpw increases: "
+                        f"bpw={cand_bpws[i_cb]} -> {cand_bytes[i_cb]} B > "
+                        f"bpw={cand_bpws[i_cb + 1]} -> {cand_bytes[i_cb + 1]} B"
+                    )
             cand_dists = [_blk_dist(b) for b in cand_bpws]
             min_unpinned_bytes += cand_bytes[0]
-            q8_trunk_bytes += _blk_bytes(8.0)
+            found_8, val_8 = _lookup_bpw_map(bytes_map, 8.0)
+            if found_8:
+                q8_blk_bytes = int(val_8)
+            elif 8.0 <= cur_bpw <= 8.5:
+                q8_blk_bytes = _blk_bytes(cur_bpw)
+            elif bytes_map is not None:
+                q8_keys = sorted(k for k in bytes_map if 8.0 <= k <= 8.5)
+                q8_blk_bytes = int(bytes_map[q8_keys[0]]) if q8_keys else _blk_bytes(8.0)
+            else:
+                q8_blk_bytes = _blk_bytes(8.0)
+            q8_trunk_bytes += q8_blk_bytes
 
             r_lo = cand_bpws[0]
             r_hi = cand_bpws[-1]
@@ -2983,6 +3034,16 @@ def allocate_joint_trunk_moe_rushton(
         else:
             row_sums = np.sum(pi_raw, axis=1, keepdims=True)
             pi_prob = np.where(row_sums > 0.0, pi_raw / np.maximum(row_sums, 1e-300), 1.0 / float(n_experts))
+
+        if impute_unvisited == "median":
+            pi_prob_opt = pi_prob.copy()
+            for l_idx in range(n_moe_layers):
+                row_p = pi_prob_opt[l_idx]
+                nz_p = row_p[row_p > 0.0]
+                fill_p = float(np.median(nz_p)) if nz_p.size > 0 else (1.0 / float(n_experts))
+                pi_prob_opt[l_idx] = np.where(row_p > 0.0, row_p, fill_p)
+        else:
+            pi_prob_opt = pi_prob
 
         if alphaq_prior is not None:
             aq = _require_real_f64_array(alphaq_prior, name="alphaq_prior")
@@ -3118,7 +3179,7 @@ def allocate_joint_trunk_moe_rushton(
             rtaq_reserve_mask=rtaq_bool,
         )
         moe_scores = np.asarray(base_moe_alloc["scores"], dtype=np.float64)
-        p_opt = _expected_active_prob_f64(pi_prob, opt_b)
+        p_opt = _expected_active_prob_f64(pi_prob_opt, opt_b)
         eff_hot_b = float(hot_slot_bytes) / hot_bw_scale
         eff_cold_b = float(cold_slot_bytes) / cold_bw_scale
         moe_delta_t = p_opt * ((eff_hot_b - eff_cold_b) / bw_bytes_per_ms)
@@ -3326,15 +3387,21 @@ def allocate_joint_trunk_moe_rushton(
             break
 
     total_hot_slots = n_pinned_moe + extra_hot_slots
-    if has_moe and src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_FORMATS:
+    if has_moe and src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
+        src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
         n_cold_slots = n_total_experts - total_hot_slots
-        if n_cold_slots > 0 and cold_bpw < 4.5 and not allow_lossy_cold_repack:
+        offending: list[str] = []
+        if n_cold_slots > 0 and cold_bpw < src_bpw:
+            offending.append(f"cold tier ({n_cold_slots} experts at expert_cold_bpw={cold_bpw} < {src_bpw})")
+        if total_hot_slots > 0 and hot_bpw < src_bpw:
+            offending.append(f"hot tier ({total_hot_slots} experts at expert_hot_bpw={hot_bpw} < {src_bpw})")
+        if offending:
             raise ValueError(
-                f"Refusing lossy cold-expert repack plan from quantized expert_source_format="
-                f"{expert_source_format!r} to expert_cold_bpw={cold_bpw} for {n_cold_slots} cold "
-                "experts (Wave 0B guard: E4/E2_step=0.1169, +10.57% excess MSE at L=12 for "
-                "oQ4e -> xort2). Stream cold experts directly from BF16, or pass "
-                "allow_lossy_cold_repack=True strictly for synthetic/ablation runs."
+                f"Refusing lossy expert repack plan from quantized expert_source_format="
+                f"{expert_source_format!r} (native {src_bpw} bpw) on {', '.join(offending)} "
+                "(Wave 0B guard: E4/E2_step=0.1169, +10.57% excess MSE at L=12 for "
+                "oQ4e -> xort2; cascaded repack is disallowed). Stream experts directly from BF16, "
+                "or pass allow_lossy_cold_repack=True strictly for synthetic/ablation runs."
             )
 
     trunk_bpw: dict[str, float] = {}
