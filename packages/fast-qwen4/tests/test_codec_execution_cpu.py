@@ -116,7 +116,8 @@ def test_rolling_governor_precision_and_reuse(engine, monkeypatch):
 
 
 @pytest.mark.parametrize("slots", [1, 2, 4, 6, 8, 9, 16, 32])
-def test_precision_thresholds(slots):
+def test_precision_thresholds(monkeypatch, slots):
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     threshold = (65536 + slots - 1) // slots
     for cap in {threshold - 1, threshold, threshold + 1, 8191, 8192, 8193, 16383, 16384, 16385}:
         opts = dict(capacity=cap, b_slots=slots)

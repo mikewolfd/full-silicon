@@ -403,6 +403,80 @@ class QSASnapshot:
         return out
 
 
+class SharedPositionsBuffer:
+    """Shared `(b_slots, cap)` (1D text) or `(b_slots, cap, 3)` (3D M-RoPE) int32 positions bank (`fs-ww6l`).
+
+    Holds the single strong reference to `data` so MLX's in-place scatter optimization
+    remains eligible while multiple `BatchQSAKVCache` QSA layers share one allocation
+    (saving `29/30` of `_positions` bytes across 10 text-only QSA layers).
+
+    Lockstep contract: layers sharing one `SharedPositionsBuffer` belong to the same
+    `Qwen4Cache` and advance, reset, trim, and restore each slot in lockstep with
+    identical per-slot sequence positions. Write/restore deduplication skips redundant
+    scatters for non-owner layers only after the owner has committed the matching
+    slot span with no intervening `append`, `trim`, or `reset_slots`.
+    """
+
+    __slots__ = (
+        "b_slots",
+        "cap",
+        "mrope",
+        "data",
+        "slot_valid_end",
+        "slot_restore_gen",
+        "slot_restore_span",
+        "_member_count",
+        "write_count",
+    )
+
+    def __init__(self, b_slots: int, cap: int, *, mrope: bool = False) -> None:
+        if (
+            isinstance(b_slots, (bool, np.bool_))
+            or not isinstance(b_slots, (int, np.integer))
+            or isinstance(cap, (bool, np.bool_))
+            or not isinstance(cap, (int, np.integer))
+            or int(b_slots) <= 0
+            or int(cap) <= 0
+        ):
+            raise ValueError("cache dimensions must be positive")
+        if not isinstance(mrope, (bool, np.bool_)):
+            raise TypeError(f"mrope must be a bool; got {mrope!r}")
+        self.b_slots: int = int(b_slots)
+        self.cap: int = int(cap)
+        self.mrope: bool = bool(mrope)
+        shape = (self.b_slots, self.cap, 3) if self.mrope else (self.b_slots, self.cap)
+        self.data: mx.array = mx.zeros(shape, dtype=mx.int32)
+        self.slot_valid_end: list[int] = [0] * self.b_slots
+        self.slot_restore_gen: list[int] = [0] * self.b_slots
+        self.slot_restore_span: list[tuple[int, int] | None] = [None] * self.b_slots
+        self._member_count: int = 0
+        self.write_count: int = 0
+
+    def register(self) -> int:
+        member_id = self._member_count
+        self._member_count += 1
+        return member_id
+
+    def promote_to_mrope(self) -> mx.array:
+        """Promote a 1D `(b_slots, cap)` bank to 3D `(b_slots, cap, 3)` by replicating existing positions."""
+        if not self.mrope:
+            self.data = mx.contiguous(
+                mx.broadcast_to(self.data[..., None], (self.b_slots, self.cap, 3))
+            )
+            self.mrope = True
+        return self.data
+
+    def invalidate_from(self, slot_id: int, col: int) -> None:
+        """Lower `slot_valid_end[slot_id]` on `trim`/`reset_slots` so subsequent writes cannot be skipped."""
+        if col < self.slot_valid_end[slot_id]:
+            self.slot_valid_end[slot_id] = col
+        self.slot_restore_span[slot_id] = None
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.data.nbytes)
+
+
 class BatchQSAKVCache:
     """Fixed-capacity [slot,time,head,dim] banks, appended via indexed scatter.
 
@@ -434,6 +508,8 @@ class BatchQSAKVCache:
         layer_idx: int = 0,
         indexer_seed: int | None = None,
         transient_bf16_prefill: bool = False,
+        mrope: bool = False,
+        shared_positions: SharedPositionsBuffer | None = None,
     ):
         if min(b_slots, cap, n_kv_heads, head_dim, index_head_dim, compress_ratio) <= 0:
             raise ValueError("cache dimensions must be positive")
@@ -468,6 +544,18 @@ class BatchQSAKVCache:
             ):
                 raise ValueError(
                     "index_tail_ring must be None or a positive multiple of compress_ratio"
+                )
+        if not isinstance(mrope, (bool, np.bool_)):
+            raise TypeError(f"mrope must be a bool; got {mrope!r}")
+        if shared_positions is not None:
+            if not isinstance(shared_positions, SharedPositionsBuffer):
+                raise TypeError(
+                    f"shared_positions must be a SharedPositionsBuffer; got {type(shared_positions).__name__}"
+                )
+            if shared_positions.b_slots != b_slots or shared_positions.cap != cap:
+                raise ValueError(
+                    f"shared_positions shape {(shared_positions.b_slots, shared_positions.cap)} "
+                    f"does not match cache {(b_slots, cap)}"
                 )
         self.b_slots, self.cap = b_slots, cap
         self.n_kv_heads, self.head_dim, self.index_head_dim = (
@@ -557,7 +645,14 @@ class BatchQSAKVCache:
             (b_slots, (cap // compress_ratio) if alloc_pooled_bf16 else 0, index_head_dim),
             dtype=dtype,
         )
-        self._positions = mx.zeros((b_slots, cap, 3), dtype=mx.int32)
+        if shared_positions is not None:
+            if mrope and not shared_positions.mrope:
+                shared_positions.promote_to_mrope()
+            self._pos_buf: SharedPositionsBuffer = shared_positions
+        else:
+            self._pos_buf = SharedPositionsBuffer(b_slots, cap, mrope=bool(mrope))
+        self._owns_positions: bool = self._pos_buf.register() == 0
+        self._pos_restore_gen: list[int] = list(self._pos_buf.slot_restore_gen)
         self._indexer = None
         self._indexer_32b_slot_pos_ok: list[bool] = [
             True if indexer_mode == "rb2_112_32b" else (p == 0)
@@ -580,6 +675,78 @@ class BatchQSAKVCache:
             if indexer_mode != "bf16"
             else None
         )
+
+    @property
+    def mrope(self) -> bool:
+        """True when `_positions` stores 3D `(t, h, w)` M-RoPE coordinates instead of 1D text positions."""
+        return bool(self._pos_buf.mrope)
+
+    @property
+    def _positions(self) -> mx.array:
+        return self._pos_buf.data
+
+    @_positions.setter
+    def _positions(self, value: mx.array) -> None:
+        self._pos_buf.data = value
+        self._pos_buf.mrope = int(value.ndim) == 3
+
+    def allocated_positions_nbytes(self, *, owned_only: bool = True) -> int:
+        """Allocated `_positions` bytes (`0` for non-owner layers sharing a buffer when `owned_only=True`)."""
+        if owned_only and not self._owns_positions:
+            return 0
+        return self._pos_buf.nbytes
+
+    def _read_rotary_positions(self, slot_idx, col_idx) -> mx.array:
+        """Return `(N, 1)` (1D) or `(3, N, 1)` (3D M-RoPE) positions for `Qwen4RotaryEmbedding`."""
+        raw = self._pos_buf.data[slot_idx, col_idx]
+        if int(raw.ndim) == 2:
+            return raw.transpose(1, 0)[..., None]
+        return raw[..., None]
+
+    def _write_restored_positions(
+        self, s: int, start: int, end: int, snap_pos: mx.array
+    ) -> bool:
+        """Stage restored `(n,)` or `(n, 3)` positions into `buf.data`, returning True if written.
+
+        Follows `SharedPositionsBuffer`'s lockstep restore contract: during a multi-layer
+        `restore_slot` on the same slot, the owner layer writes `buf.data` once and
+        non-owner layers with matching `(start, end)` skip redundant scatters (while
+        standalone non-owner restores still write when `slot_restore_span[s]` does not
+        match or after the non-owner has already observed the current `slot_restore_gen[s]`).
+        Metadata (`slot_valid_end`, `slot_restore_gen`, `slot_restore_span`, `write_count`)
+        is committed via `_commit_restored_positions` only after `restore_slot` succeeds.
+        """
+        buf = self._pos_buf
+        snap_is_3d = int(snap_pos.ndim) == 2
+        need_promote = snap_is_3d and not buf.mrope
+        wrote = bool(
+            self._owns_positions
+            or need_promote
+            or buf.slot_restore_span[s] != (start, end)
+            or self._pos_restore_gen[s] == buf.slot_restore_gen[s]
+        )
+        if wrote:
+            if need_promote:
+                buf.promote_to_mrope()
+            src = (
+                mx.broadcast_to(snap_pos[:, None], (int(snap_pos.shape[0]), 3))
+                if (buf.mrope and not snap_is_3d)
+                else snap_pos
+            )
+            buf.data[s, slice(start, end)] = src
+        return wrote
+
+    def _commit_restored_positions(
+        self, s: int, start: int, end: int, *, wrote: bool
+    ) -> None:
+        """Commit shared-buffer restore metadata after `restore_slot` completes without error."""
+        buf = self._pos_buf
+        if wrote:
+            buf.slot_valid_end[s] = end
+            buf.slot_restore_gen[s] += 1
+            buf.slot_restore_span[s] = (start, end)
+            buf.write_count += 1
+        self._pos_restore_gen[s] = buf.slot_restore_gen[s]
 
     def _ensure_transient_pooled_bf16_allocated(self) -> None:
         """Lazily allocate transient BF16 `pooled_keys` on first block write/restore after reset."""
@@ -747,7 +914,7 @@ class BatchQSAKVCache:
             raw = self.index_keys[b[:, None], cols]
             mean = mx.mean(raw.astype(mx.float32), axis=1).astype(self.dtype)
             if eff_indexer is not None:
-                pos = self._positions[b, first].transpose(1, 0)[..., None]
+                pos = self._read_rotary_positions(b, first)
                 mean = eff_indexer.rotate_pooled(mean[:, None], pos)[:, 0]
             bank[b, i] = mean
         self.pooled_keys = bank
@@ -1166,11 +1333,8 @@ class BatchQSAKVCache:
         self._indexer = indexer
         positions = mx.array(starts, dtype=mx.int32)[:, None] + _steps(length)
         raw_pos_in = position_ids
-        if position_ids is None:
-            padding = mx.array([self.left_padding[s] for s in slots], dtype=mx.int32)
-            delta = (int(self.rope_offset_delta) if slots == (0,) else 0) + self.shared_prefix_len
-            position_ids = mx.maximum(positions - padding[:, None] + delta, 0)
-        position_ids = _position_ids(position_ids, len(slots), length)
+        if position_ids is not None:
+            position_ids = _position_ids(position_ids, len(slots), length)
         if self._indexer_32b is not None and self.indexer_mode == "composed_jensen_32b":
             if (
                 (raw_pos_in is not None and raw_pos_in.ndim == 3)
@@ -1179,12 +1343,29 @@ class BatchQSAKVCache:
             ):
                 for s in slots:
                     self._indexer_32b_slot_pos_ok[s] = False
-        if position_ids.ndim == 2:
-            position_ids = mx.broadcast_to(
-                position_ids[..., None], (*position_ids.shape, 3)
-            )
-        else:
-            position_ids = position_ids.transpose(1, 2, 0)
+        pos_buf = self._pos_buf
+        pos_is_3d = position_ids is not None and int(position_ids.ndim) == 3
+        need_pos_promote = pos_is_3d and not pos_buf.mrope
+        need_pos_write = need_pos_promote or any(
+            end > pos_buf.slot_valid_end[s] for s, end in zip(slots, ends)
+        )
+        pos_to_write: mx.array | None = None
+        if need_pos_write:
+            if need_pos_promote:
+                pos_buf.promote_to_mrope()
+            if position_ids is None:
+                padding = mx.array([self.left_padding[s] for s in slots], dtype=mx.int32)
+                delta = (int(self.rope_offset_delta) if slots == (0,) else 0) + self.shared_prefix_len
+                position_ids = mx.maximum(positions - padding[:, None] + delta, 0)
+            pos_i32 = position_ids if position_ids.dtype == mx.int32 else position_ids.astype(mx.int32)
+            if pos_buf.mrope:
+                pos_to_write = (
+                    pos_i32.transpose(1, 2, 0)
+                    if pos_is_3d
+                    else mx.broadcast_to(pos_i32[..., None], (*pos_i32.shape, 3))
+                )
+            else:
+                pos_to_write = pos_i32
 
         if self.use_quarot:
             k_in, v_in = self._rotate_kv_pair(keys, values)
@@ -1202,14 +1383,16 @@ class BatchQSAKVCache:
                 self._write_kv(self.v_buf, idx, v_in[:, 0], already_rotated=already_rot)
                 if not self._use_index_ring:
                     self.index_keys[idx] = index_keys[:, 0].astype(self.dtype)
-                self._positions[idx] = position_ids[:, 0]
+                if pos_to_write is not None:
+                    pos_buf.data[idx] = pos_to_write[:, 0]
             else:
                 idx = (slot_idx[:, None], positions[:, :uniform_len])
                 self._write_kv(self.k_buf, idx, k_in[:, :uniform_len], already_rotated=already_rot)
                 self._write_kv(self.v_buf, idx, v_in[:, :uniform_len], already_rotated=already_rot)
                 if not self._use_index_ring:
                     self.index_keys[idx] = index_keys[:, :uniform_len].astype(self.dtype)
-                self._positions[idx] = position_ids[:, :uniform_len]
+                if pos_to_write is not None:
+                    pos_buf.data[idx] = pos_to_write[:, :uniform_len]
         else:
             for r, (s, start, end, val) in enumerate(
                 zip(slots, starts, ends, eff_lengths)
@@ -1219,7 +1402,9 @@ class BatchQSAKVCache:
                 self._write_kv(self.v_buf, (s, sl), v_in[r, :val], already_rotated=already_rot)
                 if not self._use_index_ring:
                     self.index_keys[s, sl] = index_keys[r, :val].astype(self.dtype)
-                self._positions[s, sl] = position_ids[r, :val]
+                if pos_to_write is not None and (need_pos_promote or end > pos_buf.slot_valid_end[s]):
+                    pos_buf.data[s, sl] = pos_to_write[r, :val]
+        wrote_pos = pos_to_write is not None
         if self.has_bf16_window:
             self._write_bf16_window(slots, starts, eff_lengths, k_in, v_in, already_rotated=already_rot)
 
@@ -1259,7 +1444,7 @@ class BatchQSAKVCache:
                             [p + (c_old + j) * ratio for j in range(n_blk)],
                             dtype=mx.int32,
                         )
-                        pos = self._positions[s, first_cols].transpose(1, 0)[..., None]
+                        pos = self._read_rotary_positions(s, first_cols)
                         mean = indexer.rotate_pooled(mean[:, None], pos)[:, 0]
                     self._ensure_transient_pooled_bf16_allocated()
                     if self.pooled_keys.shape[1] > 0:
@@ -1282,8 +1467,6 @@ class BatchQSAKVCache:
                     self._tail_floor[s] = max(p, z - ring)
                 else:
                     self._tail_floor[s] = max(self._tail_floor[s], p, z - ring)
-                self.offsets[s] = z
-                self._hot_sealed_end[s] = z
             if batch_32b and self._indexer_32b is not None:
                 self._indexer_32b.append_slots_blocks(batch_32b)
         else:
@@ -1305,7 +1488,7 @@ class BatchQSAKVCache:
                 raw = self.index_keys[b[:, None], first[:, None] + _steps(ratio)]
                 mean = mx.mean(raw.astype(mx.float32), axis=1).astype(self.dtype)
                 if indexer is not None:
-                    pos = self._positions[b, first].transpose(1, 0)[..., None]
+                    pos = self._read_rotary_positions(b, first)
                     mean = indexer.rotate_pooled(mean[:, None], pos)[:, 0]
                 self._ensure_transient_pooled_bf16_allocated()
                 if self.pooled_keys.shape[1] > 0:
@@ -1323,9 +1506,15 @@ class BatchQSAKVCache:
                             self._indexer_32b_slot_pos_ok[s] = False
                     if batch_32b_nr:
                         self._indexer_32b.append_slots_blocks(batch_32b_nr)
+        for s, end in zip(slots, ends):
+            self.offsets[s] = end
+            self._hot_sealed_end[s] = end
+        if wrote_pos:
             for s, end in zip(slots, ends):
-                self.offsets[s] = end
-                self._hot_sealed_end[s] = end
+                if end > pos_buf.slot_valid_end[s]:
+                    pos_buf.slot_valid_end[s] = end
+                pos_buf.slot_restore_span[s] = None
+            pos_buf.write_count += 1
 
     def reset(self, *, left_padding=None) -> None:
         """Reset all slots and re-arm transient BF16 prefill state for the next request."""
@@ -1356,6 +1545,7 @@ class BatchQSAKVCache:
             self._hot_valid_start[s] = p
             self._hot_valid_end[s] = p
             self._hot_sealed_end[s] = p
+            self._pos_buf.invalidate_from(s, p)
         if 0 in slots:
             self.rope_offset_delta = 0
         if self._indexer_32b is not None:
@@ -1456,7 +1646,13 @@ class BatchQSAKVCache:
             else:
                 k_snap = _concat_banks(sp.k, k_snap, axis=1)
                 v_snap = _concat_banks(sp.v, v_snap, axis=1)
-                pos_snap = mx.concatenate([sp.positions, pos_snap], axis=1)
+                sp_pos = sp.positions
+                if sp_pos.ndim != pos_snap.ndim:
+                    if sp_pos.ndim == 2:
+                        sp_pos = mx.broadcast_to(sp_pos[..., None], (*sp_pos.shape, 3))
+                    else:
+                        pos_snap = mx.broadcast_to(pos_snap[..., None], (*pos_snap.shape, 3))
+                pos_snap = mx.concatenate([sp_pos, pos_snap], axis=1)
                 idx_snap = mx.concatenate([sp.index_keys, idx_snap], axis=1)
                 if self._use_index_ring and self.index_tail_ring is not None and int(idx_snap.shape[1]) > self.index_tail_ring:
                     idx_snap = mx.contiguous(idx_snap[:, -self.index_tail_ring :])
@@ -1527,6 +1723,8 @@ class BatchQSAKVCache:
             or snapshot.compress_ratio != self.compress_ratio
         ):
             raise ValueError("QSA snapshot format does not match target cache")
+        if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim not in (2, 3):
+            raise ValueError("QSA snapshot index/position/pool layout mismatch")
         n = int(snapshot.positions.shape[1])
         pad = self.left_padding[s]
         if pad + n > self.cap:
@@ -1547,7 +1745,7 @@ class BatchQSAKVCache:
             or k_tail < rem
             or k_tail > n
             or snapshot.index_keys.dtype != self.dtype
-            or snapshot.positions.shape != (1, n, 3)
+            or snapshot.positions.shape not in ((1, n), (1, n, 3))
             or snapshot.positions.dtype != mx.int32
             or (
                 not compact_32b_snap
@@ -1587,6 +1785,7 @@ class BatchQSAKVCache:
             ):
                 raise ValueError("the same indexer must be used for a live cache")
             self._indexer = indexer
+        wrote_restored_pos = False
         if n > 0:
             sl = slice(pad, pad + n)
             if self.kv_mode != "bf16":
@@ -1610,7 +1809,7 @@ class BatchQSAKVCache:
                 if k_tail > 0:
                     self.index_keys[s, pad + n - k_tail : pad + n] = snapshot.index_keys[0]
                 self._tail_floor[s] = pad + n - k_tail
-            self._positions[s, sl] = snapshot.positions[0]
+            wrote_restored_pos = self._write_restored_positions(s, pad, pad + n, snapshot.positions[0])
             if complete > 0 and (self.pooled_keys.shape[1] > 0 or self._transient_bf16_prefill):
                 if snapshot.pooled_keys.shape[1] == complete:
                     self._ensure_transient_pooled_bf16_allocated()
@@ -1647,6 +1846,8 @@ class BatchQSAKVCache:
                     self.pooled_keys = mx.zeros((self.b_slots, 0, self.index_head_dim), dtype=self.dtype)
                     self._ensure_pooled_bf16(self._indexer)
         # Restore BF16 Sink8+Hot32 window state cleanly (or invalidate if legacy snapshot lacked window)
+        if n == 0:
+            self._pos_buf.invalidate_from(s, pad)
         self._sink_valid_len[s] = 0
         self._hot_valid_start[s] = pad + n
         self._hot_valid_end[s] = pad + n
@@ -1706,6 +1907,8 @@ class BatchQSAKVCache:
                         else self._ensure_pooled_bf16(self._indexer)[s, :complete]
                     )
                     self._indexer_32b.append_slots_blocks(((s, pool_src),))
+        if n > 0:
+            self._commit_restored_positions(s, pad, pad + n, wrote=wrote_restored_pos)
 
     def extract_b1_cache(self, slot_id, capacity, *, indexer=None) -> "QSAKVCache":
         """Copy one slot's valid QSA history (+ shared prefix if attached) into an unpadded `B=1` `QSAKVCache`."""
@@ -1733,6 +1936,7 @@ class BatchQSAKVCache:
             layer_idx=self.layer_idx,
             indexer_seed=self.indexer_seed if preserve_32b else None,
             transient_bf16_prefill=bool(self._transient_bf16_prefill) if preserve_32b else False,
+            mrope=self.mrope,
         )
         eff_indexer = self._indexer if indexer is None else indexer
         if tot_n > 0:
@@ -1779,8 +1983,11 @@ class BatchQSAKVCache:
             self.index_keys[0, rpos : rpos + 1] = index_keys[0].astype(self.dtype)
         else:
             self.index_keys[0, pos : pos + 1] = index_keys[0].astype(self.dtype)
-        self._positions[0, pos : pos + 1] = rot_pos
         end = pos + 1
+        pos_buf = self._pos_buf
+        wrote_pos = end > pos_buf.slot_valid_end[0]
+        if wrote_pos:
+            pos_buf.data[0, pos:end] = rot_pos
         ratio = self.compress_ratio
         if end % ratio == 0:
             start = end - ratio
@@ -1794,7 +2001,7 @@ class BatchQSAKVCache:
             if self.rope_offset_delta == 0 and self.shared_prefix_len == 0:
                 pos_blk = mx.array([[start]], dtype=mx.int32)
             else:
-                pos_blk = self._positions[0:1, start].transpose(1, 0)[..., None]
+                pos_blk = self._read_rotary_positions(slice(0, 1), start)
                 if self.indexer_mode == "composed_jensen_32b":
                     self._indexer_32b_pos_ok = False
             pooled_blk = indexer.pool(raw, pos_blk)
@@ -1813,6 +2020,11 @@ class BatchQSAKVCache:
                 self._tail_floor[0], self.left_padding[0], end - self.index_tail_ring
             )
         self.offsets[0] = end
+        if wrote_pos:
+            if end > pos_buf.slot_valid_end[0]:
+                pos_buf.slot_valid_end[0] = end
+            pos_buf.slot_restore_span[0] = None
+            pos_buf.write_count += 1
 
     def trim(self, n, *, slot_ids=None):
         """Roll back up to n physical columns per chosen slot, without copying banks."""
@@ -1846,6 +2058,7 @@ class BatchQSAKVCache:
                 self._hot_valid_start[s] = clamped
                 self._hot_valid_end[s] = clamped
             taken.append(k)
+            self._pos_buf.invalidate_from(s, new_off)
         if self._indexer_32b is not None:
             for s in slots:
                 comp_s = max(self.offsets[s] - self.left_padding[s], 0) // self.compress_ratio
