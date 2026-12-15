@@ -2543,6 +2543,7 @@ class BatchGroupConformalRouter:
 from fast_shared._selective_risk import (
     DEFAULT_DKW_DELTA,
     DEFAULT_FIT_GRID_QUANTILES,
+    ScoreSDRSelectionResult,
     SelectiveRiskCalibration,
     SelectiveRiskGuarantee,
     SelectiveRiskMethod,
@@ -2559,7 +2560,10 @@ from fast_shared._selective_risk import (
     clopper_pearson_ucb,
     dkw_epsilon,
     dkw_epsilon_onesided,
+    ebh_select,
     hoeffding_kl_ucb,
+    score_sdr_evalues,
+    select_batch_score_sdr,
 )
 
 
@@ -2580,6 +2584,7 @@ __all__ = [
     "OnlineControlMode",
     "OnlineStepReceipt",
     "ScoreMode",
+    "ScoreSDRSelectionResult",
     "SelectiveRiskCalibration",
     "SelectiveRiskGuarantee",
     "SelectiveRiskMethod",
@@ -2602,8 +2607,11 @@ __all__ = [
     "compute_smooth_score_matrix",
     "dkw_epsilon",
     "dkw_epsilon_onesided",
+    "ebh_select",
     "hoeffding_kl_ucb",
     "raw_lac_to_smooth_q",
+    "score_sdr_evalues",
+    "select_batch_score_sdr",
     "smooth_lac_to_raw_q",
     "solve_pinball_regression_mm",
     "split_conformal_quantile",
