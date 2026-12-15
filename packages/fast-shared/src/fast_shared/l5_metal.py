@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import struct
 import time
 from typing import Any
@@ -120,7 +121,13 @@ _NAX_TILE_KERNELS: dict[tuple[Any, ...], Any] = {}
 _MMA_KERNELS: dict[tuple[Any, ...], Any] = {}
 
 
+def _cpu_only_env() -> bool:
+    return os.environ.get("FAST_SILICON_CPU_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _metal_active() -> bool:
+    if _cpu_only_env():
+        return False
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
@@ -2020,6 +2027,8 @@ def quantize_l5_layer_weights(
         raise ValueError(f"K={k_dim} must be divisible by {L5_GROUP_SIZE}")
     if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
         raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_block_size}")
+    if not bool(mx.all(mx.isfinite(w_mx)).item()):
+        raise ValueError("quantize_l5_layer_weights requires finite weights (found NaN or Inf)")
     if h_diag is not None:
         if r not in (4, 5) or in_tf != "none":
             raise ValueError(
@@ -2259,6 +2268,48 @@ inline float4 load_x4(const device float* p) {{
 
 inline float4 load_x4(const constant float* p) {{
     return float4(p[0], p[1], p[2], p[3]);
+}}
+
+inline float4 load_x4(const threadgroup half* p) {{
+    return float4(*reinterpret_cast<const threadgroup half4*>(p));
+}}
+
+inline float4 load_x4(const threadgroup bfloat16_t* p) {{
+    uint2 raw = *reinterpret_cast<const threadgroup uint2*>(p);
+    return float4(
+        as_type<float>(raw.x << 16),
+        as_type<float>(raw.x & 0xFFFF0000u),
+        as_type<float>(raw.y << 16),
+        as_type<float>(raw.y & 0xFFFF0000u)
+    );
+}}
+
+inline float4 load_x4(const threadgroup float* p) {{
+    return *reinterpret_cast<const threadgroup float4*>(p);
+}}
+
+inline void copy_x4_tg(threadgroup half* dst, const device half* src) {{
+    *reinterpret_cast<threadgroup half4*>(dst) = *reinterpret_cast<const device half4*>(src);
+}}
+
+inline void copy_x4_tg(threadgroup half* dst, const constant half* src) {{
+    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+}}
+
+inline void copy_x4_tg(threadgroup bfloat16_t* dst, const device bfloat16_t* src) {{
+    *reinterpret_cast<threadgroup uint2*>(dst) = *reinterpret_cast<const device uint2*>(src);
+}}
+
+inline void copy_x4_tg(threadgroup bfloat16_t* dst, const constant bfloat16_t* src) {{
+    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+}}
+
+inline void copy_x4_tg(threadgroup float* dst, const device float* src) {{
+    *reinterpret_cast<threadgroup float4*>(dst) = *reinterpret_cast<const device float4*>(src);
+}}
+
+inline void copy_x4_tg(threadgroup float* dst, const constant float* src) {{
+    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
 }}
 
 inline uint2 l5_load_u2(const device uint* p) {{
@@ -2510,12 +2561,12 @@ def _get_l5_b_sep_kernel(
     row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
     acc_decls = "    float " + ", ".join(f"acc{r} = 0.0f" for r in range(rn)) + ";"
     load_lines = "\n".join(
-        _emit_load_g64(box_bits, r, f"w_exp + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
+        _emit_load_g64(box_bits, r, f"w_exp + ((size_t)r{r}_idx * num_groups + g) * {wpg}u")
         for r in range(rn)
     )
     sc_mask = " & 0x7FFFu" if dual_grid else ""
     sc_decls = "\n".join(
-        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask}))) * g_mask;"
+        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask})));"
         for r in range(rn)
     )
     reduce_code = _emit_reduce_klanes(k_lanes, rn)
@@ -2556,12 +2607,8 @@ def _get_l5_b_sep_kernel(
     auto x_ptr = x + (size_t)tok * K;
 {acc_decls}
 
-    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
-        uint g = g_base + lane_k;
-        bool g_valid = (g < num_groups);
-        uint g_clamped = g_valid ? g : 0u;
-        float g_mask = g_valid ? 1.0f : 0.0f;
-        auto x_grp = x_ptr + (size_t)g_clamped * 64u;
+    for (uint g = lane_k; g < num_groups; g += K_LANES) {{
+        auto x_grp = x_ptr + (size_t)g * 64u;
 {load_lines}
 {sc_decls}
 {_emit_b_sep_half(box_bits, 0, rn, use_subgain, dual_grid)}
@@ -2841,6 +2888,7 @@ def _get_l5_b_sep_mt_kernel(
 
     subs_per_simd = 32 // k_lanes
     k_lanes_shift = int(math.log2(k_lanes))
+    tg_threads = tg_simds * 32
     wpg = L5_FUSED_WORDS_PER_G64[box_bits]
     shift_consts = _dual_grid_metal_consts(box_bits, dual_grid, symmetric)
 
@@ -2849,23 +2897,21 @@ def _get_l5_b_sep_mt_kernel(
         "    float " + ", ".join(f"acc_{r}_{m} = 0.0f" for m in range(bm)) + ";"
         for r in range(rn)
     )
-    xptr_decls = "\n".join(
-        f"    auto xp_{m} = x + (size_t)min(t_start + {m}u, M - 1u) * K;"
-        for m in range(bm)
-    )
-    load_lines = "\n".join(
-        _emit_load_g64(box_bits, r, f"fused + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
-        for r in range(rn)
-    )
+    # Single base pointer avoids keeping `bm` live 64-bit pointers (2*bm regs) across the K-group loop.
+    xptr_decls = "    auto x_t0 = x + (size_t)t_start * K;"
     sc_mask = " & 0x7FFFu" if dual_grid else ""
-    sc_decls = "\n".join(
-        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask}))) * g_mask;"
-        for r in range(rn)
-    )
+    # For wider / high-register multi-token tiles (`bm > 4`, or `bm >= 4` with `r >= 5, rn > 1`),
+    # cooperatively stage `x` into bank-padded TG-SRAM so all subwarps share one coalesced `x` load
+    # and inner-loop indexing uses compile-time offsets (0 B AGX stack spill, 0.0 ULP bit-exact);
+    # lighter `bm <= 4` tiles stay zero-TG-SRAM with single base `x_t0`.
+    use_x_tg = (bm > 4 or (bm >= 4 and box_bits >= 5 and rn > 1)) and (k_lanes * bm) <= 128
+    stage_k = 64 if (k_lanes * bm) <= 64 else 32
+    tg_g_stride = stage_k + 4
+    per_row_stage = (not use_x_tg) and rn > 1 and bm > 4
 
-    def _emit_mt_half(half_idx: int) -> str:
+    def _emit_mt_half(half_idx: int, r_list: list[int], *, from_tg: bool = False) -> str:
         lines = [f"        {{ // mt half {half_idx}"]
-        for r in range(rn):
+        for r in r_list:
             w0 = f"w{half_idx}_{r}"
             a_expr = f"(w2_{r} & 0xFFFFu)" if half_idx == 0 else f"(w2_{r} >> 16)"
             m_expr = f"((w3_{r} >> 16) & 31u)" if half_idx == 0 else f"((w3_{r} >> 21) & 31u)"
@@ -2892,9 +2938,14 @@ def _get_l5_b_sep_mt_kernel(
                     lines.append(f"            float s8_{r} = 8.0f * sce_{r};")
                 if box_bits == 5:
                     lines.append(f"            float s16_{r} = 16.0f * sce_{r};")
+        if from_tg:
+            half_tg_off = (half_idx * 32) if stage_k == 64 else 0
+            lines.append(f"            const threadgroup T* x_h = x_tg + lane_k * {tg_g_stride}u + {half_tg_off}u;")
+        else:
+            lines.append(f"            auto x_h = x_t0 + (size_t)g * 64u + {half_idx * 32}u;")
         lines.append("            for (uint ch = 0u; ch < 8u; ++ch) {")
         lines.append("                uint sh = ch << 2;")
-        for r in range(rn):
+        for r in r_list:
             lines.append(f"                uint b4_{r} = b_{r} >> sh, z04_{r} = z0_{r} >> sh;")
             lines.append(f"                float4 w4_{r} = float4(base_{r});")
             lines.append(
@@ -2923,13 +2974,125 @@ def _get_l5_b_sep_mt_kernel(
                 )
         for m in range(bm):
             lines.append(f"                if ({m}u < t_len) {{")
-            lines.append(f"                    float4 xv = load_x4(xp_{m} + (size_t)g_clamped * 64u + {half_idx * 32}u + sh);")
-            for r in range(rn):
+            if from_tg:
+                lines.append(f"                    float4 xv = load_x4(x_h + {m * k_lanes * tg_g_stride}u + sh);")
+            else:
+                lines.append(f"                    float4 xv = load_x4(x_h + (size_t){m}u * K + sh);")
+            for r in r_list:
                 lines.append(f"                    acc_{r}_{m} += dot(w4_{r}, xv);")
             lines.append("                }")
         lines.append("            }")
         lines.append("        }")
         return "\n".join(lines)
+
+    all_r = list(range(rn))
+    if use_x_tg:
+        tg_decl = f"    alignas(16) threadgroup T x_tg[{bm * k_lanes * tg_g_stride}u];"
+        row_guard_decl = "    bool row_valid = (row0 < N);"
+        store_guard = "row_valid && lane_k == 0u"
+        v_per_g = stage_k // 4
+        v_mask = v_per_g - 1
+        v_shift = int(math.log2(v_per_g))
+
+        def _emit_stage_tg(half_off: int) -> str:
+            return "\n".join(
+                [
+                    f"        for (uint idx = tid_in_tg; idx < active_vec4; idx += {tg_threads}u) {{",
+                    f"            uint v = idx & {v_mask}u;",
+                    f"            uint gm = idx >> {v_shift}u;",
+                    "            uint g_off = gm & (K_LANES - 1u);",
+                    f"            uint m = gm >> {k_lanes_shift}u;",
+                    "            if (g_off < g_valid) {",
+                    f"                uint dst_off = (m * K_LANES + g_off) * {tg_g_stride}u + (v << 2);",
+                    f"                copy_x4_tg(x_tg + dst_off, x_base + (size_t)m * K + (g_off << 6) + {half_off}u + (v << 2));",
+                    "            }",
+                    "        }",
+                    "        threadgroup_barrier(mem_flags::mem_threadgroup);",
+                ]
+            )
+
+        load_lines = "\n".join(
+            _emit_load_g64(box_bits, r, f"fused + ((size_t)r{r}_idx * num_groups + g) * {wpg}u", indent="            ")
+            for r in range(rn)
+        )
+        sc_decls = "\n".join(
+            f"            float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask})));"
+            for r in range(rn)
+        )
+        if stage_k == 64:
+            k_loop_src = f"""    uint active_vec4 = t_len * {k_lanes * v_per_g}u;
+    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
+        uint g = g_base + lane_k;
+        uint g_valid = min(K_LANES, num_groups - g_base);
+        auto x_base = x_t0 + ((size_t)g_base << 6);
+{_emit_stage_tg(0)}
+        if (row_valid && g < num_groups) {{
+{load_lines}
+{sc_decls}
+{_emit_mt_half(0, all_r, from_tg=True)}
+{_emit_mt_half(1, all_r, from_tg=True)}
+        }}
+        if (g_base + K_LANES < num_groups) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }}"""
+        else:
+            k_loop_src = f"""    uint active_vec4 = t_len * {k_lanes * v_per_g}u;
+    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
+        uint g = g_base + lane_k;
+        uint g_valid = min(K_LANES, num_groups - g_base);
+        auto x_base = x_t0 + ((size_t)g_base << 6);
+{_emit_stage_tg(0)}
+        if (row_valid && g < num_groups) {{
+{load_lines}
+{sc_decls}
+{_emit_mt_half(0, all_r, from_tg=True)}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+{_emit_stage_tg(32)}
+        if (row_valid && g < num_groups) {{
+{load_lines}
+{sc_decls}
+{_emit_mt_half(1, all_r, from_tg=True)}
+        }}
+        if (g_base + K_LANES < num_groups) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }}"""
+    else:
+        tg_decl = ""
+        row_guard_decl = "    if (row0 >= N) return;"
+        store_guard = "lane_k == 0u"
+        if per_row_stage:
+            group_body_parts: list[str] = []
+            for r in range(rn):
+                group_body_parts.append(f"        {{ // staged row {r}")
+                group_body_parts.append(
+                    _emit_load_g64(
+                        box_bits,
+                        r,
+                        f"fused + ((size_t)r{r}_idx * num_groups + g) * {wpg}u",
+                        indent="            ",
+                    ).rstrip("\n")
+                )
+                group_body_parts.append(f"            float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask})));")
+                group_body_parts.append(_emit_mt_half(0, [r]))
+                group_body_parts.append(_emit_mt_half(1, [r]))
+                group_body_parts.append("        }")
+            group_body = "\n".join(group_body_parts)
+        else:
+            load_lines = "\n".join(
+                _emit_load_g64(box_bits, r, f"fused + ((size_t)r{r}_idx * num_groups + g) * {wpg}u")
+                for r in range(rn)
+            )
+            sc_decls = "\n".join(
+                f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask})));"
+                for r in range(rn)
+            )
+            group_body = f"{load_lines}\n{sc_decls}\n{_emit_mt_half(0, all_r)}\n{_emit_mt_half(1, all_r)}"
+        k_loop_src = f"""    for (uint g = lane_k; g < num_groups; g += K_LANES) {{
+{group_body}
+    }}"""
 
     reduce_lines: list[str] = []
     if k_lanes == 32:
@@ -2975,27 +3138,19 @@ def _get_l5_b_sep_mt_kernel(
 
     uint row_block = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
     uint row0 = row_block * RN;
-    if (row0 >= N) return;
+{row_guard_decl}
 {row_decls}
+{tg_decl}
 
     uint num_groups = K >> 6;
 {xptr_decls}
 {acc_decls}
 
-    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
-        uint g = g_base + lane_k;
-        bool g_valid = (g < num_groups);
-        uint g_clamped = g_valid ? g : 0u;
-        float g_mask = g_valid ? 1.0f : 0.0f;
-{load_lines}
-{sc_decls}
-{_emit_mt_half(0)}
-{_emit_mt_half(1)}
-    }}
+{k_loop_src}
 
 {chr(10).join(reduce_lines)}
 
-    if (lane_k == 0u) {{
+    if ({store_guard}) {{
 {chr(10).join(store_lines)}
     }}
 """
