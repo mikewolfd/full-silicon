@@ -908,6 +908,67 @@ def _fit_g128_subgain_mode(
     return hat, err, s0_h, q_signed
 
 
+_VALID_L5_D8_LDLQ_DIRECTIONS: tuple[str, ...] = ("bwd", "fwd", "auto")
+
+
+def _validate_d8_ldlq_args(
+    damp_frac: float,
+    ldlq_direction: str,
+    h_is_rotated: bool,
+) -> tuple[float, str, bool]:
+    if isinstance(damp_frac, bool):
+        raise ValueError(f"damp_frac must be a real number, got {damp_frac!r}")
+    df = float(damp_frac)
+    if not math.isfinite(df) or df < 0.0:
+        raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac!r}")
+    if not isinstance(ldlq_direction, str) or ldlq_direction not in _VALID_L5_D8_LDLQ_DIRECTIONS:
+        raise ValueError(
+            f"ldlq_direction must be one of {_VALID_L5_D8_LDLQ_DIRECTIONS}, got {ldlq_direction!r}"
+        )
+    if not isinstance(h_is_rotated, bool):
+        raise ValueError(f"h_is_rotated must be a bool, got {h_is_rotated!r}")
+    return df, ldlq_direction, h_is_rotated
+
+
+def _validate_d8_hessian_np(H_raw: Any, k_dim: int) -> np.ndarray:
+    h_np = np.asarray(H_raw, dtype=np.float64)
+    if h_np.shape != (k_dim, k_dim):
+        raise ValueError(f"Expected H shape {(k_dim, k_dim)}, got {h_np.shape}")
+    if not bool(np.all(np.isfinite(h_np))):
+        raise ValueError("Hessian H must contain only finite values")
+    return h_np
+
+
+def _rotate_hessian_fwht_f64(H_f64: np.ndarray, fwht_block: int) -> np.ndarray:
+    """Rotate Hessian ``H -> R H R^T`` using normalized symmetric orthogonal block-FWHT."""
+    if fwht_block == 0:
+        return H_f64
+    h_r = _apply_fwht_np(H_f64, fwht_block)
+    h_rt = np.ascontiguousarray(h_r.T, dtype=np.float64)
+    del h_r
+    h_rot = _apply_fwht_np(h_rt, fwht_block)
+    del h_rt
+    return np.ascontiguousarray(h_rot.T, dtype=np.float64)
+
+
+def _prepare_d8_ldlq_factor_f64(
+    w_rot_f64: np.ndarray,
+    h_rot_f64: np.ndarray,
+    *,
+    damp_frac: float,
+    ldlq_direction: str,
+) -> tuple[str, np.ndarray]:
+    """Reuse ``xort3_metal`` pure-NumPy Cholesky factorizer & 2-way selector (zero MLX import)."""
+    from .xort3_metal import _prepare_ldlq_factors_f64, _select_ldlq_factor_f64
+
+    lc_bwd, l_rev, _ = _prepare_ldlq_factors_f64(
+        h_rot_f64, damp_frac=damp_frac, direction=ldlq_direction
+    )
+    return _select_ldlq_factor_f64(
+        w_rot_f64, lc_bwd, l_rev, direction=ldlq_direction, block_size=L5_D8_GROUP_SIZE
+    )
+
+
 def quantize_l5_d8_g128_np(
     w: np.ndarray,
     *,
@@ -917,11 +978,16 @@ def quantize_l5_d8_g128_np(
     enable_coarse_bit: bool = True,
     schedule: tuple[tuple[float, float], ...] | None = None,
     return_stats: bool = False,
+    H: Any | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str = "bwd",
+    h_is_rotated: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
     """Pure-CPU radial-clamped quantizer emitting bit-exact Half-Major v2 ``uint32``."""
     b_val = _validate_bpw(bpw)
     if fwht_block not in (0, 32, 64, 128):
         raise ValueError(f"Expected fwht_block in {{0, 32, 64, 128}}, got {fwht_block!r}")
+    df, eff_ldlq_dir, h_rot_flag = _validate_d8_ldlq_args(damp_frac, ldlq_direction, h_is_rotated)
 
     w_f64 = np.asarray(w, dtype=np.float64)
     if w_f64.ndim < 2:
@@ -938,6 +1004,14 @@ def quantize_l5_d8_g128_np(
     if not bool(np.all(np.isfinite(w_f64))):
         raise ValueError("w must contain only finite values (found NaN or Inf)")
 
+    h_np: np.ndarray | None = None
+    if H is not None:
+        if w_f64.ndim != 2:
+            raise ValueError(
+                f"Block-LDLQ requires 2D (N, K) weight tensor, got shape {w_f64.shape}"
+            )
+        h_np = _validate_d8_hessian_np(H, k_dim)
+
     w_proc = _apply_fwht_np(w_f64, fwht_block)
     row_prefix = orig_shape[:-1]
     num_g128 = k_dim // L5_D8_GROUP_SIZE
@@ -947,7 +1021,82 @@ def quantize_l5_d8_g128_np(
     g_tot = n_rows * num_g128
     if g_tot == 0:
         empty = np.zeros((*row_prefix, num_g128 * wpg), dtype=np.uint32)
-        return (empty, {"wrap_rate": 0.0, "coarse_frac": 0.0}) if return_stats else empty
+        if not return_stats:
+            return empty
+        if h_np is not None:
+            return empty, {
+                "bpw": float(b_val),
+                "bytes_per_128w": int(L5_D8_BYTES_PER_G128[b_val]),
+                "wrap_rate": 0.0,
+                "coarse_frac": 0.0,
+                "n_g128_groups": 0,
+                "used_ldlq": True,
+                "ldlq_direction": "none",
+            }
+        return empty, {"wrap_rate": 0.0, "coarse_frac": 0.0}
+
+    if h_np is not None:
+        from .xort3_metal import _ldlq_block_target_and_diag_f64
+
+        del w_f64  # keep only w_proc (distinct copy when fwht_block > 0)
+        h_rot = h_np if h_rot_flag else _rotate_hessian_fwht_f64(h_np, fwht_block)
+        del h_np
+        chosen_dir, factor = _prepare_d8_ldlq_factor_f64(
+            w_proc, h_rot, damp_frac=df, ldlq_direction=eff_ldlq_dir
+        )
+        del h_rot
+        packed_ldlq = np.empty((n_rows, num_g128 * wpg), dtype=np.uint32)
+        w_rec = np.zeros((n_rows, k_dim), dtype=np.float64)
+        is_fwd = chosen_dir == "fwd"
+        block_iter = range(num_g128) if is_fwd else range(num_g128 - 1, -1, -1)
+        wrap_sum = 0.0
+        coarse_sum = 0.0
+        for jb in block_iter:
+            s0 = jb * L5_D8_GROUP_SIZE
+            s1 = s0 + L5_D8_GROUP_SIZE
+            has_prev = (jb > 0) if is_fwd else (jb < num_g128 - 1)
+            has_next = (jb < num_g128 - 1) if is_fwd else (jb > 0)
+            tgt, _ = _ldlq_block_target_and_diag_f64(
+                w_proc, w_rec, factor, s0, s1, is_fwd=is_fwd, has_prev=has_prev, compute_diag=False
+            )
+            if return_stats:
+                pk_b, st_b = quantize_l5_d8_g128_np(
+                    tgt,
+                    bpw=b_val,
+                    fwht_block=0,
+                    mode=mode,
+                    enable_coarse_bit=enable_coarse_bit,
+                    schedule=schedule,
+                    return_stats=True,
+                )
+                wrap_sum += float(st_b["wrap_rate"])
+                coarse_sum += float(st_b["coarse_frac"])
+            else:
+                pk_b = quantize_l5_d8_g128_np(
+                    tgt,
+                    bpw=b_val,
+                    fwht_block=0,
+                    mode=mode,
+                    enable_coarse_bit=enable_coarse_bit,
+                    schedule=schedule,
+                    return_stats=False,
+                )
+            packed_ldlq[:, jb * wpg : (jb + 1) * wpg] = pk_b
+            if has_next:
+                w_rec[:, s0:s1] = dequantize_l5_d8_g128_np(
+                    pk_b, bpw=b_val, fwht_block=0, decoder="bitparallel"
+                ).astype(np.float64)
+        if not return_stats:
+            return packed_ldlq
+        return packed_ldlq, {
+            "bpw": float(b_val),
+            "bytes_per_128w": int(L5_D8_BYTES_PER_G128[b_val]),
+            "wrap_rate": wrap_sum / float(num_g128),
+            "coarse_frac": coarse_sum / float(num_g128),
+            "n_g128_groups": int(g_tot),
+            "used_ldlq": True,
+            "ldlq_direction": chosen_dir,
+        }
 
     eff_sched = (
         schedule
@@ -4961,6 +5110,8 @@ class L5D8QuantStats:
     wrap_rate: float
     coarse_frac: float
     quant_sec: float
+    used_ldlq: bool = False
+    ldlq_direction: str = "none"
 
 
 def quantize_l5_d8_g128_metal(
@@ -4976,6 +5127,10 @@ def quantize_l5_d8_g128_metal(
     schedule: tuple[tuple[float, float], ...] | None = None,
     chunk_rows: int = 8192,
     return_stats: bool = False,
+    H: Any | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str = "bwd",
+    h_is_rotated: bool = False,
 ) -> Any:
     """Single-pass Metal GPU ``Q_D8`` encoder for Half-Major v2 ``l5_d8_g128_{3,4}bpw`` weights.
 
@@ -4992,6 +5147,7 @@ def quantize_l5_d8_g128_metal(
     rht_blk = _validate_d8_rht_block_size(rht_block_size)
     rht_s = _validate_d8_int_not_bool(rht_seed, "rht_seed")
     chunk_r = _validate_d8_int_not_bool(chunk_rows, "chunk_rows")
+    df, eff_ldlq_dir, h_rot_flag = _validate_d8_ldlq_args(damp_frac, ldlq_direction, h_is_rotated)
 
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim != 2:
@@ -5003,6 +5159,21 @@ def quantize_l5_d8_g128_metal(
         )
     if in_tf == "rht4096" and k_dim % rht_blk != 0:
         raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_blk}")
+
+    h_np: np.ndarray | None = None
+    if H is not None:
+        if in_tf == "rht4096" and not h_rot_flag:
+            raise ValueError(
+                "input_transform='rht4096' with Hessian H requires pre-rotated "
+                "H_rot = R H R^T and h_is_rotated=True"
+            )
+        if isinstance(H, mx.array):
+            h_mx = H if H.dtype == mx.float64 else H.astype(mx.float32)  # guard: allow-fp32
+            mx.eval(h_mx)  # guard: allow-eval
+            h_np = _validate_d8_hessian_np(h_mx, k_dim)
+            del h_mx
+        else:
+            h_np = _validate_d8_hessian_np(H, k_dim)
 
     wpg = L5_D8_WORDS_PER_G128[b_val]
     out_words = (k_dim // L5_D8_GROUP_SIZE) * wpg
@@ -5019,10 +5190,144 @@ def quantize_l5_d8_g128_metal(
             wrap_rate=0.0,
             coarse_frac=0.0,
             quant_sec=0.0,
+            used_ldlq=(h_np is not None),
+            ldlq_direction="none",
         )
 
     t0 = time.perf_counter()
     if _metal_active():
+        if h_np is not None:
+            if in_tf == "rht4096":
+                from .l5_metal import make_rht_sign_bits, rht4096_metal
+
+                eff_sb = (
+                    make_rht_sign_bits(rht_blk, seed=rht_s)
+                    if rht_sign_bits is None
+                    else rht_sign_bits
+                )
+                w_rht = rht4096_metal(
+                    w_mx,
+                    sign_bits=eff_sb,
+                    seed=rht_s,
+                    block_size=rht_blk,
+                    out_dtype=mx.float32,  # guard: allow-fp32
+                )
+                mx.eval(w_rht)  # guard: allow-eval
+                w_rot_f64 = np.asarray(w_rht, dtype=np.float64)
+                del w_rht
+                h_rot_f64 = h_np
+            else:
+                w_f32 = w_mx.astype(mx.float32)  # guard: allow-fp32
+                mx.eval(w_f32)  # guard: allow-eval
+                w_base_f64 = np.asarray(w_f32, dtype=np.float64)
+                del w_f32
+                fb = 64 if in_tf == "fwht64" else (128 if in_tf == "fwht128" else 0)
+                w_rot_f64 = _apply_fwht_np(w_base_f64, fb)
+                del w_base_f64
+                h_rot_f64 = h_np if h_rot_flag else _rotate_hessian_fwht_f64(h_np, fb)
+            if not bool(np.all(np.isfinite(w_rot_f64))):
+                raise ValueError("w must contain only finite values (found NaN or Inf)")
+            del h_np
+            chosen_dir, factor = _prepare_d8_ldlq_factor_f64(
+                w_rot_f64, h_rot_f64, damp_frac=df, ldlq_direction=eff_ldlq_dir
+            )
+            del h_rot_f64
+            from .xort3_metal import _ldlq_block_target_and_diag_f64
+
+            num_g128 = k_dim // L5_D8_GROUP_SIZE
+            packed_np = np.empty((n_rows, out_words), dtype=np.uint32)
+            w_rec = np.zeros((n_rows, k_dim), dtype=np.float64)
+            wrap_s = 0.0
+            coarse_s = 0.0
+            g_tot = 0
+            is_fwd = chosen_dir == "fwd"
+            block_iter = range(num_g128) if is_fwd else range(num_g128 - 1, -1, -1)
+            for jb in block_iter:
+                s0 = jb * L5_D8_GROUP_SIZE
+                s1 = s0 + L5_D8_GROUP_SIZE
+                has_prev = (jb > 0) if is_fwd else (jb < num_g128 - 1)
+                has_next = (jb < num_g128 - 1) if is_fwd else (jb > 0)
+                tgt, _ = _ldlq_block_target_and_diag_f64(
+                    w_rot_f64,
+                    w_rec,
+                    factor,
+                    s0,
+                    s1,
+                    is_fwd=is_fwd,
+                    has_prev=has_prev,
+                    compute_diag=False,
+                )
+                tgt_f32 = np.ascontiguousarray(tgt, dtype=np.float32)
+                if chunk_r <= 0 or chunk_r >= n_rows:
+                    tgt_mx = mx.array(tgt_f32, dtype=mx.float32)  # guard: allow-fp32
+                    f_b, _, _, w_p, c_p, g_p = _quantize_l5_d8_gpu_chunk(
+                        tgt_mx,
+                        bpw=b_val,
+                        input_transform="none",
+                        encoder_mode=enc_mode,
+                        enable_coarse_bit=enable_coarse_bit,
+                        rht_sign_bits=None,
+                        rht_seed=rht_s,
+                        rht_block_size=rht_blk,
+                        schedule=eff_sched,
+                        return_stats=return_stats,
+                    )
+                    pk_b = np.asarray(f_b, dtype=np.uint32)
+                    del tgt_mx, f_b
+                    wrap_s += w_p
+                    coarse_s += c_p
+                    g_tot += g_p
+                else:
+                    pk_b = np.empty((n_rows, wpg), dtype=np.uint32)
+                    for r0 in range(0, n_rows, chunk_r):
+                        r1 = min(n_rows, r0 + chunk_r)
+                        tgt_mx = mx.array(tgt_f32[r0:r1], dtype=mx.float32)  # guard: allow-fp32
+                        f_p, _, _, w_p, c_p, g_p = _quantize_l5_d8_gpu_chunk(
+                            tgt_mx,
+                            bpw=b_val,
+                            input_transform="none",
+                            encoder_mode=enc_mode,
+                            enable_coarse_bit=enable_coarse_bit,
+                            rht_sign_bits=None,
+                            rht_seed=rht_s,
+                            rht_block_size=rht_blk,
+                            schedule=eff_sched,
+                            return_stats=return_stats,
+                        )
+                        pk_b[r0:r1] = np.asarray(f_p, dtype=np.uint32)
+                        del tgt_mx, f_p
+                        wrap_s += w_p
+                        coarse_s += c_p
+                        g_tot += g_p
+                del tgt_f32
+                packed_np[:, jb * wpg : (jb + 1) * wpg] = pk_b
+                if has_next or return_stats:
+                    w_rec[:, s0:s1] = dequantize_l5_d8_g128_np(
+                        pk_b, bpw=b_val, fwht_block=0, decoder="bitparallel"
+                    ).astype(np.float64)
+                del pk_b
+                mx.clear_cache()
+            del factor
+            fused_mx = mx.array(packed_np, dtype=mx.uint32)
+            mx.eval(fused_mx)  # guard: allow-eval
+            t1 = time.perf_counter()
+            if not return_stats:
+                return fused_mx
+            sig_v = float(np.sum(w_rot_f64 * w_rot_f64))
+            err_v = float(np.sum((w_rot_f64 - w_rec) ** 2))
+            sqnr = 10.0 * math.log10(sig_v / max(err_v, 1e-30)) if sig_v > 0.0 else 0.0
+            return fused_mx, L5D8QuantStats(
+                codec=l5_d8_codec_for_bpw(b_val),
+                bpw=float(b_val),
+                sig_sq=sig_v,
+                err_sq=err_v,
+                sqnr_db=sqnr,
+                wrap_rate=wrap_s / max(g_tot, 1),
+                coarse_frac=coarse_s / max(g_tot, 1),
+                quant_sec=t1 - t0,
+                used_ldlq=True,
+                ldlq_direction=chosen_dir,
+            )
         eff_sb = rht_sign_bits
         if in_tf == "rht4096" and eff_sb is None:
             from .l5_metal import make_rht_sign_bits
@@ -5110,15 +5415,30 @@ def quantize_l5_d8_g128_metal(
         w_np = np.asarray(w_f32, dtype=np.float32)
         fwht_block = 64 if in_tf == "fwht64" else (128 if in_tf == "fwht128" else 0)
 
-    packed_np, qstats = quantize_l5_d8_g128_np(
-        w_np,
-        bpw=b_val,
-        fwht_block=fwht_block,
-        mode=enc_mode,
-        enable_coarse_bit=enable_coarse_bit,
-        schedule=eff_sched,
-        return_stats=True,
-    )
+    if h_np is None:
+        packed_np, qstats = quantize_l5_d8_g128_np(
+            w_np,
+            bpw=b_val,
+            fwht_block=fwht_block,
+            mode=enc_mode,
+            enable_coarse_bit=enable_coarse_bit,
+            schedule=eff_sched,
+            return_stats=True,
+        )
+    else:
+        packed_np, qstats = quantize_l5_d8_g128_np(
+            w_np,
+            bpw=b_val,
+            fwht_block=fwht_block,
+            mode=enc_mode,
+            enable_coarse_bit=enable_coarse_bit,
+            schedule=eff_sched,
+            return_stats=True,
+            H=h_np,
+            damp_frac=df,
+            ldlq_direction=eff_ldlq_dir,
+            h_is_rotated=(True if in_tf == "rht4096" else h_rot_flag),
+        )
     fused_mx = mx.array(packed_np, dtype=mx.uint32)
     mx.eval(fused_mx)  # guard: allow-eval
     t1 = time.perf_counter()
@@ -5139,6 +5459,8 @@ def quantize_l5_d8_g128_metal(
         wrap_rate=float(qstats["wrap_rate"]),
         coarse_frac=float(qstats["coarse_frac"]),
         quant_sec=t1 - t0,
+        used_ldlq=bool(qstats.get("used_ldlq", False)),
+        ldlq_direction=str(qstats.get("ldlq_direction", "none")),
     )
 
 
@@ -5155,6 +5477,10 @@ def quantize_l5_d8_layer_weights(
     schedule: tuple[tuple[float, float], ...] | None = None,
     chunk_rows: int = 8192,
     return_stats: bool = False,
+    H: Any | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str = "bwd",
+    h_is_rotated: bool = False,
 ) -> Any:
     """Quantize a 2D ``(N, K)`` weight matrix into Half-Major v2 ``l5_d8_g128_{3,4}bpw`` ``uint32``."""
     return quantize_l5_d8_g128_metal(
@@ -5169,6 +5495,10 @@ def quantize_l5_d8_layer_weights(
         schedule=schedule,
         chunk_rows=chunk_rows,
         return_stats=return_stats,
+        H=H,
+        damp_frac=damp_frac,
+        ldlq_direction=ldlq_direction,
+        h_is_rotated=h_is_rotated,
     )
 
 
