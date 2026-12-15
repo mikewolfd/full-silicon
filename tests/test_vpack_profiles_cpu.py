@@ -460,13 +460,34 @@ def test_wave1_soar_native_dispatch_satisfies_require_native_ivf():
     assert "web_search" in profiles.TARGETS
 
 
-def test_wave1_osq_and_metal_ivf_profiles_behavior():
+def test_wave1_osq_and_metal_ivf_profiles_behavior(tmp_path: Path):
     import fast_shared as fs
+    from fast_search.vpack import open_vpack_v3, write_vpack_v3
+
+    docs = np.random.default_rng(91).normal(size=(256, 256)).astype("f")
 
     off = fs.vpack_profile("offline")
     assert off.codec == "osq_4b" and off.precision == "none"
-    with pytest.raises(ValueError, match="OsqIndex"):
-        _ = off.write_kwargs
+    off_kw = off.write_kwargs
+    assert off_kw["mode"] == "osq_4b" and off_kw["include_rerank_fp16"] is False
+    off_path = tmp_path / "offline.vpack"
+    write_vpack_v3(off_path, docs, **off_kw)
+    with open_vpack_v3(off_path) as h:
+        ids_off, scores_off = off.search(h.index, docs[0], k=5, max_threads=2)
+        assert ids_off[0] == 0 and np.all(np.diff(scores_off) <= 0)
+
+    # Verify refspec_bridge write_vpack forwards offline & web_search_v2 write_kwargs cleanly too
+    off_bridge_path = tmp_path / "offline_bridge.vpack"
+    fs.write_vpack(off_bridge_path, docs, **off_kw)
+    with open_vpack_v3(off_bridge_path) as h_b:
+        assert h_b.index.codec == "osq_4b"
+
+    w2 = fs.vpack_profile("web_search_v2")
+    docs384 = np.random.default_rng(92).normal(size=(128, 384)).astype("f")
+    w2_path = tmp_path / "web_search_v2.vpack"
+    fs.write_vpack(w2_path, docs384, **w2.write_kwargs)
+    with open_vpack_v3(w2_path) as h_w2:
+        assert h_w2.index.codec == "osq_4b" and h_w2.index.dim == 192 and h_w2.index.has_pca
 
     m_large = fs.vpack_profile("large_99", metal=True)
     assert m_large.codec == "metal_ivf_gw1b" and m_large.nprobe == 64 and m_large.depth == 256
@@ -475,7 +496,6 @@ def test_wave1_osq_and_metal_ivf_profiles_behavior():
 
     f10k_m5 = fs.vpack_profile("filtered", chip="M5", documents=100_000, eligible=10_000)
     assert f10k_m5.codec == "osq_4b" and f10k_m5.precision == "fp16" and f10k_m5.depth == 64
-    docs = np.random.default_rng(91).normal(size=(256, 256)).astype("f")
     idx = f10k_m5.build(docs, max_threads=2)
     allowed = np.arange(0, 256, 2)
     ids, scores = f10k_m5.search(idx, docs[0], k=5, allow_ids=allowed, max_threads=2)

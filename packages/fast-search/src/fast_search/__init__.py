@@ -31,6 +31,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "write_vpack_v3": ("fast_search.vpack", "write_vpack_v3"),
     "make_fwht_signs": ("fast_search.codecs.common", "make_fwht_signs"),
     "fwht128x2": ("fast_search.codecs.common", "fwht128x2"),
+    "rotate_factorized_q3": ("fast_search.codecs.common", "rotate_factorized_q3"),
+    "rotate_paley_h12": ("fast_search.codecs.common", "rotate_paley_h12"),
     # Retrieval Index & IVF
     "CompactRetrievalIndex": ("fast_search.index", "CompactRetrievalIndex"),
     "CompressedCodec": ("fast_search.index", "CompressedCodec"),
@@ -48,6 +50,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "IVFPQ4DIndex": ("fast_search.ivf", "IVFPQ4DIndex"),
     "IVFMaxSimIndex": ("fast_search.ivf", "IVFMaxSimIndex"),
     "MetalIVFIndex": ("fast_search.backends.ivf_metal", "MetalIVFIndex"),
+    "RangeBundleBuildStats": ("fast_search.range_bundle", "RangeBundleBuildStats"),
+    "RangeBundleReader": ("fast_search.range_bundle", "RangeBundleReader"),
+    "RangeQueryResult": ("fast_search.range_bundle", "RangeQueryResult"),
+    "RangeQueryTelemetry": ("fast_search.range_bundle", "RangeQueryTelemetry"),
+    "coalesce_byte_ranges": ("fast_search.range_bundle", "coalesce_byte_ranges"),
+    "fuse_tmm_cc": ("fast_search.range_bundle", "fuse_tmm_cc"),
+    "pack_ivf_rslm_shards": ("fast_search.range_bundle", "pack_ivf_rslm_shards"),
+    "pack_range_bundle": ("fast_search.range_bundle", "pack_range_bundle"),
     # Lexical, Sparse, Hybrid & PoTAS
     "BM25Index": ("fast_search.hybrid", "BM25Index"),
     "HybridSparsePipeline": ("fast_search.sparse", "HybridSparsePipeline"),
@@ -55,6 +65,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SparseRerankFusion": ("fast_search.sparse", "SparseRerankFusion"),
     "build_sparse_index": ("fast_search.sparse", "build_sparse_index"),
     "open_sparse_index": ("fast_search.sparse", "open_sparse_index"),
+    "FSBM2Index": ("fast_search.bm25_wire", "FSBM2Index"),
+    "SparseIndexV2": ("fast_search.sparse_v2", "SparseIndexV2"),
+    "ImplicitMergeBPE": ("fast_search.sparse_v2", "ImplicitMergeBPE"),
+    "SparseUpDocEncoder": ("fast_search.sparse_v2", "SparseUpDocEncoder"),
+    "StaticLutExpander": ("fast_search.sparse_v2", "StaticLutExpander"),
+    "SeekableTextStore": ("fast_search.seekable_text", "SeekableTextStore"),
     "MmapTextStore": ("fast_search.hybrid", "MmapTextStore"),
     "HybridRetrievalPipeline": ("fast_search.hybrid", "HybridRetrievalPipeline"),
     "GenRMRerankFusion": ("fast_search.hybrid", "GenRMRerankFusion"),
@@ -69,7 +85,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"backends", "cli", "codecs", "hybrid", "index", "ivf", "potas", "profiles", "rerank", "sparse", "vpack"}
+    {
+        "backends",
+        "bm25_wire",
+        "cli",
+        "codecs",
+        "hybrid",
+        "index",
+        "ivf",
+        "potas",
+        "profiles",
+        "range_bundle",
+        "rerank",
+        "seekable_text",
+        "sparse",
+        "sparse_v2",
+        "vpack",
+    }
 )
 
 __all__ = ["__version__", *sorted(_LAZY_EXPORTS.keys())]

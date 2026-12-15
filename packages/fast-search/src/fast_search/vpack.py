@@ -92,14 +92,27 @@ from fast_search.index import (
 from fast_search.codecs.common import (  # noqa: F401
     DCNegAgg,
     DEFAULT_FWHT_SEED,
+    QUANT_MODE_ECSQ_4B,
+    QUANT_MODE_NAMES,
+    QUANT_MODE_NTQ_4B,
+    QUANT_MODE_OSQ_UNIFORM,
     QueryConeProjMode,
+    ROT_MODE_FUSED_PCA_ROT,
+    ROT_MODE_FWHT128X2,
+    ROT_MODE_H12_PALEY_FWHT,
+    ROT_MODE_NAMES,
+    ROT_MODE_Q3_FWHT,
+    ROT_MODE_RESERVED_RHT128,
+    VALID_QUANT_MODES,
     VALID_QUERY_CONE_PROJ_MODES,
+    VALID_ROT_MODES,
     VPackV3Codec,
     VALID_VPACK_V3_CODECS,
     _MAXSIM_METAL_SCRATCH_CAP_BYTES,
     _METAL_COMMON_HEADER,
     _MISSING_VIDX,
     _cached_fwht_signs,
+    _cached_sgha_signs,
     _cpu_only_env,
     _FWHT_BUILD_ROWS,
     _fwht128_np,
@@ -121,12 +134,31 @@ from fast_search.codecs.common import (  # noqa: F401
     fwht128x2_mlx,
     l2_normalize_f32,
     make_fwht_signs,
+    make_sgha_signs,
     metal_available,
     pack_sign_bits_u32,
     pack_sign_bits_u32_mlx,
+    rotate_factorized_q3,
+    rotate_factorized_q3_inverse,
+    rotate_paley_h12,
+    rotate_paley_h12_inverse,
+    rotate_v3_vectors,
+    snake3_permutation,
     unpack_sign_bits_u32,
+    validate_quant_mode,
     validate_query_cone_proj,
+    validate_rot_mode,
     validate_v3_dim,
+)
+from fast_search.codecs.osq import (  # noqa: F401
+    ECSQ_4B_DEFAULT_DEADZONE_MULT,
+    ECSQ_4B_DEFAULT_STEP_SIGMA,
+    OSQ_2B_DEFAULT_CLIP_SIGMA,
+    OSQ_4B_DEFAULT_CLIP_SIGMA,
+    OsqIndex,
+    PcaRotationMode,
+    VALID_OSQ_CODECS,
+    _validate_clip_sigma,
 )
 from fast_search.codecs.e8 import (  # noqa: F401
     E8_DIM,
@@ -2484,6 +2516,10 @@ class CompressedVPackIndex:
 
     def __post_init__(self) -> None:
         self.codec = validate_v3_codec(self.codec)
+        if self.codec in VALID_OSQ_CODECS:
+            raise ValueError(
+                f"Codec {self.codec!r} is backed by OsqIndex; use OsqIndex.build(...) or write_vpack_v3(..., codec={self.codec!r})"
+            )
         self.dim = validate_v3_dim(self.dim)
         self.vector_space = validate_vector_space(self.vector_space, dim=self.dim)
         self.l5_compand_mode = validate_l5_r4_compand_mode(self.l5_compand_mode)
@@ -2864,6 +2900,10 @@ class CompressedVPackIndex:
         """Build a `CompressedVPackIndex` from `[N, D]` embeddings (L2-normalized automatically)."""
         validate_vector_space(vector_space)
         raw_codec = validate_v3_codec(codec)
+        if raw_codec in VALID_OSQ_CODECS:
+            raise ValueError(
+                f"Codec {raw_codec!r} is backed by OsqIndex; use OsqIndex.build(...) or write_vpack_v3(..., codec={raw_codec!r})"
+            )
         eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
         eff_l5_am = validate_l5_r4_alpha_mode(l5_alpha_mode)
         eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
@@ -6705,10 +6745,11 @@ VPackV3Index = CompressedVPackIndex
 
 def write_vpack_v3(
     out_path: Path | str,
-    vectors: np.ndarray | CompressedVPackIndex,
+    vectors: np.ndarray | CompressedVPackIndex | OsqIndex,
     rids_per_doc: Sequence[int | Sequence[int]] | None = None,
     *,
-    codec: VPackV3Codec = DEFAULT_VPACK_CODEC,
+    codec: VPackV3Codec | None = None,
+    mode: VPackV3Codec | None = None,
     doc_offsets: np.ndarray | Sequence[int] | None = None,
     fwht_seed: int = DEFAULT_FWHT_SEED,
     include_rerank_fp16: bool = True,
@@ -6729,15 +6770,38 @@ def write_vpack_v3(
     e8_fused_encode: bool = False,
     vector_space: str | None = None,
     include_sigma_u8: bool = False,
+    rot_mode: int | None = None,
+    quant_mode: int | None = None,
+    clip_sigma: float | None = None,
+    unbiased: bool | None = None,
+    pca_dim: int | None = None,
+    pca_rotation: PcaRotationMode = "auto",
+    pca_sample_rows: int = 25000,
+    ecsq_step_sigma: float = ECSQ_4B_DEFAULT_STEP_SIGMA,
+    ecsq_deadzone_mult: float = ECSQ_4B_DEFAULT_DEADZONE_MULT,
 ) -> str:
     """Write a `.vpack v3` (`RFVP0001`, `schemaVersion = "3"`) container.
 
-    The default explicit RID layout supports older readers. The opt-in identity
-    layout shares sequential resource IDs with their offsets and needs an identity-aware reader.
+    Supports both `CompressedVPackIndex` codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`,
+    `e8q_c4`) and pure-CPU `OsqIndex` codecs (`osq_2b`, `osq_4b`, with optional `rotMode`,
+    `quantMode`, and fused `pcaProjection`). `mode` is accepted as an alias for `codec` so
+    `vpack_profile(...).write_kwargs` round-trips cleanly.
+
     Returns the `sha256:...` digest of the written `.vpack` file.
-    When `rerank_sidecar=True` and `include_rerank_fp16=True`, the FP16 rerank vectors are written
-    to a sibling `<stem>.rerank.f16` file so the primary `.vpack` remains 15.7x-16.0x compressed.
     """
+    explicit_codec: VPackV3Codec | None = None
+    if codec is not None and mode is not None:
+        c_val = validate_v3_codec(codec)
+        m_val = validate_v3_codec(mode)
+        if c_val != m_val:
+            raise ValueError(f"Conflicting codec={codec!r} and mode={mode!r}")
+        explicit_codec = c_val
+    elif mode is not None:
+        explicit_codec = validate_v3_codec(mode)
+    elif codec is not None:
+        explicit_codec = validate_v3_codec(codec)
+    eff_codec_arg: VPackV3Codec = DEFAULT_VPACK_CODEC if explicit_codec is None else explicit_codec
+
     if default_rerank_top_r is not None:
         default_rerank_top_r = _validate_positive_int(default_rerank_top_r, name="default_rerank_top_r")
     if rid_layout not in ("explicit", "identity"):
@@ -6749,10 +6813,108 @@ def write_vpack_v3(
     target = Path(out_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    if isinstance(vectors, CompressedVPackIndex):
+    oidx: OsqIndex | None = None
+    cidx: CompressedVPackIndex | None = None
+    is_osq = isinstance(vectors, OsqIndex) or (
+        not isinstance(vectors, CompressedVPackIndex) and eff_codec_arg in VALID_OSQ_CODECS
+    )
+
+    if is_osq:
+        if doc_offsets is not None:
+            raise ValueError("OSQ codecs support dense indexes only (doc_offsets not supported)")
+        if e8_fused_encode:
+            raise ValueError("e8_fused_encode applies only to e8_2b")
+        if include_sigma_u8:
+            raise ValueError("sigma_u8 is only supported for pq4d_c16")
+        if rerank_precision not in (None, "fp16"):
+            raise ValueError(f"OSQ codecs only support rerank_precision=None or 'fp16', got {rerank_precision!r}")
+        if not include_rerank_fp16 and rerank_precision == "fp16":
+            raise ValueError("Conflicting include_rerank_fp16=False and rerank_precision='fp16'")
+        if isinstance(vectors, OsqIndex):
+            oidx = vectors
+            if explicit_codec is not None and explicit_codec != oidx.codec:
+                raise ValueError(
+                    f"write_vpack_v3 codec/mode ({explicit_codec!r}) disagrees with OsqIndex.codec ({oidx.codec!r})"
+                )
+            if rot_mode is not None and validate_rot_mode(rot_mode) != oidx.rot_mode:
+                raise ValueError(
+                    f"write_vpack_v3 rot_mode ({rot_mode!r}) disagrees with OsqIndex.rot_mode ({oidx.rot_mode!r})"
+                )
+            if quant_mode is not None and validate_quant_mode(quant_mode) != oidx.quant_mode:
+                raise ValueError(
+                    f"write_vpack_v3 quant_mode ({quant_mode!r}) disagrees with OsqIndex.quant_mode ({oidx.quant_mode!r})"
+                )
+            if pca_dim is not None and (not oidx.has_pca or int(pca_dim) != oidx.dim):
+                raise ValueError(
+                    f"write_vpack_v3 pca_dim ({pca_dim!r}) disagrees with pre-built OsqIndex "
+                    f"(has_pca={oidx.has_pca}, dim={oidx.dim})"
+                )
+            if clip_sigma is not None:
+                cs_arg = _validate_clip_sigma(clip_sigma)
+                if not math.isclose(cs_arg, oidx.clip_sigma, rel_tol=1e-6, abs_tol=1e-6):
+                    raise ValueError(
+                        f"write_vpack_v3 clip_sigma ({cs_arg!r}) disagrees with OsqIndex.clip_sigma ({oidx.clip_sigma!r})"
+                    )
+            if unbiased is not None and bool(unbiased) != bool(oidx.unbiased):
+                raise ValueError(
+                    f"write_vpack_v3 unbiased ({unbiased!r}) disagrees with OsqIndex.unbiased ({oidx.unbiased!r})"
+                )
+            if rerank_precision == "fp16" and oidx.rerank_fp16 is None:
+                raise ValueError("write_vpack_v3 rerank_precision='fp16' requires OsqIndex with rerank_fp16")
+            oidx_vs = validate_vector_space(oidx.vector_space, dim=oidx.input_dim)
+            arg_vs = validate_vector_space(vector_space, dim=oidx.input_dim) if vector_space is not None else None
+            if arg_vs is not None and oidx_vs is not None and arg_vs != oidx_vs:
+                raise ValueError(
+                    f"write_vpack_v3 vector_space ({arg_vs!r}) disagrees with index.vector_space ({oidx_vs!r})"
+                )
+            eff_codec = oidx.codec
+            eff_vector_space = arg_vs if arg_vs is not None else oidx_vs
+        else:
+            raw_codec = eff_codec_arg
+            eff_qm = QUANT_MODE_OSQ_UNIFORM if quant_mode is None else validate_quant_mode(quant_mode)
+            eff_unb = True if unbiased is None else bool(unbiased)
+            oidx = OsqIndex.build(
+                vectors,
+                codec=raw_codec,  # type: ignore[arg-type]
+                fwht_seed=fwht_seed,
+                clip_sigma=clip_sigma,
+                unbiased=eff_unb,
+                include_rerank_fp16=bool(include_rerank_fp16),
+                rot_mode=rot_mode,
+                quant_mode=eff_qm,
+                pca_dim=pca_dim,
+                pca_rotation=pca_rotation,
+                pca_sample_rows=pca_sample_rows,
+                ecsq_step_sigma=ecsq_step_sigma,
+                ecsq_deadzone_mult=ecsq_deadzone_mult,
+                vector_space=vector_space,
+            )
+            eff_codec = oidx.codec
+            eff_vector_space = oidx.vector_space
+        n_vecs = oidx.num_vectors
+        n_docs = oidx.num_docs
+        dim = oidx.dim
+        doc_offsets_i32_arr: np.ndarray | None = None
+        rr_fp16_arr: np.ndarray | None = oidx.rerank_fp16
+        packed_store = None
+        eff_fwht_seed = oidx.fwht_seed
+        eff_default_r = oidx.default_rerank_top_r
+    elif isinstance(vectors, CompressedVPackIndex):
         if e8_fused_encode:
             raise ValueError("e8_fused_encode applies when building from vectors")
+        if rot_mode is not None and validate_rot_mode(rot_mode) != ROT_MODE_FWHT128X2:
+            raise ValueError(f"Non-OSQ codec {vectors.codec!r} requires rot_mode=0 (fwht128x2)")
+        if quant_mode is not None and validate_quant_mode(quant_mode) != QUANT_MODE_OSQ_UNIFORM:
+            raise ValueError(f"Non-OSQ codec {vectors.codec!r} requires quant_mode=0")
+        if pca_dim is not None:
+            raise ValueError(f"pca_dim is only supported for OSQ codecs, got {vectors.codec!r}")
+        if clip_sigma is not None:
+            raise ValueError(f"clip_sigma is only supported for OSQ codecs, got {vectors.codec!r}")
         cidx = vectors
+        if explicit_codec is not None and explicit_codec != cidx.codec:
+            raise ValueError(
+                f"write_vpack_v3 codec/mode ({explicit_codec!r}) disagrees with CompressedVPackIndex.codec ({cidx.codec!r})"
+            )
         if rerank_precision not in (None, "fp16", *PACKED_TYPES):
             raise ValueError(f"Unsupported rerank_precision {rerank_precision!r}")
         built_precision = cidx.packed_refinement.precision if cidx.packed_refinement is not None else "fp16"
@@ -6776,8 +6938,24 @@ def write_vpack_v3(
         eff_vector_space = arg_vs if arg_vs is not None else cidx_vs
         if include_sigma_u8 and cidx.sigma_u8 is None and eff_codec == "pq4d_c16":
             cidx.ensure_sigma_u8()
+        n_vecs = cidx.num_vectors
+        n_docs = cidx.num_docs
+        dim = cidx.dim
+        doc_offsets_i32_arr = cidx.doc_offsets_i32
+        rr_fp16_arr = cidx.rerank_fp16
+        packed_store = cidx.packed_refinement
+        eff_fwht_seed = cidx.fwht_seed
+        eff_default_r = cidx.default_rerank_top_r
     else:
-        raw_codec = validate_v3_codec(codec)
+        raw_codec = eff_codec_arg
+        if rot_mode is not None and validate_rot_mode(rot_mode) != ROT_MODE_FWHT128X2:
+            raise ValueError(f"Non-OSQ codec {raw_codec!r} requires rot_mode=0 (fwht128x2)")
+        if quant_mode is not None and validate_quant_mode(quant_mode) != QUANT_MODE_OSQ_UNIFORM:
+            raise ValueError(f"Non-OSQ codec {raw_codec!r} requires quant_mode=0")
+        if pca_dim is not None:
+            raise ValueError(f"pca_dim is only supported for OSQ codecs, got {raw_codec!r}")
+        if clip_sigma is not None:
+            raise ValueError(f"clip_sigma is only supported for OSQ codecs, got {raw_codec!r}")
         eff_l5_cm_arg = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
         eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         applied_l5_cm: L5R4CompandMode = eff_l5_cm_arg if eff_codec == "l5_r4" else "none"
@@ -6799,10 +6977,14 @@ def write_vpack_v3(
             include_sigma_u8=include_sigma_u8,
         )
         eff_vector_space = cidx.vector_space
-
-    n_vecs = cidx.num_vectors
-    n_docs = cidx.num_docs
-    dim = cidx.dim
+        n_vecs = cidx.num_vectors
+        n_docs = cidx.num_docs
+        dim = cidx.dim
+        doc_offsets_i32_arr = cidx.doc_offsets_i32
+        rr_fp16_arr = cidx.rerank_fp16
+        packed_store = cidx.packed_refinement
+        eff_fwht_seed = cidx.fwht_seed
+        eff_default_r = cidx.default_rerank_top_r
 
     if rids_per_doc is None:
         if n_docs > _MISSING_VIDX:
@@ -6812,10 +6994,10 @@ def write_vpack_v3(
         max_rid = max(n_docs - 1, 0)
         if n_docs == 0:
             rid_to_vidx = np.array([_MISSING_VIDX], dtype=np.uint32)
-        elif cidx.doc_offsets_i32 is None:
+        elif doc_offsets_i32_arr is None:
             rid_to_vidx = None if rid_layout == "identity" else rids_u32
         else:
-            offsets = cidx.doc_offsets_i32
+            offsets = doc_offsets_i32_arr
             empty = offsets[1:] == offsets[:-1]
             if rid_layout == "identity" and not np.any(empty):
                 # Every primary vector is already the first offset of its document.
@@ -6848,8 +7030,8 @@ def write_vpack_v3(
         rids_u32 = np.asarray(flat_rids, dtype=np.uint32)
         rid_to_vidx = np.full(max_rid + 1, _MISSING_VIDX, dtype=np.uint32)
         for d_idx, rids in enumerate(norm_rids):
-            if cidx.doc_offsets_i32 is not None:
-                j0, j1 = int(cidx.doc_offsets_i32[d_idx]), int(cidx.doc_offsets_i32[d_idx + 1])
+            if doc_offsets_i32_arr is not None:
+                j0, j1 = int(doc_offsets_i32_arr[d_idx]), int(doc_offsets_i32_arr[d_idx + 1])
                 primary = j0 if j1 > j0 else _MISSING_VIDX
             else:
                 primary = d_idx
@@ -6864,29 +7046,39 @@ def write_vpack_v3(
         buf = np.ascontiguousarray(array, dtype=dtype).reshape(-1)
         sections[name] = (memoryview(buf).cast("B"),)
 
-    add_array("mu_f32", cidx.mu_f32, np.float32)
-    add_array("codes_u32", cidx.codes_u32, np.uint32)
-    if eff_codec == "gw1b_fwht":
-        assert cidx.norms_f16 is not None
-        add_array("norms_f16", cidx.norms_f16, np.float16)
-    elif eff_codec == "pq4d_c16":
-        assert cidx.codebook_f32 is not None
-        add_array("codebook_f32", cidx.codebook_f32, np.float32)
-        if cidx.scale_bias_f16 is not None:
-            add_array("scale_bias_f16", cidx.scale_bias_f16, np.float16)
+    if oidx is not None:
+        add_array("mu_f32", oidx.mu_f32, np.float32)
+        add_array("codes", oidx.codes_packed, np.uint8)
+        add_array("scale_bias_f16", oidx.scale_bias_f16, np.float16)
+        if oidx.has_pca:
+            assert oidx.pca_mean_f32 is not None and oidx.pca_proj_f16 is not None
+            add_array("pca_mean_f32", oidx.pca_mean_f32, np.float32)
+            add_array("pca_proj_f16", oidx.pca_proj_f16, np.float16)
     else:
-        assert cidx.scale_bias_f16 is not None
-        add_array("scale_bias_f16", cidx.scale_bias_f16, np.float16)
-    if cidx.doc_offsets_i32 is not None:
-        add_array("doc_offsets_i32", cidx.doc_offsets_i32, np.int32)
-    if cidx.sigma_u8 is not None:
-        add_array("sigma_u8", cidx.sigma_u8, np.uint8)
+        assert cidx is not None
+        add_array("mu_f32", cidx.mu_f32, np.float32)
+        add_array("codes_u32", cidx.codes_u32, np.uint32)
+        if eff_codec == "gw1b_fwht":
+            assert cidx.norms_f16 is not None
+            add_array("norms_f16", cidx.norms_f16, np.float16)
+        elif eff_codec == "pq4d_c16":
+            assert cidx.codebook_f32 is not None
+            add_array("codebook_f32", cidx.codebook_f32, np.float32)
+            if cidx.scale_bias_f16 is not None:
+                add_array("scale_bias_f16", cidx.scale_bias_f16, np.float16)
+        else:
+            assert cidx.scale_bias_f16 is not None
+            add_array("scale_bias_f16", cidx.scale_bias_f16, np.float16)
+        if cidx.doc_offsets_i32 is not None:
+            add_array("doc_offsets_i32", cidx.doc_offsets_i32, np.int32)
+        if cidx.sigma_u8 is not None:
+            add_array("sigma_u8", cidx.sigma_u8, np.uint8)
 
     sidecar_name: str | None = None
     sidecar_sha256: str | None = None
     has_inline_rerank = False
-    if include_rerank_fp16 and cidx.rerank_fp16 is not None:
-        add_array("rerank_f16", cidx.rerank_fp16, np.float16)
+    if include_rerank_fp16 and rr_fp16_arr is not None:
+        add_array("rerank_f16", rr_fp16_arr, np.float16)
         if rerank_sidecar:
             sidecar_name = f"{target.stem}.rerank.f16"
             sidecar_path = target.parent / sidecar_name
@@ -6903,7 +7095,6 @@ def write_vpack_v3(
             has_inline_rerank = True
 
     packed_digest: str | None = None
-    packed_store = cidx.packed_refinement
     if packed_store is not None and (include_rerank_fp16 or rerank_precision in PACKED_TYPES):
         parts = packed_store.payload_parts()
         if rerank_sidecar:
@@ -6943,28 +7134,43 @@ def write_vpack_v3(
         "dimensions": int(dim),
         "uniqueVectorCount": int(n_vecs),
         "docCount": int(n_docs),
-        "multiVector": bool(cidx.doc_offsets_i32 is not None),
+        "multiVector": bool(doc_offsets_i32_arr is not None),
         "mappedResourceCount": int(rids_u32.size),
         "maxRid": int(max_rid),
         "nClusters": 0,
-        "fwhtSeed": int(cidx.fwht_seed),
-        "defaultRerankTopR": default_rerank_top_r or int(cidx.default_rerank_top_r),
+        "fwhtSeed": int(eff_fwht_seed),
+        "defaultRerankTopR": default_rerank_top_r or int(eff_default_r),
         "hasRerankFp16": bool(has_inline_rerank),
         "rerankSidecar": sidecar_name,
         "rerankSidecarSha256": sidecar_sha256,
         "builtAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sections": {},
     }
+    if oidx is not None:
+        base_header["rotMode"] = int(oidx.rot_mode)
+        base_header["quantMode"] = int(oidx.quant_mode)
+        base_header["clipSigma"] = float(oidx.clip_sigma)
+        base_header["unbiased"] = bool(oidx.unbiased)
+        base_header["osqCodeLayout"] = oidx.osq_code_layout
+        if oidx.has_pca:
+            base_header["pcaProjection"] = {
+                "inputDim": int(oidx.input_dim),
+                "outputDim": int(oidx.dim),
+                "meanSection": "pca_mean_f32",
+                "matrixSection": "pca_proj_f16",
+                "fullNormBiasIncluded": True,
+            }
     if rid_layout == "identity":
         base_header["ridLayout"] = "identity"
     if packed_digest is not None:
+        assert packed_store is not None
         base_header["rerankPrecision"] = packed_store.precision
         base_header[packed_store.digest_key] = packed_digest
     if eff_vector_space is not None:
         base_header["vectorSpace"] = eff_vector_space
-    if eff_codec == "l5_r4" and cidx.l5_compand_mode != "none":
+    if cidx is not None and eff_codec == "l5_r4" and cidx.l5_compand_mode != "none":
         base_header["l5CompandMode"] = cidx.l5_compand_mode
-    if cidx.sigma_u8 is not None:
+    if cidx is not None and cidx.sigma_u8 is not None:
         base_header["sigmaScale"] = float(cidx.sigma_scale)
 
     sec_meta: dict[str, dict[str, int]] = {}
@@ -7015,7 +7221,7 @@ class VPackV3MmapHandle:
         *,
         path: Path,
         header: dict[str, Any],
-        index: CompressedVPackIndex,
+        index: CompressedVPackIndex | OsqIndex,
         rid_offsets_u32: np.ndarray,
         rids_u32: np.ndarray,
         rid_to_vidx_u32: np.ndarray,
@@ -7028,7 +7234,7 @@ class VPackV3MmapHandle:
         self.header = header
         self.index = index
         self.vector_space: str | None = index.vector_space
-        self.l5_compand_mode: L5R4CompandMode = index.l5_compand_mode
+        self.l5_compand_mode: L5R4CompandMode = getattr(index, "l5_compand_mode", "none")
         self.rid_offsets_u32 = rid_offsets_u32
         self.rids_u32 = rids_u32
         self.rid_to_vidx_u32 = rid_to_vidx_u32
@@ -7076,22 +7282,30 @@ class VPackV3MmapHandle:
         return self.index.score_dense(*args, **kwargs)
 
     def score_maxsim(self, *args: Any, **kwargs: Any) -> np.ndarray:
+        if isinstance(self.index, OsqIndex):
+            raise ValueError(f"OSQ codec {self.index.codec!r} supports dense search only (MaxSim not supported)")
         return self.index.score_maxsim(*args, **kwargs)
 
     def score_dc_maxsim(self, *args: Any, **kwargs: Any) -> np.ndarray:
         if self._closed:
             raise ValueError("VPackV3MmapHandle is closed")
+        if isinstance(self.index, OsqIndex):
+            raise ValueError(f"OSQ codec {self.index.codec!r} supports dense search only (DC-MaxSim not supported)")
         return self.index.score_dc_maxsim(*args, **kwargs)
 
     def search_dense(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
         return self.index.search_dense(*args, **kwargs)
 
     def search_maxsim(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+        if isinstance(self.index, OsqIndex):
+            raise ValueError(f"OSQ codec {self.index.codec!r} supports dense search only (MaxSim not supported)")
         return self.index.search_maxsim(*args, **kwargs)
 
     def search_dc_maxsim(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
         if self._closed:
             raise ValueError("VPackV3MmapHandle is closed")
+        if isinstance(self.index, OsqIndex):
+            raise ValueError(f"OSQ codec {self.index.codec!r} supports dense search only (DC-MaxSim not supported)")
         return self.index.search_dc_maxsim(*args, **kwargs)
 
     def open_disk_rerank_store(
@@ -7104,12 +7318,14 @@ class VPackV3MmapHandle:
         if self._closed:
             raise ValueError("VPackV3MmapHandle is closed")
         secs = self.header.get("sections", {})
-        if isinstance(secs, dict) and "rerank_f16" in secs:
+        rr_dim = self.index.input_dim if isinstance(self.index, OsqIndex) else self.index.dim
+        if isinstance(secs, dict) and ("rerank_f16" in secs or "rerank_fp16" in secs):
+            rr_sec = "rerank_f16" if "rerank_f16" in secs else "rerank_fp16"
             return AdaptiveDiskRerankStore(
                 self.path,
-                dim=self.index.dim,
+                dim=rr_dim,
                 num_vectors=self.index.num_vectors,
-                data_offset=int(secs["rerank_f16"]["offset"]),
+                data_offset=int(secs[rr_sec]["offset"]),
                 mode=mode,
                 cpu_backend=cpu_backend,
             )
@@ -7120,7 +7336,7 @@ class VPackV3MmapHandle:
                 raise ValueError(f"Invalid rerankSidecar filename {sidecar!r}")
             return AdaptiveDiskRerankStore(
                 self.path.parent / sc_clean,
-                dim=self.index.dim,
+                dim=rr_dim,
                 num_vectors=self.index.num_vectors,
                 data_offset=0,
                 mode=mode,
@@ -7133,7 +7349,15 @@ def _unwrap_vpack_index(index: CompressedVPackIndex | VPackV3MmapHandle) -> Comp
     if isinstance(index, VPackV3MmapHandle):
         if index._closed:
             raise ValueError("VPackV3MmapHandle is closed")
+        if isinstance(index.index, OsqIndex):
+            raise ValueError(
+                f"DC-MaxSim requires a CompressedVPackIndex multi-vector codec, got OsqIndex ({index.index.codec!r})"
+            )
         return index.index
+    if isinstance(index, OsqIndex):
+        raise ValueError(
+            f"DC-MaxSim requires a CompressedVPackIndex multi-vector codec, got OsqIndex ({index.codec!r})"
+        )
     if isinstance(index, CompressedVPackIndex):
         return index
     raise TypeError(
@@ -7270,7 +7494,9 @@ def open_vpack_v3(
     rerank_view: np.ndarray | None = None
     packed_view: _vpack_packed10.Packed10 | None = None
     sigma_view: np.ndarray | None = None
-    cidx: CompressedVPackIndex | None = None
+    pca_mean_view: np.ndarray | None = None
+    pca_proj_view: np.ndarray | None = None
+    cidx: CompressedVPackIndex | OsqIndex | None = None
 
     try:
         file_size = resolved.stat().st_size
@@ -7309,10 +7535,13 @@ def open_vpack_v3(
         if not isinstance(codec_raw, str) or codec_raw not in VALID_VPACK_V3_CODECS:
             raise ValueError(f"Unsupported vpack v3 codec {codec_raw!r} in {resolved}")
         codec = validate_v3_codec(codec_raw)
+        is_osq = codec in VALID_OSQ_CODECS
         if "e8q_c4" in (header.get("codec"), header.get("mode")) and any(
             name in header and header[name] != "e8q_c4" for name in ("codec", "mode")
         ):
             raise ValueError("Inconsistent e8q_c4 codec and mode in vpack header")
+        if is_osq and any(name in header and header[name] != codec for name in ("codec", "mode")):
+            raise ValueError(f"Inconsistent {codec} codec and mode in vpack header")
 
         def _req_int(key: str, *, min_val: int = 0) -> int:
             val = header.get(key)
@@ -7322,11 +7551,61 @@ def open_vpack_v3(
                 )
             return val
 
-        dim = validate_v3_dim(_req_int("dimensions", min_val=128))
+        rot_mode = validate_rot_mode(header.get("rotMode", ROT_MODE_FWHT128X2))
+        quant_mode = validate_quant_mode(header.get("quantMode", QUANT_MODE_OSQ_UNIFORM))
+
+        pca_obj = header.get("pcaProjection")
+        has_pca = False
+        pca_input_dim = 0
+        pca_mean_sec = "pca_mean_f32"
+        pca_mat_sec = "pca_proj_f16"
+        if pca_obj is not None:
+            if not is_osq:
+                raise ValueError(f"pcaProjection is only supported for OSQ codecs, got {codec!r}")
+            if not isinstance(pca_obj, dict):
+                raise ValueError(f"Invalid vpack v3 header field 'pcaProjection': expected object, got {pca_obj!r}")
+            raw_in_d = pca_obj.get("inputDim")
+            raw_out_d = pca_obj.get("outputDim")
+            if isinstance(raw_in_d, bool) or not isinstance(raw_in_d, int) or raw_in_d <= 0:
+                raise ValueError(f"Invalid pcaProjection.inputDim: {raw_in_d!r}")
+            if isinstance(raw_out_d, bool) or not isinstance(raw_out_d, int) or raw_out_d <= 0:
+                raise ValueError(f"Invalid pcaProjection.outputDim: {raw_out_d!r}")
+            if raw_out_d > raw_in_d:
+                raise ValueError(f"pcaProjection.outputDim ({raw_out_d}) > inputDim ({raw_in_d})")
+            raw_m_sec = pca_obj.get("meanSection")
+            raw_w_sec = pca_obj.get("matrixSection")
+            if not isinstance(raw_m_sec, str) or not raw_m_sec.strip():
+                raise ValueError(f"Invalid pcaProjection.meanSection: {raw_m_sec!r}")
+            if not isinstance(raw_w_sec, str) or not raw_w_sec.strip():
+                raise ValueError(f"Invalid pcaProjection.matrixSection: {raw_w_sec!r}")
+            if pca_obj.get("fullNormBiasIncluded") is not True:
+                raise ValueError("pcaProjection.fullNormBiasIncluded must be True")
+            pca_input_dim = raw_in_d
+            pca_mean_sec = raw_m_sec
+            pca_mat_sec = raw_w_sec
+            has_pca = True
+
+        if not is_osq:
+            if rot_mode != ROT_MODE_FWHT128X2:
+                raise ValueError(f"Non-OSQ codec {codec!r} requires rotMode=0, got {rot_mode}")
+            if quant_mode != QUANT_MODE_OSQ_UNIFORM:
+                raise ValueError(f"Non-OSQ codec {codec!r} requires quantMode=0, got {quant_mode}")
+        else:
+            if codec == "osq_2b" and quant_mode != QUANT_MODE_OSQ_UNIFORM:
+                raise ValueError(f"osq_2b requires quantMode=0, got {quant_mode}")
+            if rot_mode == ROT_MODE_FUSED_PCA_ROT and not has_pca:
+                raise ValueError("rotMode=4 (fused_pca_rot) requires pcaProjection header")
+
+        min_dim = 128 if rot_mode == ROT_MODE_FWHT128X2 else 32
+        dim = validate_v3_dim(_req_int("dimensions", min_val=min_dim), rot_mode=rot_mode, has_pca=has_pca)
+        if has_pca and int(pca_obj["outputDim"]) != dim:
+            raise ValueError(f"pcaProjection.outputDim ({pca_obj['outputDim']}) != dimensions ({dim})")
+        rr_dim = pca_input_dim if has_pca else dim
+
         n_vecs = _req_int("uniqueVectorCount", min_val=0)
         n_docs = _req_int("docCount", min_val=0) if "docCount" in header else n_vecs
-        if codec == "e8q_c4" and (header.get("multiVector", False) is not False or n_docs != n_vecs):
-            raise ValueError("e8q_c4 requires one vector per document")
+        if (codec == "e8q_c4" or is_osq) and (header.get("multiVector", False) is not False or n_docs != n_vecs):
+            raise ValueError(f"{codec} requires one vector per document")
         mapped_count = _req_int("mappedResourceCount", min_val=0)
         max_rid = _req_int("maxRid", min_val=0)
         n_clusters = _req_int("nClusters", min_val=0) if "nClusters" in header else 0
@@ -7344,9 +7623,27 @@ def open_vpack_v3(
                     f"Invalid vpack v3 header field 'vectorSpace': must be a non-empty string "
                     f"when present (omit for untagged default), got None in {resolved}"
                 )
-            vector_space = validate_vector_space(raw_vs, dim=dim)
+            vector_space = validate_vector_space(raw_vs, dim=rr_dim)
         else:
             vector_space = None
+
+        osq_clip_sigma = OSQ_2B_DEFAULT_CLIP_SIGMA if codec == "osq_2b" else OSQ_4B_DEFAULT_CLIP_SIGMA
+        osq_unbiased = True
+        if is_osq:
+            expected_layout = "fastscan_32" if codec == "osq_2b" else "nibble_packed"
+            raw_layout = header.get("osqCodeLayout")
+            if raw_layout != expected_layout:
+                raise ValueError(
+                    f"Invalid vpack v3 header field 'osqCodeLayout' for {codec}: "
+                    f"expected {expected_layout!r}, got {raw_layout!r}"
+                )
+            if "clipSigma" in header:
+                osq_clip_sigma = _validate_clip_sigma(header["clipSigma"])
+            if "unbiased" in header:
+                if not isinstance(header["unbiased"], bool):
+                    raise ValueError(f"Invalid vpack v3 header field 'unbiased': expected bool, got {header['unbiased']!r}")
+                osq_unbiased = header["unbiased"]
+
         if "l5CompandMode" in header:
             raw_cm = header["l5CompandMode"]
             if not isinstance(raw_cm, str) or raw_cm not in VALID_L5_R4_COMPAND_MODES:
@@ -7443,7 +7740,33 @@ def open_vpack_v3(
         off_norms: int | None = None
         off_cb: int | None = None
         off_sb: int | None = None
-        if codec == "gw1b_fwht":
+        off_pca_mean: int | None = None
+        off_pca_proj: int | None = None
+        code_words = 0
+        osq_code_bytes = 0
+        if is_osq:
+            if codec == "osq_2b":
+                osq_code_bytes = ((n_vecs + 31) // 32) * (dim // 4) * 32
+            else:
+                osq_code_bytes = n_vecs * (dim // 2)
+            off_codes = _checked_section("codes", osq_code_bytes, align=1)
+            if secs["codes"]["nbytes"] != osq_code_bytes:
+                raise ValueError(
+                    f"vpack v3 section 'codes' length {secs['codes']['nbytes']} != expected {osq_code_bytes}"
+                )
+            off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
+            if secs["scale_bias_f16"]["nbytes"] != n_vecs * 4:
+                raise ValueError(
+                    f"vpack v3 section 'scale_bias_f16' length {secs['scale_bias_f16']['nbytes']} != {n_vecs * 4}"
+                )
+            if has_pca:
+                off_pca_mean = _checked_section(pca_mean_sec, pca_input_dim * 4, align=4)
+                if secs[pca_mean_sec]["nbytes"] != pca_input_dim * 4:
+                    raise ValueError(f"vpack v3 section {pca_mean_sec!r} length mismatch")
+                off_pca_proj = _checked_section(pca_mat_sec, pca_input_dim * dim * 2, align=2)
+                if secs[pca_mat_sec]["nbytes"] != pca_input_dim * dim * 2:
+                    raise ValueError(f"vpack v3 section {pca_mat_sec!r} length mismatch")
+        elif codec == "gw1b_fwht":
             code_words = dim // 32
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
             off_norms = _checked_section("norms_f16", n_vecs * 2, align=2)
@@ -7471,8 +7794,8 @@ def open_vpack_v3(
 
         off_doc_offs: int | None = None
         if "doc_offsets_i32" in secs:
-            if codec == "e8q_c4":
-                raise ValueError("e8q_c4 supports dense indexes only")
+            if codec == "e8q_c4" or is_osq:
+                raise ValueError(f"{codec} supports dense indexes only")
             off_doc_offs = _checked_section("doc_offsets_i32", (n_docs + 1) * 4, align=4)
 
         share_spans = (
@@ -7488,12 +7811,18 @@ def open_vpack_v3(
             off_rid_to_vidx = _checked_section("rid_to_vidx_u32", (max_rid + 1) * 4, align=4)
 
         off_rerank: int | None = None
+        if "rerank_f16" in secs and "rerank_fp16" in secs:
+            raise ValueError("vpack v3 declares both 'rerank_f16' and 'rerank_fp16'")
         if "rerank_f16" in secs:
-            off_rerank = _checked_section("rerank_f16", n_vecs * dim * 2, align=2)
+            off_rerank = _checked_section("rerank_f16", n_vecs * rr_dim * 2, align=2)
+        elif "rerank_fp16" in secs:
+            off_rerank = _checked_section("rerank_fp16", n_vecs * rr_dim * 2, align=2)
 
         off_sigma: int | None = None
         sigma_scale_val = 0.0
         if "sigma_u8" in secs:
+            if is_osq:
+                raise ValueError("sigma_u8 is not supported for OSQ codecs")
             off_sigma = _checked_section("sigma_u8", n_docs, align=1)
             if secs["sigma_u8"]["nbytes"] != n_docs:
                 raise ValueError(
@@ -7580,27 +7909,50 @@ def open_vpack_v3(
         mu_view = np.frombuffer(mm, dtype=np.float32, count=dim, offset=off_mu)
         if not bool(np.all(np.isfinite(mu_view))):
             raise ValueError("vpack v3 mu_f32 contains non-finite values")
-        codes_view = np.frombuffer(mm, dtype=np.uint32, count=n_vecs * code_words, offset=off_codes).reshape(
-            n_vecs, code_words
-        )
-        if off_norms is not None:
-            norms_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs, offset=off_norms)
-        if off_cb is not None:
-            cb_view = np.frombuffer(mm, dtype=np.float32, count=16 * 4, offset=off_cb).reshape(16, 4)
-            if not bool(np.all(np.isfinite(cb_view))):
-                raise ValueError("vpack v3 codebook_f32 contains non-finite values")
-        if off_sb is not None:
+        if is_osq:
+            if codec == "osq_2b":
+                n_blocks = (n_vecs + 31) // 32
+                codes_view = np.frombuffer(mm, dtype=np.uint8, count=osq_code_bytes, offset=off_codes).reshape(
+                    n_blocks, dim // 4, 32
+                )
+            else:
+                codes_view = np.frombuffer(mm, dtype=np.uint8, count=osq_code_bytes, offset=off_codes).reshape(
+                    n_vecs, dim // 2
+                )
+            assert off_sb is not None
             sb_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs * 2, offset=off_sb).reshape(n_vecs, 2)
-        if off_doc_offs is not None:
-            doc_offs_view = np.frombuffer(mm, dtype=np.int32, count=n_docs + 1, offset=off_doc_offs)
-            if (
-                int(doc_offs_view[0]) != 0
-                or int(doc_offs_view[-1]) != n_vecs
-                or (n_docs > 0 and bool(np.any(doc_offs_view[1:] < doc_offs_view[:-1])))
-            ):
-                raise ValueError("vpack v3 doc_offsets_i32 endpoints or monotonicity invalid")
-        if off_sigma is not None:
-            sigma_view = np.frombuffer(mm, dtype=np.uint8, count=n_docs, offset=off_sigma)
+            if has_pca:
+                assert off_pca_mean is not None and off_pca_proj is not None
+                pca_mean_view = np.frombuffer(mm, dtype=np.float32, count=pca_input_dim, offset=off_pca_mean)
+                if not bool(np.all(np.isfinite(pca_mean_view))):
+                    raise ValueError(f"vpack v3 {pca_mean_sec} contains non-finite values")
+                pca_proj_view = np.frombuffer(
+                    mm, dtype=np.float16, count=pca_input_dim * dim, offset=off_pca_proj
+                ).reshape(pca_input_dim, dim)
+                if not bool(np.all(np.isfinite(pca_proj_view))):
+                    raise ValueError(f"vpack v3 {pca_mat_sec} contains non-finite values")
+        else:
+            codes_view = np.frombuffer(mm, dtype=np.uint32, count=n_vecs * code_words, offset=off_codes).reshape(
+                n_vecs, code_words
+            )
+            if off_norms is not None:
+                norms_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs, offset=off_norms)
+            if off_cb is not None:
+                cb_view = np.frombuffer(mm, dtype=np.float32, count=16 * 4, offset=off_cb).reshape(16, 4)
+                if not bool(np.all(np.isfinite(cb_view))):
+                    raise ValueError("vpack v3 codebook_f32 contains non-finite values")
+            if off_sb is not None:
+                sb_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs * 2, offset=off_sb).reshape(n_vecs, 2)
+            if off_doc_offs is not None:
+                doc_offs_view = np.frombuffer(mm, dtype=np.int32, count=n_docs + 1, offset=off_doc_offs)
+                if (
+                    int(doc_offs_view[0]) != 0
+                    or int(doc_offs_view[-1]) != n_vecs
+                    or (n_docs > 0 and bool(np.any(doc_offs_view[1:] < doc_offs_view[:-1])))
+                ):
+                    raise ValueError("vpack v3 doc_offsets_i32 endpoints or monotonicity invalid")
+            if off_sigma is not None:
+                sigma_view = np.frombuffer(mm, dtype=np.uint8, count=n_docs, offset=off_sigma)
 
         if share_spans:
             assert doc_offs_view is not None
@@ -7622,8 +7974,8 @@ def open_vpack_v3(
                 packed_view, rerank_file, rerank_mm = _vpack_packed10.open_external(
                     resolved.parent / sidecar_name, n_vecs, dim, packed_digest, row_type)
         elif off_rerank is not None:
-            rerank_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs * dim, offset=off_rerank).reshape(
-                n_vecs, dim
+            rerank_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs * rr_dim, offset=off_rerank).reshape(
+                n_vecs, rr_dim
             )
         elif load_rerank_sidecar and isinstance(sidecar_name, str) and sidecar_name.strip():
             # Reject directory traversal or symlinks on sidecar path
@@ -7634,7 +7986,7 @@ def open_vpack_v3(
             if sc_path.is_symlink():
                 raise ValueError(f"vpack v3 rerank sidecar must not be a symlink: {sc_path}")
             if sc_path.is_file():
-                expected_sc_bytes = n_vecs * dim * 2
+                expected_sc_bytes = n_vecs * rr_dim * 2
                 if sc_path.stat().st_size < expected_sc_bytes:
                     raise ValueError(f"vpack v3 rerank sidecar truncated: {sc_path}")
                 exp_sc_sha = header.get("rerankSidecarSha256")
@@ -7650,30 +8002,50 @@ def open_vpack_v3(
                     if madvise:
                         _safe_madvise(rerank_mm, ("MADV_RANDOM",))
                     rerank_view = np.frombuffer(
-                        rerank_mm, dtype=np.float16, count=n_vecs * dim, offset=0
-                    ).reshape(n_vecs, dim)
+                        rerank_mm, dtype=np.float16, count=n_vecs * rr_dim, offset=0
+                    ).reshape(n_vecs, rr_dim)
                 else:
-                    rerank_view = np.empty((0, dim), dtype=np.float16)
+                    rerank_view = np.empty((0, rr_dim), dtype=np.float16)
 
-        cidx = CompressedVPackIndex(
-            codec=codec,
-            dim=dim,
-            fwht_seed=fwht_seed,
-            mu_f32=mu_view,
-            codes_u32=codes_view,
-            norms_f16=norms_view,
-            codebook_f32=cb_view,
-            scale_bias_f16=sb_view,
-            doc_offsets_i32=doc_offs_view,
-            rerank_fp16=rerank_view,
-            rerank_packed10=packed_view if precision == "packed10" else None,
-            rerank_grouped9=packed_view if precision == "grouped9" else None,
-            rerank_sidecar_name=sidecar_name if isinstance(sidecar_name, str) else None,
-            vector_space=vector_space,
-            l5_compand_mode=l5_compand_mode,
-            sigma_u8=sigma_view,
-            sigma_scale=sigma_scale_val,
-        )
+        if is_osq:
+            assert sb_view is not None
+            cidx = OsqIndex(
+                codec=codec,  # type: ignore[arg-type]
+                dim=dim,
+                num_vectors=n_vecs,
+                fwht_seed=fwht_seed,
+                clip_sigma=osq_clip_sigma,
+                unbiased=osq_unbiased,
+                mu_f32=mu_view,
+                codes_packed=codes_view,
+                scale_bias_f16=sb_view,
+                rerank_fp16=rerank_view,
+                rot_mode=rot_mode,
+                quant_mode=quant_mode,
+                pca_mean_f32=pca_mean_view,
+                pca_proj_f16=pca_proj_view,
+                vector_space=vector_space,
+            )
+        else:
+            cidx = CompressedVPackIndex(
+                codec=codec,
+                dim=dim,
+                fwht_seed=fwht_seed,
+                mu_f32=mu_view,
+                codes_u32=codes_view,
+                norms_f16=norms_view,
+                codebook_f32=cb_view,
+                scale_bias_f16=sb_view,
+                doc_offsets_i32=doc_offs_view,
+                rerank_fp16=rerank_view,
+                rerank_packed10=packed_view if precision == "packed10" else None,
+                rerank_grouped9=packed_view if precision == "grouped9" else None,
+                rerank_sidecar_name=sidecar_name if isinstance(sidecar_name, str) else None,
+                vector_space=vector_space,
+                l5_compand_mode=l5_compand_mode,
+                sigma_u8=sigma_view,
+                sigma_scale=sigma_scale_val,
+            )
         if "defaultRerankTopR" in header:
             cidx._stored_depth = _validate_positive_int(header["defaultRerankTopR"], name="defaultRerankTopR")
         return VPackV3MmapHandle(
@@ -7703,6 +8075,8 @@ def open_vpack_v3(
         rerank_view = None
         packed_view = None
         sigma_view = None
+        pca_mean_view = None
+        pca_proj_view = None
         if rerank_mm is not None:
             with contextlib.suppress(BufferError):
                 rerank_mm.close()
@@ -7726,10 +8100,23 @@ __all__ = [
     "L5_R4_DEFAULT_ALPHA_MODE",
     "L5_R4_DEFAULT_COMPAND_MODE",
     "L5_R4_WORDS_PER_128D",
+    "QUANT_MODE_ECSQ_4B",
+    "QUANT_MODE_NAMES",
+    "QUANT_MODE_NTQ_4B",
+    "QUANT_MODE_OSQ_UNIFORM",
+    "ROT_MODE_FUSED_PCA_ROT",
+    "ROT_MODE_FWHT128X2",
+    "ROT_MODE_H12_PALEY_FWHT",
+    "ROT_MODE_NAMES",
+    "ROT_MODE_Q3_FWHT",
+    "ROT_MODE_RESERVED_RHT128",
     "VALID_DC_NEG_AGGS",
     "VALID_L5_R4_ALPHA_MODES",
     "VALID_L5_R4_COMPAND_MODES",
+    "VALID_OSQ_CODECS",
+    "VALID_QUANT_MODES",
     "VALID_QUERY_CONE_PROJ_MODES",
+    "VALID_ROT_MODES",
     "VALID_VECTOR_SPACES",
     "VALID_VPACK_PRUNE_MODES",
     "VALID_VPACK_V3_CODECS",
@@ -7786,6 +8173,7 @@ __all__ = [
     "l5_r4_subgain_lut",
     "l5_r4_words_per_vec",
     "make_fwht_signs",
+    "make_sgha_signs",
     "maxsim_aggregate_cpu",
     "metal_available",
     "open_vpack_v3",
@@ -7810,9 +8198,15 @@ __all__ = [
     "rerank_dense_fp16_metal",
     "rerank_maxsim_fp16_metal",
     "resolve_v3_codec",
+    "rotate_factorized_q3",
+    "rotate_factorized_q3_inverse",
+    "rotate_paley_h12",
+    "rotate_paley_h12_inverse",
+    "rotate_v3_vectors",
     "score_dc_maxsim",
     "score_dc_maxsim_exact_cpu",
     "search_dc_maxsim",
+    "snake3_permutation",
     "unpack_e8_2b_codes_np",
     "unpack_l5_r4_codes_np",
     "unpack_nibbles_u32",
@@ -7821,7 +8215,9 @@ __all__ = [
     "validate_l5_r4_alpha_mode",
     "validate_l5_r4_compand_mode",
     "validate_prune_mode",
+    "validate_quant_mode",
     "validate_query_cone_proj",
+    "validate_rot_mode",
     "validate_v3_codec",
     "validate_v3_dim",
     "validate_vector_space",

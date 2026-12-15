@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 import math
 import subprocess
@@ -34,25 +34,83 @@ import numpy as np
 from fast_search.backends import cpu as _ck
 from fast_search.codecs.common import (
     DEFAULT_FWHT_SEED,
+    QUANT_MODE_ECSQ_4B,
+    QUANT_MODE_NTQ_4B,
+    QUANT_MODE_OSQ_UNIFORM,
     QueryConeProjMode,
+    ROT_MODE_FUSED_PCA_ROT,
+    ROT_MODE_FWHT128X2,
+    ROT_MODE_H12_PALEY_FWHT,
+    ROT_MODE_Q3_FWHT,
     VALID_QUERY_CONE_PROJ_MODES,
     _cached_fwht_signs,
+    _cached_sgha_signs,
+    _is_power_of_two,
     apply_query_cone_scale_cpu,
     compute_query_cone_proj_cpu,
     fwht128x2,
     l2_normalize_f32,
+    rotate_factorized_q3,
+    rotate_paley_h12,
+    rotate_v3_vectors,
+    snake3_permutation,
+    validate_quant_mode,
     validate_query_cone_proj,
+    validate_rot_mode,
     validate_v3_dim,
 )
 from fast_search.backends.cpu import CpuBackendMode, rerank_dense_fp16_candidates_fast
-from fast_search.index import _resolve_allow_filter
+from fast_search.index import _resolve_allow_filter, validate_vector_space
 
 OsqCodec = Literal["osq_2b", "osq_4b"]
 VALID_OSQ_CODECS: frozenset[str] = frozenset({"osq_2b", "osq_4b"})
+PcaRotationMode = Literal["auto", "paley_h12", "q3_snake3", "fwht128x2", "qr"]
 
 OSQ_2B_DEFAULT_CLIP_SIGMA: float = 1.493
 OSQ_4B_DEFAULT_CLIP_SIGMA: float = 2.514
+ECSQ_4B_DEFAULT_STEP_SIGMA: float = 0.65
+ECSQ_4B_DEFAULT_DEADZONE_MULT: float = 1.05
+ECSQ_4B_MAX_LEVEL: int = 7
 _OSQ_ENCODE_CHUNK_ROWS: int = 16384
+
+# Exact 16-level symmetric conditional-normal Lloyd-Max codebook for NTQ-4b (`quantMode=1`, `fs-sh6e` Tier S0).
+# Monotonic code ordering 0..15 preserves MSB sign bit (bit 3: 0=neg, 1=pos) identical to `osq_4b`.
+_NTQ_4B_POS_CENTROIDS_F64: tuple[float, ...] = (
+    0.128395,
+    0.388048,
+    0.656759,
+    0.942341,
+    1.256231,
+    1.618047,
+    2.069018,
+    2.732590,
+)
+_NTQ_4B_POS_EDGES_F64: tuple[float, ...] = (
+    0.258222,
+    0.522404,
+    0.799550,
+    1.099286,
+    1.437139,
+    1.843532,
+    2.400804,
+)
+NTQ_4B_CENTROIDS_F32: np.ndarray = np.asarray(
+    (*(-v for v in reversed(_NTQ_4B_POS_CENTROIDS_F64)), *_NTQ_4B_POS_CENTROIDS_F64),
+    dtype=np.float32,
+)
+NTQ_4B_CENTROIDS_F32.setflags(write=False)
+NTQ_4B_EDGES_F32: np.ndarray = np.asarray(
+    (*(-v for v in reversed(_NTQ_4B_POS_EDGES_F64)), 0.0, *_NTQ_4B_POS_EDGES_F64),
+    dtype=np.float32,
+)
+NTQ_4B_EDGES_F32.setflags(write=False)
+# Optimal int8 LUT (m=104 -> 20.272 dB vs 20.276 dB exact FP64, zero int32 overflow in vdotq_s32).
+NTQ_4B_CENTROIDS_I8: np.ndarray = np.asarray(
+    [-104, -79, -62, -48, -36, -25, -15, -5, 5, 15, 25, 36, 48, 62, 79, 104],
+    dtype=np.int8,
+)
+NTQ_4B_CENTROIDS_I8.setflags(write=False)
+NTQ_4B_I8_SCALE: float = float(_NTQ_4B_POS_CENTROIDS_F64[-1] / 104.0)
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +562,97 @@ static inline void osq_4b_dot_4q(
             const uint8_t b = rp[lane];
             const int32_t lo = static_cast<int32_t>(b & 0x0Fu);
             const int32_t hi = static_cast<int32_t>(b >> 4);
+            d0 += lo * static_cast<int32_t>(q0[off + lane]) + hi * static_cast<int32_t>(q0[off + 16 + lane]);
+            d1 += lo * static_cast<int32_t>(q1[off + lane]) + hi * static_cast<int32_t>(q1[off + 16 + lane]);
+            d2 += lo * static_cast<int32_t>(q2[off + lane]) + hi * static_cast<int32_t>(q2[off + 16 + lane]);
+            d3 += lo * static_cast<int32_t>(q3[off + lane]) + hi * static_cast<int32_t>(q3[off + 16 + lane]);
+        }
+    }
+    out_dots[0] = d0;
+    out_dots[1] = d1;
+    out_dots[2] = d2;
+    out_dots[3] = d3;
+#endif
+}
+
+// Compute exact int32 dot(q_i8, lut_i8[c_4b]) for one doc (NTQ-4b single-register vqtbl1q_s8 + vdotq_s32).
+static inline int32_t ntq_4b_dot_1q(
+    const int8_t* __restrict__ q0,
+    const uint8_t* __restrict__ cp,
+    const int8_t* __restrict__ lut_i8,
+    int n_chunks32
+) {
+#if FS_OSQ_USE_NEON
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    const int8x16_t lut = vld1q_s8(lut_i8);
+    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8x16_t raw = vld1q_u8(cp + static_cast<size_t>(c) * 16);
+        const int8x16_t d0 = vqtbl1q_s8(lut, vandq_u8(raw, m0f));
+        const int8x16_t d1 = vqtbl1q_s8(lut, vshrq_n_u8(raw, 4));
+        const int off = c * 32;
+        a0 = vdotq_s32(a0, d0, vld1q_s8(q0 + off));
+        a1 = vdotq_s32(a1, d1, vld1q_s8(q0 + off + 16));
+    }
+    return vaddvq_s32(vaddq_s32(a0, a1));
+#else
+    int32_t acc = 0;
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8_t* rp = cp + static_cast<size_t>(c) * 16;
+        const int8_t* ql = q0 + static_cast<size_t>(c) * 32;
+        const int8_t* qh = ql + 16;
+        for (int lane = 0; lane < 16; ++lane) {
+            const uint8_t b = rp[lane];
+            acc += static_cast<int32_t>(lut_i8[b & 0x0Fu]) * static_cast<int32_t>(ql[lane]);
+            acc += static_cast<int32_t>(lut_i8[b >> 4]) * static_cast<int32_t>(qh[lane]);
+        }
+    }
+    return acc;
+#endif
+}
+
+static inline void ntq_4b_dot_4q(
+    const int8_t* __restrict__ q0,
+    const int8_t* __restrict__ q1,
+    const int8_t* __restrict__ q2,
+    const int8_t* __restrict__ q3,
+    const uint8_t* __restrict__ cp,
+    const int8_t* __restrict__ lut_i8,
+    int n_chunks32,
+    int32_t out_dots[4]
+) {
+#if FS_OSQ_USE_NEON
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    const int8x16_t lut = vld1q_s8(lut_i8);
+    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+    int32x4_t a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8x16_t raw = vld1q_u8(cp + static_cast<size_t>(c) * 16);
+        const int8x16_t d0 = vqtbl1q_s8(lut, vandq_u8(raw, m0f));
+        const int8x16_t d1 = vqtbl1q_s8(lut, vshrq_n_u8(raw, 4));
+        const int off = c * 32;
+        a0 = vdotq_s32(a0, d0, vld1q_s8(q0 + off));
+        a0 = vdotq_s32(a0, d1, vld1q_s8(q0 + off + 16));
+        a1 = vdotq_s32(a1, d0, vld1q_s8(q1 + off));
+        a1 = vdotq_s32(a1, d1, vld1q_s8(q1 + off + 16));
+        a2 = vdotq_s32(a2, d0, vld1q_s8(q2 + off));
+        a2 = vdotq_s32(a2, d1, vld1q_s8(q2 + off + 16));
+        a3 = vdotq_s32(a3, d0, vld1q_s8(q3 + off));
+        a3 = vdotq_s32(a3, d1, vld1q_s8(q3 + off + 16));
+    }
+    out_dots[0] = vaddvq_s32(a0);
+    out_dots[1] = vaddvq_s32(a1);
+    out_dots[2] = vaddvq_s32(a2);
+    out_dots[3] = vaddvq_s32(a3);
+#else
+    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8_t* rp = cp + static_cast<size_t>(c) * 16;
+        const int off = c * 32;
+        for (int lane = 0; lane < 16; ++lane) {
+            const uint8_t b = rp[lane];
+            const int32_t lo = static_cast<int32_t>(lut_i8[b & 0x0Fu]);
+            const int32_t hi = static_cast<int32_t>(lut_i8[b >> 4]);
             d0 += lo * static_cast<int32_t>(q0[off + lane]) + hi * static_cast<int32_t>(q0[off + 16 + lane]);
             d1 += lo * static_cast<int32_t>(q1[off + lane]) + hi * static_cast<int32_t>(q1[off + 16 + lane]);
             d2 += lo * static_cast<int32_t>(q2[off + lane]) + hi * static_cast<int32_t>(q2[off + 16 + lane]);
@@ -1237,6 +1386,298 @@ __attribute__((visibility("default"))) void fast_osq_4b_topk_sdot(
     }
 }
 
+// NTQ-4b 16-entry symmetric LUT + SDOT dense score matrix [Q, N] (bit-exact across NEON & portable C++).
+__attribute__((visibility("default"))) void fast_ntq_4b_score_dense(
+    const int8_t* __restrict__ q_i8,
+    const float* __restrict__ q_lut_scale,
+    const float* __restrict__ q_const,
+    const uint8_t* __restrict__ q_bad,
+    const uint8_t* __restrict__ codes_4b,
+    const uint16_t* __restrict__ sb_f16,
+    const int8_t* __restrict__ lut_i8,
+    int Q, int N, int D, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    float* __restrict__ out_scores
+) {
+    if (Q <= 0 || N <= 0) return;
+    const int row_bytes = D / 2;
+    const int n_chunks32 = D / 32;
+    const int workers = detect_worker_threads(max_threads);
+
+    auto score_q_range = [&](int q0, int q1, int d0, int d1) {
+        int qi = q0;
+        for (; qi + 4 <= q1; qi += 4) {
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi + 0) * D;
+            const int8_t* p1 = q_i8 + static_cast<size_t>(qi + 1) * D;
+            const int8_t* p2 = q_i8 + static_cast<size_t>(qi + 2) * D;
+            const int8_t* p3 = q_i8 + static_cast<size_t>(qi + 3) * D;
+            const float qs0 = q_lut_scale[qi + 0], qs1 = q_lut_scale[qi + 1];
+            const float qs2 = q_lut_scale[qi + 2], qs3 = q_lut_scale[qi + 3];
+            const float qc0 = q_const[qi + 0], qc1 = q_const[qi + 1];
+            const float qc2 = q_const[qi + 2], qc3 = q_const[qi + 3];
+            const bool b0 = q_bad[qi + 0] != 0u, b1 = q_bad[qi + 1] != 0u;
+            const bool b2 = q_bad[qi + 2] != 0u, b3 = q_bad[qi + 3] != 0u;
+            float* o0 = out_scores + static_cast<size_t>(qi + 0) * N;
+            float* o1 = out_scores + static_cast<size_t>(qi + 1) * N;
+            float* o2 = out_scores + static_cast<size_t>(qi + 2) * N;
+            float* o3 = out_scores + static_cast<size_t>(qi + 3) * N;
+
+            for (int n = d0; n < d1; ++n) {
+                if (!osq_bit_allowed(allow_bitset, bitset_words, n)) {
+                    o0[n] = -1e30f; o1[n] = -1e30f; o2[n] = -1e30f; o3[n] = -1e30f;
+                    continue;
+                }
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (n + 2 < d1) __builtin_prefetch(codes_4b + static_cast<size_t>(n + 2) * row_bytes, 0, 0);
+                int32_t dots[4];
+                ntq_4b_dot_4q(p0, p1, p2, p3, cp, lut_i8, n_chunks32, dots);
+                const uint16_t sc_b = sb_f16[static_cast<size_t>(n) * 2 + 0];
+                const uint16_t bi_b = sb_f16[static_cast<size_t>(n) * 2 + 1];
+                o0[n] = finalize_osq_doc_score(qc0, static_cast<float>(dots[0]) * qs0, sc_b, bi_b, b0);
+                o1[n] = finalize_osq_doc_score(qc1, static_cast<float>(dots[1]) * qs1, sc_b, bi_b, b1);
+                o2[n] = finalize_osq_doc_score(qc2, static_cast<float>(dots[2]) * qs2, sc_b, bi_b, b2);
+                o3[n] = finalize_osq_doc_score(qc3, static_cast<float>(dots[3]) * qs3, sc_b, bi_b, b3);
+            }
+        }
+        for (; qi < q1; ++qi) {
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
+            const float qs0 = q_lut_scale[qi];
+            const float qc0 = q_const[qi];
+            const bool b0 = q_bad[qi] != 0u;
+            float* o0 = out_scores + static_cast<size_t>(qi) * N;
+            for (int n = d0; n < d1; ++n) {
+                if (!osq_bit_allowed(allow_bitset, bitset_words, n)) {
+                    o0[n] = -1e30f;
+                    continue;
+                }
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                const int32_t dot = b0 ? 0 : ntq_4b_dot_1q(p0, cp, lut_i8, n_chunks32);
+                o0[n] = finalize_osq_doc_score(
+                    qc0, static_cast<float>(dot) * qs0,
+                    sb_f16[static_cast<size_t>(n) * 2 + 0],
+                    sb_f16[static_cast<size_t>(n) * 2 + 1],
+                    b0
+                );
+            }
+        }
+    };
+
+    if (Q >= 4 && workers > 1) {
+        const int n_qgroups = (Q + 3) / 4;
+        const int n_tasks = std::min(workers, n_qgroups);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int g0 = (tid * n_qgroups) / n_tasks;
+            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
+            score_q_range(g0 * 4, std::min(Q, g1 * 4), 0, N);
+        });
+    } else {
+        const int n_tasks = std::min(workers, std::max(1, N / 1024));
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int d0 = static_cast<int>((static_cast<int64_t>(tid) * N) / n_tasks);
+            const int d1 = static_cast<int>((static_cast<int64_t>(tid + 1) * N) / n_tasks);
+            score_q_range(0, Q, d0, d1);
+        });
+    }
+}
+
+// 4-query-tiled NEON vqtbl1q_s8 + vdotq_s32 / portable NTQ-4b Top-K + allow_bitset 64-doc word skipping.
+__attribute__((visibility("default"))) void fast_ntq_4b_topk_sdot(
+    const int8_t* __restrict__ q_i8,
+    const float* __restrict__ q_lut_scale,
+    const float* __restrict__ q_const,
+    const uint8_t* __restrict__ q_bad,
+    const uint8_t* __restrict__ codes_4b,
+    const uint16_t* __restrict__ sb_f16,
+    const int8_t* __restrict__ lut_i8,
+    int Q, int N, int D, int top_k, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    auto fill_empty = [&]() {
+        for (int qi = 0; qi < Q; ++qi) {
+            for (int k = 0; k < top_k; ++k) {
+                out_ids[static_cast<size_t>(qi) * top_k + k] = -1;
+                out_scores[static_cast<size_t>(qi) * top_k + k] = -1e30f;
+            }
+        }
+    };
+    if (N <= 0) {
+        fill_empty();
+        return;
+    }
+
+    const int row_bytes = D / 2;
+    const int n_chunks32 = D / 32;
+    const int workers = detect_worker_threads(max_threads);
+    const bool has_filter = (allow_bitset != nullptr);
+
+    std::vector<int32_t> active_ids;
+    int scan_n = N;
+    if (has_filter) {
+        const int max_words = std::min(bitset_words, (N + 63) / 64);
+        for (int w = 0; w < max_words; ++w) {
+            uint64_t word = allow_bitset[w];
+            if (word == 0ULL) continue;
+            const int base = w * 64;
+            while (word != 0ULL) {
+                const int bit = __builtin_ctzll(word);
+                word &= (word - 1ULL);
+                const int id = base + bit;
+                if (id < N) active_ids.push_back(id);
+            }
+        }
+        scan_n = static_cast<int>(active_ids.size());
+        if (scan_n == 0) {
+            fill_empty();
+            return;
+        }
+    }
+
+    if (Q >= 4 && workers > 1) {
+        const int n_qgroups = (Q + 3) / 4;
+        const int n_tasks = std::min(workers, n_qgroups);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int g0 = (tid * n_qgroups) / n_tasks;
+            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
+            std::vector<OsqScoreId> hbuf(static_cast<size_t>(4) * top_k);
+            for (int g = g0; g < g1; ++g) {
+                const int qb = g * 4;
+                const int qc = std::min(4, Q - qb);
+                OsqMinTopK heaps[4];
+                for (int u = 0; u < qc; ++u) heaps[u].init(hbuf.data() + static_cast<size_t>(u) * top_k, top_k);
+
+                if (qc == 4) {
+                    const int8_t* p0 = q_i8 + static_cast<size_t>(qb + 0) * D;
+                    const int8_t* p1 = q_i8 + static_cast<size_t>(qb + 1) * D;
+                    const int8_t* p2 = q_i8 + static_cast<size_t>(qb + 2) * D;
+                    const int8_t* p3 = q_i8 + static_cast<size_t>(qb + 3) * D;
+                    const float qs0 = q_lut_scale[qb + 0], qs1 = q_lut_scale[qb + 1];
+                    const float qs2 = q_lut_scale[qb + 2], qs3 = q_lut_scale[qb + 3];
+                    const float qc0 = q_const[qb + 0], qc1 = q_const[qb + 1];
+                    const float qc2 = q_const[qb + 2], qc3 = q_const[qb + 3];
+                    const bool b0 = q_bad[qb + 0] != 0u, b1 = q_bad[qb + 1] != 0u;
+                    const bool b2 = q_bad[qb + 2] != 0u, b3 = q_bad[qb + 3] != 0u;
+
+                    if (!(b0 && b1 && b2 && b3)) {
+                        for (int idx = 0; idx < scan_n; ++idx) {
+                            const int n = has_filter ? active_ids[idx] : idx;
+                            const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                            if (idx + 2 < scan_n) {
+                                const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
+                                __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
+                            }
+                            const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
+                            const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
+                            if (std::isnan(sc) || std::isnan(bi)) continue;
+                            if (bi > 0.0f) {
+                                if (!b0 && (heaps[0].size < heaps[0].cap || 0.0f >= heaps[0].thresh)) heaps[0].push(0.0f, n);
+                                if (!b1 && (heaps[1].size < heaps[1].cap || 0.0f >= heaps[1].thresh)) heaps[1].push(0.0f, n);
+                                if (!b2 && (heaps[2].size < heaps[2].cap || 0.0f >= heaps[2].thresh)) heaps[2].push(0.0f, n);
+                                if (!b3 && (heaps[3].size < heaps[3].cap || 0.0f >= heaps[3].thresh)) heaps[3].push(0.0f, n);
+                                continue;
+                            }
+                            int32_t dots[4];
+                            ntq_4b_dot_4q(p0, p1, p2, p3, cp, lut_i8, n_chunks32, dots);
+                            if (!b0) {
+                                const float s0 = qc0 + (static_cast<float>(dots[0]) * qs0) * sc + bi;
+                                if (heaps[0].size < heaps[0].cap || s0 >= heaps[0].thresh) heaps[0].push(s0, n);
+                            }
+                            if (!b1) {
+                                const float s1 = qc1 + (static_cast<float>(dots[1]) * qs1) * sc + bi;
+                                if (heaps[1].size < heaps[1].cap || s1 >= heaps[1].thresh) heaps[1].push(s1, n);
+                            }
+                            if (!b2) {
+                                const float s2 = qc2 + (static_cast<float>(dots[2]) * qs2) * sc + bi;
+                                if (heaps[2].size < heaps[2].cap || s2 >= heaps[2].thresh) heaps[2].push(s2, n);
+                            }
+                            if (!b3) {
+                                const float s3 = qc3 + (static_cast<float>(dots[3]) * qs3) * sc + bi;
+                                if (heaps[3].size < heaps[3].cap || s3 >= heaps[3].thresh) heaps[3].push(s3, n);
+                            }
+                        }
+                    }
+                } else {
+                    for (int u = 0; u < qc; ++u) {
+                        const int qi = qb + u;
+                        if (q_bad[qi]) continue;
+                        const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
+                        const float qs0 = q_lut_scale[qi], qc0 = q_const[qi];
+                        for (int idx = 0; idx < scan_n; ++idx) {
+                            const int n = has_filter ? active_ids[idx] : idx;
+                            const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
+                            const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
+                            if (std::isnan(sc) || std::isnan(bi)) continue;
+                            float s0 = 0.0f;
+                            if (bi <= 0.0f) {
+                                const int32_t dot = ntq_4b_dot_1q(p0, codes_4b + static_cast<size_t>(n) * row_bytes, lut_i8, n_chunks32);
+                                s0 = qc0 + (static_cast<float>(dot) * qs0) * sc + bi;
+                            }
+                            if (heaps[u].size < heaps[u].cap || s0 >= heaps[u].thresh) heaps[u].push(s0, n);
+                        }
+                    }
+                }
+                for (int u = 0; u < qc; ++u) {
+                    heaps[u].finalize(
+                        out_ids + static_cast<size_t>(qb + u) * top_k,
+                        out_scores + static_cast<size_t>(qb + u) * top_k,
+                        top_k
+                    );
+                }
+            }
+        });
+        return;
+    }
+
+    const int n_tasks = std::min(workers, std::max(1, scan_n / 2048));
+    std::vector<OsqScoreId> flat_h(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * top_k);
+    std::vector<int> flat_sz(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int i0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
+        const int i1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
+        for (int qi = 0; qi < Q; ++qi) {
+            if (q_bad[qi]) {
+                flat_sz[static_cast<size_t>(tid) * Q + qi] = 0;
+                continue;
+            }
+            OsqMinTopK h;
+            h.init(flat_h.data() + (static_cast<size_t>(tid) * Q + qi) * top_k, top_k);
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
+            const float qs0 = q_lut_scale[qi], qc0 = q_const[qi];
+            for (int idx = i0; idx < i1; ++idx) {
+                const int n = has_filter ? active_ids[idx] : idx;
+                if (idx + 2 < i1) {
+                    const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
+                    __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
+                }
+                const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
+                const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
+                if (std::isnan(sc) || std::isnan(bi)) continue;
+                float s0 = 0.0f;
+                if (bi <= 0.0f) {
+                    const int32_t dot = ntq_4b_dot_1q(p0, codes_4b + static_cast<size_t>(n) * row_bytes, lut_i8, n_chunks32);
+                    s0 = qc0 + (static_cast<float>(dot) * qs0) * sc + bi;
+                }
+                if (h.size < h.cap || s0 >= h.thresh) h.push(s0, n);
+            }
+            flat_sz[static_cast<size_t>(tid) * Q + qi] = h.size;
+        }
+    });
+
+    std::vector<OsqScoreId> m_buf(static_cast<size_t>(top_k));
+    for (int qi = 0; qi < Q; ++qi) {
+        OsqMinTopK mh;
+        mh.init(m_buf.data(), top_k);
+        for (int t = 0; t < n_tasks; ++t) {
+            const OsqScoreId* src = flat_h.data() + (static_cast<size_t>(t) * Q + qi) * top_k;
+            const int sz = flat_sz[static_cast<size_t>(t) * Q + qi];
+            for (int j = 0; j < sz; ++j) mh.push(src[j].score, src[j].id);
+        }
+        mh.finalize(out_ids + static_cast<size_t>(qi) * top_k, out_scores + static_cast<size_t>(qi) * top_k, top_k);
+    }
+}
+
 }  // extern "C"
 """
 
@@ -1280,6 +1721,12 @@ def _load_osq_native_lib(kernel_mode: str) -> ctypes.CDLL | None:
 
     lib.fast_osq_4b_topk_sdot.argtypes = [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp, ci, vp, vp]
     lib.fast_osq_4b_topk_sdot.restype = None
+
+    lib.fast_ntq_4b_score_dense.argtypes = [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp, ci, vp]
+    lib.fast_ntq_4b_score_dense.restype = None
+
+    lib.fast_ntq_4b_topk_sdot.argtypes = [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp, ci, vp, vp]
+    lib.fast_ntq_4b_topk_sdot.restype = None
     return lib
 
 
@@ -1389,12 +1836,41 @@ def unpack_osq_4b_sdot_codes(codes_4b: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(out.reshape(n, dim), dtype=np.uint8)
 
 
+def _finalize_scale_bias_chunk(
+    x64: np.ndarray,
+    x_sq: np.ndarray,
+    u64: np.ndarray,
+    *,
+    unbiased: bool,
+    full_norm_sq: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute exact per-vector FP16 `(scale, bias)` (`-0.5 * ||d_c||^2`, using full-D norm if PCA-projected)."""
+    u_sq = np.sum(u64 * u64, axis=1)
+    dot_xu = np.sum(x64 * u64, axis=1)
+    s_mmse = np.where(u_sq > 1e-12, dot_xu / np.maximum(u_sq, 1e-12), 0.0)
+    if unbiased:
+        min_dot = np.maximum(1e-6 * np.sqrt(np.maximum(x_sq * u_sq, 0.0)), 1e-12)
+        s_raw = np.where(
+            (x_sq > 1e-12) & (dot_xu > min_dot),
+            np.minimum(x_sq / np.maximum(dot_xu, 1e-12), 65504.0),
+            np.clip(s_mmse, 0.0, 65504.0),
+        )
+    else:
+        s_raw = np.clip(s_mmse, 0.0, 65504.0)
+    norm_sq_for_bias = x_sq if full_norm_sq is None else np.asarray(full_norm_sq, dtype=np.float64)
+    sb = np.empty((x64.shape[0], 2), dtype=np.float16)
+    sb[:, 0] = s_raw.astype(np.float16)
+    sb[:, 1] = np.clip(-0.5 * norm_sq_for_bias, -65504.0, 0.0).astype(np.float16)
+    return sb
+
+
 def _quantize_osq_odd_chunk(
     x_chunk: np.ndarray,
     *,
     bits: int,
     clip_sigma: float,
     unbiased: bool,
+    full_norm_sq: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Quantize `[M, D]` rotated centered float32 rows onto symmetric odd grid `2*q - L`."""
     levels_max = float((1 << bits) - 1)  # 3.0 for 2-bit, 15.0 for 4-bit
@@ -1408,22 +1884,125 @@ def _quantize_osq_odd_chunk(
         levels_max,
     ).astype(np.uint8)
     u64 = 2.0 * q_idx.astype(np.float64) - levels_max
-    u_sq = np.sum(u64 * u64, axis=1)
-    dot_xu = np.sum(x64 * u64, axis=1)
-    s_mmse = np.where(u_sq > 1e-12, dot_xu / np.maximum(u_sq, 1e-12), 0.0)
-    if unbiased:
-        min_dot = np.maximum(1e-6 * np.sqrt(np.maximum(x_sq * u_sq, 0.0)), 1e-12)
-        s_raw = np.where(
-            (x_sq > 1e-12) & (dot_xu > min_dot),
-            np.minimum(x_sq / np.maximum(dot_xu, 1e-12), 65504.0),
-            np.clip(s_mmse, 0.0, 65504.0),
-        )
-    else:
-        s_raw = np.clip(s_mmse, 0.0, 65504.0)
-    sb = np.empty((x_chunk.shape[0], 2), dtype=np.float16)
-    sb[:, 0] = s_raw.astype(np.float16)
-    sb[:, 1] = np.clip(-0.5 * x_sq, -65504.0, 0.0).astype(np.float16)
+    sb = _finalize_scale_bias_chunk(x64, x_sq, u64, unbiased=unbiased, full_norm_sq=full_norm_sq)
     return q_idx, sb
+
+
+def _quantize_ntq_4b_chunk(
+    x_chunk: np.ndarray,
+    *,
+    unbiased: bool,
+    full_norm_sq: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize `[M, D]` rotated centered float32 rows via conditional-normal 16-level Lloyd-Max (`quantMode=1`)."""
+    x64 = x_chunk.astype(np.float64, copy=False)
+    x_sq = np.sum(x64 * x64, axis=1)
+    sig = np.maximum(np.sqrt(x_sq / float(x_chunk.shape[1])).astype(np.float32), np.float32(1e-12))[:, None]
+    q_idx = np.searchsorted(NTQ_4B_EDGES_F32, x_chunk / sig).astype(np.uint8)
+    u64 = NTQ_4B_CENTROIDS_F32[q_idx].astype(np.float64)
+    sb = _finalize_scale_bias_chunk(x64, x_sq, u64, unbiased=unbiased, full_norm_sq=full_norm_sq)
+    return q_idx, sb
+
+
+def _quantize_ecsq_4b_chunk(
+    x_chunk: np.ndarray,
+    *,
+    step_sigma: float = ECSQ_4B_DEFAULT_STEP_SIGMA,
+    deadzone_mult: float = ECSQ_4B_DEFAULT_DEADZONE_MULT,
+    unbiased: bool = True,
+    full_norm_sq: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize `[M, D]` rows with dead-zone entropy-constrained scalar quantizer (`quantMode=2`).
+
+    Produces unsigned 4-bit codes `k = q + 8 in [1..15]` (`k = 8` is the dead-zone `0` mode)
+    reconstructing directly as `u(k) = k - 8 in [-7..+7]` for zero-LUT SDOT scoring.
+    """
+    x64 = x_chunk.astype(np.float64, copy=False)
+    x_sq = np.sum(x64 * x64, axis=1)
+    sig = np.maximum(np.sqrt(x_sq / float(x_chunk.shape[1])).astype(np.float32), np.float32(1e-12))[:, None]
+    delta = sig * np.float32(step_sigma)
+    ax = np.abs(x_chunk)
+    dz = np.float32(0.5 * deadzone_mult) * delta
+    mag = np.where(ax < dz, np.float32(0.0), np.floor((ax - dz) / delta) + np.float32(1.0))
+    mag = np.clip(mag, np.float32(0.0), np.float32(ECSQ_4B_MAX_LEVEL)).astype(np.int16)
+    q_signed = (np.sign(x_chunk).astype(np.int16) * mag).astype(np.int16)
+    q_idx = (q_signed + np.int16(8)).astype(np.uint8)
+    u64 = q_signed.astype(np.float64)
+    sb = _finalize_scale_bias_chunk(x64, x_sq, u64, unbiased=unbiased, full_norm_sq=full_norm_sq)
+    return q_idx, sb
+
+
+def _make_deterministic_ortho(dim: int, seed: int) -> np.ndarray:
+    """Deterministic Haar-orthogonal matrix via QR factorization (for generic `dim % 32 == 0` PCA targets)."""
+    rng = np.random.default_rng(int(seed))
+    a = rng.standard_normal((dim, dim)).astype(np.float64)
+    q, r = np.linalg.qr(a)
+    diag_sign = np.sign(np.diag(r))
+    diag_sign[diag_sign == 0.0] = 1.0
+    return np.ascontiguousarray((q * diag_sign[None, :]).astype(np.float32), dtype=np.float32)
+
+
+def fit_pca_rot_matrix(
+    vectors_unit: np.ndarray,
+    mu_in: np.ndarray,
+    output_dim: int,
+    *,
+    zero_mask: np.ndarray | None = None,
+    pca_rotation: PcaRotationMode = "auto",
+    seed: int = DEFAULT_FWHT_SEED,
+    sample_rows: int = 25000,
+) -> np.ndarray:
+    """Fit fused global orthogonal PCA-Rotation matrix `W_k = V_k H_k` as `float16[inputDim, outputDim]`.
+
+    Eliminates sorted-PCA block-RMS skew at 0 B / 0% runtime cost by folding deterministic signed
+    Paley `H_12`, `Q_3 + snake3`, `fwht128x2`, or QR orthogonal rotation directly into `V_k`.
+    """
+    arr = np.asarray(vectors_unit, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"vectors_unit must be 2D [N, inputDim], got shape {arr.shape}")
+    n_vecs, input_dim = int(arr.shape[0]), int(arr.shape[1])
+    k = validate_v3_dim(output_dim, rot_mode=ROT_MODE_FUSED_PCA_ROT, has_pca=True)
+    if k > input_dim:
+        raise ValueError(f"pca_dim={k} cannot exceed input_dim={input_dim}")
+    if pca_rotation not in ("auto", "paley_h12", "q3_snake3", "fwht128x2", "qr"):
+        raise ValueError(f"Unsupported pca_rotation {pca_rotation!r}")
+
+    zm = _validate_zero_mask(zero_mask, n_vecs)
+    nz_idx = np.arange(n_vecs, dtype=np.int64) if zm is None else np.flatnonzero(~zm)
+    if nz_idx.size == 0:
+        v_k = np.eye(input_dim, k, dtype=np.float32)
+    else:
+        if nz_idx.size > int(sample_rows):
+            pick = np.linspace(0, nz_idx.size - 1, int(sample_rows), dtype=np.int64)
+            nz_idx = nz_idx[pick]
+        samp = np.asarray(arr[nz_idx], dtype=np.float64) - np.asarray(mu_in, dtype=np.float64)[None, :]
+        cov = (samp.T @ samp) / float(max(1, samp.shape[0]))
+        _, eigvecs = np.linalg.eigh(cov)
+        v_k64 = eigvecs[:, ::-1][:, :k].copy()
+        # Canonicalize column signs deterministically across BLAS/LAPACK backends.
+        max_rows = np.argmax(np.abs(v_k64), axis=0)
+        col_signs = np.where(v_k64[max_rows, np.arange(k)] < 0.0, -1.0, 1.0)
+        v_k = np.ascontiguousarray((v_k64 * col_signs[None, :]).astype(np.float32), dtype=np.float32)
+
+    eff_rot = pca_rotation
+    if eff_rot == "auto":
+        if k % 96 == 0 and (k // 12) >= 8 and _is_power_of_two(k // 12):
+            eff_rot = "paley_h12"
+        elif k % 128 == 0:
+            eff_rot = "fwht128x2"
+        else:
+            eff_rot = "qr"
+
+    if eff_rot == "paley_h12":
+        w_k = rotate_paley_h12(v_k, seed=int(seed))
+    elif eff_rot == "q3_snake3":
+        perm = snake3_permutation(k)
+        w_k = rotate_factorized_q3(np.ascontiguousarray(v_k[:, perm]), seed=int(seed))
+    elif eff_rot == "fwht128x2":
+        w_k = fwht128x2(v_k, seed=int(seed))
+    else:
+        w_k = np.ascontiguousarray(v_k @ _make_deterministic_ortho(k, int(seed)), dtype=np.float32)
+    return np.ascontiguousarray(w_k.astype(np.float16), dtype=np.float16)
 
 
 def encode_osq_2b(
@@ -1432,8 +2011,11 @@ def encode_osq_2b(
     clip_sigma: float = OSQ_2B_DEFAULT_CLIP_SIGMA,
     unbiased: bool = True,
     zero_mask: np.ndarray | None = None,
+    rot_mode: int = ROT_MODE_FWHT128X2,
+    has_pca: bool = False,
+    full_norm_sq: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Encode `(N, D)` FWHT-rotated centered vectors into `osq_2b` FastScan blocks + FP16 `(scale, bias)`.
+    """Encode `(N, D)` rotated centered vectors into `osq_2b` FastScan blocks + FP16 `(scale, bias)`.
 
     Returns `(blk_packed [n_blocks, D // 4, 32] uint8, scale_bias_f16 [N, 2] float16)` (`260 B/vec` @ `D=1024`).
     Rows marked True in `zero_mask` receive the `.vpack v3` zero-norm sentinel `(scale=0.0, bias=+1.0)`.
@@ -1441,9 +2023,14 @@ def encode_osq_2b(
     arr = np.asarray(d_centered_rot, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array [N, D], got shape {arr.shape}")
-    n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]))
+    n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]), rot_mode=rot_mode, has_pca=has_pca)
     cs = _validate_clip_sigma(clip_sigma)
     zm = _validate_zero_mask(zero_mask, n_vecs)
+    fn2 = None
+    if full_norm_sq is not None:
+        fn2 = np.asarray(full_norm_sq, dtype=np.float64)
+        if fn2.ndim != 1 or int(fn2.shape[0]) != n_vecs:
+            raise ValueError(f"full_norm_sq must be 1D of length {n_vecs}, got shape {fn2.shape}")
     if n_vecs == 0:
         return np.empty((0, dim // 4, 32), dtype=np.uint8), np.empty((0, 2), dtype=np.float16)
 
@@ -1454,7 +2041,10 @@ def encode_osq_2b(
     chunk_rows = (_OSQ_ENCODE_CHUNK_ROWS // 32) * 32
     for st in range(0, n_vecs, chunk_rows):
         ed = min(st + chunk_rows, n_vecs)
-        q_idx, sb = _quantize_osq_odd_chunk(arr[st:ed], bits=2, clip_sigma=cs, unbiased=unbiased)
+        fn2_sub = fn2[st:ed] if fn2 is not None else None
+        q_idx, sb = _quantize_osq_odd_chunk(
+            arr[st:ed], bits=2, clip_sigma=cs, unbiased=unbiased, full_norm_sq=fn2_sub
+        )
         if zm is not None:
             zm_sub = zm[st:ed]
             if bool(np.any(zm_sub)):
@@ -1474,8 +2064,14 @@ def encode_osq_4b(
     clip_sigma: float = OSQ_4B_DEFAULT_CLIP_SIGMA,
     unbiased: bool = True,
     zero_mask: np.ndarray | None = None,
+    rot_mode: int = ROT_MODE_FWHT128X2,
+    has_pca: bool = False,
+    quant_mode: int = QUANT_MODE_OSQ_UNIFORM,
+    full_norm_sq: np.ndarray | None = None,
+    ecsq_step_sigma: float = ECSQ_4B_DEFAULT_STEP_SIGMA,
+    ecsq_deadzone_mult: float = ECSQ_4B_DEFAULT_DEADZONE_MULT,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Encode `(N, D)` FWHT-rotated centered vectors into `osq_4b` SDOT codes + FP16 `(scale, bias)`.
+    """Encode `(N, D)` rotated centered vectors into wire-aligned 2-nibble `osq_4b` / `ntq_4b` / `ecsq_4b` codes.
 
     Returns `(codes_4b [N, D // 2] uint8, scale_bias_f16 [N, 2] float16)` (`516 B/vec` @ `D=1024`).
     Rows marked True in `zero_mask` receive the `.vpack v3` zero-norm sentinel `(scale=0.0, bias=+1.0)`.
@@ -1483,21 +2079,45 @@ def encode_osq_4b(
     arr = np.asarray(d_centered_rot, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array [N, D], got shape {arr.shape}")
-    n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]))
+    qm = validate_quant_mode(quant_mode)
+    n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]), rot_mode=rot_mode, has_pca=has_pca)
     cs = _validate_clip_sigma(clip_sigma)
     zm = _validate_zero_mask(zero_mask, n_vecs)
+    fn2 = None
+    if full_norm_sq is not None:
+        fn2 = np.asarray(full_norm_sq, dtype=np.float64)
+        if fn2.ndim != 1 or int(fn2.shape[0]) != n_vecs:
+            raise ValueError(f"full_norm_sq must be 1D of length {n_vecs}, got shape {fn2.shape}")
+    if qm == QUANT_MODE_ECSQ_4B:
+        ecsq_step_sigma = _validate_clip_sigma(ecsq_step_sigma)
+        ecsq_deadzone_mult = _validate_clip_sigma(ecsq_deadzone_mult)
     if n_vecs == 0:
         return np.empty((0, dim // 2), dtype=np.uint8), np.empty((0, 2), dtype=np.float16)
 
     codes_out = np.empty((n_vecs, dim // 2), dtype=np.uint8)
     sb_out = np.empty((n_vecs, 2), dtype=np.float16)
+    zero_code = np.uint8(8) if qm == QUANT_MODE_ECSQ_4B else np.uint8(0)
     for st in range(0, n_vecs, _OSQ_ENCODE_CHUNK_ROWS):
         ed = min(st + _OSQ_ENCODE_CHUNK_ROWS, n_vecs)
-        q_idx, sb = _quantize_osq_odd_chunk(arr[st:ed], bits=4, clip_sigma=cs, unbiased=unbiased)
+        fn2_sub = fn2[st:ed] if fn2 is not None else None
+        if qm == QUANT_MODE_OSQ_UNIFORM:
+            q_idx, sb = _quantize_osq_odd_chunk(
+                arr[st:ed], bits=4, clip_sigma=cs, unbiased=unbiased, full_norm_sq=fn2_sub
+            )
+        elif qm == QUANT_MODE_NTQ_4B:
+            q_idx, sb = _quantize_ntq_4b_chunk(arr[st:ed], unbiased=unbiased, full_norm_sq=fn2_sub)
+        else:
+            q_idx, sb = _quantize_ecsq_4b_chunk(
+                arr[st:ed],
+                step_sigma=ecsq_step_sigma,
+                deadzone_mult=ecsq_deadzone_mult,
+                unbiased=unbiased,
+                full_norm_sq=fn2_sub,
+            )
         if zm is not None:
             zm_sub = zm[st:ed]
             if bool(np.any(zm_sub)):
-                q_idx[zm_sub] = np.uint8(0)
+                q_idx[zm_sub] = zero_code
                 sb[zm_sub, 0] = np.float16(0.0)
                 sb[zm_sub, 1] = np.float16(1.0)
         codes_out[st:ed] = pack_osq_4b_sdot_codes(q_idx)
@@ -1799,7 +2419,9 @@ def _score_osq_4b_numpy_ref(
     *,
     allow_bitset: np.ndarray | None,
     quantize_query_i8: bool,
+    quant_mode: int = QUANT_MODE_OSQ_UNIFORM,
 ) -> np.ndarray:
+    qm = validate_quant_mode(quant_mode)
     n_docs = int(codes_4b.shape[0])
     q_bad = (~np.all(np.isfinite(qr), axis=-1)) | np.isnan(qc)
     allowed_mask = _ck._unpack_allow_bitset_mask(allow_bitset, n_docs)
@@ -1811,12 +2433,30 @@ def _score_osq_4b_numpy_ref(
 
     if quantize_query_i8:
         q_i8, q_sc, q_sum, _ = quantize_osq_query_i8(qr, bits=4)
-        # Exact int32 dot product matching NEON vdotq_s32 and portable C++ bit-for-bit!
-        dots_i32 = q_i8.astype(np.int32) @ codes_u8.astype(np.int32).T
-        ip_f32 = dots_i32.astype(np.float32) * (np.float32(2.0) * q_sc[:, None]) - q_sum[:, None]
+        if qm == QUANT_MODE_OSQ_UNIFORM:
+            # Exact int32 dot product matching NEON vdotq_s32 and portable C++ bit-for-bit!
+            dots_i32 = q_i8.astype(np.int32) @ codes_u8.astype(np.int32).T
+            ip_f32 = dots_i32.astype(np.float32) * (np.float32(2.0) * q_sc[:, None]) - q_sum[:, None]
+        elif qm == QUANT_MODE_NTQ_4B:
+            # Exact int32 LUT dot product matching NEON vqtbl1q_s8 + vdotq_s32 bit-for-bit!
+            lut_vals = NTQ_4B_CENTROIDS_I8[codes_u8].astype(np.int32)
+            dots_i32 = q_i8.astype(np.int32) @ lut_vals.T
+            ip_f32 = dots_i32.astype(np.float32) * (q_sc[:, None] * np.float32(NTQ_4B_I8_SCALE))
+        else:
+            # ECSQ-4b (`u = k - 8`): exact int32 dot product matching zero-LUT SDOT bit-for-bit!
+            dots_i32 = q_i8.astype(np.int32) @ codes_u8.astype(np.int32).T
+            q_sum8 = (np.float32(8.0) * np.sum(q_i8.astype(np.int32), axis=-1).astype(np.float32) * q_sc).astype(
+                np.float32
+            )
+            ip_f32 = dots_i32.astype(np.float32) * q_sc[:, None] - q_sum8[:, None]
     else:
         q_safe = np.where(q_bad[:, None], np.float32(0.0), qr)
-        u_f32 = (2.0 * codes_u8.astype(np.float32) - np.float32(15.0)).astype(np.float32)
+        if qm == QUANT_MODE_OSQ_UNIFORM:
+            u_f32 = (2.0 * codes_u8.astype(np.float32) - np.float32(15.0)).astype(np.float32)
+        elif qm == QUANT_MODE_NTQ_4B:
+            u_f32 = NTQ_4B_CENTROIDS_F32[codes_u8]
+        else:
+            u_f32 = (codes_u8.astype(np.float32) - np.float32(8.0)).astype(np.float32)
         ip_f32 = q_safe @ u_f32.T
 
     out = np.ascontiguousarray(qc[:, None] + ip_f32 * scales[None, :] + biases[None, :], dtype=np.float32)
@@ -1839,10 +2479,12 @@ def score_osq_4b_cpu(
     *,
     allow_bitset: np.ndarray | None = None,
     quantize_query_i8: bool = True,
+    quant_mode: int = QUANT_MODE_OSQ_UNIFORM,
     cpu_backend: CpuBackendMode = "auto",
     max_threads: int = 0,
 ) -> np.ndarray:
-    """Score `[Q, N]` (or `[N]` for 1D query) similarities over `osq_4b` packed SDOT codes."""
+    """Score `[Q, N]` (or `[N]` for 1D query) similarities over `osq_4b` / `ntq_4b` / `ecsq_4b` packed codes."""
+    qm = validate_quant_mode(quant_mode)
     cd = np.ascontiguousarray(codes_4b, dtype=np.uint8)
     sb = np.ascontiguousarray(scale_bias_f16, dtype=np.float16)
     if cd.ndim != 2 or int(cd.shape[1]) <= 0 or (int(cd.shape[1]) % 16) != 0:
@@ -1870,28 +2512,56 @@ def score_osq_4b_cpu(
         q_bad = np.ascontiguousarray((q_bad != 0) | np.isnan(qc), dtype=np.uint8)
         sb_u16 = sb.view(np.uint16)
         out = np.empty((q_n, n_docs), dtype=np.float32)
-        lib.fast_osq_4b_score_dense(
-            q_i8.ctypes.data,
-            q_sc.ctypes.data,
-            q_sum.ctypes.data,
-            qc.ctypes.data,
-            q_bad.ctypes.data,
-            cd.ctypes.data,
-            sb_u16.ctypes.data,
-            int(q_n),
-            int(n_docs),
-            int(dim),
-            int(max_threads),
-            bs_ptr,
-            int(bs_words),
-            out.ctypes.data,
-        )
+        if qm == QUANT_MODE_NTQ_4B:
+            q_lut_sc = np.ascontiguousarray(q_sc * np.float32(NTQ_4B_I8_SCALE), dtype=np.float32)
+            lib.fast_ntq_4b_score_dense(
+                q_i8.ctypes.data,
+                q_lut_sc.ctypes.data,
+                qc.ctypes.data,
+                q_bad.ctypes.data,
+                cd.ctypes.data,
+                sb_u16.ctypes.data,
+                NTQ_4B_CENTROIDS_I8.ctypes.data,
+                int(q_n),
+                int(n_docs),
+                int(dim),
+                int(max_threads),
+                bs_ptr,
+                int(bs_words),
+                out.ctypes.data,
+            )
+        else:
+            if qm == QUANT_MODE_ECSQ_4B:
+                # Reuse zero-LUT SDOT kernel (`2.0 * (0.5 * q_sc) == q_sc`, exact exponent shift in IEEE-754).
+                q_sc_eff = np.ascontiguousarray(q_sc * np.float32(0.5), dtype=np.float32)
+                q_sum_eff = np.ascontiguousarray(
+                    np.float32(8.0) * np.sum(q_i8.astype(np.int32), axis=-1).astype(np.float32) * q_sc,
+                    dtype=np.float32,
+                )
+            else:
+                q_sc_eff, q_sum_eff = q_sc, q_sum
+            lib.fast_osq_4b_score_dense(
+                q_i8.ctypes.data,
+                q_sc_eff.ctypes.data,
+                q_sum_eff.ctypes.data,
+                qc.ctypes.data,
+                q_bad.ctypes.data,
+                cd.ctypes.data,
+                sb_u16.ctypes.data,
+                int(q_n),
+                int(n_docs),
+                int(dim),
+                int(max_threads),
+                bs_ptr,
+                int(bs_words),
+                out.ctypes.data,
+            )
         del bs_arr
         return out[0] if was_1d else out
 
     del bs_arr
     out = _score_osq_4b_numpy_ref(
-        qr, qc, cd, sb, allow_bitset=allow_bitset, quantize_query_i8=quantize_query_i8
+        qr, qc, cd, sb, allow_bitset=allow_bitset, quantize_query_i8=quantize_query_i8, quant_mode=qm
     )
     return out[0] if was_1d else out
 
@@ -1905,10 +2575,12 @@ def topk_osq_4b_fast(
     k: int = 10,
     allow_bitset: np.ndarray | None = None,
     quantize_query_i8: bool = True,
+    quant_mode: int = QUANT_MODE_OSQ_UNIFORM,
     cpu_backend: CpuBackendMode = "auto",
     max_threads: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """4-query-tiled ARM NEON `vdotq_s32` SDOT Top-K for `osq_4b` returning `(indices, scores)`."""
+    """4-query-tiled ARM NEON SDOT Top-K for `osq_4b` / `ntq_4b` / `ecsq_4b` returning `(indices, scores)`."""
+    qm = validate_quant_mode(quant_mode)
     if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or int(k) <= 0:
         raise ValueError(f"k must be a positive integer, got {k!r}")
     eff_k = int(k)
@@ -1939,24 +2611,53 @@ def topk_osq_4b_fast(
         sb_u16 = sb.view(np.uint16)
         out_i = np.empty((q_n, eff_k), dtype=np.int32)
         out_s = np.empty((q_n, eff_k), dtype=np.float32)
-        lib.fast_osq_4b_topk_sdot(
-            q_i8.ctypes.data,
-            q_sc.ctypes.data,
-            q_sum.ctypes.data,
-            qc.ctypes.data,
-            q_bad.ctypes.data,
-            cd.ctypes.data,
-            sb_u16.ctypes.data,
-            int(q_n),
-            int(n_docs),
-            int(dim),
-            eff_k,
-            int(max_threads),
-            bs_ptr,
-            int(bs_words),
-            out_i.ctypes.data,
-            out_s.ctypes.data,
-        )
+        if qm == QUANT_MODE_NTQ_4B:
+            q_lut_sc = np.ascontiguousarray(q_sc * np.float32(NTQ_4B_I8_SCALE), dtype=np.float32)
+            lib.fast_ntq_4b_topk_sdot(
+                q_i8.ctypes.data,
+                q_lut_sc.ctypes.data,
+                qc.ctypes.data,
+                q_bad.ctypes.data,
+                cd.ctypes.data,
+                sb_u16.ctypes.data,
+                NTQ_4B_CENTROIDS_I8.ctypes.data,
+                int(q_n),
+                int(n_docs),
+                int(dim),
+                eff_k,
+                int(max_threads),
+                bs_ptr,
+                int(bs_words),
+                out_i.ctypes.data,
+                out_s.ctypes.data,
+            )
+        else:
+            if qm == QUANT_MODE_ECSQ_4B:
+                q_sc_eff = np.ascontiguousarray(q_sc * np.float32(0.5), dtype=np.float32)
+                q_sum_eff = np.ascontiguousarray(
+                    np.float32(8.0) * np.sum(q_i8.astype(np.int32), axis=-1).astype(np.float32) * q_sc,
+                    dtype=np.float32,
+                )
+            else:
+                q_sc_eff, q_sum_eff = q_sc, q_sum
+            lib.fast_osq_4b_topk_sdot(
+                q_i8.ctypes.data,
+                q_sc_eff.ctypes.data,
+                q_sum_eff.ctypes.data,
+                qc.ctypes.data,
+                q_bad.ctypes.data,
+                cd.ctypes.data,
+                sb_u16.ctypes.data,
+                int(q_n),
+                int(n_docs),
+                int(dim),
+                eff_k,
+                int(max_threads),
+                bs_ptr,
+                int(bs_words),
+                out_i.ctypes.data,
+                out_s.ctypes.data,
+            )
         del bs_arr
         return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
@@ -1978,6 +2679,7 @@ def topk_osq_4b_fast(
         np.ascontiguousarray(sb[cand_ids], dtype=np.float16),
         allow_bitset=None,
         quantize_query_i8=quantize_query_i8,
+        quant_mode=qm,
     )
     out_i, out_s = _select_topk_from_scores_np(sub_scores, cand_ids, eff_k)
     return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
@@ -1991,27 +2693,34 @@ def topk_osq_4b_fast(
 def _prepare_osq_queries_cpu(
     queries: np.ndarray,
     mu_f32: np.ndarray,
-    r1_f32: np.ndarray,
-    r2_f32: np.ndarray,
+    r1_f32: np.ndarray | None,
+    r2_f32: np.ndarray | None,
     *,
+    rot_mode: int = ROT_MODE_FWHT128X2,
+    fwht_seed: int = DEFAULT_FWHT_SEED,
+    sgha_signs: np.ndarray | None = None,
+    pca_mean_f32: np.ndarray | None = None,
+    pca_proj_f32: np.ndarray | None = None,
     query_cone_proj: QueryConeProjMode = "auto",
     mu_n2: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, np.ndarray, bool]:
-    """L2-normalize, center (with optional `alpha*(q)` cone projection), FWHT-rotate, and compute sphere constants."""
+    """L2-normalize, center (with optional `alpha*(q)` cone projection), optionally PCA-project, and rotate."""
     mode = validate_query_cone_proj(query_cone_proj)
+    has_pca = pca_mean_f32 is not None and pca_proj_f32 is not None
+    expected_in_dim = int(pca_mean_f32.shape[0]) if has_pca else int(mu_f32.shape[0])
+    out_dim = int(mu_f32.shape[0])
     raw = np.asarray(queries, dtype=np.float32)
     was_1d = raw.ndim == 1
     if was_1d:
         raw = raw[None, :]
     if raw.ndim != 2:
         raise ValueError(f"queries must be 1D [D] or 2D [Q, D], got shape {raw.shape}")
-    if int(raw.shape[1]) != int(mu_f32.shape[0]):
-        raise ValueError(f"query dim {int(raw.shape[1])} != index dim {int(mu_f32.shape[0])}")
+    if int(raw.shape[1]) != expected_in_dim:
+        raise ValueError(f"query dim {int(raw.shape[1])} != index dim {expected_in_dim}")
     if int(raw.shape[0]) == 0:
-        d = int(mu_f32.shape[0])
         return (
-            np.empty((0, d), dtype=np.float32),
-            np.empty((0, d), dtype=np.float32),
+            np.empty((0, expected_in_dim), dtype=np.float32),
+            np.empty((0, out_dim), dtype=np.float32),
             np.empty((0,), dtype=np.float32),
             was_1d,
             np.empty((0,), dtype=np.float32),
@@ -2029,12 +2738,13 @@ def _prepare_osq_queries_cpu(
     else:
         q_norm = q_norm_safe
 
+    center_mu = pca_mean_f32 if has_pca else mu_f32
+    assert center_mu is not None
     q_scaled, q_const_ovr, a_safe, active, any_active = compute_query_cone_proj_cpu(
-        q_norm, mu_f32, query_cone_proj=mode, mu_n2=mu_n2
+        q_norm, center_mu, query_cone_proj=mode, mu_n2=mu_n2
     )
     if not any_active:
-        q_c = q_norm_safe - mu_f32[None, :]
-        q_rot = fwht128x2(q_c, r1_f32, r2_f32)
+        q_c = q_norm_safe - center_mu[None, :]
         q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32)
         q_raw_sq = (q_norm_safe * q_norm_safe).sum(axis=-1, dtype=np.float32)
         offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
@@ -2042,8 +2752,7 @@ def _prepare_osq_queries_cpu(
     else:
         assert q_const_ovr is not None
         q_in = np.where(q_bad[:, None], np.float32(0.0), q_scaled) if has_bad else q_scaled
-        q_c = q_in - mu_f32[None, :]
-        q_rot = fwht128x2(q_c, r1_f32, r2_f32)
+        q_c = q_in - center_mu[None, :]
         if bool(active.all()):
             q_const = q_const_ovr
         else:
@@ -2053,6 +2762,20 @@ def _prepare_osq_queries_cpu(
             q_const_stock = (offset - np.float32(0.5) * q_sq).astype(np.float32)
             q_const = np.where(active, q_const_ovr, q_const_stock).astype(np.float32)
 
+    if has_pca:
+        assert pca_proj_f32 is not None
+        q_proj = np.ascontiguousarray(q_c @ pca_proj_f32, dtype=np.float32)
+        if rot_mode == ROT_MODE_FUSED_PCA_ROT:
+            q_rot = q_proj
+        else:
+            q_rot = rotate_v3_vectors(
+                q_proj, rot_mode=rot_mode, seed=fwht_seed, r1=r1_f32, r2=r2_f32, signs=sgha_signs
+            )
+    else:
+        q_rot = rotate_v3_vectors(
+            q_c, rot_mode=rot_mode, seed=fwht_seed, r1=r1_f32, r2=r2_f32, signs=sgha_signs
+        )
+
     if has_bad:
         q_rot[q_bad, :] = np.float32(np.nan)
         q_const[q_bad] = np.float32(np.nan)
@@ -2061,11 +2784,11 @@ def _prepare_osq_queries_cpu(
 
 @dataclass
 class OsqIndex:
-    """Pure-CPU FWHT Odd-Scalar-Quantization dense vector index (`osq_2b` & `osq_4b`).
+    """Pure-CPU Odd-Scalar-Quantization dense vector index (`osq_2b` & `osq_4b`).
 
-    `osq_2b` (`260 B/vec` @ `D=1024`) pairs 4-query-tiled `vqtbl1q_u8` FastScan with optional
-    FP16 reranking (`R=32 -> 99.85%` R@10). `osq_4b` (`516 B/vec` @ `D=1024`) pairs 4-query-tiled
-    `vdotq_s32` SDOT for zero-rerank `R=0` (`95.55%` R@10) or `R=16` (`99.97%` R@10) search.
+    Supports canonical `.vpack v3` rotations (`rotMode in {0, 1, 2, 4}`), optional fused global
+    `PCA-Rot` (`pca_mean_f32` + `pca_proj_f16` with exact full-D bias), and 4-bit quantizers
+    (`quantMode`: `0=osq_uniform`, `1=ntq_4b`, `2=ecsq_4b`).
     """
 
     codec: OsqCodec
@@ -2080,18 +2803,96 @@ class OsqIndex:
     rerank_fp16: np.ndarray | None = None
     cpu_backend: CpuBackendMode = "auto"
     max_threads: int = 0
+    rot_mode: int = ROT_MODE_FWHT128X2
+    quant_mode: int = QUANT_MODE_OSQ_UNIFORM
+    pca_mean_f32: np.ndarray | None = None
+    pca_proj_f16: np.ndarray | None = None
+    vector_space: str | None = None
+    _stored_depth: int | None = field(default=None, init=False, repr=False)
+    _r1_f32: np.ndarray | None = field(default=None, init=False, repr=False)
+    _r2_f32: np.ndarray | None = field(default=None, init=False, repr=False)
+    _sgha_signs: np.ndarray | None = field(default=None, init=False, repr=False)
+    _pca_proj_f32: np.ndarray | None = field(default=None, init=False, repr=False)
+    _mu_n2_key: tuple[int, int, int] | None = field(default=None, init=False, repr=False)
+    _mu_n2_f64: float = field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.codec not in VALID_OSQ_CODECS:
             raise ValueError(f"Unsupported OSQ codec {self.codec!r}; expected one of {sorted(VALID_OSQ_CODECS)}")
-        self.dim = validate_v3_dim(self.dim)
+        self.rot_mode = validate_rot_mode(self.rot_mode)
+        self.quant_mode = validate_quant_mode(self.quant_mode)
+        if self.codec == "osq_2b" and self.quant_mode != QUANT_MODE_OSQ_UNIFORM:
+            raise ValueError(f"osq_2b only supports quant_mode=0 (osq_uniform), got {self.quant_mode}")
+        if (self.pca_mean_f32 is None) != (self.pca_proj_f16 is None):
+            raise ValueError("pca_mean_f32 and pca_proj_f16 must both be set or both be None")
+        has_pca = self.pca_proj_f16 is not None
+        if self.rot_mode == ROT_MODE_FUSED_PCA_ROT and not has_pca:
+            raise ValueError("rot_mode=4 (fused_pca_rot) requires pca_mean_f32 and pca_proj_f16")
+        self.dim = validate_v3_dim(self.dim, rot_mode=self.rot_mode, has_pca=has_pca)
         self.clip_sigma = _validate_clip_sigma(self.clip_sigma)
-        self._r1_f32, self._r2_f32 = _cached_fwht_signs(self.dim, int(self.fwht_seed))
-        self._mu_n2_key: tuple[int, int, int] | None = None
-        self._mu_n2_f64: float = 0.0
+        self.fwht_seed = int(self.fwht_seed)
+        if has_pca:
+            assert self.pca_mean_f32 is not None and self.pca_proj_f16 is not None
+            if self.pca_mean_f32.ndim != 1:
+                raise ValueError(f"pca_mean_f32 must be 1D [inputDim], got shape {self.pca_mean_f32.shape}")
+            in_d = int(self.pca_mean_f32.shape[0])
+            if self.pca_proj_f16.ndim != 2 or self.pca_proj_f16.shape != (in_d, self.dim):
+                raise ValueError(
+                    f"pca_proj_f16 must have shape ({in_d}, {self.dim}), got {self.pca_proj_f16.shape}"
+                )
+            self._pca_proj_f32 = np.ascontiguousarray(self.pca_proj_f16.astype(np.float32), dtype=np.float32)
+        if self.vector_space is not None:
+            self.vector_space = validate_vector_space(self.vector_space, dim=self.input_dim)
+        if self.rot_mode == ROT_MODE_FWHT128X2:
+            if self.dim % 128 != 0:
+                raise ValueError(f"rot_mode=0 (fwht128x2) requires dim % 128 == 0, got {self.dim}")
+            self._r1_f32, self._r2_f32 = _cached_fwht_signs(self.dim, self.fwht_seed)
+        elif self.rot_mode in (ROT_MODE_Q3_FWHT, ROT_MODE_H12_PALEY_FWHT):
+            self._sgha_signs = _cached_sgha_signs(self.dim, self.fwht_seed)
+
+    @property
+    def has_pca(self) -> bool:
+        return self.pca_proj_f16 is not None
+
+    @property
+    def input_dim(self) -> int:
+        if self.pca_mean_f32 is not None:
+            return int(self.pca_mean_f32.shape[0])
+        return self.dim
+
+    @property
+    def num_docs(self) -> int:
+        return self.num_vectors
+
+    @property
+    def is_multi_vector(self) -> bool:
+        return False
+
+    @property
+    def osq_code_layout(self) -> Literal["fastscan_32", "nibble_packed"]:
+        return "fastscan_32" if self.codec == "osq_2b" else "nibble_packed"
+
+    @property
+    def default_rerank_top_r(self) -> int:
+        if self._stored_depth is not None:
+            return self._stored_depth
+        if self.rerank_fp16 is None:
+            return 10
+        return 32 if self.codec == "osq_2b" else 16
+
+    def release_views(self) -> None:
+        """Release all mmap-backed array views so parent `VPackV3MmapHandle.close()` unmaps cleanly."""
+        self.mu_f32 = None  # type: ignore[assignment]
+        self.codes_packed = None  # type: ignore[assignment]
+        self.scale_bias_f16 = None  # type: ignore[assignment]
+        self.rerank_fp16 = None
+        self.pca_mean_f32 = None
+        self.pca_proj_f16 = None
+        self._pca_proj_f32 = None
+        self._mu_n2_key = None
 
     def _mu_n2(self) -> float:
-        mu = self.mu_f32
+        mu = self.pca_mean_f32 if self.pca_mean_f32 is not None else self.mu_f32
         key = (id(mu), int(mu.ctypes.data), int(mu.size))
         if self._mu_n2_key != key:
             self._mu_n2_f64 = float(np.dot(mu.astype(np.float64), mu.astype(np.float64)))
@@ -2106,8 +2907,12 @@ class OsqIndex:
 
     @property
     def total_nbytes(self) -> int:
-        """Total in-RAM byte footprint of codes, metadata, mean, and optional FP16 rerank store."""
+        """Total in-RAM byte footprint of codes, metadata, mean, optional PCA tables, and optional FP16 rerank store."""
         total = int(self.mu_f32.nbytes + self.codes_packed.nbytes + self.scale_bias_f16.nbytes)
+        if self.pca_mean_f32 is not None:
+            total += int(self.pca_mean_f32.nbytes)
+        if self.pca_proj_f16 is not None:
+            total += int(self.pca_proj_f16.nbytes)
         if self.rerank_fp16 is not None:
             total += int(self.rerank_fp16.nbytes)
         return total
@@ -2124,14 +2929,39 @@ class OsqIndex:
         include_rerank_fp16: bool | None = None,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        rot_mode: int | None = None,
+        quant_mode: int = QUANT_MODE_OSQ_UNIFORM,
+        pca_dim: int | None = None,
+        pca_rotation: PcaRotationMode = "auto",
+        pca_sample_rows: int = 25000,
+        ecsq_step_sigma: float = ECSQ_4B_DEFAULT_STEP_SIGMA,
+        ecsq_deadzone_mult: float = ECSQ_4B_DEFAULT_DEADZONE_MULT,
+        vector_space: str | None = None,
     ) -> OsqIndex:
-        """Build a pure-CPU `OsqIndex` from `[N, D]` float vectors (`D > 0` divisible by 128)."""
+        """Build a pure-CPU `OsqIndex` from `[N, D]` float vectors (with optional PCA-Rot, Q3/H12, NTQ/ECSQ)."""
         if codec not in VALID_OSQ_CODECS:
             raise ValueError(f"Unsupported OSQ codec {codec!r}; expected one of {sorted(VALID_OSQ_CODECS)}")
+        qm = validate_quant_mode(quant_mode)
+        if codec == "osq_2b" and qm != QUANT_MODE_OSQ_UNIFORM:
+            raise ValueError(f"osq_2b only supports quant_mode=0 (osq_uniform), got {qm}")
         arr = np.asarray(vectors, dtype=np.float32)
         if arr.ndim != 2:
             raise ValueError(f"vectors must be 2D [N, D], got shape {arr.shape}")
-        n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]))
+        n_vecs, in_dim = int(arr.shape[0]), int(arr.shape[1])
+        has_pca = pca_dim is not None
+        eff_rot_mode = validate_rot_mode(
+            (ROT_MODE_FUSED_PCA_ROT if has_pca else ROT_MODE_FWHT128X2) if rot_mode is None else rot_mode
+        )
+        if eff_rot_mode == ROT_MODE_FUSED_PCA_ROT and not has_pca:
+            raise ValueError("rot_mode=4 (fused_pca_rot) requires pca_dim to be specified")
+        if has_pca:
+            dim = validate_v3_dim(int(pca_dim), rot_mode=eff_rot_mode, has_pca=True)
+            if dim > in_dim:
+                raise ValueError(f"pca_dim={dim} cannot exceed input_dim={in_dim}")
+        else:
+            dim = validate_v3_dim(in_dim, rot_mode=eff_rot_mode, has_pca=False)
+
+        eff_vs = validate_vector_space(vector_space, dim=in_dim) if vector_space is not None else None
         eff_clip = (
             OSQ_2B_DEFAULT_CLIP_SIGMA if codec == "osq_2b" else OSQ_4B_DEFAULT_CLIP_SIGMA
         ) if clip_sigma is None else _validate_clip_sigma(clip_sigma)
@@ -2139,13 +2969,25 @@ class OsqIndex:
 
         if n_vecs == 0:
             mu_f32 = np.zeros((dim,), dtype=np.float32)
+            pca_mean_f32 = np.zeros((in_dim,), dtype=np.float32) if has_pca else None
+            pca_proj_f16 = (
+                fit_pca_rot_matrix(
+                    np.empty((0, in_dim), dtype=np.float32),
+                    np.zeros((in_dim,), dtype=np.float32),
+                    dim,
+                    pca_rotation=pca_rotation,
+                    seed=int(fwht_seed),
+                )
+                if has_pca
+                else None
+            )
             codes_packed = (
                 np.empty((0, dim // 4, 32), dtype=np.uint8)
                 if codec == "osq_2b"
                 else np.empty((0, dim // 2), dtype=np.uint8)
             )
             sb_f16 = np.empty((0, 2), dtype=np.float16)
-            rr = np.empty((0, dim), dtype=np.float16) if eff_rerank else None
+            rr = np.empty((0, in_dim), dtype=np.float16) if eff_rerank else None
             return cls(
                 codec=codec,
                 dim=dim,
@@ -2159,6 +3001,11 @@ class OsqIndex:
                 rerank_fp16=rr,
                 cpu_backend=cpu_backend,
                 max_threads=int(max_threads),
+                rot_mode=eff_rot_mode,
+                quant_mode=qm,
+                pca_mean_f32=pca_mean_f32,
+                pca_proj_f16=pca_proj_f16,
+                vector_space=eff_vs,
             )
 
         normed = l2_normalize_f32(arr)
@@ -2168,18 +3015,48 @@ class OsqIndex:
             normed[zero_mask] = np.float32(0.0)
 
         if not has_zero:
-            mu_f32 = np.ascontiguousarray(
+            in_mean = np.ascontiguousarray(
                 np.mean(normed, axis=0, dtype=np.float64).astype(np.float32), dtype=np.float32
             )
         elif bool(np.any(~zero_mask)):
-            mu_f32 = np.ascontiguousarray(
+            in_mean = np.ascontiguousarray(
                 np.mean(normed[~zero_mask], axis=0, dtype=np.float64).astype(np.float32),
                 dtype=np.float32,
             )
         else:
-            mu_f32 = np.zeros((dim,), dtype=np.float32)
+            in_mean = np.zeros((in_dim,), dtype=np.float32)
 
-        r1, r2 = _cached_fwht_signs(dim, int(fwht_seed))
+        pca_mean_f32: np.ndarray | None = None
+        pca_proj_f16: np.ndarray | None = None
+        w_eff_f32: np.ndarray | None = None
+        if has_pca:
+            pca_mean_f32 = in_mean
+            pca_proj_f16 = fit_pca_rot_matrix(
+                normed,
+                pca_mean_f32,
+                dim,
+                zero_mask=zero_mask if has_zero else None,
+                pca_rotation=pca_rotation,
+                seed=int(fwht_seed),
+                sample_rows=pca_sample_rows,
+            )
+            # Use exact FP16-quantized projection matrix during build for bit-exact train/serve parity!
+            w_eff_f32 = np.ascontiguousarray(pca_proj_f16.astype(np.float32), dtype=np.float32)
+            mu_f32 = np.zeros((dim,), dtype=np.float32)
+        else:
+            mu_f32 = in_mean
+
+        r1, r2 = (
+            _cached_fwht_signs(dim, int(fwht_seed))
+            if eff_rot_mode == ROT_MODE_FWHT128X2
+            else (None, None)
+        )
+        sgha_s = (
+            _cached_sgha_signs(dim, int(fwht_seed))
+            if eff_rot_mode in (ROT_MODE_Q3_FWHT, ROT_MODE_H12_PALEY_FWHT)
+            else None
+        )
+
         chunk_rows = (_OSQ_ENCODE_CHUNK_ROWS // 32) * 32
         sb_f16 = np.empty((n_vecs, 2), dtype=np.float16)
         if codec == "osq_2b":
@@ -2190,16 +3067,52 @@ class OsqIndex:
 
         for st in range(0, n_vecs, chunk_rows):
             ed = min(st + chunk_rows, n_vecs)
-            d_rot = fwht128x2(normed[st:ed] - mu_f32[None, :], r1, r2)
             zm_sub = zero_mask[st:ed] if has_zero else None
+            if has_pca:
+                assert pca_mean_f32 is not None and w_eff_f32 is not None
+                d_c_full = normed[st:ed] - pca_mean_f32[None, :]
+                full_n2 = np.sum(d_c_full.astype(np.float64) ** 2, axis=1)
+                d_proj = np.ascontiguousarray(d_c_full @ w_eff_f32, dtype=np.float32)
+                if eff_rot_mode == ROT_MODE_FUSED_PCA_ROT:
+                    d_rot = d_proj
+                else:
+                    d_rot = rotate_v3_vectors(
+                        d_proj, rot_mode=eff_rot_mode, seed=int(fwht_seed), r1=r1, r2=r2, signs=sgha_s
+                    )
+            else:
+                full_n2 = None
+                d_rot = rotate_v3_vectors(
+                    normed[st:ed] - mu_f32[None, :],
+                    rot_mode=eff_rot_mode,
+                    seed=int(fwht_seed),
+                    r1=r1,
+                    r2=r2,
+                    signs=sgha_s,
+                )
+
             if codec == "osq_2b":
                 blk_c, sb_c = encode_osq_2b(
-                    d_rot, clip_sigma=eff_clip, unbiased=bool(unbiased), zero_mask=zm_sub
+                    d_rot,
+                    clip_sigma=eff_clip,
+                    unbiased=bool(unbiased),
+                    zero_mask=zm_sub,
+                    rot_mode=eff_rot_mode,
+                    has_pca=has_pca,
+                    full_norm_sq=full_n2,
                 )
                 codes_packed[st // 32 : (ed + 31) // 32] = blk_c
             else:
                 cd_c, sb_c = encode_osq_4b(
-                    d_rot, clip_sigma=eff_clip, unbiased=bool(unbiased), zero_mask=zm_sub
+                    d_rot,
+                    clip_sigma=eff_clip,
+                    unbiased=bool(unbiased),
+                    zero_mask=zm_sub,
+                    rot_mode=eff_rot_mode,
+                    has_pca=has_pca,
+                    quant_mode=qm,
+                    full_norm_sq=full_n2,
+                    ecsq_step_sigma=ecsq_step_sigma,
+                    ecsq_deadzone_mult=ecsq_deadzone_mult,
                 )
                 codes_packed[st:ed] = cd_c
             sb_f16[st:ed] = sb_c
@@ -2218,6 +3131,11 @@ class OsqIndex:
             rerank_fp16=rr,
             cpu_backend=cpu_backend,
             max_threads=int(max_threads),
+            rot_mode=eff_rot_mode,
+            quant_mode=qm,
+            pca_mean_f32=pca_mean_f32,
+            pca_proj_f16=pca_proj_f16,
+            vector_space=eff_vs,
         )
 
     def _resolve_filter_bitset(
@@ -2244,11 +3162,24 @@ class OsqIndex:
         cpu_backend: CpuBackendMode | None = None,
         max_threads: int | None = None,
         query_cone_proj: QueryConeProjMode = "auto",
+        use_metal: bool | Literal["auto"] | None = False,
     ) -> np.ndarray:
         """Compute full `[Q, N]` (or `[N]`) Stage-1 OSQ scores for `queries`."""
+        if use_metal is True:
+            raise ValueError("OsqIndex is pure-CPU; pass use_metal=False or 'auto'")
         mode = validate_query_cone_proj(query_cone_proj)
         _, q_rot, q_const, was_1d, a_safe, any_active = _prepare_osq_queries_cpu(
-            queries, self.mu_f32, self._r1_f32, self._r2_f32, query_cone_proj=mode, mu_n2=self._mu_n2()
+            queries,
+            self.mu_f32,
+            self._r1_f32,
+            self._r2_f32,
+            rot_mode=self.rot_mode,
+            fwht_seed=self.fwht_seed,
+            sgha_signs=self._sgha_signs,
+            pca_mean_f32=self.pca_mean_f32,
+            pca_proj_f32=self._pca_proj_f32,
+            query_cone_proj=mode,
+            mu_n2=self._mu_n2(),
         )
         bs = self._resolve_filter_bitset(allow_ids, allow_mask, allow_bitset)
         backend = self.cpu_backend if cpu_backend is None else cpu_backend
@@ -2272,11 +3203,14 @@ class OsqIndex:
                 self.scale_bias_f16,
                 allow_bitset=bs,
                 quantize_query_i8=quantize_query_i8,
+                quant_mode=self.quant_mode,
                 cpu_backend=backend,
                 max_threads=threads,
             )
         sc = apply_query_cone_scale_cpu(sc, a_safe, any_active)
         return sc[0] if was_1d else sc
+
+    score_dense = score_all
 
     def search_dense(
         self,
@@ -2293,8 +3227,11 @@ class OsqIndex:
         cpu_backend: CpuBackendMode | None = None,
         max_threads: int | None = None,
         query_cone_proj: QueryConeProjMode = "auto",
+        use_metal: bool | Literal["auto"] | None = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search dense OSQ index returning `(indices, scores)` sorted by descending score then ascending ID."""
+        if use_metal is True:
+            raise ValueError("OsqIndex is pure-CPU; pass use_metal=False or 'auto'")
         mode = validate_query_cone_proj(query_cone_proj)
         if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or int(k) <= 0:
             raise ValueError(f"k must be a positive integer, got {k!r}")
@@ -2308,7 +3245,17 @@ class OsqIndex:
                 raise ValueError(f"rerank_top_r must be a non-negative integer or None, got {rerank_top_r!r}")
 
         q_norm, q_rot, q_const, was_1d, a_safe, any_active = _prepare_osq_queries_cpu(
-            queries, self.mu_f32, self._r1_f32, self._r2_f32, query_cone_proj=mode, mu_n2=self._mu_n2()
+            queries,
+            self.mu_f32,
+            self._r1_f32,
+            self._r2_f32,
+            rot_mode=self.rot_mode,
+            fwht_seed=self.fwht_seed,
+            sgha_signs=self._sgha_signs,
+            pca_mean_f32=self.pca_mean_f32,
+            pca_proj_f32=self._pca_proj_f32,
+            query_cone_proj=mode,
+            mu_n2=self._mu_n2(),
         )
         bs = self._resolve_filter_bitset(allow_ids, allow_mask, allow_bitset)
         backend = self.cpu_backend if cpu_backend is None else cpu_backend
@@ -2350,6 +3297,7 @@ class OsqIndex:
                 k=stage1_k,
                 allow_bitset=bs,
                 quantize_query_i8=quantize_query_i8,
+                quant_mode=self.quant_mode,
                 cpu_backend=backend,
                 max_threads=threads,
             )
@@ -2373,15 +3321,24 @@ class OsqIndex:
 
 
 __all__ = [
+    "ECSQ_4B_DEFAULT_DEADZONE_MULT",
+    "ECSQ_4B_DEFAULT_STEP_SIGMA",
+    "ECSQ_4B_MAX_LEVEL",
+    "NTQ_4B_CENTROIDS_F32",
+    "NTQ_4B_CENTROIDS_I8",
+    "NTQ_4B_EDGES_F32",
+    "NTQ_4B_I8_SCALE",
     "OSQ_2B_DEFAULT_CLIP_SIGMA",
     "OSQ_4B_DEFAULT_CLIP_SIGMA",
     "OsqCodec",
     "OsqIndex",
+    "PcaRotationMode",
     "QueryConeProjMode",
     "VALID_OSQ_CODECS",
     "VALID_QUERY_CONE_PROJ_MODES",
     "encode_osq_2b",
     "encode_osq_4b",
+    "fit_pca_rot_matrix",
     "pack_osq_2b_fastscan_blocks",
     "pack_osq_4b_sdot_codes",
     "quantize_osq_query_i8",

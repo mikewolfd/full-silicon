@@ -1,0 +1,25 @@
+[package]
+name = "vpack-core"
+description = "Zero-copy .vpack v3 and ivf_mmap_v1 container core, bit-exact NumPy PCG64 FWHT/Paley-H12/Q3 rotations, and deterministic Top-K."
+readme = "README.md"
+publish = false
+keywords = ["vector-search", "vpack", "fwht", "hadamard", "wasm"]
+categories = ["algorithms", "encoding", "no-std"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["std", "query-enc"]
+std = []
+test-util = []
+wasm-simd = []
+query-enc = []
+starse = []
+
+[dependencies]
+bytemuck.workspace = true
+
+[lints]
+workspace = true

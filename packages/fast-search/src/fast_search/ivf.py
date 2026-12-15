@@ -73,11 +73,65 @@ _IVF_MAXSIM_MAGIC: bytes = b"FSIVFMS1"
 _IVF_SCHEMA_VERSION: str = "1"
 _IVF_ALIGN: int = 64
 _PAD_BIAS_F16: np.float16 = np.float16(-65504.0)
+_DELTA_RAD_CLIP: float = 3.5
+_ZERO_NORM_SENTINEL_RADIAL_F16: np.float16 = np.float16(4.0)
+_AUTO_NPROBE_COEFF: float = 1.3
 _DIRECT_FP16_CROSSOVER_CAP: int = 2048
 _BYTE_POPCNT_LUT: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.int32)
 
 _IVF_POOL_LOCK = threading.Lock()
 _IVF_POOL: ThreadPoolExecutor | None = None
+
+
+def compute_auto_nprobe(
+    nlist: int,
+    top_k: int,
+    *,
+    coeff: float = _AUTO_NPROBE_COEFF,
+    max_nprobe: int | None = None,
+) -> int:
+    """Compute SereneDB-style auto-nprobe `ceil(coeff * log10(max(k, 10)) * sqrt(nlist))` clamped `[1, nlist]`."""
+    nl = int(nlist)
+    if nl <= 0:
+        return 0
+    k_eff = max(int(top_k), 10)
+    raw = math.ceil(float(coeff) * math.log10(float(k_eff)) * math.sqrt(float(nl)))
+    val = max(1, min(nl, int(raw)))
+    if max_nprobe is not None:
+        val = min(val, max(1, int(max_nprobe)))
+    return val
+
+
+def _compute_list_delta_rad_f16(
+    x_norm_c: np.ndarray,
+    codes_u32_c: np.ndarray,
+    scales_f16_c: np.ndarray,
+    c_unit_c: np.ndarray,
+    c_unit_rot_c: np.ndarray,
+    mu_c_norm: float,
+    codebook_f32: np.ndarray,
+    *,
+    clip_abs: float = _DELTA_RAD_CLIP,
+) -> np.ndarray:
+    """Compute clipped zero-byte radial error `delta_rad = c_hat @ (r_i - r_hat_i)` in FP16 via build-time LUT."""
+    sz = int(x_norm_c.shape[0])
+    if sz <= 0:
+        return np.empty((0,), dtype=np.float16)
+    dim = int(x_norm_c.shape[1])
+    g_cnt = dim // 4
+    n_bytes = dim // 8
+    codes_u8 = np.ascontiguousarray(codes_u32_c, dtype=np.uint32).view(np.uint8).reshape(sz, n_bytes)
+    nibs = np.empty((sz, 2 * n_bytes), dtype=np.uint8)
+    nibs[:, 0::2] = codes_u8 & np.uint8(0x0F)
+    nibs[:, 1::2] = codes_u8 >> np.uint8(4)
+    c_lut = np.einsum("gd,cd->gc", c_unit_rot_c.reshape(g_cnt, 4), codebook_f32, optimize=True).astype(
+        np.float32, copy=False
+    )
+    g_idx = np.arange(g_cnt, dtype=np.int32)[None, :]
+    dot_dc = c_lut[g_idx, nibs].sum(axis=1, dtype=np.float64).astype(np.float32)
+    rad_true = (x_norm_c @ c_unit_c) - np.float32(mu_c_norm)
+    rad_hat = scales_f16_c.astype(np.float32) * dot_dc
+    return np.clip(rad_true - rad_hat, -float(clip_abs), float(clip_abs)).astype(np.float16)
 
 
 def _resolve_ivf_outer_workers(eff_thr_cfg: int, q_n: int) -> int:
@@ -390,6 +444,136 @@ def _exact_topk_custom_ids(
     return c_sc[order], c_id[order]
 
 
+def _adaptive_rerank_custom_ids_batch(
+    q_f16: np.ndarray,
+    cand_vidx: np.ndarray,
+    cand_est: np.ndarray,
+    rerank_fp16: np.ndarray,
+    sigma_u8: np.ndarray,
+    sigma_scale: float,
+    q_err_norm: np.ndarray,
+    doc_ids_i64: np.ndarray,
+    *,
+    top_k: int,
+    z: float,
+    cpu_backend: CpuBackendMode,
+    max_threads: int,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Adaptive `fs-gwr8` Stage-2 rerank with exact `(-score, +custom_doc_id)` tie-breaking."""
+    m_rows = int(q_f16.shape[0])
+    r_max = int(cand_vidx.shape[1]) if cand_vidx.ndim == 2 else 0
+    out_sc = np.full((m_rows, top_k), -1e30, dtype=np.float32)
+    out_id = np.full((m_rows, top_k), -1, dtype=np.int64)
+    evals = np.zeros((m_rows,), dtype=np.int32)
+    r_stop = np.zeros((m_rows,), dtype=np.int32)
+    z_scale = float(z) * float(sigma_scale)
+
+    for li in range(m_rows):
+        vm = cand_vidx[li] >= 0
+        if not bool(np.any(vm)):
+            continue
+        v = cand_vidx[li, vm].astype(np.int32, copy=False)
+        est = cand_est[li, vm].astype(np.float32, copy=False)
+        dids = doc_ids_i64[v]
+        m_c = int(v.size)
+
+        # Deterministic stage-1 order: descending est, ascending custom doc_id
+        s1_ord = np.lexsort((dids, -est))
+        v = v[s1_ord]
+        est = est[s1_ord]
+        dids = dids[s1_ord]
+
+        if m_c <= top_k:
+            sc_all = rerank_dense_fp16_candidates_fast(
+                q_f16[li], rerank_fp16, v, k=None, cpu_backend=cpu_backend, max_threads=max_threads
+            )
+            top_sc, top_ids = _exact_topk_custom_ids(sc_all, dids, top_k)
+            take = int(top_ids.size)
+            if take > 0:
+                out_sc[li, :take] = top_sc
+                out_id[li, :take] = top_ids
+            evals[li] = m_c
+            r_stop[li] = m_c
+            continue
+
+        ub = (
+            np.full_like(est, np.float32(np.inf))
+            if (math.isinf(z) or math.isinf(z_scale))
+            else (est + np.float32(z_scale * float(q_err_norm[li])) * sigma_u8[v].astype(np.float32))
+        )
+        suf_ub = np.maximum.accumulate(ub[::-1])[::-1]
+
+        init_n = min(m_c, max(top_k, 16))
+        sc_init = rerank_dense_fp16_candidates_fast(
+            q_f16[li], rerank_fp16, v[:init_n], k=None, cpu_backend=cpu_backend, max_threads=max_threads
+        )
+        ev_sc_parts: list[np.ndarray] = [sc_init]
+        ev_id_parts: list[np.ndarray] = [dids[:init_n]]
+        ev_est_parts: list[np.ndarray] = [est[:init_n]]
+        n_eval = init_n
+        stop_pos = init_n
+
+        all_ev_sc = sc_init
+        all_ev_est = est[:init_n]
+        fin_sc = all_ev_sc[~np.isnan(all_ev_sc)]
+        kth_score = (
+            float(np.partition(fin_sc, int(fin_sc.size) - top_k)[int(fin_sc.size) - top_k])
+            if int(fin_sc.size) >= top_k
+            else -1e30
+        )
+        tie_mask = all_ev_sc == np.float32(kth_score)
+        kth_tie_est = float(np.min(all_ev_est[tie_mask])) if bool(np.any(tie_mask)) else -1e30
+
+        pos = init_n
+        step = 16
+        while pos < m_c:
+            # Strict `<` guarantees any doc that can tie or beat kth_score (or match the kth stage-1 est) is scored.
+            if float(suf_ub[pos]) < kth_score and float(est[pos]) < kth_tie_est:
+                stop_pos = pos
+                break
+            end = min(m_c, pos + step)
+            w_need = (ub[pos:end] >= np.float32(kth_score)) | (est[pos:end] >= np.float32(kth_tie_est))
+            if bool(np.any(w_need)):
+                w_idx = np.flatnonzero(w_need) + pos
+                sc_w = rerank_dense_fp16_candidates_fast(
+                    q_f16[li], rerank_fp16, v[w_idx], k=None, cpu_backend=cpu_backend, max_threads=max_threads
+                )
+                ev_sc_parts.append(sc_w)
+                ev_id_parts.append(dids[w_idx])
+                ev_est_parts.append(est[w_idx])
+                n_eval += int(w_idx.size)
+                all_ev_sc = np.concatenate(ev_sc_parts)
+                all_ev_est = np.concatenate(ev_est_parts)
+                fin_sc = all_ev_sc[~np.isnan(all_ev_sc)]
+                if int(fin_sc.size) >= top_k:
+                    kth_score = float(np.partition(fin_sc, int(fin_sc.size) - top_k)[int(fin_sc.size) - top_k])
+                    tie_mask = all_ev_sc == np.float32(kth_score)
+                    kth_tie_est = float(np.min(all_ev_est[tie_mask])) if bool(np.any(tie_mask)) else -1e30
+            pos = end
+            stop_pos = pos
+
+        all_ev_sc_final = ev_sc_parts[0] if len(ev_sc_parts) == 1 else np.concatenate(ev_sc_parts)
+        all_ev_id_final = ev_id_parts[0] if len(ev_id_parts) == 1 else np.concatenate(ev_id_parts)
+        top_sc, top_ids = _exact_topk_custom_ids(all_ev_sc_final, all_ev_id_final, top_k)
+        take = int(top_ids.size)
+        if take > 0:
+            out_sc[li, :take] = top_sc
+            out_id[li, :take] = top_ids
+        evals[li] = n_eval
+        r_stop[li] = stop_pos
+
+    stats: dict[str, Any] = {
+        "used_adaptive": True,
+        "evals": evals,
+        "r_stop": r_stop,
+        "evals_mean": float(np.mean(evals)) if m_rows > 0 else 0.0,
+        "r_stop_mean": float(np.mean(r_stop)) if m_rows > 0 else 0.0,
+        "r_max": r_max,
+        "pooled_across_clusters": True,
+    }
+    return out_sc, out_id, stats
+
+
 def _compute_soar_assignments_chunked(
     normed: np.ndarray,
     centroids_f32: np.ndarray,
@@ -659,10 +843,13 @@ class IVFPQ4DIndex:
         mu_c_norms_f32: np.ndarray | None = None,
         block_to_list: np.ndarray | None = None,
         residual_mu_c: bool = False,
+        radial_comp: bool = False,
         soar_lambda: float = 0.0,
         soar_spill_frac: float = 0.0,
         soar_enabled: bool = False,
         list_slack_blocks: int = 0,
+        sigma_u8: np.ndarray | None = None,
+        sigma_scale: float = 0.0,
         _rerank_backing: np.ndarray | None = None,
         _doc_ids_backing: np.ndarray | None = None,
         _vec_to_slot_backing: np.ndarray | None = None,
@@ -677,10 +864,16 @@ class IVFPQ4DIndex:
         self.mu_c_norms_f32: np.ndarray | None = mu_c_norms_f32
         self.block_to_list: np.ndarray | None = block_to_list
         self.residual_mu_c: bool = bool(residual_mu_c or (mu_c_norms_f32 is not None))
+        if bool(radial_comp) and not self.residual_mu_c:
+            raise ValueError("radial_comp=True requires residual_mu_c=True")
+        self.radial_comp: bool = bool(radial_comp and self.residual_mu_c)
         self.soar_lambda: float = float(soar_lambda)
         self.soar_spill_frac: float = float(soar_spill_frac)
         self._soar_enabled: bool = bool(soar_enabled)
         self._list_slack_blocks: int = max(0, int(list_slack_blocks))
+        self.sigma_u8: np.ndarray | None = sigma_u8
+        self.sigma_scale: float = float(sigma_scale)
+        self._last_adaptive_stats: dict[str, Any] | None = None
         self.codebook_f32: np.ndarray = codebook_f32
         self.packed_blocks: np.ndarray = packed_blocks
         self.list_block_offsets: np.ndarray = list_block_offsets
@@ -738,6 +931,7 @@ class IVFPQ4DIndex:
             self.slot_scale_bias_f16,
             self.vec_to_slot,
             self.doc_ids_i64,
+            self.sigma_u8,
         ):
             if buf is not None:
                 total += int(buf.nbytes)
@@ -770,6 +964,7 @@ class IVFPQ4DIndex:
         self.slot_scale_bias_f16 = None  # type: ignore[assignment]
         self.vec_to_slot = None  # type: ignore[assignment]
         self.doc_ids_i64 = None  # type: ignore[assignment]
+        self.sigma_u8 = None
         self.rerank_fp16 = None
         self._rerank_backing = None
         self._doc_ids_backing = None
@@ -820,6 +1015,8 @@ class IVFPQ4DIndex:
         soar_lambda: float = 0.0,
         soar_spill_frac: float = 0.0,
         residual_mu_c: bool = False,
+        radial_comp: bool | None = None,
+        include_sigma_u8: bool = False,
         list_slack_blocks: int = 0,
         rerank_capacity: int | None = None,
         use_metal: bool | Literal["auto"] | None = False,
@@ -869,6 +1066,12 @@ class IVFPQ4DIndex:
         n_bytes = dim // 8
         eff_slack = int(list_slack_blocks)
         use_mu_c = bool(residual_mu_c)
+        if radial_comp is None:
+            use_radial_comp = use_mu_c
+        else:
+            use_radial_comp = bool(radial_comp)
+            if use_radial_comp and not use_mu_c:
+                raise ValueError("radial_comp=True requires residual_mu_c=True")
         eff_soar_lam = float(soar_lambda)
         eff_spill = float(soar_spill_frac)
 
@@ -883,10 +1086,13 @@ class IVFPQ4DIndex:
                 mu_c_norms_f32=np.empty((0,), dtype=np.float32) if use_mu_c else None,
                 block_to_list=np.empty((0,), dtype=np.int32) if use_mu_c else None,
                 residual_mu_c=use_mu_c,
+                radial_comp=use_radial_comp,
                 soar_lambda=eff_soar_lam,
                 soar_spill_frac=eff_spill,
                 soar_enabled=False,
                 list_slack_blocks=eff_slack,
+                sigma_u8=np.empty((0,), dtype=np.uint8) if include_sigma_u8 else None,
+                sigma_scale=0.0,
                 codebook_f32=np.zeros((16, 4), dtype=np.float32),
                 packed_blocks=np.empty((0, n_bytes, 32), dtype=np.uint8),
                 list_block_offsets=np.zeros((1,), dtype=np.int32),
@@ -1005,7 +1211,7 @@ class IVFPQ4DIndex:
                 slot_sb[s0:s1] = sb_f16[vidx_c]
                 vec_to_slot[vidx_c] = np.arange(s0, s1, dtype=np.int32)
 
-            return cls(
+            built_legacy = cls(
                 dim=dim,
                 nlist=eff_nlist,
                 default_nlist=int(nlist),
@@ -1031,6 +1237,9 @@ class IVFPQ4DIndex:
                 _doc_ids_backing=doc_backing,
                 _vec_to_slot_backing=v2s_backing,
             )
+            if include_sigma_u8:
+                built_legacy.enable_adaptive_rerank(vecs_normed=normed)
+            return built_legacy
 
         # Opt-in SOAR spilling and/or collinear zero-SGEMM cluster-mean residual (fs-uifq)
         c1, margin, mu_c = _assign_and_margin_chunked(normed, centroids, compute_mu_c=use_mu_c)
@@ -1107,6 +1316,7 @@ class IVFPQ4DIndex:
         slot_sb[:, 0] = np.float16(0.0)
         slot_sb[:, 1] = _PAD_BIAS_F16
 
+        c_unit_rot = fwht128x2(centroids, r1, r2) if (use_mu_c and use_radial_comp) else None
         cursor = 0
         for cid in range(eff_nlist):
             sz = int(list_sizes[cid])
@@ -1120,7 +1330,7 @@ class IVFPQ4DIndex:
             zm_c = zero_mask[vidx_c]
 
             if use_mu_c:
-                assert mu_c is not None
+                assert mu_c is not None and mu_c_norms is not None
                 res_rot_c = fwht128x2(x_c - mu_c[cid][None, :], r1, r2)
                 codes_u32_c, sb_c = encode_pq4d_c16_with_codebook(
                     res_rot_c,
@@ -1131,8 +1341,21 @@ class IVFPQ4DIndex:
                     return_scale_bias=True,
                     use_metal=False,
                 )
-                # Pure collinear Formula 1: <q, mu_c> + s_unb * <q_rot, d_hat_r> (bias=0.0; bd>0 reserved for zero-norm)
-                sb_c[:, 1] = np.float16(0.0)
+                if use_radial_comp:
+                    assert c_unit_rot is not None
+                    # Zero-byte radial error compensation (fs-uwa1): store delta_rad in free FP16 sb[:,1]
+                    sb_c[:, 1] = _compute_list_delta_rad_f16(
+                        x_c,
+                        codes_u32_c,
+                        sb_c[:, 0],
+                        centroids[cid],
+                        c_unit_rot[cid],
+                        float(mu_c_norms[cid]),
+                        cb_f32,
+                    )
+                else:
+                    # Legacy collinear Formula 1: <q, mu_c> + s_unb * <q_rot, d_hat_r> (bias=0.0; bd>0 zero-norm)
+                    sb_c[:, 1] = np.float16(0.0)
             else:
                 res_rot_c = fwht128x2(x_c - mu_f32[None, :], r1, r2)
                 codes_u32_c, sb_c = encode_pq4d_c16_with_codebook(
@@ -1147,7 +1370,7 @@ class IVFPQ4DIndex:
 
             if bool(np.any(zm_c)):
                 sb_c[zm_c, 0] = np.float16(0.0)
-                sb_c[zm_c, 1] = np.float16(1.0)
+                sb_c[zm_c, 1] = _ZERO_NORM_SENTINEL_RADIAL_F16 if use_radial_comp else np.float16(1.0)
 
             b0 = int(list_block_offsets[cid])
             used_b = (sz + 31) // 32
@@ -1162,7 +1385,7 @@ class IVFPQ4DIndex:
             prim_slots = np.arange(s0, s1, dtype=np.int32)[is_prim_c]
             vec_to_slot[vidx_c[is_prim_c]] = prim_slots
 
-        return cls(
+        built = cls(
             dim=dim,
             nlist=eff_nlist,
             default_nlist=int(nlist),
@@ -1172,6 +1395,7 @@ class IVFPQ4DIndex:
             mu_c_norms_f32=mu_c_norms,
             block_to_list=block_to_list,
             residual_mu_c=use_mu_c,
+            radial_comp=use_radial_comp,
             soar_lambda=eff_soar_lam,
             soar_spill_frac=eff_spill,
             soar_enabled=soar_enabled,
@@ -1194,8 +1418,85 @@ class IVFPQ4DIndex:
             _doc_ids_backing=doc_backing,
             _vec_to_slot_backing=v2s_backing,
         )
+        if include_sigma_u8:
+            built.enable_adaptive_rerank(vecs_normed=normed)
+        return built
 
     from_vectors = build
+
+    def enable_adaptive_rerank(
+        self,
+        *,
+        vecs_normed: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, float]:
+        """Compute conservative `1 B/vec` `sigma_u8` residual scales for cross-shard `fs-gwr8` Stage-2 pooling."""
+        from fast_search.codecs.pq4d import quantize_sigma_u8  # noqa: PLC0415
+
+        n_vecs = self.num_vectors
+        if n_vecs == 0 or self.nlist == 0:
+            self.sigma_u8 = np.empty((0,), dtype=np.uint8)
+            self.sigma_scale = 0.0
+            return self.sigma_u8, self.sigma_scale
+
+        if vecs_normed is not None:
+            vecs = np.ascontiguousarray(vecs_normed, dtype=np.float32)
+        elif self.rerank_fp16 is not None:
+            vecs = self.rerank_fp16.astype(np.float32)
+        else:
+            raise ValueError("enable_adaptive_rerank requires rerank_fp16 (include_rerank_fp16=True) or vecs_normed")
+
+        dim = self.dim
+        n_bytes = dim // 8
+        inv_sqrt_dm1 = np.float32(1.0 / math.sqrt(max(1, dim - 1)))
+        sigma_f32 = np.zeros((n_vecs,), dtype=np.float32)
+        c_unit_rot = (
+            fwht128x2(self.centroids_f32, self._r1_f32, self._r2_f32)
+            if (self.residual_mu_c and self.radial_comp)
+            else None
+        )
+
+        for cid in range(self.nlist):
+            sz = int(self.list_sizes[cid])
+            if sz <= 0:
+                continue
+            b0 = int(self.list_block_offsets[cid])
+            s0 = b0 * 32
+            s1 = s0 + sz
+            vidx_c = self.slot_vec_idx[s0:s1]
+            codes_u8 = _extract_list_codes_u8(self.packed_blocks, b0, sz, n_bytes)
+            nibs = np.empty((sz, 2 * n_bytes), dtype=np.uint8)
+            nibs[:, 0::2] = codes_u8 & np.uint8(0x0F)
+            nibs[:, 1::2] = codes_u8 >> np.uint8(4)
+            d_rot = self.codebook_f32[nibs].reshape(sz, dim)
+            sb_c = self.slot_scale_bias_f16[s0:s1].astype(np.float32)
+
+            if self.residual_mu_c:
+                assert self.mu_c_norms_f32 is not None
+                mu_c_vec = self.centroids_f32[cid] * self.mu_c_norms_f32[cid]
+                res_rot = fwht128x2(vecs[vidx_c] - mu_c_vec[None, :], self._r1_f32, self._r2_f32)
+                err = res_rot - sb_c[:, 0:1] * d_rot
+                if self.radial_comp:
+                    assert c_unit_rot is not None
+                    zm = sb_c[:, 1] >= np.float32(4.0)
+                    dr = np.where(zm, np.float32(0.0), sb_c[:, 1])
+                    err = err - dr[:, None] * c_unit_rot[cid][None, :]
+                else:
+                    zm = sb_c[:, 1] > np.float32(0.0)
+            else:
+                res_rot = fwht128x2(vecs[vidx_c] - self.mu_f32[None, :], self._r1_f32, self._r2_f32)
+                err = res_rot - sb_c[:, 0:1] * d_rot
+                zm = sb_c[:, 1] > np.float32(0.0)
+
+            sig_c = np.linalg.norm(err, axis=1).astype(np.float32) * inv_sqrt_dm1
+            if bool(np.any(zm)):
+                sig_c = np.where(zm, np.float32(0.0), sig_c)
+            np.maximum.at(sigma_f32, vidx_c, sig_c)
+
+        sig_u8, sig_scale = quantize_sigma_u8(sigma_f32)
+        # Publish sigma_scale BEFORE sigma_u8 so concurrent readers never observe sigma_u8 with stale scale=0.0.
+        self.sigma_scale = float(sig_scale)
+        self.sigma_u8 = sig_u8
+        return self.sigma_u8, self.sigma_scale
 
     def _ensure_append_backings(self, old_n: int, tot_n: int) -> None:
         """Ensure writable capacity-doubled backing buffers for `doc_ids_i64`, `vec_to_slot`, and `rerank_fp16`."""
@@ -1274,6 +1575,8 @@ class IVFPQ4DIndex:
                 soar_lambda=self.soar_lambda,
                 soar_spill_frac=self.soar_spill_frac,
                 residual_mu_c=self.residual_mu_c,
+                radial_comp=self.radial_comp,
+                include_sigma_u8=(self.sigma_u8 is not None),
                 list_slack_blocks=self._list_slack_blocks,
             )
             self.nlist = built.nlist
@@ -1282,6 +1585,7 @@ class IVFPQ4DIndex:
             self.mu_c_norms_f32 = built.mu_c_norms_f32
             self.block_to_list = built.block_to_list
             self.residual_mu_c = built.residual_mu_c
+            self.radial_comp = built.radial_comp
             self._soar_enabled = built._soar_enabled
             self.codebook_f32 = built.codebook_f32
             self.packed_blocks = built.packed_blocks
@@ -1293,6 +1597,8 @@ class IVFPQ4DIndex:
             self.vec_to_slot = built.vec_to_slot
             self.doc_ids_i64 = built.doc_ids_i64
             self.rerank_fp16 = built.rerank_fp16
+            self.sigma_u8 = built.sigma_u8
+            self.sigma_scale = built.sigma_scale
             self._rerank_backing = built._rerank_backing
             self._doc_ids_backing = built._doc_ids_backing
             self._vec_to_slot_backing = built._vec_to_slot_backing
@@ -1339,11 +1645,29 @@ class IVFPQ4DIndex:
                 return_scale_bias=True,
                 use_metal=False,
             )
-            ent_sb[:, 1] = np.float16(0.0)
+            if self.radial_comp:
+                uniq_c = np.unique(ent_lists)
+                c_rot_map = fwht128x2(self.centroids_f32[uniq_c], self._r1_f32, self._r2_f32)
+                ent_sb[:, 1] = np.float16(0.0)
+                for ui, cid in enumerate(uniq_c.tolist()):
+                    m_c = ent_lists == cid
+                    ent_sb[m_c, 1] = _compute_list_delta_rad_f16(
+                        normed[ent_loc[m_c]],
+                        ent_codes_u32[m_c],
+                        ent_sb[m_c, 0],
+                        self.centroids_f32[cid],
+                        c_rot_map[ui],
+                        float(self.mu_c_norms_f32[cid]),
+                        self.codebook_f32,
+                    )
+            else:
+                ent_sb[:, 1] = np.float16(0.0)
             zm_ent = zero_mask[ent_loc]
             if bool(np.any(zm_ent)):
                 ent_sb[zm_ent, 0] = np.float16(0.0)
-                ent_sb[zm_ent, 1] = np.float16(1.0)
+                ent_sb[zm_ent, 1] = (
+                    _ZERO_NORM_SENTINEL_RADIAL_F16 if self.radial_comp else np.float16(1.0)
+                )
         else:
             base_codes_u32, base_sb = encode_pq4d_c16_with_codebook(
                 normed,
@@ -1538,6 +1862,12 @@ class IVFPQ4DIndex:
             assert self._rerank_backing is not None
             self._rerank_backing[old_n:tot_n] = normed.astype(np.float16)
             self.rerank_fp16 = self._rerank_backing[:tot_n]
+        if self.sigma_u8 is not None:
+            if self.rerank_fp16 is not None:
+                self.enable_adaptive_rerank()
+            else:
+                self.sigma_u8 = None
+                self.sigma_scale = 0.0
         return n_new
 
     def rebalance_lire(
@@ -1908,11 +2238,27 @@ class IVFPQ4DIndex:
                         return_scale_bias=True,
                         use_metal=False,
                     )
-                    sb_c[:, 1] = np.float16(0.0)
-                    zm_c = ent["sb"][:, 1].astype(np.float32) > 0.0
-                    if bool(np.any(zm_c)):
-                        sb_c[zm_c, 0] = np.float16(0.0)
-                        sb_c[zm_c, 1] = np.float16(1.0)
+                    if self.radial_comp:
+                        zm_c = ent["sb"][:, 1].astype(np.float32) >= 4.0
+                        c_rot = fwht128x2(new_centroids[new_cid : new_cid + 1], self._r1_f32, self._r2_f32)[0]
+                        sb_c[:, 1] = _compute_list_delta_rad_f16(
+                            x_c,
+                            codes_u32,
+                            sb_c[:, 0],
+                            new_centroids[new_cid],
+                            c_rot,
+                            mu_nm,
+                            self.codebook_f32,
+                        )
+                        if bool(np.any(zm_c)):
+                            sb_c[zm_c, 0] = np.float16(0.0)
+                            sb_c[zm_c, 1] = _ZERO_NORM_SENTINEL_RADIAL_F16
+                    else:
+                        sb_c[:, 1] = np.float16(0.0)
+                        zm_c = ent["sb"][:, 1].astype(np.float32) > 0.0
+                        if bool(np.any(zm_c)):
+                            sb_c[zm_c, 0] = np.float16(0.0)
+                            sb_c[zm_c, 1] = np.float16(1.0)
                     new_packed[nb0 : nb0 + used_b] = pack_pq4d_c16_fastscan_blocks(
                         codes_u32, cpu_backend=self.cpu_backend, max_threads=self.max_threads
                     )
@@ -1956,6 +2302,8 @@ class IVFPQ4DIndex:
         self.slot_vec_idx = new_slot_vec_idx
         self.slot_scale_bias_f16 = new_slot_sb
         self.vec_to_slot = new_vec_to_slot
+        if self.sigma_u8 is not None and self.rerank_fp16 is not None:
+            self.enable_adaptive_rerank()
         return stats
 
     def _score_allowed_direct_fp16(
@@ -2043,8 +2391,10 @@ class IVFPQ4DIndex:
         cpu_backend: CpuBackendMode,
         max_threads: int,
         row_indices: np.ndarray | None = None,
+        rescore_width_z: float | None = None,
+        adaptive_use_madvise: bool = False,
     ) -> None:
-        """Finalize `[M, R]` deduplicated vector-index candidates via fused FP16 rerank + `(-score, doc_id)` tie-break."""
+        """Finalize `[M, R]` deduplicated vector-index candidates via fused FP16 or cross-shard `fs-gwr8` rerank."""
         m_rows = int(cand_vidx.shape[0])
         if m_rows == 0 or int(cand_vidx.shape[1]) == 0 or top_k <= 0:
             return
@@ -2054,6 +2404,66 @@ class IVFPQ4DIndex:
             q_sub = q_norm if row_indices is None else q_norm[row_indices]
             q_f16 = np.ascontiguousarray(q_sub.astype(np.float16).astype(np.float32), dtype=np.float32)
             c_i32 = np.ascontiguousarray(cand_vidx, dtype=np.int32)
+            if rescore_width_z is not None and int(c_i32.shape[1]) > int(top_k):
+                from fast_search.codecs.adaptive_rescore import adaptive_dense_fp16_rerank_fast  # noqa: PLC0415
+
+                if self.sigma_u8 is None:
+                    self.enable_adaptive_rerank()
+                q_err_norm = (
+                    np.ones((m_rows,), dtype=np.float32)
+                    if self.residual_mu_c
+                    else np.linalg.norm(q_sub - self.mu_f32[None, :], axis=1).astype(np.float32)
+                )
+                if self._identity_doc_ids:
+                    rr_i, rr_s, stats = adaptive_dense_fp16_rerank_fast(
+                        q_f16,
+                        c_i32,
+                        np.ascontiguousarray(cand_sc, dtype=np.float32),
+                        self.rerank_fp16,
+                        self.sigma_u8,
+                        self.sigma_scale,
+                        q_norm=q_err_norm,
+                        use_q_perp=False,
+                        k=int(top_k),
+                        z=float(rescore_width_z),
+                        use_madvise=bool(adaptive_use_madvise),
+                        force_adaptive=True,
+                        cpu_backend=cpu_backend,
+                        max_threads=int(max_threads),
+                        return_stats=True,
+                    )
+                    stats["pooled_across_clusters"] = True
+                    stats["r_max"] = int(c_i32.shape[1])
+                    self._last_adaptive_stats = stats
+                    if row_indices is None:
+                        out_id[:, :top_k] = rr_i.astype(np.int64, copy=False)
+                        out_sc[:, :top_k] = rr_s
+                    else:
+                        out_id[row_indices, :top_k] = rr_i.astype(np.int64, copy=False)
+                        out_sc[row_indices, :top_k] = rr_s
+                    return
+                rr_s_c, rr_i_c, stats = _adaptive_rerank_custom_ids_batch(
+                    q_f16,
+                    c_i32,
+                    np.ascontiguousarray(cand_sc, dtype=np.float32),
+                    self.rerank_fp16,
+                    self.sigma_u8,
+                    self.sigma_scale,
+                    q_err_norm,
+                    self.doc_ids_i64,
+                    top_k=int(top_k),
+                    z=float(rescore_width_z),
+                    cpu_backend=cpu_backend,
+                    max_threads=int(max_threads),
+                )
+                self._last_adaptive_stats = stats
+                if row_indices is None:
+                    out_sc[:, :top_k] = rr_s_c
+                    out_id[:, :top_k] = rr_i_c
+                else:
+                    out_sc[row_indices, :top_k] = rr_s_c
+                    out_id[row_indices, :top_k] = rr_i_c
+                return
             if self._identity_doc_ids:
                 rr_i, rr_s = rerank_dense_fp16_candidates_fast(
                     q_f16,
@@ -2121,8 +2531,9 @@ class IVFPQ4DIndex:
         *,
         stage1_k: int,
         allow_bitset: np.ndarray | None,
+        coarse_sims: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Pure-NumPy fallback for SOAR / per-list `mu_c` IVF search (exact parity with C++ kernel)."""
+        """Pure-NumPy fallback for SOAR / per-list `mu_c` / `delta_rad` IVF search (exact parity with C++ kernel)."""
         q_n = int(q_norm.shape[0])
         out_vidx = np.full((q_n, stage1_k), -1, dtype=np.int32)
         out_sc = np.full((q_n, stage1_k), -1e30, dtype=np.float32)
@@ -2156,18 +2567,41 @@ class IVFPQ4DIndex:
                     continue
                 loc_valid = np.flatnonzero(valid)
                 codes_u8_all = _extract_list_codes_u8(self.packed_blocks, b0, sz, n_bytes)
-                codes_u32 = np.ascontiguousarray(codes_u8_all[loc_valid], dtype=np.uint8).view(np.uint32).reshape(
-                    loc_valid.size, n_words
-                )
                 sb_c = np.ascontiguousarray(self.slot_scale_bias_f16[s0 + loc_valid], dtype=np.float16)
-                lb = float(list_biases[qi, cid]) if list_biases is not None else float(q_const[qi])
-                sc_c = pq4d_c16_score_dense_cpu(
-                    q_rot[qi : qi + 1],
-                    np.asarray([lb], dtype=np.float32),
-                    self.codebook_f32,
-                    codes_u32,
-                    sb_c,
-                )[0]
+                if self.radial_comp:
+                    assert coarse_sims is not None and self.mu_c_norms_f32 is not None
+                    qdc = float(coarse_sims[qi, cid])
+                    lb = (
+                        float(list_biases[qi, cid])
+                        if list_biases is not None
+                        else float(qdc * float(self.mu_c_norms_f32[cid]))
+                    )
+                    if not (math.isfinite(lb) and math.isfinite(qdc)):
+                        continue
+                    codes_sel = codes_u8_all[loc_valid]
+                    nibs = np.empty((loc_valid.size, 2 * n_bytes), dtype=np.uint8)
+                    nibs[:, 0::2] = codes_sel & np.uint8(0x0F)
+                    nibs[:, 1::2] = codes_sel >> np.uint8(4)
+                    d_rot = self.codebook_f32[nibs].reshape(loc_valid.size, self.dim)
+                    dot_c = (d_rot @ q_rot[qi]).astype(np.float32)
+                    sb_f32 = sb_c.astype(np.float32)
+                    sc_c = np.where(
+                        sb_f32[:, 1] >= np.float32(4.0),
+                        np.float32(0.0),
+                        (np.float32(lb) + np.float32(qdc) * sb_f32[:, 1]) + sb_f32[:, 0] * dot_c,
+                    )
+                else:
+                    codes_u32 = np.ascontiguousarray(codes_u8_all[loc_valid], dtype=np.uint8).view(np.uint32).reshape(
+                        loc_valid.size, n_words
+                    )
+                    lb = float(list_biases[qi, cid]) if list_biases is not None else float(q_const[qi])
+                    sc_c = pq4d_c16_score_dense_cpu(
+                        q_rot[qi : qi + 1],
+                        np.asarray([lb], dtype=np.float32),
+                        self.codebook_f32,
+                        codes_u32,
+                        sb_c,
+                    )[0]
                 v_sel = v_c[loc_valid]
                 for vi, sv in zip(v_sel.tolist(), sc_c.tolist()):
                     if math.isnan(sv):
@@ -2246,12 +2680,15 @@ class IVFPQ4DIndex:
                 dtype=np.int32,
             )
             list_biases: np.ndarray | None = None
+            coarse_sims_dir: np.ndarray | None = None
             if self.residual_mu_c:
                 assert self.mu_c_norms_f32 is not None
-                list_biases = np.ascontiguousarray(
-                    (q_norm @ self.centroids_f32.T) * self.mu_c_norms_f32[None, :],
-                    dtype=np.float32,
-                )
+                coarse_sims_dir = np.ascontiguousarray(q_norm @ self.centroids_f32.T, dtype=np.float32)
+                if not self.radial_comp:
+                    list_biases = np.ascontiguousarray(
+                        coarse_sims_dir * self.mu_c_norms_f32[None, :],
+                        dtype=np.float32,
+                    )
             stage1_k = (
                 min(n_allowed, max(eff_k, int(eff_rerank_k), 128))
                 if (self.rerank_fp16 is not None and eff_rerank_k > 0)
@@ -2268,6 +2705,10 @@ class IVFPQ4DIndex:
                     all_lists,
                     self.list_block_offsets,
                     list_biases_f32=list_biases,
+                    q_dot_c_f32=coarse_sims_dir if self.radial_comp else None,
+                    mu_c_norms_f32=self.mu_c_norms_f32 if self.radial_comp else None,
+                    list_sizes=self.list_sizes if self.radial_comp else None,
+                    radial_comp=self.radial_comp,
                     block_to_list=self.block_to_list,
                     slot_vec_idx=self.slot_vec_idx,
                     slot_doc_ids=self.slot_doc_ids,
@@ -2289,6 +2730,7 @@ class IVFPQ4DIndex:
                     list_biases,
                     stage1_k=max(1, stage1_k),
                     allow_bitset=vidx_bs,
+                    coarse_sims=coarse_sims_dir,
                 )
             self._finalize_vidx_candidates_batch(
                 q_norm,
@@ -2394,8 +2836,10 @@ class IVFPQ4DIndex:
         cpu_backend: CpuBackendMode,
         max_threads: int,
         row_indices: np.ndarray | None = None,
+        rescore_width_z: float | None = None,
+        adaptive_use_madvise: bool = False,
     ) -> None:
-        """Finalize `[M, R]` Stage-1 IVF slot candidates via fused NEON FP16 rerank + deterministic `(-score, doc_id)` tie-break."""
+        """Finalize `[M, R]` Stage-1 IVF slot candidates via fused NEON FP16 or cross-shard `fs-gwr8` rerank."""
         m_rows = int(slot_i.shape[0])
         if m_rows == 0 or int(slot_i.shape[1]) == 0 or top_k <= 0:
             return
@@ -2408,6 +2852,66 @@ class IVFPQ4DIndex:
             cand_vidx = np.where(valid_mask, self.slot_vec_idx[safe_slots], np.int32(-1)).astype(
                 np.int32, copy=False
             )
+            if rescore_width_z is not None and int(cand_vidx.shape[1]) > int(top_k):
+                from fast_search.codecs.adaptive_rescore import adaptive_dense_fp16_rerank_fast  # noqa: PLC0415
+
+                if self.sigma_u8 is None:
+                    self.enable_adaptive_rerank()
+                q_err_norm = (
+                    np.ones((m_rows,), dtype=np.float32)
+                    if self.residual_mu_c
+                    else np.linalg.norm(q_sub - self.mu_f32[None, :], axis=1).astype(np.float32)
+                )
+                if self._identity_doc_ids:
+                    rr_i, rr_s, stats = adaptive_dense_fp16_rerank_fast(
+                        q_f16,
+                        np.ascontiguousarray(cand_vidx, dtype=np.int32),
+                        np.ascontiguousarray(slot_s, dtype=np.float32),
+                        self.rerank_fp16,
+                        self.sigma_u8,
+                        self.sigma_scale,
+                        q_norm=q_err_norm,
+                        use_q_perp=False,
+                        k=int(top_k),
+                        z=float(rescore_width_z),
+                        use_madvise=bool(adaptive_use_madvise),
+                        force_adaptive=True,
+                        cpu_backend=cpu_backend,
+                        max_threads=int(max_threads),
+                        return_stats=True,
+                    )
+                    stats["pooled_across_clusters"] = True
+                    stats["r_max"] = int(cand_vidx.shape[1])
+                    self._last_adaptive_stats = stats
+                    if row_indices is None:
+                        out_id[:, :top_k] = rr_i.astype(np.int64, copy=False)
+                        out_sc[:, :top_k] = rr_s
+                    else:
+                        out_id[row_indices, :top_k] = rr_i.astype(np.int64, copy=False)
+                        out_sc[row_indices, :top_k] = rr_s
+                    return
+                rr_s_c, rr_i_c, stats = _adaptive_rerank_custom_ids_batch(
+                    q_f16,
+                    np.ascontiguousarray(cand_vidx, dtype=np.int32),
+                    np.ascontiguousarray(slot_s, dtype=np.float32),
+                    self.rerank_fp16,
+                    self.sigma_u8,
+                    self.sigma_scale,
+                    q_err_norm,
+                    self.doc_ids_i64,
+                    top_k=int(top_k),
+                    z=float(rescore_width_z),
+                    cpu_backend=cpu_backend,
+                    max_threads=int(max_threads),
+                )
+                self._last_adaptive_stats = stats
+                if row_indices is None:
+                    out_sc[:, :top_k] = rr_s_c
+                    out_id[:, :top_k] = rr_i_c
+                else:
+                    out_sc[row_indices, :top_k] = rr_s_c
+                    out_id[row_indices, :top_k] = rr_i_c
+                return
             if self._identity_doc_ids:
                 rr_i, rr_s = rerank_dense_fp16_candidates_fast(
                     q_f16,
@@ -2464,7 +2968,7 @@ class IVFPQ4DIndex:
         self,
         queries: np.ndarray,
         top_k: int = 10,
-        nprobe: int = 8,
+        nprobe: int | Literal["auto"] = 8,
         rerank_k: int | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
@@ -2474,16 +2978,38 @@ class IVFPQ4DIndex:
         query_vector_space: str | None = None,
         use_metal: bool | Literal["auto"] | None = False,
         rerank_on_cpu: bool | Literal["auto"] = "auto",
+        rescore_width_z: float | None = None,
+        adaptive_use_madvise: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Sublinear IVF-FastScan Dense search returning `(scores, doc_ids)`."""
-        if use_metal is not False:
+        """Sublinear IVF-FastScan Dense search returning `(scores, doc_ids)`.
+
+        Supports `nprobe='auto'` (`ceil(1.3 * log10(max(k, 10)) * sqrt(nlist))`, clamped `[1, nlist]`)
+        and opt-in cross-shard Stage-2 `fs-gwr8` adaptive rerank pooling via `rescore_width_z`.
+        """
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
+        if isinstance(nprobe, str):
+            if nprobe != "auto":
+                raise ValueError(f"nprobe must be a positive int or 'auto', got {nprobe!r}")
+            resolved_nprobe = compute_auto_nprobe(self.nlist, top_k) if self.nlist > 0 else 1
+        else:
+            if isinstance(nprobe, (bool, np.bool_)) or not isinstance(nprobe, (int, np.integer)) or int(nprobe) <= 0:
+                raise ValueError(f"nprobe must be a positive int or 'auto', got {nprobe!r}")
+            resolved_nprobe = int(nprobe)
+        if rescore_width_z is not None:
+            from fast_search.codecs.adaptive_rescore import validate_rescore_width_z  # noqa: PLC0415
+
+            z_opt = validate_rescore_width_z(rescore_width_z)
+        else:
+            z_opt = None
+        if use_metal is not False and z_opt is None:
             from fast_search.backends.ivf_metal import search_ivfpq4d_metal  # noqa: PLC0415
 
             metal_res = search_ivfpq4d_metal(
                 self,
                 queries,
                 top_k=top_k,
-                nprobe=nprobe,
+                nprobe=resolved_nprobe,
                 rerank_k=rerank_k,
                 allow_ids=allow_ids,
                 allow_mask=allow_mask,
@@ -2501,10 +3027,6 @@ class IVFPQ4DIndex:
             query_vector_space,
             context="IVFPQ4DIndex.search",
         )
-        if top_k <= 0:
-            raise ValueError(f"top_k must be positive, got {top_k}")
-        if nprobe <= 0:
-            raise ValueError(f"nprobe must be positive, got {nprobe}")
         q_arr = np.asarray(queries, dtype=np.float32)
         was_1d = q_arr.ndim == 1
         if was_1d:
@@ -2530,11 +3052,14 @@ class IVFPQ4DIndex:
                 return (es[0], ei[0]) if was_1d else (es, ei)
 
         eff_thr_cfg = self.max_threads if max_threads is None else int(max_threads)
-        eff_nprobe = min(int(nprobe), self.nlist)
+        eff_nprobe = min(resolved_nprobe, self.nlist)
         if self.rerank_fp16 is not None:
             eff_rerank_k = max(int(top_k) * 4, 64) if rerank_k is None else max(0, int(rerank_k))
         else:
             eff_rerank_k = 0
+        if z_opt is not None and self.rerank_fp16 is not None and eff_rerank_k > 0 and self.sigma_u8 is None:
+            # Pre-compute once on caller thread before any ThreadPoolExecutor worker dispatch (P1-2).
+            self.enable_adaptive_rerank()
         stage1_k = max(int(top_k), eff_rerank_k)
         polish_extra = 48 if (self.rerank_fp16 is not None or rerank_k is None) else max(48, int(rerank_k))
 
@@ -2553,6 +3078,8 @@ class IVFPQ4DIndex:
                     cpu_backend=cpu_backend,
                     max_threads=max_threads,
                     query_vector_space=query_vector_space,
+                    rescore_width_z=rescore_width_z,
+                    adaptive_use_madvise=adaptive_use_madvise,
                 )
                 out_sc[valid_q] = v_sc
                 out_id[valid_q] = v_id
@@ -2617,11 +3144,14 @@ class IVFPQ4DIndex:
                 eff_rerank_k=eff_rerank_k,
                 cpu_backend=cpu_backend,
                 max_threads=eff_thr_cfg,
+                rescore_width_z=z_opt,
+                adaptive_use_madvise=adaptive_use_madvise,
             )
             return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
         slot_bitset_shared: np.ndarray | None = None
         list_biases: np.ndarray | None = None
+        q_dot_c_full: np.ndarray | None = None
 
         if allow_bitset is not None:
             assert allowed_vidx is not None
@@ -2723,7 +3253,13 @@ class IVFPQ4DIndex:
 
             if self.residual_mu_c:
                 assert self.mu_c_norms_f32 is not None
-                if n_ne == self.nlist:
+                if self.radial_comp:
+                    if n_ne == self.nlist:
+                        q_dot_c_full = np.ascontiguousarray(coarse_sims_ne, dtype=np.float32)
+                    else:
+                        q_dot_c_full = np.zeros((q_n, self.nlist), dtype=np.float32)
+                        q_dot_c_full[:, ne_idx] = coarse_sims_ne
+                elif n_ne == self.nlist:
                     list_biases = np.ascontiguousarray(
                         coarse_sims_ne * self.mu_c_norms_f32[None, :], dtype=np.float32
                     )
@@ -2732,7 +3268,7 @@ class IVFPQ4DIndex:
                     list_biases[:, ne_idx] = coarse_sims_ne * self.mu_c_norms_f32[ne_idx][None, :]
         else:
             # Unfiltered coarse centroid scoring (1 batched BLAS SGEMM for all Q queries!)
-            coarse_sims = q_norm @ self.centroids_f32.T
+            coarse_sims = np.ascontiguousarray(q_norm @ self.centroids_f32.T, dtype=np.float32)
             if eff_nprobe < self.nlist:
                 probed_all = np.ascontiguousarray(
                     np.argpartition(-coarse_sims, eff_nprobe - 1, axis=1)[:, :eff_nprobe],
@@ -2745,10 +3281,13 @@ class IVFPQ4DIndex:
                 )
             if self.residual_mu_c:
                 assert self.mu_c_norms_f32 is not None
-                # Zero-SGEMM collinear identity: <q, mu_c[c]> == ||mu_c[c]|| * <q, c_unit[c]>!
-                list_biases = np.ascontiguousarray(
-                    coarse_sims * self.mu_c_norms_f32[None, :], dtype=np.float32
-                )
+                if self.radial_comp:
+                    q_dot_c_full = coarse_sims
+                else:
+                    # Zero-SGEMM collinear identity: <q, mu_c[c]> == ||mu_c[c]|| * <q, c_unit[c]>!
+                    list_biases = np.ascontiguousarray(
+                        coarse_sims * self.mu_c_norms_f32[None, :], dtype=np.float32
+                    )
 
         # SOAR spilling, per-list collinear mu_c residual, or custom non-identity doc_id path
         # (native C++17 with exact (-score, doc_id) heap ties + pure-NumPy fallback)
@@ -2769,6 +3308,10 @@ class IVFPQ4DIndex:
                     probed_all,
                     b_offs,
                     list_biases_f32=list_biases,
+                    q_dot_c_f32=q_dot_c_full if self.radial_comp else None,
+                    mu_c_norms_f32=self.mu_c_norms_f32 if self.radial_comp else None,
+                    list_sizes=self.list_sizes if self.radial_comp else None,
+                    radial_comp=self.radial_comp,
                     block_to_list=self.block_to_list,
                     slot_vec_idx=self.slot_vec_idx,
                     slot_doc_ids=self.slot_doc_ids,
@@ -2790,6 +3333,7 @@ class IVFPQ4DIndex:
                     list_biases,
                     stage1_k=max(1, k_req_soar),
                     allow_bitset=allow_bitset,
+                    coarse_sims=q_dot_c_full,
                 )
 
             if allow_bitset is None:
@@ -2803,6 +3347,8 @@ class IVFPQ4DIndex:
                     eff_rerank_k=eff_rerank_k,
                     cpu_backend=cpu_backend,
                     max_threads=eff_thr_cfg,
+                    rescore_width_z=z_opt,
+                    adaptive_use_madvise=adaptive_use_madvise,
                 )
                 return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
@@ -2823,6 +3369,8 @@ class IVFPQ4DIndex:
                     cpu_backend=cpu_backend,
                     max_threads=eff_thr_cfg,
                     row_indices=ok_rows,
+                    rescore_width_z=z_opt,
+                    adaptive_use_madvise=adaptive_use_madvise,
                 )
             fb_rows = np.flatnonzero(need_fb)
             if fb_rows.size > 0:
@@ -2904,6 +3452,8 @@ class IVFPQ4DIndex:
                         eff_rerank_k=eff_rerank_k,
                         cpu_backend=cpu_backend,
                         max_threads=eff_thr_cfg,
+                        rescore_width_z=z_opt,
+                        adaptive_use_madvise=adaptive_use_madvise,
                     )
                     return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
@@ -2925,6 +3475,8 @@ class IVFPQ4DIndex:
                         cpu_backend=cpu_backend,
                         max_threads=eff_thr_cfg,
                         row_indices=ok_rows,
+                        rescore_width_z=z_opt,
+                        adaptive_use_madvise=adaptive_use_madvise,
                     )
                 fb_rows = np.flatnonzero(need_fb)
                 if fb_rows.size > 0:
@@ -2949,8 +3501,72 @@ class IVFPQ4DIndex:
             else None
         )
 
-        def _rerank_one(qi: int, c_vidx: np.ndarray, c_ids: np.ndarray, inner_thr: int) -> None:
+        per_q_evals = np.zeros((q_n,), dtype=np.int32)
+        per_q_r_stop = np.zeros((q_n,), dtype=np.int32)
+        per_q_r_max = np.zeros((q_n,), dtype=np.int32)
+        per_q_adaptive_used = np.zeros((q_n,), dtype=np.bool_)
+
+        def _rerank_one(
+            qi: int,
+            c_vidx: np.ndarray,
+            c_ids: np.ndarray,
+            inner_thr: int,
+            c_est: np.ndarray | None = None,
+        ) -> None:
             assert self.rerank_fp16 is not None and q_f16_all is not None
+            if z_opt is not None and c_est is not None and int(c_vidx.size) > int(top_k):
+                from fast_search.codecs.adaptive_rescore import adaptive_dense_fp16_rerank_fast  # noqa: PLC0415
+
+                assert self.sigma_u8 is not None
+                q_err_norm = (
+                    np.ones((1,), dtype=np.float32)
+                    if self.residual_mu_c
+                    else np.linalg.norm(q_norm[qi : qi + 1] - self.mu_f32[None, :], axis=1).astype(np.float32)
+                )
+                if self._identity_doc_ids:
+                    rr_i, rr_s, stats = adaptive_dense_fp16_rerank_fast(
+                        q_f16_all[qi : qi + 1],
+                        np.ascontiguousarray(c_vidx, dtype=np.int32)[None, :],
+                        np.ascontiguousarray(c_est, dtype=np.float32)[None, :],
+                        self.rerank_fp16,
+                        self.sigma_u8,
+                        self.sigma_scale,
+                        q_norm=q_err_norm,
+                        use_q_perp=False,
+                        k=int(top_k),
+                        z=float(z_opt),
+                        use_madvise=bool(adaptive_use_madvise),
+                        force_adaptive=True,
+                        cpu_backend=cpu_backend,
+                        max_threads=inner_thr,
+                        return_stats=True,
+                    )
+                    out_id[qi, :top_k] = rr_i[0].astype(np.int64, copy=False)
+                    out_sc[qi, :top_k] = rr_s[0]
+                else:
+                    rr_s_c, rr_i_c, stats = _adaptive_rerank_custom_ids_batch(
+                        q_f16_all[qi : qi + 1],
+                        np.ascontiguousarray(c_vidx, dtype=np.int32)[None, :],
+                        np.ascontiguousarray(c_est, dtype=np.float32)[None, :],
+                        self.rerank_fp16,
+                        self.sigma_u8,
+                        self.sigma_scale,
+                        q_err_norm,
+                        self.doc_ids_i64,
+                        top_k=int(top_k),
+                        z=float(z_opt),
+                        cpu_backend=cpu_backend,
+                        max_threads=inner_thr,
+                    )
+                    out_sc[qi, :top_k] = rr_s_c[0]
+                    out_id[qi, :top_k] = rr_i_c[0]
+                ev_arr = np.asarray(stats.get("evals", [0]), dtype=np.int32).reshape(-1)
+                rs_arr = np.asarray(stats.get("r_stop", [0]), dtype=np.int32).reshape(-1)
+                per_q_evals[qi] = int(ev_arr[0]) if ev_arr.size > 0 else 0
+                per_q_r_stop[qi] = int(rs_arr[0]) if rs_arr.size > 0 else 0
+                per_q_r_max[qi] = int(c_vidx.size)
+                per_q_adaptive_used[qi] = True
+                return
             if self._identity_doc_ids:
                 rr_i, rr_s = rerank_dense_fp16_candidates_fast(
                     q_f16_all[qi],
@@ -3021,10 +3637,10 @@ class IVFPQ4DIndex:
                     if v_slots.size == 0:
                         return
                     c_ids = self.slot_doc_ids[v_slots]
-                    if self.rerank_fp16 is not None and eff_rerank_k > 0:
-                        _rerank_one(qi, self.slot_vec_idx[v_slots], c_ids, eff_thr)
-                        return
                     c_sc = loc_s[valid]
+                    if self.rerank_fp16 is not None and eff_rerank_k > 0:
+                        _rerank_one(qi, self.slot_vec_idx[v_slots], c_ids, eff_thr, c_sc)
+                        return
                 else:
                     # Contiguous list-slice concat (ONLY packed_blocks + scale_bias!) -> 1 C++ FastScan call!
                     if len(ranges) == 1:
@@ -3065,10 +3681,10 @@ class IVFPQ4DIndex:
                     if v_slots.size == 0:
                         return
                     c_ids = self.slot_doc_ids[v_slots]
-                    if self.rerank_fp16 is not None and eff_rerank_k > 0:
-                        _rerank_one(qi, self.slot_vec_idx[v_slots], c_ids, eff_thr)
-                        return
                     c_sc = loc_s[pos_mask][non_pad]
+                    if self.rerank_fp16 is not None and eff_rerank_k > 0:
+                        _rerank_one(qi, self.slot_vec_idx[v_slots], c_ids, eff_thr, c_sc)
+                        return
 
                 take = min(int(top_k), int(c_ids.size))
                 order = np.lexsort((c_ids, -c_sc))[:take]
@@ -3123,10 +3739,10 @@ class IVFPQ4DIndex:
                     out_id[qi] = fb_id[0]
                     return
                 c_ids = self.slot_doc_ids[v_slots]
-                if self.rerank_fp16 is not None and eff_rerank_k > 0:
-                    _rerank_one(qi, self.slot_vec_idx[v_slots], c_ids, eff_thr)
-                    return
                 c_sc = loc_s[valid]
+                if self.rerank_fp16 is not None and eff_rerank_k > 0:
+                    _rerank_one(qi, self.slot_vec_idx[v_slots], c_ids, eff_thr, c_sc)
+                    return
                 take = min(int(top_k), int(c_ids.size))
                 order = np.lexsort((c_ids, -c_sc))[:take]
                 out_sc[qi, :take] = c_sc[order]
@@ -3200,10 +3816,10 @@ class IVFPQ4DIndex:
             if v_loc.size == 0:
                 return
             c_ids = sub_doc_flat[v_loc]
-            if self.rerank_fp16 is not None and eff_rerank_k > 0:
-                _rerank_one(qi, sub_vidx_flat[v_loc], c_ids, eff_thr)
-                return
             c_sc = loc_s[valid]
+            if self.rerank_fp16 is not None and eff_rerank_k > 0:
+                _rerank_one(qi, sub_vidx_flat[v_loc], c_ids, eff_thr, c_sc)
+                return
             take = min(int(top_k), int(c_ids.size))
             order = np.lexsort((c_ids, -c_sc))[:take]
             out_sc[qi, :take] = c_sc[order]
@@ -3229,6 +3845,17 @@ class IVFPQ4DIndex:
             for qi in range(q_n):
                 _run_one_query(qi, None)
 
+        if bool(np.any(per_q_adaptive_used)):
+            self._last_adaptive_stats = {
+                "used_adaptive": True,
+                "evals": per_q_evals,
+                "r_stop": per_q_r_stop,
+                "evals_mean": float(np.mean(per_q_evals)),
+                "r_stop_mean": float(np.mean(per_q_r_stop)),
+                "r_max": int(np.max(per_q_r_max)),
+                "pooled_across_clusters": True,
+            }
+
         return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
     def save_mmap(self, dir_path: Path | str) -> Path:
@@ -3253,6 +3880,8 @@ class IVFPQ4DIndex:
             shard_items.append(("mu_c_norms_f32", self.mu_c_norms_f32))
         if self.block_to_list is not None:
             shard_items.append(("block_to_list", self.block_to_list))
+        if self.sigma_u8 is not None:
+            shard_items.append(("sigma_u8", self.sigma_u8))
 
         sections, total_bytes = _write_aligned_shard(
             out_dir,
@@ -3291,6 +3920,8 @@ class IVFPQ4DIndex:
         }
         if self.residual_mu_c:
             manifest["residualMuC"] = True
+        if self.radial_comp:
+            manifest["radialComp"] = True
         if self.soar_lambda > 0.0:
             manifest["soarLambda"] = float(self.soar_lambda)
         if self.soar_spill_frac > 0.0:
@@ -3299,6 +3930,8 @@ class IVFPQ4DIndex:
             manifest["soarEnabled"] = True
         if self._list_slack_blocks > 0:
             manifest["listSlackBlocks"] = int(self._list_slack_blocks)
+        if self.sigma_u8 is not None:
+            manifest["sigmaScale"] = float(self.sigma_scale)
         raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
         manifest_path = out_dir / "manifest.json"
         fd, tmp_name = tempfile.mkstemp(prefix=".manifest.json.", suffix=".tmp", dir=str(out_dir))
@@ -3366,11 +3999,14 @@ class IVFPQ4DIndex:
 
             mu_c_norms_view = views.get("mu_c_norms_f32")
             b2l_view = views.get("block_to_list")
+            sigma_u8_view = views.get("sigma_u8")
             res_mu_c = bool(manifest.get("residualMuC", mu_c_norms_view is not None))
+            rad_comp = bool(manifest.get("radialComp", False))
             soar_lam = float(manifest.get("soarLambda", 0.0))
             soar_sf = float(manifest.get("soarSpillFrac", 0.0))
             soar_en = bool(manifest.get("soarEnabled", soar_sf > 0.0 and int(manifest["nlist"]) > 1))
             slack_blks = int(manifest.get("listSlackBlocks", 0))
+            sig_scale = float(manifest.get("sigmaScale", 0.0))
 
             obj = cls(
                 dim=int(manifest["dim"]),
@@ -3382,10 +4018,13 @@ class IVFPQ4DIndex:
                 mu_c_norms_f32=mu_c_norms_view,
                 block_to_list=b2l_view,
                 residual_mu_c=res_mu_c,
+                radial_comp=rad_comp,
                 soar_lambda=soar_lam,
                 soar_spill_frac=soar_sf,
                 soar_enabled=soar_en,
                 list_slack_blocks=slack_blks,
+                sigma_u8=sigma_u8_view,
+                sigma_scale=sig_scale,
                 codebook_f32=views["codebook_f32"],
                 packed_blocks=views["packed_blocks"],
                 list_block_offsets=views["list_block_offsets"],
@@ -4636,5 +5275,6 @@ class IVFMaxSimIndex:
 __all__ = [
     "IVFMaxSimIndex",
     "IVFPQ4DIndex",
+    "compute_auto_nprobe",
     "pack_allow_bitset",
 ]

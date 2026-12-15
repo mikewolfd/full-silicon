@@ -32,7 +32,9 @@ import numpy as np
 
 from fast_search.backends import cpu as _cpu_kernels
 from fast_search.profiles import DEFAULT_VPACK_CODEC
-from fast_search.codecs.common import VALID_VPACK_V3_CODECS as VALID_COMPRESSED_CODECS, VPackV3Codec as CompressedCodec
+
+CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4", "e8q_c4"]
+VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4", "e8q_c4"})
 from fast_search.backends.cpu import (
     NF4_DEFAULT_RHT_SEED,
     CpuBackendMode,

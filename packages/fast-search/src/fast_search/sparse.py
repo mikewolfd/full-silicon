@@ -12,7 +12,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
+import stat
 import struct
 from typing import Any
 
@@ -24,6 +26,29 @@ _SPARSE_FILE_MAGIC = b"FSSP0001"
 _SPARSE_HEADER_STRUCT = struct.Struct("<8sIIIQQ")  # 36 bytes -> padded to 64 bytes
 _SPARSE_HEADER_BYTES = 64
 _SPARSE_FORMAT_VERSION = 1
+
+
+def _open_regular_nofollow(path: str | Path) -> tuple[Any, int]:
+    """Open a regular file read-only while rejecting symlinks (`O_NOFOLLOW`) and non-regular files."""
+    in_path = Path(path)
+    if in_path.is_symlink():
+        raise ValueError(f"Refusing to open symlink sparse index path: {in_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(in_path), flags)
+    except OSError as exc:
+        if in_path.is_symlink():
+            raise ValueError(f"Refusing to open symlink sparse index path: {in_path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to open non-regular sparse index path: {in_path}")
+        fp = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fp, int(st.st_size)
 
 
 def _canonicalize_terms(
@@ -510,44 +535,51 @@ class SparseInvertedIndex:
     def open(cls, path: str | Path, *, mmap: bool = True) -> SparseInvertedIndex:
         """Open a saved `FSSP0001` sparse postings index (zero-copy mmap by default)."""
         in_path = Path(path)
-        with open(in_path, "rb") as fp:
+        fp, actual_size = _open_regular_nofollow(in_path)
+        try:
             header = fp.read(_SPARSE_HEADER_BYTES)
-        if len(header) < _SPARSE_HEADER_BYTES:
-            raise ValueError(f"Truncated sparse index header in {in_path}")
-        magic, version, num_docs, vocab_size, nnz, _ = _SPARSE_HEADER_STRUCT.unpack(
-            header[: _SPARSE_HEADER_STRUCT.size]
-        )
-        if magic != _SPARSE_FILE_MAGIC:
-            raise ValueError(f"Invalid sparse index magic in {in_path}: {magic!r}")
-        if version != _SPARSE_FORMAT_VERSION:
-            raise ValueError(f"Unsupported sparse index version {version} in {in_path}")
-
-        off_start = _SPARSE_HEADER_BYTES
-        off_bytes = (vocab_size + 1) * 8
-        doc_start = off_start + off_bytes
-        doc_bytes = nnz * 4
-        wt_start = doc_start + doc_bytes
-        wt_bytes = nnz * 4
-        expected_size = wt_start + wt_bytes
-        actual_size = in_path.stat().st_size
-        if actual_size != expected_size:
-            raise ValueError(f"Corrupt sparse index size in {in_path}: expected {expected_size} B, got {actual_size} B")
-
-        if mmap:
-            mm = np.memmap(in_path, dtype=np.uint8, mode="r")
-            offsets = np.frombuffer(mm, dtype="<i8", count=vocab_size + 1, offset=off_start)
-            doc_ids = np.frombuffer(mm, dtype="<i4", count=nnz, offset=doc_start)
-            weights = np.frombuffer(mm, dtype="<f4", count=nnz, offset=wt_start)
-            return cls(
-                term_offsets=offsets,
-                posting_doc_ids=doc_ids,
-                posting_weights=weights,
-                num_docs=num_docs,
-                vocab_size=vocab_size,
-                _mmap_buf=mm,
+            if len(header) < _SPARSE_HEADER_BYTES:
+                raise ValueError(f"Truncated sparse index header in {in_path}")
+            magic, version, num_docs, vocab_size, nnz, _ = _SPARSE_HEADER_STRUCT.unpack(
+                header[: _SPARSE_HEADER_STRUCT.size]
             )
+            if magic != _SPARSE_FILE_MAGIC:
+                raise ValueError(f"Invalid sparse index magic in {in_path}: {magic!r}")
+            if version != _SPARSE_FORMAT_VERSION:
+                raise ValueError(f"Unsupported sparse index version {version} in {in_path}")
 
-        raw = in_path.read_bytes()
+            off_start = _SPARSE_HEADER_BYTES
+            off_bytes = (vocab_size + 1) * 8
+            doc_start = off_start + off_bytes
+            doc_bytes = nnz * 4
+            wt_start = doc_start + doc_bytes
+            wt_bytes = nnz * 4
+            expected_size = wt_start + wt_bytes
+            if actual_size != expected_size:
+                raise ValueError(
+                    f"Corrupt sparse index size in {in_path}: expected {expected_size} B, got {actual_size} B"
+                )
+
+            if mmap:
+                fp.seek(0)
+                mm = np.memmap(fp, dtype=np.uint8, mode="r")
+                offsets = np.frombuffer(mm, dtype="<i8", count=vocab_size + 1, offset=off_start)
+                doc_ids = np.frombuffer(mm, dtype="<i4", count=nnz, offset=doc_start)
+                weights = np.frombuffer(mm, dtype="<f4", count=nnz, offset=wt_start)
+                return cls(
+                    term_offsets=offsets,
+                    posting_doc_ids=doc_ids,
+                    posting_weights=weights,
+                    num_docs=num_docs,
+                    vocab_size=vocab_size,
+                    _mmap_buf=mm,
+                )
+
+            fp.seek(0)
+            raw = fp.read()
+        finally:
+            fp.close()
+
         offsets = np.frombuffer(raw, dtype="<i8", count=vocab_size + 1, offset=off_start).copy()
         doc_ids = np.frombuffer(raw, dtype="<i4", count=nnz, offset=doc_start).copy()
         weights = np.frombuffer(raw, dtype="<f4", count=nnz, offset=wt_start).copy()
@@ -854,9 +886,21 @@ def build_sparse_index(
     )
 
 
-def open_sparse_index(path: str | Path, *, mmap: bool = True) -> SparseInvertedIndex:
-    """Convenience loader for `SparseInvertedIndex.open`."""
-    return SparseInvertedIndex.open(path, mmap=mmap)
+def open_sparse_index(path: str | Path, *, mmap: bool = True) -> Any:
+    """Open a learned-sparse index via magic dispatch (`FSSP0001` or `FSSP0002`)."""
+    in_path = Path(path)
+    fp, _ = _open_regular_nofollow(in_path)
+    try:
+        magic = fp.read(8)
+    finally:
+        fp.close()
+    if magic == _SPARSE_FILE_MAGIC:
+        return SparseInvertedIndex.open(in_path, mmap=mmap)
+    if magic == b"FSSP0002":
+        from .sparse_v2 import open_sparse_index_v2
+
+        return open_sparse_index_v2(in_path, mmap=mmap)
+    raise ValueError(f"Invalid sparse index magic in {in_path}: {magic!r}")
 
 
 __all__ = [

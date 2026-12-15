@@ -82,7 +82,7 @@ def domains(args, vp):
         families = [f for f in families if f != "ivf_maxsim"]
     choices = dict(
         family=FAMILIES,
-        codec=(*V2, *OSQ, *sorted(VALID_VPACK_V3_CODECS)),
+        codec=tuple(dict.fromkeys((*V2, *OSQ, *sorted(VALID_VPACK_V3_CODECS)))),
         precision=("none", "fp16", "packed10", "grouped9"),
         l5_encoder=vp.L5_ENCODERS,
         l5_compand_mode=vp.L5_COMPAND_MODES,
