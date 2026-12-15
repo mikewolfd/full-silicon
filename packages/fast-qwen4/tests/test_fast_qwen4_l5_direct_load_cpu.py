@@ -530,14 +530,27 @@ def test_partial_l5_dir_e8_conflict_and_disjoint_e8_l5_mix(
             base_dir, e8_dir=e8_overlap, l5_dir=l5_partial, cold_expert_offload_ratio=0.0
         )
 
-    # Dense manifest rejected on Qwen4 MoE loader & out-of-range layer rejected
-    dense_l5 = tmp_path / "l5_dense_wrong_kind"
+    # Unsupported dense projection, invalid manifest kind, and out-of-range layer rejected
+    dense_l5 = tmp_path / "l5_dense_unsupported_proj"
     rel_d = save_l5_layer_safetensors(
         dense_l5, 0, {"layers.0.mlp.down_proj.fused": mx.zeros((4, 6), dtype=mx.uint32)}
     )
     write_l5_manifest(dense_l5, kind="dense", layer_files={0: rel_d})
-    with pytest.raises(ValueError, match="requires L5 manifest kind"):
+    with pytest.raises(ValueError, match="Unsupported Qwen4 L5 projection"):
         load_qwen4_model(base_dir, l5_dir=dense_l5, cold_expert_offload_ratio=0.0)
+
+    import fast_shared.l5_io as l5_io_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            l5_io_mod,
+            "discover_l5_layer_files",
+            lambda _d: l5_io_mod.L5LayerManifest(
+                root=dense_l5, kind="bogus", layer_files={0: rel_d}
+            ),
+        )
+        with pytest.raises(ValueError, match="requires L5 manifest kind"):
+            load_qwen4_model(base_dir, l5_dir=dense_l5, cold_expert_offload_ratio=0.0)
 
     bad_range = tmp_path / "l5_bad_range"
     rel_b = save_l5_layer_safetensors(

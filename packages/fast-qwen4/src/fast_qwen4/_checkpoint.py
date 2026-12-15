@@ -73,6 +73,65 @@ _OMX_EXPERT_SUFFIXES = frozenset(
     {"hot_weight", "hot_scales", "hot_biases", "xort_packed", "xort_meta"}
 )
 
+_QWEN4_L5_SHARED_EXPERT_FIELDS = frozenset(
+    {
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj",
+    }
+)
+_QWEN4_L5_LINEAR_ATTN_FIELDS = frozenset(
+    {
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.in_proj_b",
+        "linear_attn.in_proj_a",
+        "linear_attn.out_proj",
+    }
+)
+_QWEN4_L5_FULL_ATTN_FIELDS = frozenset(
+    {
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+    }
+)
+
+
+def _allowed_qwen4_l5_dense_fields(layer_type: str) -> frozenset[str]:
+    attn_fields = (
+        _QWEN4_L5_LINEAR_ATTN_FIELDS
+        if layer_type == "linear_attention"
+        else _QWEN4_L5_FULL_ATTN_FIELDS
+    )
+    return attn_fields | _QWEN4_L5_SHARED_EXPERT_FIELDS
+
+
+def _resolve_module_attr(root, rel_path: str):
+    parts = rel_path.split(".")
+    parent = root
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    attr = parts[-1]
+    return parent, attr, getattr(parent, attr)
+
+
+def _pop_retained_biases(module, fields, values, names) -> dict[str, mx.array]:
+    retained: dict[str, mx.array] = {}
+    if not fields:
+        return retained
+    for rel in fields:
+        bk = f"{rel}.bias"
+        if bk in values:
+            target = module
+            for part in rel.split("."):
+                target = getattr(target, part, None)
+            if getattr(target, "bias", None) is not None:
+                retained[rel] = values.pop(bk)
+                names.pop(bk, None)
+    return retained
+
 
 def _is_omx_switch_glu_field(field: str) -> bool:
     for prefix in ("mlp.switch_mlp.", "mlp.experts."):
@@ -932,7 +991,8 @@ def _complete(
     e8_backend="auto",
     e8_fused_swiglu_min_rows=256,
     l5_manifest=None,
-    l5_layer_set=None,
+    l5_moe_layer_set=None,
+    l5_dense_fields_by_layer=None,
     l5_backend="auto",
     l5_fused_swiglu_min_rows=128,
     xort_manifest=None,
@@ -966,11 +1026,20 @@ def _complete(
                 and e8_layer_set is not None
                 and int(leaf) in e8_layer_set
             )
-            is_l5_layer = (
+            is_l5_moe_layer = (
                 parts == ["layers", leaf]
                 and l5_manifest is not None
-                and l5_layer_set is not None
-                and int(leaf) in l5_layer_set
+                and l5_moe_layer_set is not None
+                and int(leaf) in l5_moe_layer_set
+            )
+            l5_dense_fields = (
+                l5_dense_fields_by_layer.get(int(leaf))
+                if (
+                    parts == ["layers", leaf]
+                    and l5_manifest is not None
+                    and l5_dense_fields_by_layer
+                )
+                else None
             )
             is_omx_layer = (
                 parts == ["layers", leaf]
@@ -994,7 +1063,7 @@ def _complete(
                 else None
             )
             is_custom_adapter_layer = (
-                is_e8_layer or is_l5_layer or is_omx_layer or is_xort_moe_layer
+                is_e8_layer or is_l5_moe_layer or is_omx_layer or is_xort_moe_layer
             )
             omx_values: dict[str, mx.array] = {}
             if is_omx_layer:
@@ -1041,22 +1110,86 @@ def _complete(
                     _bind_mixed_switch_glu(
                         c, module.mlp.switch_mlp, layer_idx, values, names
                     )
-            xort_retained_biases: dict[str, mx.array] = {}
-            if xort_dense_fields:
-                for rel in xort_dense_fields:
-                    bk = f"{rel}.bias"
-                    if bk in values:
-                        target = module
-                        for part in rel.split("."):
-                            target = getattr(target, part, None)
-                        if getattr(target, "bias", None) is not None:
-                            xort_retained_biases[rel] = values.pop(bk)
-                            names.pop(bk, None)
-            _fill(c, module, values, names, skip_paths=xort_dense_fields)
+            l5_retained_biases = _pop_retained_biases(
+                module, l5_dense_fields, values, names
+            )
+            xort_retained_biases = _pop_retained_biases(
+                module, xort_dense_fields, values, names
+            )
+            skip_dense_fields = (
+                (l5_dense_fields | xort_dense_fields)
+                if (l5_dense_fields and xort_dense_fields)
+                else (l5_dense_fields or xort_dense_fields)
+            )
+            _fill(c, module, values, names, skip_paths=skip_dense_fields)
             if values:
                 raise ValueError(
                     f"Unrecognized tensors in {component}: {sorted(values)}"
                 )
+            if l5_dense_fields:
+                from fast_shared.l5_io import (
+                    _build_l5_switch_glu_from_tensors,
+                    load_l5_layer_tensors,
+                    load_l5_linear,
+                )
+
+                layer_idx = int(leaf)
+                l5_tensors = load_l5_layer_tensors(
+                    l5_manifest.root, layer_idx, l5_manifest.layer_files[layer_idx]
+                )
+                try:
+                    for rel in sorted(l5_dense_fields):
+                        stem = f"layers.{layer_idx}.{rel}"
+                        parent_mod, attr, target = _resolve_module_attr(module, rel)
+                        has_expected_bias = getattr(target, "bias", None) is not None
+                        fb_bias = l5_retained_biases.get(rel)
+                        if (
+                            has_expected_bias
+                            and fb_bias is None
+                            and f"{stem}.bias" not in l5_tensors
+                        ):
+                            raise ValueError(
+                                f"Missing Qwen4 checkpoint tensor {rel}.bias"
+                            )
+                        l5_mod = load_l5_linear(
+                            l5_tensors,
+                            stem,
+                            manifest=l5_manifest,
+                            backend=l5_backend,
+                            fallback_bias=fb_bias,
+                        )
+                        exp_out, exp_in = (
+                            int(target.weight.shape[0]),
+                            int(target.weight.shape[1]),
+                        )
+                        if (
+                            int(l5_mod.out_features) != exp_out
+                            or int(l5_mod.in_features) != exp_in
+                        ):
+                            raise ValueError(
+                                f"L5 projection {stem} expected shape "
+                                f"({exp_out}, {exp_in}), got "
+                                f"({l5_mod.out_features}, {l5_mod.in_features})"
+                            )
+                        if l5_mod.bias is not None and tuple(
+                            int(d) for d in l5_mod.bias.shape
+                        ) != (exp_out,):
+                            raise ValueError(
+                                f"L5 projection {stem}.bias expected shape "
+                                f"({exp_out},), got "
+                                f"{tuple(int(d) for d in l5_mod.bias.shape)}"
+                            )
+                        setattr(parent_mod, attr, l5_mod)
+                    if is_l5_moe_layer:
+                        module.mlp.switch_mlp = _build_l5_switch_glu_from_tensors(
+                            l5_tensors,
+                            layer_idx,
+                            manifest=l5_manifest,
+                            fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
+                            backend=l5_backend,
+                        )
+                finally:
+                    del l5_tensors
             if hasattr(module, "pack"):
                 module.pack(release_sources=True)
             if is_e8_layer:
@@ -1071,7 +1204,7 @@ def _complete(
                     fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                     backend=e8_backend,
                 )
-            elif is_l5_layer:
+            elif is_l5_moe_layer and not l5_dense_fields:
                 from fast_shared.l5_io import load_l5_switch_glu_adapter
 
                 layer_idx = int(leaf)
@@ -1515,29 +1648,79 @@ def load_qwen4_model(
 
     l5_manifest = None
     l5_layer_set: set[int] = set()
+    l5_moe_layer_set: set[int] = set()
+    l5_incomplete_moe_layers: list[tuple[int, str, str]] = []
+    l5_dense_fields_by_layer: dict[int, set[str]] = {}
+    l5_dense_bias_fields_by_layer: dict[int, set[str]] = {}
+    l5_projection_count = 0
     if l5_dir is not None:
-        from fast_shared.l5_io import discover_l5_layer_files
+        from fast_shared.l5_io import (
+            discover_l5_layer_files,
+            discover_l5_layer_projections,
+        )
 
         l5_manifest = discover_l5_layer_files(l5_dir)
-        if l5_manifest.kind not in ("moe", "mixed"):
+        if l5_manifest.kind not in ("dense", "moe", "mixed"):
             raise ValueError(
-                f"Qwen4 MoE direct load requires L5 manifest kind 'moe' or 'mixed', "
+                f"Qwen4 direct load requires L5 manifest kind 'dense', 'moe', or 'mixed', "
                 f"got {l5_manifest.kind!r} in {l5_manifest.root}"
             )
-        bad_l5_layers = [
-            li
-            for li in l5_manifest.layer_files
-            if not (0 <= li < config.num_hidden_layers)
-        ]
-        if bad_l5_layers:
-            raise ValueError(
-                f"L5 manifest contains layer indices out of range "
-                f"[0, {config.num_hidden_layers}): {bad_l5_layers}"
-            )
+        l5_fused_by_layer, l5_bias_by_layer = discover_l5_layer_projections(
+            l5_manifest, num_hidden_layers=config.num_hidden_layers
+        )
         l5_layer_set = set(l5_manifest.layer_files)
+        for li, stems in sorted(l5_fused_by_layer.items()):
+            pfx = f"layers.{li}."
+            sw_pfx = f"{pfx}mlp.switch_mlp."
+            gu_stem = f"{sw_pfx}gate_up_proj"
+            dn_stem = f"{sw_pfx}down_proj"
+            l5_projection_count += len(stems)
+            sw_stems = {s for s in stems if s.startswith(sw_pfx)}
+            unexpected_sw = sorted(sw_stems - {gu_stem, dn_stem})
+            if unexpected_sw:
+                raise ValueError(
+                    f"Unsupported Qwen4 L5 SwitchGLU projection(s) on layer {li}: "
+                    f"{unexpected_sw}"
+                )
+            has_gu = gu_stem in sw_stems
+            has_dn = dn_stem in sw_stems
+            if has_gu or has_dn:
+                l5_moe_layer_set.add(li)
+                if has_gu != has_dn:
+                    l5_incomplete_moe_layers.append((li, gu_stem, dn_stem))
+            dense_fields = {
+                s[len(pfx) :] for s in stems if not s.startswith(sw_pfx)
+            }
+            if dense_fields:
+                allowed_dense = _allowed_qwen4_l5_dense_fields(config.layer_types[li])
+                unexpected_dense = sorted(dense_fields - allowed_dense)
+                if unexpected_dense:
+                    raise ValueError(
+                        f"Unsupported Qwen4 L5 projection(s) on layer {li} "
+                        f"(layer_type={config.layer_types[li]!r}): {unexpected_dense}; "
+                        f"supported dense fields: {sorted(allowed_dense)}"
+                    )
+                l5_dense_fields_by_layer[li] = dense_fields
+                l5_dense_bias_fields_by_layer[li] = {
+                    s[len(pfx) :]
+                    for s in l5_bias_by_layer.get(li, ())
+                    if s[len(pfx) :] in dense_fields
+                }
+        if l5_manifest.kind == "dense" and l5_moe_layer_set:
+            raise ValueError(
+                f"L5 manifest kind 'dense' in {l5_manifest.root} cannot contain "
+                f"MoE switch_mlp projections (layers {sorted(l5_moe_layer_set)}); "
+                "use kind 'moe' or 'mixed'"
+            )
+        if l5_manifest.kind == "moe" and l5_dense_fields_by_layer:
+            raise ValueError(
+                f"L5 manifest kind 'moe' in {l5_manifest.root} cannot contain "
+                f"dense projections (layers {sorted(l5_dense_fields_by_layer)}); "
+                "use kind 'dense' or 'mixed'"
+            )
 
-    if e8_layer_set and l5_layer_set:
-        overlap = sorted(e8_layer_set & l5_layer_set)
+    if e8_layer_set and l5_moe_layer_set:
+        overlap = sorted(e8_layer_set & l5_moe_layer_set)
         if overlap:
             raise ValueError(
                 f"Conflicting e8_dir and l5_dir both cover layer indices: {overlap}"
@@ -1597,11 +1780,22 @@ def load_qwen4_model(
             raise ValueError(
                 f"Conflicting xort_dir and e8_dir both cover layer indices: {overlap}"
             )
-    if xort_moe_layer_set and l5_layer_set:
-        overlap = sorted(xort_moe_layer_set & l5_layer_set)
+    if xort_moe_layer_set and l5_moe_layer_set:
+        overlap = sorted(xort_moe_layer_set & l5_moe_layer_set)
         if overlap:
             raise ValueError(
                 f"Conflicting xort_dir and l5_dir both cover layer indices: {overlap}"
+            )
+    if xort_dense_fields_by_layer and l5_dense_fields_by_layer:
+        dense_overlap = sorted(
+            f"layers.{li}.{rel}"
+            for li in (set(xort_dense_fields_by_layer) & set(l5_dense_fields_by_layer))
+            for rel in (xort_dense_fields_by_layer[li] & l5_dense_fields_by_layer[li])
+        )
+        if dense_overlap:
+            raise ValueError(
+                f"Conflicting xort_dir and l5_dir both cover dense projections: "
+                f"{dense_overlap}"
             )
 
     omx_meta = None
@@ -1637,12 +1831,19 @@ def load_qwen4_model(
             f"Layers {sorted(omx_layer_set)} contain oMX-XORT expert tensors without "
             "config.json['omx_xort'] metadata"
         )
-    if omx_layer_set and (e8_layer_set or l5_layer_set or xort_moe_layer_set):
-        overlap = sorted(omx_layer_set & (e8_layer_set | l5_layer_set | xort_moe_layer_set))
+    if omx_layer_set and (e8_layer_set | l5_moe_layer_set | xort_moe_layer_set):
+        overlap = sorted(
+            omx_layer_set & (e8_layer_set | l5_moe_layer_set | xort_moe_layer_set)
+        )
         if overlap:
             raise ValueError(
                 f"Conflicting oMX-XORT and e8_dir/l5_dir/xort_dir both cover layer indices: {overlap}"
             )
+    if l5_incomplete_moe_layers:
+        li, gu_stem, dn_stem = l5_incomplete_moe_layers[0]
+        raise ValueError(
+            f"L5 layer {li} must provide both {gu_stem!r} and {dn_stem!r}"
+        )
     if omx_layer_set and mixed_layer_set:
         overlap = sorted(omx_layer_set & mixed_layer_set)
         if overlap:
@@ -1650,7 +1851,7 @@ def load_qwen4_model(
                 f"Conflicting oMX-XORT and mixed-bit SwitchGLU tensors cover layer indices: {overlap}"
             )
 
-    custom_adapter_layers = e8_layer_set | l5_layer_set | xort_moe_layer_set
+    custom_adapter_layers = e8_layer_set | l5_moe_layer_set | xort_moe_layer_set
     all_layers_resident_custom = (
         len(custom_adapter_layers | mixed_layer_set | omx_layer_set) == config.num_hidden_layers
     )
@@ -1791,6 +1992,7 @@ def load_qwen4_model(
         lm_head_sources: dict[str, tuple[Path, str]] = {}
         skipped_e8_moe_keys = 0
         skipped_l5_moe_keys = 0
+        skipped_l5_dense_keys = 0
         skipped_xort_moe_keys = 0
         skipped_xort_dense_keys = 0
         for original, path in index.items():
@@ -1821,15 +2023,30 @@ def load_qwen4_model(
                 if layer_idx in e8_layer_set:
                     skipped_e8_moe_keys += 1
                     continue
-            if (
-                l5_layer_set
-                and component.startswith("layers.")
-                and field.startswith(("mlp.switch_mlp.", "mlp.experts."))
-            ):
+            if l5_layer_set and component.startswith("layers."):
                 layer_idx = int(component.split(".", 1)[1])
-                if layer_idx in l5_layer_set:
+                if layer_idx in l5_moe_layer_set and field.startswith(
+                    ("mlp.switch_mlp.", "mlp.experts.")
+                ):
                     skipped_l5_moe_keys += 1
                     continue
+                l5_dense = l5_dense_fields_by_layer.get(layer_idx)
+                if l5_dense:
+                    if (
+                        field.endswith(
+                            (".weight", ".scales", ".biases", ".weight_scale_inv")
+                        )
+                        and field.rsplit(".", 1)[0] in l5_dense
+                    ):
+                        skipped_l5_dense_keys += 1
+                        continue
+                    if (
+                        field.endswith(".bias")
+                        and field.rsplit(".", 1)[0]
+                        in l5_dense_bias_fields_by_layer.get(layer_idx, ())
+                    ):
+                        skipped_l5_dense_keys += 1
+                        continue
             if xort_layer_set and component.startswith("layers."):
                 layer_idx = int(component.split(".", 1)[1])
                 if layer_idx in xort_moe_layer_set and field.startswith(
@@ -2090,7 +2307,8 @@ def load_qwen4_model(
                         e8_backend=e8_backend,
                         e8_fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                         l5_manifest=l5_manifest,
-                        l5_layer_set=l5_layer_set,
+                        l5_moe_layer_set=l5_moe_layer_set,
+                        l5_dense_fields_by_layer=l5_dense_fields_by_layer,
                         l5_backend=l5_backend,
                         l5_fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
                         xort_manifest=xort_manifest,
@@ -2127,13 +2345,14 @@ def load_qwen4_model(
             }
         if l5_manifest is not None:
             opened_base_shards = sorted(p.name for p in by_shard.keys())
-            skipped_moe_only_shards = sorted(
+            skipped_base_shards = sorted(
                 p.name for p in (all_base_shards - set(by_shard.keys()))
             )
             model._l5_dir = l5_manifest.root
             model._l5_backend = str(l5_backend)
             model._l5_load_stats = {
                 "format_version": l5_manifest.format_version,
+                "codec": l5_manifest.codec,
                 "kind": l5_manifest.kind,
                 "box_bits": l5_manifest.box_bits,
                 "symmetric": l5_manifest.symmetric,
@@ -2143,10 +2362,16 @@ def load_qwen4_model(
                 "fused_swiglu_min_rows": int(l5_fused_swiglu_min_rows),
                 "loaded_l5_layers": sorted(l5_layer_set),
                 "loaded_l5_layer_count": len(l5_layer_set),
+                "loaded_l5_moe_layers": sorted(l5_moe_layer_set),
+                "loaded_l5_dense_layers": sorted(l5_dense_fields_by_layer),
+                "loaded_l5_projection_count": l5_projection_count,
                 "skipped_moe_tensor_count": skipped_l5_moe_keys,
+                "skipped_dense_tensor_count": skipped_l5_dense_keys,
+                "skipped_tensor_count": skipped_l5_moe_keys + skipped_l5_dense_keys,
                 "total_base_shards": len(all_base_shards),
                 "opened_base_shards": len(opened_base_shards),
-                "skipped_moe_only_shards": skipped_moe_only_shards,
+                "skipped_moe_only_shards": skipped_base_shards,
+                "skipped_base_shards": skipped_base_shards,
             }
         if xort_manifest is not None:
             opened_base_shards = sorted(p.name for p in by_shard.keys())
