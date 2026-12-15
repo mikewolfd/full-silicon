@@ -1,0 +1,31 @@
+# Scope & Non-Claims for `lean4_bfbm_landmarks`
+
+This document states precisely what is machine-checked in Lean 4.36 (`FlatOrthGlobalProofs.lean` and `NestedLatticeRealProofs.lean`), what relies on standard Lean/Mathlib axioms, and what remains outside the scope of these formal proofs.
+
+## Proved Theorems & Axiom Profile
+
+- **Axioms:** All 27 frozen theorems (`7` in `FlatOrthGlobalSpec.lean` + `20` in `NestedLatticeRealSpec.lean`) use strictly the standard Lean 4 / Mathlib axiom allowlist `[propext, Classical.choice, Quot.sound]`.
+- **Forbidden constructs:** Zero `sorry`, zero `admit`, zero custom `axiom`, zero `native_decide`, zero `Lean.ofReduceBool`, zero `Lean.trustCompiler`, zero `unsafe` / `implemented_by`.
+- **Kernel checks:** Every finite case check (`validRowPair_{1..4}`, `gf32` field/cube/bit/ANF lemmas) uses pure-kernel `decide` over tiny domains (at most $5 \times 32^2 = 5{,}120$ elements for the bit-XOR table `hbit_add`, $32^2 = 1{,}024$ for binary `GF(32)` tables, and $5^2 = 25$ elements per row for `O(5)` uniqueness) — never `native_decide`.
+
+## Exact Mathematical Scope
+
+### Module 1: `FlatOrthGlobalProofs.lean` (`BFBMFlatOrth`)
+- **What IS proved:**
+  1. `minimax_two_orthonormal_five_41_split` & `minimax_two_orthonormal_five_41_attained`: exact `(4, 1)` sign-split lower bound $4 \le 13 M^2$ on $V_2(\mathbb{R}^5)$ and its exact sharpness witness $M = 2/\sqrt{13}$.
+  2. `o5_no_zero_below_two_div_sqrt13`: any $Q \in O(5)$ ($Q Q^\top = I$) with a zero entry satisfies $4 \le 13 M^2$.
+  3. `minimax_flat_orth_O5_exact` & `Q5_circ_orthogonal_and_flat`: exact global minimax coherence $\mu^*(O(5)) = 6/11$ over all $Q \in O(5)$ with rational attainment by $Q_{5,\mathrm{circ}}$.
+  4. `minimax_flat_orth_O5_unique`: exact global uniqueness of $Q_{5,\mathrm{circ}}$ up to signed row and column permutations among all $Q \in O(5)$ attaining $|Q_{ij}| \le 6/11$.
+  5. `minimax_flat_orth_odd_strict_gt_stiefel`: for every $k \ge 2$ ($r = 2k+1 \ge 5$) and every $Q \in O(2k+1)$ ($Q Q^\top = I$) with $|Q_{ij}| \le M$, $2/\sqrt{8k+1} < M$ strictly.
+- **What is NOT claimed:**
+  - Exact closed-form values of $\mu^*(O(7))$ or $\mu^*(O(9))$ are NOT proved here; `minimax_flat_orth_odd_strict_gt_stiefel` proves the strict separation $\mu^*(O(2k+1)) > 2/\sqrt{8k+1}$ for all $k \ge 2$, leaving exact computation of $\mu^*(O(7)) \in (2/5, (5 + 7\sqrt{7})/53]$ ($\approx 0.443778$) and $\mu^*(O(9)) \in (2/\sqrt{33}, (3 + \sqrt{3})/12]$ ($\approx 0.394338$) open (upper-bound witnesses certified in `research/lean4-companions/lean4_flat_orth/exact_algebra_r579.py`).
+
+### Module 2: `NestedLatticeRealProofs.lean` (`BFBMNestedLattice`)
+- **What IS proved:**
+  1. Full-$\mathbb{R}$ hexagonal lattice $A_2 \subset H_2 = \{x \in \mathbb{R}^3 : x_0 + x_1 + x_2 = 0\}$: $\phi_{A_2}$ preserves $A_2$ with $\sqrt{3}$-scaling and coset index $3$, $\lambda_1^2(A_2) \ge 2$, sharp 3-point variance floor $\operatorname{Var}(C) \ge 2/3$, non-rep-tile for $\phi_{A_2}(A_2) \subset A_2$ for all real shifts $s \in \mathbb{R}^3$ and all nonempty finite $C \subseteq \mathbb{R}^3$, and non-rep-tile for $\alpha \cdot A_2$ for EVERY real $\alpha > 1$, every real shift $s \in H_2$, and every finite pairwise-interior-disjoint $C \subseteq H_2$ (no lattice-alignment precondition).
+  2. Full-$\mathbb{R}^{32}$ Barnes–Wall $BW_{32}$ and $L_5$: exact $\mathbb{F}_{32} = \mathbb{F}_2[t]/(t^5+t^2+1)$ parity-check definition of $\mathrm{eBCH}[32,21,6]$ with $d_{\min} \ge 6$, $\mathrm{RM}(2,5) \subseteq \mathrm{eBCH}[32,21,6]$, $BW_{32} \subseteq L_5$, $\phi_{32} = I_{16} \otimes R_2$ ($R_2 = \begin{pmatrix}1 & -1\\ 1 & 1\end{pmatrix}$) preserves both $L_5$ and $BW_{32}$ with $\sqrt{2}$-scaling, $\lambda_1^2(L_5) \ge 24$, and full-$\mathbb{R}^{32}$ Voronoi non-rep-tile obstructions for both $\phi_{32}(L_5) \subset L_5$ and $\phi_{32}(BW_{32}) \subset BW_{32}$ for all real shifts $s \in \mathbb{R}^{32}$ and all nonempty finite $C \subseteq \mathbb{R}^{32}$.
+  3. True Mathlib `MeasureTheory.volume` continuous Lebesgue-measure theorems on $\mathbb{R}^d$: exact continuous parallel-axis identity (`continuous_parallel_axis_identity`), exact continuous symmetric-difference excess distortion identity (`continuous_symm_diff_excess_identity`), and strict Voronoi-folding excess distortion $\Delta D_{\mathrm{nest}} > 0$ (`continuous_voronoi_folding_strict_excess`).
+- **What is NOT claimed:**
+  - `A2_real_scaled_not_voronoi_reptile` covers arbitrary real scales $\alpha > 1$ for $A_2$ specifically; for $L_5$ and $BW_{32}$, the proved non-rep-tile theorems target the canonical $\sqrt{2}$-similarity sublattices $\phi_{32}(L_5)$ and $\phi_{32}(BW_{32})$ rather than arbitrary real scales $\alpha > 1$.
+  - Part C (`continuous_parallel_axis_identity`, `continuous_symm_diff_excess_identity`, `continuous_voronoi_folding_strict_excess`) is proved as a general measure-theoretic framework on $\mathbb{R}^d$; none of the three theorems is instantiated on a concrete lattice polytope ($A_2$, $D_4$, $E_8$, $BW_{32}$, or $L_5$) inside Lean (and applying Part C to $A_2 \subset H_2 \subset \mathbb{R}^3$ also requires passing to an explicit 2D isometric chart $\mathbb{R}^2 \simeq H_2$, since $H_2$ has zero 3D Lebesgue measure).
+  - Note on `InL5` and `InBW32` vs. `packages/fast-shared/src/fast_shared/l5_lattice.py`: `InL5` ($\lambda_1^2 = 24$, $\operatorname{covol} = 2^{43}$) and `InBW32` ($\lambda_1^2 = 32$, $\operatorname{covol} = 2^{48}$) are **$1\times$ point-for-point identical** to `l5_lattice.py`'s integer lattice predicates `is_in_l5_int(·, k_level=5)` and `is_in_l5_int(·, k_level=0)` (corresponding to $\sqrt{8}\times$ the $L_5/\sqrt{8}$ scaling, $2^{43/32}\times$ the unit-covolume normalization for $L_5$, and $2^{48/32} = 2^{3/2} = \sqrt{8}\times$ the unit-covolume normalization for $BW_{32}$). Exact $\mathbb{F}_2$-linear equivalence between the $(1, x, x^3)$ parity-check kernel `InEBCH32` over $\mathbb{F}_{32} = \mathbb{F}_2[t]/(t^5+t^2+1)$ and the $16 + 5 = 21$ generators of `RM(2,5)` plus `u_j(x) = Tr_{GF(32)/GF(2)}(t^j * x^{11})` (`j = 0..4`) used by `l5_lattice.py` is verified independently without floats in [verify_bfbm_exact_q.py](verify_bfbm_exact_q.py), not inside Lean.
