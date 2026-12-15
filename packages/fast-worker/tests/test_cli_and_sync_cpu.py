@@ -4150,7 +4150,7 @@ def test_cli_code_fingerprint_warning_and_restart_reexec_fs_bj2o(
     cap_match = capsys.readouterr()
     assert "CODE" in cap_match.out
     assert live_fp.split("+")[1][:8] in cap_match.out
-    assert "daemon running older fast-worker code" not in cap_match.err
+    assert "daemon running different fast-worker code" not in cap_match.err
 
     # 2. Mismatched coordinator/node fingerprint -> single-line warning on stderr.
     node_old = NodeRecord(
@@ -4169,7 +4169,8 @@ def test_cli_code_fingerprint_warning_and_restart_reexec_fs_bj2o(
     assert cli.main(["status"]) == 0
     cap_old = capsys.readouterr()
     assert "deadbeef" in cap_old.out
-    assert "daemon running older fast-worker code" in cap_old.err
+    assert "daemon running different fast-worker code" in cap_old.err
+    assert "daemon running older fast-worker code" not in cap_old.err
     assert "fast-worker restart --when-idle" in cap_old.err
     assert len(cap_old.err.strip().splitlines()) == 1
 

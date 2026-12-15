@@ -2004,6 +2004,10 @@ class WorkerAgent:
             snap_fp_fn = getattr(self._resident, "snapshot_footprint_gb", None)
             if callable(snap_fp_fn):
                 resident_footprint_gb = snap_fp_fn()
+        try:
+            self_pgid = os.getpgrp()
+        except OSError:
+            self_pgid = 0
         for entry, handle, uses_legacy_lock, acquiring_legacy_lock in entry_snaps:
             is_resuming_gpu = entry.job.job_id in resuming_ids
             is_paused_gpu = bool(
@@ -2018,6 +2022,18 @@ class WorkerAgent:
             if handle is not None and handle.is_running:
                 managed_pgids.add(handle.pgid)
                 managed_pids.add(handle.pid)
+                snap_detached_fn = getattr(handle, "snapshot_detached_ids", None)
+                if callable(snap_detached_fn):
+                    try:
+                        det_pids, det_pgids = snap_detached_fn()
+                        for dp in det_pids:
+                            if not isinstance(dp, bool) and int(dp) > 1:
+                                managed_pids.add(int(dp))
+                        for dg in det_pgids:
+                            if not isinstance(dg, bool) and int(dg) > 1 and int(dg) != self_pgid:
+                                managed_pgids.add(int(dg))
+                    except Exception:
+                        pass
                 if uses_legacy_lock and not is_paused_gpu:
                     self_holds_lock = True
             if (
@@ -2025,7 +2041,13 @@ class WorkerAgent:
                 or is_paused_gpu
             ):
                 if is_paused_gpu and not exclude_paused_from_counts:
-                    active_mem_gb += max(0.0, float(getattr(handle, "paused_gpu_uma_mib", 0.0) or 0.0)) / 1024.0
+                    raw_paused_mib = float(getattr(handle, "paused_gpu_uma_mib", 0.0) or 0.0)
+                    # FW-10: fall back conservatively to declared job.mem_gb when residual is unknown/0.
+                    active_mem_gb += (
+                        (raw_paused_mib / 1024.0)
+                        if (math.isfinite(raw_paused_mib) and raw_paused_mib > 0.0)
+                        else max(0.0, float(entry.job.mem_gb or 0.0))
+                    )
                 continue
             counted_jobs += 1
             active_mem_gb += float(entry.job.mem_gb)
@@ -3084,9 +3106,8 @@ class WorkerAgent:
         with self._state_lock:
             all_unpaused_gpu_pausable: list[_ActiveJob] = []
             paused_gpu_resumable: list[_ActiveJob] = []
+            other_resident_entries: list[_ActiveJob] = []
             for entry in self._active_jobs.values():
-                if not entry.job.gpu_pausable or entry.job.workload_class not in GPU_WORKLOAD_CLASSES:
-                    continue
                 if entry.phase == "finishing":
                     continue
                 if entry.cancel_requested or entry.preempt_requested or entry.fencing_aborted:
@@ -3094,15 +3115,21 @@ class WorkerAgent:
                 handle = entry.handle
                 if handle is None or not handle.is_running:
                     continue
+                if not entry.job.gpu_pausable or entry.job.workload_class not in GPU_WORKLOAD_CLASSES:
+                    if entry.job.workload_class not in GPU_WORKLOAD_CLASSES:
+                        other_resident_entries.append(entry)
+                    continue
                 if not bool(getattr(handle, "is_paused", False)):
                     all_unpaused_gpu_pausable.append(entry)
-                elif (
-                    not entry.user_paused
-                    and not entry.pressure_paused
-                    and not entry.strict_paused
-                    and (entry.preempt_paused or entry.resume_pending)
-                ):
-                    paused_gpu_resumable.append(entry)
+                else:
+                    other_resident_entries.append(entry)
+                    if (
+                        not entry.user_paused
+                        and not entry.pressure_paused
+                        and not entry.strict_paused
+                        and (entry.preempt_paused or entry.resume_pending)
+                    ):
+                        paused_gpu_resumable.append(entry)
 
         if not all_unpaused_gpu_pausable and not paused_gpu_resumable:
             return
@@ -3156,10 +3183,35 @@ class WorkerAgent:
                 if now_mono >= entry.preempt_cooldown_until:
                     unpaused_gpu_pausable.append(entry)
 
-        # Step A: cooperatively pause running gpu_pausable jobs if higher-priority/urgent GPU work waits.
+        def _snapshot_resident_context(*, exclude_job_id: str | None = None) -> list[JobRecord]:
+            snaps: list[JobRecord] = []
+            for other in other_resident_entries:
+                if exclude_job_id is not None and other.job.job_id == exclude_job_id:
+                    continue
+                h = other.handle
+                is_other_paused = bool(h is not None and getattr(h, "is_paused", False))
+                if other.job.workload_class in GPU_WORKLOAD_CLASSES and not is_other_paused:
+                    continue
+                raw_uma = float(getattr(h, "paused_gpu_uma_mib", 0.0) or 0.0) if h is not None else 0.0
+                uma_mib = raw_uma if (is_other_paused and math.isfinite(raw_uma) and raw_uma > 0.0) else 0.0
+                snaps.append(
+                    dataclasses.replace(
+                        other.job,
+                        state=JobState.RUNNING,
+                        node_id=self._node_id,
+                        paused=is_other_paused,
+                        paused_gpu_uma_mib=uma_mib,
+                        pause_requested=bool(other.user_paused),
+                        cancel_requested=bool(other.cancel_requested),
+                    )
+                )
+            return snaps
+
+        # Step A: cooperatively pause running gpu_pausable jobs if higher-priority/urgent GPU work waits
+        # and projected residual UMA + waiter.mem_gb stays within the node UMA cap (FW-10).
         if unpaused_gpu_pausable and queued_jobs:
             entry_by_id: dict[str, _ActiveJob] = {}
-            running_snaps: list[JobRecord] = []
+            running_snaps: list[JobRecord] = _snapshot_resident_context()
             for entry in unpaused_gpu_pausable:
                 entry_by_id[entry.job.job_id] = entry
                 running_snaps.append(
@@ -3168,6 +3220,7 @@ class WorkerAgent:
                         state=JobState.RUNNING,
                         node_id=self._node_id,
                         paused=False,
+                        paused_gpu_uma_mib=0.0,
                         pause_requested=bool(entry.user_paused),
                         cancel_requested=bool(entry.cancel_requested),
                     )
@@ -3198,17 +3251,23 @@ class WorkerAgent:
                         or self._has_other_active_gpu_job_locked(entry.job.job_id)
                     ):
                         continue
+                uma_overflow_resume = False
                 if queued_jobs:
+                    h = entry.handle
+                    raw_uma = float(getattr(h, "paused_gpu_uma_mib", 0.0) or 0.0) if h is not None else 0.0
+                    measured_uma = raw_uma if (math.isfinite(raw_uma) and raw_uma > 0.0) else 0.0
                     unpaused_snap = dataclasses.replace(
                         entry.job,
                         state=JobState.RUNNING,
                         node_id=self._node_id,
                         paused=False,
+                        paused_gpu_uma_mib=measured_uma,
                         pause_requested=False,
                         cancel_requested=False,
                     )
+                    ctx_snaps = _snapshot_resident_context(exclude_job_id=entry.job.job_id)
                     if find_gpu_pause_preemption_candidates(
-                        [unpaused_snap],
+                        [unpaused_snap, *ctx_snaps],
                         queued_jobs,
                         node_id=self._node_id,
                         node=local_node,
@@ -3216,7 +3275,28 @@ class WorkerAgent:
                         queues=queues_map,
                     ):
                         continue
-                self._resume_entry_if_eligible(entry, clear_preempt=True)
+                    # If measured residual after pause exceeded declared mem_gb and blocked a
+                    # waiter that would otherwise re-trigger Step A, back off before re-pausing.
+                    if (
+                        measured_uma > 0.0
+                        and (measured_uma / 1024.0) > max(0.0, float(entry.job.mem_gb or 0.0)) + 1e-9
+                        and find_gpu_pause_preemption_candidates(
+                            [dataclasses.replace(unpaused_snap, paused_gpu_uma_mib=0.0), *ctx_snaps],
+                            queued_jobs,
+                            node_id=self._node_id,
+                            node=local_node,
+                            now=now_ts,
+                            queues=queues_map,
+                        )
+                    ):
+                        uma_overflow_resume = True
+                if self._resume_entry_if_eligible(entry, clear_preempt=True) and uma_overflow_resume:
+                    with self._state_lock:
+                        strikes = entry.preempt_backoff_strikes
+                        backoff_sec = 2.0 * (2 ** min(strikes, 4))
+                        entry.preempt_backoff_strikes = min(strikes + 1, 5)
+                        entry.preempt_cooldown_until = time.monotonic() + backoff_sec
+                        entry.preempt_last_waiter_sig = waiter_sig
 
     def _burden_loop(self) -> None:
         consecutive_failures = 0
@@ -5638,6 +5718,59 @@ class WorkerAgent:
                         )
                     return
 
+            def _ensure_materialized() -> bool:
+                nonlocal syncer, workdir, probe_dir, materialized
+                if materialized:
+                    return True
+                try:
+                    if protected:
+                        self._check_protected_claim(entry)
+                    if protected and job.sync_mode == "none":
+                        probe_dir = tempfile.TemporaryDirectory(dir=self._work_root)
+                        syncer, workdir = self._resolve_syncer(job), Path(probe_dir.name)
+                    else:
+                        syncer, workdir = self._materialize_workdir(job)
+                    materialized = True
+                except FencingAbortError:
+                    self._trigger_job_abort(entry, fencing=True)
+                    return False
+                except Exception as exc:
+                    failure_reason = f"sync_error:{type(exc).__name__}:{exc}"
+                    self._ship_agent_error_log(
+                        entry,
+                        f"[fast-worker] workspace sync failed on {self._node_id}: {failure_reason}",
+                    )
+                    hb_stop.set()
+                    hb_thread.join(timeout=5.0)
+                    if entry.fencing_aborted:
+                        return False
+                    with self._state_lock:
+                        if self._reserving_strict_job_id == job.job_id:
+                            self._reserving_strict_job_id = None
+                    receipt = self._assemble_receipt(
+                        entry=entry,
+                        exec_receipt=None,
+                        state=str(JobState.FAILED),
+                        exit_code=None,
+                        failure_reason=failure_reason,
+                        pre_sample=None,
+                        post_sample=None,
+                        pre_contenders=0,
+                        artifact_names=[],
+                        pinned_cores=None,
+                    )
+                    self._safe_complete_job(
+                        entry,
+                        state=JobState.FAILED,
+                        exit_code=None,
+                        failure_reason=receipt.failure_reason,
+                        receipt=receipt,
+                        artifact_ids=[],
+                    )
+                    return False
+                entry.git_head, entry.git_dirty = _probe_git_state(workdir)
+                return True
+
             # 0. Strict eviction + Row-61 quiescence when claimed directly on an idle node.
             if self._resident and _is_strict_job(job):
                 self._resident.retire()
@@ -5656,6 +5789,31 @@ class WorkerAgent:
                 if not evict_ok:
                     with self._state_lock:
                         self._evict_busy_until = time.monotonic() + _EVICT_BUSY_COOLDOWN_SEC
+                    self._handle_strict_precheck_failure(entry)
+                    return
+                if (
+                    entry.fencing_aborted
+                    or entry.cancel_requested
+                    or self._shutdown_requested
+                    or self._drain_event.is_set()
+                    or self._stop_event.is_set()
+                ):
+                    self._handle_strict_precheck_failure(entry)
+                    return
+                # Materialize workspace AFTER eviction (so failed/fenced eviction never
+                # writes to disk) and BEFORE strict quiescence wait so bundle extraction,
+                # page-cache growth, and any brief indexing activity settle prior to
+                # launch instead of perturbing the quiet window (and sync errors fail fast).
+                # Any early return below cleans up workdir/probe_dir in the finally block.
+                if not _ensure_materialized():
+                    return
+                if (
+                    entry.fencing_aborted
+                    or entry.cancel_requested
+                    or self._shutdown_requested
+                    or self._drain_event.is_set()
+                    or self._stop_event.is_set()
+                ):
                     self._handle_strict_precheck_failure(entry)
                     return
                 quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
@@ -5701,50 +5859,8 @@ class WorkerAgent:
                 return
 
             # 2. Workspace materialization (lazy syncer for bundle; inline fast path for none).
-            if not materialized:
-                try:
-                    if protected:
-                        self._check_protected_claim(entry)
-                    if protected and job.sync_mode == "none":
-                        probe_dir = tempfile.TemporaryDirectory(dir=self._work_root)
-                        syncer, workdir = self._resolve_syncer(job), Path(probe_dir.name)
-                    else:
-                        syncer, workdir = self._materialize_workdir(job)
-                    materialized = True
-                except FencingAbortError:
-                    self._trigger_job_abort(entry, fencing=True)
-                    return
-                except Exception as exc:
-                    failure_reason = f"sync_error:{type(exc).__name__}:{exc}"
-                    self._ship_agent_error_log(
-                        entry,
-                        f"[fast-worker] workspace sync failed on {self._node_id}: {failure_reason}",
-                    )
-                    if entry.fencing_aborted:
-                        return
-                    receipt = self._assemble_receipt(
-                        entry=entry,
-                        exec_receipt=None,
-                        state=str(JobState.FAILED),
-                        exit_code=None,
-                        failure_reason=failure_reason,
-                        pre_sample=None,
-                        post_sample=None,
-                        pre_contenders=0,
-                        artifact_names=[],
-                        pinned_cores=None,
-                    )
-                    self._safe_complete_job(
-                        entry,
-                        state=JobState.FAILED,
-                        exit_code=None,
-                        failure_reason=receipt.failure_reason,
-                        receipt=receipt,
-                        artifact_ids=[],
-                    )
-                    return
-
-                entry.git_head, entry.git_dirty = _probe_git_state(workdir)
+            if not _ensure_materialized():
+                return
 
             # 3. Pre-launch telemetry, best-effort idle-server eviction for non-strict GPU jobs,
             #    and free-UMA floor check (>= max(min_free_mem_gb, job.mem_gb)).

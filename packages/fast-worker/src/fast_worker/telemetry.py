@@ -635,7 +635,11 @@ def parse_vm_stat64_bytes(
 
     Matches Apple Silicon UMA headroom accounting:
     ``reclaimable = (free - speculative) + external + purgeable``, plus bounded
-    anonymous-page compression credit when ``pressure_level != "critical"``.
+    anonymous-page compression credit only when ``pressure_level`` is ``"normal"``
+    and the compressor already holds compressed pages (``compressor_p > 0``).
+    Volatile ``purgeable`` pages are excluded from the compressible anonymous base
+    because XNU includes ``purgeable_count`` in ``internal_page_count`` and they
+    are already credited 100% in ``reclaimable``.
     """
     if len(raw) < 152 or page_size <= 0:
         return 0.0
@@ -652,14 +656,19 @@ def parse_vm_stat64_bytes(
     else:
         reclaimable_p = (free_p - speculative_p) + max(0, external_p) + max(0, purgeable_p)
 
+    # Grant bounded compression credit only under normal pressure with an observed
+    # compressor occupancy (do not invent 2:1 savings when compressor_p == 0, under
+    # warning/critical/unknown pressure, or on purgeable pages already counted above).
+    norm_pressure = (pressure_level or "unknown").strip().lower()
     credit_p = 0
-    if pressure_level != "critical":
-        if compressor_p == 0 or (compressed_p // 2) >= compressor_p:
-            credit_p = internal_p // 2
-        elif compressed_p <= compressor_p:
-            credit_p = 0
-        else:
-            credit_p = max(0, internal_p - (internal_p * compressor_p) // compressed_p)
+    if norm_pressure == "normal" and compressor_p > 0:
+        compressible_p = max(0, internal_p - max(0, purgeable_p))
+        if (compressed_p // 2) >= compressor_p:
+            credit_p = compressible_p // 2
+        elif compressed_p > compressor_p:
+            credit_p = max(
+                0, compressible_p - (compressible_p * compressor_p) // compressed_p
+            )
 
     avail_bytes = (reclaimable_p + credit_p) * int(page_size)
     return round(float(avail_bytes) / _GIB, 3)
