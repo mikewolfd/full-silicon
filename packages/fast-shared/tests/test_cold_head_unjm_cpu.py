@@ -18,6 +18,8 @@ from fast_shared import cold_head as _cold_head_mod
 from fast_shared.cold_head import (
     BitWovenQ8ColdLMHead,
     SafeTensorMMap,
+    SafeTensorRange,
+    _DARWIN_NOCACHE_ALIGNED_BUF_CHUNK,
     pack_q8_g64_to_hi4_lo4,
     save_q8_g64_bitwoven_safetensors,
 )
@@ -355,5 +357,134 @@ def test_bitwoven_sequential_lo4_bounded_cache_prune_and_overflow_parity(
                 assert stored_reads["n"] >= 2
             else:
                 assert stored_reads["n"] == 0
+            np.testing.assert_array_equal(np.asarray(got_i), ref_i)
+            np.testing.assert_array_equal(np.asarray(got_v), ref_v)
+
+
+def test_bitwoven_chunk_bytes_aligned_stride0_fallback_and_scalar_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _cold_head_mod._BITWOVEN_DIRECT_LOAD_CHUNK_BYTES == _DARWIN_NOCACHE_ALIGNED_BUF_CHUNK == (12 << 20)
+
+    vocab, dim = 64, 128
+    hi_p, lo_p, packed, _, _, _, _ = _make_bitwoven_fixture(
+        tmp_path, vocab=vocab, dim=dim, scale_dtype=mx.bfloat16, seed=404
+    )
+    del lo_p
+    row_bytes = (dim // 8) * 4
+    monkeypatch.setattr(_cold_head_mod, "_BITWOVEN_DIRECT_LOAD_CHUNK_ROWS", 16)
+    monkeypatch.setattr(_cold_head_mod, "_BITWOVEN_DIRECT_LOAD_CHUNK_BYTES", 12 << 20)
+
+    real_mv = builtins.memoryview
+
+    class _StrideZeroView:
+        def __init__(self, inner: memoryview) -> None:
+            self._inner = inner
+            self.readonly = False
+            self.c_contiguous = True
+            self.nbytes = inner.nbytes
+            self.strides = (0,) * max(1, inner.ndim)
+
+        def release(self) -> None:
+            self._inner.release()
+
+    def _s0_mv(obj: Any) -> Any:
+        if isinstance(obj, mx.array):
+            return _StrideZeroView(real_mv(obj))
+        return real_mv(obj)
+
+    alloc_bytes: list[int] = []
+    real_empty = np.empty
+
+    def _spy_empty(shape: Any, dtype: Any = float, *args: Any, **kwargs: Any) -> np.ndarray:
+        arr = real_empty(shape, dtype=dtype, *args, **kwargs)
+        alloc_bytes.append(int(arr.nbytes))
+        return arr
+
+    with SafeTensorMMap(hi_p, nocache=True) as sf:
+        t_w = sf.tensor("lm_head.w_hi4")
+        monkeypatch.setattr(_cold_head_mod, "memoryview", _s0_mv, raising=False)
+        monkeypatch.setattr(np, "empty", _spy_empty)
+        w_mx = BitWovenQ8ColdLMHead._read_range_mx(t_w, 0, vocab)
+        monkeypatch.setattr(np, "empty", real_empty)
+        monkeypatch.setattr(_cold_head_mod, "memoryview", real_mv, raising=False)
+        assert alloc_bytes and max(alloc_bytes) <= 16 * row_bytes
+        assert _mx_raw_bytes(w_mx, "U32") == np.ascontiguousarray(packed["w_hi4"]).tobytes()
+
+        # 0-D scalar tensor range rejects start + count > 1 cleanly.
+        t_scalar = SafeTensorRange(sf, t_w.offset, (), "U32")
+        with pytest.raises(ValueError, match="outside safetensors"):
+            BitWovenQ8ColdLMHead._read_range_mx(t_scalar, 0, 2)
+        with pytest.raises(ValueError, match="outside safetensors"):
+            BitWovenQ8ColdLMHead._read_range_mx(t_scalar, 1, 1)
+
+
+@pytest.mark.parametrize("hi4_resident", [True, False])
+@pytest.mark.parametrize("union_gate", [0.35, 0.0])
+def test_bitwoven_unpermuted_adversarial_padding_and_k_gt_tile_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hi4_resident: bool,
+    union_gate: float,
+) -> None:
+    vocab_full, vocab_act, dim = 256, 200, 128
+    rng = np.random.default_rng(505)
+    w_np = rng.standard_normal((vocab_full, dim)).astype(np.float32) * 0.08
+    qw, qs, qb = mx.quantize(
+        mx.array(w_np, dtype=mx.bfloat16), group_size=64, bits=8, mode="affine"
+    )
+    mx.eval(qw, qs, qb)
+    packed = pack_q8_g64_to_hi4_lo4(qw, qs, qb)
+    # Poison inactive padding rows [vocab_act:vocab_full] with NaN (BF16 0x7FC0) and huge +1e4 (0x461C).
+    mid = (vocab_act + vocab_full) // 2
+    for key in ("s_hi4", "b_hi4", "scales", "biases"):
+        arr = np.array(packed[key], copy=True)
+        arr[vocab_act:mid] = np.uint16(0x7FC0)
+        arr[mid:vocab_full] = np.uint16(0x461C)
+        packed[key] = arr
+    rn = np.array(packed["r_norm_ceil_f16"], copy=True)
+    rn[vocab_act:mid] = np.float16("nan")
+    rn[mid:vocab_full] = np.float16(65504.0)
+    packed["r_norm_ceil_f16"] = rn
+
+    hi_p = tmp_path / "hi4_pad_poison.safetensors"
+    lo_p = tmp_path / "lo4_pad_poison.safetensors"
+    save_q8_g64_bitwoven_safetensors(hi_p, lo_p, packed)
+
+    x_mx = mx.array(rng.standard_normal((2, dim)).astype(np.float32) * 0.3, dtype=mx.float32)
+    y_ref = mx.quantized_matmul(
+        x_mx,
+        qw[:vocab_act],
+        qs[:vocab_act].astype(mx.float32),
+        qb[:vocab_act].astype(mx.float32),
+        transpose=True,
+        group_size=64,
+        bits=8,
+        mode="affine",
+    )
+    mx.eval(y_ref)
+    # k_req=40 > tile_rows=32 exercises multi-tile tau_running=None warmup + mid-scan pruning.
+    k_req = 40
+    ref_i, ref_v = BitWovenQ8ColdLMHead._select_topk_from_scores(
+        np.asarray(y_ref, dtype=np.float32), None, k_req
+    )
+
+    for cap_bytes in (16 * 1024, 512):
+        monkeypatch.setattr(_cold_head_mod, "_BITWOVEN_SEQ_KEPT_MAX_BYTES", cap_bytes)
+        with BitWovenQ8ColdLMHead(
+            hi_p,
+            lo_p,
+            vocab_act,
+            hi4_resident=hi4_resident,
+            lo4_resident=False,
+            tile_rows=32,
+            union_gate_max_frac=union_gate,
+        ) as bw:
+            assert bw.permuted is False
+            if hi4_resident:
+                assert bw._s_hi4_all_finite is True
+            got_i, got_v = bw.topk_exact(x_mx, top_k=k_req, precision="fp32")
+            mx.eval(got_i, got_v)
+            assert int(np.max(np.asarray(got_i))) < vocab_act
             np.testing.assert_array_equal(np.asarray(got_i), ref_i)
             np.testing.assert_array_equal(np.asarray(got_v), ref_v)

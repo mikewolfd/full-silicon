@@ -66,7 +66,7 @@ BITWOVEN_DEFAULT_UNION_GATE_MAX_FRAC = 0.35
 BITWOVEN_FP32_DOT_MARGIN = 1e-3
 BITWOVEN_DEFAULT_PAGE_AMP_MAX_FRAC = 0.65
 _BITWOVEN_DIRECT_LOAD_CHUNK_ROWS = 16384
-_BITWOVEN_DIRECT_LOAD_CHUNK_BYTES = 16 << 20
+_BITWOVEN_DIRECT_LOAD_CHUNK_BYTES = _DARWIN_NOCACHE_ALIGNED_BUF_CHUNK  # 12 MiB; avoids 16 -> 12+4 split
 _BITWOVEN_SEQ_KEPT_MAX_BYTES = 32 << 20
 _ORIG_OS_PREAD = os.pread
 
@@ -2154,7 +2154,7 @@ class BitWovenQ8ColdLMHead:
         """Return a zero-copy raw-storage NumPy view over `arr_mx` plus its owning alias."""
         raw_mx = arr_mx.view(mx.uint16) if kind == "BF16" else arr_mx
         mx.eval(raw_mx)  # guard: allow-eval
-        dt = np.dtype(SAFETENSORS_DTYPES[kind])
+        dt = np.dtype(SAFETENSORS_DTYPES[kind]).newbyteorder("=")
         view = np.frombuffer(memoryview(raw_mx), dtype=dt).reshape(
             tuple(int(d) for d in raw_mx.shape)
         )
@@ -2162,7 +2162,7 @@ class BitWovenQ8ColdLMHead:
 
     @classmethod
     def _read_range_mx(cls, t: SafeTensorRange, start: int, count: int) -> mx.array:
-        if count < 0 or start < 0 or (t.shape and start + count > t.shape[0]):
+        if count < 0 or start < 0 or start + count > (t.shape[0] if t.shape else 1):
             raise ValueError("row range outside safetensors tensor")
         row_bytes = t.row_bytes
         nbytes = count * row_bytes
@@ -2187,14 +2187,18 @@ class BitWovenQ8ColdLMHead:
                 int(_BITWOVEN_DIRECT_LOAD_CHUNK_BYTES) // max(1, row_bytes),
             ),
         )
-        dst = mx.zeros(shape, dtype=mx_dt)
+        dst = mx.zeros(shape, dtype=mx_dt, stream=mx.cpu)
         mx.eval(dst)  # guard: allow-eval
         raw_mv: memoryview | None = None
         dst_mv: memoryview | None = None
         direct_ok = False
         try:
             raw_mv = memoryview(dst)
-            if not raw_mv.readonly and raw_mv.c_contiguous:
+            if (
+                not raw_mv.readonly
+                and raw_mv.c_contiguous
+                and (raw_mv.nbytes == 0 or all(s > 0 for s in raw_mv.strides))
+            ):
                 dst_mv = raw_mv.cast("B")
                 if not dst_mv.readonly and len(dst_mv) == nbytes:
                     direct_ok = True
@@ -2686,20 +2690,34 @@ class BitWovenQ8ColdLMHead:
                         new_b: list[np.ndarray] = []
                         new_s: list[np.ndarray] = []
                         new_bytes = 0
+                        has_s = bool(kept_s_raw_list)
                         for ci, p in enumerate(chunk_pos):
-                            if p.size == 0:
-                                continue
                             ids_c = kept_ids_list[ci]
+                            hi_c = kept_hi_ap_list[ci]
+                            w_c_old = kept_w_lo_list[ci]
+                            b_c_old = kept_b_raw_list[ci]
+                            s_c_old = kept_s_raw_list[ci] if has_s else None
+                            kept_ids_list[ci] = np.empty(0, dtype=ids_c.dtype)
+                            kept_hi_ap_list[ci] = np.empty(0, dtype=hi_c.dtype)
+                            kept_w_lo_list[ci] = np.empty(0, dtype=w_c_old.dtype)
+                            kept_b_raw_list[ci] = np.empty(0, dtype=b_c_old.dtype)
+                            if s_c_old is not None:
+                                kept_s_raw_list[ci] = np.empty(0, dtype=s_c_old.dtype)
+                            if p.size == 0:
+                                del ids_c, hi_c, w_c_old, b_c_old, s_c_old
+                                continue
                             full_c = p.size == ids_c.shape[0]
                             new_ids.append(ids_c if full_c else ids_c[p])
-                            new_hi.append(kept_hi_ap_list[ci] if full_c else kept_hi_ap_list[ci][:, p])
-                            w_c = kept_w_lo_list[ci] if full_c else kept_w_lo_list[ci][p]
-                            b_c = kept_b_raw_list[ci] if full_c else kept_b_raw_list[ci][p]
+                            new_hi.append(hi_c if full_c else hi_c[:, p])
+                            w_c = w_c_old if full_c else w_c_old[p]
+                            b_c = b_c_old if full_c else b_c_old[p]
+                            del ids_c, hi_c, w_c_old, b_c_old
                             new_w.append(w_c)
                             new_b.append(b_c)
                             new_bytes += int(w_c.nbytes) + int(b_c.nbytes)
-                            if kept_s_raw_list:
-                                s_c = kept_s_raw_list[ci] if full_c else kept_s_raw_list[ci][p]
+                            if s_c_old is not None:
+                                s_c = s_c_old if full_c else s_c_old[p]
+                                del s_c_old
                                 new_s.append(s_c)
                                 new_bytes += int(s_c.nbytes)
                         kept_ids_list = new_ids

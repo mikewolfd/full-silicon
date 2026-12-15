@@ -120,6 +120,7 @@ class _ScriptedModel(fq4.Qwen4LanguageModel):
         *,
         eos_id: int = 0,
         active_vocab_size: int | None = None,
+        sample_indices: np.ndarray | None = None,
         dtype: mx.Dtype = mx.float32,
     ) -> None:
         cfg = fq4.Qwen4Config(
@@ -138,6 +139,7 @@ class _ScriptedModel(fq4.Qwen4LanguageModel):
         )
         super().__init__(cfg)
         self.active_vocab_size = vocab_size if active_vocab_size is None else int(active_vocab_size)
+        self.sample_indices = sample_indices
         self.lm_head = head
         self.hyper_connection_mixer = lambda h: h
         self._step_logits_fn = step_logits_fn
@@ -335,6 +337,7 @@ def _run_pair(
     weight: mx.array | None = None,
     head_vocab: int | None = None,
     active_vocab_size: int | None = None,
+    sample_indices: np.ndarray | None = None,
     tok_vocab: int | None = None,
 ) -> tuple[list[list[int]], list[list[int]], _SpyHead, _PerDoc]:
     h_vocab = vocab if head_vocab is None else head_vocab
@@ -351,6 +354,7 @@ def _run_pair(
             head,
             step_fn,
             active_vocab_size=active_vocab_size,
+            sample_indices=sample_indices,
         )
         pd = _PerDoc(helpers, matchers_factory)
         with fq4.FastQwen4Engine(model=model, tokenizer=_ToyTok(t_vocab), prefill_chunk_size=16) as eng:
@@ -439,7 +443,7 @@ def test_rolling_grammar_fastpath_mixed_accepted_rejected_scores_only_rejected()
         return v
 
     helper = _MaskGrammarHelper(vocab)
-    base, fast, head, _ = _run_pair(
+    base, fast, head, pd = _run_pair(
         vocab=vocab,
         hidden=vocab,
         prompts=prompts,
@@ -451,6 +455,10 @@ def test_rolling_grammar_fastpath_mixed_accepted_rejected_scores_only_rejected()
     assert fast == base
     assert fast == [[5, 5], [10, 10], [7, 7], [11, 11]]
     assert head.argmax_batch_count == 2
+    # Rejected winner vi == orig_t_star is cleared to -1, so validate_tokens is called once/step
+    # (not redundantly re-validated inside pick_valid_token).
+    assert pd.created[1].validated_ids.count(6) == 2
+    assert pd.created[3].validated_ids.count(8) == 2
     # Exactly 1 batched full-vocab call per step containing ONLY the 2 rejected rows (tags 2 & 4).
     assert head.call_shapes == [(2, vocab), (2, vocab)]
     for inp in head.call_inputs:
@@ -781,3 +789,143 @@ def test_rolling_grammar_fastpath_with_real_bitwoven_cold_wrapper(tmp_path: Path
             assert [list(it.token_ids) for it in items] == expected
             assert wrap.argmax_calls == 1
             assert wrap.call_shapes == [(2, dim)]
+
+
+def test_rolling_grammar_fastpath_non_identity_sample_indices() -> None:
+    vocab_full = 16
+    sample_idx = np.array([7, 2, 11, 5, 14, 9, 1, 13], dtype=np.int32)
+    n_act = int(sample_idx.size)
+    # Doc 0: active index t*=2 -> orig_id=11 (allowed) -> ACCEPT
+    # Doc 1: active index t*=4 -> orig_id=14 (disallowed, even though raw index 4 IS allowed!) -> REJECT
+    #        runner-up active index 5 -> orig_id=9 (allowed)
+    m0 = np.zeros(vocab_full, dtype=np.bool_)
+    m0[[11, 9]] = True
+    m1 = np.zeros(vocab_full, dtype=np.bool_)
+    m1[[4, 9]] = True
+
+    def _step(doc_tag: int, _step: int, _hist: list[int]) -> np.ndarray:
+        v = np.full(n_act, -5.0, dtype=np.float32)
+        if doc_tag == 1:
+            v[2] = 20.0
+            v[5] = 10.0
+        else:
+            v[4] = 20.0
+            v[5] = 12.0
+        return v
+
+    helper = _MaskGrammarHelper(vocab_full, eos_id=0, new_to_old=sample_idx)
+    base, fast, head, pd = _run_pair(
+        vocab=vocab_full,
+        hidden=n_act,
+        prompts=[[1], [2]],
+        max_tokens=1,
+        step_fn=_step,
+        helpers=[helper, helper],
+        matchers_factory=lambda i: _StrictMaskMatcher([m0 if i == 0 else m1], vocab_full),
+        weight=mx.eye(n_act, dtype=mx.float32),
+        head_vocab=n_act,
+        active_vocab_size=vocab_full,
+        sample_indices=sample_idx,
+        tok_vocab=vocab_full,
+    )
+    assert fast == base == [[11], [9]]
+    assert head.argmax_batch_count == 1
+    assert head.call_shapes == [(1, n_act)]
+    # Doc 1 validated mapped orig_id=14 (once, cleared after rejection), never raw active index 4.
+    assert pd.created[1].validated_ids.count(14) == 1
+    assert 4 not in pd.created[1].validated_ids
+
+
+def test_rolling_grammar_fastpath_helper_n2o_mismatch_and_none_matcher() -> None:
+    vocab = 12
+    # Same-length reversed helper_n2o so helper_n2o[t_star] != eng_n2o[t_star].
+    # Note: keep token 5 at index 5 in engine (orig_id=5), while helper_n2o[5] = 9 != 5.
+    rev_n2o = np.arange(vocab, dtype=np.int32)
+    rev_n2o[5], rev_n2o[9] = 9, 5
+
+    m_all = np.ones(vocab, dtype=np.bool_)
+    m_all[0] = False
+    m_doc0 = np.ones(vocab, dtype=np.bool_)
+    m_doc0[[0, 9]] = False  # disallow helper-mapped id 9 so fallback picks runner-up 4 (mapped to 4)
+
+    class _NoneSafeHelper(_MaskGrammarHelper):
+        def pick_valid_token(self, matcher: Any, logits_1d: Any, argmax_idx: int, **kw: Any) -> tuple[int, bool]:
+            if matcher is None:
+                assert argmax_idx == -1 or 0 <= argmax_idx < vocab
+                arr = np.asarray(logits_1d() if callable(logits_1d) else logits_1d, dtype=np.float32)
+                return int(safe_argmax_1d(arr)), False
+            return super().pick_valid_token(matcher, logits_1d, argmax_idx, **kw)
+
+    def _step(doc_tag: int, _step: int, _hist: list[int]) -> np.ndarray:
+        v = np.full(vocab, -5.0, dtype=np.float32)
+        if doc_tag == 1:
+            # helper_n2o[5]=9 != eng_n2o[5]=5 -> rejected without validating orig_id=5
+            v[5] = 20.0
+            v[4] = 15.0
+        elif doc_tag == 2:
+            # matching helper + valid matcher -> accepted
+            v[3] = 20.0
+        else:
+            # helper present, matcher is None -> rejected to fallback
+            v[7] = 20.0
+        return v
+
+    h_mismatch = _MaskGrammarHelper(vocab, eos_id=0, new_to_old=rev_n2o)
+    h_ok = _MaskGrammarHelper(vocab, eos_id=0)
+    h_none = _NoneSafeHelper(vocab, eos_id=0)
+
+    def _factory(i: int) -> Any:
+        if i == 0:
+            return _StrictMaskMatcher([m_doc0], vocab)
+        if i == 1:
+            return _StrictMaskMatcher([m_all], vocab)
+        return None
+
+    base, fast, head, pd = _run_pair(
+        vocab=vocab,
+        hidden=vocab,
+        prompts=[[1], [2], [3]],
+        max_tokens=1,
+        step_fn=_step,
+        helpers=[h_mismatch, h_ok, h_none],
+        matchers_factory=_factory,
+    )
+    assert fast == base == [[4], [3], [7]]
+    assert head.argmax_batch_count == 1
+    # Only docs 0 (helper_n2o mismatch) and 2 (matcher is None) hit fallback; doc 1 accepted!
+    assert head.call_shapes == [(2, vocab)]
+    assert 5 not in pd.created[0].validated_ids
+    assert pd.created[2] is None
+
+
+def test_rolling_grammar_fastpath_penalty_on_unconstrained_mixed_slot() -> None:
+    vocab = 16
+    m = np.ones(vocab, dtype=np.bool_)
+    m[0] = False
+
+    def _step(doc_tag: int, step: int, _hist: list[int]) -> np.ndarray:
+        v = np.full(vocab, -5.0, dtype=np.float32)
+        if doc_tag == 1:
+            # Grammar slot: non-repeating sequence across steps 0..6 (never penalized).
+            v[1 + (step % 7)] = 20.0
+        else:
+            # Unconstrained slot: repeats token 9 six times -> penalized on step 6 (7th token).
+            v[9] = 20.0
+            v[10] = 18.0
+        return v
+
+    helper = _MaskGrammarHelper(vocab, eos_id=0)
+    base, fast, head, _ = _run_pair(
+        vocab=vocab,
+        hidden=vocab,
+        prompts=[[1], [2]],
+        max_tokens=7,
+        step_fn=_step,
+        helpers=[helper, None],
+        matchers_factory=lambda _i: _StrictMaskMatcher([m], vocab),
+        loop_abort=True,
+    )
+    assert fast == base
+    assert fast[1] == [9, 9, 9, 9, 9, 9, 10]
+    assert head.argmax_batch_count == 6
+    assert head.call_shapes == [(2, vocab)]

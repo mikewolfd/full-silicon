@@ -2412,6 +2412,7 @@ class FastQwen4RollingEngine:
                             return self.engine.tokenizer.decode(list(seq))
 
                         for slot in sample_slots:
+                            # Params mirror FastQwen4Engine._choose (engine.py:1976-1986).
                             if _slot_loop_abort(slot, loop_abort) and _fq4_engine.compute_loop_breaker_penalties(
                                 slot.output_ids,
                                 window=96,
@@ -2442,6 +2443,11 @@ class FastQwen4RollingEngine:
                             )
                         batch_argmax_host = [int(v) for v in raw_argmax]
                         if has_grammar:
+                            # Speculative top-1 fast path (matches unconstrained argmax_batch and
+                            # dynamic rolling-batch contracts): (1) partial weight/scale NaNs with
+                            # finite input sort last in BitWoven argmax_batch instead of forcing
+                            # any(isnan) -> -1; (2) partial rejection (0 < R < m_samp) re-scores R
+                            # rows, so exact BF16 contraction ties may differ from the m_samp batch.
                             eng_n2o = self.engine.new_to_old
                             n_eng_vocab = len(eng_n2o)
                             rejected_rows: list[int] = []
@@ -2454,7 +2460,6 @@ class FastQwen4RollingEngine:
                                     or t_star >= n_eng_vocab
                                     or slot.matcher is None
                                 ):
-                                    batch_argmax_host[r] = -1
                                     rejected_rows.append(r)
                                     continue
                                 orig_id = int(eng_n2o[t_star])
@@ -2463,7 +2468,6 @@ class FastQwen4RollingEngine:
                                     t_star >= len(helper_n2o)
                                     or int(helper_n2o[t_star]) != orig_id
                                 ):
-                                    batch_argmax_host[r] = -1
                                     rejected_rows.append(r)
                                     continue
                                 ltok_vsz = (
@@ -2499,8 +2503,13 @@ class FastQwen4RollingEngine:
                                         zip(rejected_rows, rej_argmax_mx.tolist())
                                     ):
                                         vi = int(v)
+                                        orig_t_star = batch_argmax_host[r]
+                                        # Clear vi == orig_t_star to skip a redundant validate_tokens
+                                        # call in pick_valid_token for the already-rejected winner.
                                         batch_argmax_host[r] = (
-                                            vi if 0 <= vi < n_eng_vocab else -1
+                                            vi
+                                            if (0 <= vi < n_eng_vocab and vi != orig_t_star)
+                                            else -1
                                         )
                                         slot_logits[r] = rej_logits[j]
                                     batch_logits = slot_logits
