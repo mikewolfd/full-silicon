@@ -3311,14 +3311,17 @@ def _read_runs_into_np(t: SafeTensorRange, runs: Sequence[np.ndarray]) -> np.nda
 
 
 class MMapEmbeddingTable:
-    """Zero-wired-VRAM disk-backed embedding table with bounded decoded-row LRU and contiguous-run gather.
+    """Zero-wired-VRAM disk-backed embedding table with bounded MRU-preserving LRU and coalesced span gather.
 
-    Supports both dense (`BF16`/`F16`/`F32`) and MLX affine quantized (`q4`/`q8` `g64` with `scales`/`biases`)
-    safetensors embedding tables, keeping `wired_bytes = 0` and Darwin `F_NOCACHE` enabled by default so
+    Supports both dense (`BF16`/`F16`/`F32`) and MLX affine quantized (`q4`/`q8` with `scales`/`biases`)
+    safetensors embedding tables, decoding matching-dtype affine misses in pure NumPy (no synchronous
+    `mx.eval` stall) while keeping `wired_bytes = 0` and Darwin `F_NOCACHE` enabled by default so
     120B-scale vocabularies (`201088 x 2880`) never inflate Metal wired memory or page-cache UMA.
     """
 
     wired_bytes = 0
+    _GAP_SPAN_MAX_BYTES = 4 << 20
+    _DECODE_CHUNK_ELEMS = 1 << 20
 
     def __init__(
         self,
@@ -3351,6 +3354,9 @@ class MMapEmbeddingTable:
             np.dtype("<u2")
             if out_dtype == mx.bfloat16
             else (np.dtype("<f2") if out_dtype == mx.float16 else np.dtype("<f4"))
+        )
+        self._out_kind = (
+            "BF16" if out_dtype == mx.bfloat16 else ("F16" if out_dtype == mx.float16 else "F32")
         )
         self._files = ExitStack()
         self._closed = False
@@ -3532,25 +3538,274 @@ class MMapEmbeddingTable:
         mx.eval(xc)  # guard: allow-eval
         return np.frombuffer(memoryview(xc), dtype=self._out_np_dtype).reshape(xc.shape).copy()
 
-    def _decode_runs_to_out_np(self, runs: Sequence[np.ndarray]) -> np.ndarray:
-        w_np = _read_runs_into_np(self._weight_range, runs)
+    @staticmethod
+    def _bf16_u16_to_f32(raw: np.ndarray) -> np.ndarray:
+        return (raw.astype(np.dtype("<u4")) << np.uint32(16)).view(np.dtype("<f4"))
+
+    @staticmethod
+    def _round_f32_to_bf16_inplace(a_f32: np.ndarray) -> np.ndarray:
+        """Round writeable C-contiguous `<f4` array in place to MLX-canonical BF16-valued `<f4`."""
+        u = a_f32.view(np.dtype("<u4"))
+        is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+        with np.errstate(over="ignore"):
+            u += np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+        u &= np.uint32(0xFFFF0000)
+        np.copyto(u, np.uint32(0x7FC00000), where=is_nan)
+        return u
+
+    @classmethod
+    def _f32_to_bf16_u16(cls, a_f32: np.ndarray) -> np.ndarray:
+        buf = np.array(a_f32, dtype=np.dtype("<f4"), copy=True, order="C")
+        u = cls._round_f32_to_bf16_inplace(buf)
+        u >>= np.uint32(16)
+        return u.astype(np.dtype("<u2"))
+
+    @classmethod
+    def _cast_kind_to_out_np(cls, arr: np.ndarray, src_kind: str, out_kind: str) -> np.ndarray:
+        if src_kind == out_kind:
+            return arr
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            if src_kind == "BF16":
+                f32 = cls._bf16_u16_to_f32(arr)
+                return f32 if out_kind == "F32" else f32.astype(np.dtype("<f2"))
+            if src_kind == "F16":
+                f32 = arr.astype(np.dtype("<f4"))
+                return f32 if out_kind == "F32" else cls._f32_to_bf16_u16(f32)
+            if src_kind == "F32":
+                return arr.astype(np.dtype("<f2")) if out_kind == "F16" else cls._f32_to_bf16_u16(arr)
+        raise ValueError(f"Unsupported embedding cast {src_kind!r} -> {out_kind!r}")
+
+    @classmethod
+    def _dequantize_affine_to_out_np(
+        cls,
+        w_np: np.ndarray,
+        s_np: np.ndarray,
+        b_np: np.ndarray,
+        *,
+        sb_kind: str,
+        bits: int,
+        group_size: int,
+        hidden_size: int,
+        out_kind: str,
+        out_np_dtype: np.dtype[Any],
+    ) -> np.ndarray:
+        """Pure-NumPy MLX-exact affine dequantizer (`b + q * s` rounded in `sb_kind`, then cast)."""
+        n_rows = int(w_np.shape[0])
+        n_groups = int(s_np.shape[1])
+        out = np.empty((n_rows, hidden_size), dtype=out_np_dtype)
+        chunk_rows = max(1, cls._DECODE_CHUNK_ELEMS // max(1, hidden_size))
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            for r0 in range(0, n_rows, chunk_rows):
+                r1 = min(n_rows, r0 + chunk_rows)
+                c_rows = r1 - r0
+                w_c = np.ascontiguousarray(w_np[r0:r1], dtype=np.dtype("<u4"))
+                s_c = s_np[r0:r1]
+                b_c = b_np[r0:r1]
+                if bits == 8:
+                    q_u8 = w_c.view(np.uint8).reshape(c_rows, n_groups, group_size)
+                else:
+                    wb = w_c.view(np.uint8)
+                    q_flat = np.empty((c_rows, hidden_size), dtype=np.uint8)
+                    q_flat[:, 0::2] = wb & np.uint8(0x0F)
+                    q_flat[:, 1::2] = wb >> np.uint8(4)
+                    q_u8 = q_flat.reshape(c_rows, n_groups, group_size)
+
+                if sb_kind == "BF16":
+                    q_f = q_u8.astype(np.dtype("<f4"))
+                    np.multiply(q_f, cls._bf16_u16_to_f32(s_c)[:, :, None], out=q_f)
+                    cls._round_f32_to_bf16_inplace(q_f)
+                    np.add(cls._bf16_u16_to_f32(b_c)[:, :, None], q_f, out=q_f)
+                    u_res = cls._round_f32_to_bf16_inplace(q_f)
+                    if out_kind == "BF16":
+                        u_res >>= np.uint32(16)
+                        out[r0:r1] = u_res.astype(np.dtype("<u2")).reshape(c_rows, hidden_size)
+                    elif out_kind == "F32":
+                        out[r0:r1] = q_f.reshape(c_rows, hidden_size)
+                    else:
+                        out[r0:r1] = q_f.astype(np.dtype("<f2")).reshape(c_rows, hidden_size)
+                elif sb_kind == "F16":
+                    q_h = q_u8.astype(np.dtype("<f2"))
+                    np.multiply(q_h, s_c[:, :, None], out=q_h)
+                    np.add(b_c[:, :, None], q_h, out=q_h)
+                    if out_kind == "F16":
+                        out[r0:r1] = q_h.reshape(c_rows, hidden_size)
+                    elif out_kind == "F32":
+                        out[r0:r1] = q_h.astype(np.dtype("<f4")).reshape(c_rows, hidden_size)
+                    else:
+                        q_f = q_h.astype(np.dtype("<f4"))
+                        u_res = cls._round_f32_to_bf16_inplace(q_f)
+                        u_res >>= np.uint32(16)
+                        out[r0:r1] = u_res.astype(np.dtype("<u2")).reshape(c_rows, hidden_size)
+                else:
+                    q_f = q_u8.astype(np.dtype("<f4"))
+                    np.multiply(q_f, s_c[:, :, None], out=q_f)
+                    np.add(b_c[:, :, None], q_f, out=q_f)
+                    if out_kind == "F32":
+                        out[r0:r1] = q_f.reshape(c_rows, hidden_size)
+                    elif out_kind == "F16":
+                        out[r0:r1] = q_f.astype(np.dtype("<f2")).reshape(c_rows, hidden_size)
+                    else:
+                        u_res = cls._round_f32_to_bf16_inplace(q_f)
+                        u_res >>= np.uint32(16)
+                        out[r0:r1] = u_res.astype(np.dtype("<u2")).reshape(c_rows, hidden_size)
+        return out
+
+    @classmethod
+    def _read_spans_into_np(
+        cls,
+        t: SafeTensorRange,
+        spans: Sequence[tuple[int, int, np.ndarray]],
+        total_rows: int,
+    ) -> np.ndarray:
+        """Gather coalesced sorted row spans from `t` with bounded transient gap-fill scratch."""
+        dt = np.dtype(SAFETENSORS_DTYPES[t.kind])
+        row_shape = t.shape[1:]
+        out = np.empty((total_rows, *row_shape), dtype=dt)
+        row_bytes = t.row_bytes
+        if total_rows == 0 or row_bytes == 0:
+            return out
+
+        mm = t.file._map
+        row_elems = int(math.prod(row_shape))
+        if mm is not None:
+            cursor = 0
+            for s0, s1, rel in spans:
+                cnt = int(rel.size)
+                if cnt == 0:
+                    continue
+                span_rows = s1 - s0
+                view = np.frombuffer(
+                    mm,
+                    dtype=dt,
+                    count=span_rows * row_elems,
+                    offset=t.offset + s0 * row_bytes,
+                ).reshape((span_rows, *row_shape))
+                out[cursor : cursor + cnt] = view if span_rows == cnt else view[rel]
+                del view
+                cursor += cnt
+            return out
+
+        chunk_rows = max(1, cls._GAP_SPAN_MAX_BYTES // row_bytes)
+        max_gap_rows = 0
+        for s0, s1, rel in spans:
+            span_rows = s1 - s0
+            if span_rows > int(rel.size) and span_rows > max_gap_rows:
+                max_gap_rows = span_rows
+        scratch_cap = min(max_gap_rows, chunk_rows)
+        scratch: np.ndarray | None = None
+
+        flat_mv = memoryview(out).cast("B")
+        try:
+            cursor = 0
+            byte_cursor = 0
+            for s0, s1, rel in spans:
+                n_rel = int(rel.size)
+                if n_rel == 0:
+                    continue
+                span_rows = s1 - s0
+                if span_rows == n_rel:
+                    nbytes = span_rows * row_bytes
+                    t.file.read_into(
+                        t.offset + s0 * row_bytes,
+                        nbytes,
+                        flat_mv[byte_cursor : byte_cursor + nbytes],
+                    )
+                    cursor += n_rel
+                    byte_cursor += nbytes
+                    continue
+                if span_rows <= chunk_rows:
+                    if scratch is None:
+                        scratch = np.empty((scratch_cap, *row_shape), dtype=dt)
+                    buf = scratch[:span_rows]
+                    buf_mv = memoryview(buf).cast("B")
+                    try:
+                        t.file.read_into(t.offset + s0 * row_bytes, span_rows * row_bytes, buf_mv)
+                    finally:
+                        buf_mv.release()
+                    out[cursor : cursor + n_rel] = buf[rel]
+                    cursor += n_rel
+                    byte_cursor += n_rel * row_bytes
+                    continue
+                rel_idx = 0
+                while rel_idx < n_rel:
+                    r_start = int(rel[rel_idx])
+                    rel_end = int(np.searchsorted(rel, r_start + chunk_rows, side="left"))
+                    sub_rel = rel[rel_idx:rel_end]
+                    sub_s0 = s0 + r_start
+                    sub_s1 = s0 + int(sub_rel[-1]) + 1
+                    sub_rows = sub_s1 - sub_s0
+                    sub_cnt = rel_end - rel_idx
+                    sub_nbytes = sub_cnt * row_bytes
+                    if sub_rows == sub_cnt:
+                        t.file.read_into(
+                            t.offset + sub_s0 * row_bytes,
+                            sub_nbytes,
+                            flat_mv[byte_cursor : byte_cursor + sub_nbytes],
+                        )
+                    else:
+                        if scratch is None:
+                            scratch = np.empty((scratch_cap, *row_shape), dtype=dt)
+                        buf = scratch[:sub_rows]
+                        buf_mv = memoryview(buf).cast("B")
+                        try:
+                            t.file.read_into(
+                                t.offset + sub_s0 * row_bytes, sub_rows * row_bytes, buf_mv
+                            )
+                        finally:
+                            buf_mv.release()
+                        out[cursor : cursor + sub_cnt] = buf[sub_rel - r_start]
+                    cursor += sub_cnt
+                    byte_cursor += sub_nbytes
+                    rel_idx = rel_end
+        finally:
+            flat_mv.release()
+        return out
+
+    def _decode_sorted_ids_to_out_np(self, sorted_ids: np.ndarray) -> np.ndarray:
+        n_rows = int(sorted_ids.size)
+        if n_rows == 0:
+            return np.empty((0, self.hidden_size), dtype=self._out_np_dtype)
+        spans_w, _, _ = _coalesce_row_spans(sorted_ids, row_bytes=self._weight_range.row_bytes)
+        w_np = self._read_spans_into_np(self._weight_range, spans_w, n_rows)
         if not self.is_quantized:
             kind = self._weight_range.kind
-            if kind == "BF16" and self.out_dtype == mx.bfloat16:
+            if kind == self._out_kind:
                 return w_np
-            if kind == "F16" and self.out_dtype == mx.float16:
-                return w_np
-            if kind == "F32" and self.out_dtype == mx.float32:
-                return w_np
-            w_mx = mx.array(w_np).view(mx.bfloat16) if kind == "BF16" else mx.array(w_np)
-            return self._mx_out_to_np(w_mx.astype(self.out_dtype))
+            chunk_rows = max(1, self._DECODE_CHUNK_ELEMS // max(1, self.hidden_size))
+            if n_rows <= chunk_rows:
+                return self._cast_kind_to_out_np(w_np, kind, self._out_kind)
+            out = np.empty((n_rows, self.hidden_size), dtype=self._out_np_dtype)
+            for r0 in range(0, n_rows, chunk_rows):
+                r1 = min(n_rows, r0 + chunk_rows)
+                out[r0:r1] = self._cast_kind_to_out_np(w_np[r0:r1], kind, self._out_kind)
+            return out
 
         assert self._scales_range is not None and self._biases_range is not None
-        s_np = _read_runs_into_np(self._scales_range, runs)
-        b_np = _read_runs_into_np(self._biases_range, runs)
+        spans_s, _, _ = _coalesce_row_spans(sorted_ids, row_bytes=self._scales_range.row_bytes)
+        spans_b = (
+            spans_s
+            if self._biases_range.row_bytes == self._scales_range.row_bytes
+            else _coalesce_row_spans(sorted_ids, row_bytes=self._biases_range.row_bytes)[0]
+        )
+        s_np = self._read_spans_into_np(self._scales_range, spans_s, n_rows)
+        b_np = self._read_spans_into_np(self._biases_range, spans_b, n_rows)
+        s_kind = self._scales_range.kind
+        b_kind = self._biases_range.kind
+        if s_kind == b_kind and s_kind in ("BF16", "F16", "F32") and self.bits in (4, 8):
+            return self._dequantize_affine_to_out_np(
+                w_np,
+                s_np,
+                b_np,
+                sb_kind=s_kind,
+                bits=self.bits,
+                group_size=self.group_size,
+                hidden_size=self.hidden_size,
+                out_kind=self._out_kind,
+                out_np_dtype=self._out_np_dtype,
+            )
         w_mx = mx.array(w_np)
-        s_mx = mx.array(s_np).view(mx.bfloat16) if self._scales_range.kind == "BF16" else mx.array(s_np)
-        b_mx = mx.array(b_np).view(mx.bfloat16) if self._biases_range.kind == "BF16" else mx.array(b_np)
+        s_mx = mx.array(s_np).view(mx.bfloat16) if s_kind == "BF16" else mx.array(s_np)
+        b_mx = mx.array(b_np).view(mx.bfloat16) if b_kind == "BF16" else mx.array(b_np)
         dq = mx.dequantize(
             w_mx,
             s_mx,
@@ -3568,16 +3823,46 @@ class MMapEmbeddingTable:
         if tid in self._lru:
             self._lru.move_to_end(tid)
             return
-        if len(self._lru) >= self._max_cache_rows:
+        while len(self._lru) >= self._max_cache_rows:
             self._lru.popitem(last=False)
         self._lru[tid] = row_np
 
-    def lookup(self, tokens: mx.array | np.ndarray | Sequence[int] | int) -> mx.array:
-        """Gather embeddings for arbitrary leading shape `(...) -> (*shape, hidden_size)`."""
+    def lookup(
+        self,
+        tokens: mx.array | np.ndarray | Sequence[int] | int,
+        *,
+        host_token_ids: np.ndarray | Sequence[int] | int | None = None,
+    ) -> mx.array:
+        """Gather embeddings for arbitrary leading shape `(...) -> (*shape, hidden_size)`.
+
+        When `host_token_ids` is supplied alongside an `mx.array` `tokens`, reads IDs from host
+        memory without forcing device-to-host synchronization on `tokens`, preserving `tokens.shape`.
+        """
         if self._closed:
             raise ValueError("MMapEmbeddingTable is closed")
-        if isinstance(tokens, (int, np.integer)):
-            lead_shape: tuple[int, ...] = ()
+        lead_shape: tuple[int, ...]
+        if host_token_ids is not None:
+            if isinstance(host_token_ids, (int, np.integer)):
+                host_shape: tuple[int, ...] = ()
+                ids_flat = np.array([int(host_token_ids)], dtype=np.int64)
+            else:
+                host_arr = np.asarray(host_token_ids, dtype=np.int64)
+                host_shape = tuple(int(d) for d in host_arr.shape)
+                ids_flat = host_arr.reshape(-1)
+            if isinstance(tokens, (mx.array, np.ndarray)):
+                lead_shape = tuple(int(d) for d in tokens.shape)
+            elif isinstance(tokens, (int, np.integer)):
+                lead_shape = ()
+            else:
+                lead_shape = host_shape
+            if int(ids_flat.size) != math.prod(lead_shape) or (
+                host_shape != lead_shape and len(host_shape) > 1
+            ):
+                raise ValueError(
+                    f"host_token_ids shape {host_shape} does not match tokens shape {lead_shape}"
+                )
+        elif isinstance(tokens, (int, np.integer)):
+            lead_shape = ()
             ids_flat = np.array([int(tokens)], dtype=np.int64)
         elif isinstance(tokens, mx.array):
             lead_shape = tuple(int(d) for d in tokens.shape)
@@ -3602,12 +3887,16 @@ class MMapEmbeddingTable:
                 self._lru.move_to_end(tid)
                 self.cache_hits += 1
                 return self._np_to_mx_out(cached, out_shape)
+            decoded = self._decode_sorted_ids_to_out_np(ids_flat)[0]
             self.cache_misses += 1
-            decoded = self._decode_runs_to_out_np([np.array([tid], dtype=np.int64)])[0]
             self._lru_put(tid, decoded)
             return self._np_to_mx_out(decoded, out_shape)
 
-        uniq_ids, inverse = np.unique(ids_flat, return_inverse=True)
+        # Reverse `np.unique` gives `first_rev` = distance from end of batch (0 == MRU).
+        uniq_ids, first_rev, inverse_rev = np.unique(
+            ids_flat[::-1], return_index=True, return_inverse=True
+        )
+        inverse = inverse_rev[::-1]
         if int(uniq_ids[0]) < 0 or int(uniq_ids[-1]) >= self.vocab_size:
             raise IndexError(
                 f"Token ID outside embedding vocab [0, {self.vocab_size}): "
@@ -3616,47 +3905,83 @@ class MMapEmbeddingTable:
 
         n_uniq = int(uniq_ids.size)
         out_uniq = np.empty((n_uniq, self.hidden_size), dtype=self._out_np_dtype)
+        uniq_list = uniq_ids.tolist()
 
         if not self._lru:
             miss_pos = np.arange(n_uniq, dtype=np.int64)
             miss_ids = uniq_ids
-            self.cache_misses += n_uniq
+            n_hits = 0
+            n_misses = n_uniq
         else:
             lru = self._lru
             miss_pos_list: list[int] = []
-            for idx_u, raw_tid in enumerate(uniq_ids.tolist()):
+            n_hits = 0
+            for idx_u, raw_tid in enumerate(uniq_list):
                 row = lru.get(raw_tid)
                 if row is not None:
                     out_uniq[idx_u] = row
-                    lru.move_to_end(raw_tid)
-                    self.cache_hits += 1
+                    n_hits += 1
                 else:
                     miss_pos_list.append(idx_u)
-            self.cache_misses += len(miss_pos_list)
+            n_misses = len(miss_pos_list)
             miss_pos = np.asarray(miss_pos_list, dtype=np.int64)
             miss_ids = uniq_ids[miss_pos] if miss_pos.size > 0 else np.empty(0, dtype=np.int64)
 
         if miss_ids.size > 0:
-            splits = np.flatnonzero(np.diff(miss_ids) != 1) + 1
-            runs = np.split(miss_ids, splits)
-            decoded_miss = self._decode_runs_to_out_np(runs)
+            decoded_miss = self._decode_sorted_ids_to_out_np(miss_ids)
             out_uniq[miss_pos] = decoded_miss
-            if self._max_cache_rows > 0:
-                n_miss = int(miss_ids.size)
-                if n_miss >= self._max_cache_rows:
-                    self._lru.clear()
-                    tail_start = n_miss - self._max_cache_rows
-                    for tid_i, row_v in zip(miss_ids[tail_start:].tolist(), decoded_miss[tail_start:]):
-                        self._lru[int(tid_i)] = row_v.copy()
-                else:
-                    for tid_i, row_v in zip(miss_ids.tolist(), decoded_miss):
-                        self._lru_put(int(tid_i), row_v.copy())
 
-        gathered = out_uniq if np.array_equal(uniq_ids, ids_flat) else out_uniq[inverse]
+        self.cache_hits += n_hits
+        self.cache_misses += n_misses
+
+        cap = self._max_cache_rows
+        if cap > 0:
+            lru = self._lru
+            if n_uniq >= cap:
+                if n_uniq > cap:
+                    part = np.argpartition(first_rev, cap - 1)[:cap]
+                    keep_mru = part[np.argsort(first_rev[part])]
+                else:
+                    keep_mru = np.argsort(first_rev)
+                keep_lru_to_mru = keep_mru[::-1].tolist()
+                if lru:
+                    reused: dict[int, np.ndarray] = {}
+                    for idx_u in keep_lru_to_mru:
+                        tid_i = uniq_list[idx_u]
+                        prev_row = lru.get(tid_i)
+                        if prev_row is not None:
+                            reused[tid_i] = prev_row
+                    lru.clear()
+                    for idx_u in keep_lru_to_mru:
+                        tid_i = uniq_list[idx_u]
+                        prev_row = reused.get(tid_i)
+                        lru[tid_i] = prev_row if prev_row is not None else out_uniq[idx_u].copy()
+                else:
+                    for idx_u in keep_lru_to_mru:
+                        lru[uniq_list[idx_u]] = out_uniq[idx_u].copy()
+            else:
+                order_lru_to_mru = np.argsort(first_rev)[::-1].tolist()
+                for idx_u in order_lru_to_mru:
+                    tid_i = uniq_list[idx_u]
+                    if tid_i in lru:
+                        lru.move_to_end(tid_i)
+                    else:
+                        self._lru_put(tid_i, out_uniq[idx_u].copy())
+
+        gathered = (
+            out_uniq
+            if n_uniq == n_tok and np.array_equal(uniq_ids, ids_flat)
+            else out_uniq[inverse]
+        )
         return self._np_to_mx_out(gathered, out_shape)
 
-    def __call__(self, tokens: mx.array | np.ndarray | Sequence[int] | int) -> mx.array:
-        return self.lookup(tokens)
+    def __call__(
+        self,
+        tokens: mx.array | np.ndarray | Sequence[int] | int,
+        *,
+        host_token_ids: np.ndarray | Sequence[int] | int | None = None,
+    ) -> mx.array:
+        return self.lookup(tokens, host_token_ids=host_token_ids)
 
     def close(self) -> None:
         if not self._closed:
