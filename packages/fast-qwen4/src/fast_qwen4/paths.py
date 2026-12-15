@@ -146,7 +146,7 @@ def _is_bool_like(value: object) -> bool:
     if isinstance(value, bool):
         return True
     cls = type(value)
-    return cls.__name__ == "bool_" and cls.__module__.startswith("numpy")
+    return cls.__module__ == "numpy" and cls.__name__ in ("bool", "bool_")
 
 
 def _normalize_prefix_disk_budget_policy(prefix_disk_budget_mb: int | str) -> int | None:

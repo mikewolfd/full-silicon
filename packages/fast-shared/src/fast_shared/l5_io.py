@@ -1400,6 +1400,15 @@ def _refresh_gemma4_dict_qkv_splits(
         layer.pop("kv_proj_only", None)
 
 
+def _require_l5_switch_glu_codec(stem: str, codec: Any) -> None:
+    eff_codec = str(codec)
+    if eff_codec != L5_BOX_CODEC_G64:
+        raise ValueError(
+            f"Unsupported L5 SwitchGLU codec {eff_codec!r} for {stem!r}; "
+            f"expected {L5_BOX_CODEC_G64!r}"
+        )
+
+
 def _build_l5_switch_glu_from_tensors(
     tensors: Mapping[str, mx.array],
     layer_idx: int,
@@ -1457,6 +1466,9 @@ def _build_l5_switch_glu_from_tensors(
         rht_seed=rht_seed,
     )
 
+    _require_l5_switch_glu_codec(gu_stem, gu_spec["codec"])
+    _require_l5_switch_glu_codec(dn_stem, dn_spec["codec"])
+
     gu_proj = L5ExpertProjection(
         gu_fused,
         box_bits=int(gu_spec["box_bits"]),
@@ -1510,7 +1522,12 @@ def load_l5_switch_glu_adapter(
     act: str = "swiglu",
 ) -> FastL5SwitchGLUAdapter:
     """Load one MoE layer from ``l5_dir`` directly into a ``FastL5SwitchGLUAdapter``."""
-    tensors = load_l5_layer_tensors(l5_dir, layer_idx, rel_file)
+    li = _validate_int_not_bool(layer_idx, "layer_idx")
+    if manifest is not None:
+        pfx = f"layers.{li}.mlp.switch_mlp"
+        for stem in (f"{pfx}.gate_up_proj", f"{pfx}.down_proj"):
+            _require_l5_switch_glu_codec(stem, manifest.resolve_projection_spec(stem)["codec"])
+    tensors = load_l5_layer_tensors(l5_dir, li, rel_file)
     try:
         return _build_l5_switch_glu_from_tensors(
             tensors,

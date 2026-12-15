@@ -6724,6 +6724,31 @@ def _collect_fast_decision_models_kev_mlx(ctx: _CollectorCtx) -> None:
     )
 
 
+def _collect_fast_shared_sparse_kv(ctx: _CollectorCtx) -> None:
+    from fast_shared.sparse_kv import SPARSE_SCATTER_MSL_SOURCE  # noqa: PLC0415
+
+    # Compiled directly via `mx::metal::Device::get_library` (not `mx.fast.metal_kernel`),
+    # so MLX never rewrites `device const` inputs to `const constant` (the scatter kernels
+    # perform vectorized `device const ushort4*` loads on those buffers).
+    for fn_name, hot_path in (
+        ("skv_ext_scatter_prefill_u16_v4", "Sparse KV prefill scatter"),
+        ("skv_ext_scatter_decode_u16_v4", "Sparse KV decode scatter"),
+        ("skv_ext_copy_pages_u64", "Sparse KV CoW page copy"),
+    ):
+        ctx._append_spec(
+            KernelAuditSpec(
+                key=f"{ctx.module}::{fn_name}",
+                package=ctx.package,
+                module=ctx.module,
+                label=fn_name,
+                raw_msl=SPARSE_SCATTER_MSL_SOURCE,
+                func_name=fn_name,
+                check_const_device=False,
+                hot_path=hot_path,
+            )
+        )
+
+
 ModuleCollector = Callable[[_CollectorCtx], None]
 
 # Canonical mapping of every Metal kernel module across packages/*/src/ -> (package_name, collector)
@@ -6759,6 +6784,7 @@ MODULE_COLLECTORS: dict[str, tuple[str, ModuleCollector]] = {
     "fast_shared.moe_xort_mixed_metal": ("fast-shared", _collect_fast_shared_moe_xort_mixed_metal),
     "fast_shared.qsa_indexer_32b": ("fast-shared", _collect_fast_shared_qsa_indexer_32b),
     "fast_shared.roofline": ("fast-shared", _collect_fast_shared_roofline),
+    "fast_shared.sparse_kv": ("fast-shared", _collect_fast_shared_sparse_kv),
     "fast_shared.subspace_adapter": ("fast-shared", _collect_fast_shared_subspace_adapter),
     "fast_search.backends.metal_topk": ("fast-search", _collect_fast_search_metal_topk),
     "fast_search.vpack": ("fast-search", _collect_fast_search_vpack),
