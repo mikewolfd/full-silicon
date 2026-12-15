@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import ctypes
 import inspect
 import json
+import math
 import os
 import re
 import threading
@@ -481,10 +482,7 @@ def normalize_json_schema(schema: str | dict[str, Any]) -> str:
 
 _UNORDERED_ANNOTATION_KEYS: frozenset[str] = frozenset(
     (
-        "$schema",
-        "$id",
         "$comment",
-        "$vocabulary",
         "title",
         "description",
         "default",
@@ -495,6 +493,19 @@ _UNORDERED_ANNOTATION_KEYS: frozenset[str] = frozenset(
     )
 )
 _UNORDERED_DEF_KEYS: frozenset[str] = frozenset(("$defs", "definitions"))
+_UNORDERED_ROOT_ONLY_KEYS: frozenset[str] = _UNORDERED_DEF_KEYS | frozenset(
+    ("$schema", "$id", "$vocabulary")
+)
+_UNORDERED_FORBIDDEN_NESTED_KEYS: frozenset[str] = _UNORDERED_ROOT_ONLY_KEYS | frozenset(
+    ("$anchor", "$dynamicAnchor", "$dynamicRef", "$recursiveAnchor", "$recursiveRef")
+)
+_UNORDERED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    ("const", "enum", "default", "examples", "dependentRequired", "x-guidance")
+)
+_UNORDERED_SCHEMA_MAP_KEYS: frozenset[str] = frozenset(
+    ("properties", "patternProperties", "dependentSchemas", "$defs", "definitions", "dependencies")
+)
+_UNORDERED_REGEX_META: frozenset[str] = frozenset(r".^$*+?{}[]|()\\")
 _UNORDERED_OBJECT_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(
     ("type", "properties", "required", "additionalProperties")
 )
@@ -543,22 +554,75 @@ def _resolve_local_schema_ref(ref: str, root: dict[str, Any]) -> dict[str, Any] 
     return cur if isinstance(cur, dict) else None
 
 
-def _collect_schema_refs(node: Any, out: set[str]) -> None:
-    """Collect string `$ref` targets within a JSON Schema subtree (skipping `properties` name maps)."""
-    stack: list[Any] = [node]
+def _check_finite_json_values(val: Any) -> None:
+    """Abort lowering when a stripped annotation or pruned value contains `NaN` or `Inf`."""
+    stack: list[Any] = [val]
+    seen_ids: set[int] = set()
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
-            ref_val = cur.get("$ref")
-            if isinstance(ref_val, str):
-                out.add(ref_val)
-            for k, v in cur.items():
-                if k == "properties" and isinstance(v, dict):
-                    stack.extend(v.values())
-                elif isinstance(v, (dict, list)):
-                    stack.append(v)
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise _AbortUnorderedLowering()
+        elif isinstance(cur, dict):
+            cid = id(cur)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                stack.extend(cur.values())
         elif isinstance(cur, list):
-            stack.extend(cur)
+            cid = id(cur)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                stack.extend(cur)
+
+
+def _scan_schema_subtree(
+    node: Any,
+    out_refs: set[str],
+    *,
+    forbid_scoped_keys: bool = True,
+) -> None:
+    """Collect `$ref` targets within a subschema, skipping payload values and map keys.
+
+    When `forbid_scoped_keys=True`, aborts lowering if any nested subschema carries scoping or
+    definition-container keywords (`$defs`, `definitions`, `$id`, `$vocabulary`, `$anchor`,
+    `$dynamicAnchor`, `$dynamicRef`, `$recursiveAnchor`, `$recursiveRef`, `$schema`).
+    """
+    stack: list[Any] = [node]
+    seen_ids: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        if forbid_scoped_keys and (cur.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS):
+            raise _AbortUnorderedLowering()
+        if "$ref" in cur:
+            ref_val = cur["$ref"]
+            if not isinstance(ref_val, str):
+                raise _AbortUnorderedLowering()
+            out_refs.add(ref_val)
+        for k, v in cur.items():
+            if k == "$ref":
+                continue
+            if k in _UNORDERED_PAYLOAD_KEYS:
+                if k in ("default", "examples"):
+                    _check_finite_json_values(v)
+                continue
+            if k in _UNORDERED_SCHEMA_MAP_KEYS:
+                if isinstance(v, dict):
+                    for sv in v.values():
+                        if isinstance(sv, dict):
+                            stack.append(sv)
+                continue
+            if isinstance(v, dict):
+                stack.append(v)
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        stack.append(item)
 
 
 def _format_lark_repeated(
@@ -613,11 +677,11 @@ def _value_matches_json_type(val: Any, schema_type: str) -> bool:
         return isinstance(val, str)
     if schema_type == "integer":
         return (isinstance(val, int) and not isinstance(val, bool)) or (
-            isinstance(val, float) and val.is_integer() and not (val != val or val in (float("inf"), float("-inf")))
+            isinstance(val, float) and math.isfinite(val) and val.is_integer()
         )
     if schema_type == "number":
         return (isinstance(val, int) and not isinstance(val, bool)) or (
-            isinstance(val, float) and not (val != val or val in (float("inf"), float("-inf")))
+            isinstance(val, float) and math.isfinite(val)
         )
     if schema_type == "boolean":
         return isinstance(val, bool)
@@ -635,11 +699,13 @@ def _is_provably_unsatisfiable_schema(subschema: dict[str, Any]) -> bool:
     schema_type = subschema.get("type")
     if "enum" in subschema and isinstance(subschema["enum"], list):
         vals = subschema["enum"]
+        _check_finite_json_values(vals)
         if not vals:
             return True
         if isinstance(schema_type, str) and not any(_value_matches_json_type(v, schema_type) for v in vals):
             return True
     if "const" in subschema and isinstance(schema_type, str):
+        _check_finite_json_values(subschema["const"])
         if not _value_matches_json_type(subschema["const"], schema_type):
             return True
     return False
@@ -734,14 +800,14 @@ class _UnorderedLarkBuilder:
         return f"{_lark_string_literal(json_key)} {self._ksep()} {val_expr}"
 
     def _attach_reachable_defs(self, subschema: dict[str, Any], leaf_obj: dict[str, Any]) -> None:
+        if "$defs" in leaf_obj or "definitions" in leaf_obj:
+            raise _AbortUnorderedLowering()
         refs: set[str] = set()
-        _collect_schema_refs(subschema, refs)
+        _scan_schema_subtree(subschema, refs, forbid_scoped_keys=True)
         if not refs:
             return
         need_defs: dict[str, Any] = {}
         need_definitions: dict[str, Any] = {}
-        copy_all_defs = False
-        copy_all_definitions = False
         queue = list(refs)
         seen: set[str] = set()
         while queue:
@@ -749,56 +815,66 @@ class _UnorderedLarkBuilder:
             if ref in seen:
                 continue
             seen.add(ref)
-            if ref.startswith("#/$defs/") and self.root_defs is not None:
+            if ref.startswith("#/$defs/"):
                 rest = ref[len("#/$defs/") :]
-                if "/" in rest:
-                    copy_all_defs = True
-                else:
-                    name = _decode_json_pointer_token(rest)
-                    if name in self.root_defs and name not in need_defs:
-                        target = self.root_defs[name]
-                        need_defs[name] = target
-                        sub_refs: set[str] = set()
-                        _collect_schema_refs(target, sub_refs)
-                        queue.extend(sub_refs - seen)
-            elif ref.startswith("#/definitions/") and self.root_definitions is not None:
+                container = self.root_defs
+                target_map = need_defs
+            elif ref.startswith("#/definitions/"):
                 rest = ref[len("#/definitions/") :]
-                if "/" in rest:
-                    copy_all_definitions = True
-                else:
-                    name = _decode_json_pointer_token(rest)
-                    if name in self.root_definitions and name not in need_definitions:
-                        target = self.root_definitions[name]
-                        need_definitions[name] = target
-                        sub_refs = set()
-                        _collect_schema_refs(target, sub_refs)
-                        queue.extend(sub_refs - seen)
+                container = self.root_definitions
+                target_map = need_definitions
             else:
-                copy_all_defs = self.root_defs is not None
-                copy_all_definitions = self.root_definitions is not None
-        if copy_all_defs and self.root_defs is not None and "$defs" not in leaf_obj:
-            leaf_obj["$defs"] = self.root_defs
-        elif need_defs and "$defs" not in leaf_obj:
+                # Reject root `#`, `#/properties/...`, anchor refs, and external/relative URIs
+                # so they never silently rebind to the promoted `%json` leaf root.
+                raise _AbortUnorderedLowering()
+            if not rest or container is None or _resolve_local_schema_ref(ref, self.root) is None:
+                raise _AbortUnorderedLowering()
+            # Copy the enclosing top-level def entry (which also covers nested pointers like
+            # `#/$defs/A/properties/sub`) and scan it transitively for forbidden keys/refs.
+            name = _decode_json_pointer_token(rest.split("/", 1)[0])
+            if name not in container:
+                raise _AbortUnorderedLowering()
+            if name not in target_map:
+                target = container[name]
+                if not isinstance(target, dict):
+                    raise _AbortUnorderedLowering()
+                target_map[name] = target
+                sub_refs: set[str] = set()
+                _scan_schema_subtree(target, sub_refs, forbid_scoped_keys=True)
+                queue.extend(sub_refs - seen)
+        if need_defs:
             leaf_obj["$defs"] = need_defs
-        if copy_all_definitions and self.root_definitions is not None and "definitions" not in leaf_obj:
-            leaf_obj["definitions"] = self.root_definitions
-        elif need_definitions and "definitions" not in leaf_obj:
+        if need_definitions:
             leaf_obj["definitions"] = need_definitions
 
     def _leaf(self, subschema: dict[str, Any]) -> str:
         raw_const = self._pure_string_const(subschema)
         if raw_const is not None:
+            if "default" in subschema:
+                _check_finite_json_values(subschema["default"])
+            if "examples" in subschema:
+                _check_finite_json_values(subschema["examples"])
             return _lark_string_literal(raw_const)
-        # Strip pure annotation keys for leaf deduplication across identical property types.
+        # Strip pure non-scoping annotation keys for leaf deduplication across identical property types.
         leaf_obj = {k: v for k, v in subschema.items() if k not in _UNORDERED_ANNOTATION_KEYS}
-        if self.root_defs is not None or self.root_definitions is not None:
-            self._attach_reachable_defs(subschema, leaf_obj)
-        xg = dict(leaf_obj["x-guidance"]) if isinstance(leaf_obj.get("x-guidance"), dict) else {}
-        xg["whitespace_flexible"] = self.ws_flex
-        xg["key_separator"] = self.key_sep
-        xg["item_separator"] = self.item_sep
-        leaf_obj["x-guidance"] = xg
-        leaf_json = json.dumps(leaf_obj, ensure_ascii=False, separators=(",", ":")).replace("\x7f", "\\u007f")
+        if leaf_obj.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS:
+            raise _AbortUnorderedLowering()
+        # Always scan `$ref`s and nested scoping keys even when root defines no `$defs`/`definitions`.
+        self._attach_reachable_defs(subschema, leaf_obj)
+        # Never inherit nested `"x-guidance"` keys (e.g. `coerce_one_of`, `whitespace_pattern`,
+        # `json_allow_general_unicode_escapes`, `json_allowed_escapes`): `JsonCompiler` ignores them
+        # on subschemas, so copying them into a promoted `%json` leaf root would silently activate them.
+        leaf_obj["x-guidance"] = {
+            "whitespace_flexible": self.ws_flex,
+            "key_separator": self.key_sep,
+            "item_separator": self.item_sep,
+        }
+        try:
+            leaf_json = json.dumps(leaf_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace(
+                "\x7f", "\\u007f"
+            )
+        except (TypeError, ValueError) as exc:
+            raise _AbortUnorderedLowering() from exc
         cached = self.leaf_cache.get(leaf_json)
         if cached is not None:
             return cached
@@ -808,7 +884,7 @@ class _UnorderedLarkBuilder:
         return name
 
     def _allowed(self, base: frozenset[str], is_root: bool) -> frozenset[str]:
-        return (base | _UNORDERED_DEF_KEYS) if is_root else base
+        return (base | _UNORDERED_ROOT_ONLY_KEYS) if is_root else base
 
     def _lower_node(self, node: dict[str, Any], depth: int, *, is_root: bool = False) -> tuple[str | None, bool]:
         if depth > _MAX_UNORDERED_DEPTH:
@@ -816,12 +892,18 @@ class _UnorderedLarkBuilder:
         if not isinstance(node, dict):
             return None, False
         keys = node.keys()
+        if not is_root and (keys & _UNORDERED_FORBIDDEN_NESTED_KEYS):
+            raise _AbortUnorderedLowering()
+        if "default" in node:
+            _check_finite_json_values(node["default"])
+        if "examples" in node:
+            _check_finite_json_values(node["examples"])
 
         if "$ref" in node:
-            if not (keys <= self._allowed(_UNORDERED_REF_KEYS, is_root)):
-                return None, False
             ref = node["$ref"]
-            if not isinstance(ref, str):
+            if not isinstance(ref, str) or not (ref.startswith("#/$defs/") or ref.startswith("#/definitions/")):
+                raise _AbortUnorderedLowering()
+            if not (keys <= self._allowed(_UNORDERED_REF_KEYS, is_root)):
                 return None, False
             if ref in self.visiting:
                 raise _AbortUnorderedLowering()
@@ -830,7 +912,7 @@ class _UnorderedLarkBuilder:
                 return cached
             target = _resolve_local_schema_ref(ref, self.root)
             if target is None:
-                return None, False
+                raise _AbortUnorderedLowering()
             self.visiting.add(ref)
             try:
                 expr, changed = self._lower_node(target, depth + 1)
@@ -918,9 +1000,15 @@ class _UnorderedLarkBuilder:
             # prunes unsatisfiable optional fields rather than rejecting an enclosing `%json` leaf).
             prop_keys: list[str] = []
             for pk, pv in props.items():
+                if pv.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS:
+                    raise _AbortUnorderedLowering()
                 if _is_provably_unsatisfiable_schema(pv):
                     if pk in req_set:
                         return None, False
+                    pruned_refs: set[str] = set()
+                    _scan_schema_subtree(pv, pruned_refs, forbid_scoped_keys=True)
+                    if pruned_refs:
+                        raise _AbortUnorderedLowering()
                     continue
                 prop_keys.append(pk)
             k = len(prop_keys)
@@ -1070,8 +1158,11 @@ def json_schema_to_unordered_lark(
     """Lower closed multi-key JSON Schema objects to hybrid `2^k` subset-DFA Lark + `%json` leaves.
 
     Returns `None` when the schema contains no closed multi-key object (`k >= 2`), hits an
-    unsupported root/container construct, cycles through `$ref`, exceeds nesting depth 16, or
-    exceeds `max_total_states`, signaling callers to fall back to `llguidance.JsonCompiler`.
+    unsupported root/container construct, uses non-`#/$defs/`/`#/definitions/` `$ref` targets or
+    nested scoping/definition keywords (`$defs`, `definitions`, `$id`, `$vocabulary`, `$anchor`,
+    `$dynamicAnchor`, `$schema`), cycles through `$ref`, exceeds nesting depth 16, exceeds
+    `max_total_states`, contains non-finite numbers, or uses separator strings with regex
+    metacharacters (signaling callers to fall back to `llguidance.JsonCompiler`).
 
     - Closed objects with `2 <= k <= max_exact_keys` emit an exact-once `2^k` bitmask subset DFA
       (every key appears at most once; every required key appears exactly once; all permutations accepted).
@@ -1079,16 +1170,23 @@ def json_schema_to_unordered_lark(
       `len(required) <= count <= k` over declared property keys and value schemas (relaxing
       exact-once duplicate-key and required-set tracking above `max_exact_keys` to prevent
       exponential grammar blowup).
-    - Every embedded `%json` leaf carries `"x-guidance"` with matching `whitespace_flexible`,
-      `key_separator`, and `item_separator` (plus reachable root `$defs`/`definitions` when needed).
+    - Every embedded `%json` leaf carries a fresh `"x-guidance"` dict with `whitespace_flexible`,
+      `key_separator`, and `item_separator` (never promoting nested `"x-guidance"` options), plus
+      transitively reachable root `$defs`/`definitions` when referencing `$ref`.
     """
-    if isinstance(max_exact_keys, bool) or int(max_exact_keys) < 0:
+    if isinstance(max_exact_keys, bool) or not isinstance(max_exact_keys, int) or max_exact_keys < 0:
         raise ValueError(f"max_exact_keys must be a non-negative integer, got {max_exact_keys!r}")
-    if isinstance(max_total_states, bool) or int(max_total_states) < 0:
+    if isinstance(max_total_states, bool) or not isinstance(max_total_states, int) or max_total_states < 0:
         raise ValueError(f"max_total_states must be a non-negative integer, got {max_total_states!r}")
+    key_sep = str(key_separator)
+    item_sep = str(item_separator)
+    if any(ch in _UNORDERED_REGEX_META for ch in key_sep) or any(ch in _UNORDERED_REGEX_META for ch in item_sep):
+        return None
     if isinstance(schema, str):
+        def _reject_constant(_token: str) -> Any:
+            raise ValueError("non-finite JSON constant")
         try:
-            root = json.loads(schema)
+            root = json.loads(schema, parse_constant=_reject_constant)
         except ValueError:
             return None
     else:
@@ -1098,10 +1196,10 @@ def json_schema_to_unordered_lark(
     return _UnorderedLarkBuilder(
         root,
         whitespace_flexible=bool(whitespace_flexible),
-        key_separator=str(key_separator),
-        item_separator=str(item_separator),
-        max_exact_keys=int(max_exact_keys),
-        max_total_states=int(max_total_states),
+        key_separator=key_sep,
+        item_separator=item_sep,
+        max_exact_keys=max_exact_keys,
+        max_total_states=max_total_states,
     ).build()
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 from typing import Any
@@ -833,3 +834,493 @@ def test_guards_zero_clone_gaad_and_non_poisoning(tok: _ByteLevelTok) -> None:
     # Spy was rolled back cleanly to `{`, so the forward order is still accepted.
     assert consume_tokens_non_poisoning(spy, tok.encode('"a":1,"b":2}'), vocab_size=tok.vocab_size)
     assert spy.is_stopped() and spy.is_accepting()
+
+
+def _assert_matches_json_compiler(
+    tok: _ByteLevelTok,
+    schema: dict[str, Any],
+    payloads: list[str],
+    *,
+    separators: tuple[str, str] = (",", ":"),
+    whitespace_flexible: bool = False,
+) -> None:
+    snap = copy.deepcopy(schema)
+    try:
+        gh_ord = GrammarHelper(
+            tok,
+            schema,
+            separators=separators,
+            whitespace_flexible=whitespace_flexible,
+            unordered_object_keys=False,
+        )
+    except ValueError:
+        with pytest.raises(ValueError):
+            GrammarHelper(
+                tok,
+                schema,
+                separators=separators,
+                whitespace_flexible=whitespace_flexible,
+                unordered_object_keys=True,
+            )
+    else:
+        gh_un = GrammarHelper(
+            tok,
+            schema,
+            separators=separators,
+            whitespace_flexible=whitespace_flexible,
+            unordered_object_keys=True,
+        )
+        for text in payloads:
+            assert _accepts_helper(gh_un, tok, text) is _accepts_helper(gh_ord, tok, text), (
+                f"parity mismatch for sep={separators!r} ws={whitespace_flexible} text={text!r}"
+            )
+    assert schema == snap
+
+
+def test_p1_1_non_defs_ref_aborts_and_payload_or_property_names_do_not(tok: _ByteLevelTok) -> None:
+    # 1. Root self-ref `#` inside a closed k=1 leaf (even when root has NO `$defs`/`definitions`).
+    self_ref_k1 = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer"},
+            "b": {
+                "type": "object",
+                "properties": {"self": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}},
+                "required": ["self"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(self_ref_k1) is None
+    _assert_matches_json_compiler(
+        tok,
+        self_ref_k1,
+        ['{"a":1,"b":{"self":null}}', '{"a":1,"b":{"self":{"a":2,"b":{"self":null}}}}', '{"a":1,"b":{"self":{"self":null}}}'],
+    )
+
+    # 2. Root self-ref `#` hidden inside an open-object leaf (no root `$defs`).
+    self_ref_open = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer"},
+            "b": {"type": "object", "properties": {"self": {"$ref": "#"}}, "additionalProperties": True},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(self_ref_open) is None
+
+    # 3. Root self-ref `#` inside a transitively copied `$defs` entry (via unsupported sibling leaf).
+    self_ref_transitive = {
+        "$defs": {
+            "Wrap": {
+                "type": "object",
+                "properties": {"inner": {"$ref": "#/$defs/Back"}},
+                "additionalProperties": True,
+            },
+            "Back": {
+                "type": "object",
+                "properties": {"root": {"$ref": "#"}},
+                "additionalProperties": True,
+            },
+        },
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer"},
+            "b": {"type": "object", "properties": {"w": {"$ref": "#/$defs/Wrap"}}, "additionalProperties": True},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(self_ref_transitive) is None
+
+    # 4. Root self-ref `#` inside an `anyOf` leaf branch (with no root `$defs`).
+    self_ref_anyof = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer"},
+            "b": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(self_ref_anyof) is None
+    _assert_matches_json_compiler(
+        tok,
+        self_ref_anyof,
+        ['{"a":1,"b":null}', '{"a":1,"b":{"a":2,"b":null}}'],
+    )
+
+    # 5. Shadowed non-`$defs` pointer `#/properties/a` (both direct and inside an open leaf).
+    ptr_direct = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"$ref": "#/properties/a"}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(ptr_direct) is None
+    _assert_matches_json_compiler(tok, ptr_direct, ['{"a":1,"b":2}', '{"a":1,"b":"x"}'])
+
+    ptr_in_leaf = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer"},
+            "b": {"type": "object", "properties": {"x": {"$ref": "#/properties/a"}}, "additionalProperties": True},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(ptr_in_leaf) is None
+
+    # 6. Multi-segment pointer `#/$defs/A/properties/sub` (P3-2): sibling `#` in `A` aborts,
+    # while sibling `#/definitions/B` in `A` is transitively copied into the leaf!
+    multi_seg_bad = {
+        "$defs": {
+            "A": {
+                "type": "object",
+                "properties": {"sub": {"type": "string"}, "bad": {"$ref": "#"}},
+                "additionalProperties": True,
+            }
+        },
+        "type": "object",
+        "properties": {"a": {"$ref": "#/$defs/A/properties/sub"}, "b": {"type": "integer"}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(multi_seg_bad) is None
+
+    multi_seg_ok = {
+        "$defs": {
+            "A": {
+                "type": "object",
+                "properties": {
+                    "sub": {"type": "object", "properties": {"x": {"$ref": "#/definitions/B"}}, "additionalProperties": True}
+                },
+            }
+        },
+        "definitions": {"B": {"type": "integer"}},
+        "type": "object",
+        "properties": {"a": {"$ref": "#/$defs/A/properties/sub"}, "b": {"type": "integer"}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    gh_ms = GrammarHelper(tok, multi_seg_ok, unordered_object_keys=True)
+    assert _uses_lark(gh_ms)
+    assert _accepts_helper(gh_ms, tok, '{"b":2,"a":{"x":1}}')
+
+    # 7. External URI `$ref` aborts cleanly.
+    ext_ref = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"$ref": "https://example.com/other.json"}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(ext_ref) is None
+
+    # 8. Positive controls: literal `const: {"$ref": "#"}`, `enum`, `default`, `examples`,
+    # `dependentRequired`, and a property literally named `"$ref"` (or `"$defs"`/`"$id"`) do NOT abort!
+    literal_const_ref = {
+        "type": "object",
+        "properties": {
+            "a": {"const": {"$ref": "#"}},
+            "b": {
+                "type": "object",
+                "properties": {
+                    "$ref": {"type": "string"},
+                    "$defs": {"type": "integer"},
+                    "$id": {"type": "boolean"},
+                },
+                "dependentRequired": {"$ref": ["$defs"]},
+                "default": {"$ref": "#/properties/a"},
+                "examples": [{"$ref": "ok", "$defs": 1}],
+                "enum": [{"$ref": "#"}],
+                "additionalProperties": True,
+            },
+        },
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+    lark_ok = json_schema_to_unordered_lark(literal_const_ref)
+    assert lark_ok is not None
+
+    prop_named_ref = {
+        "type": "object",
+        "properties": {
+            "$ref": {"type": "string"},
+            "other": {"type": "integer"},
+        },
+        "required": ["$ref", "other"],
+        "additionalProperties": False,
+    }
+    gh_pr = GrammarHelper(tok, prop_named_ref, unordered_object_keys=True)
+    assert _uses_lark(gh_pr)
+    assert _accepts_helper(gh_pr, tok, '{"other":2,"$ref":"ok"}')
+
+
+def test_p1_2_nested_defs_and_definitions_shadowing_abort(tok: _ByteLevelTok) -> None:
+    # Nested `$defs` shadowing root `$defs`
+    shadow_defs = {
+        "$defs": {"T": {"type": "integer"}},
+        "type": "object",
+        "properties": {
+            "a": {
+                "$defs": {"T": {"type": "string"}},
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/T"}},
+                "required": ["v"],
+                "additionalProperties": False,
+            },
+            "b": {"$ref": "#/$defs/T"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(shadow_defs) is None
+    _assert_matches_json_compiler(tok, shadow_defs, ['{"a":{"v":1},"b":2}', '{"a":{"v":"s"},"b":2}'])
+
+    # Nested `definitions` shadowing root `definitions`
+    shadow_definitions = {
+        "definitions": {"T": {"type": "integer"}},
+        "type": "object",
+        "properties": {
+            "a": {
+                "definitions": {"T": {"type": "string"}},
+                "$ref": "#/definitions/T",
+            },
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(shadow_definitions) is None
+    _assert_matches_json_compiler(tok, shadow_definitions, ['{"a":1,"b":2}', '{"a":"s","b":2}'])
+
+    # Unscoped nested `$defs` with no root `$defs` (both directly on child and buried inside open leaf)
+    unscoped_defs = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "$defs": {"Local": {"type": "string"}},
+                "type": "object",
+                "properties": {"v": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(unscoped_defs) is None
+    _assert_matches_json_compiler(tok, unscoped_defs, ['{"a":{"v":"ok"},"b":1}'])
+
+    buried_defs = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "additionalProperties": True,
+                "properties": {"inner": {"$defs": {"X": {"type": "integer"}}, "type": "string"}},
+            },
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(buried_defs) is None
+
+
+def test_p1_3_nested_x_guidance_not_promoted_to_leaf_root(tok: _ByteLevelTok) -> None:
+    # 1. `coerce_one_of: True` on nested leaf must NOT be promoted; both modes raise ValueError.
+    sch_coerce = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "oneOf": [{"type": "integer"}, {"type": "number"}],
+                "x-guidance": {"coerce_one_of": True},
+            },
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    snap = copy.deepcopy(sch_coerce)
+    with pytest.raises(ValueError, match="oneOf"):
+        GrammarHelper(tok, sch_coerce, unordered_object_keys=False)
+    with pytest.raises(ValueError, match="oneOf"):
+        GrammarHelper(tok, sch_coerce, unordered_object_keys=True)
+    assert sch_coerce == snap
+
+    # 2. `whitespace_pattern` on nested array leaf must NOT override outer `whitespace_flexible=True`.
+    sch_wp = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "x-guidance": {"whitespace_pattern": " "},
+            },
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    _assert_matches_json_compiler(
+        tok,
+        sch_wp,
+        ['{"a":[1,2],"b":1}', '{"a":[\n1,\t2],"b":1}'],
+        whitespace_flexible=True,
+    )
+    lark_wp = json_schema_to_unordered_lark(sch_wp, whitespace_flexible=True)
+    assert lark_wp is not None and "whitespace_pattern" not in lark_wp
+
+    # 3. `json_allow_general_unicode_escapes` on nested string leaf must NOT be promoted.
+    sch_uni = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "string", "x-guidance": {"json_allow_general_unicode_escapes": True}},
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    _assert_matches_json_compiler(tok, sch_uni, ['{"a":"ok","b":1}', '{"a":"\\u00e9","b":1}'])
+    lark_uni = json_schema_to_unordered_lark(sch_uni)
+    assert lark_uni is not None and "json_allow_general_unicode_escapes" not in lark_uni
+
+    # 4. `json_allowed_escapes` on nested string leaf must NOT be promoted.
+    sch_esc = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "string", "x-guidance": {"json_allowed_escapes": "n"}},
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    _assert_matches_json_compiler(tok, sch_esc, ['{"a":"\\n","b":1}', '{"a":"\\t","b":1}'])
+    lark_esc = json_schema_to_unordered_lark(sch_esc)
+    assert lark_esc is not None and "json_allowed_escapes" not in lark_esc
+
+
+def test_p2_1_root_vs_nested_id_and_vocabulary(tok: _ByteLevelTok) -> None:
+    # Root `$id`, `$schema`, and `$vocabulary` still lower normally.
+    root_scoped = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.com/root.json",
+        "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": True},
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    gh_root = GrammarHelper(tok, root_scoped, unordered_object_keys=True)
+    assert _uses_lark(gh_root)
+    assert _accepts_helper(gh_root, tok, '{"b":2,"a":1}')
+
+    # Non-root `$id` on a lowered child object returns None and matches JsonCompiler.
+    nested_id_obj = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "$id": "https://example.com/sub.json",
+                "type": "object",
+                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                "required": ["x", "y"],
+                "additionalProperties": False,
+            },
+            "b": {"type": "integer"},
+        },
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    assert json_schema_to_unordered_lark(nested_id_obj) is None
+    _assert_matches_json_compiler(tok, nested_id_obj, ['{"a":{"x":1,"y":2},"b":3}', '{"b":3,"a":{"y":2,"x":1}}'])
+
+    # Non-root `$id` / `$vocabulary` / `$anchor` / `$dynamicAnchor` on a primitive leaf or inside an open leaf.
+    for kw, val in (
+        ("$id", "https://example.com/leaf.json"),
+        ("$vocabulary", {}),
+        ("$anchor", "my_anchor"),
+        ("$dynamicAnchor", "my_dyn"),
+    ):
+        nested_leaf = {
+            "type": "object",
+            "properties": {"a": {"type": "string", kw: val}, "b": {"type": "integer"}},
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        }
+        assert json_schema_to_unordered_lark(nested_leaf) is None
+
+        nested_const = {
+            "type": "object",
+            "properties": {"a": {"const": "ok", kw: val}, "b": {"type": "integer"}},
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        }
+        assert json_schema_to_unordered_lark(nested_const) is None
+
+        buried_leaf = {
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "additionalProperties": True, "properties": {"s": {"type": "string", kw: val}}},
+                "b": {"type": "integer"},
+            },
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        }
+        assert json_schema_to_unordered_lark(buried_leaf) is None
+
+
+def test_p2_2_regex_meta_separators_float_params_and_nonfinite_numbers(tok: _ByteLevelTok) -> None:
+    schema = _obj_schema(["a", "b"])
+
+    # Separators with regex metacharacters return None and fall back cleanly to JsonCompiler.
+    for bad_sep in ((", ?", ": ?"), (",.", ":."), (",'", ":\\"), (",*", ":"), (",", ":+"), (",|", ":")):
+        assert json_schema_to_unordered_lark(schema, item_separator=bad_sep[0], key_separator=bad_sep[1]) is None
+    gh_fb = GrammarHelper(tok, schema, separators=(", ?", ": ?"), whitespace_flexible=False, unordered_object_keys=True)
+    assert not _uses_lark(gh_fb)
+    _assert_matches_json_compiler(
+        tok,
+        schema,
+        ['{"a":1,"b":2}', '{"a": 1, "b": 2}', '{"a": ?1, ?"b": ?2}'],
+        separators=(", ?", ": ?"),
+        whitespace_flexible=False,
+    )
+
+    # All 4 standard separators continue to lower cleanly.
+    for std_sep in ((",", ":"), (", ", ": "), (",", ": "), (", ", ":")):
+        assert json_schema_to_unordered_lark(schema, item_separator=std_sep[0], key_separator=std_sep[1]) is not None
+
+    # Float `max_exact_keys` / `max_total_states` rejected (no silent truncation).
+    with pytest.raises(ValueError):
+        json_schema_to_unordered_lark(schema, max_exact_keys=2.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        json_schema_to_unordered_lark(schema, max_total_states=10.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        json_schema_to_unordered_lark(schema, max_exact_keys="2")  # type: ignore[arg-type]
+
+    # `NaN` / `Inf` in schema (both in leaf constraints, stripped annotations, and JSON string) safely return None.
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        for prop_key in ("minimum", "const", "default"):
+            sch_nf = {
+                "type": "object",
+                "properties": {"a": {"type": "number", prop_key: bad_num}, "b": {"type": "integer"}},
+                "required": ["a", "b"],
+                "additionalProperties": False,
+            }
+            assert json_schema_to_unordered_lark(sch_nf) is None
+        sch_enum_nf = {
+            "type": "object",
+            "properties": {"a": {"type": "number", "enum": [1, bad_num]}, "b": {"type": "integer"}},
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        }
+        assert json_schema_to_unordered_lark(sch_enum_nf) is None
+        sch_root_def_nf = dict(schema, default={"a": bad_num, "b": 1})
+        assert json_schema_to_unordered_lark(sch_root_def_nf) is None
+
+    assert json_schema_to_unordered_lark(
+        '{"type":"object","properties":{"a":{"type":"number","minimum":NaN},"b":{"type":"integer"}},"additionalProperties":false}'
+    ) is None
