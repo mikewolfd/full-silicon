@@ -334,12 +334,18 @@ def compute_moe_slc_crossover(
             raise ValueError(f"{nm} must be {'>= 0' if allow_zero else '> 0'}, got {val!r}")
 
     if pi_probs is not None:
-        pi = [float(p) for p in pi_probs]
+        if isinstance(pi_probs, (str, bytes)):
+            raise ValueError("pi_probs must be a sequence of finite numbers, not str/bytes")
+        pi: list[float] = []
+        for idx, raw_p in enumerate(pi_probs):
+            if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)):
+                raise ValueError(f"pi_probs[{idx}] must be a finite number in [0, 1], got {raw_p!r}")
+            p = float(raw_p)
+            if not math.isfinite(p) or not (0.0 <= p <= 1.0):
+                raise ValueError(f"pi_probs[{idx}] must be in [0, 1], got {raw_p!r}")
+            pi.append(p)
         if len(pi) != num_experts:
             raise ValueError(f"pi_probs length ({len(pi)}) must equal num_experts ({num_experts})")
-        for idx, p in enumerate(pi):
-            if not math.isfinite(p) or not (0.0 <= p <= 1.0):
-                raise ValueError(f"pi_probs[{idx}] must be in [0, 1], got {p!r}")
     else:
         s_val = float(zipf_s)
         weights = [(i + 1.0) ** (-s_val) for i in range(num_experts)]
@@ -352,6 +358,11 @@ def compute_moe_slc_crossover(
                     pi[idx] = 1.0
                 break
             w_sum = sum(weights[idx] for idx in free)
+            if w_sum <= 0.0:
+                fill = min(1.0, max(0.0, rem_mass / float(len(free))))
+                for idx in free:
+                    pi[idx] = fill
+                break
             scale = rem_mass / w_sum
             next_free: list[int] = []
             clamped_any = False

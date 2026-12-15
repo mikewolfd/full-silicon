@@ -12,6 +12,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import mmap
 import os
 import platform
@@ -466,12 +467,17 @@ def resolve_chip_slc_mib(
     """Resolve System Level Cache size in MiB without importing or touching Metal/MLX."""
     if hw is not None:
         raw_slc = hw.get("slc_mib")
-        if raw_slc is not None and not isinstance(raw_slc, bool) and isinstance(raw_slc, (int, float)):
-            val = int(raw_slc)
-            if val > 0:
-                return val
+        if (
+            raw_slc is not None
+            and not isinstance(raw_slc, bool)
+            and isinstance(raw_slc, (int, float))
+            and math.isfinite(float(raw_slc))
+        ):
+            slc_f = float(raw_slc)
+            if slc_f > 0.0 and slc_f.is_integer():
+                return int(slc_f)
     eff_brand = brand if brand is not None else (str(hw.get("brand") or "") if hw is not None else "")
-    if not eff_brand and hw is None:
+    if brand is None and hw is None:
         eff_brand = _sysctl("machdep.cpu.brand_string")
     if not eff_brand:
         return None

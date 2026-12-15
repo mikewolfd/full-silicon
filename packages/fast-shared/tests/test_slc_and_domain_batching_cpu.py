@@ -521,3 +521,275 @@ def test_rolling_slc_b_star_resident_bytes_and_e2e_hooks() -> None:
         )
         assert model.lm_head.argmax_batch_count == 0
         assert model.lm_head.call_count > 0
+
+
+
+# ---------------------------------------------------------------------------
+# 5. Blind-Review Regressions (P0-1, P1-2, P2-6, P2-7, P2-8)
+# ---------------------------------------------------------------------------
+
+
+def test_hw_check_and_roofline_edge_case_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
+    # P2-6: NaN / Inf / non-integral slc_mib do not crash; explicit brand="" skips _sysctl.
+    assert hw_check.resolve_chip_slc_mib({"slc_mib": float("nan")}) is None
+    assert hw_check.resolve_chip_slc_mib({"slc_mib": float("inf")}) is None
+    assert hw_check.resolve_chip_slc_mib({"slc_mib": 16.5}) is None
+    assert hw_check.resolve_chip_slc_mib({"slc_mib": 24.0}) == 24
+    assert hw_check.resolve_chip_slc_mib({"slc_mib": float("nan"), "brand": "Apple M5"}) == 16
+
+    def _boom(_key: str) -> str:
+        raise AssertionError("_sysctl must not be called when brand='' is explicitly supplied")
+
+    monkeypatch.setattr(hw_check, "_sysctl", _boom)
+    assert hw_check.resolve_chip_slc_mib(brand="") is None
+
+    # P2-7: zipf_s=10000 underflow does not raise ZeroDivisionError; bool/str/bytes pi_probs rejected.
+    res = roofline.compute_moe_slc_crossover(
+        num_experts=16, top_k=4, expert_bytes=1024 * 1024, slc_mib=8.0, zipf_s=10000.0
+    )
+    assert res["working_set_mib_by_b"][1] == pytest.approx(4.0, rel=1e-9)
+    for bad_pi in ("0101", b"0101", [True, False], [0.5, True]):
+        with pytest.raises(ValueError):
+            roofline.compute_moe_slc_crossover(
+                num_experts=2, top_k=1, expert_bytes=1024, slc_mib=1.0, pi_probs=bad_pi  # type: ignore[arg-type]
+            )
+
+
+def test_rolling_staggered_eos_refill_clamp_and_argmax_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fq4 = pytest.importorskip("fast_qwen4")
+    from fast_qwen4._head import HeadRows
+    from fast_qwen4.rolling import _estimate_resident_weight_gib, _resolve_slc_b_star
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    # P2-8: malformed quantization config & aliased _cold_lm_head mx.array deduplication.
+    for bad_qcfg in (
+        {"bits": True, "group_size": 64},
+        {"bits": float("nan"), "group_size": 64},
+        {"bits": 0, "group_size": 64},
+        {"bits": 4, "group_size": False},
+        {"bits": 4, "group_size": 0},
+        {"bits": 4, "group_size": float("inf")},
+    ):
+        m_cfg = SimpleNamespace(
+            config=SimpleNamespace(
+                num_experts=256,
+                num_experts_per_tok=8,
+                hidden_size=2048,
+                moe_intermediate_size=512,
+                quantization=bad_qcfg,
+            )
+        )
+        assert _resolve_slc_b_star(m_cfg, slc_mib=16) == 3
+
+    class _AliasModel(nn.Module):
+        def __init__(self, arr: mx.array) -> None:
+            super().__init__()
+            self.shared = arr
+
+    arr = mx.zeros((256,), dtype=mx.uint8)
+    am = _AliasModel(arr)
+    am._cold_lm_head = SimpleNamespace(wired_bytes=1024, a=arr, b=arr)
+    # 256 (shared) + max(0, 1024 - 256) == 1024 (must NOT subtract 256 twice -> 768).
+    assert _estimate_resident_weight_gib(am) == pytest.approx(1024 / float(1 << 30), rel=1e-9)
+
+    vocab = 16
+    eos_id = 0
+
+    class _Tok:
+        vocab_size = vocab
+        mapped_vocab_size = vocab
+        eos_token_id = eos_id
+        bos_token_id = eos_id
+        endoftext_id = eos_id
+
+        def encode(self, text: str, allow_special: bool = False) -> list[int]:
+            del allow_special
+            return [1 + (ord(c) % (vocab - 2)) for c in text]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            return ",".join(str(int(i)) for i in ids)
+
+    class _Head(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._inner = HeadRows(mx.eye(vocab, dtype=mx.bfloat16))
+            self.weight = None
+            self.scales = None
+            self.biases = None
+            self.bias = None
+            self.spec = {"mode": "cold_disk"}
+            self.call_count = 0
+            self.argmax_count = 0
+            self.force_val: int | None = None
+            self.force_bad_len = False
+
+        @property
+        def size(self) -> int:
+            return vocab
+
+        def __call__(self, x: mx.array) -> mx.array:
+            self.call_count += 1
+            return self._inner(x)
+
+        def argmax_batch(self, x: mx.array) -> mx.array:
+            self.argmax_count += 1
+            if self.force_bad_len:
+                return mx.zeros((int(x.shape[0]) + 1,), dtype=mx.int32)
+            if self.force_val is not None:
+                return mx.full((int(x.shape[0]),), self.force_val, dtype=mx.int32)
+            return mx.argmax(x, axis=-1).astype(mx.int32)
+
+    class _Model(fq4.Qwen4LanguageModel):
+        def __init__(self, next_fn: Any) -> None:
+            cfg = fq4.Qwen4Config(
+                hidden_size=vocab,
+                vocab_size=vocab,
+                num_hidden_layers=0,
+                layer_types=[],
+                hc_count=1,
+                hc_lowrank=vocab,
+                ple_layer_ids=[],
+                eos_token_id=eos_id,
+                bos_token_id=eos_id,
+                num_experts=4,
+                num_experts_per_tok=2,
+                moe_intermediate_size=16,
+            )
+            super().__init__(cfg)
+            self.active_vocab_size = vocab
+            self.lm_head = _Head()
+            self.hyper_connection_mixer = lambda h: h
+            self._hist: dict[int, list[int]] = {}
+            self._next_fn = next_fn
+
+        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4", kv_mode: str = "bf16"):
+            self._hist = {s: [] for s in range(b_slots)}
+            cache = super().make_rolling_cache(capacity, b_slots, gdn_state_mode=gdn_state_mode, kv_mode=kv_mode)
+            hist = self._hist
+
+            class _Reset:
+                def reset_slots(self, slot_ids: Any) -> None:
+                    for s in slot_ids:
+                        hist[int(s)] = []
+
+            cache.ple_states[-1] = _Reset()  # type: ignore[assignment]
+            return cache
+
+        def forward_streams(self, inputs: Any, cache: Any = None, **kw: Any) -> mx.array:
+            del cache
+            host_ids = kw.get("host_token_ids")
+            arr_in = np.asarray(inputs if host_ids is None else host_ids)
+            b, t = arr_in.shape
+            slots = tuple(range(b)) if kw.get("slot_ids") is None else tuple(kw["slot_ids"])
+            lens = [t] * b if kw.get("valid_lengths") is None else list(kw["valid_lengths"])
+            out = np.full((b, t, vocab), -20.0, dtype=np.float32)
+            for r, (s, w) in enumerate(zip(slots, lens)):
+                h = self._hist.setdefault(s, [])
+                for k in range(w):
+                    h.append(int(arr_in[r, k]))
+                    nxt = self._next_fn(h)
+                    if isinstance(nxt, dict):
+                        for tid, val in nxt.items():
+                            out[r, k, int(tid)] = float(val)
+                    else:
+                        out[r, k, int(nxt)] = 20.0
+            return mx.array(out, dtype=mx.bfloat16)
+
+    # P0-1 & P1-2: prompt 1 (first token 5) emits EOS immediately; b_slots=4, slc_b_star=3, refill_min=1.
+    prompts = [
+        [4, 6, 7],   # 0: math
+        [5, 6, 7],   # 1: code -> immediate EOS
+        [6, 7, 8],   # 2: code
+        [7, 8],      # 3: code
+        [8, 9, 10],  # 4: math
+    ]
+    domains = ["math", "code", "code", "code", "math"]
+
+    def _staggered_next(h: list[int]) -> int:
+        if h[0] == 5:
+            return eos_id
+        return 4 + ((h[0] + len(h)) % 10)
+
+    model = _Model(_staggered_next)
+    refill_calls = 0
+    orig_pick = batch_group.pick_homogeneous_refill_docs
+    return_empty_once = False
+
+    def _spy_pick(*args: Any, **kwargs: Any) -> list[int]:
+        nonlocal refill_calls, return_empty_once
+        refill_calls += 1
+        if return_empty_once:
+            return_empty_once = False
+            return []
+        return orig_pick(*args, **kwargs)
+
+    monkeypatch.setattr(batch_group, "pick_homogeneous_refill_docs", _spy_pick)
+    prefill_sizes: list[int] = []
+
+    with fq4.FastQwen4Engine(model=model, tokenizer=_Tok(), prefill_chunk_size=16) as eng:
+        roll = fq4.FastQwen4RollingEngine(eng, b_slots=4, capacity=64, refill_min=1)
+        orig_prefill = roll._prefill_window
+
+        def _spy_prefill(to_prefill: Any, *args: Any, **kwargs: Any) -> Any:
+            prefill_sizes.append(len(to_prefill))
+            return orig_prefill(to_prefill, *args, **kwargs)
+
+        monkeypatch.setattr(roll, "_prefill_window", _spy_prefill)
+
+        res_base = roll.generate_batch(prompts, max_tokens=4, temperature=0.0, loop_abort=False)
+        assert res_base.stats["slc_micro_batch_cap"] is None
+        assert res_base.stats["slc_clamp_reason"] is None
+
+        prefill_sizes.clear()
+        refill_calls = 0
+        res_dom = roll.generate_batch(
+            prompts, max_tokens=4, temperature=0.0, loop_abort=False, domains=domains, slc_b_star=3
+        )
+        # Wave 0 MUST obey slc_b_star=3 (not 4), pick_homogeneous_refill_docs MUST fire, exact parity.
+        assert prefill_sizes[0] == 3
+        assert max(prefill_sizes) <= 3
+        assert refill_calls >= 1
+        assert res_dom.stats["slc_micro_batch_cap"] == 3
+        assert res_dom.stats["slc_clamp_reason"] == "slc_b_star=3 < admitted_b_slots=4"
+        assert [it.token_ids for it in res_dom.items] == [it.token_ids for it in res_base.items]
+        assert res_dom.items[1].finish_reason == "stop"
+
+        # Empty refill return while active > 0 must NOT busy-loop (guards `if window_docs: continue`).
+        return_empty_once = True
+        res_empty_refill = roll.generate_batch(
+            prompts, max_tokens=4, temperature=0.0, loop_abort=False, domains=domains, slc_b_star=3
+        )
+        assert [it.token_ids for it in res_empty_refill.items] == [it.token_ids for it in res_base.items]
+
+        # argmax_batch returning -1 -> invalid_logits.
+        model.lm_head.force_val = -1
+        res_inv = roll.generate_batch(prompts[:2], max_tokens=2, temperature=0.0, loop_abort=False)
+        assert all(it.finish_reason == "invalid_logits" for it in res_inv.items)
+        model.lm_head.force_val = None
+
+        # argmax_batch returning incompatible length -> ValueError.
+        model.lm_head.force_bad_len = True
+        with pytest.raises(ValueError, match="incompatible result length"):
+            roll.generate_batch(prompts[:2], max_tokens=2, temperature=0.0, loop_abort=False)
+        model.lm_head.force_bad_len = False
+
+        # Non-callable argmax_batch attribute falls back cleanly to model.lm_head(mixed).
+        model.lm_head.call_count = 0
+        model.lm_head.argmax_count = 0
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(model.lm_head, "argmax_batch", True)
+            res_nc = roll.generate_batch(prompts[:2], max_tokens=2, temperature=0.0, loop_abort=False)
+            assert len(res_nc.items) == 2 and model.lm_head.call_count > 0
+
+        # loop_abort=True triggers lazy full-logit fallback when greedy winner is penalized.
+        model._next_fn = lambda _h: {5: 20.0, 6: 19.0}
+        model.lm_head.call_count = 0
+        model.lm_head.argmax_count = 0
+        res_loop = roll.generate_batch([[4, 7], [4, 8]], max_tokens=7, temperature=0.0, loop_abort=True)
+        assert model.lm_head.argmax_count > 0
+        assert model.lm_head.call_count > 0
+        assert all(len(it.token_ids) >= 4 for it in res_loop.items)

@@ -662,3 +662,238 @@ def test_legacy_l5_xort_e8_omx_discovery_and_zero_ulp_roundtrip(tmp_path: Path) 
     assert discover_shape_manifest(prio).source_kind == "legacy_l5"
     write_shape_manifest(ShapeManifestIR(root=prio, source_kind="shape_v2", layer_files={0: "l0.safetensors"}))
     assert discover_shape_manifest(prio).source_kind == "shape_v2"
+
+
+# ---------------------------------------------------------------------------
+# 4. Blind-Review Hardening Regressions (P1-3, P2-4, P2-5, P2-9)
+# ---------------------------------------------------------------------------
+
+
+def test_shape_manifest_strict_json_symlink_and_codec_regressions(tmp_path: Path) -> None:
+    import fast_shared.shape_manifest as sm
+    from fast_shared.kv_quant import concat_compatible_linears, linear_quant_spec_key
+    from fast_shared.l5_d8 import L5D8Linear
+    from fast_shared.l5_io import extract_l5_linear_tensors
+
+    d = tmp_path / "hardened"
+    d.mkdir()
+    l0 = d / "l0.safetensors"
+    mx.save_safetensors(str(l0), {"x": mx.zeros((1,), dtype=mx.uint32)})
+    mp = d / SHAPE_MANIFEST_FILENAME
+
+    # Duplicate JSON keys rejected.
+    mp.write_text('{"format_version": 2, "format_version": 2}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        discover_shape_manifest(d)
+
+    # NaN / Infinity / -Infinity rejected on read and write.
+    for tok in ("NaN", "Infinity", "-Infinity"):
+        mp.write_text(f'{{"format_version": 2, "extra_metadata": {{"v": {tok}}}}}', encoding="utf-8")
+        with pytest.raises(ValueError, match="Non-standard JSON constant"):
+            discover_shape_manifest(d)
+    for bad_f in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            write_shape_manifest(ShapeManifestIR(root=d, extra_metadata={"v": bad_f}))
+
+    # Oversized manifest cap (both explicit max_bytes and default 16 MiB via sparse file).
+    mp.write_text(json.dumps({"format_version": 2, "extra_metadata": {"pad": "a" * 512}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds limit"):
+        sm._read_json_object_strict(d, SHAPE_MANIFEST_FILENAME, max_bytes=128)
+    with open(mp, "wb") as fp:
+        fp.truncate((16 << 20) + 1)
+    with pytest.raises(ValueError, match="exceeds limit"):
+        discover_shape_manifest(d)
+
+    # Post-normalization duplicate keys & strict ASCII uint layer indices.
+    for bad_idx in ("00", "01", "0_1", " 0", "0 ", "+0", "-1", "\u0660"):
+        mp.write_text(json.dumps({"format_version": 2, "layer_kv_modes": {bad_idx: "q8"}}), encoding="utf-8")
+        with pytest.raises(ValueError, match="layer index"):
+            discover_shape_manifest(d)
+    mp.write_text(
+        json.dumps(
+            {
+                "format_version": 2,
+                "projection_specs": {
+                    "model.layers.0.q": {"codec": "bf16"},
+                    "layers.0.q": {"codec": "bf16"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate normalized projection_specs"):
+        discover_shape_manifest(d)
+
+    # Symlink escape (outside root), in-root symlink (O_NOFOLLOW), and dangling symlink.
+    outside_m = tmp_path / "ext_manifest.json"
+    outside_m.write_text('{"format_version": 2}', encoding="utf-8")
+    mp.unlink()
+    mp.symlink_to(outside_m)
+    with pytest.raises(ValueError, match="escapes manifest root"):
+        discover_shape_manifest(d)
+
+    inside_m = d / "real_manifest.json"
+    inside_m.write_text('{"format_version": 2}', encoding="utf-8")
+    mp.unlink()
+    mp.symlink_to(inside_m)
+    with pytest.raises(ValueError, match="Symlink rejected"):
+        discover_shape_manifest(d)
+
+    mp.unlink()
+    mp.symlink_to(d / "does_not_exist.json")
+    with pytest.raises(ValueError, match="Symlink rejected"):
+        discover_shape_manifest(d)
+    mp.unlink()
+
+    # Symlinked legacy manifest also rejected.
+    l5_link = d / "l5_manifest.json"
+    l5_link.symlink_to(inside_m)
+    with pytest.raises(ValueError, match="Symlink rejected"):
+        discover_shape_manifest(d)
+    l5_link.unlink()
+
+    # Nested head_spec["bitwoven_lm_head"] traversal.
+    mp.write_text(
+        json.dumps({"format_version": 2, "head_spec": {"bitwoven_lm_head": {"hi4_file": "../x.safetensors"}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        discover_shape_manifest(d)
+    mp.write_text(
+        json.dumps({"format_version": 2, "head_spec": {"bitwoven_lm_head": "bad"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="bitwoven_lm_head"):
+        discover_shape_manifest(d)
+
+    # moe_tiers format & integer validations (P2-5).
+    for bad_tier in (
+        {"hot_format": ""},
+        {"hot_format": 123},
+        {"cold_format": "bw16_r3"},
+        {"cold_format": "none"},
+        {"n_hot": 5, "num_experts": 4},
+        {"n_hot": True},
+        {"xort_L": True},
+        {"xort_L": 0},
+    ):
+        mp.write_text(json.dumps({"format_version": 2, "moe_tiers": {"0": bad_tier}}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            discover_shape_manifest(d)
+    mp.unlink()
+
+    # Empty "omx_xort": {} treated as absent -> FileNotFoundError; bool num_hidden_layers rejected.
+    empty_omx = tmp_path / "empty_omx"
+    empty_omx.mkdir()
+    (empty_omx / "config.json").write_text(json.dumps({"hidden_size": 128, "omx_xort": {}}), encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        discover_shape_manifest(empty_omx)
+    (empty_omx / "config.json").write_text(
+        json.dumps({"num_hidden_layers": True, "num_experts": 4, "omx_xort": {"format": "omx_xort_v1", "xort_L": 12, "n_hot_per_layer": []}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        discover_shape_manifest(empty_omx)
+
+    # Mixed L5 dual_grid=True legacy default + l5_d8 override (P2-4).
+    rng = np.random.default_rng(123)
+    d8_mod = L5D8Linear.from_linear(_make_bf16_linear(rng, 128, 16), bpw=4, input_transform="fwht64")
+    d8_tensors = extract_l5_linear_tensors(d8_mod, "layers.0.mlp.up")
+    mix_l5 = ShapeManifestIR(
+        root=d,
+        source_kind="legacy_l5",
+        default_codec="l5_box_g64",
+        projection_specs={"layers.0.mlp.up": {"codec": "l5_d8_g128_4bpw"}},
+        extra_metadata={"legacy_l5_defaults": {"box_bits": 4, "dual_grid": True, "input_transform": "fwht64"}},
+    )
+    spec_up = mix_l5.resolve_projection_spec("layers.0.mlp.up")
+    assert "dual_grid" not in spec_up
+    loaded_d8 = load_shape_projection(mix_l5, d8_tensors, "layers.0.mlp.up")
+    assert isinstance(loaded_d8, L5D8Linear)
+
+    bad_d8 = ShapeManifestIR(
+        root=d,
+        default_codec="l5_box_g64",
+        projection_specs={"layers.0.mlp.up": {"codec": "l5_d8_g128_4bpw", "dual_grid": True}},
+    )
+    with pytest.raises(ValueError, match="dual_grid=True"):
+        load_shape_projection(bad_d8, d8_tensors, "layers.0.mlp.up")
+
+    # Legacy XORT mixed-prefix merge (P2-4).
+    xmix = tmp_path / "xmix"
+    xmix.mkdir()
+    mx.save_safetensors(str(xmix / "l0.safetensors"), {"dummy": mx.zeros((1,), dtype=mx.uint32)})
+    (xmix / "xort_manifest.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "kind": "dense",
+                "codec": "xort_g128",
+                "L": 12,
+                "layer_files": {"0": "l0.safetensors"},
+                "codecs": {"layers.0.q": "xort3_g128"},
+                "k_dims": {"model.layers.0.q": 128},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sm_xmix = discover_shape_manifest(xmix)
+    assert sm_xmix.projection_specs["layers.0.q"] == {"codec": "xort3_g128", "k_dim": 128}
+    (xmix / "xort_manifest.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "kind": "dense",
+                "codec": "xort_g128",
+                "L": 12,
+                "layer_files": {"0": "l0.safetensors"},
+                "codecs": {"layers.0.q": "xort3_g128", "model.layers.0.q": "xort_g128"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Conflicting normalized codec"):
+        discover_shape_manifest(xmix)
+
+    # E8 cl1152_weights-only prefixed lookup (P2-4).
+    e8_ir = ShapeManifestIR(root=d, default_codec="e8")
+    cl_arr = mx.zeros((2, 16, 36), dtype=mx.uint32)
+    e8_mod = load_shape_projection(
+        e8_ir,
+        {"model.layers.0.e8.cl1152_weights": cl_arr},
+        "layers.0.e8",
+        bits=2,
+        out_dim=16,
+        in_dim=128,
+    )
+    assert e8_mod.cl1152_weights is not None
+
+    # Missing affine biases & non-2D weight validation (P2-4).
+    q4 = nn.QuantizedLinear.from_linear(_make_bf16_linear(rng, 128, 16), group_size=64, bits=4)
+    q_ir = ShapeManifestIR(root=d, projection_specs={"layers.0.q": {"codec": "affine_q4_g64"}, "layers.0.b": {"codec": "bf16"}})
+    with pytest.raises(ValueError, match="biases"):
+        load_shape_projection(q_ir, {"layers.0.q.weight": q4.weight, "layers.0.q.scales": q4.scales}, "layers.0.q")
+    with pytest.raises(ValueError, match="Incompatible quantized"):
+        load_shape_projection(
+            q_ir,
+            {"layers.0.q.weight": q4.weight[None], "layers.0.q.scales": q4.scales, "layers.0.q.biases": q4.biases},
+            "layers.0.q",
+        )
+    with pytest.raises(ValueError, match="2D dense"):
+        load_shape_projection(q_ir, {"layers.0.b.weight": mx.zeros((4,), dtype=mx.bfloat16)}, "layers.0.b")
+
+    # P2-9: concat_compatible_linears preserves mxfp4 mode & rejects mixed modes; spec key remains 5-tuple.
+    mxfp_a = nn.QuantizedLinear.from_linear(_make_bf16_linear(rng, 128, 16), group_size=32, bits=4, mode="mxfp4")
+    mxfp_b = nn.QuantizedLinear.from_linear(_make_bf16_linear(rng, 128, 24), group_size=32, bits=4, mode="mxfp4")
+    assert len(linear_quant_spec_key(mxfp_a)) == 5
+    fused_mx = concat_compatible_linears([mxfp_a, mxfp_b])
+    assert getattr(fused_mx, "mode", None) == "mxfp4"
+    x_in = mx.array((rng.standard_normal((2, 128)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+    y_cat = fused_mx(x_in)
+    y_ref = mx.concatenate([mxfp_a(x_in), mxfp_b(x_in)], axis=-1)
+    assert np.array_equal(_u16_bits(y_cat), _u16_bits(y_ref))
+
+    aff_nob = nn.QuantizedLinear(128, 16, bias=False, group_size=32, bits=4, mode="affine")
+    aff_nob.biases = None
+    with pytest.raises(ValueError, match="mismatched modes"):
+        concat_compatible_linears([mxfp_a, aff_nob])

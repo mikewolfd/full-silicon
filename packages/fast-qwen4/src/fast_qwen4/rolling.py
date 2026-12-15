@@ -164,10 +164,26 @@ def _resolve_slc_b_star(model: Any, *, slc_mib: float | None = None) -> int | No
         qcfg = getattr(cfg, "quantization", None) or getattr(cfg, "quantization_config", None)
         if getattr(cfg, "omx_xort", None):
             bpw = 2.25
-        elif isinstance(qcfg, Mapping) and isinstance(qcfg.get("bits"), (int, float)):
-            q_bits = float(qcfg["bits"])
-            q_gs = float(qcfg.get("group_size", 64) or 64)
-            bpw = q_bits + (32.0 / max(1.0, q_gs))
+        elif (
+            isinstance(qcfg, Mapping)
+            and not isinstance(qcfg.get("bits"), bool)
+            and isinstance(qcfg.get("bits"), (int, float))
+        ):
+            raw_bits = float(qcfg["bits"])
+            raw_gs_obj = qcfg.get("group_size", 64)
+            if raw_gs_obj is None:
+                raw_gs_obj = 64
+            if (
+                np.isfinite(raw_bits)
+                and raw_bits > 0.0
+                and not isinstance(raw_gs_obj, bool)
+                and isinstance(raw_gs_obj, (int, float))
+                and np.isfinite(float(raw_gs_obj))
+                and float(raw_gs_obj) > 0.0
+            ):
+                bpw = raw_bits + (32.0 / max(1.0, float(raw_gs_obj)))
+            else:
+                bpw = 2.25
         else:
             # Cold xort_g128 default (2.25 bpw; 3 * 2048 * 512 * 2.25 / 8 == 884_736 B).
             bpw = 2.25
@@ -315,11 +331,15 @@ def _estimate_resident_weight_gib(model: Any) -> float | None:
             and int(raw_wired) > 0
         ):
             already = 0
+            seen_already: set[int] = set()
             cold_dict = getattr(cold_head, "__dict__", None)
             if isinstance(cold_dict, Mapping):
                 for attr_val in cold_dict.values():
-                    if isinstance(attr_val, mx.array) and id(attr_val) in seen_leaves:
-                        already += int(attr_val.nbytes)
+                    if isinstance(attr_val, mx.array):
+                        aid = id(attr_val)
+                        if aid in seen_leaves and aid not in seen_already:
+                            seen_already.add(aid)
+                            already += int(attr_val.nbytes)
             total_bytes += max(0, int(raw_wired) - already)
             seen_leaves.add(id(cold_head))
 
@@ -1820,15 +1840,20 @@ class FastQwen4RollingEngine:
             and eff_b_slots >= 2
         )
         eff_slc_b_star: int | None = None
+        eff_micro_b = eff_b_slots
         if use_dom_batch:
             from fast_shared.batch_group import group_homogeneous_domain_indices
 
             if slc_b_star is not None:
+                if isinstance(slc_b_star, bool) or not isinstance(slc_b_star, (int, np.integer)):
+                    raise ValueError(
+                        f"slc_b_star must be a positive integer or None, got {slc_b_star!r}"
+                    )
                 eff_slc_b_star = int(slc_b_star) if int(slc_b_star) >= 1 else None
             else:
                 eff_slc_b_star = _resolve_slc_b_star(model)
             eff_micro_b = (
-                min(eff_b_slots, eff_slc_b_star)
+                max(1, min(eff_b_slots, eff_slc_b_star))
                 if eff_slc_b_star is not None and eff_slc_b_star >= 1
                 else eff_b_slots
             )
@@ -1840,9 +1865,18 @@ class FastQwen4RollingEngine:
             )
             stats["homogeneous_domain_batching"] = True
             stats["slc_b_star"] = eff_slc_b_star
+            stats["slc_micro_batch_cap"] = eff_micro_b
+            if eff_micro_b < eff_b_slots:
+                stats["slc_clamp_reason"] = (
+                    f"slc_b_star={eff_slc_b_star} < admitted_b_slots={eff_b_slots}"
+                )
+            else:
+                stats.setdefault("slc_clamp_reason", None)
         else:
             stats.setdefault("homogeneous_domain_batching", False)
             stats.setdefault("slc_b_star", None)
+            stats.setdefault("slc_micro_batch_cap", None)
+            stats.setdefault("slc_clamp_reason", None)
             base_order = compute_rolling_doc_order(
                 prompt_ids_list, b_slots=eff_b_slots, sort_by_length=True
             )
@@ -1915,30 +1949,41 @@ class FastQwen4RollingEngine:
                 # 1. Admit / refill window when threshold reached.
                 free_ids = [i for i, slot in enumerate(run.slots) if slot is None]
                 n_active = eff_b_slots - len(free_ids)
-                if run.pending and free_ids and (
+                can_admit_slc = (
+                    not use_dom_batch
+                    or eff_slc_b_star is None
+                    or n_active == 0
+                    or n_active < eff_slc_b_star
+                )
+                if run.pending and free_ids and can_admit_slc and (
                     n_active == 0
                     or len(free_ids) >= self.refill_min
                     or len(run.pending) <= len(free_ids)
                 ):
                     take_n = min(len(free_ids), len(run.pending))
-                    if use_dom_batch and domains is not None and n_active > 0:
-                        from fast_shared.batch_group import pick_homogeneous_refill_docs
+                    if use_dom_batch and domains is not None:
+                        if n_active > 0:
+                            from fast_shared.batch_group import pick_homogeneous_refill_docs
 
-                        active_doms = [
-                            domains[slot.doc_index]
-                            for slot in run.slots
-                            if slot is not None
-                        ]
-                        window_docs = pick_homogeneous_refill_docs(
-                            run.pending,
-                            active_domains=active_doms,
-                            doc_domains=domains,
-                            take_n=take_n,
-                            slc_b_star=eff_slc_b_star,
-                        )
-                        if window_docs:
-                            picked_set = set(window_docs)
-                            run.pending = [d for d in run.pending if d not in picked_set]
+                            active_doms = [
+                                domains[slot.doc_index]
+                                for slot in run.slots
+                                if slot is not None
+                            ]
+                            window_docs = pick_homogeneous_refill_docs(
+                                run.pending,
+                                active_domains=active_doms,
+                                doc_domains=domains,
+                                take_n=take_n,
+                                slc_b_star=eff_slc_b_star,
+                            )
+                            if window_docs:
+                                picked_set = set(window_docs)
+                                run.pending = [d for d in run.pending if d not in picked_set]
+                        else:
+                            wave_take = min(take_n, eff_micro_b)
+                            window_docs = run.pending[:wave_take]
+                            del run.pending[:wave_take]
                     else:
                         window_docs = run.pending[:take_n]
                         del run.pending[:take_n]
@@ -2068,7 +2113,8 @@ class FastQwen4RollingEngine:
                             cache,
                             stats,
                         )
-                    continue
+                    if window_docs:
+                        continue
 
                 active_slots = [slot for slot in run.slots if slot is not None]
                 if not active_slots:
@@ -2238,7 +2284,13 @@ class FastQwen4RollingEngine:
                     if use_cold_batch_argmax:
                         batch_argmax_mx = argmax_batch_fn(mixed)
                         mx.eval(batch_argmax_mx)  # guard: allow-eval
-                        batch_argmax_host = [int(v) for v in batch_argmax_mx.tolist()]
+                        raw_argmax = batch_argmax_mx.tolist()
+                        if not isinstance(raw_argmax, list) or len(raw_argmax) != m_samp:
+                            raise ValueError(
+                                f"lm_head.argmax_batch returned incompatible result length for "
+                                f"m_samp={m_samp}: {raw_argmax!r}"
+                            )
+                        batch_argmax_host = [int(v) for v in raw_argmax]
                         batch_logits = None
                     else:
                         batch_logits = model.lm_head(mixed)
@@ -2606,6 +2658,8 @@ class FastQwen4RollingEngine:
             "b1_mtp_handoffs": 0,
             "homogeneous_domain_batching": False,
             "slc_b_star": None,
+            "slc_micro_batch_cap": None,
+            "slc_clamp_reason": None,
         }
         if n_docs == 0:
             stats["ple_cache"] = self.ple_cache_stats()

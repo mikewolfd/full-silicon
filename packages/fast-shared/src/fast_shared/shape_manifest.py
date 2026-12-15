@@ -4,15 +4,22 @@ Provides one validated manifest schema (`shape_manifest.json`, `format_version=2
 exact decimal-GB UMA bucket accounting (`8/16/24/36/48 GB` at `78%`/`80%`) while
 delegating all tensor/manifest loading to the existing shipped codec modules
 (`l5_io`, `xort_io`, `e8_lattice`, `moe_xort_mixed_metal`) lazily on demand.
+
+Security invariant: all discovered manifest JSON files (including legacy `l5`/`xort`/`e8`
+manifests and `config.json`) must be regular files strictly contained inside `root`, opened
+with `O_NOFOLLOW`, bounded to 16 MiB, and parsed without duplicate keys or `NaN`/`Infinity`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
+import re
+import stat
 from typing import Any
 import uuid
 
@@ -55,8 +62,15 @@ VALID_SOURCE_KINDS: tuple[str, ...] = (
     "legacy_omx",
 )
 
-_L5_CODECS: frozenset[str] = frozenset({"l5_box_g64", "l5_d8_g128_3bpw", "l5_d8_g128_4bpw"})
+_L5_D8_CODECS: frozenset[str] = frozenset({"l5_d8_g128_3bpw", "l5_d8_g128_4bpw"})
+_L5_CODECS: frozenset[str] = frozenset({"l5_box_g64"}) | _L5_D8_CODECS
 _XORT_CODECS: frozenset[str] = frozenset({"xort_g128", "xort3_g128"})
+_MOE_FORMAT_ALIASES: frozenset[str] = frozenset(
+    {"xort2_g128", "xort3", "xort3_l12", "xort3_g128_v1", "q4_g64", "affine_q4", "q4"}
+)
+_MOE_HOT_NONE_ALIASES: frozenset[str] = frozenset({"none", "uniform", "uniform_xort", "xort"})
+_MAX_MANIFEST_BYTES: int = 16 << 20
+_ASCII_UINT_RE: re.Pattern[str] = re.compile(r"0|[1-9][0-9]*")
 _STD_QUANT_SPECS: dict[str, tuple[int, int, str]] = {
     "affine_q4_g64": (4, 64, "affine"),
     "affine_q4_g128": (4, 128, "affine"),
@@ -92,19 +106,12 @@ def _parse_layer_index(raw_key: Any, *, field_name: str, context: str = "") -> i
     if isinstance(raw_key, bool):
         raise ValueError(f"Invalid layer index {raw_key!r} for {field_name}{suffix}")
     if isinstance(raw_key, int):
-        idx = int(raw_key)
-    elif isinstance(raw_key, str) and raw_key.strip() and not raw_key.strip().startswith("+"):
-        try:
-            idx = int(raw_key)
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid layer index {raw_key!r} for {field_name}{suffix}"
-            ) from exc
-    else:
-        raise ValueError(f"Invalid layer index {raw_key!r} for {field_name}{suffix}")
-    if idx < 0:
-        raise ValueError(f"Negative layer index {idx} for {field_name}{suffix}")
-    return idx
+        if raw_key < 0:
+            raise ValueError(f"Negative layer index {raw_key} for {field_name}{suffix}")
+        return int(raw_key)
+    if isinstance(raw_key, str) and _ASCII_UINT_RE.fullmatch(raw_key) is not None:
+        return int(raw_key)
+    raise ValueError(f"Invalid layer index {raw_key!r} for {field_name}{suffix}")
 
 
 def _validate_rel_path(
@@ -199,6 +206,87 @@ def _validate_gdn_mode(mode: Any, *, context: str = "") -> str:
     return norm
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`json.loads` `object_pairs_hook` rejecting duplicate keys in manifests."""
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"Duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is disallowed")
+
+
+def _read_json_object_strict(
+    root: Path,
+    filename: str,
+    *,
+    max_bytes: int = _MAX_MANIFEST_BYTES,
+) -> dict[str, Any]:
+    """Open and parse a regular, non-symlink JSON object strictly contained inside `root`."""
+    _ensure_within_root(root, filename, field_name=filename, require_safetensors=False)
+    candidate = root / filename
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(candidate), flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(f"Symlink rejected for manifest file {filename!r}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file for {filename!r}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"Manifest {filename!r} size ({st.st_size} B) exceeds limit ({max_bytes} B)"
+            )
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            data = fp.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"Manifest {filename!r} exceeds size limit ({max_bytes} B)")
+    try:
+        raw = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {filename!r}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid {filename!r}: expected JSON object")
+    return raw
+
+
+def _validate_moe_tier_format(
+    value: Any,
+    *,
+    field_name: str,
+    allow_none: bool,
+    allow_experimental: bool,
+    context: str,
+) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Invalid {field_name}={value!r} in {context}: expected non-empty string")
+    norm = value.strip().lower()
+    if norm in KILLED_CODECS:
+        raise ValueError(
+            f"Codec {norm!r} is killed (see dead-ends-registry.md Row 267) in {context}:{field_name}"
+        )
+    if allow_none and norm in _MOE_HOT_NONE_ALIASES:
+        return norm
+    if norm in SHIPPED_V1_CODECS or norm in _MOE_FORMAT_ALIASES or allow_experimental:
+        return norm
+    raise ValueError(f"Unsupported {field_name}={norm!r} in {context}")
+
+
 def _sort_json_mapping(obj: Any) -> Any:
     if isinstance(obj, Mapping):
         return {str(k): _sort_json_mapping(obj[k]) for k in sorted(obj, key=lambda x: str(x))}
@@ -261,6 +349,8 @@ class ShapeManifestIR:
                     "rht_seed",
                     "dual_grid",
                 ):
+                    if fld == "dual_grid" and eff_codec in _L5_D8_CODECS:
+                        continue
                     if fld in l5_def:
                         spec[fld] = l5_def[fld]
         elif eff_codec in _XORT_CODECS:
@@ -296,7 +386,12 @@ class ShapeManifestIR:
         """Return a JSON-safe, sorted-key dict representation excluding the local `root` path."""
         proj_out: dict[str, dict[str, Any]] = {}
         for raw_k in sorted(self.projection_specs, key=lambda k: (_normalize_shape_stem(k), str(k))):
-            proj_out[_normalize_shape_stem(raw_k)] = _sort_json_mapping(self.projection_specs[raw_k])
+            norm_k = _normalize_shape_stem(raw_k)
+            if norm_k in proj_out:
+                raise ValueError(
+                    f"Duplicate normalized projection_specs key {norm_k!r} (from {raw_k!r})"
+                )
+            proj_out[norm_k] = _sort_json_mapping(self.projection_specs[raw_k])
         return {
             "byte_accounting": {str(k): int(v) for k, v in sorted(self.byte_accounting.items())},
             "default_codec": str(self.default_codec),
@@ -390,9 +485,7 @@ def _parse_shape_v2_file(
     allow_experimental: bool,
 ) -> ShapeManifestIR:
     ctx = str(manifest_path.name)
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"Invalid {ctx}: expected JSON object")
+    raw = _read_json_object_strict(root, ctx)
     if "format_version" not in raw:
         raise ValueError(f"Missing required 'format_version' in {ctx}")
     fmt_ver = _validate_int_not_bool(raw["format_version"], "format_version", context=ctx)
@@ -452,6 +545,11 @@ def _parse_shape_v2_file(
                     f"Invalid projection_specs[{raw_stem!r}] in {ctx}: expected JSON object"
                 )
             norm_stem = _normalize_shape_stem(str(raw_stem))
+            if norm_stem in proj_specs:
+                raise ValueError(
+                    f"Duplicate normalized projection_specs key {norm_stem!r} "
+                    f"(from {raw_stem!r}) in {ctx}"
+                )
             entry = dict(raw_entry)
             if "codec" in entry:
                 entry["codec"] = _validate_codec(
@@ -466,11 +564,16 @@ def _parse_shape_v2_file(
     if raw_moe is not None:
         if not isinstance(raw_moe, dict):
             raise ValueError(f"Invalid 'moe_tiers' in {ctx}: expected JSON object")
+        seen_moe_layers: set[int] = set()
         for k, raw_tier in raw_moe.items():
             li = _parse_layer_index(k, field_name="moe_tiers", context=ctx)
+            if li in seen_moe_layers:
+                raise ValueError(f"Duplicate layer index {li} in moe_tiers of {ctx}")
+            seen_moe_layers.add(li)
             if not isinstance(raw_tier, Mapping):
                 raise ValueError(f"Invalid moe_tiers[{li}] in {ctx}: expected JSON object")
             tier = dict(raw_tier)
+            t_ctx = f"{ctx}:moe_tiers[{li}]"
             perm = tier.get("permutation_file")
             if perm is not None:
                 _ensure_within_root(
@@ -479,13 +582,41 @@ def _parse_shape_v2_file(
                     field_name=f"moe_tiers[{li}].permutation_file",
                     require_safetensors=False,
                 )
-            for fmt_key in ("hot_format", "cold_format"):
-                fmt_val = tier.get(fmt_key)
-                if isinstance(fmt_val, str) and fmt_val.strip().lower() in KILLED_CODECS:
-                    raise ValueError(
-                        f"Codec {fmt_val.strip().lower()!r} is killed "
-                        f"(see dead-ends-registry.md Row 267) in {ctx}:moe_tiers[{li}].{fmt_key}"
-                    )
+            if "hot_format" in tier and tier["hot_format"] is not None:
+                tier["hot_format"] = _validate_moe_tier_format(
+                    tier["hot_format"],
+                    field_name="hot_format",
+                    allow_none=True,
+                    allow_experimental=allow_experimental,
+                    context=t_ctx,
+                )
+            if "cold_format" in tier and tier["cold_format"] is not None:
+                tier["cold_format"] = _validate_moe_tier_format(
+                    tier["cold_format"],
+                    field_name="cold_format",
+                    allow_none=False,
+                    allow_experimental=allow_experimental,
+                    context=t_ctx,
+                )
+            n_hot_val: int | None = None
+            if "n_hot" in tier and tier["n_hot"] is not None:
+                n_hot_val = _validate_int_not_bool(tier["n_hot"], "n_hot", context=t_ctx)
+                if n_hot_val < 0:
+                    raise ValueError(f"Negative n_hot={n_hot_val} in {t_ctx}")
+                tier["n_hot"] = n_hot_val
+            num_exp_val: int | None = None
+            if "num_experts" in tier and tier["num_experts"] is not None:
+                num_exp_val = _validate_int_not_bool(tier["num_experts"], "num_experts", context=t_ctx)
+                if num_exp_val < 0:
+                    raise ValueError(f"Negative num_experts={num_exp_val} in {t_ctx}")
+                tier["num_experts"] = num_exp_val
+            if n_hot_val is not None and num_exp_val is not None and n_hot_val > num_exp_val:
+                raise ValueError(f"n_hot={n_hot_val} exceeds num_experts={num_exp_val} in {t_ctx}")
+            if "xort_L" in tier and tier["xort_L"] is not None:
+                xl_val = _validate_int_not_bool(tier["xort_L"], "xort_L", context=t_ctx)
+                if xl_val < 1:
+                    raise ValueError(f"xort_L must be >= 1, got {xl_val} in {t_ctx}")
+                tier["xort_L"] = xl_val
             if want is None or li in want:
                 moe_tiers[li] = tier
 
@@ -496,6 +627,8 @@ def _parse_shape_v2_file(
             raise ValueError(f"Invalid 'layer_kv_modes' in {ctx}: expected JSON object")
         for k, v in raw_kv.items():
             li = _parse_layer_index(k, field_name="layer_kv_modes", context=ctx)
+            if li in layer_kv_modes:
+                raise ValueError(f"Duplicate layer index {li} in layer_kv_modes of {ctx}")
             layer_kv_modes[li] = _validate_kv_mode(
                 v, allow_experimental=allow_experimental, context=f"{ctx}:layer_kv_modes[{li}]"
             )
@@ -507,6 +640,8 @@ def _parse_shape_v2_file(
             raise ValueError(f"Invalid 'layer_gdn_modes' in {ctx}: expected JSON object")
         for k, v in raw_gdn.items():
             li = _parse_layer_index(k, field_name="layer_gdn_modes", context=ctx)
+            if li in layer_gdn_modes:
+                raise ValueError(f"Duplicate layer index {li} in layer_gdn_modes of {ctx}")
             layer_gdn_modes[li] = _validate_gdn_mode(
                 v, context=f"{ctx}:layer_gdn_modes[{li}]"
             )
@@ -523,6 +658,21 @@ def _parse_shape_v2_file(
                 _ensure_within_root(
                     root, hval, field_name=f"head_spec.{hkey}", require_safetensors=True
                 )
+        bw_nested = head_spec.get("bitwoven_lm_head")
+        if bw_nested is not None:
+            if not isinstance(bw_nested, Mapping):
+                raise ValueError(
+                    f"Invalid head_spec.bitwoven_lm_head in {ctx}: expected JSON object"
+                )
+            for hkey in ("hi4_file", "lo4_file"):
+                hval = bw_nested.get(hkey)
+                if hval is not None:
+                    _ensure_within_root(
+                        root,
+                        hval,
+                        field_name=f"head_spec.bitwoven_lm_head.{hkey}",
+                        require_safetensors=True,
+                    )
 
     raw_bytes = raw.get("byte_accounting")
     byte_accounting: dict[str, int] = {}
@@ -571,13 +721,14 @@ def discover_shape_manifest(
         raise FileNotFoundError(f"Manifest directory does not exist: {root}")
 
     v2_path = root / SHAPE_MANIFEST_FILENAME
-    if v2_path.is_file():
+    if os.path.lexists(v2_path):
         return _parse_shape_v2_file(
             root, v2_path, layers=layers, allow_experimental=allow_experimental
         )
 
     l5_path = root / "l5_manifest.json"
-    if l5_path.is_file():
+    if os.path.lexists(l5_path):
+        _read_json_object_strict(root, "l5_manifest.json")
         from .l5_io import discover_l5_layer_files
 
         l5 = discover_l5_layer_files(root, layers=layers)
@@ -589,6 +740,10 @@ def discover_shape_manifest(
         proj_specs: dict[str, dict[str, Any]] = {}
         for raw_stem, raw_entry in l5.projection_specs.items():
             norm = _normalize_shape_stem(raw_stem)
+            if norm in proj_specs:
+                raise ValueError(
+                    f"Duplicate normalized projection_specs key {norm!r} in l5_manifest.json"
+                )
             entry = dict(raw_entry)
             entry["codec"] = _validate_codec(
                 entry.get("codec", default_codec),
@@ -622,7 +777,8 @@ def discover_shape_manifest(
         )
 
     xort_path = root / "xort_manifest.json"
-    if xort_path.is_file():
+    if os.path.lexists(xort_path):
+        _read_json_object_strict(root, "xort_manifest.json")
         from .xort_io import discover_xort_layer_files
 
         xm = discover_xort_layer_files(root, layers=layers)
@@ -631,17 +787,35 @@ def discover_shape_manifest(
         )
         for li, rel in xm.layer_files.items():
             _ensure_within_root(xm.root, rel, field_name=f"layer_files[{li}]", require_safetensors=True)
-        proj_specs = {}
-        for raw_stem in sorted(set(xm.codecs) | set(xm.k_dims)):
+        norm_codecs: dict[str, str] = {}
+        for raw_stem, raw_c in sorted(xm.codecs.items()):
             norm = _normalize_shape_stem(raw_stem)
-            entry_codec = _validate_codec(
-                xm.codecs.get(raw_stem, default_codec),
+            val_c = _validate_codec(
+                raw_c,
                 allow_experimental=allow_experimental,
                 context=f"xort_manifest.json:codecs[{raw_stem!r}]",
             )
-            entry = {"codec": entry_codec}
-            if raw_stem in xm.k_dims:
-                entry["k_dim"] = int(xm.k_dims[raw_stem])
+            if norm in norm_codecs and norm_codecs[norm] != val_c:
+                raise ValueError(
+                    f"Conflicting normalized codec entries for {norm!r} in xort_manifest.json: "
+                    f"{norm_codecs[norm]!r} vs {val_c!r}"
+                )
+            norm_codecs[norm] = val_c
+        norm_k_dims: dict[str, int] = {}
+        for raw_stem, raw_k in sorted(xm.k_dims.items()):
+            norm = _normalize_shape_stem(raw_stem)
+            val_k = int(raw_k)
+            if norm in norm_k_dims and norm_k_dims[norm] != val_k:
+                raise ValueError(
+                    f"Conflicting normalized k_dim entries for {norm!r} in xort_manifest.json: "
+                    f"{norm_k_dims[norm]} vs {val_k}"
+                )
+            norm_k_dims[norm] = val_k
+        proj_specs = {}
+        for norm in sorted(set(norm_codecs) | set(norm_k_dims)):
+            entry = {"codec": norm_codecs.get(norm, default_codec)}
+            if norm in norm_k_dims:
+                entry["k_dim"] = norm_k_dims[norm]
             proj_specs[norm] = entry
         extra = {
             "legacy_xort_defaults": {
@@ -665,7 +839,8 @@ def discover_shape_manifest(
         )
 
     e8_path = root / "e8_manifest.json"
-    if e8_path.is_file():
+    if os.path.lexists(e8_path):
+        _read_json_object_strict(root, "e8_manifest.json")
         from .e8_lattice import discover_e8_layer_files
 
         em = discover_e8_layer_files(root, layers=layers)
@@ -674,6 +849,10 @@ def discover_shape_manifest(
         proj_specs = {}
         for raw_stem, raw_entry in em.projection_specs.items():
             norm = _normalize_shape_stem(raw_stem)
+            if norm in proj_specs:
+                raise ValueError(
+                    f"Duplicate normalized projection_specs key {norm!r} in e8_manifest.json"
+                )
             proj_specs[norm] = {"codec": "e8", **dict(raw_entry)}
         extra = {
             "legacy_e8_defaults": {
@@ -696,83 +875,97 @@ def discover_shape_manifest(
         )
 
     cfg_path = root / "config.json"
-    if cfg_path.is_file():
-        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if isinstance(raw_cfg, Mapping):
-            tc = raw_cfg.get("text_config")
-            tc_map = tc if isinstance(tc, Mapping) else raw_cfg
-            omx_raw = raw_cfg.get("omx_xort") if "omx_xort" in raw_cfg else tc_map.get("omx_xort")
-            if omx_raw is not None:
-                from .moe_xort_mixed_metal import validate_omx_xort_metadata
+    if os.path.lexists(cfg_path):
+        raw_cfg = _read_json_object_strict(root, "config.json")
+        tc = raw_cfg.get("text_config")
+        tc_map = tc if isinstance(tc, Mapping) else raw_cfg
+        omx_raw = raw_cfg.get("omx_xort") if "omx_xort" in raw_cfg else tc_map.get("omx_xort")
+        if omx_raw is not None and not (isinstance(omx_raw, Mapping) and len(omx_raw) == 0):
+            from .moe_xort_mixed_metal import validate_omx_xort_metadata
 
-                num_layers = int(
-                    tc_map.get("num_hidden_layers", raw_cfg.get("num_hidden_layers", 0)) or 0
+            raw_nl = (
+                tc_map["num_hidden_layers"]
+                if "num_hidden_layers" in tc_map
+                else raw_cfg.get("num_hidden_layers")
+            )
+            num_layers = (
+                0
+                if raw_nl is None
+                else _validate_int_not_bool(raw_nl, "num_hidden_layers", context="config.json")
+            )
+            raw_ne: Any = None
+            for src in (tc_map, raw_cfg):
+                for key in ("num_experts", "num_local_experts"):
+                    if key in src and src[key] is not None:
+                        raw_ne = src[key]
+                        break
+                if raw_ne is not None:
+                    break
+            num_experts = (
+                0
+                if raw_ne is None
+                else _validate_int_not_bool(raw_ne, "num_experts", context="config.json")
+            )
+            if num_layers < 0 or num_experts < 0:
+                raise ValueError(
+                    f"Negative num_hidden_layers/num_experts in config.json: "
+                    f"{num_layers}, {num_experts}"
                 )
-                num_experts = int(
-                    tc_map.get(
-                        "num_experts",
-                        tc_map.get(
-                            "num_local_experts",
-                            raw_cfg.get("num_experts", raw_cfg.get("num_local_experts", 0)),
-                        ),
-                    )
-                    or 0
+            omx = validate_omx_xort_metadata(
+                {"omx_xort": omx_raw},
+                num_layers=num_layers,
+                num_experts=num_experts,
+            )
+            assert omx is not None
+            want = (
+                None
+                if layers is None
+                else {_validate_int_not_bool(i, "layers", context="config.json") for i in layers}
+            )
+            perm_file = omx.get("permutation_file")
+            if perm_file is not None:
+                _ensure_within_root(
+                    root,
+                    perm_file,
+                    field_name="omx_xort.permutation_file",
+                    require_safetensors=False,
                 )
-                omx = validate_omx_xort_metadata(
-                    {"omx_xort": omx_raw},
-                    num_layers=num_layers,
-                    num_experts=num_experts,
-                )
-                assert omx is not None
-                want = (
-                    None
-                    if layers is None
-                    else {_validate_int_not_bool(i, "layers", context="config.json") for i in layers}
-                )
-                perm_file = omx.get("permutation_file")
-                if perm_file is not None:
-                    _ensure_within_root(
-                        root,
-                        perm_file,
-                        field_name="omx_xort.permutation_file",
-                        require_safetensors=False,
-                    )
-                moe_tiers: dict[int, dict[str, Any]] = {}
-                for li, n_hot in enumerate(omx["n_hot_per_layer"]):
-                    if want is not None and li not in want:
-                        continue
-                    moe_tiers[li] = {
-                        "cold_format": "xort_g128",
-                        "hot_format": str(omx["hot_format"]),
-                        "n_hot": int(n_hot),
-                        "num_experts": int(num_experts),
-                        "permutation_file": perm_file,
-                        "xort_L": int(omx["xort_L"]),
-                    }
-                head_spec: dict[str, Any] = {}
-                bw = raw_cfg.get("bitwoven_lm_head") or tc_map.get("bitwoven_lm_head")
-                if isinstance(bw, Mapping) and bw:
-                    for hkey in ("hi4_file", "lo4_file"):
-                        if bw.get(hkey) is not None:
-                            _ensure_within_root(
-                                root,
-                                bw[hkey],
-                                field_name=f"bitwoven_lm_head.{hkey}",
-                                require_safetensors=True,
-                            )
-                    head_spec.update(dict(bw))
-                if raw_cfg.get("mmap_embeddings") or tc_map.get("mmap_embeddings"):
-                    head_spec["mmap_embeddings"] = True
-                return ShapeManifestIR(
-                    root=root,
-                    format_version=SHAPE_MANIFEST_FORMAT_VERSION,
-                    source_kind="legacy_omx",
-                    kind="mixed",
-                    default_codec="omx_xort_v1",
-                    moe_tiers=moe_tiers,
-                    head_spec=head_spec,
-                    extra_metadata={"omx_xort": dict(omx)},
-                )
+            moe_tiers: dict[int, dict[str, Any]] = {}
+            for li, n_hot in enumerate(omx["n_hot_per_layer"]):
+                if want is not None and li not in want:
+                    continue
+                moe_tiers[li] = {
+                    "cold_format": "xort_g128",
+                    "hot_format": str(omx["hot_format"]),
+                    "n_hot": int(n_hot),
+                    "num_experts": int(num_experts),
+                    "permutation_file": perm_file,
+                    "xort_L": int(omx["xort_L"]),
+                }
+            head_spec: dict[str, Any] = {}
+            bw = raw_cfg.get("bitwoven_lm_head") or tc_map.get("bitwoven_lm_head")
+            if isinstance(bw, Mapping) and bw:
+                for hkey in ("hi4_file", "lo4_file"):
+                    if bw.get(hkey) is not None:
+                        _ensure_within_root(
+                            root,
+                            bw[hkey],
+                            field_name=f"bitwoven_lm_head.{hkey}",
+                            require_safetensors=True,
+                        )
+                head_spec.update(dict(bw))
+            if raw_cfg.get("mmap_embeddings") or tc_map.get("mmap_embeddings"):
+                head_spec["mmap_embeddings"] = True
+            return ShapeManifestIR(
+                root=root,
+                format_version=SHAPE_MANIFEST_FORMAT_VERSION,
+                source_kind="legacy_omx",
+                kind="mixed",
+                default_codec="omx_xort_v1",
+                moe_tiers=moe_tiers,
+                head_spec=head_spec,
+                extra_metadata={"omx_xort": dict(omx)},
+            )
 
     raise FileNotFoundError(
         f"No {SHAPE_MANIFEST_FILENAME} or legacy manifest "
@@ -790,15 +983,17 @@ def write_shape_manifest(
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / SHAPE_MANIFEST_FILENAME
     tmp = out_dir / f".{SHAPE_MANIFEST_FILENAME}.{uuid.uuid4().hex}.tmp"
-    payload = json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n"
+    payload = json.dumps(manifest.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with open(tmp, "w", encoding="utf-8") as fp:
+        fd = os.open(str(tmp), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
             fp.write(payload)
             fp.flush()
             os.fsync(fp.fileno())
         os.replace(tmp, target)
     finally:
-        if tmp.exists():
+        if os.path.lexists(tmp):
             tmp.unlink(missing_ok=True)
     return target
 
@@ -850,8 +1045,6 @@ def load_shape_projection(
         default_bb = l5_d8_bpw_for_codec(codec) + 1 if codec in L5_D8_CODECS else DEFAULT_L5_BOX_BITS
         entry = dict(spec)
         entry["codec"] = codec
-        if codec in L5_D8_CODECS and not entry.get("dual_grid"):
-            entry["dual_grid"] = False
         l5_man = L5LayerManifest(
             root=manifest.root,
             format_version=2 if codec != "l5_box_g64" else 1,
@@ -900,6 +1093,8 @@ def load_shape_projection(
         from .e8_lattice import E8ExpertProjection
 
         eff_prefix = _find_tensor_prefix(tensors, key_prefix, "codes")
+        if f"{eff_prefix}.codes" not in tensors:
+            eff_prefix = _find_tensor_prefix(tensors, key_prefix, "cl1152_weights")
         codes = tensors.get(f"{eff_prefix}.codes")
         scales = tensors.get(f"{eff_prefix}.scales")
         cl1152 = tensors.get(f"{eff_prefix}.cl1152_weights")
@@ -927,6 +1122,10 @@ def load_shape_projection(
         w = tensors.get(f"{eff_prefix}.weight")
         if w is None:
             raise ValueError(f"Missing dense weight tensor {eff_prefix!r}.weight")
+        if w.ndim != 2:
+            raise ValueError(
+                f"Expected 2D dense weight tensor for {eff_prefix!r}, got shape {tuple(w.shape)}"
+            )
         b = tensors.get(f"{eff_prefix}.bias", kwargs.pop("fallback_bias", None))
         if kwargs:
             raise TypeError(f"Unexpected keyword arguments for {codec} linear: {sorted(kwargs)}")
@@ -945,7 +1144,21 @@ def load_shape_projection(
         s = tensors.get(f"{eff_prefix}.scales")
         if w is None or s is None:
             raise ValueError(f"Missing quantized tensors for {eff_prefix!r} ({codec})")
+        if w.ndim != 2 or s.ndim != 2 or int(w.shape[0]) != int(s.shape[0]):
+            raise ValueError(
+                f"Incompatible quantized tensor shapes for {eff_prefix!r} ({codec}): "
+                f"weight={tuple(w.shape)}, scales={tuple(s.shape)}"
+            )
         qb = tensors.get(f"{eff_prefix}.biases")
+        if mode == "affine" and qb is None:
+            raise ValueError(
+                f"Missing required affine biases tensor {eff_prefix!r}.biases ({codec})"
+            )
+        if qb is not None and (qb.ndim != 2 or tuple(qb.shape) != tuple(s.shape)):
+            raise ValueError(
+                f"Incompatible affine biases shape for {eff_prefix!r} ({codec}): "
+                f"biases={tuple(qb.shape)}, scales={tuple(s.shape)}"
+            )
         lb = tensors.get(f"{eff_prefix}.bias", kwargs.pop("fallback_bias", None))
         if kwargs:
             raise TypeError(f"Unexpected keyword arguments for {codec} linear: {sorted(kwargs)}")

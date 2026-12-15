@@ -3400,18 +3400,27 @@ def concat_compatible_linears(mods: Sequence[nn.Module]) -> nn.Module:
 
     is_quant, bits, group_size, has_qb, has_lin_bias = spec0
     if is_quant:
+        mode0 = str(getattr(first, "mode", "affine"))
         w_cols = int(first.weight.shape[1])
         s_cols = int(first.scales.shape[1])
-        in_dims = (w_cols * 32) // bits
+        in_dims = s_cols * group_size
         for m in mods[1:]:
+            m_mode = str(getattr(m, "mode", "affine"))
+            if m_mode != mode0:
+                raise ValueError(
+                    f"Cannot concatenate QuantizedLinear modules with mismatched modes: "
+                    f"{mode0!r} vs {m_mode!r}"
+                )
             if int(m.weight.shape[1]) != w_cols or int(m.scales.shape[1]) != s_cols:
-                m_in = (int(m.weight.shape[1]) * 32) // bits
+                m_in = int(m.scales.shape[1]) * group_size
                 raise ValueError(
                     f"Cannot concatenate QuantizedLinear modules with mismatched in_features: "
                     f"{in_dims} vs {m_in}"
                 )
         total_out = sum(int(m.weight.shape[0]) for m in mods)
-        fused = nn.QuantizedLinear(in_dims, total_out, bias=has_lin_bias, group_size=group_size, bits=bits)
+        fused = nn.QuantizedLinear(
+            in_dims, total_out, bias=has_lin_bias, group_size=group_size, bits=bits, mode=mode0
+        )
         fused.weight = mx.contiguous(mx.concatenate([m.weight for m in mods], axis=0))
         fused.scales = mx.contiguous(mx.concatenate([m.scales for m in mods], axis=0))
         if has_qb:
