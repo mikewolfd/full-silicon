@@ -179,6 +179,8 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_qwen4_omx_xort_cpu.py \
 		packages/fast-gemma4/tests/test_gemma4_num_experts_qmv_cpu.py \
 		tests/test_ldlq_control_and_fixtures_cpu.py \
+		packages/fast-shared/tests/test_rushton_mm_allocator_cpu.py \
+		packages/fast-shared/tests/test_revchol_ldlq_cpu.py \
 		packages/fast-shared/tests/test_ficg_dead_channels_cpu.py \
 		packages/fast-shared/tests/test_cold_head_l7rs_cpu.py \
 		packages/fast-shared/tests/test_uma_candidate_head_cpu.py \
