@@ -220,6 +220,119 @@ def strip_lean_comments(src: str, preserve_strings: bool = True) -> str:
     return "".join(out)
 
 
+def _is_eq_compiler_bar(chunk: str, j: int) -> bool:
+    """Return True if `chunk[j] == '|'` opens an equation-compiler pattern clause (`| pat => ...`),
+    as opposed to Mathlib absolute-value notation (`|a - b| ≤ ... := ...`) or `||`/`|>`/`<|`.
+    """
+    if chunk[j] != "|":
+        return False
+    if j > 0 and chunk[j - 1] in "|<":
+        return False
+    if j + 1 < len(chunk) and chunk[j + 1] in "|>":
+        return False
+    # Equation-compiler clauses begin at the start of a line (only horizontal whitespace since `\n`).
+    line_start = chunk.rfind("\n", 0, j)
+    if line_start < 0 or chunk[line_start + 1 : j].strip():
+        return False
+    # Look ahead at nesting depth 0: an equation-compiler branch hits `=>` before `:=` or a closing `|`.
+    d = 0
+    k = j + 1
+    while k < len(chunk):
+        ch = chunk[k]
+        if ch in "([{":
+            d += 1
+        elif ch in ")]}":
+            d = max(0, d - 1)
+        elif d == 0:
+            if chunk[k : k + 2] == "=>":
+                return True
+            if chunk[k : k + 2] == ":=":
+                return False
+            if ch == "|" and not (k + 1 < len(chunk) and chunk[k + 1] in "|>") and not (k > 0 and chunk[k - 1] in "|<"):
+                return False
+        k += 1
+    return False
+
+
+def _outer_hyp_prefix_end(ret_type: str) -> int:
+    """Return the index in `ret_type` just after outer top-level `∀ ...,` / `H →` prefixes,
+    stopping before existential (`∃`), conjunction (`∧`), or nested quantifier conclusions so
+    `→` inside binder types (`∀ x : A → B, ...`, `∃ k : Fin 16 → ℝ, ...`) is never split.
+    """
+    n = len(ret_type)
+    pos = 0
+
+    def _kw_at(idx: int, kw: str) -> bool:
+        end = idx + len(kw)
+        if ret_type[idx:end] != kw:
+            return False
+        if idx > 0 and _is_lean_ident_char(ret_type[idx - 1]):
+            return False
+        if end < n and _is_lean_ident_char(ret_type[end]):
+            return False
+        return True
+
+    while pos < n:
+        scan = pos
+        while scan < n and ret_type[scan].isspace():
+            scan += 1
+        if scan >= n:
+            break
+
+        # Unparenthesized existential is the conclusion itself — replace the whole thing.
+        if ret_type[scan] == "∃" or _kw_at(scan, "Exists"):
+            break
+
+        # Outer universal quantifier `∀ ... ,` or `forall ... ,`
+        if ret_type[scan] == "∀" or _kw_at(scan, "forall"):
+            k = scan + (1 if ret_type[scan] == "∀" else 6)
+            depth = 0
+            comma_at = None
+            while k < n:
+                ch = ret_type[k]
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth = max(0, depth - 1)
+                elif depth == 0 and ch == ",":
+                    comma_at = k
+                    break
+                k += 1
+            if comma_at is None:
+                break
+            pos = comma_at + 1
+            continue
+
+        # Otherwise scan at depth 0 for a top-level implication arrow `→` / `->`.
+        # Stop if we hit an unparenthesized quantifier/lambda mid-expression (e.g. `P ∧ ∀ x : A → B, Q x`),
+        # since any subsequent `→` belongs inside that inner binder rather than an outer hypothesis.
+        depth = 0
+        k = scan
+        arrow_end = None
+        while k < n:
+            ch = ret_type[k]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if ch in ("∀", "∃", "λ") or _kw_at(k, "forall") or _kw_at(k, "Exists") or _kw_at(k, "fun"):
+                    break
+                if ch == "→":
+                    arrow_end = k + 1
+                    break
+                if ret_type[k : k + 2] == "->":
+                    arrow_end = k + 2
+                    break
+            k += 1
+        if arrow_end is not None:
+            pos = arrow_end
+            continue
+        break
+
+    return pos
+
+
 def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
     """Extract top-level declarations and their normalized signatures up to `:=` or `where`.
 
@@ -275,6 +388,9 @@ def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
                     break
                 if c == ":" and (j + 1 >= len(chunk) or chunk[j + 1] != "="):
                     seen_top_colon = True
+                if seen_top_colon and pending_local_assign == 0 and _is_eq_compiler_bar(chunk, j):
+                    sig_end = j
+                    break
                 if seen_top_colon and (j == 0 or not _is_lean_ident_char(chunk[j - 1])):
                     for kw in ("letI", "let", "haveI", "have"):
                         kw_len = len(kw)
@@ -460,26 +576,11 @@ def build_vacuity_probe(src: str, theorem_name: str) -> str:
     if colon_pos is None:
         raise ValueError(f"Could not locate top-level return-type `:` for `{resolved}`")
 
-    # Preserve outer top-level `∀ ...,` and `H →` prefixes so `intro` tactics still elaborate
+    # Preserve outer top-level `∀ ...,` and `H →` prefixes so `intro` tactics still elaborate,
+    # without splitting arrows inside nested binder types (`∀ x : A → B, ...`, `∃ k : Fin 16 → ℝ, ...`)
+    # or inside conjunction conclusions (`P ∧ ∀ x : A → B, Q x`).
     ret_type = sig[colon_pos + 1 :]
-    replace_offset = 0
-    depth = 0
-    k = 0
-    while k < len(ret_type):
-        c = ret_type[k]
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            if c == "→":
-                replace_offset = k + 1
-            elif ret_type[k : k + 2] == "->":
-                replace_offset = k + 2
-                k += 1
-            elif c == "," and re.search(r"(?:∀|\bforall\b)", ret_type[replace_offset:k]):
-                replace_offset = k + 1
-        k += 1
+    replace_offset = _outer_hyp_prefix_end(ret_type)
 
     new_sig = sig[: colon_pos + 1] + ret_type[:replace_offset] + " _AuditVacQ "
     # insert the opaque before any same-line (`@[simp] theorem`) or preceding-line attributes
@@ -651,7 +752,13 @@ def main() -> int:
     parser.add_argument(
         "--vacuity-check",
         action="store_true",
-        help="With --run-lean and --theorem, compile the opaque-conclusion probe and fail if it succeeds.",
+        help="With --run-lean, compile the opaque-conclusion probe for --vacuity-theorem (or --theorem) and fail if it succeeds.",
+    )
+    parser.add_argument(
+        "--vacuity-theorem",
+        action="append",
+        dest="vacuity_theorems",
+        help="Target theorem(s) for --vacuity-check only (repeatable), without restricting --spec or #print axioms coverage.",
     )
     parser.add_argument(
         "--lake-dir",
@@ -704,9 +811,9 @@ def main() -> int:
     if args.run_lean:
         errors.extend(run_axiom_check(args.candidate, args.theorems or [], args.lake_dir))
         if args.vacuity_check:
-            targets = args.theorems or []
+            targets = args.vacuity_theorems or args.theorems or []
             if not targets:
-                warnings.append("[WARN:vacuity_skipped] Pass --theorem <Name> to run --vacuity-check")
+                warnings.append("[WARN:vacuity_skipped] Pass --vacuity-theorem or --theorem <Name> to run --vacuity-check")
             for t in targets:
                 try:
                     probe = build_vacuity_probe(src, t)

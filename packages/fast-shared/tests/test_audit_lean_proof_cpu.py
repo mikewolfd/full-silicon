@@ -227,3 +227,76 @@ end NsTest.Inner
     probe.write_text(audit.build_vacuity_probe(cand.read_text(), "NsTest.Inner.main_₁"), encoding="utf-8")
     rc, _ = audit.run_lean_file(probe, None)
     assert rc != 0
+
+
+def test_equation_compiler_bar_headers_and_abs_value_not_confused() -> None:
+    src = """
+namespace EqTest
+theorem abs_bound (a b : Int) :
+    |a - b| = |a - b| := rfl
+
+theorem eq_rec (n : Nat) : ∀ m : Nat, m + 0 = m
+  | 0 => rfl
+  | m + 1 => by
+      have ih := eq_rec n m
+      simpa using ih
+end EqTest
+"""
+    clean = audit.strip_lean_comments(src)
+    decls = audit.find_decl_spans(clean)
+    assert list(decls.keys()) == ["EqTest.abs_bound", "EqTest.eq_rec"]
+    assert "|a - b| = |a - b|" in str(decls["EqTest.abs_bound"]["norm_sig"])
+    assert "∀ m : Nat, m + 0 = m" in str(decls["EqTest.eq_rec"]["norm_sig"])
+    assert "| 0 =>" not in str(decls["EqTest.eq_rec"]["norm_sig"])
+
+    probe = audit.build_vacuity_probe(src, "EqTest.eq_rec")
+    assert "∀ m : Nat, _AuditVacQ" in probe
+    assert "| 0 => rfl" in probe
+
+
+def test_vacuity_probe_preserves_nested_binders_existentials_and_conjunctions() -> None:
+    src = """
+theorem ex_witness :
+    ∃ k u : Fin 16 → Nat, k 0 = u 0 := by
+  exact ⟨fun _ => 0, fun _ => 0, rfl⟩
+
+theorem conj_with_forall_arrow (n : Nat) :
+    n = n ∧ ∀ s : Fin 4 → Bool, s 0 = s 0 := by
+  exact ⟨rfl, fun _ => rfl⟩
+
+theorem outer_forall_with_arrow_binder :
+    ∀ f : Nat → Nat, f 0 = f 0 → f 0 = f 0 := by
+  intro f h; exact h
+"""
+    p_ex = audit.build_vacuity_probe(src, "ex_witness")
+    assert "theorem ex_witness : _AuditVacQ :=" in p_ex
+
+    p_conj = audit.build_vacuity_probe(src, "conj_with_forall_arrow")
+    assert "theorem conj_with_forall_arrow (n : Nat) : _AuditVacQ :=" in p_conj
+
+    p_outer = audit.build_vacuity_probe(src, "outer_forall_with_arrow_binder")
+    assert "∀ f : Nat → Nat, f 0 = f 0 → _AuditVacQ :=" in p_outer
+
+
+def test_vacuity_theorem_flag_does_not_restrict_spec_coverage(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    spec = tmp_path / "Spec.lean"
+    cand = tmp_path / "Cand.lean"
+    spec.write_text(
+        "theorem t1 : True := by sorry\ntheorem t2 : True := by sorry\n",
+        encoding="utf-8",
+    )
+    # t2 signature intentionally mutated; passing --vacuity-theorem t1 must STILL catch t2 drift!
+    cand.write_text(
+        "theorem t1 : True := trivial\ntheorem t2 : False := by exact (by trivial)\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(Path(audit.__file__)), str(cand), "--spec", str(spec), "--vacuity-theorem", "t1"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "signature_drift" in proc.stdout and "`t2`" in proc.stdout

@@ -356,7 +356,7 @@ Load only the reference file matching your active task:
   Signature Contracts (`ProofLoom`), paper/code formalization, and `audit_lean_proof.py` usage.
 - **Post-Training, RLVR, Self-Play, Dead-Ends Registry & Verified Literature Index:** Read
   [references/training-rl-and-dead-ends-registry.md](references/training-rl-and-dead-ends-registry.md)
-  when designing or auditing math/prover training pipelines, checking the 60
+  when designing or auditing math/prover training pipelines, checking the 63
   refuted dead ends, or looking up primary arXiv/OpenAlex citations.
 - **Manuscript Style Guide, LaTeX Templates & Worked Examples:** Read
   [references/manuscript-style-and-templates.md](references/manuscript-style-and-templates.md)

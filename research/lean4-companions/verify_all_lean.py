@@ -356,12 +356,13 @@ def stage_audit(s: Suite, env: dict, vacuity: bool, timeout: int, sample: int = 
             cmd += ["--spec", a["spec"]]
         if vacuity:
             # explicit headline list (suites.toml `vacuity_theorems`) for proof files without a frozen spec,
-            # otherwise every public theorem of the spec (or proof) file
+            # otherwise every public theorem of the spec (or proof) file. Pass `--vacuity-theorem` (not
+            # `--theorem`) so `--spec` signature parity and `#print axioms` still cover 100% of theorems.
             names = a.get("vacuity_theorems") or theorem_names(s.path / (a.get("spec") or a["proof"]), public_only=True)
             if sample:
                 names = names[:sample]
             n_thm += len(names)
-            cmd += ["--vacuity-check"] + [x for t in names for x in ("--theorem", t)]
+            cmd += ["--vacuity-check"] + [x for t in names for x in ("--vacuity-theorem", t)]
         r = run(cmd, s.path, env, timeout)
         passed = r["rc"] == 0 and any("AUDIT PASSED" in line for line in r["tail"])
         r["pair"] = f"{a['proof']} vs {a.get('spec', '-')}"
