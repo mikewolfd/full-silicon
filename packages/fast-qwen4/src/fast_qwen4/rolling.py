@@ -2398,15 +2398,39 @@ class FastQwen4RollingEngine:
                     )
                     mixed = model.hyper_connection_mixer(streams)[:, 0, :]
                     argmax_batch_fn = getattr(model.lm_head, "argmax_batch", None)
+                    has_grammar = any(s.helper is not None for s in sample_slots)
+                    has_active_penalty = False
+                    if (
+                        has_grammar
+                        and callable(argmax_batch_fn)
+                        and temperature == 0
+                        and not collect_telemetry
+                    ):
+                        from . import engine as _fq4_engine
+
+                        def _decode_penalty_seq(seq: Sequence[int]) -> str:
+                            return self.engine.tokenizer.decode(list(seq))
+
+                        for slot in sample_slots:
+                            if _slot_loop_abort(slot, loop_abort) and _fq4_engine.compute_loop_breaker_penalties(
+                                slot.output_ids,
+                                window=96,
+                                min_prior_hits=5 if slot.helper is not None else 4,
+                                stop_token_ids=self.engine.stop_ids,
+                                decode_fn=_decode_penalty_seq,
+                            ):
+                                has_active_penalty = True
+                                break
                     use_cold_batch_argmax = (
                         callable(argmax_batch_fn)
                         and temperature == 0
                         and not collect_telemetry
-                        and all(s.helper is None for s in sample_slots)
+                        and not has_active_penalty
                     )
                     batch_argmax_host: list[int] | None = None
                     batch_stats_host: list[list[float]] | None = None
                     batch_topk_stats: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+                    batch_logits: Any = None
                     if use_cold_batch_argmax:
                         batch_argmax_mx = argmax_batch_fn(mixed)
                         mx.eval(batch_argmax_mx)  # guard: allow-eval
@@ -2417,12 +2441,74 @@ class FastQwen4RollingEngine:
                                 f"m_samp={m_samp}: {raw_argmax!r}"
                             )
                         batch_argmax_host = [int(v) for v in raw_argmax]
-                        batch_logits = None
+                        if has_grammar:
+                            eng_n2o = self.engine.new_to_old
+                            n_eng_vocab = len(eng_n2o)
+                            rejected_rows: list[int] = []
+                            for r, slot in enumerate(sample_slots):
+                                if slot.helper is None:
+                                    continue
+                                t_star = batch_argmax_host[r]
+                                if (
+                                    t_star < 0
+                                    or t_star >= n_eng_vocab
+                                    or slot.matcher is None
+                                ):
+                                    batch_argmax_host[r] = -1
+                                    rejected_rows.append(r)
+                                    continue
+                                orig_id = int(eng_n2o[t_star])
+                                helper_n2o = getattr(slot.helper, "new_to_old", None)
+                                if helper_n2o is not None and (
+                                    t_star >= len(helper_n2o)
+                                    or int(helper_n2o[t_star]) != orig_id
+                                ):
+                                    batch_argmax_host[r] = -1
+                                    rejected_rows.append(r)
+                                    continue
+                                ltok_vsz = (
+                                    int(
+                                        getattr(
+                                            getattr(slot.helper, "ltok", None),
+                                            "vocab_size",
+                                            0,
+                                        )
+                                        or 0
+                                    )
+                                    or None
+                                )
+                                if not validate_token_non_poisoning(
+                                    slot.matcher, orig_id, vocab_size=ltok_vsz
+                                ):
+                                    rejected_rows.append(r)
+                            if rejected_rows:
+                                if len(rejected_rows) == m_samp:
+                                    batch_logits = model.lm_head(mixed)
+                                else:
+                                    rej_logits = model.lm_head(
+                                        mixed[mx.array(rejected_rows, dtype=mx.int32)]
+                                    )
+                                    rej_argmax_mx = mx.where(
+                                        mx.any(mx.isnan(rej_logits), axis=-1),
+                                        -1,
+                                        mx.argmax(rej_logits, axis=-1).astype(mx.int32),
+                                    )
+                                    mx.eval(rej_argmax_mx)  # guard: allow-eval
+                                    slot_logits: list[mx.array | None] = [None] * m_samp
+                                    for j, (r, v) in enumerate(
+                                        zip(rejected_rows, rej_argmax_mx.tolist())
+                                    ):
+                                        vi = int(v)
+                                        batch_argmax_host[r] = (
+                                            vi if 0 <= vi < n_eng_vocab else -1
+                                        )
+                                        slot_logits[r] = rej_logits[j]
+                                    batch_logits = slot_logits
                     else:
                         batch_logits = model.lm_head(mixed)
                     stats["head_calls"] += 1
                     stats["sampled_tokens"] += m_samp
-                    if batch_logits is None:
+                    if batch_logits is None or isinstance(batch_logits, list):
                         pass
                     elif collect_telemetry:
                         tile_idxs = []
