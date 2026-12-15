@@ -298,6 +298,8 @@ def test_rb2_112_32b_batched_gating_composed_block_and_shared_qsa_snaps_interact
     # Verify rolling.py shared_qsa_snaps eligibility (requires eff_idx_mode == 'bf16' at B >= 8)
     # and _estimate_prefix_snapshot_bytes response to FAST_SILICON_QWEN4_BATCHED_RB2.
     monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: 48 << 30)
+    monkeypatch.setattr("fast_qwen4.rolling.host_phys_memory_bytes", lambda **_kw: 48 << 30)
+    monkeypatch.setattr("fast_qwen4.rolling.host_phys_memory_gib", lambda **_kw: 48.0)
     monkeypatch.setattr(engine_mod, "_metal_active", lambda: True)
     seen_calls: list[dict[str, Any]] = []
 
