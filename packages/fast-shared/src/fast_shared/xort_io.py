@@ -1125,7 +1125,11 @@ def discover_xort_layer_files(
     layers: Sequence[int] | None = None,
     num_hidden_layers: int | None = None,
 ) -> XortLayerManifest:
-    """Discover and validate ``xort_manifest.json`` and per-layer safetensors files."""
+    """Discover and validate ``xort_manifest.json`` and per-layer safetensors files.
+
+    Both the manifest and every referenced layer file must be regular files contained
+    within ``xort_dir``; symlinks inside the overlay directory are rejected.
+    """
     root = Path(xort_dir).expanduser().resolve()
     mp = root / XORT_MANIFEST_FILENAME
     raw = _read_xort_manifest_json(root)
@@ -1226,15 +1230,34 @@ def inspect_xort_safetensor_header_keys(
     *,
     root: Path | None = None,
 ) -> set[str]:
-    """Read and validate only the safetensors JSON header via ``O_NOFOLLOW`` (``0`` tensor bytes)."""
-    fp = Path(path)
+    """Read and validate only the safetensors JSON header via ``O_NOFOLLOW`` (``0`` tensor bytes).
+
+    When ``root`` is given, resolves ``root`` without resolving ``path``'s leaf or in-root
+    subdirectories so symlinked/unresolved roots (e.g. ``/tmp``) work while in-root symlinks
+    and path escapes are still rejected.
+    """
+    fp_exp = Path(os.path.abspath(str(Path(path).expanduser())))
     if root is not None:
-        root_res = Path(root).expanduser().resolve(strict=False)
-        try:
-            rel_obj = fp.relative_to(root_res)
-        except ValueError as exc:
-            raise ValueError(f"XOR-Trellis safetensors path escapes manifest root: {fp}") from exc
+        root_exp = Path(root).expanduser()
+        root_abs = Path(os.path.abspath(str(root_exp)))
+        root_res = root_exp.resolve(strict=False)
+        rel_obj: Path | None = None
+        for base in (root_res, root_abs):
+            try:
+                rel_obj = fp_exp.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel_obj is None:
+            for anc in reversed(fp_exp.parents):
+                if anc.resolve(strict=False) == root_res:
+                    rel_obj = fp_exp.relative_to(anc)
+                    break
+        if rel_obj is None:
+            raise ValueError(f"XOR-Trellis safetensors path escapes manifest root: {path}")
         fp = _ensure_within_root(root_res, rel_obj.as_posix())
+    else:
+        fp = fp_exp
     fd, file_size = _open_regular_nofollow(fp, label="XOR-Trellis safetensors file")
     try:
         with os.fdopen(fd, "rb") as handle:

@@ -285,6 +285,20 @@ def test_qwen3_xort_direct_load_skips_shards_zero_ulp_and_engine(
         assert isinstance(eng_pre.model.layers[0].mlp.down_proj, expected_cls)
         assert np.array_equal(_bf16_u16(eng_pre.model(toks_b1)), _bf16_u16(ref(toks_b1)))
 
+    # Prebuilt model already loaded with the same xort_dir (via symlink alias) skips double-install
+    import fast_shared.xort_io as xort_io_mod
+
+    xort_alias = tmp_path / f"xort_alias_{codec}"
+    xort_alias.symlink_to(xort_dir, target_is_directory=True)
+    def _forbid_install(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("install_xort_adapters_from_dir must not run twice for same xort_dir")
+
+    monkeypatch.setattr(xort_io_mod, "install_xort_adapters_from_dir", _forbid_install)
+    with FastQwen3Engine(
+        model=direct, tokenizer=tok, mtp_drafter=False, xort_dir=xort_alias, warmup=False
+    ) as eng_same:
+        assert eng_same._xort_dir == xort_dir.resolve()
+
 
 def test_qwen3_xort_quantized_mixed_shard_bias_fallback_and_disjoint_l5(
     tmp_path: Path,

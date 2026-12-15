@@ -1046,8 +1046,12 @@ def _complete(
                 for rel in xort_dense_fields:
                     bk = f"{rel}.bias"
                     if bk in values:
-                        xort_retained_biases[rel] = values.pop(bk)
-                        names.pop(bk, None)
+                        target = module
+                        for part in rel.split("."):
+                            target = getattr(target, part, None)
+                        if getattr(target, "bias", None) is not None:
+                            xort_retained_biases[rel] = values.pop(bk)
+                            names.pop(bk, None)
             _fill(c, module, values, names, skip_paths=xort_dense_fields)
             if values:
                 raise ValueError(

@@ -469,3 +469,128 @@ def test_gemma4_overlay_fail_closed_before_opening_base_shards(
         )
 
     assert opened == []
+
+
+def test_gemma4_overlay_excludes_multimodal_towers_keeps_ple_lazy_and_allows_symlinked_base_shards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fast_gemma4.model as g4_m
+
+    # Name dir with `qat-q4_0` so a stray `audio_tower.scales` would flip `has_any_scales` if not excluded.
+    base_dir = tmp_path / "gemma4-qat-q4_0-mm"
+    blobs_dir = tmp_path / "hf_blobs"
+    base_dir.mkdir()
+    blobs_dir.mkdir()
+
+    _, _, _, _ = _write_gemma4_ckpt(
+        base_dir, prefix="model", quantize_linears=False, split_replaced_shard=True, seed=131
+    )
+    cfg = json.loads((base_dir / "config.json").read_text(encoding="utf-8"))
+    cfg["text_config"]["hidden_size_per_layer_input"] = 64
+    (base_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    h, vocab, ple_dim, num_layers = 128, 128, 64, 3
+    ple_tensors: dict[str, mx.array] = {
+        "model.embed_tokens_per_layer.weight": mx.ones((vocab, num_layers * ple_dim), dtype=mx.bfloat16) * 0.05,
+        "model.per_layer_projection_norm.weight": mx.ones((ple_dim,), dtype=mx.bfloat16),
+        "model.per_layer_model_projection.weight": mx.ones((num_layers * ple_dim, h), dtype=mx.bfloat16) * 0.01,
+    }
+    for i in range(num_layers):
+        lp = f"model.layers.{i}"
+        ple_tensors[f"{lp}.per_layer_input_gate.weight"] = mx.ones((ple_dim, h), dtype=mx.bfloat16) * 0.01
+        ple_tensors[f"{lp}.per_layer_projection.weight"] = mx.ones((h, ple_dim), dtype=mx.bfloat16) * 0.01
+        ple_tensors[f"{lp}.post_per_layer_input_norm.weight"] = mx.ones((h,), dtype=mx.bfloat16)
+    # Mix a quantized multimodal tower tensor into the PLE shard AND add a multimodal-only shard.
+    ple_tensors["model.embed_vision.patch.weight"] = mx.zeros((4, 4), dtype=mx.bfloat16)
+    ple_tensors["model.audio_tower.enc.scales"] = mx.ones((4, 1), dtype=mx.bfloat16)
+    mx.save_safetensors(str(base_dir / "model-00003-ple-mm.safetensors"), ple_tensors)
+    mm_only = {
+        "model.audio_tower.layers.0.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "model.multi_modal_projector.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "model.vision_model.blocks.0.scales": mx.ones((4, 1), dtype=mx.bfloat16),
+    }
+    mx.save_safetensors(str(base_dir / "model-00004-mm-only.safetensors"), mm_only)
+
+    # Symlink base shards into `hf_blobs/` (HF Hub snapshot layout) — must still load cleanly.
+    for sf_name in ("model-00001-keep.safetensors", "model-00002-dense.safetensors"):
+        blob = blobs_dir / sf_name
+        (base_dir / sf_name).rename(blob)
+        (base_dir / sf_name).symlink_to(blob)
+
+    # Partial XORT overlay on layer 0 only (leaves layers 1-2 base weights to exercise per-layer materialization).
+    ref = FastGemma4Model(model_dir=base_dir, local_files_only=True, use_mpp=False, allow_mpp_on_apple10=False, ple_mmap=False)
+    xort_dir = tmp_path / "xort_partial_mm"
+    save_xort_model_dir(ref, xort_dir, layers=[0], codec=XORT_CODEC_XORT3, L=12, n_alpha=1, in_place=True)
+
+    # Also build a minimal PLE memmap sidecar so `embed_tokens_per_layer` stays un-materialized via sidecar path.
+    opened: list[str] = []
+    accessed: list[str] = []
+    eval_shapes_during_load: list[tuple[int, ...]] = []
+    real_load = g4_m.mx.load
+    real_eval = g4_m.mx.eval
+    base_res = base_dir.resolve()
+    blobs_res = blobs_dir.resolve()
+
+    def spy_load(path: str, *args: Any, **kwargs: Any) -> Any:
+        p = Path(path)
+        res = real_load(path, *args, **kwargs)
+        if p.parent.resolve() in (base_res, blobs_res):
+            opened.append(p.name)
+            return _SpyDict(res, accessed)
+        return res
+
+    in_shard_loop = [True]
+
+    def spy_eval(*args: Any, **kwargs: Any) -> Any:
+        if in_shard_loop[0]:
+            for _, a in tree_flatten(args):
+                if isinstance(a, mx.array):
+                    eval_shapes_during_load.append(tuple(int(d) for d in a.shape))
+        return real_eval(*args, **kwargs)
+
+    # Write a sidecar so `ple_mmap=True` pops `embed_tokens_per_layer.weight` without ever eval'ing it.
+    np.zeros((vocab, num_layers * ple_dim), dtype=np.int8).tofile(base_dir / "embed_tokens_per_layer_i8.bin")
+    np.ones((vocab,), dtype=np.float16).tofile(base_dir / "embed_tokens_per_layer_scales.bin")
+    (base_dir / "embed_tokens_per_layer_i8.json").write_text(
+        json.dumps(
+            {
+                "shape": [vocab, num_layers * ple_dim],
+                "dtype": "int8",
+                "data_file": "embed_tokens_per_layer_i8.bin",
+                "scales_file": "embed_tokens_per_layer_scales.bin",
+                "scales_dtype": "float16",
+                "scale_mode": "per_row_fp16",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(g4_m.mx, "load", spy_load)
+    monkeypatch.setattr(g4_m.mx, "eval", spy_eval)
+    direct = FastGemma4Model(
+        model_dir=base_dir,
+        local_files_only=True,
+        use_mpp=False,
+        allow_mpp_on_apple10=False,
+        ple_mmap=True,
+        xort_dir=xort_dir,
+    )
+    in_shard_loop[0] = False
+    monkeypatch.setattr(g4_m.mx, "load", real_load)
+    monkeypatch.setattr(g4_m.mx, "eval", real_eval)
+
+    assert "model-00004-mm-only.safetensors" not in opened
+    assert "model.embed_vision.patch.weight" not in accessed
+    assert "model.audio_tower.enc.scales" not in accessed
+    assert "model.layers.0.mlp.down_proj.weight" not in accessed
+    assert "model.layers.1.mlp.down_proj.weight" in accessed
+    assert direct.ple_mmap_enabled is True
+    # Because `audio_tower.scales` was excluded, `has_any_scales` stayed False and `qat-q4_0` auto-quantized base linears identically to `ref`.
+    import mlx.nn as nn
+
+    assert (vocab, num_layers * ple_dim) not in eval_shapes_during_load
+    assert isinstance(ref.layers[1]["down_proj"], nn.QuantizedLinear)
+    assert isinstance(direct.layers[1]["down_proj"], nn.QuantizedLinear)
+    assert isinstance(direct.layers[0]["down_proj"], Xort3Linear)
+

@@ -250,6 +250,21 @@ def test_qwen4_xort_direct_load_skips_moe_shard_zero_ulp_and_engine(
             assert eng_pre._xort_dir == xort_dir.resolve()
             assert eng_pre._xort_installed_layers == (0, 1)
             assert isinstance(eng_pre.model.layers[0].mlp.switch_mlp, FastXortSwitchGLUAdapter)
+
+        # Prebuilt model already loaded with same xort_dir (via symlink alias) skips double-install
+        import fast_shared.xort_io as xort_io_mod
+
+        xort_alias = tmp_path / "xort_alias"
+        xort_alias.symlink_to(xort_dir, target_is_directory=True)
+        prebuilt_loaded = load_qwen4_model(base_dir, xort_dir=xort_dir, cold_expert_offload_ratio=0.0)
+
+        def _forbid_install(*_a: Any, **_k: Any) -> Any:
+            raise AssertionError("install_xort_adapters_from_dir must not run twice for same xort_dir")
+
+        monkeypatch.setattr(xort_io_mod, "install_xort_adapters_from_dir", _forbid_install)
+        with FastQwen4Engine(model=prebuilt_loaded, tokenizer=_DummyTokenizer(), xort_dir=xort_alias) as eng_same:
+            assert eng_same._xort_dir == xort_dir.resolve()
+            assert eng_same._xort_installed_layers == (0, 1)
     finally:
         ref.close()
 
@@ -414,3 +429,20 @@ def test_qwen4_xort_fail_closed_before_opening_base_shards(
         load_qwen4_model(base_dir, l5_dir=l5_ov, xort_dir=mk_x("x_ov", 0, sw_pair), cold_expert_offload_ratio=0.0)
 
     assert opened_base == []
+
+    # Unexpected bias on a no-bias replaced dense projection is still rejected (not silently popped).
+    monkeypatch.setattr(ckpt_mod.mx, "load", real_load)
+    bias_dir = tmp_path / "base_unexpected_bias"
+    _save_base_and_xort(bias_dir, cfg, single_mixed_shard=True, seed=127)
+    sf_p = bias_dir / "model.safetensors"
+    tensors_b = dict(mx.load(str(sf_p)))
+    tensors_b["language_model.model.layers.1.self_attn.o_proj.bias"] = mx.zeros((cfg.hidden_size,), dtype=mx.bfloat16)
+    mx.eval(*tensors_b.values())  # guard: allow-eval
+    mx.save_safetensors(str(sf_p), tensors_b)
+    o1_pair = {
+        "layers.1.self_attn.o_proj.packed": mx.zeros((cfg.hidden_size, 8), dtype=mx.uint32),
+        "layers.1.self_attn.o_proj.meta": mx.zeros((cfg.hidden_size, 1), dtype=mx.uint32),
+    }
+    x_o1 = mk_x("x_o1_bias", 1, o1_pair, kind="dense")
+    with pytest.raises(ValueError, match="Unrecognized tensors"):
+        load_qwen4_model(bias_dir, xort_dir=x_o1, cold_expert_offload_ratio=0.0)

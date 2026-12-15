@@ -704,10 +704,15 @@ class FastQwen3Engine:
         self._l5_backend: str | None = getattr(self.model, "_l5_backend", None)
         self._xort_dir: Path | None = getattr(self.model, "_xort_dir", None)
         if xort_dir is not None and not xort_loaded_direct:
-            from fast_shared.xort_io import install_xort_adapters_from_dir
+            req_xort = Path(xort_dir).expanduser().resolve()
+            if not (
+                self._xort_dir is not None
+                and Path(self._xort_dir).expanduser().resolve() == req_xort
+            ):
+                from fast_shared.xort_io import install_xort_adapters_from_dir
 
-            install_xort_adapters_from_dir(self.model, xort_dir)
-            self._xort_dir = Path(xort_dir).expanduser().resolve()
+                install_xort_adapters_from_dir(self.model, xort_dir)
+                self._xort_dir = req_xort
 
         if lora_adapter is not None:
             self.model.load_lora_adapter(lora_adapter)

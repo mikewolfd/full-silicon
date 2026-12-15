@@ -399,3 +399,112 @@ def test_xort_and_l5_fail_closed_validation_and_symlinks(tmp_path: Path) -> None
         man = discover_xort_layer_files(bd, num_hidden_layers=2)
         with pytest.raises(ValueError):
             discover_xort_layer_projections(man, num_hidden_layers=2)
+
+
+def test_inspect_xort_header_unresolved_tmp_relative_symlink_root_and_inroot_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_root = (tmp_path / "real_xort").resolve()
+    real_root.mkdir()
+    sf = real_root / "layer_00.safetensors"
+    mx.save_safetensors(str(sf), _pair("layers.0.mlp.down_proj"))
+    expected = {"layers.0.mlp.down_proj.packed", "layers.0.mlp.down_proj.meta"}
+
+    # Symlinked root (both as `root` and via `path`) works for regular children
+    sym_root = tmp_path / "sym_xort"
+    sym_root.symlink_to(real_root, target_is_directory=True)
+    assert inspect_xort_safetensor_header_keys(sym_root / "layer_00.safetensors", root=sym_root) == expected
+    assert inspect_xort_safetensor_header_keys(sf, root=sym_root) == expected
+    assert inspect_xort_safetensor_header_keys(sym_root / "layer_00.safetensors", root=real_root) == expected
+
+    # Unresolved `/tmp/...` alias against resolved `/private/tmp/...` root on macOS
+    real_str = str(real_root)
+    if real_str.startswith("/private/tmp/"):
+        tmp_alias = Path("/tmp/" + real_str[len("/private/tmp/") :])
+        assert inspect_xort_safetensor_header_keys(tmp_alias / "layer_00.safetensors", root=real_root) == expected
+        assert inspect_xort_safetensor_header_keys(sf, root=tmp_alias) == expected
+
+    # Relative paths and `~/` expansion
+    monkeypatch.chdir(tmp_path)
+    assert inspect_xort_safetensor_header_keys(Path("sym_xort/layer_00.safetensors"), root=Path("real_xort")) == expected
+    monkeypatch.chdir(real_root)
+    assert inspect_xort_safetensor_header_keys(Path("layer_00.safetensors"), root=Path(".")) == expected
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert inspect_xort_safetensor_header_keys(Path("~/sym_xort/layer_00.safetensors"), root=Path("~/real_xort")) == expected
+
+    # In-root leaf symlink, in-root dir symlink, in-root self-loop symlink, and root escape MUST fail
+    leaf_link = real_root / "alias.safetensors"
+    leaf_link.symlink_to(sf)
+    with pytest.raises(ValueError, match="Symlink"):
+        inspect_xort_safetensor_header_keys(leaf_link, root=real_root)
+    with pytest.raises(ValueError, match="Symlink"):
+        inspect_xort_safetensor_header_keys(sym_root / "alias.safetensors", root=real_root)
+
+    sub_real = real_root / "sub_real"
+    sub_real.mkdir()
+    mx.save_safetensors(str(sub_real / "layer_01.safetensors"), _pair("layers.1.mlp.down_proj"))
+    (real_root / "sub_link").symlink_to(sub_real, target_is_directory=True)
+    with pytest.raises(ValueError, match="Symlink"):
+        inspect_xort_safetensor_header_keys(sym_root / "sub_link/layer_01.safetensors", root=real_root)
+
+    (real_root / "self_link").symlink_to(real_root, target_is_directory=True)
+    with pytest.raises(ValueError, match="Symlink"):
+        inspect_xort_safetensor_header_keys(sym_root / "self_link/layer_00.safetensors", root=real_root)
+
+    outside = tmp_path / "outside_hdr.safetensors"
+    mx.save_safetensors(str(outside), _pair("layers.0.mlp.down_proj"))
+    with pytest.raises(ValueError, match="escapes"):
+        inspect_xort_safetensor_header_keys(outside, root=real_root)
+    with pytest.raises(ValueError, match="escapes"):
+        inspect_xort_safetensor_header_keys(real_root / "../outside_hdr.safetensors", root=real_root)
+
+
+def test_l5_io_strict_json_header_and_layer_validation(tmp_path: Path) -> None:
+    from fast_shared.l5_io import inspect_l5_safetensor_header_keys
+
+    d = tmp_path / "l5_strict"
+    rel = save_l5_layer_safetensors(
+        d, 0, {"layers.0.mlp.down_proj.fused": mx.zeros((4, 6), dtype=mx.uint32)}
+    )
+    write_l5_manifest(d, kind="dense", layer_files={0: rel})
+    man = discover_l5_layer_files(d)
+
+    # Bool and negative num_hidden_layers rejected; bool in layers filter rejected
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        discover_l5_layer_projections(man, num_hidden_layers=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        discover_l5_layer_projections(man, num_hidden_layers=-1)
+    with pytest.raises(ValueError, match="layers"):
+        discover_l5_layer_files(d, layers=[True])  # type: ignore[list-item]
+
+    mp = d / L5_MANIFEST_FILENAME
+    for raw_text in (
+        f'{{"format_version": 1, "format_version": 1, "layer_files": {{"0": "{rel}"}}}}',
+        f'{{"format_version": 1, "layer_files": {{"0": "{rel}"}}, "extra": NaN}}',
+        f'{{"format_version": 1, "layer_files": {{"0": "{rel}"}}, "extra": Infinity}}',
+        json.dumps({"format_version": 1, "layer_files": {"00": rel}}),
+        json.dumps({"format_version": 1, "layer_files": {"+0": rel}}),
+        json.dumps({"format_version": 1, "layer_files": {" 0 ": rel}}),
+    ):
+        mp.write_text(raw_text, encoding="utf-8")
+        with pytest.raises(ValueError):
+            discover_l5_layer_files(d)
+
+    mp.write_text(json.dumps({"format_version": 1, "layer_files": {"-1": rel}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Negative layer index"):
+        discover_l5_layer_files(d)
+
+    # Corrupt L5 safetensors headers (duplicate keys, NaN, bad dtype/shape/data_offsets)
+    bad_sf = tmp_path / "bad_l5.safetensors"
+    for hdr_raw in (
+        b'{"a": {"dtype": "U32", "shape": [1], "data_offsets": [0, 0]}, "a": {"dtype": "U32", "shape": [1], "data_offsets": [0, 0]}}',
+        b'{"__metadata__": {"x": NaN}}',
+        json.dumps({"a": {"dtype": "", "shape": [1], "data_offsets": [0, 0]}}).encode(),
+        json.dumps({"a": {"dtype": "U32", "shape": [True], "data_offsets": [0, 0]}}).encode(),
+        json.dumps({"a": {"dtype": "U32", "shape": [1], "data_offsets": [0, 999]}}).encode(),
+    ):
+        bad_sf.write_bytes(len(hdr_raw).to_bytes(8, "little") + hdr_raw)
+        with pytest.raises(ValueError):
+            inspect_l5_safetensor_header_keys(bad_sf)
+

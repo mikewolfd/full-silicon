@@ -50,6 +50,7 @@ from .kernels import (
     scatter_v_only_slot_precomputed,
 )
 from .packager import (
+    MULTIMODAL_PREFIXES,
     PLE_TIER_PROFILES,
     is_ple_gate_or_proj_key,
     quantize_q4_0_sym_u32,
@@ -1834,18 +1835,28 @@ def _inspect_safetensor_header_keys(shard_path: Path) -> set[str]:
     return {str(k) for k in hdr.keys() if k != "__metadata__"}
 
 
+_GEMMA4_LM_HEAD_PREFIXES: tuple[str, ...] = (
+    "language_model.lm_head.",
+    "model.language_model.lm_head.",
+    "lm_head.",
+)
+_GEMMA4_EXCLUDED_TOWER_PREFIXES: tuple[str, ...] = tuple(
+    f"{root}{tower}."
+    for root in (
+        "model.",
+        "language_model.",
+        "model.language_model.",
+        "language_model.model.",
+    )
+    for tower in ("visual", *MULTIMODAL_PREFIXES)
+)
+
+
 def _is_gemma4_text_key(key: str) -> bool:
-    if key.startswith(
-        (
-            "model.visual.",
-            "model.vision_tower.",
-            "language_model.visual.",
-            "language_model.vision_tower.",
-        )
-    ):
+    if key.startswith(_GEMMA4_EXCLUDED_TOWER_PREFIXES):
         return False
     return key.startswith(
-        ("language_model.model.", "model.", "language_model.lm_head.", "lm_head.")
+        ("language_model.model.", "model.", *_GEMMA4_LM_HEAD_PREFIXES)
     )
 
 
@@ -2632,8 +2643,12 @@ class FastGemma4Model:
                 for k in hdr_keys:
                     if _is_gemma4_text_key(k):
                         text_header_keys.add(k)
-            all_header_keys = text_header_keys
             base_p = _resolve_gemma4_base_prefix(text_header_keys)
+            allowed_key_prefixes = (f"{base_p}.", *_GEMMA4_LM_HEAD_PREFIXES)
+            text_header_keys = {
+                k for k in text_header_keys if k.startswith(allowed_key_prefixes)
+            }
+            all_header_keys = text_header_keys
 
             for tag, w_map in (("L5", l5_weight_by_layer), ("XORT", xort_weight_by_layer)):
                 for li, stems in sorted(w_map.items()):
@@ -2686,7 +2701,7 @@ class FastGemma4Model:
             ple_key_pfx = f"{base_p}.embed_tokens_per_layer"
             for sf_path, hdr_keys in shard_headers:
                 useful_keys = [
-                    k for k in hdr_keys if _is_gemma4_text_key(k) and k not in skipped_base_keys
+                    k for k in hdr_keys if k in text_header_keys and k not in skipped_base_keys
                 ]
                 if not useful_keys:
                     skipped_base_shards.append(sf_path.name)
@@ -2713,8 +2728,10 @@ class FastGemma4Model:
                     if _is_gemma4_text_key(k):
                         raw[k] = v
                 del raw_all_plain
-            has_any_scales = any(k.endswith(".scales") for k in raw)
             base_p = _resolve_gemma4_base_prefix(raw.keys())
+            allowed_plain_prefixes = (f"{base_p}.", *_GEMMA4_LM_HEAD_PREFIXES)
+            raw = {k: v for k, v in raw.items() if k.startswith(allowed_plain_prefixes)}
+            has_any_scales = any(k.endswith(".scales") for k in raw)
         dir_lower = str(self.model_dir).lower()
         prov_qmode = ""
         prov_file = self.model_dir / "provenance.json"
@@ -3491,7 +3508,15 @@ class FastGemma4Model:
                     ld["q_proj_split"] = _slice_q_from_qkv(qkv_proj, q_dim)
             self.layers.append(ld)
             if has_overlay:
-                del l5_tensors, xort_tensors
+                ld_targets = [
+                    v.parameters() if isinstance(v, nn.Module) else v
+                    for v in ld.values()
+                    if isinstance(v, (mx.array, nn.Module))
+                ]
+                ld_arrs = [a for _, a in tree_flatten(ld_targets) if isinstance(a, mx.array)]
+                if ld_arrs:
+                    mx.eval(*ld_arrs)  # guard: allow-eval
+                del ld_targets, ld_arrs, l5_tensors, xort_tensors
                 lp_dot = f"{lp}."
                 for rk in [k for k in raw if k.startswith(lp_dot)]:
                     del raw[rk]

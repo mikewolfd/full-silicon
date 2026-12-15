@@ -700,10 +700,15 @@ class FastQwen4Engine:
             )
             self._xort_dir: Path | None = getattr(model, "_xort_dir", None)
             if xort_dir is not None and not xort_loaded_direct:
-                from fast_shared.xort_io import install_xort_adapters_from_dir
+                req_xort = Path(xort_dir).expanduser().resolve()
+                if not (
+                    self._xort_dir is not None
+                    and Path(self._xort_dir).expanduser().resolve() == req_xort
+                ):
+                    from fast_shared.xort_io import install_xort_adapters_from_dir
 
-                self._xort_installed_layers = tuple(install_xort_adapters_from_dir(self.model, xort_dir))
-                self._xort_dir = Path(xort_dir).expanduser().resolve()
+                    self._xort_installed_layers = tuple(install_xort_adapters_from_dir(self.model, xort_dir))
+                    self._xort_dir = req_xort
             self.model_name = _infer_model_name(model_dir, self._model_dir, self.model)
             if tokenizer is None:
                 raise ValueError(
