@@ -76,9 +76,11 @@ def _pack_projections(projections):
             groups[("unfused", name)].append((name, linear))
         else:
             # Group non-affine modules (e.g. XortLinear, Xort3Linear, L5Linear,
-            # L5D8Linear, BucketableLinear) by concrete type so SpecBucketedLinearGroup
-            # fuses compatible stems via its registry/protocol and isolates the rest.
-            groups[("custom", type(linear))].append((name, linear))
+            # L5D8Linear, BucketableLinear) by concrete type and bias dtype so
+            # SpecBucketedLinearGroup fuses compatible stems without promoting
+            # mixed-dtype biases (e.g. bf16 + fp16) to fp32.
+            bias_dtype = getattr(getattr(linear, "bias", None), "dtype", None)
+            groups[("custom", (type(linear), bias_dtype))].append((name, linear))
 
     packed = []
     for (kind, _), group in groups.items():
@@ -112,8 +114,9 @@ def _pack_into(module, projections, *, release_sources, sources):
 def _linear_rows(linear, x, rows=slice(None)):
     if not _is_standard_linear(linear):
         out_features = getattr(linear, "out_features", None)
-        all_rows = rows == slice(None) or (
-            out_features is not None and rows == slice(0, int(out_features))
+        all_rows = isinstance(rows, slice) and (
+            rows == slice(None)
+            or (out_features is not None and rows == slice(0, int(out_features)))
         )
         result = linear(x)
         return result if all_rows else result[..., rows]

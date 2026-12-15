@@ -1143,6 +1143,11 @@ def _complete(
                         parent_mod, attr, target = _resolve_module_attr(module, rel)
                         has_expected_bias = getattr(target, "bias", None) is not None
                         fb_bias = l5_retained_biases.get(rel)
+                        if not has_expected_bias and f"{stem}.bias" in l5_tensors:
+                            raise ValueError(
+                                f"Unexpected L5 overlay bias tensor {stem}.bias "
+                                "on no-bias projection"
+                            )
                         if (
                             has_expected_bias
                             and fb_bias is None
@@ -1171,14 +1176,23 @@ def _complete(
                                 f"({exp_out}, {exp_in}), got "
                                 f"({l5_mod.out_features}, {l5_mod.in_features})"
                             )
-                        if l5_mod.bias is not None and tuple(
-                            int(d) for d in l5_mod.bias.shape
-                        ) != (exp_out,):
-                            raise ValueError(
-                                f"L5 projection {stem}.bias expected shape "
-                                f"({exp_out},), got "
-                                f"{tuple(int(d) for d in l5_mod.bias.shape)}"
-                            )
+                        if l5_mod.bias is not None:
+                            if l5_mod.bias.dtype not in (
+                                mx.bfloat16,
+                                mx.float16,
+                                mx.float32,
+                            ):
+                                raise ValueError(
+                                    f"L5 projection {stem}.bias has unsupported dtype "
+                                    f"{l5_mod.bias.dtype}; expected bfloat16, float16, "
+                                    "or float32"
+                                )
+                            if tuple(int(d) for d in l5_mod.bias.shape) != (exp_out,):
+                                raise ValueError(
+                                    f"L5 projection {stem}.bias expected shape "
+                                    f"({exp_out},), got "
+                                    f"{tuple(int(d) for d in l5_mod.bias.shape)}"
+                                )
                         setattr(parent_mod, attr, l5_mod)
                     if is_l5_moe_layer:
                         module.mlp.switch_mlp = _build_l5_switch_glu_from_tensors(
@@ -1189,6 +1203,7 @@ def _complete(
                             backend=l5_backend,
                         )
                 finally:
+                    l5_mod = None
                     del l5_tensors
             if hasattr(module, "pack"):
                 module.pack(release_sources=True)
@@ -1682,6 +1697,13 @@ def load_qwen4_model(
                     f"Unsupported Qwen4 L5 SwitchGLU projection(s) on layer {li}: "
                     f"{unexpected_sw}"
                 )
+            for s in sorted(sw_stems):
+                sw_codec = l5_manifest.resolve_projection_spec(s)["codec"]
+                if sw_codec != "l5_box_g64":
+                    raise ValueError(
+                        f"Unsupported L5 SwitchGLU codec {sw_codec!r} for {s!r}; "
+                        "expected 'l5_box_g64'"
+                    )
             has_gu = gu_stem in sw_stems
             has_dn = dn_stem in sw_stems
             if has_gu or has_dn:
@@ -1701,11 +1723,21 @@ def load_qwen4_model(
                         f"supported dense fields: {sorted(allowed_dense)}"
                     )
                 l5_dense_fields_by_layer[li] = dense_fields
-                l5_dense_bias_fields_by_layer[li] = {
+                bias_fields = {
                     s[len(pfx) :]
                     for s in l5_bias_by_layer.get(li, ())
                     if s[len(pfx) :] in dense_fields
                 }
+                allowed_bias = (
+                    _QWEN4_L5_FULL_ATTN_FIELDS if config.attention_bias else frozenset()
+                )
+                unexpected_bias = sorted(bias_fields - allowed_bias)
+                if unexpected_bias:
+                    raise ValueError(
+                        f"Unexpected L5 overlay bias tensor(s) on layer {li}: "
+                        f"{[f'{rel}.bias' for rel in unexpected_bias]}"
+                    )
+                l5_dense_bias_fields_by_layer[li] = bias_fields
         if l5_manifest.kind == "dense" and l5_moe_layer_set:
             raise ValueError(
                 f"L5 manifest kind 'dense' in {l5_manifest.root} cannot contain "

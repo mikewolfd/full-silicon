@@ -482,6 +482,36 @@ def test_hc_mixed_incompatible_families_protocols_and_affine_regression() -> Non
     for name, _ in projs:
         _assert_close_bf16(got_ver[name], ref_ver[name], max_ulp=0 if name != "proto_b" else 1)
 
+    # Mixed bias.dtype on compatible custom linears stays split so bf16 is not promoted to fp32
+    l5_bf_a = L5Linear(
+        l5_b4.fused,
+        bias=mx.zeros((16,), dtype=mx.bfloat16),
+        box_bits=4,
+        input_transform="fwht64",
+        backend="simdgroup",
+    )
+    l5_bf_b = L5Linear(
+        l5_b4.fused,
+        bias=mx.zeros((16,), dtype=mx.bfloat16),
+        box_bits=4,
+        input_transform="fwht64",
+        backend="simdgroup",
+    )
+    l5_fp16 = L5Linear(
+        l5_b4.fused,
+        bias=mx.zeros((16,), dtype=mx.float16),
+        box_bits=4,
+        input_transform="fwht64",
+        backend="simdgroup",
+    )
+    bias_packed = _pack_projections([("bf_a", l5_bf_a), ("fp16", l5_fp16), ("bf_b", l5_bf_b)])
+    assert len(bias_packed) == 2
+    assert sum(g.num_gemms for g in bias_packed) == 2
+    bias_out = _project(x_pre[:1, :1], [], bias_packed, exact=False)
+    assert bias_out["bf_a"].dtype == mx.bfloat16
+    assert bias_out["bf_b"].dtype == mx.bfloat16
+    assert bias_out["fp16"].dtype != mx.bfloat16
+
     # Internal `TypeError` inside `concat_bucket` must NOT be swallowed
     bad_a = _BrokenConcatProtoLinear(proto_a.payload)
     bad_b = _BrokenConcatProtoLinear(proto_b.payload)
@@ -877,6 +907,41 @@ def test_checkpoint_l5_d8_v2_mixed_kind_and_disjoint_xort(
     finally:
         m_mix.close()
 
+    # 2b. v2 `kind="mixed"` with D8 default + `l5_box_g64` `projection_specs` on `switch_mlp` passes
+    mixed_v2_dir = tmp_path / "l5_mixed_v2_box_moe"
+    rel_mix_v2 = save_l5_layer_safetensors(
+        mixed_v2_dir,
+        0,
+        {
+            "layers.0.mlp.switch_mlp.gate_up_proj.fused": gu0,
+            "layers.0.mlp.switch_mlp.down_proj.fused": dn0,
+            "layers.0.linear_attn.in_proj_qkv.fused": d8_tensors["layers.0.linear_attn.in_proj_qkv.fused"],
+        },
+    )
+    box_sw_spec = {"codec": "l5_box_g64", "box_bits": 4, "input_transform": "fwht64"}
+    write_l5_manifest(
+        mixed_v2_dir,
+        kind="mixed",
+        layer_files={0: rel_mix_v2},
+        codec=L5_D8_CODEC_4BPW,
+        input_transform="fwht64",
+        projection_specs={
+            "layers.0.mlp.switch_mlp.gate_up_proj": box_sw_spec,
+            "layers.0.mlp.switch_mlp.down_proj": box_sw_spec,
+        },
+    )
+    m_mix_v2 = load_qwen4_model(
+        base_dir, l5_dir=mixed_v2_dir, l5_backend="simdgroup", cold_expert_offload_ratio=0.0
+    )
+    try:
+        assert isinstance(m_mix_v2.layers[0].mlp.switch_mlp, FastL5SwitchGLUAdapter)
+        assert isinstance(m_mix_v2.layers[0].linear_attn._packed[0].buckets[0], L5D8Linear)
+        out_v2 = m_mix_v2(mx.array([[4, 8]], dtype=mx.int32))
+        mx.eval(out_v2)  # guard: allow-eval
+        assert out_v2.shape == (1, 2, cfg.vocab_size)
+    finally:
+        m_mix_v2.close()
+
     # 3. Same-layer disjoint `l5_dir` (dense GDN) + `xort_dir` (MoE + shared_expert.down_proj)
     xort_dir = tmp_path / "xort_l0"
     base_m = load_qwen4_model(base_dir, cold_expert_offload_ratio=0.0)
@@ -936,6 +1001,49 @@ def test_checkpoint_l5_dense_bias_retention_override_and_unexpected_bias(
     with pytest.raises(ValueError, match="Unrecognized tensors"):
         load_qwen4_model(base_nb, l5_dir=l5_nb, l5_backend="simdgroup", cold_expert_offload_ratio=0.0)
 
+    # A2. Unexpected overlay `.bias` on `attention_bias=False` (even alongside base `.bias`) fails before opening base shards
+    l5_nb_ov_bias = tmp_path / "l5_nb_ov_bias"
+    write_l5_manifest(
+        l5_nb_ov_bias,
+        kind="dense",
+        layer_files={
+            1: save_l5_layer_safetensors(
+                l5_nb_ov_bias,
+                1,
+                {f"{stem}.fused": f_nb, f"{stem}.bias": mx.zeros((cfg_nb.hidden_size,), dtype=mx.bfloat16)},
+            )
+        },
+    )
+    opened_nb: list[str] = []
+    real_load_nb = ckpt_mod.mx.load
+    base_nb_res = base_nb.resolve()
+
+    def spy_nb(path: str, *args: Any, **kwargs: Any) -> Any:
+        if Path(path).resolve().parent == base_nb_res:
+            opened_nb.append(path)
+        return real_load_nb(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ckpt_mod.mx, "load", spy_nb)
+        with pytest.raises(ValueError, match="Unexpected L5 overlay bias"):
+            load_qwen4_model(base_nb, l5_dir=l5_nb_ov_bias, l5_backend="simdgroup", cold_expert_offload_ratio=0.0)
+    assert opened_nb == []
+
+    # A3. Defense-in-depth: TOCTOU overlay `.bias` injected after header discovery still fails in `_complete`
+    base_nb_clean = tmp_path / "base_nb_clean"
+    _save_three_shard_base(base_nb_clean, cfg_nb, dense_shard_stems={stem}, seed=151)
+    import fast_shared.l5_io as l5_io_mod
+
+    real_disc = l5_io_mod.discover_l5_layer_projections
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            l5_io_mod,
+            "discover_l5_layer_projections",
+            lambda manifest, **kw: (real_disc(manifest, **kw)[0], {1: set()}),
+        )
+        with pytest.raises(ValueError, match="Unexpected L5 overlay bias tensor"):
+            load_qwen4_model(base_nb_clean, l5_dir=l5_nb_ov_bias, l5_backend="simdgroup", cold_expert_offload_ratio=0.0)
+
     # B. `attention_bias=True`: fallback bias retained when overlay omits `.bias`, skipped when overlay supplies `.bias`
     cfg_b = _tiny_qwen4_cfg(attention_bias=True)
     base_b = tmp_path / "base_b"
@@ -989,6 +1097,39 @@ def test_checkpoint_l5_dense_bias_retention_override_and_unexpected_bias(
         _assert_close_bf16(m_ov.layers[1].self_attn.o_proj.bias, ov_bias, max_ulp=0)
     finally:
         m_ov.close()
+
+    # B2. Non-floating (`uint32`) overlay bias dtype MUST fail closed on `attention_bias=True`
+    l5_u32_bias = tmp_path / "l5_u32_bias"
+    write_l5_manifest(
+        l5_u32_bias,
+        kind="dense",
+        layer_files={
+            1: save_l5_layer_safetensors(
+                l5_u32_bias,
+                1,
+                {f"{stem}.fused": f_b, f"{stem}.bias": mx.zeros((cfg_b.hidden_size,), dtype=mx.uint32)},
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="unsupported dtype"):
+        load_qwen4_model(base_b, l5_dir=l5_u32_bias, l5_backend="simdgroup", cold_expert_offload_ratio=0.0)
+
+    # B3. Non-attention overlay `.bias` (e.g. `linear_attn`) rejected even when `attention_bias=True`
+    lin_stem = "layers.0.linear_attn.in_proj_qkv"
+    l5_lin_bias = tmp_path / "l5_lin_bias"
+    write_l5_manifest(
+        l5_lin_bias,
+        kind="dense",
+        layer_files={
+            0: save_l5_layer_safetensors(
+                l5_lin_bias,
+                0,
+                {f"{lin_stem}.fused": mx.zeros((4, 12), dtype=mx.uint32), f"{lin_stem}.bias": mx.zeros((4,), dtype=mx.bfloat16)},
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="Unexpected L5 overlay bias"):
+        load_qwen4_model(base_b, l5_dir=l5_lin_bias, l5_backend="simdgroup", cold_expert_offload_ratio=0.0)
 
     # C. `attention_bias=True` with `.bias` missing from both base and overlay MUST fail closed
     idx_p = base_b / "model.safetensors.index.json"
@@ -1125,6 +1266,27 @@ def test_checkpoint_l5_dense_fail_closed_before_opening_base_shards(
         for bd in bad_cases:
             with pytest.raises(ValueError):
                 load_qwen4_model(base_dir, l5_dir=bd, cold_expert_offload_ratio=0.0)
+
+        # v2 `kind="mixed"` with D8 codec on `switch_mlp` MUST fail closed before opening base shards
+        d8_moe_dir = tmp_path / "bad_d8_switch_mlp"
+        rel_d8_moe = save_l5_layer_safetensors(
+            d8_moe_dir,
+            0,
+            {
+                "layers.0.mlp.switch_mlp.gate_up_proj.fused": z3,
+                "layers.0.mlp.switch_mlp.down_proj.fused": z3,
+                "layers.0.linear_attn.in_proj_qkv.fused": z2,
+            },
+        )
+        write_l5_manifest(
+            d8_moe_dir,
+            kind="mixed",
+            layer_files={0: rel_d8_moe},
+            codec=L5_D8_CODEC_4BPW,
+            input_transform="fwht64",
+        )
+        with pytest.raises(ValueError, match="Unsupported L5 SwitchGLU codec"):
+            load_qwen4_model(base_dir, l5_dir=d8_moe_dir, cold_expert_offload_ratio=0.0)
 
         # Overlapping dense projection between `l5_dir` and `xort_dir`
         l5_o1 = mk_l5("l5_o1", 1, {"layers.1.self_attn.o_proj.fused": z2})
