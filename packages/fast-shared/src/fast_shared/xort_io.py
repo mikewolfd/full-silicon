@@ -773,7 +773,14 @@ _OMX_ADAPTER_TENSOR_FIELDS: tuple[str, ...] = (
 
 
 class OmxXortSwitchGLUAdapter(nn.Module):
-    """Drop-in ``_SwitchGLU`` / ``Gemma4SwitchGLU`` replacement backed by `oMX-XORT` (`fs-6h8e`)."""
+    """Drop-in ``_SwitchGLU`` / ``Gemma4SwitchGLU`` replacement backed by `oMX-XORT` (`fs-6h8e`).
+
+    When ``prefill_min_toks_per_expert`` is ``None``, mixed / ``xort3_g128`` layers use
+    ``eff_min_toks=16`` for per-expert routing (``8`` for uniform ``"none"``) while keeping the
+    ``eff_min_m`` entry crossover anchored at ``8`` (``256`` on ``256E, top_k=8``
+    ``xort3_g128``); passing an explicit ``int`` also scales ``eff_min_m`` directly (e.g.
+    ``10**6`` still raises ``eff_min_m`` unless ``prefill_dequant_min_m`` is set explicitly).
+    """
 
     is_omx_xort: bool = True
 
@@ -803,18 +810,24 @@ class OmxXortSwitchGLUAdapter(nn.Module):
         gu_bias: mx.array | None = None,
         dn_bias: mx.array | None = None,
         prefill_dequant_min_m: int | None = None,
+        prefill_min_toks_per_expert: int | None = None,
         prefill_dequant_max_bytes: int | None = None,
         group_decode_tasks: bool = False,
     ) -> None:
         super().__init__()
         from .moe_xort_mixed_metal import (
-            DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
+            DEFAULT_FUSED_GU_MAX_M,
+            can_single_launch_exact_omx,
             normalize_gu_layout,
             normalize_hot_format,
             normalize_moe_act,
+            resolve_prefill_dequant_max_bytes,
+            validate_prefill_min_toks_per_expert,
         )
 
         self._offload = None
+        self._default_fused_gu_max_m = int(DEFAULT_FUSED_GU_MAX_M)
+        self._can_single_launch_exact_omx = can_single_launch_exact_omx
         self.k_dim = int(k_dim)
         self.interm_dim = int(interm_dim)
         self.num_experts = int(num_experts)
@@ -826,10 +839,15 @@ class OmxXortSwitchGLUAdapter(nn.Module):
         self.swiglu_limit = float(swiglu_limit)
         self.swiglu_alpha = float(swiglu_alpha)
         self.prefill_dequant_min_m = prefill_dequant_min_m
-        self.prefill_dequant_max_bytes = (
-            DEFAULT_PREFILL_DEQUANT_MAX_BYTES
-            if prefill_dequant_max_bytes is None
-            else int(prefill_dequant_max_bytes)
+        self.prefill_min_toks_per_expert = (
+            None
+            if prefill_min_toks_per_expert is None
+            else validate_prefill_min_toks_per_expert(prefill_min_toks_per_expert)
+        )
+        self.prefill_dequant_max_bytes = resolve_prefill_dequant_max_bytes(
+            prefill_dequant_max_bytes,
+            hot_format=self.hot_format,
+            n_hot=self.n_hot,
         )
         self.group_decode_tasks = bool(group_decode_tasks)
 
@@ -902,6 +920,7 @@ class OmxXortSwitchGLUAdapter(nn.Module):
             scores=None,
             group_decode_tasks=self.group_decode_tasks,
             prefill_dequant_min_m=self.prefill_dequant_min_m,
+            prefill_min_toks_per_expert=self.prefill_min_toks_per_expert,
             prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
         )
         return out.reshape(m_tasks, 1, self.k_dim), mx.arange(m_tasks, dtype=mx.uint32)
@@ -922,29 +941,45 @@ class OmxXortSwitchGLUAdapter(nn.Module):
             top_k = int(indices.shape[-1])
             idx_2d = indices.reshape(-1, top_k)
             m_tokens = int(idx_2d.shape[0])
-            if (exact or singleton) and m_tokens > 1:
-                x_2d = x if x.ndim == 2 else x.reshape(-1, self.k_dim)
-                rows = [
-                    w(
-                        x_2d[t : t + 1],
-                        idx_2d[t : t + 1],
+            if exact or singleton:
+                m_tasks = int(idx_2d.size)
+                can_single_launch_exact = (
+                    exact
+                    and not singleton
+                    and self._can_single_launch_exact_omx(
+                        mx, weights=w, x_dtype=x.dtype, m_tasks=m_tasks
+                    )
+                )
+                if m_tokens > 1 and not can_single_launch_exact:
+                    x_2d = x if x.ndim == 2 else x.reshape(-1, self.k_dim)
+                    row_fused_gu_max_m = max(self._default_fused_gu_max_m, top_k)
+                    rows = [
+                        w(
+                            x_2d[t : t + 1],
+                            idx_2d[t : t + 1],
+                            scores=None,
+                            fused_gu_max_m=row_fused_gu_max_m,
+                            group_decode_tasks=False,
+                            prefill_dequant_min_m=m_tokens + 1,
+                            prefill_min_toks_per_expert=self.prefill_min_toks_per_expert,
+                            prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
+                        )
+                        for t in range(m_tokens)
+                    ]
+                    y = mx.concatenate(rows, axis=0).reshape(*indices.shape, self.k_dim)
+                else:
+                    # Ungrouped Metal fused-GU + down QMV kernels parallelize independently along
+                    # grid.y (decode_routes=None), giving 0.0 ULP parity with the per-row B-loop.
+                    y = w(
+                        x,
+                        indices,
                         scores=None,
+                        fused_gu_max_m=max(self._default_fused_gu_max_m, m_tasks),
                         group_decode_tasks=False,
                         prefill_dequant_min_m=m_tokens + 1,
+                        prefill_min_toks_per_expert=self.prefill_min_toks_per_expert,
                         prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
                     )
-                    for t in range(m_tokens)
-                ]
-                y = mx.concatenate(rows, axis=0).reshape(*indices.shape, self.k_dim)
-            elif exact or singleton:
-                y = w(
-                    x,
-                    indices,
-                    scores=None,
-                    group_decode_tasks=False,
-                    prefill_dequant_min_m=m_tokens + 1,
-                    prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
-                )
             else:
                 y = w(
                     x,
@@ -952,6 +987,7 @@ class OmxXortSwitchGLUAdapter(nn.Module):
                     scores=None,
                     group_decode_tasks=self.group_decode_tasks,
                     prefill_dequant_min_m=self.prefill_dequant_min_m,
+                    prefill_min_toks_per_expert=self.prefill_min_toks_per_expert,
                     prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
                 )
 

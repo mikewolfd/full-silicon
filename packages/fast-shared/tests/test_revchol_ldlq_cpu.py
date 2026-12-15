@@ -325,7 +325,7 @@ def test_xort3_bwd_bit_exact_and_direction_wins_on_skews(monkeypatch: pytest.Mon
     import mlx.core as mx
 
     assert VALID_LDLQ_DIRECTIONS == ("bwd", "fwd", "auto")
-    assert DEFAULT_XORT3_LDLQ_DIRECTION == "bwd"
+    assert DEFAULT_XORT3_LDLQ_DIRECTION == "auto"
 
     rng = np.random.default_rng(404)
     w = (rng.standard_normal((6, 384)) * 0.08).astype(np.float32)
@@ -347,11 +347,13 @@ def test_xort3_bwd_bit_exact_and_direction_wins_on_skews(monkeypatch: pytest.Mon
     )
     mx.eval(pk_def, mt_def, pk_bwd, mt_bwd, pk_fwd, mt_fwd, pk_auto, mt_auto)
 
-    np.testing.assert_array_equal(np.asarray(pk_def), pk_ref)
-    np.testing.assert_array_equal(np.asarray(mt_def), mt_ref)
+    # Default (`DEFAULT_XORT3_LDLQ_DIRECTION == "auto"`) matches explicit "auto" (here "fwd");
+    # explicit "bwd" remains 100% bit-identical to the legacy backward reference.
+    np.testing.assert_array_equal(np.asarray(pk_def), np.asarray(pk_auto))
+    np.testing.assert_array_equal(np.asarray(mt_def), np.asarray(mt_auto))
     np.testing.assert_array_equal(np.asarray(pk_bwd), pk_ref)
     np.testing.assert_array_equal(np.asarray(mt_bwd), mt_ref)
-    assert st_def.ldlq_direction == "bwd" and st_def.ldlq_fwd_frac == 0.0
+    assert st_def.ldlq_direction == "fwd" and st_def.ldlq_fwd_frac == 1.0
     assert st_bwd.ldlq_direction == "bwd" and st_bwd.ldlq_fwd_frac == 0.0
     assert st_fwd.ldlq_direction == "fwd" and st_fwd.ldlq_fwd_frac == 1.0
     assert st_auto.ldlq_direction == "fwd" and st_auto.ldlq_fwd_frac == 1.0
@@ -367,11 +369,15 @@ def test_xort3_bwd_bit_exact_and_direction_wins_on_skews(monkeypatch: pytest.Mon
     hd_b, _, _ = x3m._damp_hessian_f64(h_back, damp_frac=0.05)
     pk_bb, mt_bb = quantize_xort3_weights(w, H=h_back, damp_frac=0.05, n_alpha=1, ldlq_direction="bwd")
     pk_fb, mt_fb = quantize_xort3_weights(w, H=h_back, damp_frac=0.05, n_alpha=1, ldlq_direction="fwd")
+    pk_db, mt_db, st_db = quantize_xort3_weights(w, H=h_back, damp_frac=0.05, n_alpha=1, return_stats=True)
     pk_ab, mt_ab, st_ab = quantize_xort3_weights(
         w, H=h_back, damp_frac=0.05, n_alpha=1, ldlq_direction="auto", return_stats=True
     )
-    mx.eval(pk_bb, mt_bb, pk_fb, mt_fb, pk_ab, mt_ab)
+    mx.eval(pk_bb, mt_bb, pk_fb, mt_fb, pk_db, mt_db, pk_ab, mt_ab)
+    assert st_db.ldlq_direction == "bwd" and st_db.ldlq_fwd_frac == 0.0
     assert st_ab.ldlq_direction == "bwd" and st_ab.ldlq_fwd_frac == 0.0
+    np.testing.assert_array_equal(np.asarray(pk_db), np.asarray(pk_bb))
+    np.testing.assert_array_equal(np.asarray(mt_db), np.asarray(mt_bb))
     np.testing.assert_array_equal(np.asarray(pk_ab), np.asarray(pk_bb))
     mse_bwd_b = _weighted_mse(w, dequantize_xort3_g128_np(np.asarray(pk_bb), np.asarray(mt_bb), K=384), hd_b)
     mse_fwd_b = _weighted_mse(w, dequantize_xort3_g128_np(np.asarray(pk_fb), np.asarray(mt_fb), K=384), hd_b)
@@ -392,6 +398,9 @@ def test_xort3_bwd_bit_exact_and_direction_wins_on_skews(monkeypatch: pytest.Mon
         calls = 0
         quantize_xort3_weights(w_sm, H=h_front, n_alpha=1, ldlq_direction=direction)
         assert calls == expected, f"direction={direction}: expected {expected} cholesky calls, got {calls}"
+    calls = 0
+    quantize_xort3_weights(w_sm, H=h_front, n_alpha=1)
+    assert calls == 2, f"default direction ('auto'): expected 2 cholesky calls, got {calls}"
 
 
 def test_xort3_unaligned_tail_3d_shared_hoist_and_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
