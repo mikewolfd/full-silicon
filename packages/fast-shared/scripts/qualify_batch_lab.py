@@ -164,9 +164,13 @@ def _local_client(timeout=15):
                 if query:
                     path += "?" + urlencode(query)
                 headers = {**(headers or {}), "Authorization": f"Bearer {self._token}"}
-                connection.request(method, path, body=body, headers=headers)
-                with connection.getresponse() as response:
-                    return response.status, response.headers, response.read()
+                try:
+                    connection.request(method, path, body=body, headers=headers)
+                    with connection.getresponse() as response:
+                        return response.status, response.headers, response.read()
+                except BaseException:
+                    connection.close()
+                    raise
 
             # Keep the worker's request encoding and record parsing.
             def _request_raw(self, method, path, *, query=None, body=None, headers=None, timeout_sec=None):
