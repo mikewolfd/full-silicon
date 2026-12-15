@@ -3035,6 +3035,8 @@ def _prepare_h_diag_blocks_np(
     garbage into zero-weighted channels; all-dead 128-blocks fall back cleanly to uniform weight
     over valid (non-pad) columns.
     """
+    if isinstance(dead_floor_frac, bool):
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
     dff = float(dead_floor_frac)
     if (not math.isfinite(dff)) or dff < 0.0:
         raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
@@ -3115,6 +3117,11 @@ def quantize_xor_trellis_weights(
     t0 = time.perf_counter()
     mx = _import_mlx()
     depth = _validate_depth(L)
+    if isinstance(dead_floor_frac, bool):
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
+    dff = float(dead_floor_frac)
+    if (not math.isfinite(dff)) or dff < 0.0:
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
 
     if alpha_grid is not None:
         if len(alpha_grid) == 0:
@@ -3166,7 +3173,7 @@ def quantize_xor_trellis_weights(
         orig_prefix=orig_prefix,
         k_dim=k_dim,
         n_g128=n_g128,
-        dead_floor_frac=dead_floor_frac,
+        dead_floor_frac=dff,
     )
 
     n_blocks = n_rows * n_g128

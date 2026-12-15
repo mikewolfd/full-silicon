@@ -295,6 +295,11 @@ def pack_e8_block8_ldlq(
     if k_dim % 64 != 0:
         raise ValueError(f"K={k_dim} must be divisible by 64 for E8 FWHT-64 quantization")
     ng = k_dim // 64
+    if isinstance(damp, bool):
+        raise ValueError(f"damp must be finite and >= 0, got {damp!r}")
+    damp_f = float(damp)
+    if not math.isfinite(damp_f) or damp_f < 0.0:
+        raise ValueError(f"damp must be finite and >= 0, got {damp!r}")
 
     if H_rot is None:
         # Pure isotropic identity H -> zero-calibration RTN with exact pack_e8_codes
@@ -318,16 +323,15 @@ def pack_e8_block8_ldlq(
             use_prop = False
         else:
             mean_d = float(np.mean(diag[alive]))
-            h_base = h_sym.copy()
+            # h_sym is already a fresh float64 array from 0.5 * (h_raw + h_raw.T).
+            h_base = h_sym
             dead = ~alive
-            if bool(np.any(dead)):
+            has_dead = bool(np.any(dead))
+            if has_dead:
                 # Decouple dead channels from active channels & set diagonal to alive-only mean_d (fs-ficg).
                 h_base[dead, :] = 0.0
                 h_base[:, dead] = 0.0
                 h_base[dead, dead] = mean_d
-            damp_f = float(damp)
-            if not math.isfinite(damp_f) or damp_f < 0.0:
-                raise ValueError(f"damp must be finite and >= 0, got {damp!r}")
             base_shift = damp_f * mean_d
             jitter_unit = max(base_shift, 1e-6 * mean_d)
             shifts: list[float] = [base_shift] if damp_f > 0.0 else [0.0]
@@ -363,6 +367,26 @@ def pack_e8_block8_ldlq(
                     use_prop = True
             else:
                 use_prop = True
+            if use_prop and has_dead:
+                # Match dead Schur-complement diagonals in d8 to each 64-col group's alive mean
+                # (uniform 1.0 if an entire 64-col group is dead) so rank-deficient H_rot never
+                # overweights dead coordinates during (alpha, sgn) scale selection.
+                for g in range(ng):
+                    dead_g = dead[g * 64 : (g + 1) * 64]
+                    if not bool(np.any(dead_g)):
+                        continue
+                    alive_g = ~dead_g
+                    if bool(np.any(alive_g)):
+                        diag_g = np.concatenate([np.diag(d8[g * 8 + b]) for b in range(8)])
+                        dead_w = float(np.mean(diag_g[alive_g]))
+                        for b in range(8):
+                            dl_idx = np.flatnonzero(dead_g[b * 8 : (b + 1) * 8])
+                            if dl_idx.size > 0:
+                                db = d8[g * 8 + b]
+                                db[dl_idx, dl_idx] = dead_w
+                    else:
+                        for b in range(8):
+                            d8[g * 8 + b] = np.eye(8, dtype=np.float64)
 
     grid = (0.75, 0.85, 0.95, 1.05, 1.15, 1.25) if bits == 2 else (1.45, 1.60, 1.75, 1.90, 2.05, 2.20)
     signs = (1.0, -1.0) if compand else (1.0,)

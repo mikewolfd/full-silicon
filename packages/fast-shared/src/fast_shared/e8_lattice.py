@@ -1039,6 +1039,8 @@ def _e8_validate_restore_hessian(
     *,
     damp_ratio: float = 0.0,
 ) -> np.ndarray:
+    if isinstance(damp_ratio, bool):
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
     damp_f = float(damp_ratio)
     if not math.isfinite(damp_f) or damp_f < 0.0:
         raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
@@ -1449,7 +1451,7 @@ def quantize_e8_block(
 
                 w_rest_np = _e8_mx_or_np_to_f64(w)
                 h_valid = validate_h_diag(h_diag, int(w_rest_np.shape[-1]), damp_ratio=damp_ratio)
-                perm, _ = compute_esg_permutation(h_valid, E8_DIM)
+                perm, _ = compute_esg_permutation(h_valid, E8_DIM, dead_floor_frac=0.0)
                 w_rest = np.take(w_rest_np, perm, axis=-1)
                 h_rest = _e8_permute_hessian(eff_hessian, perm)
             s_mx = restore_e8_scales(
@@ -2118,7 +2120,7 @@ def quantize_e8_layer_weights(
             from .weighted_cvp import compute_esg_permutation, validate_h_diag
 
             h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio)
-            esg_perm, esg_inv_perm = compute_esg_permutation(h_valid, E8_DIM)
+            esg_perm, esg_inv_perm = compute_esg_permutation(h_valid, E8_DIM, dead_floor_frac=0.0)
         if eff_restore_mode != "none":
             w_orig_f64 = _e8_mx_or_np_to_f64(w_mx)
             w_dom_f64 = _e8_mx_or_np_to_f64(w_in) if apply_fwht else w_orig_f64

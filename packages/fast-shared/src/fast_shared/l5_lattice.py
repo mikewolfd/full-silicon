@@ -3416,6 +3416,8 @@ def _l5_validate_restore_hessian(
     *,
     damp_ratio: float = 0.0,
 ) -> np.ndarray:
+    if isinstance(damp_ratio, bool):
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
     damp_f = float(damp_ratio)
     if not math.isfinite(damp_f) or damp_f < 0.0:
         raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
@@ -3882,7 +3884,7 @@ def quantize_l5_fused_g64_np(
 
                 w_rest_np = np.asarray(w, dtype=np.float64)
                 h_valid = validate_h_diag(h_diag, int(w_rest_np.shape[-1]), damp_ratio=damp_ratio)
-                perm, _ = compute_esg_permutation(h_valid, L5_DIM)
+                perm, _ = compute_esg_permutation(h_valid, L5_DIM, dead_floor_frac=0.0)
                 w_rest = np.take(w_rest_np, perm, axis=-1)
                 h_rest = _l5_permute_hessian(eff_hessian, perm)
             return restore_l5_fused_g64_scales(

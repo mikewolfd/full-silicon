@@ -84,7 +84,8 @@ DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M: int = 16
 DEFAULT_XORT3_ALPHA_GRID_1A: tuple[float, ...] = (0.80,)
 DEFAULT_XORT3_ALPHA_GRID_2A: tuple[float, ...] = (0.72, 0.90)
 DEFAULT_XORT3_LDLQ_DAMP_FRAC: float = 0.05
-DEFAULT_XORT3_DEAD_FLOOR_FRAC: float = 0.10  # fs-ficg: prevents Viterbi dead-channel garbage-dump
+DEFAULT_XORT3_DEAD_FLOOR_FRAC: float = 0.10  # fs-ficg: diagonal h_diag Viterbi dead-channel floor
+DEFAULT_XORT3_LDLQ_DEAD_FLOOR_FRAC: float = 1.0  # fs-ficg: Block-LDLQ Schur-complement dead weight (=1x block alive mean)
 XORT3_DEAD_CHANNEL_EPS: float = 1e-12
 
 # Verified `FP5-wide11` 32-level symmetric palette (exact dual-zero + ±11 log tail reach;
@@ -1843,6 +1844,8 @@ def _prepare_h_diag_blocks_np(
     n_rows = int(math.prod(orig_prefix))
     valid_mask = np.zeros((k_pad,), dtype=np.float64)
     valid_mask[:k_dim] = 1.0
+    if isinstance(dead_floor_frac, bool):
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac}")
     df_dead = float(dead_floor_frac)
     if not math.isfinite(df_dead) or df_dead < 0.0:
         raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac}")
@@ -2047,6 +2050,8 @@ def _cholesky_damped_f64(H_in: np.ndarray, *, damp_frac: float) -> tuple[np.ndar
     All-dead Hessians return the exact isotropic identity factor. All damping floors and spectral
     jitter retries are strictly scale-relative (no fixed ``1e-6`` or ``1.0`` floor).
     """
+    if isinstance(damp_frac, bool):
+        raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac!r}")
     df = float(damp_frac)
     if not math.isfinite(df) or df < 0.0:
         raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac!r}")
@@ -2106,6 +2111,7 @@ def _block_ldlq_128_encode_2d(
     H_2d: np.ndarray,
     *,
     damp_frac: float,
+    dead_floor_frac: float = DEFAULT_XORT3_LDLQ_DEAD_FLOOR_FRAC,
     eff_alphas: tuple[float, ...],
     normalize_omega: bool,
     chunk_blocks: int,
@@ -2115,8 +2121,16 @@ def _block_ldlq_128_encode_2d(
     W = np.asarray(w_2d_f32, dtype=np.float64)
     n_rows, k_dim = W.shape
     n_g128 = (k_dim + XORT3_GROUP_SIZE - 1) // XORT3_GROUP_SIZE
+    if isinstance(dead_floor_frac, bool):
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
+    df_dead = float(dead_floor_frac)
+    if not math.isfinite(df_dead) or df_dead < 0.0:
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
 
     Lc, h_diag_eff = _cholesky_damped_f64(H_2d, damp_frac=damp_frac)
+    # diag(0.5 * (H + H.T)) == diag(H) for all finite H; avoids allocating a second (K, K) matrix.
+    dead_mask = np.asarray(np.diag(H_2d), dtype=np.float64) <= XORT3_DEAD_CHANNEL_EPS
+    has_dead = bool(np.any(dead_mask))
 
     codes_all = np.zeros((n_rows, n_g128, XORT3_GROUP_SIZE), dtype=np.uint8)
     bnd_all = np.zeros((n_rows, n_g128), dtype=np.uint32)
@@ -2132,6 +2146,17 @@ def _block_ldlq_128_encode_2d(
         # Exact block-diagonal Hessian diag(D_b) = diag(L_jj L_jj^T) = sum(L_jj^2, axis=1).
         # NEVER use blind column 1/d_i^2 weighting.
         h_eff_diag = np.sum(Ljj * Ljj, axis=1)
+        if has_dead:
+            dead_local = dead_mask[s0:s1]
+            if bool(np.any(dead_local)):
+                alive_local = ~dead_local
+                if bool(np.any(alive_local)):
+                    # Scale dead weights against this block's alive Schur-complement mean so
+                    # rank-deficient (N_cal < K) shrinkage never inverts dead weight above alive.
+                    h_eff_diag = h_eff_diag.copy()
+                    h_eff_diag[dead_local] = df_dead * float(np.mean(h_eff_diag[alive_local]))
+                else:
+                    h_eff_diag = np.ones((blk_len,), dtype=np.float64)
 
         if jb < n_g128 - 1:
             err_hi = W[:, s1:] - W_rec[:, s1:]
@@ -2180,7 +2205,7 @@ def quantize_xort3_weights(
     normalize_omega: bool = True,
     chunk_blocks: int = 2048,
     return_stats: bool = False,
-    dead_floor_frac: float = DEFAULT_XORT3_DEAD_FLOOR_FRAC,
+    dead_floor_frac: float | None = None,
 ) -> tuple[Any, Any] | tuple[Any, Any, Xort3QuantStats]:
     """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into ``3.250 bpw`` ``xort3_g128``.
 
@@ -2188,7 +2213,9 @@ def quantize_xort3_weights(
       - Unweighted (`H=None, h_diag=None`), diagonal curvature (`h_diag`), and full-rank
         `Block-LDLQ(128)` Cholesky error feedback (`H` of shape `(K, K)` or `(E, K, K)`).
       - `Block-LDLQ(128)` uses `diag(L_jj L_jj^T) = diag(D_b)` Viterbi branch weights (never
-        blind column `1/d_i^2`) and ridge damping `damp_frac * mean(diag(H))` (default `0.05`).
+        blind column `1/d_i^2`), alive-only ridge damping `damp_frac * mean_d` (default `0.05`,
+        excluding dead `H_ii <= 1e-12`), and per-block Schur-complement dead-channel scaling
+        (`dead_floor_frac`, defaulting to `1.0` for `H` and `0.10` for diagonal `h_diag`).
       - `n_alpha=1` (`(0.80,)`) or `n_alpha=2` (`(0.72, 0.90)`) refinement (or custom `alpha_grid`).
       - Non-aligned `K % 128 != 0` via zero-weighted tail padding.
       - Clean CPU fallback when `FAST_SILICON_CPU_ONLY=1` or running on CPU device.
@@ -2199,12 +2226,19 @@ def quantize_xort3_weights(
     if H is not None and h_diag is not None:
         raise ValueError("Pass at most one of H (Block-LDLQ) or h_diag (diagonal curvature)")
 
+    if isinstance(damp_frac, bool):
+        raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac}")
     df = float(damp_frac)
     if not math.isfinite(df) or df < 0.0:
         raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac}")
-    df_dead = float(dead_floor_frac)
-    if not math.isfinite(df_dead) or df_dead < 0.0:
-        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac}")
+    if dead_floor_frac is None:
+        df_dead = DEFAULT_XORT3_LDLQ_DEAD_FLOOR_FRAC if H is not None else DEFAULT_XORT3_DEAD_FLOOR_FRAC
+    else:
+        if isinstance(dead_floor_frac, bool):
+            raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac}")
+        df_dead = float(dead_floor_frac)
+        if not math.isfinite(df_dead) or df_dead < 0.0:
+            raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac}")
     eff_chunk = _validate_positive_int(chunk_blocks, "chunk_blocks")
 
     if alpha_grid is not None:
@@ -2270,6 +2304,7 @@ def quantize_xort3_weights(
                 w_np,
                 H_np,
                 damp_frac=df,
+                dead_floor_frac=df_dead,
                 eff_alphas=eff_alphas,
                 normalize_omega=normalize_omega,
                 chunk_blocks=eff_chunk,
@@ -2298,6 +2333,7 @@ def quantize_xort3_weights(
                     w_np[e],
                     h_list[e],
                     damp_frac=df,
+                    dead_floor_frac=df_dead,
                     eff_alphas=eff_alphas,
                     normalize_omega=normalize_omega,
                     chunk_blocks=eff_chunk,
@@ -2387,6 +2423,7 @@ __all__ = [
     "DEFAULT_XORT3_ALPHA_GRID_2A",
     "DEFAULT_XORT3_DEAD_FLOOR_FRAC",
     "DEFAULT_XORT3_LDLQ_DAMP_FRAC",
+    "DEFAULT_XORT3_LDLQ_DEAD_FLOOR_FRAC",
     "DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M",
     "PAL32_RMS",
     "PAL32_SORTED_FP5_WIDE11",

@@ -239,17 +239,24 @@ def validate_h_diag(
     dilute ridge damping, applies optional ``h + damp_ratio * mean_alive``, and floors dead
     channels to ``dead_floor_frac * mean_alive`` (`fs-ficg` Part B) so coupled parity-fix CVP
     solvers (L5-R4 eBCH / E8-2b D8) cannot dump parity error onto dead coordinates. All-dead
-    inputs fall back uniformly to ``eps``.
+    inputs (``h <= 1e-12`` everywhere) leave ``mean_h = 0.0`` and fall back to ``max(h, eps)``
+    (uniform ``eps`` when ``eps >= 1e-12``).
     """
     k_dim = int(K)
     if k_dim <= 0:
         raise ValueError(f"K must be a positive integer, got {K!r}")
+    if isinstance(eps, bool):
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}")
     eps_f = float(eps)
     if not math.isfinite(eps_f) or eps_f <= 0.0:
         raise ValueError(f"eps must be finite and > 0, got {eps!r}")
+    if isinstance(damp_ratio, bool):
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
     damp_f = float(damp_ratio)
     if not math.isfinite(damp_f) or damp_f < 0.0:
         raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
+    if isinstance(dead_floor_frac, bool):
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
     dead_floor_f = float(dead_floor_frac)
     if not math.isfinite(dead_floor_f) or dead_floor_f < 0.0:
         raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
@@ -332,6 +339,8 @@ def normalize_h_diag_blocks(
 def compute_esg_permutation(
     h_diag: Any,
     block_dim: int,
+    *,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact SAGE Energy-Stratified Grouping (``ESG_d``) permutation ``(perm, inv_perm)``.
 
@@ -358,7 +367,7 @@ def compute_esg_permutation(
     if k_dim % b_dim != 0:
         raise ValueError(f"h_diag length K={k_dim} must be divisible by block_dim={b_dim}")
 
-    h_valid = validate_h_diag(raw, k_dim)
+    h_valid = validate_h_diag(raw, k_dim, dead_floor_frac=dead_floor_frac)
     order = np.argsort(-h_valid.astype(np.float64), kind="stable").astype(np.int64)
     perm = np.ascontiguousarray(
         order.reshape(b_dim, k_dim // b_dim).T.reshape(k_dim), dtype=np.int64
@@ -375,6 +384,7 @@ def apply_swiglu_esg_permutation(
     h_diag_down: Any,
     *,
     block_dim: int = 8,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
     return_perm: bool = False,
 ) -> tuple[Any, ...]:
     """Apply exact zero-runtime-cost ``ESG_d`` permutation to SwiGLU MLP weights.
@@ -431,9 +441,10 @@ def apply_swiglu_esg_permutation(
             f"Intermediate dim mismatch: gate/up out={inter_dim} vs down in={d_shape[-1]}"
         )
 
-    h_valid = validate_h_diag(h_diag_down, inter_dim)
-    perm, inv_perm = compute_esg_permutation(h_valid, block_dim)
-    h_perm = np.ascontiguousarray(h_valid[perm], dtype=np.float32)
+    h_raw_valid = validate_h_diag(h_diag_down, inter_dim, dead_floor_frac=0.0)
+    h_sort = validate_h_diag(h_diag_down, inter_dim, dead_floor_frac=dead_floor_frac)
+    perm, inv_perm = compute_esg_permutation(h_sort, block_dim, dead_floor_frac=0.0)
+    h_perm = np.ascontiguousarray(h_raw_valid[perm], dtype=np.float32)
 
     if is_mlx:
         assert mx_mod is not None
@@ -503,7 +514,13 @@ def weighted_group_scale(
     return np.ascontiguousarray(s, dtype=np.float64)
 
 
-def weighted_h_error(w_ref: Any, w_approx: Any, h_diag: Any) -> float:
+def weighted_h_error(
+    w_ref: Any,
+    w_approx: Any,
+    h_diag: Any,
+    *,
+    dead_floor_frac: float = 0.0,
+) -> float:
     """Exact diagonal-``H_ii`` weighted squared error ``sum((w_ref - w_approx)^2 * h_diag)``."""
     wr = _to_numpy_f64(w_ref)
     wa = _to_numpy_f64(w_approx)
@@ -512,7 +529,7 @@ def weighted_h_error(w_ref: Any, w_approx: Any, h_diag: Any) -> float:
             f"Expected matching >=1D tensors, got w_ref={wr.shape}, w_approx={wa.shape}"
         )
     k_dim = int(wr.shape[-1])
-    h_valid = validate_h_diag(h_diag, k_dim).astype(np.float64)
+    h_valid = validate_h_diag(h_diag, k_dim, dead_floor_frac=dead_floor_frac).astype(np.float64)
     diff = wr - wa
     return float(np.sum((diff * diff) * h_valid))
 
@@ -647,12 +664,15 @@ class WeightedHDiagAccumulator:
         *,
         damp_ratio: float = 0.0,
         eps: float = DEFAULT_H_DIAG_EPS,
+        dead_floor_frac: float = 0.0,
     ) -> np.ndarray:
         """Return validated contiguous ``float32[K]`` diagonal curvature ``mean(x^2)``."""
         if self._count <= 0:
             raise ValueError("Cannot finalize WeightedHDiagAccumulator with 0 accumulated tokens")
         mean_sq = self._sum_sq / float(self._count)
-        return validate_h_diag(mean_sq, self._k_dim, eps=eps, damp_ratio=damp_ratio)
+        return validate_h_diag(
+            mean_sq, self._k_dim, eps=eps, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1163,7 +1183,7 @@ def quantize_e8_weighted_cvp(
     else:
         h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _E8_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _E8_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
@@ -1677,7 +1697,7 @@ def quantize_e8_2b_wc1_c_weighted(
     else:
         h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _E8_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _E8_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
@@ -3512,7 +3532,7 @@ def quantize_l5_r4_weighted_cvp(
     else:
         h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _L5_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _L5_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
@@ -4457,7 +4477,7 @@ def quantize_l5_weighted_cvp_stacked(
     else:
         h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _L5_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _L5_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
