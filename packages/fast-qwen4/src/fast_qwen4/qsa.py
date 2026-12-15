@@ -10,6 +10,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from fast_shared._codec_trace import trace_selection
 from fast_shared._kv_decode_metal import merge_attention_lse_log2
@@ -1976,6 +1977,27 @@ class QSASelection:
         ]
 
 
+def _host_complete_matrix(
+    starts: Sequence[int],
+    padding: Sequence[int],
+    t: int,
+    ratio: int,
+    *,
+    row_ends: Sequence[int] | None = None,
+    pre_len: int = 0,
+) -> int | np.ndarray:
+    """Compute exact host `[B, T]` complete block counts without device sync (`fs-2bq2`)."""
+    if len(starts) == 1 and t == 1:
+        end0 = (starts[0] + 1) if row_ends is None else min(starts[0] + 1, row_ends[0])
+        return max(int(end0) + int(pre_len) - int(padding[0]), 0) // ratio
+    s_arr = np.array(starts, dtype=np.int64)[:, None]
+    p_arr = np.array(padding, dtype=np.int64)[:, None]
+    ends = s_arr + np.arange(1, t + 1, dtype=np.int64)[None, :]
+    if row_ends is not None:
+        ends = np.minimum(ends, np.array(row_ends, dtype=np.int64)[:, None])
+    return np.maximum(ends + int(pre_len) - p_arr, 0) // ratio
+
+
 class Qwen4QSAIndexer(nn.Module):
     def __init__(
         self,
@@ -2037,17 +2059,34 @@ class Qwen4QSAIndexer(nn.Module):
         ).astype(raw_keys.dtype)
         return self.rotate_pooled(mean, position_ids[..., : complete * ratio : ratio])
 
-    def select(self, queries, pooled, position_ids, ends, padding, key_len):
+    def select(
+        self,
+        queries,
+        pooled,
+        position_ids,
+        ends,
+        padding,
+        key_len,
+        *,
+        complete_host=None,
+        max_complete=None,
+    ):
         object.__setattr__(self, "sparse_select_calls", int(self.sparse_select_calls) + 1)
         query = self.rotary_emb(
             self.q_layernorm(queries).transpose(0, 2, 1, 3), position_ids
         )
         complete = mx.maximum(ends - padding[:, None], 0) // self.compress_ratio
+        select_kw: dict[str, Any] = {}
+        if complete_host is not None:
+            select_kw["complete_host"] = complete_host
+        if max_complete is not None:
+            select_kw["max_complete"] = max_complete
         blocks = fused_qsa_indexer_select_topk_metal(
             query,
             pooled,
             complete,
             k=self.block_topk,
+            **select_kw,
         )
         return QSASelection(
             blocks, complete, ends, padding, self.compress_ratio, key_len
@@ -2229,6 +2268,7 @@ class Qwen4QSAIndexer(nn.Module):
             mx.broadcast_to(_steps(t)[None] + 1, (b, t)),
             mx.zeros((b,), dtype=mx.int32),
             t,
+            complete_host=_host_complete_matrix((0,) * b, (0,) * b, t, self.compress_ratio),
         )
 
 
@@ -3093,6 +3133,7 @@ class Qwen4SparseAttention(nn.Module):
                     ends_arr,
                     _zero_i32(),
                     key_len,
+                    complete_host=complete,
                 )
             # In reference BF16 mode use the same masked SDPA reduction for
             # prefill and decode wherever the bounded dense mask fits.
@@ -3421,7 +3462,15 @@ class Qwen4SparseAttention(nn.Module):
                     pooled_all = cache._select_rows(pooled_bank, slot_tuple, comp_end)
                     trace_selection(self.indexer, cache, packed=False)
                     selection = self.indexer.select(
-                        iq, pooled_all, positions, ends_all, slot_pad_arr, end_last
+                        iq,
+                        pooled_all,
+                        positions,
+                        ends_all,
+                        slot_pad_arr,
+                        end_last,
+                        complete_host=_host_complete_matrix(
+                            (start_0,), (slot_pad,), t, ratio
+                        ),
                     )
                 output = indexed_prefill(
                     q_cast,
@@ -3524,7 +3573,13 @@ class Qwen4SparseAttention(nn.Module):
                             pooled_j = cache._select_rows(pooled_bank, slot_tuple, comp_j)
                             trace_selection(self.indexer, cache, packed=False)
                             sel_j = self.indexer.select(
-                                iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
+                                iq_j,
+                                pooled_j,
+                                pos_j,
+                                ends_j,
+                                slot_pad_arr,
+                                end_j,
+                                complete_host=comp_j,
                             )
                         if (
                             not is_quant_bank
@@ -3759,6 +3814,7 @@ class Qwen4SparseAttention(nn.Module):
             rows_mx = None if all_rows else mx.array(sub_idx, dtype=mx.int32)
             sub_b = len(sub_idx)
             sub_slots = slots if all_rows else tuple(slots[i] for i in sub_idx)
+            sub_starts = [starts[i] for i in sub_idx]
             sub_pad_list = [padding[i] for i in sub_idx]
             sub_lens = [eff_lengths[i] for i in sub_idx]
             sub_ends_list = [row_ends[i] for i in sub_idx]
@@ -3798,7 +3854,20 @@ class Qwen4SparseAttention(nn.Module):
                 tot_ends = sub_ends + pre_len
                 trace_selection(self.indexer, cache, packed=False)
                 sel_all = self.indexer.select(
-                    sub_iq, pool_all, sub_pos, tot_ends, sub_pad, pre_len + sub_key_len
+                    sub_iq,
+                    pool_all,
+                    sub_pos,
+                    tot_ends,
+                    sub_pad,
+                    pre_len + sub_key_len,
+                    complete_host=_host_complete_matrix(
+                        sub_starts,
+                        sub_pad_list,
+                        t,
+                        ratio,
+                        row_ends=sub_ends_list if sub_ragged else None,
+                        pre_len=pre_len,
+                    ),
                 )
                 pre_blks = mx.where(
                     (sel_all.blocks >= 0) & (sel_all.blocks < pre_comp),
@@ -3908,7 +3977,19 @@ class Qwen4SparseAttention(nn.Module):
                 )
                 trace_selection(self.indexer, cache, packed=False)
                 selection = self.indexer.select(
-                    sub_iq, pooled, sub_pos, sub_ends, sub_pad, sub_key_len
+                    sub_iq,
+                    pooled,
+                    sub_pos,
+                    sub_ends,
+                    sub_pad,
+                    sub_key_len,
+                    complete_host=_host_complete_matrix(
+                        sub_starts,
+                        sub_pad_list,
+                        t,
+                        ratio,
+                        row_ends=sub_ends_list if sub_ragged else None,
+                    ),
                 )
             kv_dtype = k[1].dtype if is_quant_bank else k.dtype
             v_dtype = v[1].dtype if isinstance(v, tuple) else v.dtype
