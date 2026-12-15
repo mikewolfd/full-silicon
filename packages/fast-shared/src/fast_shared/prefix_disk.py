@@ -1317,6 +1317,24 @@ class _SectionEncoder:
         self.cursor = off + nbytes
         return off
 
+    def min_encoded_bytes(self, *, bf16_can_compress: bool = False) -> int:
+        """Return a strict lower bound on serialized section bytes without evaluating MLX arrays."""
+        cur = 0
+        for blob in self.blobs:
+            n = int(blob.nbytes)
+            if n <= 0:
+                continue
+            off = _align_up(cur, BLOB_ALIGN)
+            if blob.statetier_eligible or blob.rht128_eligible:
+                min_n = n // 4
+            elif bf16_can_compress and blob.bf16_loomkv_eligible:
+                # LoomKV preserves raw 8-bit sign+mantissa per BF16 element (>= n // 2 bytes).
+                min_n = n // 2
+            else:
+                min_n = n
+            cur = off + min_n
+        return cur
+
     def encode(self, obj: Any) -> Any:
         if obj is None or isinstance(obj, (bool, str)):
             return obj
@@ -2894,6 +2912,7 @@ class PrefixDiskStore:
         self.disk_corruptions: int = 0
         self.disk_writes: int = 0
         self.disk_admission_rejects: int = 0
+        self.disk_oversize_rejects: int = 0
         self.disk_session_reclaimed: int = 0
         self.loomkv_encoded_tensors: int = 0
         self.loomkv_decoded_tensors: int = 0
@@ -3618,6 +3637,37 @@ class PrefixDiskStore:
         )
         snap_schema = snap_enc.encode(snapshot) if snap_enc is not None else None
 
+        # Fail fast before `prepare_views()` (`mx.eval`, contiguous staging, LoomKV/StateTier)
+        # whenever even the compressed lower bound cannot fit in `disk_byte_budget` (`fs-8vbi`).
+        has_loom = chunks_enc.has_loomkv_candidates or (
+            snap_enc is not None and snap_enc.has_loomkv_candidates
+        )
+        bf16_can_compress = bool(
+            has_loom
+            and self.bf16_codec != "none"
+            and (self.bf16_codec == "loomkv" or _loomkv_codec_available())
+        )
+        min_total_file_bytes = (
+            PAGE_ALIGN
+            + _align_up(
+                chunks_enc.min_encoded_bytes(bf16_can_compress=bf16_can_compress),
+                PAGE_ALIGN,
+            )
+            + (
+                _align_up(
+                    snap_enc.min_encoded_bytes(bf16_can_compress=bf16_can_compress),
+                    PAGE_ALIGN,
+                )
+                if snap_enc is not None
+                else 0
+            )
+        )
+        if min_total_file_bytes > self.disk_byte_budget:
+            with self._lock:
+                self.disk_admission_rejects += 1
+                self.disk_oversize_rejects += 1
+            return False
+
         # Batch-eval MLX views & optionally LoomKV-encode BF16 slabs before finalizing header JSON offsets/lengths.
         chunk_views = chunks_enc.prepare_views()
         snap_views = snap_enc.prepare_views() if snap_enc is not None else []
@@ -3660,6 +3710,7 @@ class PrefixDiskStore:
             if total_file_bytes > self.disk_byte_budget:
                 with self._lock:
                     self.disk_admission_rejects += 1
+                    self.disk_oversize_rejects += 1
                 return False
 
             with self._lock:
@@ -3842,6 +3893,19 @@ class PrefixDiskStore:
             snapshot_codec=self.effective_snapshot_codec,
         )
         snap_schema = snap_enc.encode(snapshot)
+        bf16_can_compress = bool(
+            snap_enc.has_loomkv_candidates
+            and self.bf16_codec != "none"
+            and (self.bf16_codec == "loomkv" or _loomkv_codec_available())
+        )
+        min_total_snap_bytes = PAGE_ALIGN + _align_up(
+            snap_enc.min_encoded_bytes(bf16_can_compress=bf16_can_compress), PAGE_ALIGN
+        )
+        if min_total_snap_bytes > self.disk_byte_budget:
+            with self._lock:
+                self.disk_admission_rejects += 1
+                self.disk_oversize_rejects += 1
+            return False
         snap_views = snap_enc.prepare_views()
         views_released = False
         try:
@@ -3883,6 +3947,7 @@ class PrefixDiskStore:
             if total_file_bytes > self.disk_byte_budget:
                 with self._lock:
                     self.disk_admission_rejects += 1
+                    self.disk_oversize_rejects += 1
                 return False
 
             with self._lock:
@@ -4302,6 +4367,7 @@ class PrefixDiskStore:
                 "disk_corruptions": self.disk_corruptions,
                 "disk_writes": self.disk_writes,
                 "disk_admission_rejects": self.disk_admission_rejects,
+                "disk_oversize_rejects": self.disk_oversize_rejects,
                 "disk_reclaimable_entries": len(self._reclaimable_entries),
                 "disk_reclaimable_bytes": rec_bytes,
                 "disk_session_reclaimed": self.disk_session_reclaimed,
