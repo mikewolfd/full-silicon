@@ -422,12 +422,12 @@ def test_qmm_xort3_and_xort2_cpu_fallback_all_batch_sizes(M: int) -> None:
 def test_xort3_linear_and_xort_io_roundtrip_persistence(tmp_path: Path) -> None:
     import mlx.core as mx
     import mlx.nn as nn
+    from fast_shared.kv_quant import SpecBucketedLinearGroup
     from fast_shared.xort_io import (
         XORT_CODEC_XORT2,
         XORT_CODEC_XORT3,
         Xort3Linear,
         XortLinear,
-        build_xort_bucketed_linear_group,
         concat_compatible_xort_linears,
         discover_xort_layer_files,
         install_xort_adapters_from_dir,
@@ -508,7 +508,7 @@ def test_xort3_linear_and_xort_io_roundtrip_persistence(tmp_path: Path) -> None:
     assert isinstance(q_only, Xort3Linear) and isinstance(g_only, Xort3Linear)
     cat = concat_compatible_xort_linears([q_only, g_only])
     assert isinstance(cat, Xort3Linear) and cat.out_features == d
-    grp = build_xort_bucketed_linear_group([("q", q_only), ("g", g_only)], enable_fusion=True)
+    grp = SpecBucketedLinearGroup([("q", q_only), ("g", g_only)], enable_fusion=True)
     x_in = mx.array((rng.standard_normal((2, d)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
     out_grp = grp(x_in)
     mx.eval(out_grp["q"], out_grp["g"])
@@ -594,6 +594,7 @@ def test_xort3_and_xort2_rtile4_macho_zero_spill_and_const_device_cpu() -> None:
 def test_xort_io_fail_closed_manifest_moe_prescan_and_mixed_buckets(tmp_path: Path) -> None:
     import mlx.core as mx
     import mlx.nn as nn
+    from fast_shared.kv_quant import SpecBucketedLinearGroup
     from fast_shared.xort_io import (
         XORT_CODEC_XORT2,
         XORT_CODEC_XORT3,
@@ -601,7 +602,6 @@ def test_xort_io_fail_closed_manifest_moe_prescan_and_mixed_buckets(tmp_path: Pa
         XortLayerManifest,
         XortLinear,
         _build_xort_switch_glu_from_tensors,
-        build_xort_bucketed_linear_group,
         discover_xort_layer_files,
         install_xort_adapters_from_dir,
         load_xort_linear,
@@ -709,7 +709,7 @@ def test_xort_io_fail_closed_manifest_moe_prescan_and_mixed_buckets(tmp_path: Pa
     l_b.weight = mx.array((rng.standard_normal((32, d)) * 0.05).astype(np.float32))
     xl2 = XortLinear.from_linear(l_a, L=12, n_alpha=1)
     xl3 = Xort3Linear.from_linear(l_b, n_alpha=1)
-    grp_mix = build_xort_bucketed_linear_group([("a", xl2), ("b", xl3)], enable_fusion=True)
+    grp_mix = SpecBucketedLinearGroup([("a", xl2), ("b", xl3)], enable_fusion=True)
     x_in = mx.array((rng.standard_normal((2, d)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
     out_mix = grp_mix(x_in)
     mx.eval(out_mix["a"], out_mix["b"])

@@ -4,7 +4,7 @@ Production persistence and `nn.Module` inference adapters for `2.250 bpw` XOR-Tr
 weights (`fs-9srx` / `fast_shared.xor_trellis_metal`):
 
   1. `XortLinear` (`nn.Module`) — drop-in dense linear projection calling `qmm_xor_trellis`,
-     with `SpecBucketedLinearGroup` axis-0 fusion (`build_xort_bucketed_linear_group`) and
+     with `SpecBucketedLinearGroup` axis-0 fusion (`BucketableLinear`) and
      Qwen3.5 `q_proj` `[Q|Gate]` split/interleave helpers.
   2. `XortExpertProjection` & `FastXortSwitchGLUAdapter` (`nn.Module`) — drop-in MoE
      `_SwitchGLU` / `Gemma4SwitchGLU` replacement calling `gather_qmm_xor_trellis` with the
@@ -34,8 +34,7 @@ import mlx.nn as nn
 from .gdn_kernels import permute_q_proj_rows_to_q_gate
 from .kv_quant import (
     SpecBucketedLinearGroup,
-    concat_compatible_linears,
-    linear_quant_spec_key,
+    register_bucketable_linear,
 )
 from .xor_trellis_metal import (
     DEFAULT_XORT_L,
@@ -183,6 +182,13 @@ class XortLinear(nn.Module):
     def out_features(self) -> int:
         return int(self.packed.shape[-2])
 
+    def bucket_spec_key(self) -> tuple[Any, ...]:
+        return xort_linear_spec_key(self)
+
+    @classmethod
+    def concat_bucket(cls, mods: Sequence[Any]) -> nn.Module:
+        return concat_compatible_xort_linears(mods)
+
     def __call__(self, x: mx.array) -> mx.array:
         y = qmm_xor_trellis(
             x,
@@ -255,6 +261,13 @@ class Xort3Linear(nn.Module):
     @property
     def out_features(self) -> int:
         return int(self.packed.shape[-2])
+
+    def bucket_spec_key(self) -> tuple[Any, ...]:
+        return xort_linear_spec_key(self)
+
+    @classmethod
+    def concat_bucket(cls, mods: Sequence[Any]) -> nn.Module:
+        return concat_compatible_xort_linears(mods)
 
     def __call__(self, x: mx.array) -> mx.array:
         y = qmm_xort3(
@@ -492,48 +505,12 @@ def concat_compatible_xort_linears(
     )
 
 
-def build_xort_bucketed_linear_group(
-    named_linears: Sequence[tuple[str, nn.Module]],
-    *,
-    enable_fusion: bool = True,
-) -> SpecBucketedLinearGroup:
-    """Build a `SpecBucketedLinearGroup` supporting ``XortLinear``, ``Xort3Linear``, ``Linear``, and ``QuantizedLinear``."""
-    if not named_linears:
-        raise ValueError("named_linears must be non-empty")
-    if not enable_fusion:
-        return SpecBucketedLinearGroup(named_linears, enable_fusion=False)
-
-    grouped: OrderedDict[tuple[Any, ...], list[tuple[str, nn.Module]]] = OrderedDict()
-    for nm, mod in named_linears:
-        if isinstance(mod, (XortLinear, Xort3Linear)):
-            key: tuple[Any, ...] = xort_linear_spec_key(mod)
-        else:
-            key = ("std", linear_quant_spec_key(mod))
-        grouped.setdefault(key, []).append((nm, mod))
-
-    fused_buckets: list[nn.Module] = []
-    bucket_meta: list[tuple[list[str], list[int]]] = []
-    for key, entries in grouped.items():
-        sub_names = [nm for nm, _ in entries]
-        sub_mods = [m for _, m in entries]
-        if key[0] in ("xort", "xort3"):
-            fused_mod: nn.Module = concat_compatible_xort_linears(
-                sub_mods  # type: ignore[arg-type]
-            )
-        else:
-            fused_mod = concat_compatible_linears(sub_mods)
-        stops: list[int] = []
-        acc = 0
-        for m in sub_mods[:-1]:
-            acc += _xort_linear_out_features(m)
-            stops.append(acc)
-        fused_buckets.append(fused_mod)
-        bucket_meta.append((sub_names, stops))
-
-    grp = SpecBucketedLinearGroup(named_linears, enable_fusion=False)
-    grp.buckets = fused_buckets
-    grp._bucket_meta = bucket_meta
-    return grp
+register_bucketable_linear(
+    (XortLinear, Xort3Linear),
+    spec_key_fn=xort_linear_spec_key,
+    concat_fn=concat_compatible_xort_linears,
+    out_features_fn=_xort_linear_out_features,
+)
 
 
 def _unwrap_group(grp: Any) -> SpecBucketedLinearGroup:
@@ -1534,7 +1511,7 @@ def save_xort_model_dir(
                     new_in_pairs.append((nm, xl))
                 if in_place:
                     old_grp = lin_attn.in_group
-                    lin_attn.in_group = build_xort_bucketed_linear_group(
+                    lin_attn.in_group = SpecBucketedLinearGroup(
                         new_in_pairs, enable_fusion=enable_fusion
                     )
                     del old_grp
@@ -1585,7 +1562,7 @@ def save_xort_model_dir(
 
                 if in_place:
                     old_qgrp = self_attn.qkvg_group
-                    self_attn.qkvg_group = build_xort_bucketed_linear_group(
+                    self_attn.qkvg_group = SpecBucketedLinearGroup(
                         [("q", xl_q), ("k", xl_k), ("v", xl_v), ("gate", xl_g)],
                         enable_fusion=enable_fusion,
                     )
@@ -1637,7 +1614,7 @@ def save_xort_model_dir(
                     _store_xort_linear_tensors(tensors, k_dims, u_stem, xl_u)
                     if in_place:
                         old_gu = mlp_mod.gate_up
-                        mlp_mod.gate_up = build_xort_bucketed_linear_group(
+                        mlp_mod.gate_up = SpecBucketedLinearGroup(
                             [("gate", xl_g), ("up", xl_u)], enable_fusion=enable_fusion
                         )
                         del old_gu
@@ -1732,7 +1709,7 @@ def _install_dense_xort_layer_from_tensors(
                     installed_count += 1
                 else:
                     rebuilt.append((nm, existing[nm]))
-            lin_attn.in_group = build_xort_bucketed_linear_group(
+            lin_attn.in_group = SpecBucketedLinearGroup(
                 rebuilt, enable_fusion=enable_fusion
             )
             del existing, rebuilt
@@ -1805,7 +1782,7 @@ def _install_dense_xort_layer_from_tensors(
             else:
                 xl_v = existing["v"]
 
-            self_attn.qkvg_group = build_xort_bucketed_linear_group(
+            self_attn.qkvg_group = SpecBucketedLinearGroup(
                 [("q", xl_q), ("k", xl_k), ("v", xl_v), ("gate", xl_g)],
                 enable_fusion=enable_fusion,
             )
@@ -1876,7 +1853,7 @@ def _install_dense_xort_layer_from_tensors(
                 )
                 if _has(u_stem):
                     installed_count += 1
-                mlp_mod.gate_up = build_xort_bucketed_linear_group(
+                mlp_mod.gate_up = SpecBucketedLinearGroup(
                     [("gate", xl_g_m), ("up", xl_u_m)], enable_fusion=enable_fusion
                 )
                 del existing
@@ -2023,7 +2000,6 @@ __all__ = [
     "XortExpertProjection",
     "XortLayerManifest",
     "XortLinear",
-    "build_xort_bucketed_linear_group",
     "concat_compatible_xort_linears",
     "discover_xort_layer_files",
     "install_xort_adapters_from_dir",

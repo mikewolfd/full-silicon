@@ -16,11 +16,11 @@ Key empirical invariants on Apple Silicon (`MLX 0.32.4+`):
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 import math
 import os
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -3388,6 +3388,8 @@ def linear_quant_spec_key(lin: nn.Module) -> tuple[bool, int, int, bool, bool]:
 
 def concat_compatible_linears(mods: Sequence[nn.Module]) -> nn.Module:
     """Horizontally concatenate axis-0 rows of compatible `Linear` or `QuantizedLinear` modules (`0.0` ULP)."""
+    if not mods:
+        raise ValueError("mods must be non-empty")
     if len(mods) == 1:
         return mods[0]
     first = mods[0]
@@ -3398,7 +3400,16 @@ def concat_compatible_linears(mods: Sequence[nn.Module]) -> nn.Module:
 
     is_quant, bits, group_size, has_qb, has_lin_bias = spec0
     if is_quant:
-        in_dims = (int(first.weight.shape[1]) * 32) // bits
+        w_cols = int(first.weight.shape[1])
+        s_cols = int(first.scales.shape[1])
+        in_dims = (w_cols * 32) // bits
+        for m in mods[1:]:
+            if int(m.weight.shape[1]) != w_cols or int(m.scales.shape[1]) != s_cols:
+                m_in = (int(m.weight.shape[1]) * 32) // bits
+                raise ValueError(
+                    f"Cannot concatenate QuantizedLinear modules with mismatched in_features: "
+                    f"{in_dims} vs {m_in}"
+                )
         total_out = sum(int(m.weight.shape[0]) for m in mods)
         fused = nn.QuantizedLinear(in_dims, total_out, bias=has_lin_bias, group_size=group_size, bits=bits)
         fused.weight = mx.contiguous(mx.concatenate([m.weight for m in mods], axis=0))
@@ -3410,12 +3421,94 @@ def concat_compatible_linears(mods: Sequence[nn.Module]) -> nn.Module:
         return fused
 
     in_dims = int(first.weight.shape[1])
+    for m in mods[1:]:
+        if int(m.weight.shape[1]) != in_dims:
+            raise ValueError(
+                f"Cannot concatenate Linear modules with mismatched in_features: "
+                f"{in_dims} vs {int(m.weight.shape[1])}"
+            )
     total_out = sum(int(m.weight.shape[0]) for m in mods)
     fused_d = nn.Linear(in_dims, total_out, bias=has_lin_bias)
     fused_d.weight = mx.contiguous(mx.concatenate([m.weight for m in mods], axis=0))
     if has_lin_bias:
         fused_d.bias = mx.contiguous(mx.concatenate([m.bias for m in mods], axis=0))
     return fused_d
+
+
+@runtime_checkable
+class BucketableLinear(Protocol):
+    """Typed axis-0 bucketing protocol for linear modules sharing an input `x`."""
+
+    @property
+    def out_features(self) -> int: ...
+
+    def bucket_spec_key(self) -> tuple[Any, ...]: ...
+
+    @classmethod
+    def concat_bucket(cls, mods: Sequence[Any]) -> nn.Module: ...
+
+
+_BucketableAdapter = tuple[
+    Callable[[Any], tuple[Any, ...]],
+    Callable[[Sequence[Any]], nn.Module],
+    Callable[[Any], int],
+]
+_BUCKETABLE_REGISTRY: dict[type, _BucketableAdapter] = {}
+
+
+def register_bucketable_linear(
+    cls_or_types: type | Sequence[type],
+    *,
+    spec_key_fn: Callable[[Any], tuple[Any, ...]],
+    concat_fn: Callable[[Sequence[Any]], nn.Module],
+    out_features_fn: Callable[[Any], int] | None = None,
+) -> None:
+    """Register external linear module class(es) for unified `SpecBucketedLinearGroup` dispatch."""
+    types: tuple[type, ...] = (
+        (cls_or_types,) if isinstance(cls_or_types, type) else tuple(cls_or_types)
+    )
+    if not types or any(not isinstance(t, type) for t in types):
+        raise TypeError("cls_or_types must be a type or non-empty sequence of types")
+    if not callable(spec_key_fn) or not callable(concat_fn):
+        raise TypeError("spec_key_fn and concat_fn must be callable")
+    if out_features_fn is not None and not callable(out_features_fn):
+        raise TypeError("out_features_fn must be callable when provided")
+    eff_out_fn: Callable[[Any], int] = (
+        out_features_fn if out_features_fn is not None else (lambda m: int(m.out_features))
+    )
+    adapter: _BucketableAdapter = (spec_key_fn, concat_fn, eff_out_fn)
+    for typ in types:
+        _BUCKETABLE_REGISTRY[typ] = adapter
+
+
+def _lookup_bucketable_registry(lin: Any) -> _BucketableAdapter | None:
+    for base in type(lin).__mro__:
+        adapter = _BUCKETABLE_REGISTRY.get(base)
+        if adapter is not None:
+            return adapter
+    return None
+
+
+def _resolve_bucketable_adapter(
+    lin: Any,
+) -> tuple[tuple[Any, ...], Callable[[Sequence[Any]], nn.Module], int]:
+    """Resolve `(bucket_key, concat_fn, out_features)` for `lin` without mutating it."""
+    if isinstance(lin, (nn.QuantizedLinear, nn.Linear)):
+        return (("std", linear_quant_spec_key(lin)), concat_compatible_linears, int(lin.weight.shape[0]))
+    adapter = _lookup_bucketable_registry(lin)
+    if adapter is not None:
+        spec_key_fn, concat_fn, out_fn = adapter
+        return (("custom", spec_key_fn(lin)), concat_fn, int(out_fn(lin)))
+    if isinstance(lin, BucketableLinear):
+        cls = type(lin)
+        return (("proto", cls.__module__, cls.__qualname__, lin.bucket_spec_key()), cls.concat_bucket, int(lin.out_features))
+    if type(lin).__name__ in ("L5Linear", "L5D8Linear"):
+        from . import l5_io as _l5_io  # noqa: F401
+        adapter = _lookup_bucketable_registry(lin)
+        if adapter is not None:
+            spec_key_fn, concat_fn, out_fn = adapter
+            return (("custom", spec_key_fn(lin)), concat_fn, int(out_fn(lin)))
+    raise TypeError(f"Unsupported linear module for spec-bucketing: {type(lin)}")
 
 
 class SpecBucketedLinearGroup(nn.Module):
@@ -3432,27 +3525,40 @@ class SpecBucketedLinearGroup(nn.Module):
             raise ValueError("named_linears must be non-empty")
 
         self.names: tuple[str, ...] = tuple(nm for nm, _ in named_linears)
+        if len(set(self.names)) != len(self.names):
+            raise ValueError(f"Duplicate projection names in named_linears: {self.names}")
         if not enable_fusion:
             self.buckets = [lin for _, lin in named_linears]
             self._bucket_meta: list[tuple[list[str], list[int]]] = [
                 ([nm], []) for nm, _ in named_linears
             ]
         else:
-            grouped: OrderedDict[tuple[bool, int, int, bool, bool], list[tuple[str, nn.Module]]] = OrderedDict()
+            grouped: OrderedDict[
+                tuple[tuple[Any, ...], Any],
+                tuple[Callable[[Sequence[Any]], nn.Module], list[tuple[str, nn.Module, int]]],
+            ] = OrderedDict()
             for nm, lin in named_linears:
-                key = linear_quant_spec_key(lin)
-                grouped.setdefault(key, []).append((nm, lin))
+                key, concat_fn, out_f = _resolve_bucketable_adapter(lin)
+                if out_f < 0:
+                    raise ValueError(f"Negative out_features={out_f} for projection {nm!r}")
+                group_id = (key, concat_fn)
+                bucket_entry = grouped.get(group_id)
+                if bucket_entry is None:
+                    grouped[group_id] = (concat_fn, [(nm, lin, out_f)])
+                else:
+                    bucket_entry[1].append((nm, lin, out_f))
 
             self.buckets = []
             self._bucket_meta = []
-            for entries in grouped.values():
-                sub_names = [nm for nm, _ in entries]
-                sub_mods = [lin for _, lin in entries]
-                fused_mod = concat_compatible_linears(sub_mods)
+            for concat_fn, entries in grouped.values():
+                sub_names = [nm for nm, _, _ in entries]
+                sub_mods = [lin for _, lin, _ in entries]
+                sub_outs = [out_f for _, _, out_f in entries]
+                fused_mod = sub_mods[0] if len(sub_mods) == 1 else concat_fn(sub_mods)
                 stops: list[int] = []
                 acc = 0
-                for m in sub_mods[:-1]:
-                    acc += int(m.weight.shape[0])
+                for out_f in sub_outs[:-1]:
+                    acc += out_f
                     stops.append(acc)
                 self.buckets.append(fused_mod)
                 self._bucket_meta.append((sub_names, stops))

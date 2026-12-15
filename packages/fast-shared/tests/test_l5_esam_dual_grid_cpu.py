@@ -21,9 +21,9 @@ import numpy as np
 import pytest
 
 from fast_shared.hw_check import supports_apple10_nax, supports_metal4_bf16
+from fast_shared.kv_quant import SpecBucketedLinearGroup
 from fast_shared.l5_io import (
     L5_MANIFEST_FILENAME,
-    build_l5_bucketed_linear_group,
     concat_compatible_l5_linears,
     discover_l5_layer_files,
     install_l5_adapters_from_dir,
@@ -472,7 +472,7 @@ def test_esam_modules_spec_key_isolation_and_split_q_gate_cpu() -> None:
     with pytest.raises(ValueError, match="mismatched specs"):
         concat_compatible_l5_linears([l5_dg, l5_std])
 
-    grp = build_l5_bucketed_linear_group([("a", l5_dg), ("b", l5_std)], enable_fusion=True)
+    grp = SpecBucketedLinearGroup([("a", l5_dg), ("b", l5_std)], enable_fusion=True)
     assert len(grp.buckets) == 2
 
     # Compatible dual_grid=True linears DO fuse and preserve dual_grid=True
