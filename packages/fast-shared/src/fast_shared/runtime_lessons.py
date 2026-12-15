@@ -2392,10 +2392,15 @@ def _validate_optional_target_bucket_gb(target_bucket_gb: int | float | None) ->
     """Validate an optional decimal GB bucket target (e.g. ``8``, ``16``, ``24``, ``36``, ``48``)."""
     if target_bucket_gb is None:
         return None
-    if isinstance(target_bucket_gb, (bool, np.bool_)):
+    if isinstance(target_bucket_gb, (bool, np.bool_)) or not isinstance(
+        target_bucket_gb, (int, float, np.integer, np.floating)
+    ):
         raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
     val = float(target_bucket_gb)
     if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
+    scaled = val * _DECIMAL_GB
+    if not math.isfinite(scaled) or round(scaled) < 1:
         raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
     return val
 
@@ -4145,27 +4150,36 @@ def resolve_prefill_chunk_size(
             except ValueError:
                 pass
     _ = total_tokens
+    if (
+        isinstance(low_bucket_chunk, (bool, np.bool_))
+        or not isinstance(low_bucket_chunk, (int, np.integer))
+        or int(low_bucket_chunk) < 1
+    ):
+        raise ValueError(f"low_bucket_chunk must be a positive integer, got {low_bucket_chunk!r}")
     low_c = max(1, int(low_ram_chunk))
     high_c = max(1, int(high_ram_chunk))
-    low_bucket_c = max(1, int(low_bucket_chunk))
+    low_bucket_c = int(low_bucket_chunk)
 
     eff_host_gb: float | None = None
     if host_ram_gb is not None:
-        if isinstance(host_ram_gb, (bool, np.bool_)):
-            raise ValueError(f"host_ram_gb must be a finite number or None, got {host_ram_gb!r}")
+        if isinstance(host_ram_gb, (bool, np.bool_)) or not isinstance(
+            host_ram_gb, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(f"host_ram_gb must be a finite positive number or None, got {host_ram_gb!r}")
         raw_gb = float(host_ram_gb)
-        if not math.isfinite(raw_gb):
-            raise ValueError(f"host_ram_gb must be a finite number or None, got {host_ram_gb!r}")
-        if raw_gb > 0.0:
-            eff_host_gb = raw_gb
-    elif host_memory_bytes is not None:
-        if isinstance(host_memory_bytes, (bool, np.bool_)):
+        if not math.isfinite(raw_gb) or raw_gb <= 0.0:
+            raise ValueError(f"host_ram_gb must be a finite positive number or None, got {host_ram_gb!r}")
+        eff_host_gb = raw_gb
+    if eff_host_gb is None and host_memory_bytes is not None:
+        if (
+            isinstance(host_memory_bytes, (bool, np.bool_))
+            or not isinstance(host_memory_bytes, (int, np.integer))
+            or int(host_memory_bytes) <= 0
+        ):
             raise ValueError(
-                f"host_memory_bytes must be an integer or None, got {host_memory_bytes!r}"
+                f"host_memory_bytes must be a positive integer or None, got {host_memory_bytes!r}"
             )
-        raw_b = int(host_memory_bytes)
-        if raw_b > 0:
-            eff_host_gb = _decimal_bucket_bytes(raw_b) / float(_DECIMAL_GB)
+        eff_host_gb = _decimal_bucket_bytes(int(host_memory_bytes)) / float(_DECIMAL_GB)
 
     if eff_host_gb is not None and eff_host_gb <= 16.0:
         return min(low_c, low_bucket_c)

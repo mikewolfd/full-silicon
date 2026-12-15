@@ -33,6 +33,7 @@ from pathlib import Path
 import queue
 import threading
 import time
+import traceback
 from typing import Any, Literal, Protocol
 import uuid
 
@@ -177,6 +178,8 @@ def estimate_per_stream_mem_gib(
         kv_l = str(kv_mode).strip().lower()
     elif kv_i8 is True:
         kv_l = "q8"
+    elif kv_i8 is False:
+        kv_l = "bf16"
     else:
         kv_l = str(getattr(engine, "kv_mode", "") or "bf16").strip().lower()
     if kv_l == "auto":
@@ -404,6 +407,8 @@ class SaltAdmissionController:
             raise ValueError(f"max_concurrent_streams must be >= 1, got {max_concurrent_streams!r}")
         if not math.isfinite(float(min_free_mem_gib)) or float(min_free_mem_gib) < 0.0:
             raise ValueError(f"min_free_mem_gib must be finite and >= 0, got {min_free_mem_gib!r}")
+        if isinstance(per_stream_mem_gib, (bool, np.bool_)):
+            raise ValueError(f"per_stream_mem_gib must be finite and >= 0, got {per_stream_mem_gib!r}")
         if not math.isfinite(float(per_stream_mem_gib)) or float(per_stream_mem_gib) < 0.0:
             raise ValueError(f"per_stream_mem_gib must be finite and >= 0, got {per_stream_mem_gib!r}")
         self.max_concurrent_streams: int = int(max_concurrent_streams)
@@ -2166,7 +2171,16 @@ class Qwen4RollingSlotBackend:
             else int(doc_cap_full)
         )
         self._cap = max(256, eff_doc_cap)
-        raw_gdn = gdn_state_mode if gdn_state_mode is not None else getattr(engine, "gdn_state_mode", None)
+        eff_rec_gdn = (
+            "int8_ef4"
+            if (self.max_slots >= 8 or self._ram_tier in ("8gb", "16gb"))
+            else tier_policy.get("recommended_gdn_state_mode")
+        )
+        raw_gdn = (
+            gdn_state_mode
+            if gdn_state_mode is not None
+            else (eff_rec_gdn or getattr(engine, "gdn_state_mode", None))
+        )
         self._gdn_state_mode: str = str(raw_gdn) if raw_gdn else "int8_ef4"
         self._kv_i8: bool | None = None if kv_i8 is None else bool(kv_i8)
         if kv_mode is not None:
@@ -2307,13 +2321,20 @@ class Qwen4RollingSlotBackend:
             except Exception:
                 pass
             return
-        for entry in getattr(cache, "layers", ()) or ():
+        layers = getattr(cache, "layers", None)
+        for entry in layers or ():
             e_close = getattr(entry, "close", None)
             if callable(e_close):
                 try:
                     e_close()
                 except Exception:
                     pass
+        if isinstance(layers, (list, dict)):
+            layers.clear()
+        for ple_attr in ("ple_states", "ple"):
+            ple_map = getattr(cache, ple_attr, None)
+            if isinstance(ple_map, (list, dict)):
+                ple_map.clear()
 
     @staticmethod
     def _accepted_kwargs(fn: Any) -> tuple[frozenset[str], bool]:
@@ -2329,20 +2350,78 @@ class Qwen4RollingSlotBackend:
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
         return names, has_var_kw
 
-    def _allocate_cache(self, new_cap: int) -> Any:
+    @staticmethod
+    def _cache_format_meta(cache: Any) -> tuple[str | None, str | None, int | None, Any]:
+        """Extract immutable KV/indexer format metadata from ``cache`` without retaining references."""
+        kv_mode: str | None = None
+        indexer_mode: str | None = None
+        indexer_seed: int | None = None
+        indexer_jensen_beta: Any = None
+        sources = [cache]
+        layers = getattr(cache, "layers", None)
+        if layers:
+            sources.extend(layers)
+        for obj in sources:
+            if kv_mode is None:
+                v_kv = getattr(obj, "kv_mode", None)
+                if isinstance(v_kv, str) and v_kv.strip():
+                    kv_mode = v_kv.strip()
+            if indexer_mode is None:
+                v_im = getattr(obj, "indexer_mode", None)
+                if isinstance(v_im, str) and v_im.strip():
+                    indexer_mode = v_im.strip()
+            if indexer_seed is None:
+                v_seed = getattr(obj, "indexer_seed", None)
+                if (
+                    v_seed is not None
+                    and not isinstance(v_seed, (bool, np.bool_))
+                    and isinstance(v_seed, (int, np.integer))
+                ):
+                    indexer_seed = int(v_seed)
+            if indexer_jensen_beta is None:
+                v_beta = getattr(obj, "indexer_jensen_beta", None)
+                if v_beta is not None:
+                    indexer_jensen_beta = v_beta
+            if (
+                kv_mode is not None
+                and indexer_mode is not None
+                and indexer_seed is not None
+                and indexer_jensen_beta is not None
+            ):
+                break
+        return kv_mode, indexer_mode, indexer_seed, indexer_jensen_beta
+
+    def _allocate_cache(
+        self,
+        new_cap: int,
+        *,
+        kv_mode_override: str | None = None,
+        indexer_mode: str | None = None,
+        indexer_seed: int | None = None,
+        indexer_jensen_beta: Any = None,
+    ) -> tuple[Any, str]:
         factory = self.model.make_rolling_cache
         accepted, has_var_kw = self._accepted_kwargs(factory)
-        eff_kv_mode = self._resolve_kv_mode(new_cap)
+        eff_kv_mode = kv_mode_override if kv_mode_override is not None else self._resolve_kv_mode(new_cap)
         kw: dict[str, Any] = {}
         if has_var_kw or "gdn_state_mode" in accepted:
             kw["gdn_state_mode"] = self._gdn_state_mode
         if eff_kv_mode is not None and (has_var_kw or "kv_mode" in accepted):
             kw["kv_mode"] = eff_kv_mode
         elif self._kv_i8 is not None and (has_var_kw or "kv_i8" in accepted):
-            kw["kv_i8"] = self._kv_i8
+            kw["kv_i8"] = (
+                eff_kv_mode in ("q8", "i8", "int8")
+                if (kv_mode_override is not None and eff_kv_mode is not None)
+                else self._kv_i8
+            )
+        if indexer_mode is not None and (has_var_kw or "indexer_mode" in accepted):
+            kw["indexer_mode"] = indexer_mode
+        if indexer_seed is not None and (has_var_kw or "indexer_seed" in accepted):
+            kw["indexer_seed"] = indexer_seed
+        if indexer_jensen_beta is not None and (has_var_kw or "indexer_jensen_beta" in accepted):
+            kw["indexer_jensen_beta"] = indexer_jensen_beta
         cache = factory(new_cap, self.max_slots, **kw)
-        self._kv_mode = eff_kv_mode or "bf16"
-        return cache
+        return cache, (eff_kv_mode or "bf16")
 
     def _restore_slot_into(self, cache: Any, slot_id: int, snapshot: Any) -> None:
         restore_fn = getattr(cache, "restore_slot", None)
@@ -2373,9 +2452,23 @@ class Qwen4RollingSlotBackend:
 
         new_cap = 1 << (max(need_cap, 256) - 1).bit_length()
         if old_cache is None:
-            new_cache = self._allocate_cache(new_cap)
+            if preserve_slot_ids is None:
+                orphan_sids = sorted(int(s) for s, st in self._slots.items() if not st.done)
+            else:
+                orphan_sids = sorted(
+                    int(s)
+                    for s in {int(x) for x in preserve_slot_ids}
+                    if s in self._slots and not self._slots[s].done
+                )
+            if orphan_sids:
+                raise RuntimeError(
+                    f"Cannot allocate a fresh Qwen4 rolling cache while active slots "
+                    f"{orphan_sids} remain without an initialized cache."
+                )
+            new_cache, new_kv_mode = self._allocate_cache(new_cap)
             self._cache = new_cache
             self._cap = new_cap
+            self._kv_mode = new_kv_mode
             return new_cache
 
         raw_sids = (
@@ -2385,6 +2478,10 @@ class Qwen4RollingSlotBackend:
         )
         active_sids = sorted(s for s in set(raw_sids) if s in self._slots and not self._slots[s].done)
         snapshots: dict[int, Any] = {}
+        pinned_kv_mode: str | None = None
+        old_idx_mode: str | None = None
+        old_idx_seed: int | None = None
+        old_idx_beta: Any = None
         if active_sids:
             snap_fn = getattr(old_cache, "snapshot_slot", None)
             restore_fn = getattr(old_cache, "restore_slot", None)
@@ -2394,8 +2491,35 @@ class Qwen4RollingSlotBackend:
                     f"{active_sids} are active without snapshot_slot/restore_slot support; "
                     "wait for active streams to drain or raise doc_cap_full."
                 )
+            old_kv_mode, old_idx_mode, old_idx_seed, old_idx_beta = self._cache_format_meta(old_cache)
+            eff_old_kv = old_kv_mode or self._kv_mode
+            is_auto_kv = self._kv_mode_policy is None or self._kv_mode_policy.strip().lower() == "auto"
+            want_kv = self._resolve_kv_mode(new_cap) or "bf16"
+            if not is_auto_kv and eff_old_kv is not None and want_kv != eff_old_kv:
+                raise RuntimeError(
+                    f"Cannot grow Qwen4 rolling cache from {cur_cap} to {new_cap} while slots "
+                    f"{active_sids} are active: explicit kv_mode={want_kv!r} does not match "
+                    f"existing cache kv_mode={eff_old_kv!r}; wait for active streams to drain."
+                )
+            pinned_kv_mode = eff_old_kv if is_auto_kv else want_kv
+            if old_idx_mode is not None and old_idx_mode != "bf16":
+                accepted_f, has_var_kw_f = self._accepted_kwargs(self.model.make_rolling_cache)
+                if not has_var_kw_f and "indexer_mode" not in accepted_f:
+                    raise RuntimeError(
+                        f"Cannot grow Qwen4 rolling cache from {cur_cap} to {new_cap} while slots "
+                        f"{active_sids} are active: make_rolling_cache cannot preserve "
+                        f"indexer_mode={old_idx_mode!r}."
+                    )
+                if old_idx_seed is not None and not has_var_kw_f and "indexer_seed" not in accepted_f:
+                    raise RuntimeError(
+                        f"Cannot grow Qwen4 rolling cache from {cur_cap} to {new_cap} while slots "
+                        f"{active_sids} are active: make_rolling_cache cannot preserve "
+                        f"indexer_seed={old_idx_seed!r}."
+                    )
             for sid in active_sids:
                 snapshots[sid] = snap_fn(sid)
+            # Drop bound methods before deleting old_cache so no-close() caches are freed before arena clear.
+            del snap_fn, restore_fn
 
         # Close and release old_cache BEFORE allocating new_cache to avoid a 2x peak memory spike.
         self._cache = None
@@ -2405,16 +2529,33 @@ class Qwen4RollingSlotBackend:
 
         new_cache: Any = None
         try:
-            new_cache = self._allocate_cache(new_cap)
+            new_cache, new_kv_mode = self._allocate_cache(
+                new_cap,
+                kv_mode_override=pinned_kv_mode,
+                indexer_mode=old_idx_mode,
+                indexer_seed=old_idx_seed,
+                indexer_jensen_beta=old_idx_beta,
+            )
             for sid in active_sids:
                 self._restore_slot_into(new_cache, sid, snapshots[sid])
-        except BaseException:
+        except BaseException as exc:
             if new_cache is not None:
                 self._close_cache_obj(new_cache)
-                clear_mlx_arena(0)
+                new_cache = None
+            tb = exc.__traceback__
+            if tb is not None and tb.tb_next is not None:
+                try:
+                    traceback.clear_frames(tb.tb_next)
+                except RuntimeError:
+                    pass
+            del tb
+            clear_mlx_arena(0)
+            for sid in active_sids:
+                self._slots.pop(sid, None)
             raise
         self._cache = new_cache
         self._cap = new_cap
+        self._kv_mode = new_kv_mode
         return new_cache
 
     def _reset_cache_slots(self, slot_ids: Sequence[int]) -> None:
@@ -2463,12 +2604,15 @@ class Qwen4RollingSlotBackend:
                     import mlx.core as mx
 
                     mx.eval(am_batch)  # guard: allow-eval (Qwen4 rolling greedy argmax_batch IDs)
-                    raw_ids = am_batch.tolist()
+                    raw_ids = am_batch.reshape(-1).tolist() if hasattr(am_batch, "reshape") else am_batch.tolist()
                 tids = [int(raw_ids)] if isinstance(raw_ids, int) else [int(v) for v in raw_ids]
                 if len(tids) != len(slot_ids):
                     raise ValueError(
                         f"lm_head.argmax_batch returned {len(tids)} ids for {len(slot_ids)} slots"
                     )
+                for tid in tids:
+                    if tid < 0:
+                        raise ValueError(f"Non-finite logits (NaN) produced invalid token id {tid}")
                 return {sid: self._consume_token(self._slots[sid], tid) for sid, tid in zip(slot_ids, tids)}
 
             slice_fn = getattr(self.model, "lm_head_slice", None)
@@ -2486,7 +2630,7 @@ class Qwen4RollingSlotBackend:
             lg = slice_fn(last_streams) if callable(slice_fn) else self.model.lm_head(last_streams)
             if isinstance(lg, np.ndarray):
                 lg_2d_np = lg[:, -1, :] if lg.ndim == 3 else lg
-                raw_ids = np.argmax(lg_2d_np, axis=-1).tolist()
+                raw_ids = np.argmax(lg_2d_np, axis=-1).reshape(-1).tolist()
             else:
                 import mlx.core as mx
 
@@ -2494,8 +2638,13 @@ class Qwen4RollingSlotBackend:
                 lg_2d = lg[:, -1, :] if lg.ndim == 3 else lg
                 am_mx = mx.argmax(lg_2d, axis=-1).astype(mx.int32)
                 mx.eval(am_mx)  # guard: allow-eval (Qwen4 rolling greedy GPU argmax IDs)
-                raw_ids = am_mx.tolist()
+                raw_ids = am_mx.reshape(-1).tolist() if hasattr(am_mx, "reshape") else am_mx.tolist()
             tids = [int(raw_ids)] if isinstance(raw_ids, int) else [int(v) for v in raw_ids]
+            if len(tids) != len(slot_ids):
+                raise ValueError(f"Greedy argmax returned {len(tids)} ids for {len(slot_ids)} slots")
+            for tid in tids:
+                if tid < 0:
+                    raise ValueError(f"Non-finite logits (NaN) produced invalid token id {tid}")
             return {sid: self._consume_token(self._slots[sid], tid) for sid, tid in zip(slot_ids, tids)}
 
         slice_fn = getattr(self.model, "lm_head_slice", None)
@@ -2524,6 +2673,9 @@ class Qwen4RollingSlotBackend:
         return out
 
     def _consume_token(self, st: _GenericSlotState, tid: int) -> SlotStepOutput:
+        tid = int(tid)
+        if tid < 0:
+            raise ValueError(f"Non-finite logits (NaN) produced invalid token id {tid}")
         remap = getattr(self.engine, "new_to_old", None)
         if remap is not None:
             tid = int(remap[tid])
@@ -2669,20 +2821,24 @@ class Qwen4RollingSlotBackend:
                     slot_ids=sub_sids,
                     valid_lengths=sub_lens,
                 )
+                newly_captured: list[Any] = []
                 for local_r, orig_r in enumerate(live_rows):
                     take = sub_lens[local_r]
                     if start + take == lens[orig_r]:
-                        captured[orig_r] = streams[local_r : local_r + 1, take - 1 : take, :]
+                        row_slice = streams[local_r : local_r + 1, take - 1 : take, :]
+                        captured[orig_r] = mx.contiguous(row_slice) if hasattr(mx, "contiguous") else row_slice
+                        newly_captured.append(captured[orig_r])
                 if end < max_len:
+                    drain_items = (streams, *newly_captured)
                     if callable(async_eval_fn):
-                        async_eval_fn(streams)
+                        async_eval_fn(*drain_items)
                         if prev_chunk is not None:
-                            mx.eval(prev_chunk)  # guard: allow-eval (depth-1 chunked prefill drain)
-                        prev_chunk = streams
+                            mx.eval(*prev_chunk)  # guard: allow-eval (depth-1 chunked prefill drain)
+                        prev_chunk = drain_items
                     else:
-                        mx.eval(streams)  # guard: allow-eval (chunked prefill drain)
+                        mx.eval(*drain_items)  # guard: allow-eval (chunked prefill drain)
             if prev_chunk is not None:
-                mx.eval(prev_chunk)  # guard: allow-eval (final chunked prefill drain)
+                mx.eval(*prev_chunk)  # guard: allow-eval (final chunked prefill drain)
             last_rows = mx.concatenate(captured, axis=0) if len(captured) > 1 else captured[0]
 
         for sid, req in active_pf:
@@ -2723,6 +2879,7 @@ class Qwen4RollingSlotBackend:
         old_cache = self._cache
         self._cache = None
         self._close_cache_obj(old_cache)
+        del old_cache
         clear_mlx_arena(0)
 
 
@@ -4089,14 +4246,12 @@ class ContinuousStreamingDispatcher:
             if doc_cap_full is None
             else int(doc_cap_full)
         )
-        eff_gdn_mode = (
+        eff_gdn_override = (
             gdn_state_mode
             if gdn_state_mode is not None
-            else (
-                getattr(engine, "gdn_state_mode", None)
-                or policy.get("recommended_gdn_state_mode")
-            )
+            else policy.get("recommended_gdn_state_mode")
         )
+        eff_gdn_mode = eff_gdn_override or getattr(engine, "gdn_state_mode", None)
         self.engine = engine
         self.slot_policy: dict[str, Any] = policy
         self.max_concurrent_streams: int = eff_max_slots
@@ -4121,7 +4276,7 @@ class ContinuousStreamingDispatcher:
                 doc_cap_full=eff_doc_cap,
                 kv_i8=kv_i8,
                 kv_mode=kv_mode,
-                gdn_state_mode=eff_gdn_mode,
+                gdn_state_mode=eff_gdn_override,
                 prefill_chunk_size=prefill_chunk_size,
                 host_ram_gib=host_ram_gib,
                 use_prefix_tree=use_prefix_tree,
@@ -4130,6 +4285,18 @@ class ContinuousStreamingDispatcher:
             )
         else:
             raise ValueError("Provide either `engine` or `backend` to ContinuousStreamingDispatcher")
+
+        backend_max = getattr(self.backend, "max_slots", None)
+        if (
+            backend_max is not None
+            and not isinstance(backend_max, (bool, np.bool_))
+            and isinstance(backend_max, (int, np.integer))
+            and int(backend_max) >= 1
+            and int(backend_max) < eff_max_slots
+        ):
+            eff_max_slots = int(backend_max)
+            self.max_concurrent_streams = eff_max_slots
+            policy["effective_max_concurrent_streams"] = eff_max_slots
 
         has_prefix_writer = _has_active_prefix_tree_writer(engine, self.backend)
         self._enable_radixflow: bool = (
@@ -4162,9 +4329,7 @@ class ContinuousStreamingDispatcher:
             else:
                 eff_per_stream_gib = 0.0
         else:
-            if isinstance(per_stream_mem_gib, (bool, np.bool_)):
-                raise ValueError(f"per_stream_mem_gib must be finite and >= 0, got {per_stream_mem_gib!r}")
-            eff_per_stream_gib = float(per_stream_mem_gib)
+            eff_per_stream_gib = per_stream_mem_gib  # validated (incl. bool rejection) by SaltAdmissionController
 
         self.admission = SaltAdmissionController(
             max_concurrent_streams=eff_max_slots,
@@ -4863,10 +5028,10 @@ class _SubprocessStreamDispatcher:
             is_gdn=bool(profile.get("is_gdn", False)),
             is_moe=bool(profile.get("enable_moe", False)),
         )
-        eff_per_stream_gib = (
+        eff_per_stream_gib: Any = (
             float(policy.get("recommended_per_stream_mem_gib", 0.0))
             if per_stream_mem_gib is None
-            else float(per_stream_mem_gib)
+            else per_stream_mem_gib
         )
         self.engine = engine
         self.slot_policy: dict[str, Any] = policy

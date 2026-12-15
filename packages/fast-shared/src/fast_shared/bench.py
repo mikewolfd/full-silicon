@@ -209,8 +209,8 @@ def get_unified_memory_footprint(pid: int | None = None) -> dict[str, float | in
         raise ValueError(f"pid must be a positive integer or None, got {pid!r}")
     else:
         target_pid = int(pid)
-        if target_pid <= 0:
-            raise ValueError(f"pid must be a positive integer or None, got {pid!r}")
+        if target_pid <= 0 or target_pid > 0x7FFFFFFF:
+            raise ValueError(f"pid must be a positive 32-bit integer or None, got {pid!r}")
 
     if not is_darwin:
         if target_pid != self_pid:
@@ -806,7 +806,7 @@ class FourBucketMemoryProbe:
         # (and its rev7 peak) is excluded from phys_footprint.
         peak_neural_nf_b = max(
             neural_nf_b,
-            max(0, int(vm.get("ledger_tag_neural_nofootprint_peak_bytes", 0))),
+            max(0, int(vm.get("ledger_tag_neural_nofootprint_peak_bytes") or 0)),
         )
 
         combined_model_b = phys_b + neural_nf_b + model_map_b + daemon_delta_b
@@ -2277,7 +2277,7 @@ def collect_daemon_four_bucket_metrics(
     daemon_rss_delta_bytes = int(daemon_info.get("total_rss_delta_bytes", 0))
     combined_model_bytes = phys_bytes + neural_nf_bytes + mapped_model_bytes + daemon_fp_delta_bytes
     neural_nf_peak_bytes = (
-        max(0, int(vm_info.get("ledger_tag_neural_nofootprint_peak_bytes", 0))) if in_process else 0
+        max(0, int(vm_info.get("ledger_tag_neural_nofootprint_peak_bytes") or 0)) if in_process else 0
     )
     peak_neural_bytes = max(neural_nf_bytes, neural_nf_peak_bytes)
     peak_combined_model_bytes = max(combined_model_bytes, max_phys_bytes + peak_neural_bytes)
