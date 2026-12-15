@@ -528,6 +528,11 @@ def resolve_qsa_kv_mode(
 class FastQwen4Engine:
     """Load a local checkpoint or preset and reuse it across generation requests."""
 
+    # Per-token telemetry disables B=1 MTP, grammar FF-splice, pipelined decode, rolling
+    # tail handoff, and ColdLMHeadWrapper.argmax_batch (`fs-j0nr`), so pipeline callers use
+    # structural ExtractConf by default unless telemetry or a calibrator is explicitly requested.
+    auto_collect_extractconf_telemetry: bool = False
+
     def __init__(
         self,
         model_dir=None,
