@@ -26,6 +26,7 @@ from fast_shared.grammar import (
     _effective_rollback_cap,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     detect_catastrophic_token_loop,
     rollback_matcher_exact,
     safe_argmax_1d,
@@ -43,6 +44,7 @@ from .gdn_kernels import (
     fused_gdn_pre_recurrence,
     gdn_delta_update_slot_indexed,
     gdn_layer_state_mode,
+    normalize_gdn_state_mode,
     resolve_gdn_state_mode,
 )
 from .kernels import apply_partial_rope_trig, fused_sigmoid_attn_gate
@@ -2401,7 +2403,13 @@ def continue_qwen3_b1_from_rolling(
                 pending_tokens = []
                 return
         if matcher is not None:
-            matcher.consume_token(tid)
+            vsz_r1 = int(getattr(getattr(gram, "ltok", None), "vocab_size", 0) or 0) or None
+            if not consume_tokens_non_poisoning(
+                matcher, [tid], allow_guard_fail_open=True, vocab_size=vsz_r1
+            ):
+                stopped = True
+                pending_tokens = []
+                return
             if matcher.is_stopped():
                 is_ok = bool(matcher.is_accepting())
                 hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
@@ -2424,12 +2432,16 @@ def continue_qwen3_b1_from_rolling(
                     break
                 ff_clean.append(fti)
             if ff_clean:
-                matcher.consume_tokens(ff_clean)
-                answer_ids.extend(ff_clean)
-                history_ids.extend(ff_clean)
-                if use_suffix and eff_suffix is not None:
-                    eff_suffix.commit_tokens(ff_clean)
-                ff_tokens_added += len(ff_clean)
+                if consume_tokens_non_poisoning(
+                    matcher, ff_clean, allow_guard_fail_open=True, vocab_size=vsz_r1
+                ):
+                    answer_ids.extend(ff_clean)
+                    history_ids.extend(ff_clean)
+                    if use_suffix and eff_suffix is not None:
+                        eff_suffix.commit_tokens(ff_clean)
+                    ff_tokens_added += len(ff_clean)
+                else:
+                    ff_clean = []
             if stopped_by_ff or matcher.is_stopped():
                 is_ok = bool(matcher.is_accepting())
                 hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
@@ -2685,6 +2697,16 @@ def continue_qwen3_b1_from_rolling(
                                     and t_out not in stop_token_ids
                                     and spec_matcher is not None
                                 ):
+                                    vsz_rsp = int(getattr(getattr(gram, "ltok", None), "vocab_size", 0) or 0) or None
+                                    if not consume_tokens_non_poisoning(
+                                        spec_matcher,
+                                        [t_out],
+                                        allow_guard_fail_open=True,
+                                        vocab_size=vsz_rsp,
+                                    ):
+                                        raise RuntimeError(
+                                            f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                        )
                                     if use_zc_spec:
                                         spec_consumed += 1
                                 return t_out
@@ -2737,7 +2759,13 @@ def continue_qwen3_b1_from_rolling(
                                         round_next_pending = []
                                         break
                                 if matcher is not None:
-                                    matcher.consume_token(etok)
+                                    vsz_re = int(getattr(getattr(gram, "ltok", None), "vocab_size", 0) or 0) or None
+                                    if not consume_tokens_non_poisoning(
+                                        matcher, [etok], allow_guard_fail_open=True, vocab_size=vsz_re
+                                    ):
+                                        stopped = True
+                                        round_next_pending = []
+                                        break
                                     if matcher.is_stopped():
                                         is_ok = bool(matcher.is_accepting())
                                         hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
@@ -2761,11 +2789,15 @@ def continue_qwen3_b1_from_rolling(
                                                 break
                                             ff_clean.append(fti)
                                         if ff_clean:
-                                            matcher.consume_tokens(ff_clean)
-                                            answer_ids.extend(ff_clean)
-                                            history_ids.extend(ff_clean)
-                                            staged_suffix.extend(ff_clean)
-                                            ff_tokens_added += len(ff_clean)
+                                            if consume_tokens_non_poisoning(
+                                                matcher, ff_clean, allow_guard_fail_open=True, vocab_size=vsz_re
+                                            ):
+                                                answer_ids.extend(ff_clean)
+                                                history_ids.extend(ff_clean)
+                                                staged_suffix.extend(ff_clean)
+                                                ff_tokens_added += len(ff_clean)
+                                            else:
+                                                ff_clean = []
                                         if stopped_by_ff or matcher.is_stopped():
                                             is_ok = bool(matcher.is_accepting())
                                             hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
@@ -2973,6 +3005,11 @@ def run_qwen3_decode_rolling(
 ) -> tuple[list[Any], dict[str, Any]]:
     """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, tail FF drain, and B=1 straggler handoff."""
     use_placement_sparse = validate_use_placement_sparse(use_placement_sparse)
+    if gdn_state_mode is None or str(gdn_state_mode).strip().lower() in ("", "auto"):
+        norm_gdn_mode = "auto"
+    else:
+        norm_gdn_mode = normalize_gdn_state_mode(str(gdn_state_mode))
+    gdn_state_mode = norm_gdn_mode
     n_docs = len(encoded_prompts)
     if n_docs == 0:
         return [], {
@@ -3160,7 +3197,12 @@ def run_qwen3_decode_rolling(
                 return
 
         if m is not None:
-            m.consume_token(tid)
+            vsz_sl = int(getattr(getattr(grammars[d], "ltok", None), "vocab_size", 0) or 0) or None
+            if not consume_tokens_non_poisoning(
+                m, [tid], allow_guard_fail_open=True, vocab_size=vsz_sl
+            ):
+                _finish_slot(slot_id, hit_max_flag=False)
+                return
             if m.is_stopped():
                 is_ok = bool(m.is_accepting())
                 hm = bool(len(ans_ids[d]) >= eff_max_tokens and not is_ok)
@@ -3180,9 +3222,13 @@ def run_qwen3_decode_rolling(
                     break
                 ff_clean.append(fti)
             if ff_clean:
-                m.consume_tokens(ff_clean)
-                ans_ids[d].extend(ff_clean)
-                ff_tokens_count += len(ff_clean)
+                if consume_tokens_non_poisoning(
+                    m, ff_clean, allow_guard_fail_open=True, vocab_size=vsz_sl
+                ):
+                    ans_ids[d].extend(ff_clean)
+                    ff_tokens_count += len(ff_clean)
+                else:
+                    ff_clean = []
             if stopped_by_ff or m.is_stopped():
                 is_ok = bool(m.is_accepting())
                 hm = bool(len(ans_ids[d]) >= eff_max_tokens and not is_ok)

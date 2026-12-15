@@ -47,6 +47,7 @@ from fast_shared.bench import (
 from fast_shared.grammar import (
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     gather_topk_stats_mlx,
     try_sample_topk_row,
 )
@@ -496,7 +497,13 @@ def _rolling_matcher(grammar: Any, limit: int) -> tuple[Any, list[int]]:
     # The default matcher has already consumed the entire forced prefix.
     matcher = grammar.new_matcher(consume_upfront=False)
     if limit > 0:
-        matcher.consume_tokens(upfront[:limit])
+        vsz = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+        consume_tokens_non_poisoning(
+            matcher,
+            upfront[:limit],
+            allow_guard_fail_open=True,
+            vocab_size=int(vsz) if isinstance(vsz, int) and vsz > 0 else None,
+        )
     return matcher, upfront
 
 
@@ -517,7 +524,8 @@ def _consume_forced(matcher: Any, remaining: int, stops: frozenset[int] = frozen
             break
         taken.append(int(token))
     if taken:
-        matcher.consume_tokens(taken)
+        if not consume_tokens_non_poisoning(matcher, taken, allow_guard_fail_open=True):
+            return [], "stop"
     if len(taken) < len(forced):
         return taken, "stop" if forced[len(taken)] in stops else "length"
     if matcher.is_stopped() and getattr(matcher, "is_accepting", lambda: True)():
@@ -841,7 +849,11 @@ class Gemma4RollingSlotBackend:
                 continue
 
             m = st.req.matcher
-            if (not pen or oid not in pen) and m.try_consume_tokens([oid]) == 1:
+            vsz_g = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
+            eff_vsz_g = int(vsz_g) if isinstance(vsz_g, int) and vsz_g > 0 else None
+            if (not pen or oid not in pen) and consume_tokens_non_poisoning(
+                m, [oid], allow_guard_fail_open=False, vocab_size=eff_vsz_g
+            ):
                 out[sid] = self._consume_token(st, oid)
             else:
                 need_logits_rows.append((r, sid, st, am_j, pen))
@@ -883,7 +895,13 @@ class Gemma4RollingSlotBackend:
                         )
                         if picked is not None and picked >= 0:
                             if st.req.grammar is not None and st.req.matcher is not None:
-                                st.req.matcher.consume_token(int(picked))
+                                vsz_p = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
+                                consume_tokens_non_poisoning(
+                                    st.req.matcher,
+                                    [int(picked)],
+                                    allow_guard_fail_open=True,
+                                    vocab_size=int(vsz_p) if isinstance(vsz_p, int) and vsz_p > 0 else None,
+                                )
                             out[sid] = self._consume_token(st, int(picked))
                         else:
                             fallback_sub.append(k_i)
@@ -925,7 +943,13 @@ class Gemma4RollingSlotBackend:
                         top_p=st.req.top_p,
                         rng=st.rng,
                     )
-                    m.consume_token(oid)
+                    vsz_m = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
+                    consume_tokens_non_poisoning(
+                        m,
+                        [oid],
+                        allow_guard_fail_open=True,
+                        vocab_size=int(vsz_m) if isinstance(vsz_m, int) and vsz_m > 0 else None,
+                    )
                     out[sid] = self._consume_token(st, oid)
 
         return out
@@ -2789,7 +2813,13 @@ class GptOssRollingSlotBackend:
                         st.done = True
                         st.finish_reason = "length"
         else:
-            ok = bool(m.consume_token(int(orig_id)))
+            vsz_c = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
+            ok = consume_tokens_non_poisoning(
+                m,
+                [int(orig_id)],
+                allow_guard_fail_open=True,
+                vocab_size=int(vsz_c) if isinstance(vsz_c, int) and vsz_c > 0 else None,
+            )
             if not ok:
                 st.done = True
                 st.finish_reason = "stop"

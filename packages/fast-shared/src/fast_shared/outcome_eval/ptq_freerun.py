@@ -2146,12 +2146,12 @@ def _batched_free_generate_qwen3(
 ) -> tuple[list[Any], int]:
     """True zero-forced-``</think>`` raw unmasked batched generation on ``FastQwen3Engine``.
 
-    Note: ``FastQwen3Engine.generate_batch`` couples ``enable_thinking`` to ``use_two_phase``
-    (thinking-budget injection). Calling ``tokenizer.encode_chat(..., enable_thinking=...)``
-    followed by ``_decode_single(..., thinking_budget=0)`` / ``_decode_wave_batched`` with
-    ``repeat_penalty=False`` and ``abort_on_catastrophic_loop=False`` preserves true
-    unmasked free-running reasoning (zero forced ``</think>``, zero serving loop-breaker
-    penalty, and zero early catastrophic-loop abort).
+    Note: Calls ``tokenizer.encode_chat(..., enable_thinking=...)`` followed directly by
+    ``_decode_single(..., thinking_budget=0)`` / ``_decode_wave_batched`` with
+    ``repeat_penalty`` and ``abort_on_catastrophic_loop`` defaulting to ``False`` (bypassing
+    two-phase thinking-budget injection, rolling decode, serving loop-breaker penalties, and
+    early catastrophic-loop aborts) so free-running reasoning and repetition collapse are
+    measured unmasked.
     """
     import mlx.core as mx  # noqa: PLC0415
 
@@ -2397,42 +2397,58 @@ def _infer_floating_head_input_dtype(model: Any, mx_mod: Any, fallback: Any) -> 
     return fallback
 
 
-def compute_lm_head_fingerprint(
-    model: Any,
-    *,
-    hidden_dim: int | None = None,
-    probe_dtype: Any | None = None,
-    project_fn: Callable[[Any], Any] | None = None,
-) -> dict[str, Any]:
-    """Compute a bounded-RAM SHA-256 fingerprint and quantization spec for ``model``'s full-vocab ``lm_head``.
+def _resolve_probe_dtype_from_name(
+    dtype_name: Any,
+    mx_mod: Any,
+    default: Any,
+    *extra_candidates: Any,
+) -> Any:
+    """Map a serialized fingerprint ``probe_dtype`` string back to an MLX/NumPy dtype, else ``default``."""
+    if dtype_name:
+        want = str(dtype_name)
+        for dt_cand in (
+            getattr(mx_mod, "bfloat16", None),
+            getattr(mx_mod, "float16", None),
+            getattr(mx_mod, "float32", None),
+            np.float16,
+            np.float32,
+            default,
+            *extra_candidates,
+        ):
+            if dt_cand is not None and str(dt_cand) == want:
+                return dt_cand
+    return default
 
-    Uses `<= 16 MiB` streaming row-chunk SHA-256 over raw tensor bytes for standard dense/quantized/tied
-    heads (cross-machine deterministic, catching even 1-bit weight changes), and adds/falls back to a
-    deterministic 4-row ``project_logits(..., full_vocab=True)`` probe digest for opaque callables,
-    LoRA-wrapped heads, custom subclasses, and SSD-backed ``ColdLMHead``.
-    """
-    import mlx.core as mx  # noqa: PLC0415
 
+def _inspect_lm_head_metadata(model: Any) -> dict[str, Any]:
+    """Inspect ``model``'s active full-vocab output head without hashing weights or running probes."""
     cfg = getattr(model, "cfg", None)
     tie_raw = getattr(cfg, "tie_word_embeddings", None)
     tie_flag = bool(tie_raw) if tie_raw is not None else None
-    softcap_raw = None
+
+    softcap_raw: float | None = None
     for cand_sc in (
         getattr(model, "final_logit_softcapping", None),
         getattr(model, "softcap", None),
         getattr(cfg, "final_logit_softcapping", None),
         getattr(cfg, "lm_head_softcap", None),
     ):
-        if cand_sc is not None:
-            softcap_raw = float(cand_sc)
-            break
+        if cand_sc is None:
+            continue
+        if isinstance(cand_sc, (bool, np.bool_)):
+            if not cand_sc:
+                break
+            raise ValueError(f"Unsupported boolean softcap={cand_sc!r}; expected a finite float or None")
+        sc_f = float(cand_sc)
+        if not math.isfinite(sc_f):
+            raise ValueError(f"softcap must be finite, got {cand_sc!r}")
+        softcap_raw = sc_f if sc_f > 0.0 else None
+        break
 
     source, outer, inner = _resolve_model_lm_head_target(model)
-    outer_type = f"{type(outer).__module__}.{type(outer).__qualname__}" if outer is not None else None
-    inner_type = f"{type(inner).__module__}.{type(inner).__qualname__}" if inner is not None else None
+    outer_name = type(outer).__name__ if outer is not None else ""
     inner_name = type(inner).__name__ if inner is not None else ""
     inner_mod = type(inner).__module__ if inner is not None else ""
-    outer_name = type(outer).__name__ if outer is not None else ""
 
     is_lora = any(
         hasattr(obj, attr)
@@ -2458,22 +2474,31 @@ def compute_lm_head_fingerprint(
         if qmode is None:
             qmode = head_spec.get("mode")
 
-    is_cold = inner_name == "ColdLMHead"
+    is_cold = inner_name in ("ColdLMHead", "BitWovenQ8ColdLMHead")
     low_names = f"{outer_name} {inner_name}".lower()
-    is_quantized = bool(
-        inner is not None
-        and (
-            bool(getattr(inner, "is_quantized", False))
-            or scales is not None
-            or bits is not None
-            or is_cold
-            or "quant" in low_names
-            or "xort" in low_names
-            or "l5" in low_names
+    if inner_name == "ColdLMHead":
+        is_quantized = bool(head_spec is not None or getattr(inner, "fp8_block_size", None) is not None)
+    elif inner_name == "BitWovenQ8ColdLMHead":
+        is_quantized = True
+    else:
+        is_quantized = bool(
+            inner is not None
+            and (
+                bool(getattr(inner, "is_quantized", False))
+                or scales is not None
+                or bits is not None
+                or "quant" in low_names
+                or "xort" in low_names
+                or "l5" in low_names
+            )
         )
-    )
-    active_rows = int(getattr(inner, "size")) if (inner_name == "HeadRows" and getattr(inner, "size", None) is not None) else None
+
+    raw_active = getattr(inner, "size", None) if inner_name == "HeadRows" else None
+    active_rows = int(raw_active) if raw_active is not None else None
     has_weight_arr = bool(weight is not None and hasattr(weight, "shape") and not is_cold)
+    if active_rows is not None and has_weight_arr and len(weight.shape) >= 1:
+        active_rows = min(active_rows, int(weight.shape[0]))
+
     is_plain_weight_mod = bool(
         has_weight_arr
         and not is_lora
@@ -2482,6 +2507,138 @@ def compute_lm_head_fingerprint(
             or inner_name in ("HeadRows", "PermutedTiedEmbedding", "SimpleNamespace")
         )
     )
+    is_opaque = bool(inner is None or (not is_plain_weight_mod and not is_cold and not is_lora))
+    return {
+        "cfg": cfg,
+        "tie_flag": tie_flag,
+        "softcap": softcap_raw,
+        "source": source,
+        "outer": outer,
+        "inner": inner,
+        "outer_name": outer_name,
+        "inner_name": inner_name,
+        "outer_type": f"{type(outer).__module__}.{type(outer).__qualname__}" if outer is not None else None,
+        "inner_type": f"{type(inner).__module__}.{type(inner).__qualname__}" if inner is not None else None,
+        "is_lora": is_lora,
+        "is_cold": is_cold,
+        "is_quantized": is_quantized,
+        "is_opaque": is_opaque,
+        "is_plain_weight_mod": is_plain_weight_mod,
+        "has_weight_arr": has_weight_arr,
+        "weight": weight,
+        "scales": scales,
+        "biases": biases,
+        "bias": bias,
+        "old_to_perm": old_to_perm,
+        "bits": bits,
+        "group_size": group_size,
+        "qmode": qmode,
+        "active_rows": active_rows,
+    }
+
+
+def _update_probe_logits_hash(
+    hasher: Any,
+    project_fn: Callable[[Any], Any],
+    *,
+    hidden_dim: int,
+    probe_dtype: Any,
+    mx_mod: Any,
+) -> tuple[int, str]:
+    """Project deterministic 4-row probe vectors and feed canonicalized little-endian f32 logits to ``hasher``."""
+    probe_dtype_str = str(probe_dtype)
+    rng = np.random.default_rng(_LM_HEAD_PROBE_SEED)
+    h_probe_np = rng.standard_normal((_LM_HEAD_PROBE_ROWS, hidden_dim)).astype(np.float32) * np.float32(
+        1.0 / math.sqrt(max(1, hidden_dim))
+    )
+    h_probe_mx = mx_mod.array(h_probe_np, dtype=probe_dtype)
+    z_probe = project_fn(h_probe_mx).astype(mx_mod.float32)
+    mx_mod.eval(z_probe)
+    z_np = np.ascontiguousarray(np.array(z_probe, copy=True), dtype=np.float32)
+    z_np = z_np + np.float32(0.0)  # normalize -0.0 -> +0.0
+    z_np[np.isnan(z_np)] = np.float32("nan")  # canonicalize NaN bit payload
+    probe_vocab_size = int(z_np.shape[-1])
+    hasher.update(f"probe_logits:{tuple(z_np.shape)}:{probe_dtype_str}\n".encode("utf-8"))
+    hasher.update(z_np.astype("<f4", copy=False).tobytes())
+    del h_probe_mx, z_probe, z_np
+    return probe_vocab_size, probe_dtype_str
+
+
+def _validate_kl_ref_args(
+    *,
+    has_ref_hidden: bool,
+    has_ref_logits: bool,
+    has_teacher_model: bool,
+    has_teacher_project_fn: bool,
+    has_ref_fp: bool = False,
+) -> None:
+    """Validate mutually exclusive / paired KL reference arguments upfront."""
+    if has_teacher_model and has_teacher_project_fn:
+        raise ValueError("Pass at most one of teacher_model or teacher_project_fn")
+    if has_ref_logits:
+        if has_ref_hidden:
+            raise ValueError("Pass at most one of ref_logits_np or ref_hidden_np/ref_hidden_npz")
+        if has_teacher_model or has_teacher_project_fn:
+            raise ValueError("ref_logits_np cannot be combined with teacher_model or teacher_project_fn")
+    elif not has_ref_hidden:
+        if has_teacher_model or has_teacher_project_fn:
+            raise ValueError("teacher_model / teacher_project_fn requires ref_hidden_np (or pass ref_logits_np alone)")
+        if has_ref_fp:
+            raise ValueError(
+                "ref_lm_head_fingerprint requires ref_hidden_np/ref_hidden_npz or ref_logits_np "
+                "(cannot be supplied in self-check mode)"
+            )
+
+
+def _check_array_finite_chunked(arr: np.ndarray, *, name: str, chunk_rows: int = 256) -> None:
+    """Check finiteness without allocating a full-size boolean mask for large logit arrays."""
+    if arr.size == 0:
+        return
+    if arr.ndim >= 2 and arr.shape[0] > chunk_rows:
+        step = max(1, int(chunk_rows))
+        for r0 in range(0, int(arr.shape[0]), step):
+            if not np.all(np.isfinite(arr[r0 : min(int(arr.shape[0]), r0 + step)])):
+                raise ValueError(f"{name} must contain only finite values")
+    elif not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} must contain only finite values")
+
+
+def compute_lm_head_fingerprint(
+    model: Any,
+    *,
+    hidden_dim: int | None = None,
+    probe_dtype: Any | None = None,
+    project_fn: Callable[[Any], Any] | None = None,
+) -> dict[str, Any]:
+    """Compute a bounded-RAM SHA-256 fingerprint and quantization spec for ``model``'s full-vocab ``lm_head``.
+
+    Uses `<= 16 MiB` streaming row-chunk SHA-256 over raw tensor bytes for standard dense/quantized/tied
+    heads (cross-machine deterministic, catching even 1-bit weight changes), and adds/falls back to a
+    deterministic 4-row ``project_logits(..., full_vocab=True)`` probe digest for opaque callables,
+    LoRA-wrapped heads, custom subclasses, and SSD-backed ``ColdLMHead`` / ``BitWovenQ8ColdLMHead``.
+    """
+    import mlx.core as mx  # noqa: PLC0415
+
+    meta = _inspect_lm_head_metadata(model)
+    cfg = meta["cfg"]
+    outer = meta["outer"]
+    inner = meta["inner"]
+    outer_name = meta["outer_name"]
+    is_lora = meta["is_lora"]
+    is_cold = meta["is_cold"]
+    is_quantized = meta["is_quantized"]
+    is_opaque = meta["is_opaque"]
+    is_plain_weight_mod = meta["is_plain_weight_mod"]
+    has_weight_arr = meta["has_weight_arr"]
+    weight = meta["weight"]
+    scales = meta["scales"]
+    biases = meta["biases"]
+    bias = meta["bias"]
+    old_to_perm = meta["old_to_perm"]
+    active_rows = meta["active_rows"]
+    bits = meta["bits"]
+    group_size = meta["group_size"]
+    qmode = meta["qmode"]
 
     payload_hasher = hashlib.sha256()
     if has_weight_arr:
@@ -2504,41 +2661,44 @@ def compute_lm_head_fingerprint(
             raise ValueError("hidden_dim is required to fingerprint an opaque or custom lm_head")
         eff_proj = project_fn if project_fn is not None else _project_logits_full_vocab_fn(model)
         eff_probe_dtype = probe_dtype if probe_dtype is not None else _infer_floating_head_input_dtype(model, mx, mx.float32)
-        probe_dtype_str = str(eff_probe_dtype)
-        rng = np.random.default_rng(_LM_HEAD_PROBE_SEED)
-        h_probe_np = rng.standard_normal((_LM_HEAD_PROBE_ROWS, eff_dim)).astype(np.float32) * np.float32(
-            1.0 / math.sqrt(max(1, eff_dim))
+        probe_vocab_size, probe_dtype_str = _update_probe_logits_hash(
+            payload_hasher,
+            eff_proj,
+            hidden_dim=eff_dim,
+            probe_dtype=eff_probe_dtype,
+            mx_mod=mx,
         )
-        h_probe_mx = mx.array(h_probe_np, dtype=eff_probe_dtype)
-        z_probe = eff_proj(h_probe_mx).astype(mx.float32)
-        mx.eval(z_probe)
-        z_np = np.ascontiguousarray(np.array(z_probe, copy=True), dtype=np.float32)
-        z_np = z_np + np.float32(0.0)  # normalize -0.0 -> +0.0
-        probe_vocab_size = int(z_np.shape[-1])
-        payload_hasher.update(f"probe_logits:{tuple(z_np.shape)}:{probe_dtype_str}\n".encode("utf-8"))
-        payload_hasher.update(z_np.tobytes())
-        del h_probe_mx, z_probe, z_np
         digest_kind = "weights_and_probe_sha256" if has_weight_arr else "probe_logits_sha256"
+
+    if has_weight_arr:
+        if active_rows is not None and len(weight.shape) >= 1:
+            weight_shape: list[int] | None = [active_rows, *(int(d) for d in weight.shape[1:])]
+        else:
+            weight_shape = [int(d) for d in weight.shape]
+    else:
+        weight_shape = None
 
     spec: dict[str, Any] = {
         "schema_version": LM_HEAD_FINGERPRINT_SCHEMA_VERSION,
-        "source": source,
-        "outer_type": outer_type,
-        "inner_type": inner_type,
+        "source": meta["source"],
+        "outer_type": meta["outer_type"],
+        "inner_type": meta["inner_type"],
         "is_quantized": is_quantized,
         "is_lora_wrapped": is_lora,
+        "is_cold": is_cold,
+        "is_opaque": is_opaque,
         "bits": int(bits) if bits is not None else None,
         "group_size": int(group_size) if group_size is not None else None,
         "mode": str(qmode) if qmode is not None else None,
-        "weight_shape": [int(d) for d in weight.shape] if has_weight_arr else None,
+        "weight_shape": weight_shape,
         "weight_dtype": str(getattr(weight, "dtype", "")) if has_weight_arr else None,
         "scales_dtype": str(getattr(scales, "dtype", "")) if scales is not None else None,
         "has_bias": bias is not None,
         "has_biases": biases is not None,
         "active_rows": active_rows,
         "cold_size": int(getattr(inner, "size")) if (is_cold and getattr(inner, "size", None) is not None) else None,
-        "tie_word_embeddings": tie_flag,
-        "softcap": softcap_raw,
+        "tie_word_embeddings": meta["tie_flag"],
+        "softcap": meta["softcap"],
         "vocab_remap_truncated": bool(
             getattr(model, "vocab_remap", None) is not None and not getattr(model, "has_full_vocab_fallback", False)
         ),
@@ -2547,13 +2707,27 @@ def compute_lm_head_fingerprint(
         "probe_vocab_size": probe_vocab_size,
         "payload_sha256": payload_hasher.hexdigest(),
     }
-    canonical = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if outer_name == "MppQuantizedLinear":
+        mpp_state = getattr(outer, "_mpp_state", None)
+        spec["mpp_enabled"] = (
+            bool(mpp_state.enabled)
+            if (mpp_state is not None and getattr(mpp_state, "enabled", None) is not None)
+            else None
+        )
+        spec["mpp_allow_w8a8"] = (
+            bool(mpp_state.allow_w8a8)
+            if (mpp_state is not None and getattr(mpp_state, "allow_w8a8", None) is not None)
+            else None
+        )
+    canonical = json.dumps(spec, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
     return {
         "schema_version": LM_HEAD_FINGERPRINT_SCHEMA_VERSION,
         "sha256": digest,
         "is_quantized": is_quantized,
         "is_lora_wrapped": is_lora,
+        "is_cold": is_cold,
+        "is_opaque": is_opaque,
         "spec": spec,
     }
 
@@ -2705,7 +2879,10 @@ def eval_cal_score_kl_mlx(
       - Passing ``ref_hidden_np`` with ``ref_lm_head_fingerprint`` (and no separate teacher
         projector) fails closed with ``ValueError`` whenever the candidate ``lm_head`` differs.
       - Passing unfingerprinted legacy ``ref_hidden_np`` fails closed whenever the candidate
-        ``lm_head`` is quantized or LoRA-wrapped (or when ``require_lm_head_fingerprint=True``).
+        ``lm_head`` is quantized, LoRA-wrapped, cold, or opaque (or when
+        ``require_lm_head_fingerprint=True``).
+      - Passing a standalone ``teacher_project_fn`` without a matching ``probe_logits_sha256``
+        reference fingerprint records ``parity_verified=False`` (caller-attested).
     """
     import mlx.core as mx  # noqa: PLC0415
 
@@ -2713,42 +2890,31 @@ def eval_cal_score_kl_mlx(
         raise ValueError(f"Unsupported capture_mode={capture_mode!r}")
     if int(capture_topk) < 1:
         raise ValueError(f"capture_topk must be >= 1, got {capture_topk!r}")
-    if teacher_model is not None and teacher_project_fn is not None:
-        raise ValueError("Pass at most one of teacher_model or teacher_project_fn")
-    if ref_hidden_np is None and ref_logits_np is None and (teacher_model is not None or teacher_project_fn is not None):
-        raise ValueError("teacher_model / teacher_project_fn requires ref_hidden_np (or pass ref_logits_np)")
+    _validate_kl_ref_args(
+        has_ref_hidden=(ref_hidden_np is not None),
+        has_ref_logits=(ref_logits_np is not None),
+        has_teacher_model=(teacher_model is not None),
+        has_teacher_project_fn=(teacher_project_fn is not None),
+        has_ref_fp=(ref_lm_head_fingerprint is not None),
+    )
 
     ref_fp = (
         _parse_lm_head_fingerprint(ref_lm_head_fingerprint, source="ref_lm_head_fingerprint")
         if ref_lm_head_fingerprint is not None
         else None
     )
-
-    n_seq, seq_len = int(token_ids_np.shape[0]), int(token_ids_np.shape[1])
-    h_cand = _forward_hidden_chunked_mlx(model, token_ids_np, microbatch=microbatch)
-    h_cand_flat = h_cand.reshape(-1, int(h_cand.shape[-1]))
-    mx.eval(h_cand_flat)
-    n_tok = int(h_cand_flat.shape[0])
-    hidden_dim = int(h_cand_flat.shape[-1])
-
-    cand_project_fn = _project_logits_full_vocab_fn(model)
-    cand_fp = compute_lm_head_fingerprint(
-        model,
-        hidden_dim=hidden_dim,
-        probe_dtype=h_cand_flat.dtype,
-        project_fn=cand_project_fn,
+    ref_probe_dtype_name = (
+        ref_fp["spec"].get("probe_dtype")
+        if (ref_fp is not None and isinstance(ref_fp.get("spec"), Mapping))
+        else None
     )
 
-    ref_h_flat_mx: Any | None = None
-    ref_logits_2d: np.ndarray | None = None
-    ref_project_fn: Callable[[Any], Any] | None = cand_project_fn
-    eff_teacher_fp: dict[str, Any] | None = None
-    parity_mode = "self_check"
-    parity_verified = True
-    lm_head_match: bool | None = True
-    parity_warning: str | None = None
-    teacher_projector_source = "candidate"
+    n_seq, seq_len = int(token_ids_np.shape[0]), int(token_ids_np.shape[1])
+    n_tok_expected = n_seq * seq_len
 
+    # Pre-validate ref_logits_np / ref_hidden_np shapes & finiteness BEFORE running model forward passes.
+    ref_logits_2d: np.ndarray | None = None
+    ref_arr: np.ndarray | None = None
     if ref_logits_np is not None:
         rl_arr = np.asarray(ref_logits_np)
         if rl_arr.ndim == 3:
@@ -2758,28 +2924,18 @@ def eval_cal_score_kl_mlx(
                 )
             rl_arr = rl_arr.reshape(-1, int(rl_arr.shape[-1]))
         elif rl_arr.ndim == 2:
-            if int(rl_arr.shape[0]) != n_tok:
-                raise ValueError(f"ref_logits_np token count {rl_arr.shape[0]} != cal_score token count {n_tok}")
+            if int(rl_arr.shape[0]) != n_tok_expected:
+                raise ValueError(
+                    f"ref_logits_np token count {rl_arr.shape[0]} != cal_score token count {n_tok_expected}"
+                )
         else:
             raise ValueError(f"ref_logits_np must be 2D [N_tok, V] or 3D [N_seq, S, V], got shape {rl_arr.shape}")
         if int(rl_arr.shape[-1]) <= 0:
             raise ValueError(f"ref_logits_np vocab dimension must be > 0, got shape {rl_arr.shape}")
+        _check_array_finite_chunked(rl_arr, name="ref_logits_np")
         ref_logits_2d = rl_arr
-        ref_project_fn = None
-        self_check = False
-        eff_teacher_fp = ref_fp
-        parity_mode = "cached_ref_logits"
-        parity_verified = True
-        lm_head_match = (cand_fp["sha256"] == ref_fp["sha256"]) if ref_fp is not None else None
-        teacher_projector_source = "cached_ref_logits"
-    elif ref_hidden_np is None:
-        ref_h_flat_mx = h_cand_flat
-        self_check = True
-        eff_teacher_fp = cand_fp
-    else:
+    elif ref_hidden_np is not None:
         ref_arr = np.asarray(ref_hidden_np)
-        if not np.all(np.isfinite(ref_arr)):
-            raise ValueError("ref_hidden_np must contain only finite values")
         if ref_arr.ndim == 3:
             if int(ref_arr.shape[0]) != n_seq or int(ref_arr.shape[1]) != seq_len:
                 raise ValueError(
@@ -2788,26 +2944,104 @@ def eval_cal_score_kl_mlx(
             ref_arr = ref_arr.reshape(-1, int(ref_arr.shape[-1]))
         elif ref_arr.ndim != 2:
             raise ValueError(f"ref_hidden_np must be 2D or 3D, got shape {ref_arr.shape}")
-        if int(ref_arr.shape[0]) != n_tok:
-            raise ValueError(f"ref_hidden token count {ref_arr.shape[0]} != cal_score token count {n_tok}")
+        if int(ref_arr.shape[0]) != n_tok_expected:
+            raise ValueError(
+                f"ref_hidden token count {ref_arr.shape[0]} != cal_score token count {n_tok_expected}"
+            )
+        if int(ref_arr.shape[-1]) <= 0:
+            raise ValueError(f"ref_hidden hidden_dim must be > 0, got shape {ref_arr.shape}")
+        _check_array_finite_chunked(ref_arr, name="ref_hidden_np")
+
+    # Fail closed on mismatched/unverifiable candidate heads BEFORE spending a forward pass (reuse cand_fp below).
+    cand_meta = _inspect_lm_head_metadata(model)
+    cand_fp: dict[str, Any] | None = None
+    if ref_arr is not None and teacher_model is None and teacher_project_fn is None:
+        if cand_meta["is_plain_weight_mod"]:
+            cand_fp = compute_lm_head_fingerprint(model)
+            if ref_fp is not None and cand_fp["sha256"] != ref_fp["sha256"]:
+                raise ValueError(
+                    "Refusing to project teacher ref_hidden through mismatched candidate lm_head "
+                    "(would silently mask lm_head quantization/weight KL error). "
+                    f"Teacher ({_format_lm_head_fp_brief(ref_fp)}) != "
+                    f"Candidate ({_format_lm_head_fp_brief(cand_fp)}). "
+                    "Pass teacher_model, teacher_project_fn, or ref_logits_np to evaluate against the teacher head."
+                )
+            if ref_fp is None:
+                if cand_fp["is_quantized"] or cand_fp["is_lora_wrapped"]:
+                    raise ValueError(
+                        "Refusing to project unfingerprinted teacher ref_hidden through a quantized, "
+                        "LoRA-wrapped, cold, or opaque candidate lm_head "
+                        "(would silently erase lm_head quantization/adapter KL error). "
+                        f"Candidate ({_format_lm_head_fp_brief(cand_fp)}). "
+                        "Pass teacher_model, teacher_project_fn, ref_logits_np, or re-capture ref_hidden_npz with "
+                        f"{_LM_HEAD_FP_NPZ_KEY} (if the teacher shares the identical head)."
+                    )
+                if require_lm_head_fingerprint:
+                    raise ValueError(
+                        f"ref_hidden_np is missing teacher {_LM_HEAD_FP_NPZ_KEY} "
+                        "(require_lm_head_fingerprint=True). Re-capture ref_hidden_npz or pass "
+                        "ref_lm_head_fingerprint / teacher_model / teacher_project_fn / ref_logits_np."
+                    )
+        elif ref_fp is None:
+            raise ValueError(
+                "Refusing to project unfingerprinted teacher ref_hidden through a quantized, "
+                "LoRA-wrapped, cold, or opaque candidate lm_head "
+                "(would silently erase lm_head quantization/adapter KL error). "
+                f"Candidate (source={cand_meta['source']}, "
+                f"type={cand_meta['outer_type'] or cand_meta['inner_type']}, "
+                f"quantized={cand_meta['is_quantized']}, lora={cand_meta['is_lora']}, "
+                f"cold={cand_meta['is_cold']}, opaque={cand_meta['is_opaque']}). "
+                "Pass teacher_model, teacher_project_fn, ref_logits_np, or re-capture ref_hidden_npz with "
+                f"{_LM_HEAD_FP_NPZ_KEY} (if the teacher shares the identical head)."
+            )
+
+    h_cand = _forward_hidden_chunked_mlx(model, token_ids_np, microbatch=microbatch)
+    h_cand_flat = h_cand.reshape(-1, int(h_cand.shape[-1]))
+    mx.eval(h_cand_flat)
+    n_tok = int(h_cand_flat.shape[0])
+    hidden_dim = int(h_cand_flat.shape[-1])
+
+    cand_project_fn = _project_logits_full_vocab_fn(model)
+    cand_probe_dtype = _resolve_probe_dtype_from_name(ref_probe_dtype_name, mx, h_cand_flat.dtype)
+    if cand_fp is None:
+        cand_fp = compute_lm_head_fingerprint(
+            model,
+            hidden_dim=hidden_dim,
+            probe_dtype=cand_probe_dtype,
+            project_fn=cand_project_fn,
+        )
+
+    ref_h_flat_mx: Any | None = None
+    ref_project_fn: Callable[[Any], Any] | None = cand_project_fn
+    eff_teacher_fp: dict[str, Any] | None = None
+    parity_mode = "self_check"
+    parity_verified = True
+    lm_head_match: bool | None = True
+    parity_warning: str | None = None
+    teacher_projector_source = "candidate"
+
+    if ref_logits_2d is not None:
+        ref_project_fn = None
+        self_check = False
+        eff_teacher_fp = ref_fp
+        parity_mode = "cached_ref_logits"
+        parity_verified = True
+        lm_head_match = (cand_fp["sha256"] == ref_fp["sha256"]) if ref_fp is not None else None
+        teacher_projector_source = "cached_ref_logits"
+    elif ref_arr is None:
+        ref_h_flat_mx = h_cand_flat
+        self_check = True
+        eff_teacher_fp = cand_fp
+    else:
         if int(ref_arr.shape[-1]) != hidden_dim:
             raise ValueError(f"ref_hidden hidden_dim {ref_arr.shape[-1]} != candidate hidden_dim {hidden_dim}")
 
         if teacher_model is not None:
             t_proj = _project_logits_full_vocab_fn(teacher_model)
-            t_probe_dtype = _infer_floating_head_input_dtype(teacher_model, mx, h_cand_flat.dtype)
-            if ref_fp is not None and isinstance(ref_fp.get("spec"), Mapping):
-                want_dt = ref_fp["spec"].get("probe_dtype")
-                if want_dt:
-                    for dt_cand in (
-                        getattr(mx, "bfloat16", None),
-                        getattr(mx, "float16", None),
-                        getattr(mx, "float32", None),
-                        h_cand_flat.dtype,
-                    ):
-                        if dt_cand is not None and str(dt_cand) == str(want_dt):
-                            t_probe_dtype = dt_cand
-                            break
+            # Align probe dtype with ref_fp (when present) or cand_probe_dtype so identical non-plain heads match.
+            t_probe_dtype = _resolve_probe_dtype_from_name(
+                ref_probe_dtype_name, mx, cand_probe_dtype, h_cand_flat.dtype
+            )
             t_fp = compute_lm_head_fingerprint(
                 teacher_model,
                 hidden_dim=hidden_dim,
@@ -2836,9 +3070,33 @@ def eval_cal_score_kl_mlx(
             ref_project_fn = teacher_project_fn
             eff_teacher_fp = ref_fp
             parity_mode = "teacher_head_projection"
-            parity_verified = True
             lm_head_match = (cand_fp["sha256"] == ref_fp["sha256"]) if ref_fp is not None else None
             teacher_projector_source = "teacher_project_fn"
+            ref_spec = ref_fp.get("spec") if (ref_fp is not None and isinstance(ref_fp.get("spec"), Mapping)) else {}
+            if ref_spec.get("digest_kind") == "probe_logits_sha256" and ref_spec.get("payload_sha256"):
+                fn_probe_dtype = _resolve_probe_dtype_from_name(
+                    ref_probe_dtype_name, mx, cand_probe_dtype, h_cand_flat.dtype
+                )
+                fn_hasher = hashlib.sha256()
+                _update_probe_logits_hash(
+                    fn_hasher,
+                    teacher_project_fn,
+                    hidden_dim=hidden_dim,
+                    probe_dtype=fn_probe_dtype,
+                    mx_mod=mx,
+                )
+                if fn_hasher.hexdigest() != str(ref_spec["payload_sha256"]):
+                    raise ValueError(
+                        "teacher_project_fn probe-logits digest does not match ref_lm_head_fingerprint "
+                        f"(expected {_format_lm_head_fp_brief(ref_fp)})."
+                    )
+                parity_verified = True
+            else:
+                parity_verified = False
+                parity_warning = (
+                    "Using caller-attested teacher_project_fn; callable weights could not be verified against "
+                    "a probe_logits_sha256 ref_lm_head_fingerprint."
+                )
         elif ref_fp is not None:
             eff_teacher_fp = ref_fp
             if cand_fp["sha256"] != ref_fp["sha256"]:
@@ -2855,10 +3113,16 @@ def eval_cal_score_kl_mlx(
             lm_head_match = True
             teacher_projector_source = "candidate_shared_verified"
         else:
-            if cand_fp["is_quantized"] or cand_fp["is_lora_wrapped"]:
+            if (
+                cand_fp["is_quantized"]
+                or cand_fp["is_lora_wrapped"]
+                or cand_fp.get("is_cold")
+                or cand_fp.get("is_opaque")
+            ):
                 raise ValueError(
-                    "Refusing to project unfingerprinted teacher ref_hidden through a quantized or LoRA-wrapped "
-                    "candidate lm_head (would silently erase lm_head quantization/adapter KL error). "
+                    "Refusing to project unfingerprinted teacher ref_hidden through a quantized, "
+                    "LoRA-wrapped, cold, or opaque candidate lm_head "
+                    "(would silently erase lm_head quantization/adapter KL error). "
                     f"Candidate ({_format_lm_head_fp_brief(cand_fp)}). "
                     "Pass teacher_model, teacher_project_fn, ref_logits_np, or re-capture ref_hidden_npz with "
                     f"{_LM_HEAD_FP_NPZ_KEY} (if the teacher shares the identical head)."
@@ -2885,19 +3149,6 @@ def eval_cal_score_kl_mlx(
         ref_h_flat_mx = mx.array(ref_arr, dtype=ref_h_dtype)
         mx.eval(ref_h_flat_mx)
         self_check = False
-
-    if capture_ref_hidden_out is not None:
-        out_ref = Path(capture_ref_hidden_out)
-        out_ref.parent.mkdir(parents=True, exist_ok=True)
-        # Persist in float32 (never float16) to preserve full BF16 exponent range without overflow/double-rounding.
-        h_save = np.array(h_cand.astype(mx.float32), copy=True)
-        fp_json = json.dumps(cand_fp, sort_keys=True, separators=(",", ":"))
-        np.savez_compressed(
-            out_ref,
-            ref_hidden_f32=h_save,
-            cal_score_ids=np.asarray(token_ids_np, dtype=np.int32),
-            **{_LM_HEAD_FP_NPZ_KEY: np.asarray(fp_json, dtype=np.str_)},
-        )
 
     kl_parts: list[np.ndarray] = []
     ear_parts: list[np.ndarray] = []
@@ -2961,6 +3212,20 @@ def eval_cal_score_kl_mlx(
                 full_ref_parts.append(r_np.astype(np.float16))
                 full_cand_parts.append(c_np.astype(np.float16))
         del r_np, c_np
+
+    # Write ref_hidden only after all chunks & vocab-dim/finiteness checks succeed (no orphan NPZ on failure).
+    if capture_ref_hidden_out is not None:
+        out_ref = Path(capture_ref_hidden_out)
+        out_ref.parent.mkdir(parents=True, exist_ok=True)
+        # Persist in float32 (never float16) to preserve full BF16 exponent range without overflow/double-rounding.
+        h_save = np.array(h_cand.astype(mx.float32), copy=True)
+        fp_json = json.dumps(cand_fp, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        np.savez_compressed(
+            out_ref,
+            ref_hidden_f32=h_save,
+            cal_score_ids=np.asarray(token_ids_np, dtype=np.int32),
+            **{_LM_HEAD_FP_NPZ_KEY: np.asarray(fp_json, dtype=np.str_)},
+        )
 
     del h_cand, h_cand_flat, ref_h_flat_mx
     mx.clear_cache()
@@ -3091,6 +3356,16 @@ def run_ptq_freerun_qwen3_eval(
         raise ValueError(f"Unsupported capture_mode={capture_mode!r}")
     if int(capture_topk) < 1:
         raise ValueError(f"capture_topk must be >= 1, got {capture_topk!r}")
+    if run_kl:
+        _validate_kl_ref_args(
+            has_ref_hidden=(ref_hidden_npz is not None),
+            has_ref_logits=(ref_logits_np is not None),
+            has_teacher_model=(teacher_model is not None),
+            has_teacher_project_fn=(teacher_project_fn is not None),
+            has_ref_fp=(ref_lm_head_fingerprint is not None),
+        )
+        if ref_lm_head_fingerprint is not None:
+            _parse_lm_head_fingerprint(ref_lm_head_fingerprint, source="ref_lm_head_fingerprint")
 
     import mlx.core as mx  # noqa: PLC0415
     from fast_qwen3.engine import FastQwen3Engine  # noqa: PLC0415
@@ -3230,11 +3505,16 @@ def run_ptq_freerun_qwen3_eval(
             local_files_only=local_files_only,
         )
 
-        eff_ref_fp = (
-            ref_lm_head_fingerprint
-            if ref_lm_head_fingerprint is not None
-            else cal_meta.get("ref_lm_head_fingerprint")
-        )
+        npz_ref_fp = cal_meta.get("ref_lm_head_fingerprint")
+        if ref_lm_head_fingerprint is not None and npz_ref_fp is not None:
+            exp_fp = _parse_lm_head_fingerprint(ref_lm_head_fingerprint, source="ref_lm_head_fingerprint")
+            if exp_fp["sha256"] != npz_ref_fp["sha256"]:
+                raise ValueError(
+                    "Explicit ref_lm_head_fingerprint does not match lm_head_fingerprint_json embedded in "
+                    f"{ref_hidden_npz} (explicit: {_format_lm_head_fp_brief(exp_fp)}; "
+                    f"npz: {_format_lm_head_fp_brief(npz_ref_fp)})."
+                )
+        eff_ref_fp = ref_lm_head_fingerprint if ref_lm_head_fingerprint is not None else npz_ref_fp
         cal_metrics = eval_cal_score_kl_mlx(
             model,
             cal_ids,

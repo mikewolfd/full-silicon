@@ -26,6 +26,7 @@ from fast_shared.grammar import (
     MatcherRoundTx as _MatcherRoundTx,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     detect_catastrophic_token_loop,
     gather_topk_stats_mlx,
     _effective_rollback_cap,
@@ -63,7 +64,11 @@ from fast_shared.suffix_drafter import (
     SessionSuffixTree,
 )
 
-from .gdn_kernels import dequantize_gdn_state_ef4, quantize_gdn_state_ef4
+from .gdn_kernels import (
+    dequantize_gdn_state_ef4,
+    normalize_gdn_state_mode,
+    quantize_gdn_state_ef4,
+)
 from .model import (
     DeltaSlotCache,
     FastQwen3Model,
@@ -332,6 +337,20 @@ _DEFAULT_PREFILL_CHUNK_TIGHT_UMA_BYTES: int = 4 << 30
 _DEFER_SEAL_CLEAR_CACHE_MIN_BYTES: int = 256 << 20
 
 
+def _validate_engine_gdn_state_mode(mode: str | None) -> str:
+    """Validate engine-level `gdn_state_mode` (`'auto'` or a canonical `normalize_gdn_state_mode` mode)."""
+    if mode is None:
+        return "auto"
+    if isinstance(mode, (bool, np.bool_)):
+        raise ValueError(
+            f"Unsupported gdn_state_mode={mode!r}; expected 'auto', 'fp32', 'bf16', 'int8_blk32', or 'int8_ef4'"
+        )
+    raw = str(mode).strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    return normalize_gdn_state_mode(raw)
+
+
 def _resolve_qwen3_thinking_budget(
     *,
     max_tokens: int,
@@ -340,13 +359,18 @@ def _resolve_qwen3_thinking_budget(
     default_thinking_budget: int = 0,
     allow_short_thinking_budget: bool = False,
     auto_answer_reserve: bool = True,
+    allow_unbudgeted_single_pass: bool = False,
 ) -> tuple[int, bool]:
     """Resolve `(thinking_budget, bound_answer_to_total)` honoring Qwen3's 384-tok valley guard.
 
     When `enable_thinking=True`, no explicit `thinking_budget_tokens` (or positive engine default)
     is given, `auto_answer_reserve=True`, and `max_tokens >= 512`, reserves
     `min(128, max_tokens // 4)` tail tokens so thinking closes cleanly before `max_tokens`
-    exhaustion (`thinking_budget >= 384`). Otherwise preserves exact legacy semantics.
+    exhaustion (`thinking_budget >= 384`).
+    When `allow_unbudgeted_single_pass=True` (free-text batched `B>1` with `auto_answer_reserve=False`,
+    or explicit free-text `thinking_budget_tokens=0`), resolves `(0, False)` so callers get natural
+    single-pass `<think>...</think>` generation without forced two-phase serialization, while
+    preserving `ValueError` on `1 <= thinking_budget_tokens < 384` (unless `allow_short_thinking_budget=True`).
     """
     explicit_budget = thinking_budget_tokens is not None or int(default_thinking_budget) > 0
     if (
@@ -364,9 +388,29 @@ def _resolve_qwen3_thinking_budget(
         )
         return eff_think_budget, True
 
-    raw_budget = int(default_thinking_budget) if thinking_budget_tokens is None else int(thinking_budget_tokens)
+    if thinking_budget_tokens is not None:
+        raw_explicit = int(thinking_budget_tokens)
+        if raw_explicit <= 0:
+            if allow_unbudgeted_single_pass:
+                return 0, False
+            eff_budget = validate_thinking_budget(
+                None if enable_thinking else 0,
+                enable_thinking=enable_thinking,
+                allow_short_thinking_budget=allow_short_thinking_budget,
+            )
+            return eff_budget, False
+        eff_budget = validate_thinking_budget(
+            raw_explicit,
+            enable_thinking=enable_thinking,
+            allow_short_thinking_budget=allow_short_thinking_budget,
+        )
+        return eff_budget, False
+
+    raw_default = int(default_thinking_budget)
+    if raw_default <= 0 and enable_thinking and (not auto_answer_reserve) and allow_unbudgeted_single_pass:
+        return 0, False
     eff_budget = validate_thinking_budget(
-        raw_budget if raw_budget > 0 else (None if enable_thinking else 0),
+        raw_default if raw_default > 0 else (None if enable_thinking else 0),
         enable_thinking=enable_thinking,
         allow_short_thinking_budget=allow_short_thinking_budget,
     )
@@ -477,6 +521,7 @@ class FastQwen3Engine:
         session_drafter_max_bytes: int = _MAX_SESSION_DRAFTER_BYTES,
         max_drafter_sessions: int = 8,
         kv_i8: bool | str = "auto",
+        gdn_state_mode: str = "auto",
         kv_sketch_k: int | None = None,
         kv_sketch_min_len: int = 16384,
         kv_sketch_n_sinks: int = 16,
@@ -515,6 +560,7 @@ class FastQwen3Engine:
         self.default_thinking_budget = int(default_thinking_budget)
         self.max_prefix_cache_entries = max(0, int(max_prefix_cache_entries))
         self.kv_i8_mode = kv_i8
+        self.gdn_state_mode: str = _validate_engine_gdn_state_mode(gdn_state_mode)
         self.kv_sketch_k: int | None = None if kv_sketch_k is None else int(kv_sketch_k)
         self.kv_sketch_min_len: int = int(kv_sketch_min_len)
         self.kv_sketch_n_sinks: int = int(kv_sketch_n_sinks)
@@ -681,8 +727,18 @@ class FastQwen3Engine:
         if warmup:
             self._run_warmup()
 
+    def _effective_gdn_state_mode(self) -> str:
+        return str(getattr(self, "gdn_state_mode", "auto") or "auto")
+
+    def _make_model_cache(self, **kwargs: Any) -> Any:
+        mode = self._effective_gdn_state_mode()
+        make_fn = self.model.make_cache
+        if mode != "auto" or _fn_accepts_kwarg(make_fn, "gdn_state_mode"):
+            kwargs.setdefault("gdn_state_mode", mode)
+        return make_fn(**kwargs)
+
     def _run_warmup(self) -> None:
-        cache = self.model.make_cache(kv_step=32)
+        cache = self._make_model_cache(kv_step=32)
         dummy = mx.array([[1, 2]], dtype=mx.int32)
         logits = self.model(dummy, cache)
         mx.eval(logits)
@@ -1013,7 +1069,7 @@ class FastQwen3Engine:
         ct = ptree.chunk_tokens if ptree is not None else 0
         sketch_kw = self._kv_sketch_kwargs(1)
         if ptree is None or ct <= 0 or limit < ct:
-            return self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw), 0
+            return self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw), 0
 
         ids_list = [int(t) for t in token_ids]
         ds = ptree.disk_store
@@ -1025,7 +1081,7 @@ class FastQwen3Engine:
         n_full_chunks = limit // ct
         if not match.is_empty and match.snapshot is not None:
             ptree.record(match, restored=True)
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw)
+            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw)
             gdn_idx = 0
             kv_idx = 0
             for entry in cache:
@@ -1063,7 +1119,7 @@ class FastQwen3Engine:
             depth = len(match.keys)
             should_write = bool(ptree.should_write_snapshots()) and n_full_chunks > depth
         else:
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw)
+            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw)
             start_pos = 0
             parent_key = None
             depth = 0
@@ -1931,7 +1987,12 @@ class FastQwen3Engine:
             if sketch_kw:
                 sketch_kw["kv_sketch_profile"] = self.model._kv_sketch_rope_profile()
             cache = restore_hybrid_cache(
-                prefix_snap, batch_size=1, kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw
+                prefix_snap,
+                batch_size=1,
+                kv_step=kv_alloc,
+                kv_i8=use_kvi8,
+                gdn_state_mode=self._effective_gdn_state_mode(),
+                **sketch_kw,
             )
             run_ids = list(suffix_ids) + ext
             hidden = self._prefill_tail_chunked(cache, run_ids)
@@ -1983,8 +2044,12 @@ class FastQwen3Engine:
         suffix_excluded_ids: AbstractSet[int] | None = None,
         mtp_exact_catchup: bool = False,
         ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
     ) -> Iterator[tuple[list[int], GenerationItem | None]]:
         """Stream verified token batches and final `GenerationItem` for `B == 1` decode (+ Suffix->MTP cascade)."""
+        eff_repeat_penalty = bool(repeat_penalty)
+        eff_abort_loop = bool(abort_on_catastrophic_loop)
         eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
         if eff_max_tokens < 0:
             raise ValueError(f"max_tokens must be >= 0, got {max_tokens}")
@@ -2076,7 +2141,7 @@ class FastQwen3Engine:
             est_mm_ctx = len(prompt_ids) + len(folded_ff) + eff_max_tokens + 64
             kv_alloc = max(256, min(512, est_mm_ctx))
             use_kvi8 = self._resolve_kv_i8(1, est_mm_ctx)
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **self._kv_sketch_kwargs(1))
+            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **self._kv_sketch_kwargs(1))
             h_mm = self.model.forward_hidden(
                 None,
                 cache,
@@ -2130,7 +2195,7 @@ class FastQwen3Engine:
                     temperature=temperature,
                     top_p=top_p,
                     rng=rng,
-                    repeat_penalty=True,
+                    repeat_penalty=eff_repeat_penalty,
                     collect_telemetry=False,
                 )
                 if tid in self.tokenizer.stop_token_ids:
@@ -2309,7 +2374,7 @@ class FastQwen3Engine:
             mtp_breaker=mtp_breaker,
         )
         history_ids = list(prompt_ids) + list(answer_ids)
-        _decode_tokens = self._loop_decode_fn()
+        _decode_tokens = self._loop_decode_fn() if (eff_repeat_penalty or eff_abort_loop) else None
         eff_ignore_eos = bool(ignore_eos and gram is None and schema_obj is None)
         eff_stop_ids: frozenset[int] = frozenset() if eff_ignore_eos else self.tokenizer.stop_token_ids
         suffix_stop_ids: frozenset[int] = eff_stop_ids | eff_excluded_suffix_ids
@@ -2359,7 +2424,7 @@ class FastQwen3Engine:
                         temperature=temperature,
                         top_p=top_p,
                         rng=rng,
-                        repeat_penalty=True,
+                        repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
                     )
                     if first_masked:
@@ -2376,7 +2441,7 @@ class FastQwen3Engine:
                         rngs=[rng],
                         temperature=temperature,
                         top_p=top_p,
-                        repeat_penalty=True,
+                        repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
                     )
                     single_mask_fallbacks += fb0
@@ -2389,8 +2454,13 @@ class FastQwen3Engine:
                     history_ids.append(first_tok)
                     step0_emitted.append(first_tok)
                     if matcher is not None:
-                        matcher.consume_token(first_tok)
-                        if not matcher.is_stopped():
+                        vsz_s0 = int(getattr(getattr(gram, "ltok", None), "vocab_size", 0) or 0) or None
+                        if not consume_tokens_non_poisoning(
+                            matcher, [first_tok], allow_guard_fail_open=True, vocab_size=vsz_s0
+                        ):
+                            pending_tokens = []
+                            stopped_final = True
+                        elif not matcher.is_stopped():
                             ff_more = [
                                 int(t)
                                 for t in matcher.compute_ff_tokens()
@@ -2399,11 +2469,14 @@ class FastQwen3Engine:
                             if ff_more:
                                 rem = answer_max_tokens - len(answer_ids)
                                 used_ff = ff_more[:rem]
-                                if used_ff:
-                                    matcher.consume_tokens(used_ff)
+                                if used_ff and consume_tokens_non_poisoning(
+                                    matcher, used_ff, allow_guard_fail_open=True, vocab_size=vsz_s0
+                                ):
                                     answer_ids.extend(used_ff)
                                     history_ids.extend(used_ff)
                                     step0_emitted.extend(used_ff)
+                                elif used_ff:
+                                    used_ff = []
                                 if matcher.is_stopped() or len(answer_ids) >= answer_max_tokens:
                                     pending_tokens = []
                                     stopped_final = True
@@ -2490,7 +2563,8 @@ class FastQwen3Engine:
                     pending_tokens = []
                     break
                 if (
-                    (not eff_ignore_eos)
+                    eff_abort_loop
+                    and (not eff_ignore_eos)
                     and len(answer_ids) >= 24
                     and detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_tokens) is not None
                 ):
@@ -2525,7 +2599,7 @@ class FastQwen3Engine:
                             stop_token_ids=self.tokenizer.stop_token_ids,
                             decode_fn=_decode_tokens,
                         )
-                        if use_native_mtp
+                        if (eff_repeat_penalty and use_native_mtp)
                         else {}
                     )
 
@@ -2643,13 +2717,17 @@ class FastQwen3Engine:
                                         dl_np = np.asarray(dl[0, 0].astype(mx.float32))
                                         if dl_np.shape[-1] > n_vocab_eff:
                                             dl_np = dl_np[:n_vocab_eff]
-                                        d_pen = compute_loop_breaker_penalties(
-                                            answer_ids + drafts,
-                                            window=96,
-                                            min_prior_hits=4,
-                                            base_penalty=8.0,
-                                            stop_token_ids=eff_stop_ids,
-                                            decode_fn=_decode_tokens,
+                                        d_pen = (
+                                            compute_loop_breaker_penalties(
+                                                answer_ids + drafts,
+                                                window=96,
+                                                min_prior_hits=4,
+                                                base_penalty=8.0,
+                                                stop_token_ids=eff_stop_ids,
+                                                decode_fn=_decode_tokens,
+                                            )
+                                            if eff_repeat_penalty
+                                            else {}
                                         )
                                         if d_pen:
                                             dl_np, d_idx = apply_loop_breaker_penalties_1d(dl_np, d_pen, old_to_new)
@@ -2715,7 +2793,7 @@ class FastQwen3Engine:
                                     if 0 <= top1_idx < n_vocab_eff:
                                         cand_tid = int(self._new_to_old[top1_idx])
                                         is_pen = False
-                                        if cand_tid not in eff_stop_ids:
+                                        if eff_repeat_penalty and cand_tid not in eff_stop_ids:
                                             min_hits = 5 if spec_matcher is not None else 4
                                             pen = compute_loop_breaker_penalties(
                                                 hist_slice,
@@ -2740,7 +2818,7 @@ class FastQwen3Engine:
                                             gram=(gram if spec_matcher is not None else None),
                                             recent_tokens=hist_slice,
                                             temperature=0.0,
-                                            repeat_penalty=True,
+                                            repeat_penalty=eff_repeat_penalty,
                                             collect_telemetry=False,
                                         )
                                         if was_masked:
@@ -2752,17 +2830,18 @@ class FastQwen3Engine:
                                         and t_out not in eff_stop_ids
                                         and spec_matcher is not None
                                     ):
+                                        vsz_sp = int(getattr(getattr(gram, "ltok", None), "vocab_size", 0) or 0) or None
+                                        if not consume_tokens_non_poisoning(
+                                            spec_matcher,
+                                            [t_out],
+                                            allow_guard_fail_open=True,
+                                            vocab_size=vsz_sp,
+                                        ):
+                                            raise RuntimeError(
+                                                f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                            )
                                         if use_zc_spec:
-                                            if int(spec_matcher.try_consume_tokens([t_out])) != 1:
-                                                raise RuntimeError(
-                                                    f"Speculative grammar matcher failed to consume verified token {t_out}"
-                                                )
                                             spec_consumed += 1
-                                        else:
-                                            if spec_matcher.consume_token(t_out) is False:
-                                                raise RuntimeError(
-                                                    f"Speculative grammar matcher failed to consume verified token {t_out}"
-                                                )
                                     return t_out
 
                                 with _preserve_whitespace_guard(matcher, enabled=use_zc_spec):
@@ -2834,7 +2913,8 @@ class FastQwen3Engine:
                                             round_hit_max = True
                                         break
                                     if (
-                                        (not eff_ignore_eos)
+                                        eff_abort_loop
+                                        and (not eff_ignore_eos)
                                         and len(cand_answer_ids) >= 24
                                         and detect_catastrophic_token_loop(cand_answer_ids, decode_fn=_decode_tokens)
                                         is not None
@@ -3053,7 +3133,7 @@ class FastQwen3Engine:
                         rngs=[rng],
                         temperature=temperature,
                         top_p=top_p,
-                        repeat_penalty=True,
+                        repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
                     )
                     nxt_tok, nxt_tel = tids_step[0], tels_step[0]
@@ -3100,7 +3180,8 @@ class FastQwen3Engine:
                             ):
                                 k0_hit_max = True
                         elif not k0_stopped and (
-                            (not eff_ignore_eos)
+                            eff_abort_loop
+                            and (not eff_ignore_eos)
                             and len(cand_ans_k0) >= 24
                             and detect_catastrophic_token_loop(cand_ans_k0, decode_fn=_decode_tokens) is not None
                         ):
@@ -3184,7 +3265,8 @@ class FastQwen3Engine:
                     ):
                         break
                     if (
-                        (not eff_ignore_eos)
+                        eff_abort_loop
+                        and (not eff_ignore_eos)
                         and len(answer_ids) >= 24
                         and detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_tokens) is not None
                     ):
@@ -3255,7 +3337,7 @@ class FastQwen3Engine:
                             rngs=[rng],
                             temperature=temperature,
                             top_p=top_p,
-                            repeat_penalty=True,
+                            repeat_penalty=eff_repeat_penalty,
                             collect_telemetry=collect_telemetry,
                         )
                         nxt_tok, nxt_tel = tids_step[0], tels_step[0]
@@ -3302,7 +3384,8 @@ class FastQwen3Engine:
                                 ):
                                     bh_hit_max = True
                             elif not bh_stopped and (
-                                (not eff_ignore_eos)
+                                eff_abort_loop
+                                and (not eff_ignore_eos)
                                 and len(cand_ans_bh) >= 24
                                 and detect_catastrophic_token_loop(cand_ans_bh, decode_fn=_decode_tokens) is not None
                             ):
@@ -3493,6 +3576,8 @@ class FastQwen3Engine:
         suffix_excluded_ids: AbstractSet[int] | None = None,
         mtp_exact_catchup: bool = False,
         ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
     ) -> GenerationItem:
         final_item: GenerationItem | None = None
         for _toks, item in self._iter_decode_single(
@@ -3527,6 +3612,8 @@ class FastQwen3Engine:
             suffix_excluded_ids=suffix_excluded_ids,
             mtp_exact_catchup=mtp_exact_catchup,
             ignore_eos=ignore_eos,
+            repeat_penalty=repeat_penalty,
+            abort_on_catastrophic_loop=abort_on_catastrophic_loop,
         ):
             if item is not None:
                 final_item = item
@@ -3549,8 +3636,12 @@ class FastQwen3Engine:
         compact_active: bool = True,
         fallback_counter: list[int] | None = None,
         ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
     ) -> list[GenerationItem]:
         """Right-padded batched prefill + multi-token FF + active-row `lm_head` decode wave (`B >= 2`, zero pad leakage)."""
+        eff_repeat_penalty = bool(repeat_penalty)
+        eff_abort_loop = bool(abort_on_catastrophic_loop)
         b_sz = len(wave_prompt_ids)
         doc_ignore_eos = [
             bool(ignore_eos and grammars[i] is None and schema_objs[i] is None) for i in range(b_sz)
@@ -3626,10 +3717,15 @@ class FastQwen3Engine:
             if sketch_kw:
                 sketch_kw["kv_sketch_profile"] = self.model._kv_sketch_rope_profile()
             cache = restore_hybrid_cache(
-                prefix_snap, batch_size=b_sz, kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw
+                prefix_snap,
+                batch_size=b_sz,
+                kv_step=kv_alloc,
+                kv_i8=use_kvi8,
+                gdn_state_mode=self._effective_gdn_state_mode(),
+                **sketch_kw,
             )
         else:
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, **sketch_kw)
+            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, **sketch_kw)
 
         # Right-padded suffixes stay contiguous with `LCP[-3:]` (`0` conv1d boundary corruption, `"causal"` SDPA!)
         if any_ragged:
@@ -3726,7 +3822,7 @@ class FastQwen3Engine:
                 rngs=[rngs[w_i] for w_i in live_rows],
                 temperature=temperature,
                 top_p=top_p,
-                repeat_penalty=True,
+                repeat_penalty=eff_repeat_penalty,
                 collect_telemetry=collect_telemetry,
             )
             wave_mask_fallbacks += step_fb
@@ -3744,7 +3840,12 @@ class FastQwen3Engine:
                 ans_ids[w_i].append(tid)
 
                 if m is not None:
-                    m.consume_token(tid)
+                    vsz_w = int(getattr(getattr(grammars[w_i], "ltok", None), "vocab_size", 0) or 0) or None
+                    if not consume_tokens_non_poisoning(
+                        m, [tid], allow_guard_fail_open=True, vocab_size=vsz_w
+                    ):
+                        done[w_i] = True
+                        continue
                     if m.is_stopped():
                         done[w_i] = True
                         continue
@@ -3763,8 +3864,12 @@ class FastQwen3Engine:
                             break
                         ff_clean.append(fti)
                     if ff_clean:
-                        m.consume_tokens(ff_clean)
-                        ans_ids[w_i].extend(ff_clean)
+                        if consume_tokens_non_poisoning(
+                            m, ff_clean, allow_guard_fail_open=True, vocab_size=vsz_w
+                        ):
+                            ans_ids[w_i].extend(ff_clean)
+                        else:
+                            ff_clean = []
                     if stopped_by_ff or m.is_stopped():
                         done[w_i] = True
                         continue
@@ -3773,7 +3878,8 @@ class FastQwen3Engine:
                         hit_max[w_i] = True
                         continue
                     if (
-                        len(ans_ids[w_i]) >= 24
+                        eff_abort_loop
+                        and len(ans_ids[w_i]) >= 24
                         and detect_catastrophic_token_loop(ans_ids[w_i], decode_fn=_decode_tokens) is not None
                     ):
                         done[w_i] = True
@@ -3786,7 +3892,8 @@ class FastQwen3Engine:
                         hit_max[w_i] = True
                         continue
                     if (
-                        (not doc_ignore_eos[w_i])
+                        eff_abort_loop
+                        and (not doc_ignore_eos[w_i])
                         and len(ans_ids[w_i]) >= 24
                         and detect_catastrophic_token_loop(ans_ids[w_i], decode_fn=_decode_tokens) is not None
                     ):
@@ -3935,6 +4042,8 @@ class FastQwen3Engine:
         suffix_excluded_ids: AbstractSet[int] | None = None,
         mtp_exact_catchup: bool = False,
         ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
         **_ignored_kwargs: Any,
     ) -> GenerationBatchResult:
         """Generate structured or free-text completions over a batch of prompts with LCP hybrid caching."""
@@ -3978,6 +4087,22 @@ class FastQwen3Engine:
 
         t0 = time.perf_counter()
         eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
+        has_any_grammar = (
+            bool(reasoning_prefix_field)
+            or (per_doc_grammars is not None and any(g is not None for g in per_doc_grammars))
+            or (json_schemas is not None and any(s is not None for s in json_schemas))
+            or (per_doc_grammars is None and json_schemas is None and json_schema is not None)
+        )
+        is_batched_free_text = (
+            not has_any_grammar
+            and n_docs > 1
+            and (batch_size is None or int(batch_size) > 1)
+        )
+        explicit_zero_free_text = (
+            not has_any_grammar
+            and thinking_budget_tokens is not None
+            and int(thinking_budget_tokens) == 0
+        )
         eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
             max_tokens=int(max_tokens),
             enable_thinking=eff_think,
@@ -3985,8 +4110,10 @@ class FastQwen3Engine:
             default_thinking_budget=self.default_thinking_budget,
             allow_short_thinking_budget=allow_short_thinking_budget,
             auto_answer_reserve=auto_answer_reserve,
+            allow_unbudgeted_single_pass=bool(eff_think and (is_batched_free_text or explicit_zero_free_text)),
         )
         use_two_phase = eff_budget > 0
+        prompt_enable_thinking = bool(eff_think or use_two_phase)
 
         norm_images: list[list[Any]] | None = None
         if images is not None:
@@ -4048,6 +4175,8 @@ class FastQwen3Engine:
             results: list[GenerationItem | None] = [None] * n_docs
             max_lcp_seen = 0
             fb_counter = [0]
+            eff_repeat_penalty = bool(repeat_penalty)
+            eff_abort_loop = bool(abort_on_catastrophic_loop)
             cascade_kw: dict[str, Any] = {
                 "suffix_cascade": suffix_cascade,
                 "suffix_max_draft_k": suffix_max_draft_k,
@@ -4057,6 +4186,8 @@ class FastQwen3Engine:
                 "suffix_excluded_ids": suffix_excluded_ids,
                 "mtp_exact_catchup": bool(mtp_exact_catchup),
                 "ignore_eos": bool(ignore_eos),
+                "repeat_penalty": eff_repeat_penalty,
+                "abort_on_catastrophic_loop": eff_abort_loop,
             }
 
             if norm_images is not None:
@@ -4068,7 +4199,7 @@ class FastQwen3Engine:
                                 prompts[idx],
                                 norm_images[idx],
                                 system_prompt=system_prompt,
-                                enable_thinking=use_two_phase,
+                                enable_thinking=prompt_enable_thinking,
                             )
                             results[idx] = self._decode_single(
                                 p_ids,
@@ -4099,7 +4230,7 @@ class FastQwen3Engine:
                             enc_i = self.tokenizer.encode_chat(
                                 prompts[idx],
                                 system_prompt=system_prompt,
-                                enable_thinking=use_two_phase,
+                                enable_thinking=prompt_enable_thinking,
                             )
                             results[idx] = self._decode_single(
                                 enc_i,
@@ -4135,7 +4266,7 @@ class FastQwen3Engine:
                             prompts[item_idx],
                             vis_counts,
                             system_prompt=system_prompt,
-                            enable_thinking=False,
+                            enable_thinking=prompt_enable_thinking,
                             img_pad_id=int(img_pad_id),
                             vis_start_id=vis_start_id,
                             vis_end_id=vis_end_id,
@@ -4158,11 +4289,12 @@ class FastQwen3Engine:
                         temperature=float(temperature),
                         top_p=float(top_p),
                         slot_seeds=[(int(seed) + i) if seed is not None else None for i in range(n_docs)],
-                        repeat_penalty=True,
+                        repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
                         batch_size=eff_wave_bs,
                         kv_step=512,
                         kv_i8_resolver=self._resolve_kv_i8,
+                        gdn_state_mode=self._effective_gdn_state_mode(),
                         compact_active=compact_active,
                         max_pad_ratio=max_pad_ratio,
                         max_wave_tokens=max_wave_tokens,
@@ -4191,7 +4323,9 @@ class FastQwen3Engine:
                     encoded = [self.tokenizer.encode(p) for p in prompts]
                 else:
                     encoded = [
-                        self.tokenizer.encode_chat(p, system_prompt=system_prompt, enable_thinking=use_two_phase)
+                        self.tokenizer.encode_chat(
+                            p, system_prompt=system_prompt, enable_thinking=prompt_enable_thinking
+                        )
                         for p in prompts
                     ]
 
@@ -4234,6 +4368,8 @@ class FastQwen3Engine:
                     and n_docs >= min_roll_docs
                     and roll_b >= 2
                     and not use_two_phase
+                    and eff_repeat_penalty
+                    and eff_abort_loop
                     and self._resolve_kv_i8(roll_b, eff_roll_cap) == "bf16"
                 )
                 if n_docs == 1 or eff_wave_bs <= 1 or use_two_phase:
@@ -4303,7 +4439,11 @@ class FastQwen3Engine:
                             roll_pfx_len = len(roll_pfx_ids)
                             max_lcp_seen = max(max_lcp_seen, roll_pfx_len)
                             roll_pfx_cache = restore_hybrid_cache(
-                                roll_snap, batch_size=1, kv_step=eff_roll_cap, kv_i8="bf16"
+                                roll_snap,
+                                batch_size=1,
+                                kv_step=eff_roll_cap,
+                                kv_i8="bf16",
+                                gdn_state_mode=self._effective_gdn_state_mode(),
                             )
 
                     # Pre-publish multi-chunk prefixes shared by sub-groups (>= 2 docs) beyond `roll_pfx_len`
@@ -4330,7 +4470,7 @@ class FastQwen3Engine:
                     tree_cache_by_leaf: dict[str, list[DeltaSlotCache | GrowingKVCache]] = {}
 
                     def _materialize_tree_match(match: Any) -> list[DeltaSlotCache | GrowingKVCache]:
-                        tc = self.model.make_cache(
+                        tc = self._make_model_cache(
                             kv_step=max(1, int(match.reused_tokens)), kv_i8="bf16"
                         )
                         g_i = 0
@@ -4499,7 +4639,7 @@ class FastQwen3Engine:
                         temperature=float(temperature),
                         top_p=float(top_p),
                         slot_seeds=[(int(seed) + i) if seed is not None else None for i in range(n_docs)],
-                        gdn_state_mode="auto",
+                        gdn_state_mode=self._effective_gdn_state_mode(),
                         collect_telemetry=collect_telemetry,
                         prefill_chunk_size=512,
                         prefix_restore_fn=(
@@ -4611,6 +4751,8 @@ class FastQwen3Engine:
                                 compact_active=compact_active,
                                 fallback_counter=fb_counter,
                                 ignore_eos=bool(ignore_eos),
+                                repeat_penalty=eff_repeat_penalty,
+                                abort_on_catastrophic_loop=eff_abort_loop,
                             )
                             for i, it in zip(chunk_idx, wave_items):
                                 results[i] = it
@@ -4897,7 +5039,7 @@ class FastQwen3Engine:
                 h_rows: list[mx.array] = []
                 for ids in wave_ids:
                     kv_alloc = max(256, len(ids) + 16)
-                    cache = self.model.make_cache(
+                    cache = self._make_model_cache(
                         batch_size=1,
                         kv_step=kv_alloc,
                         kv_i8=self._resolve_kv_i8(1, kv_alloc),
@@ -4973,6 +5115,8 @@ class FastQwen3Engine:
         suffix_excluded_ids: AbstractSet[int] | None = None,
         mtp_exact_catchup: bool = False,
         ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
     ) -> Iterator[tuple[list[int], GenerationItem | None]]:
         """Stream verified `(token_ids_batch, final_item_or_none)` chunks for `B == 1` generation."""
         _normalize_suffix_cascade(suffix_cascade)
@@ -4984,6 +5128,12 @@ class FastQwen3Engine:
         _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
         _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
         eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
+        has_gram_stream = bool(json_schema is not None or reasoning_prefix_field)
+        explicit_zero_stream = (
+            not has_gram_stream
+            and thinking_budget_tokens is not None
+            and int(thinking_budget_tokens) == 0
+        )
         eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
             max_tokens=eff_max_tokens,
             enable_thinking=eff_think,
@@ -4991,10 +5141,12 @@ class FastQwen3Engine:
             default_thinking_budget=self.default_thinking_budget,
             allow_short_thinking_budget=allow_short_thinking_budget,
             auto_answer_reserve=auto_answer_reserve,
+            allow_unbudgeted_single_pass=bool(eff_think and explicit_zero_stream),
         )
+        prompt_think_stream = bool(eff_think or eff_budget > 0)
 
         with self._engine_lock(), self._stream_scope(), self._proud_batch_scope(
-            enable_thinking=bool(eff_think or eff_budget > 0),
+            enable_thinking=prompt_think_stream,
             use_proud_adapter=bool(use_proud_adapter),
         ):
             gram: GrammarHelper | None = None
@@ -5012,14 +5164,14 @@ class FastQwen3Engine:
                     prompt,
                     list(images),
                     system_prompt=system_prompt,
-                    enable_thinking=(eff_budget > 0),
+                    enable_thinking=prompt_think_stream,
                 )
                 suffix_ids: list[int] = []
             else:
                 prompt_ids = self.tokenizer.encode_chat(
                     prompt,
                     system_prompt=system_prompt,
-                    enable_thinking=(eff_budget > 0),
+                    enable_thinking=prompt_think_stream,
                 )
                 inputs_embeds = None
                 rope_trig = None
@@ -5054,6 +5206,8 @@ class FastQwen3Engine:
                 suffix_excluded_ids=suffix_excluded_ids,
                 mtp_exact_catchup=bool(mtp_exact_catchup),
                 ignore_eos=bool(ignore_eos),
+                repeat_penalty=bool(repeat_penalty),
+                abort_on_catastrophic_loop=bool(abort_on_catastrophic_loop),
             )
 
     def generate(
@@ -5088,6 +5242,8 @@ class FastQwen3Engine:
         suffix_excluded_ids: AbstractSet[int] | None = None,
         mtp_exact_catchup: bool = False,
         ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
         **extra_kwargs: Any,
     ) -> GenerationItem:
         _normalize_suffix_cascade(suffix_cascade)
@@ -5100,6 +5256,12 @@ class FastQwen3Engine:
         _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
         if images:
             eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
+            has_gram_img = bool(json_schema is not None or reasoning_prefix_field)
+            explicit_zero_img = (
+                not has_gram_img
+                and thinking_budget_tokens is not None
+                and int(thinking_budget_tokens) == 0
+            )
             eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
                 max_tokens=eff_max_tokens,
                 enable_thinking=eff_think,
@@ -5107,9 +5269,11 @@ class FastQwen3Engine:
                 default_thinking_budget=self.default_thinking_budget,
                 allow_short_thinking_budget=allow_short_thinking_budget,
                 auto_answer_reserve=auto_answer_reserve,
+                allow_unbudgeted_single_pass=bool(eff_think and explicit_zero_img),
             )
+            prompt_think_img = bool(eff_think or eff_budget > 0)
             with self._engine_lock(), self._no_active_stream_scope("generate"), self._proud_batch_scope(
-                enable_thinking=bool(eff_think or eff_budget > 0),
+                enable_thinking=prompt_think_img,
                 use_proud_adapter=bool(use_proud_adapter),
             ):
                 gram: GrammarHelper | None = None
@@ -5126,7 +5290,7 @@ class FastQwen3Engine:
                     prompt,
                     list(images),
                     system_prompt=system_prompt,
-                    enable_thinking=(eff_budget > 0),
+                    enable_thinking=prompt_think_img,
                 )
                 return self._decode_single(
                     prompt_ids,
@@ -5156,6 +5320,8 @@ class FastQwen3Engine:
                     suffix_excluded_ids=suffix_excluded_ids,
                     mtp_exact_catchup=bool(mtp_exact_catchup),
                     ignore_eos=bool(ignore_eos),
+                    repeat_penalty=bool(repeat_penalty),
+                    abort_on_catastrophic_loop=bool(abort_on_catastrophic_loop),
                 )
 
         batch_res = self.generate_batch(
@@ -5188,6 +5354,8 @@ class FastQwen3Engine:
             suffix_excluded_ids=suffix_excluded_ids,
             mtp_exact_catchup=bool(mtp_exact_catchup),
             ignore_eos=bool(ignore_eos),
+            repeat_penalty=bool(repeat_penalty),
+            abort_on_catastrophic_loop=bool(abort_on_catastrophic_loop),
             **extra_kwargs,
         )
         return batch_res.items[0]

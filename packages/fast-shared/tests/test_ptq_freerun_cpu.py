@@ -1270,14 +1270,20 @@ def test_eval_cal_score_kl_mlx_ref_hidden_and_probe_paths_cpu(
         assert saved_ref["ref_hidden_f32"].dtype == np.float32
         assert np.array_equal(saved_ref["cal_score_ids"], cal_ids)
 
-    # Candidate pass with saved ref_hidden_f32 + topk capture
+    # Candidate pass with saved ref_hidden_f32 + fingerprint + topk capture
     ref_h_loaded, ref_ids_loaded = ptq_mod._load_ref_hidden_npz(ref_out)
     assert ref_ids_loaded is not None and np.array_equal(ref_ids_loaded, cal_ids)
+    _, _, ref_fp_loaded = ptq_mod._load_ref_hidden_bundle(ref_out)
+    assert ref_fp_loaded is not None
+    # Opaque _FakeModel (no inspectable lm_head) must fail closed without ref_lm_head_fingerprint
+    with pytest.raises(ValueError, match="quantized, LoRA-wrapped, cold, or opaque"):
+        ptq_mod.eval_cal_score_kl_mlx(_FakeModel(noise=0.25), cal_ids, ref_hidden_np=ref_h_loaded)
     cap_out = tmp_path / "cand_topk.npz"
     cand_metrics = ptq_mod.eval_cal_score_kl_mlx(
         _FakeModel(noise=0.25),
         cal_ids,
         ref_hidden_np=ref_h_loaded,
+        ref_lm_head_fingerprint=ref_fp_loaded,
         microbatch=2,
         logit_chunk=16,
         capture_out_npz=cap_out,
@@ -1356,4 +1362,613 @@ def test_eval_cal_score_kl_mlx_ref_hidden_and_probe_paths_cpu(
     assert empty_prompts["eval_cat4_json"] == []
 
 
+# ---------------------------------------------------------------------------
+# 7. fs-e4w5: Raw Unmasked Decode Plumbing & Teacher lm_head Parity Guard
+# ---------------------------------------------------------------------------
+
+
+def test_batched_free_generate_passes_raw_unmasked_flags_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`ptq-freerun` defaults `_decode_single` and `_decode_wave_batched` to `(False, False)`."""
+    import types
+
+    fake_mx = types.SimpleNamespace(clear_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+
+    seen_single: list[dict[str, Any]] = []
+    seen_wave: list[dict[str, Any]] = []
+
+    class _Tok:
+        def encode_chat(self, prompt: str, *, system_prompt: str | None = None, enable_thinking: bool = False) -> list[int]:
+            return [len(prompt) + 1]
+
+    class _Eng:
+        tokenizer = _Tok()
+
+        def _decode_single(self, _enc: list[int], **kw: Any) -> dict[str, Any]:
+            seen_single.append(kw)
+            return {"text": "x", "finish_reason": "length", "token_ids": [1]}
+
+        def _decode_wave_batched(self, encs: list[list[int]], **kw: Any) -> list[dict[str, Any]]:
+            seen_wave.append(kw)
+            return [{"text": "x", "finish_reason": "length", "token_ids": [1]} for _ in encs]
+
+    ptq_mod._batched_free_generate_qwen3(_Eng(), ["a"], enable_thinking=True, max_tokens=32, batch_size=1)
+    assert seen_single[0]["repeat_penalty"] is False
+    assert seen_single[0]["abort_on_catastrophic_loop"] is False
+
+    ptq_mod._batched_free_generate_qwen3(_Eng(), ["a"] * 16, enable_thinking=True, max_tokens=32, batch_size=16)
+    assert seen_wave[0]["repeat_penalty"] is False
+    assert seen_wave[0]["abort_on_catastrophic_loop"] is False
+
+    # Explicit opt-in override still propagates cleanly
+    ptq_mod._batched_free_generate_qwen3(
+        _Eng(), ["a"], enable_thinking=False, max_tokens=16, batch_size=1, repeat_penalty=True, abort_on_catastrophic_loop=True
+    )
+    assert seen_single[1]["repeat_penalty"] is True
+    assert seen_single[1]["abort_on_catastrophic_loop"] is True
+
+
+def test_eval_cal_score_kl_mlx_lm_head_parity_guard_and_recovery_cpu(tmp_path: Path) -> None:
+    """`fs-e4w5` Part C: fingerprint persistence, fail-closed on quantized/perturbed head, 100% KL recovery."""
+    import types
+
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(123)
+        n_seq, seq_len, hidden_dim, vocab_size = 4, 8, 64, 128
+        cal_ids = np.arange(n_seq * seq_len, dtype=np.int32).reshape(n_seq, seq_len)
+
+        base_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+        base_head.weight = (mx.random.normal((vocab_size, hidden_dim)) * 0.25).astype(mx.bfloat16)
+        same_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+        same_head.weight = mx.array(base_head.weight)  # distinct object, bit-identical bytes
+        mx.eval(base_head.weight, same_head.weight)
+
+        class _TeacherWrapper:
+            cfg = types.SimpleNamespace(tie_word_embeddings=False, hidden_size=hidden_dim)
+
+            def __init__(self, head: Any, noise: float = 0.0) -> None:
+                self.lm_head = head
+                self._noise = noise
+
+            def forward_hidden(self, ids_mx: mx.array, _mask: Any) -> mx.array:
+                ids_f = ids_mx.astype(mx.float32)[:, :, None]
+                idx_d = mx.arange(hidden_dim, dtype=mx.float32)[None, None, :]
+                h = mx.sin(ids_f * 0.17 + idx_d * 0.11) + mx.cos(ids_f * 0.07 - idx_d * 0.19)
+                if self._noise:
+                    h = h + np.float32(self._noise) * mx.sin(ids_f * 0.31 + idx_d * 0.23)
+                return h.astype(mx.bfloat16)
+
+            def project_logits(self, h: mx.array, *, full_vocab: bool = False) -> mx.array:
+                _ = full_vocab
+                return self.lm_head(h)
+
+        class _CandidateWrapper(_TeacherWrapper):
+            pass
+
+        teacher = _TeacherWrapper(base_head, noise=0.0)
+        ref_npz = tmp_path / "teacher_ref_hidden.npz"
+        t_metrics = ptq_mod.eval_cal_score_kl_mlx(
+            teacher, cal_ids, microbatch=2, logit_chunk=16, capture_ref_hidden_out=ref_npz
+        )
+        assert t_metrics["self_check"] is True
+        assert t_metrics["mean_kl_mnats"] == 0.0
+        assert t_metrics["lm_head_parity"]["mode"] == "self_check"
+        assert t_metrics["lm_head_parity"]["parity_verified"] is True
+        assert t_metrics["lm_head_parity"]["candidate_spec"]["digest_kind"] == "weights_sha256"
+
+        # Fingerprint is persisted without pickle and surfaced by _resolve_cal_score_and_ref_hidden
+        with np.load(ref_npz, allow_pickle=False) as zf:
+            assert "lm_head_fingerprint_json" in zf.files
+        ref_h_2, ref_ids_2 = ptq_mod._load_ref_hidden_npz(ref_npz)
+        assert ref_ids_2 is not None and np.array_equal(ref_ids_2, cal_ids)
+        _ids, cal_meta, ref_h = ptq_mod._resolve_cal_score_and_ref_hidden(
+            None, ref_hidden_npz=ref_npz, min_seqs=n_seq, seq_len=seq_len
+        )
+        assert ref_h is not None and np.array_equal(ref_h, ref_h_2)
+        ref_fp = cal_meta["ref_lm_head_fingerprint"]
+        assert ref_fp["sha256"] == t_metrics["lm_head_parity"]["candidate_sha256"]
+
+        # Exact reference teacher logits for ground-truth comparisons
+        h_ref_mx = teacher.forward_hidden(mx.array(cal_ids, dtype=mx.int32), None).reshape(-1, hidden_dim)
+        z_ref_true = np.array(teacher.project_logits(h_ref_mx).astype(mx.float32), copy=True)
+
+        # 1. Identical BF16 lm_head (even on different wrapper class) -> shared_verified, 0.0 diff vs ground truth
+        cand_same = _CandidateWrapper(same_head, noise=0.15)
+        m_same = ptq_mod.eval_cal_score_kl_mlx(
+            cand_same, cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=ref_fp, logit_chunk=16
+        )
+        h_same_mx = cand_same.forward_hidden(mx.array(cal_ids, dtype=mx.int32), None).reshape(-1, hidden_dim)
+        z_same = np.array(cand_same.project_logits(h_same_mx).astype(mx.float32), copy=True)
+        gt_same = compute_cal_score_kl_metrics(z_ref_true, z_same, seq_len=seq_len)
+        assert m_same["lm_head_parity"]["mode"] == "shared_verified"
+        assert m_same["lm_head_parity"]["parity_verified"] is True
+        assert m_same["lm_head_parity"]["lm_head_match"] is True
+        assert m_same["mean_kl_mnats"] == pytest.approx(gt_same["mean_kl_mnats"], abs=1e-6)
+        assert m_same["top1_match_pct"] == pytest.approx(gt_same["top1_match_pct"], abs=1e-6)
+
+        # Identical teacher_model also takes shared_verified (zero redundant teacher projection)
+        m_same_tm = ptq_mod.eval_cal_score_kl_mlx(
+            cand_same, cal_ids, ref_hidden_np=ref_h, teacher_model=teacher, logit_chunk=16
+        )
+        assert m_same_tm["lm_head_parity"]["mode"] == "shared_verified"
+        assert m_same_tm["mean_kl_mnats"] == pytest.approx(gt_same["mean_kl_mnats"], abs=1e-6)
+
+        # 2. Q4 / Q6 / Q8 lm_head-only & combined backbone+head quantization
+        for bits in (4, 6, 8):
+            q_head = base_head.to_quantized(group_size=64, bits=bits)
+            mx.eval(q_head.weight, q_head.scales, q_head.biases)
+            for backbone_noise in (0.0, 0.15):
+                cand_q = _CandidateWrapper(q_head, noise=backbone_noise)
+                h_q_mx = cand_q.forward_hidden(mx.array(cal_ids, dtype=mx.int32), None).reshape(-1, hidden_dim)
+                z_q = np.array(cand_q.project_logits(h_q_mx).astype(mx.float32), copy=True)
+                gt_q = compute_cal_score_kl_metrics(z_ref_true, z_q, seq_len=seq_len)
+                assert gt_q["mean_kl_mnats"] > 0.0
+
+                # 2a. Fail closed when ref_lm_head_fingerprint is provided without teacher projector
+                orphan_out = tmp_path / f"orphan_q{bits}.npz"
+                with pytest.raises(ValueError, match="mismatched candidate lm_head"):
+                    ptq_mod.eval_cal_score_kl_mlx(
+                        cand_q,
+                        cal_ids,
+                        ref_hidden_np=ref_h,
+                        ref_lm_head_fingerprint=ref_fp,
+                        capture_ref_hidden_out=orphan_out,
+                    )
+                assert not orphan_out.exists()
+
+                # 2b. Fail closed even on legacy unfingerprinted ref_hidden_np (candidate is quantized!)
+                with pytest.raises(ValueError, match="quantized, LoRA-wrapped, cold, or opaque"):
+                    ptq_mod.eval_cal_score_kl_mlx(cand_q, cal_ids, ref_hidden_np=ref_h)
+
+                # 2c. Switch to teacher_model -> recovers 100% of true KL & Top-1 flips!
+                m_tm = ptq_mod.eval_cal_score_kl_mlx(
+                    cand_q,
+                    cal_ids,
+                    ref_hidden_np=ref_h,
+                    ref_lm_head_fingerprint=ref_fp,
+                    teacher_model=teacher,
+                    logit_chunk=16,
+                )
+                assert m_tm["lm_head_parity"]["mode"] == "teacher_head_projection"
+                assert m_tm["lm_head_parity"]["parity_verified"] is True
+                assert m_tm["lm_head_parity"]["lm_head_match"] is False
+                assert m_tm["lm_head_parity"]["candidate_is_quantized"] is True
+                assert m_tm["lm_head_parity"]["candidate_spec"]["bits"] == bits
+                assert m_tm["mean_kl_mnats"] == pytest.approx(gt_q["mean_kl_mnats"], abs=1e-4)
+                assert m_tm["top1_match_pct"] == pytest.approx(gt_q["top1_match_pct"], abs=1e-4)
+
+                # 2d. Switch to teacher_project_fn -> recovers 100% of true KL & Top-1 flips!
+                m_fn = ptq_mod.eval_cal_score_kl_mlx(
+                    cand_q,
+                    cal_ids,
+                    ref_hidden_np=ref_h,
+                    teacher_project_fn=lambda h: teacher.project_logits(h, full_vocab=True),
+                    logit_chunk=16,
+                )
+                assert m_fn["lm_head_parity"]["mode"] == "teacher_head_projection"
+                assert m_fn["lm_head_parity"]["parity_verified"] is False
+                assert "caller-attested" in str(m_fn["lm_head_parity"]["warning"] or "")
+                assert m_fn["mean_kl_mnats"] == pytest.approx(gt_q["mean_kl_mnats"], abs=1e-4)
+                assert m_fn["top1_match_pct"] == pytest.approx(gt_q["top1_match_pct"], abs=1e-4)
+
+                # 2e. Cached ref_logits_np (3D & 2D, no ref_hidden_np required) -> recovers 100%!
+                m_rl = ptq_mod.eval_cal_score_kl_mlx(
+                    cand_q,
+                    cal_ids,
+                    ref_logits_np=z_ref_true.reshape(n_seq, seq_len, vocab_size),
+                    logit_chunk=16,
+                )
+                assert m_rl["lm_head_parity"]["mode"] == "cached_ref_logits"
+                assert m_rl["mean_kl_mnats"] == pytest.approx(gt_q["mean_kl_mnats"], abs=1e-4)
+                assert m_rl["top1_match_pct"] == pytest.approx(gt_q["top1_match_pct"], abs=1e-4)
+
+        # 3. Wrong teacher_model (passing quantized candidate as teacher_model) rejected against ref_fp
+        q4_cand = _CandidateWrapper(base_head.to_quantized(group_size=64, bits=4), noise=0.0)
+        with pytest.raises(ValueError, match="teacher_model lm_head fingerprint does not match"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                q4_cand, cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=ref_fp, teacher_model=q4_cand
+            )
+
+        # 4. Single-element BF16 lm_head perturbation (unquantized!) caught by weights_sha256
+        pert_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+        w_pert = np.array(base_head.weight.astype(mx.float32), copy=True)
+        w_pert[vocab_size - 1, hidden_dim - 1] += 1.0
+        pert_head.weight = mx.array(w_pert, dtype=mx.bfloat16)
+        mx.eval(pert_head.weight)
+        with pytest.raises(ValueError, match="mismatched candidate lm_head"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                _CandidateWrapper(pert_head), cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=ref_fp
+            )
+
+        # 5. Softcap mismatch caught by fingerprint
+        cand_softcap = _CandidateWrapper(same_head)
+        cand_softcap.final_logit_softcapping = 30.0  # type: ignore[attr-defined]
+        with pytest.raises(ValueError, match="mismatched candidate lm_head"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                cand_softcap, cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=ref_fp
+            )
+
+        # 6. Tied embed_tokens (nn.Embedding vs nn.QuantizedEmbedding) guard
+        emb = nn.Embedding(vocab_size, hidden_dim)
+        emb.weight = mx.array(base_head.weight)
+        emb_q4 = emb.to_quantized(group_size=64, bits=4)
+        mx.eval(emb.weight, emb_q4.weight, emb_q4.scales, emb_q4.biases)
+
+        class _TiedModel:
+            cfg = types.SimpleNamespace(tie_word_embeddings=True, hidden_size=hidden_dim)
+            lm_head = None
+
+            def __init__(self, e: Any) -> None:
+                self.embed_tokens = e
+
+            def forward_hidden(self, ids_mx: mx.array, _mask: Any) -> mx.array:
+                return teacher.forward_hidden(ids_mx, _mask)
+
+            def project_logits(self, h: mx.array, *, full_vocab: bool = False) -> mx.array:
+                _ = full_vocab
+                return self.embed_tokens.as_linear(h)
+
+        tied_t = _TiedModel(emb)
+        tied_fp = ptq_mod.compute_lm_head_fingerprint(tied_t)
+        assert tied_fp["spec"]["source"] == "embed_tokens"
+        assert tied_fp["is_quantized"] is False
+        with pytest.raises(ValueError, match="mismatched candidate lm_head"):
+            ptq_mod.eval_cal_score_kl_mlx(_TiedModel(emb_q4), cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=tied_fp)
+
+        # 7. LoRA-wrapped unquantized head on legacy unfingerprinted ref_hidden_np fails closed
+        lora_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+        lora_head.weight = mx.array(base_head.weight)
+        lora_head.lora_a = mx.zeros((4, hidden_dim), dtype=mx.bfloat16)  # type: ignore[attr-defined]
+        with pytest.raises(ValueError, match="quantized, LoRA-wrapped, cold, or opaque"):
+            ptq_mod.eval_cal_score_kl_mlx(_CandidateWrapper(lora_head), cal_ids, ref_hidden_np=ref_h)
+
+        # 8. Opaque project_logits (no lm_head attr -> probe_logits_sha256) catches modified projection
+        w_np = np.array(base_head.weight.astype(mx.float32), copy=True)
+
+        class _OpaqueModel:
+            def __init__(self, w: np.ndarray) -> None:
+                self._w = mx.array(w, dtype=mx.float32)
+
+            def forward_hidden(self, ids_mx: mx.array, _mask: Any) -> mx.array:
+                return teacher.forward_hidden(ids_mx, _mask).astype(mx.float32)
+
+            def project_logits(self, h: mx.array, *, full_vocab: bool = False) -> mx.array:
+                _ = full_vocab
+                return h @ self._w.T
+
+        op_t = _OpaqueModel(w_np)
+        op_fp = ptq_mod.compute_lm_head_fingerprint(op_t, hidden_dim=hidden_dim)
+        assert op_fp["spec"]["digest_kind"] == "probe_logits_sha256"
+        op_same = ptq_mod.eval_cal_score_kl_mlx(
+            _OpaqueModel(w_np.copy()), cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=op_fp
+        )
+        assert op_same["lm_head_parity"]["mode"] == "shared_verified"
+        with pytest.raises(ValueError, match="mismatched candidate lm_head"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                _OpaqueModel(w_np + 0.05), cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=op_fp
+            )
+
+        # 9. Legacy unfingerprinted ref_hidden_np on unquantized dense head -> warns unless strict
+        m_leg = ptq_mod.eval_cal_score_kl_mlx(cand_same, cal_ids, ref_hidden_np=ref_h)
+        assert m_leg["lm_head_parity"]["mode"] == "shared_unverified_legacy"
+        assert m_leg["lm_head_parity"]["parity_verified"] is False
+        assert m_leg["lm_head_parity"]["warning"] is not None
+        with pytest.raises(ValueError, match="missing teacher lm_head_fingerprint_json"):
+            ptq_mod.eval_cal_score_kl_mlx(cand_same, cal_ids, ref_hidden_np=ref_h, require_lm_head_fingerprint=True)
+
+        # 10. Malformed lm_head_fingerprint_json in NPZ and conflicting arguments raise ValueError
+        bad_npz = tmp_path / "bad_fp.npz"
+        np.savez_compressed(bad_npz, ref_hidden_f32=ref_h, cal_score_ids=cal_ids, lm_head_fingerprint_json=np.asarray("{bad"))
+        with pytest.raises(ValueError, match="malformed lm_head_fingerprint_json"):
+            ptq_mod._resolve_cal_score_and_ref_hidden(None, ref_hidden_npz=bad_npz, min_seqs=n_seq, seq_len=seq_len)
+
+        with pytest.raises(ValueError, match="at most one"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                cand_same, cal_ids, ref_hidden_np=ref_h, teacher_model=teacher, teacher_project_fn=lambda h: h
+            )
+        with pytest.raises(ValueError, match="requires ref_hidden_np"):
+            ptq_mod.eval_cal_score_kl_mlx(cand_same, cal_ids, teacher_model=teacher)
+        with pytest.raises(ValueError, match="self-check mode"):
+            ptq_mod.eval_cal_score_kl_mlx(cand_same, cal_ids, ref_lm_head_fingerprint=ref_fp)
+        with pytest.raises(ValueError, match="ref_logits_np or ref_hidden_np"):
+            ptq_mod.eval_cal_score_kl_mlx(cand_same, cal_ids, ref_hidden_np=ref_h, ref_logits_np=z_ref_true)
+        with pytest.raises(ValueError, match="ref_logits_np cannot be combined"):
+            ptq_mod.eval_cal_score_kl_mlx(cand_same, cal_ids, ref_logits_np=z_ref_true, teacher_model=teacher)
+        with pytest.raises(ValueError, match="ref_logits_np cannot be combined"):
+            ptq_mod.eval_cal_score_kl_mlx(cand_same, cal_ids, ref_logits_np=z_ref_true, teacher_project_fn=lambda h: h)
+
+        # 11. F1: probe_dtype alignment on default ColdLMHead/opaque BF16 round-trip + teacher_project_fn probe check
+        class ColdLMHead:
+            def __init__(self, w: mx.array, *, spec: Any = None, fp8_block_size: Any = None) -> None:
+                self._w = w
+                self.size = int(w.shape[0])
+                self.spec = spec
+                self.fp8_block_size = fp8_block_size
+
+        class _ColdModel:
+            cfg = types.SimpleNamespace(tie_word_embeddings=False, hidden_size=hidden_dim)
+            lm_head = None
+
+            def __init__(self, cold: Any, *, h_dtype: Any = mx.bfloat16) -> None:
+                self._cold_lm_head = cold
+                self._h_dtype = h_dtype
+
+            def forward_hidden(self, ids_mx: mx.array, _mask: Any) -> mx.array:
+                return teacher.forward_hidden(ids_mx, _mask).astype(self._h_dtype)
+
+            def project_logits(self, h: mx.array, *, full_vocab: bool = False) -> mx.array:
+                _ = full_vocab
+                return h.astype(mx.float32) @ self._cold_lm_head._w.astype(mx.float32).T
+
+        cold_dense = ColdLMHead(base_head.weight, spec=None)
+        cold_m = _ColdModel(cold_dense, h_dtype=mx.bfloat16)
+        cold_fp_default = ptq_mod.compute_lm_head_fingerprint(cold_m)  # probe_dtype=None -> float32
+        assert cold_fp_default["is_cold"] is True
+        assert cold_fp_default["is_quantized"] is False
+        assert cold_fp_default["spec"]["probe_dtype"] == str(mx.float32)
+        # Round-trip into eval_cal_score_kl_mlx with BF16 hidden states must align probe_dtype -> shared_verified!
+        m_cold_ok = ptq_mod.eval_cal_score_kl_mlx(
+            cold_m, cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=cold_fp_default, logit_chunk=16
+        )
+        assert m_cold_ok["lm_head_parity"]["mode"] == "shared_verified"
+        assert m_cold_ok["lm_head_parity"]["parity_verified"] is True
+        # Dense ColdLMHead still fails closed on unfingerprinted legacy ref_hidden_np
+        with pytest.raises(ValueError, match="quantized, LoRA-wrapped, cold, or opaque"):
+            ptq_mod.eval_cal_score_kl_mlx(cold_m, cal_ids, ref_hidden_np=ref_h)
+
+        # ref_fp=None with teacher_model opaque/cold aligns t_probe_dtype with cand_probe_dtype
+        cold_m_f16 = _ColdModel(cold_dense, h_dtype=mx.float16)
+        m_cold_pair = ptq_mod.eval_cal_score_kl_mlx(
+            cold_m_f16, cal_ids, ref_hidden_np=ref_h, teacher_model=cold_m, logit_chunk=16
+        )
+        assert m_cold_pair["lm_head_parity"]["mode"] == "shared_verified"
+        assert m_cold_pair["lm_head_parity"]["lm_head_match"] is True
+
+        # teacher_project_fn verified against probe_logits_sha256 ref_fp (match -> True, mismatch -> ValueError)
+        m_fn_ver = ptq_mod.eval_cal_score_kl_mlx(
+            cold_m,
+            cal_ids,
+            ref_hidden_np=ref_h,
+            ref_lm_head_fingerprint=cold_fp_default,
+            teacher_project_fn=lambda h: cold_m.project_logits(h, full_vocab=True),
+            logit_chunk=16,
+        )
+        assert m_fn_ver["lm_head_parity"]["parity_verified"] is True
+        with pytest.raises(ValueError, match="teacher_project_fn probe-logits digest does not match"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                cold_m,
+                cal_ids,
+                ref_hidden_np=ref_h,
+                ref_lm_head_fingerprint=cold_fp_default,
+                teacher_project_fn=lambda h: cold_m.project_logits(h, full_vocab=True) + np.float32(0.1),
+                logit_chunk=16,
+            )
+
+        # F4: ColdLMHead quantized variants & BitWovenQ8ColdLMHead
+        class BitWovenQ8ColdLMHead:
+            size = vocab_size
+
+        assert ptq_mod.compute_lm_head_fingerprint(_ColdModel(ColdLMHead(base_head.weight, spec={"bits": 4})))["is_quantized"] is True
+        assert ptq_mod.compute_lm_head_fingerprint(_ColdModel(ColdLMHead(base_head.weight, fp8_block_size=128)))["is_quantized"] is True
+        bw_m = _ColdModel(BitWovenQ8ColdLMHead())
+        bw_m.project_logits = lambda h, full_vocab=False: mx.zeros((int(h.shape[0]), vocab_size), dtype=mx.float32)  # type: ignore[method-assign]
+        bw_fp = ptq_mod.compute_lm_head_fingerprint(bw_m)
+        assert bw_fp["is_cold"] is True and bw_fp["is_quantized"] is True
+
+        # 12. F2: HeadRows.pad_for_qmv(8) produces identical sha256 + softcap normalization
+        from fast_shared.cold_head import HeadRows
+
+        q_small = nn.Linear(64, 13, bias=False)
+        q_small.weight = (mx.random.normal((13, 64)) * 0.2).astype(mx.bfloat16)
+        ql = q_small.to_quantized(group_size=64, bits=4)
+        mx.eval(ql.weight, ql.scales, ql.biases)
+        hr_unpad = HeadRows(ql.weight, ql.scales, ql.biases, spec={"bits": 4, "group_size": 64, "mode": "affine"})
+        hr_pad = hr_unpad.pad_for_qmv(8)
+        assert int(hr_pad.weight.shape[0]) == 16 and hr_pad.size == 13
+        fp_unpad = ptq_mod.compute_lm_head_fingerprint(_CandidateWrapper(hr_unpad))
+        fp_pad = ptq_mod.compute_lm_head_fingerprint(_CandidateWrapper(hr_pad))
+        assert fp_unpad["sha256"] == fp_pad["sha256"]
+        assert fp_pad["spec"]["weight_shape"][0] == 13
+
+        for zero_sc in (0.0, -2.5, False, np.bool_(False)):
+            c_sc = _CandidateWrapper(same_head)
+            c_sc.final_logit_softcapping = zero_sc  # type: ignore[attr-defined]
+            assert ptq_mod.compute_lm_head_fingerprint(c_sc)["sha256"] == ref_fp["sha256"]
+        for bad_sc in (float("nan"), float("inf"), float("-inf"), True, np.bool_(True)):
+            c_bad = _CandidateWrapper(same_head)
+            c_bad.final_logit_softcapping = bad_sc  # type: ignore[attr-defined]
+            with pytest.raises(ValueError, match="softcap"):
+                ptq_mod.compute_lm_head_fingerprint(c_bad)
+
+        # 13. F4: MppQuantizedLinear _mpp_state.enabled and allow_w8a8 toggle sha256
+        from fast_shared.mpp_linear import MppPackState, MppQuantizedLinear
+
+        q8_head = base_head.to_quantized(group_size=64, bits=8)
+        mx.eval(q8_head.weight, q8_head.scales, q8_head.biases)
+        st_off = MppPackState(apple10_nax=True, enabled=False, allow_w8a8=False)
+        st_on = MppPackState(apple10_nax=True, enabled=True, allow_w8a8=False)
+        st_w8 = MppPackState(apple10_nax=True, enabled=True, allow_w8a8=True)
+        fp_off = ptq_mod.compute_lm_head_fingerprint(_CandidateWrapper(MppQuantizedLinear(q8_head, bits=8, k=hidden_dim, n=vocab_size, state=st_off)))
+        fp_on = ptq_mod.compute_lm_head_fingerprint(_CandidateWrapper(MppQuantizedLinear(q8_head, bits=8, k=hidden_dim, n=vocab_size, state=st_on)))
+        fp_w8 = ptq_mod.compute_lm_head_fingerprint(_CandidateWrapper(MppQuantizedLinear(q8_head, bits=8, k=hidden_dim, n=vocab_size, state=st_w8)))
+        assert fp_off["spec"]["mpp_enabled"] is False and fp_on["spec"]["mpp_enabled"] is True
+        assert fp_w8["spec"]["mpp_allow_w8a8"] is True
+        assert len({fp_off["sha256"], fp_on["sha256"], fp_w8["sha256"]}) == 3
+
+        # 14. F3: pre-forward fail-closed + zero orphan NPZ on non-finite or wrong-vocab ref_logits_np
+        fwd_calls = 0
+
+        class _CountingCand(_CandidateWrapper):
+            def forward_hidden(self, ids_mx: mx.array, _mask: Any) -> mx.array:
+                nonlocal fwd_calls
+                fwd_calls += 1
+                return super().forward_hidden(ids_mx, _mask)
+
+        # Plain-head mismatch aborts BEFORE forward_hidden
+        fwd_calls = 0
+        with pytest.raises(ValueError, match="mismatched candidate lm_head"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                _CountingCand(q8_head), cal_ids, ref_hidden_np=ref_h, ref_lm_head_fingerprint=ref_fp
+            )
+        assert fwd_calls == 0
+
+        # Non-finite ref_logits_np aborts BEFORE forward_hidden and writes no orphan NPZ
+        bad_logits = z_ref_true.copy()
+        bad_logits[-1, -1] = np.nan
+        orphan_nan = tmp_path / "orphan_nan_logits.npz"
+        fwd_calls = 0
+        with pytest.raises(ValueError, match="ref_logits_np must contain only finite"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                _CountingCand(same_head), cal_ids, ref_logits_np=bad_logits, capture_ref_hidden_out=orphan_nan
+            )
+        assert fwd_calls == 0
+        assert not orphan_nan.exists()
+
+        # Vocab-dim mismatch ref_logits_np writes no orphan NPZ
+        orphan_vocab = tmp_path / "orphan_vocab_logits.npz"
+        with pytest.raises(ValueError, match="Expected matching non-empty 2D logit arrays"):
+            ptq_mod.eval_cal_score_kl_mlx(
+                _CountingCand(same_head), cal_ids, ref_logits_np=z_ref_true[:, :-1], capture_ref_hidden_out=orphan_vocab
+            )
+        assert not orphan_vocab.exists()
+
+        # 15. F3: run_ptq_freerun_qwen3_eval upfront conflict check + explicit-vs-NPZ ref_fp mismatch + forwarding
+        with pytest.raises(ValueError, match="at most one of teacher_model"):
+            ptq_mod.run_ptq_freerun_qwen3_eval(teacher_model=teacher, teacher_project_fn=lambda h: h, ref_hidden_npz=ref_npz)
+        with pytest.raises(ValueError, match="ref_logits_np or ref_hidden_np"):
+            ptq_mod.run_ptq_freerun_qwen3_eval(ref_hidden_npz=ref_npz, ref_logits_np=z_ref_true)
+        with pytest.raises(ValueError, match="self-check mode"):
+            ptq_mod.run_ptq_freerun_qwen3_eval(ref_lm_head_fingerprint=ref_fp)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_ptq_freerun_import_blocks_mlx_and_runner_forwards_parity_kwargs_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6(e,f): import with `mlx=None` succeeds; `run_ptq_freerun_qwen3_eval` forwards parity kwargs & checks NPZ fp."""
+    import types
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['mlx'] = None; sys.modules['mlx.core'] = None; "
+            "import fast_shared.outcome_eval.ptq_freerun as m; "
+            "assert hasattr(m, 'compute_lm_head_fingerprint'); print('ok')",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "ok"
+
+    cal_ids = np.arange(8, dtype=np.int32).reshape(2, 4)
+    ref_h = np.zeros((2, 4, 4), dtype=np.float32)
+    fp_a = {"schema_version": 1, "sha256": "a" * 64, "is_quantized": False, "spec": {"digest_kind": "weights_sha256"}}
+    fp_b = {"schema_version": 1, "sha256": "b" * 64, "is_quantized": False, "spec": {"digest_kind": "weights_sha256"}}
+    ref_npz = tmp_path / "ref.npz"
+    np.savez_compressed(ref_npz, ref_hidden_f32=ref_h, cal_score_ids=cal_ids, lm_head_fingerprint_json=np.asarray(json.dumps(fp_a), dtype=np.str_))
+    prompts_p = tmp_path / "prompts.json"
+    prompts_p.write_text(
+        json.dumps(
+            {
+                "eval_mmlu_nothink": [{"id": "m0", "subject": "s", "answer_letter": "A", "prompt": "p"}],
+                "eval_cat4_json": [{"id": "c0", "schema": {"required": ["x"]}, "gold": {"x": 1}, "prompt": "p"}],
+                "eval_math500": [{"id": "t0", "level": 1, "answer": "1", "prompt": "p"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyEngine:
+        default_max_b_slots = 4
+
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+    seen_kl: list[dict[str, Any]] = []
+
+    def _fake_eval_kl(_model: Any, _ids: np.ndarray, **kw: Any) -> dict[str, Any]:
+        seen_kl.append(kw)
+        return {
+            "n_seqs": 2,
+            "seq_len": 4,
+            "n_tokens": 8,
+            "mean_kl_mnats": 0.0,
+            "self_check": False,
+            "lm_head_parity": {"mode": "shared_verified", "parity_verified": True, "candidate_sha256": fp_a["sha256"]},
+        }
+
+    def _fake_gen(_eng: Any, prompts: list[str], **_kw: Any) -> tuple[list[dict[str, Any]], int]:
+        return [{"text": 'Answer: A {"x": 1} </think>\\boxed{1}', "finish_reason": "stop", "token_ids": [1]} for _ in prompts], 1
+
+    import fast_qwen3.engine as q3_eng_mod
+
+    monkeypatch.setattr(q3_eng_mod, "FastQwen3Engine", _DummyEngine)
+    monkeypatch.setattr(ptq_mod, "eval_cal_score_kl_mlx", _fake_eval_kl)
+    monkeypatch.setattr(ptq_mod, "_batched_free_generate_qwen3", _fake_gen)
+
+    stub_tok = types.SimpleNamespace(think_close_id=99, decode=lambda ids, **_k: "")
+    stub_model = types.SimpleNamespace()
+    stub_teacher = types.SimpleNamespace()
+
+    # Explicit vs NPZ fingerprint mismatch fails closed
+    with pytest.raises(ValueError, match="Explicit ref_lm_head_fingerprint does not match"):
+        ptq_mod.run_ptq_freerun_qwen3_eval(
+            model=stub_model,
+            tokenizer=stub_tok,
+            prompts_json=prompts_p,
+            ref_hidden_npz=ref_npz,
+            ref_lm_head_fingerprint=fp_b,
+            cal_score_min_seqs=2,
+            cal_score_seq_len=4,
+            run_sampled_math=False,
+        )
+
+    # Matching explicit fp + teacher_model + require_lm_head_fingerprint forwarded cleanly
+    rec1 = ptq_mod.run_ptq_freerun_qwen3_eval(
+        model=stub_model,
+        tokenizer=stub_tok,
+        prompts_json=prompts_p,
+        ref_hidden_npz=ref_npz,
+        ref_lm_head_fingerprint=fp_a,
+        teacher_model=stub_teacher,
+        require_lm_head_fingerprint=True,
+        cal_score_min_seqs=2,
+        cal_score_seq_len=4,
+        run_sampled_math=False,
+    )
+    assert seen_kl[-1]["ref_lm_head_fingerprint"] == fp_a
+    assert seen_kl[-1]["teacher_model"] is stub_teacher
+    assert seen_kl[-1]["require_lm_head_fingerprint"] is True
+    assert rec1["config"]["raw_unmasked_decode"] is True
+    assert rec1["config"]["repeat_penalty"] is False
+    assert rec1["config"]["abort_on_catastrophic_loop"] is False
+    assert rec1["config"]["lm_head_fingerprint_sha256"] == fp_a["sha256"]
+    assert rec1["config"]["lm_head_parity_mode"] == "shared_verified"
+    assert rec1["config"]["lm_head_parity_verified"] is True
+
+    # ref_logits_np forwarded cleanly when cal_score_npz supplies IDs
+    cal_npz = tmp_path / "cal.npz"
+    np.savez_compressed(cal_npz, cal_score_ids=cal_ids)
+    rl = np.zeros((2, 4, 8), dtype=np.float32)
+    ptq_mod.run_ptq_freerun_qwen3_eval(
+        model=stub_model,
+        tokenizer=stub_tok,
+        prompts_json=prompts_p,
+        cal_score_npz=cal_npz,
+        ref_logits_np=rl,
+        cal_score_min_seqs=2,
+        cal_score_seq_len=4,
+        run_sampled_math=False,
+    )
+    assert seen_kl[-1]["ref_logits_np"] is rl
+    assert seen_kl[-1]["ref_hidden_np"] is None
 

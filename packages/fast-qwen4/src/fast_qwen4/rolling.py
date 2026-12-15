@@ -15,7 +15,12 @@ import numpy as np
 
 from fast_shared._codec_trace import engine_trace
 from fast_shared.gdn_kernels import normalize_gdn_state_mode
-from fast_shared.grammar import gather_topk_stats_mlx
+from fast_shared.grammar import (
+    consume_tokens_non_poisoning,
+    gather_topk_stats_mlx,
+    rollback_matcher_exact,
+    validate_token_non_poisoning,
+)
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
 from fast_shared.prefix_tree import (
     ROOT_KEY,
@@ -397,7 +402,10 @@ def continue_b1_state(engine: FastQwen4Engine, state: Qwen4B1State) -> Generatio
             if picked < 0:
                 reason = "invalid_logits"
                 break
-            if matcher is not None and not matcher.validate_tokens([picked]):
+            vsz_b1 = int(getattr(engine.tokenizer, "vocab_size", 0) or 0) or None
+            if matcher is not None and not validate_token_non_poisoning(
+                matcher, picked, vocab_size=vsz_b1
+            ):
                 reason = "no_valid_token"
                 break
             if picked in stop_ids:
@@ -410,8 +418,11 @@ def continue_b1_state(engine: FastQwen4Engine, state: Qwen4B1State) -> Generatio
                 else:
                     reason = "stop"
                 break
-            if matcher is not None:
-                matcher.consume_token(picked)
+            if matcher is not None and not consume_tokens_non_poisoning(
+                matcher, [picked], allow_guard_fail_open=True, vocab_size=vsz_b1
+            ):
+                reason = "no_valid_token"
+                break
             output.append(picked)
             remaining -= 1
             if telemetry is not None and step is not None:
@@ -1975,7 +1986,20 @@ class FastQwen4RollingEngine:
                                 )
                                 cand = [int(t) for t in cand[:up_limit]]
                                 if cand:
-                                    n_acc = int(matcher.try_consume_tokens(cand))
+                                    vsz_up = int(getattr(self.engine.tokenizer, "vocab_size", 0) or 0) or None
+                                    if consume_tokens_non_poisoning(
+                                        matcher, cand, allow_guard_fail_open=True, vocab_size=vsz_up
+                                    ):
+                                        upfront_accepted = cand
+                                    else:
+                                        upfront_accepted = []
+                                        for tok_u in cand:
+                                            if not consume_tokens_non_poisoning(
+                                                matcher, [tok_u], allow_guard_fail_open=True, vocab_size=vsz_up
+                                            ):
+                                                break
+                                            upfront_accepted.append(tok_u)
+                                    n_acc = len(upfront_accepted)
                                     if n_acc > 0:
                                         slot.output_ids.extend(upfront_accepted)
                                         slot.remaining_tokens -= n_acc
@@ -2088,7 +2112,20 @@ class FastQwen4RollingEngine:
                             )
                             cand = [int(t) for t in cand[:ff_limit]]
                             if cand:
-                                n_acc = int(slot.matcher.try_consume_tokens(cand))
+                                vsz_ff = int(getattr(self.engine.tokenizer, "vocab_size", 0) or 0) or None
+                                if consume_tokens_non_poisoning(
+                                    slot.matcher, cand, allow_guard_fail_open=True, vocab_size=vsz_ff
+                                ):
+                                    accepted = cand
+                                else:
+                                    accepted = []
+                                    for tok_f in cand:
+                                        if not consume_tokens_non_poisoning(
+                                            slot.matcher, [tok_f], allow_guard_fail_open=True, vocab_size=vsz_ff
+                                        ):
+                                            break
+                                        accepted.append(tok_f)
+                                n_acc = len(accepted)
                                 if n_acc > 0:
                                     loop_cut = None
                                     if loop_abort:
@@ -2105,7 +2142,7 @@ class FastQwen4RollingEngine:
                                     if loop_cut is not None:
                                         extra = n_acc - loop_cut
                                         if extra > 0:
-                                            slot.matcher.rollback(extra)
+                                            rollback_matcher_exact(slot.matcher, extra)
                                         accepted = accepted[:loop_cut]
                                         slot.output_ids.extend(accepted)
                                         slot.remaining_tokens -= len(accepted)
@@ -2393,7 +2430,10 @@ class FastQwen4RollingEngine:
             slot.finish_reason = "invalid_logits"
             slot.finished = True
             return
-        if slot.matcher is not None and not slot.matcher.validate_tokens([picked]):
+        vsz_s = int(getattr(self.engine.tokenizer, "vocab_size", 0) or 0) or None
+        if slot.matcher is not None and not validate_token_non_poisoning(
+            slot.matcher, picked, vocab_size=vsz_s
+        ):
             slot.finish_reason = "no_valid_token"
             slot.finished = True
             return
@@ -2404,8 +2444,12 @@ class FastQwen4RollingEngine:
                 slot.finish_reason = "stop"
             slot.finished = True
             return
-        if slot.matcher is not None:
-            slot.matcher.consume_token(picked)
+        if slot.matcher is not None and not consume_tokens_non_poisoning(
+            slot.matcher, [picked], allow_guard_fail_open=True, vocab_size=vsz_s
+        ):
+            slot.finish_reason = "no_valid_token"
+            slot.finished = True
+            return
         slot.output_ids.append(picked)
         slot.remaining_tokens -= 1
         if slot.telemetry is not None and step_tel is not None:

@@ -17,6 +17,7 @@ import platform
 import re
 import resource
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -234,14 +235,171 @@ def peak_footprint_gb(pid: int | None = None) -> float:
     return float(get_unified_memory_footprint(pid=pid)["peak_footprint_gb"])
 
 
+_MODEL_SYMLINK_SUFFIXES: tuple[str, ...] = (
+    ".safetensors",
+    ".bin",
+    ".gguf",
+    ".npz",
+    ".mlpackage",
+    ".mlmodelc",
+)
+_ML_BUNDLE_DIR_SUFFIXES: tuple[str, ...] = (".mlpackage", ".mlmodelc")
+_MAX_SYMLINK_SCAN_DEPTH: int = 1
+_MAX_ML_BUNDLE_SCAN_DEPTH: int = 4
+_MAX_SYMLINK_SCAN_ENTRIES: int = 4096
+
+
+def _resolve_symlink_fast(
+    entry_path: str,
+    cur_dir: str,
+    canon_parent_cache: dict[str, str | None],
+) -> tuple[str, os.stat_result] | None:
+    """Resolve ``entry_path`` strictly (skipping broken links/cycles), caching canonical parent dirs.
+
+    ``cur_dir`` MUST already be canonical (symlink-free) so leading ``..`` segments resolve lexically.
+    """
+    try:
+        link = os.readlink(entry_path)
+    except OSError:
+        return None
+    if link and link != "." and not link.endswith(("/", "/.")):
+        parent: str | None = None
+        leaf = ""
+        if os.path.isabs(link):
+            if ".." not in link.split("/"):
+                parent, leaf = os.path.split(os.path.normpath(link))
+        else:
+            parts = [p for p in link.split("/") if p and p != "."]
+            n_up = 0
+            while n_up < len(parts) and parts[n_up] == "..":
+                n_up += 1
+            rest = parts[n_up:]
+            if rest and ".." not in rest:
+                base = cur_dir
+                for _ in range(n_up):
+                    base = os.path.dirname(base)
+                parent = os.path.join(base, *rest[:-1]) if len(rest) > 1 else base
+                leaf = rest[-1]
+        if parent is not None and leaf and leaf not in (".", ".."):
+            if parent in canon_parent_cache:
+                canon_parent = canon_parent_cache[parent]
+            else:
+                try:
+                    canon_parent = os.path.realpath(parent, strict=True)
+                except (OSError, RuntimeError):
+                    canon_parent = None
+                canon_parent_cache[parent] = canon_parent
+            if canon_parent is None:
+                return None
+            cand = os.path.join(canon_parent, leaf)
+            try:
+                st = os.lstat(cand)
+            except OSError:
+                return None
+            if not stat.S_ISLNK(st.st_mode):
+                return cand, st
+    try:
+        target = os.path.realpath(entry_path, strict=True)
+        return target, os.stat(target)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _expand_dir_model_symlinks(dir_path: str, dir_prefix: str) -> list[str]:
+    """Return resolved targets for symlinked model artifacts under ``dir_path`` outside ``dir_prefix``."""
+    expanded: list[str] = []
+    visited_dirs: set[tuple[int, int]] = set()
+    try:
+        st_root = os.stat(dir_path)
+        visited_dirs.add((st_root.st_dev, st_root.st_ino))
+    except OSError:
+        return expanded
+
+    canon_parent_cache: dict[str, str | None] = {dir_path: dir_path}
+    stack: list[tuple[str, int, bool]] = [(dir_path, 0, dir_path.lower().endswith(_ML_BUNDLE_DIR_SUFFIXES))]
+    seen_entries = 0
+    while stack:
+        cur_dir, depth, in_bundle = stack.pop()
+        canon_parent_cache.setdefault(cur_dir, cur_dir)
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        sub_dirs: list[tuple[str, int, bool]] = []
+        for entry in entries:
+            seen_entries += 1
+            if seen_entries > _MAX_SYMLINK_SCAN_ENTRIES:
+                return expanded
+            name_low = entry.name.lower()
+            try:
+                is_link = entry.is_symlink()
+            except OSError:
+                continue
+            if is_link:
+                if not name_low.endswith(_MODEL_SYMLINK_SUFFIXES):
+                    continue
+                resolved = _resolve_symlink_fast(entry.path, cur_dir, canon_parent_cache)
+                if resolved is None:
+                    continue
+                target, st_t = resolved
+                if stat.S_ISDIR(st_t.st_mode):
+                    t_prefix = target.rstrip("/") + "/"
+                    if t_prefix != dir_prefix and not t_prefix.startswith(dir_prefix):
+                        expanded.append(t_prefix)
+                elif stat.S_ISREG(st_t.st_mode):
+                    if not target.startswith(dir_prefix):
+                        expanded.append(target)
+                continue
+
+            if entry.name.startswith("."):
+                continue
+            child_is_bundle = in_bundle or name_low.endswith(_ML_BUNDLE_DIR_SUFFIXES)
+            child_max_depth = _MAX_ML_BUNDLE_SCAN_DEPTH if child_is_bundle else _MAX_SYMLINK_SCAN_DEPTH
+            if depth >= child_max_depth:
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                st_sub = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            key = (st_sub.st_dev, st_sub.st_ino)
+            if key in visited_dirs:
+                continue
+            visited_dirs.add(key)
+            sub_dirs.append((entry.path, depth + 1, child_is_bundle))
+        for sub in reversed(sub_dirs):
+            stack.append(sub)
+    return expanded
+
+
 def _normalize_model_prefixes(model_directories: Sequence[str | Path] | None) -> tuple[str, ...]:
     if not model_directories:
         return ()
     out: list[str] = []
     for raw in model_directories:
-        rp = os.path.realpath(os.fspath(raw))
-        if os.path.isfile(rp):
+        raw_str = os.path.expanduser(os.fspath(raw))
+        try:
+            rp = os.path.realpath(raw_str, strict=True)
+            st = os.stat(rp)
+        except FileNotFoundError:
+            if os.path.islink(raw_str.rstrip("/") or "/"):
+                continue
+            try:
+                rp = os.path.realpath(raw_str)
+            except (OSError, RuntimeError):
+                continue
+            out.append(rp.rstrip("/") + "/")
+            continue
+        except (OSError, RuntimeError):
+            continue
+        if stat.S_ISREG(st.st_mode):
             out.append(rp)
+        elif stat.S_ISDIR(st.st_mode):
+            dir_prefix = rp.rstrip("/") + "/"
+            out.append(dir_prefix)
+            out.extend(_expand_dir_model_symlinks(rp, dir_prefix))
         else:
             out.append(rp.rstrip("/") + "/")
     return tuple(dict.fromkeys(out))

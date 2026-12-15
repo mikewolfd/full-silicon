@@ -100,6 +100,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_v23_track_b_cpu.py \
 		packages/fast-shared/tests/test_rd_winners_cpu.py \
 		packages/fast-shared/tests/test_bench_memory.py \
+		packages/fast-shared/tests/test_bench_symlink_expand_cpu.py \
 		packages/fast-shared/tests/test_hw_check_apple11_cpu.py \
 		packages/fast-shared/tests/test_bench_substrate_w10_cpu.py \
 		packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
@@ -153,6 +154,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_kv_sketch_d512_cpu.py \
 		packages/fast-shared/tests/test_l5_metal_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_lock_cpu.py \
+		packages/fast-shared/tests/test_ptq_freerun_cpu.py \
 		packages/fast-shared/tests/test_proud_e2e_wiring_cpu.py \
 		packages/fast-shared/tests/test_refspec_bridge_cpu.py \
 		packages/fast-shared/tests/test_sampling_fastpath_cpu.py \
@@ -299,6 +301,8 @@ test-cpu: hw-check
 	NO_PROXY=127.0.0.1,localhost http_proxy= https_proxy= HTTP_PROXY= HTTPS_PROXY= $(PYTHON) -m pytest -v \
 		packages/fast-qwen3/tests/test_fast_qwen3_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_gdn_state_cpu.py \
+		packages/fast-qwen3/tests/test_qwen3_engine_raw_decode_cpu.py \
+		packages/fast-qwen3/tests/test_qwen3_batched_think_ydl1_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_gdn_exact_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_rolling_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_multimodal_rolling_cpu.py \
