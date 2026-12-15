@@ -856,7 +856,10 @@ export async function loadSearch({ onBackend = () => {}, info: providedInfo = nu
       },
       info,
     );
-    const referenceHits = await runCpuStage1Probe(query);
+    // Validate exact FP32 WebGPU Top-R against exact FP32 CPU reference (not 6-bit LUT FastScan),
+    // while still warming the active WASM CPU path before the timing race below.
+    const referenceHits = cpuStage1TopR(query);
+    if (wasmReady) await runCpuStage1Probe(query);
     const candidateHits = await gpu.scan(query);
     if (!verifyTopRParity(referenceHits, candidateHits, 2e-5)) {
       throw new Error("WebGPU failed the CPU score check");

@@ -46,3 +46,14 @@ Omit `--bge` for JSON query vectors (standalone mode imports neither `fast_bge_s
 .venv/bin/fast-worker run --profile bench --cpu-cores 4 -e TMPDIR=/private/tmp -- \
   node packages/fast-search/examples/vpack-webgpu/benchmark.mjs .venv/bin/python
 ```
+
+For the 4-pass real-browser Chromium (dual COOP/COEP + fault/sentinel chaos) and WebKit E2E suite (pass all asset paths via CLI flags; see `--help`):
+
+```sh
+.venv/bin/fast-worker run --profile bench --cpu-cores 4 -e TMPDIR=/private/tmp \
+  -e NODE_PATH="$HOME/.cache/fast-silicon/pw-node/node_modules" -- \
+  node packages/fast-search/examples/vpack-webgpu/chaos_e2e.mjs .venv/bin/python \
+    --bundle /path/to/range_bundle --wasm-dir /path/to/wasm_pkg \
+    --fsq1 /path/to/encoder.fsq1 --parity /path/to/parity.json \
+    --out /path/to/receipt_3b_chaos_e2e.json
+```
