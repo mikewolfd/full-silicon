@@ -50,7 +50,11 @@ from fast_qwen4._head import (
     lm_head_topk_row,
 )
 from fast_qwen4.model import ColdLMHeadWrapper
-from fast_qwen4.packager import PackOmxReport, pack_omx_xort_checkpoint
+from fast_qwen4.packager import (
+    MixedBitCalibration,
+    PackOmxReport,
+    pack_omx_xort_checkpoint,
+)
 from fast_shared.cold_head import (
     BitWovenQ8ColdLMHead,
     ColdLMHead,
@@ -62,6 +66,7 @@ from fast_shared.cold_head import (
 )
 from fast_shared.mixed_bit_calibrator import classify_protected_trunk_tensor
 from fast_shared.safetensors_stream import (
+    PackResumeIntegrityError,
     PackResumeMismatchError,
     array_to_raw_tensor,
     scan_checkpoint_tensors,
@@ -1412,3 +1417,438 @@ def test_decimal_gb_vs_gib_16gb_budget_accounting() -> None:
     assert wired_total == 11_133_280_858
     assert wired_total + 900_000_000 <= cap_78_gb  # 4K B=1
     assert wired_total + 1_200_000_000 <= cap_78_gb  # 4K B=4
+
+
+# ---------------------------------------------------------------------------
+# 5. Blind-review regression tests (P1-1..P1-3, P2-1..P2-4, P2-6)
+# ---------------------------------------------------------------------------
+
+
+def test_p2_6_oq4e_shaped_config_no_text_config_quantization_shadow(tmp_path: Path) -> None:
+    cfg = _mini_cfg(
+        num_layers=3,
+        num_experts=4,
+        hidden_size=128,
+        vocab_size=64,
+        layer_types=["linear_attention", "full_attention", "linear_attention"],
+    )
+    base = tmp_path / "base_oq4e_shape"
+    _write_sharded_checkpoint(
+        base,
+        cfg,
+        embed_mode="q8",
+        lm_head_mode="q8",
+        trunk_q8=True,
+        moe_q4=False,
+        wrap_text_config=True,
+        seed=6161,
+    )
+    # Match real Qwen4-35B-A3B-oQ4e-mtp: `quantization` only at top level, global-only
+    # `quantization_config` at top level, and neither key inside `text_config`.
+    cfg_doc = json.loads((base / "config.json").read_text())
+    cfg_doc["text_config"].pop("quantization", None)
+    cfg_doc["text_config"].pop("quantization_config", None)
+    cfg_doc["quantization_config"] = {"bits": 4, "group_size": 64, "mode": "affine"}
+    cfg_doc["quantization"]["bits"] = 4
+    (base / "config.json").write_text(json.dumps(cfg_doc, indent=2) + "\n")
+
+    out = tmp_path / "out_oq4e_shape"
+    rep = pack_omx_xort_checkpoint(
+        base,
+        out,
+        hot_format="affine_q4_g64",
+        n_hot=4,
+        bitwoven_lm_head=True,
+        use_rushton_trunk=True,
+        trunk_target_bpw=4.5,
+    )
+    assert rep.trunk_requantized_stems > 0
+    out_cfg = json.loads((out / "config.json").read_text())
+    assert "quantization" not in out_cfg["text_config"]
+    assert "quantization_config" not in out_cfg["text_config"]
+    pfx = "language_model.model."
+    # Preserved non-trunk & protected Q8 overrides must NOT be shadowed.
+    assert out_cfg["quantization"][f"{pfx}embed_tokens"]["bits"] == 8
+    assert out_cfg["quantization"][f"{pfx}layers.0.linear_attn.in_proj_qkv"]["bits"] == 8
+    assert out_cfg["quantization"][f"{pfx}layers.1.self_attn.q_proj"]["bits"] == 8
+    assert out_cfg["quantization"][f"{pfx}layers.2.linear_attn.in_proj_qkv"]["bits"] == 4
+    # Reload with resident embed_tokens so `_quant_spec` validates every preserved Q8 override.
+    m = load_qwen4_model(out, mmap_embeddings=False, fp32_router=True)
+    m.close()
+
+    # Dense-BF16 source (neither root nor text_config has `quantization`): create top-level only.
+    base_dense = tmp_path / "base_dense"
+    _write_sharded_checkpoint(
+        base_dense, cfg, embed_mode="bf16", lm_head_mode="bf16", trunk_q8=False, moe_q4=False, wrap_text_config=True
+    )
+    d_doc = json.loads((base_dense / "config.json").read_text())
+    d_doc.pop("quantization", None)
+    d_doc.pop("quantization_config", None)
+    d_doc["text_config"].pop("quantization", None)
+    d_doc["text_config"].pop("quantization_config", None)
+    (base_dense / "config.json").write_text(json.dumps(d_doc, indent=2) + "\n")
+    out_dense = tmp_path / "out_dense"
+    pack_omx_xort_checkpoint(
+        base_dense, out_dense, hot_format="affine_q4_g64", n_hot=4, trunk_target_bpw=4.5
+    )
+    dense_cfg = json.loads((out_dense / "config.json").read_text())
+    assert isinstance(dense_cfg.get("quantization"), dict) and dense_cfg["quantization"]
+    assert "quantization" not in dense_cfg["text_config"]
+    md = load_qwen4_model(out_dense, fp32_router=True)
+    md.close()
+
+
+def test_p2_6_trunk_budget_bytes_tight_intermediate_infeasible(tmp_path: Path) -> None:
+    cfg = _mini_cfg(
+        num_layers=4,
+        num_experts=4,
+        hidden_size=128,
+        vocab_size=64,
+        layer_types=["linear_attention"] * 4,
+    )
+    base = tmp_path / "base_budget"
+    _write_sharded_checkpoint(base, cfg, trunk_q8=True, moe_q4=False, seed=7171)
+
+    r45 = pack_omx_xort_checkpoint(
+        base, tmp_path / "r45", hot_format="affine_q4_g64", n_hot=4, use_rushton_trunk=True, trunk_target_bpw=4.5
+    )
+    r85 = pack_omx_xort_checkpoint(
+        base, tmp_path / "r85", hot_format="affine_q4_g64", n_hot=4, use_rushton_trunk=True, trunk_target_bpw=8.5
+    )
+    assert r45.trunk_bytes is not None and r85.trunk_bytes is not None
+    assert r45.trunk_bytes < r85.trunk_bytes
+
+    # Tight budget at exact `r45.trunk_bytes` must NOT overshoot (non2d_trunk_bytes accounted!).
+    r_tight = pack_omx_xort_checkpoint(
+        base,
+        tmp_path / "r_tight",
+        hot_format="affine_q4_g64",
+        n_hot=4,
+        use_rushton_trunk=True,
+        trunk_budget_bytes=r45.trunk_bytes,
+    )
+    assert r_tight.trunk_bytes is not None and r_tight.trunk_bytes <= r45.trunk_bytes
+    assert r_tight.trunk_bytes == r45.trunk_bytes
+
+    # Intermediate budget fits strictly and produces mixed bits.
+    mid_b = (r45.trunk_bytes + r85.trunk_bytes) // 2
+    r_mid = pack_omx_xort_checkpoint(
+        base,
+        tmp_path / "r_mid",
+        hot_format="affine_q4_g64",
+        n_hot=4,
+        use_rushton_trunk=True,
+        trunk_budget_bytes=mid_b,
+    )
+    assert r_mid.trunk_bytes is not None
+    assert r45.trunk_bytes < r_mid.trunk_bytes <= mid_b < r85.trunk_bytes
+    mid_cfg = json.loads((tmp_path / "r_mid" / "config.json").read_text())
+    unpin_bits = {
+        mid_cfg["quantization"][f"language_model.model.layers.{li}.linear_attn.{p}"]["bits"]
+        for li in (1, 2, 3)
+        for p in ("in_proj_qkv", "in_proj_z", "out_proj")
+    }
+    assert len(unpin_bits) >= 2
+
+    # Infeasible: 1 byte below floor (below pinned + min unpinned 2D + non-2D).
+    with pytest.raises(ValueError, match="Infeasible trunk_budget_bytes"):
+        pack_omx_xort_checkpoint(
+            base,
+            tmp_path / "r_fail_floor",
+            hot_format="affine_q4_g64",
+            n_hot=4,
+            use_rushton_trunk=True,
+            trunk_budget_bytes=r45.trunk_bytes - 1,
+        )
+
+    # Infeasible: below fixed non-2D trunk floor.
+    with pytest.raises(ValueError, match="non-2D trunk floor"):
+        pack_omx_xort_checkpoint(
+            base,
+            tmp_path / "r_fail_non2d",
+            hot_format="affine_q4_g64",
+            n_hot=4,
+            use_rushton_trunk=True,
+            trunk_budget_bytes=1,
+        )
+
+
+def test_p2_6_mid_layer_resume_rushton_kl_frozen_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _mini_cfg(
+        num_layers=4,
+        num_experts=4,
+        hidden_size=128,
+        vocab_size=64,
+        layer_types=["linear_attention"] * 4,
+    )
+    base = tmp_path / "base_res_kl"
+    _write_sharded_checkpoint(base, cfg, trunk_q8=True, moe_q4=False, seed=8181)
+
+    r45 = pack_omx_xort_checkpoint(
+        base, tmp_path / "ref45", hot_format="affine_q4_g64", n_hot=4, use_rushton_trunk=True, trunk_target_bpw=4.5
+    )
+    r85 = pack_omx_xort_checkpoint(
+        base, tmp_path / "ref85", hot_format="affine_q4_g64", n_hot=4, use_rushton_trunk=True, trunk_target_bpw=8.5
+    )
+    assert r45.trunk_bytes is not None and r85.trunk_bytes is not None
+    # One-third headroom puts L1/L2/L3 in active competition so coupling strictly changes the plan.
+    mid_b = r45.trunk_bytes + (r85.trunk_bytes - r45.trunk_bytes) // 3
+
+    # Identical traffic/distortion -> identical permutations, yet vastly different kl_frozen_layer.
+    traffic = np.tile(np.array([100.0, 50.0, 10.0, 1.0]), (4, 1))
+    dist = np.ones((4, 4), dtype=np.float64)
+    # cal_a puts 1e6 coupling at L2 -> huge pullback on L1 only (L1->8.5, L2->4.5 at 50% budget);
+    # cal_b puts 1e6 coupling at L3 -> equal pullback on L1 & L2 (L1->6.5, L2->6.5 at 50% budget);
+    # uniform coupling (no calibration) also keeps L1 & L2 balanced -> different from cal_a!
+    cal_a = MixedBitCalibration(
+        traffic_counts=traffic,
+        expert_distortion=dist,
+        kl_frozen_layer=np.array([1.0, 1.0, 1e6, 1.0], dtype=np.float64),
+    )
+    cal_b = MixedBitCalibration(
+        traffic_counts=traffic,
+        expert_distortion=dist,
+        kl_frozen_layer=np.array([1.0, 1.0, 1.0, 1e6], dtype=np.float64),
+    )
+    ref_a_dir = tmp_path / "ref_a"
+    ref_b_dir = tmp_path / "ref_b"
+    ref_u_dir = tmp_path / "ref_u"
+    rep_a = pack_omx_xort_checkpoint(
+        base, ref_a_dir, hot_format="affine_q4_g64", n_hot=4, calibration=cal_a,
+        use_rushton_trunk=True, trunk_budget_bytes=mid_b,
+    )
+    pack_omx_xort_checkpoint(
+        base, ref_b_dir, hot_format="affine_q4_g64", n_hot=4, calibration=cal_b,
+        use_rushton_trunk=True, trunk_budget_bytes=mid_b,
+    )
+    pack_omx_xort_checkpoint(
+        base, ref_u_dir, hot_format="affine_q4_g64", n_hot=4,
+        use_rushton_trunk=True, trunk_budget_bytes=mid_b,
+    )
+    man_a = json.loads((ref_a_dir / "pack_manifest.json").read_text())
+    man_b = json.loads((ref_b_dir / "pack_manifest.json").read_text())
+    man_u = json.loads((ref_u_dir / "pack_manifest.json").read_text())
+    assert man_a["pack_options"]["perm_sha256"] == man_b["pack_options"]["perm_sha256"]
+    assert man_a["extra"]["trunk_plan_sha256"] != man_b["extra"]["trunk_plan_sha256"]
+    assert man_a["extra"]["trunk_plan_sha256"] != man_u["extra"]["trunk_plan_sha256"]
+
+    # Interrupt right after layer 0 (layers 1, 2, 3 still pending!).
+    out_res = tmp_path / "res_mid"
+    orig_save = q4_pkg.save_pack_manifest_atomic
+    fired = False
+
+    def _fail_after_l0(od: Path, man: Any) -> Any:
+        nonlocal fired
+        res = orig_save(od, man)
+        if not fired and 0 in man.completed_layers and 1 not in man.completed_layers:
+            fired = True
+            raise RuntimeError("stop after layer 0")
+        return res
+
+    monkeypatch.setattr(q4_pkg, "save_pack_manifest_atomic", _fail_after_l0)
+    with pytest.raises(RuntimeError, match="stop after layer 0"):
+        pack_omx_xort_checkpoint(
+            base, out_res, hot_format="affine_q4_g64", n_hot=4, calibration=cal_a,
+            use_rushton_trunk=True, trunk_budget_bytes=mid_b,
+        )
+    monkeypatch.setattr(q4_pkg, "save_pack_manifest_atomic", orig_save)
+
+    # Resuming with modified kl_frozen_layer (same perm_sha256!) raises PackResumeMismatchError.
+    with pytest.raises(PackResumeMismatchError, match="trunk plan mismatch"):
+        pack_omx_xort_checkpoint(
+            base, out_res, hot_format="affine_q4_g64", n_hot=4, calibration=cal_b,
+            use_rushton_trunk=True, trunk_budget_bytes=mid_b, resume=True,
+        )
+
+    # Corrupting trunk_plan_sha256 fails closed with PackResumeIntegrityError.
+    mp = out_res / "pack_manifest.json"
+    orig_mp_text = mp.read_text()
+    tampered = json.loads(orig_mp_text)
+    tampered["extra"]["trunk_plan_sha256"] = "0" * 64
+    mp.write_text(json.dumps(tampered))
+    with pytest.raises(PackResumeIntegrityError, match="trunk_plan_targets SHA-256 mismatch"):
+        pack_omx_xort_checkpoint(
+            base, out_res, hot_format="affine_q4_g64", n_hot=4,
+            use_rushton_trunk=True, trunk_budget_bytes=mid_b, resume=True,
+        )
+    mp.write_text(orig_mp_text)
+
+    # Resuming WITHOUT calibration restores run-1's exact trunk plan & trunk_bytes!
+    rep_res = pack_omx_xort_checkpoint(
+        base, out_res, hot_format="affine_q4_g64", n_hot=4,
+        use_rushton_trunk=True, trunk_budget_bytes=mid_b, resume=True,
+    )
+    assert rep_res.layers_resumed == [0]
+    assert rep_res.layers_packed_this_run == [1, 2, 3]
+    assert rep_res.trunk_bytes == rep_a.trunk_bytes
+    assert (
+        json.loads((out_res / "config.json").read_text())["quantization"]
+        == json.loads((ref_a_dir / "config.json").read_text())["quantization"]
+    )
+
+
+def test_p2_6_symlink_escape_hidden_mismatch_orphan_cleanup_and_non_mult_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _mini_cfg(num_layers=1, hidden_size=128, vocab_size=70)
+    ckpt = tmp_path / "ckpt_nm"
+    _write_sharded_checkpoint(ckpt, cfg, lm_head_mode="bf16", seed=9191)
+
+    # (d) Symlink escape in config.bitwoven_lm_head.
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"not-a-valid-st")
+    sym = ckpt / "link_hi4.safetensors"
+    sym.symlink_to(outside)
+    cfg_raw = json.loads((ckpt / "config.json").read_text())
+    cfg_raw["bitwoven_lm_head"] = {"hi4_file": "link_hi4.safetensors", "lo4_file": "link_hi4.safetensors"}
+    cfg_raw["text_config"]["bitwoven_lm_head"] = dict(cfg_raw["bitwoven_lm_head"])
+    (ckpt / "config.json").write_text(json.dumps(cfg_raw))
+    with pytest.raises(ValueError, match="escapes checkpoint directory"):
+        load_qwen4_model(ckpt)
+    sym.unlink()
+    cfg_raw.pop("bitwoven_lm_head")
+    cfg_raw["text_config"].pop("bitwoven_lm_head")
+    (ckpt / "config.json").write_text(json.dumps(cfg_raw))
+
+    # (e) hidden_size mismatch closes BitWovenQ8ColdLMHead cleanly.
+    bad_h = tmp_path / "bad_h"
+    bad_h.mkdir()
+    wh = mx.ones((70, 192), dtype=mx.bfloat16)
+    wq, sq, bq = mx.quantize(wh, group_size=64, bits=8, mode="affine")
+    mx.eval(wq, sq, bq)
+    save_q8_g64_bitwoven_safetensors(
+        bad_h / "hi4.safetensors", bad_h / "lo4.safetensors", pack_q8_g64_to_hi4_lo4(wq, sq, bq, group_size=64)
+    )
+    closed_count = 0
+    orig_close = BitWovenQ8ColdLMHead.close
+
+    def _spy_close(self: BitWovenQ8ColdLMHead) -> None:
+        nonlocal closed_count
+        closed_count += 1
+        orig_close(self)
+
+    monkeypatch.setattr(BitWovenQ8ColdLMHead, "close", _spy_close)
+    with pytest.raises(ValueError, match="hidden_size"):
+        load_qwen4_model(
+            ckpt,
+            resident_lm_head=False,
+            cold_head_hi4_path=bad_h / "hi4.safetensors",
+            cold_head_lo4_path=bad_h / "lo4.safetensors",
+        )
+    assert closed_count >= 1
+    monkeypatch.setattr(BitWovenQ8ColdLMHead, "close", orig_close)
+
+    # P2-4: non-2D lm_head.weight raises ValueError instead of IndexError.
+    bad_lm = tmp_path / "bad_lm_1d"
+    _write_sharded_checkpoint(bad_lm, cfg, add_bitwoven=True, stamp_bitwoven_cfg=False)
+    mx.save_safetensors(str(bad_lm / "lm_head.safetensors"), {"language_model.model.lm_head.weight": mx.zeros((70,), dtype=mx.bfloat16)})
+    with pytest.raises(ValueError, match="must be 2D"):
+        load_qwen4_model(
+            bad_lm,
+            resident_lm_head=False,
+            cold_head_hi4_path=bad_lm / "lm_head_hi4.safetensors",
+            cold_head_lo4_path=bad_lm / "lm_head_lo4.safetensors",
+        )
+
+    # P2-3: failing os.replace(lo_tmp, lo_dst) removes orphan lm_head_hi4.safetensors.
+    out_orphan = tmp_path / "out_orphan"
+    orig_rep = q4_pkg.os.replace
+
+    def _boom_lo(src: Any, dst: Any) -> None:
+        if str(dst).endswith("lm_head_lo4.safetensors"):
+            raise OSError("lo4 replace failed")
+        orig_rep(src, dst)
+
+    monkeypatch.setattr(q4_pkg.os, "replace", _boom_lo)
+    with pytest.raises(OSError, match="lo4 replace failed"):
+        pack_omx_xort_checkpoint(ckpt, out_orphan, hot_format="affine_q4_g64", n_hot=4, bitwoven_lm_head=True)
+    monkeypatch.setattr(q4_pkg.os, "replace", orig_rep)
+    assert not (out_orphan / "lm_head_hi4.safetensors").exists()
+    assert not (out_orphan / "lm_head_lo4.safetensors").exists()
+    assert not list((out_orphan / ".partial").glob("*.tmp"))
+
+    # (f) Non-multiple vocab_size=70 % bitwoven_chunk_rows=16 != 0 + active_vocab_size=50 < 70 + remapping.
+    out_nm = tmp_path / "out_nm"
+    pack_omx_xort_checkpoint(
+        ckpt, out_nm, hot_format="affine_q4_g64", n_hot=4, bitwoven_lm_head=True, bitwoven_chunk_rows=16
+    )
+    m_sub = load_qwen4_model(out_nm, active_vocab_size=50, sample_indices=[49, 10, 0, 25], fp32_router=True)
+    try:
+        assert m_sub.lm_head.size == 4
+        with BitWovenQ8ColdLMHead(out_nm / "lm_head_hi4.safetensors", out_nm / "lm_head_lo4.safetensors", 70) as bw_full:
+            assert bw_full.full_vocab_size == 70
+            x = mx.array(np.random.default_rng(5).standard_normal((128,)).astype(np.float32), dtype=mx.bfloat16)
+            got = m_sub.lm_head(x)
+            ref = bw_full.compute_full_logits_1d(x)[mx.array([49, 10, 0, 25])]
+            np.testing.assert_allclose(
+                np.asarray(got.astype(mx.float32)),  # guard: allow-fp32
+                np.asarray(ref.astype(mx.float32)),  # guard: allow-fp32
+                atol=1e-2,
+            )
+    finally:
+        m_sub.close()
+
+
+def test_p2_1_p2_2_wrapper_empty_vocab_all_nan_zero_scans_and_inf_rows(tmp_path: Path) -> None:
+    # v_size == 0 must return empty arrays with 0 calls to rows / compute_full_logits_1d.
+    class _EmptyCold:
+        size = 0
+        spec = None
+        calls = 0
+
+        def rows(self, _idx: Any) -> Any:
+            self.calls += 1
+            raise AssertionError("rows must not be called for v_size == 0")
+
+        def compute_full_logits_1d(self, _x: Any) -> Any:
+            self.calls += 1
+            raise AssertionError("compute_full_logits_1d must not be called for v_size == 0")
+
+    ec = _EmptyCold()
+    ew = ColdLMHeadWrapper(ec, tile_rows=16)
+    assert ew(mx.zeros((16,), dtype=mx.bfloat16)).shape == (0,)
+    assert ew(mx.zeros((4, 16), dtype=mx.bfloat16)).shape == (4, 0)
+    assert ew.exact_row(mx.zeros((16,), dtype=mx.bfloat16)).shape == (0,)
+    assert ec.calls == 0
+
+    # All-NaN fallback on ColdLMHead (tiled path) must scan 0 SSD tiles!
+    w = mx.array(np.random.default_rng(13).standard_normal((64, 128)).astype(np.float32), dtype=mx.bfloat16)
+    dp = tmp_path / "d.safetensors"
+    mx.save_safetensors(str(dp), {"w": w})
+    cold = ColdLMHead({"weight": (dp, "w")}, 64, spec=None)
+    wrap = ColdLMHeadWrapper(cold, tile_rows=16)
+    scan_calls = 0
+    orig_rows = cold.rows
+
+    def _spy(idx: Any) -> Any:
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_rows(idx)
+
+    cold.rows = _spy  # type: ignore[method-assign]
+    try:
+        out = wrap.argmax_batch(mx.full((3, 128), mx.nan, dtype=mx.float32))  # guard: allow-fp32
+        assert np.array_equal(np.asarray(out), np.array([-1, -1, -1], dtype=np.int32))
+        assert scan_calls == 0
+    finally:
+        wrap.close()
+
+    # Mixed [finite, +inf, NaN] rows on BitWovenQ8ColdLMHead route inf via tiled fallback cleanly.
+    wq, sq, bq = mx.quantize(w, group_size=64, bits=8, mode="affine")
+    mx.eval(wq, sq, bq)
+    hi_p, lo_p = tmp_path / "hi.safetensors", tmp_path / "lo.safetensors"
+    save_q8_g64_bitwoven_safetensors(hi_p, lo_p, pack_q8_g64_to_hi4_lo4(wq, sq, bq, group_size=64))
+    with BitWovenQ8ColdLMHead(hi_p, lo_p, 64, hi4_resident=True) as bw:
+        wbw = ColdLMHeadWrapper(bw, tile_rows=16)
+        xf = mx.array(np.random.default_rng(19).standard_normal((1, 128)).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
+        exp_fin = int(wbw.argmax_batch(xf)[0].item())
+        mixed = mx.concatenate(
+            [xf, mx.full((1, 128), mx.inf, dtype=mx.float32), mx.full((1, 128), mx.nan, dtype=mx.float32)],  # guard: allow-fp32
+            axis=0,
+        )
+        got = wbw.argmax_batch(mixed)
+        assert int(got[0].item()) == exp_fin
+        assert int(got[2].item()) == -1
+

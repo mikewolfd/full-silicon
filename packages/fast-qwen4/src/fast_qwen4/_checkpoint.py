@@ -1092,7 +1092,7 @@ def _read_st_tensor_info(
         by_path[Path(path)].append((field, key))
     info: dict[str, tuple[str, tuple[int, ...]]] = {}
     for path, items in by_path.items():
-        with SafeTensorMMap(path, use_mmap=False) as sf:
+        with SafeTensorMMap(path, use_mmap=False, nocache=True) as sf:
             for field, key in items:
                 tr = sf.tensor(key)
                 info[field] = (tr.kind, tuple(int(d) for d in tr.shape))
@@ -1110,7 +1110,7 @@ def _read_raw_sources_to_mx(
         by_path[Path(path)].append((field, key))
     out: dict[str, mx.array] = {}
     for path, items in by_path.items():
-        with SafeTensorMMap(path, use_mmap=False) as sf:
+        with SafeTensorMMap(path, use_mmap=False, nocache=True) as sf:
             for field, key in items:
                 tr = sf.tensor(key)
                 dt = np.dtype(SAFETENSORS_DTYPES[tr.kind])
@@ -1789,7 +1789,12 @@ def load_qwen4_model(
             if cold_head_hi4_path is not None:
                 if "weight" in lm_head_sources:
                     lm_info = _read_st_tensor_info({"weight": lm_head_sources["weight"]})
-                    expected_vocab = int(lm_info["weight"][1][0])
+                    lm_shape = lm_info["weight"][1]
+                    if len(lm_shape) != 2:
+                        raise ValueError(
+                            f"lm_head.weight must be 2D, got shape {lm_shape}"
+                        )
+                    expected_vocab = int(lm_shape[0])
                 else:
                     expected_vocab = int(config.vocab_size)
                 bw_head = _open_bitwoven_head(

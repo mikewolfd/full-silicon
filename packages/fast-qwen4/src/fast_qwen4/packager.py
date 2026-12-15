@@ -60,6 +60,7 @@ from fast_shared.safetensors_stream import (
     PACK_MANIFEST_SCHEMA_VERSION,
     PackManifest,
     PackResumeIntegrityError,
+    PackResumeMismatchError,
     PackShardRecord,
     SAFETENSORS_DTYPE_ITEMSIZE as _DTYPE_ITEMSIZE,
     SAFETENSORS_FLOAT_DTYPES as _FLOAT_DTYPES,
@@ -2245,10 +2246,19 @@ def _write_bitwoven_pair_atomic(
     lo_tmp = partial_dir / "lm_head_lo4.safetensors.tmp"
     hi_dst = odir / "lm_head_hi4.safetensors"
     lo_dst = odir / "lm_head_lo4.safetensors"
+    hi_replaced = False
     try:
         hi_payload, lo_payload = save_q8_g64_bitwoven_safetensors(hi_tmp, lo_tmp, packed)
         os.replace(hi_tmp, hi_dst)
+        hi_replaced = True
         os.replace(lo_tmp, lo_dst)
+    except BaseException:
+        if hi_replaced:
+            try:
+                hi_dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     finally:
         hi_tmp.unlink(missing_ok=True)
         lo_tmp.unlink(missing_ok=True)
@@ -2586,6 +2596,45 @@ def _requantize_trunk_stem_to_wire(
     return out
 
 
+def _compute_trunk_plan_digest(
+    plan_targets: Mapping[str, Sequence[int]],
+) -> tuple[dict[str, list[int]], str]:
+    canon = {str(k): [int(v[0]), int(v[1])] for k, v in sorted(plan_targets.items())}
+    digest = hashlib.sha256(
+        json.dumps(canon, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return canon, digest
+
+
+def _recompute_trunk_bytes(
+    solved_targets: Mapping[str, tuple[int, int]],
+    solved_bytes: int,
+    restored_targets: Mapping[str, tuple[int, int]],
+    stem_src_map: Mapping[str, Mapping[str, Any]],
+    *,
+    scale_itemsize: int,
+) -> int:
+    total = int(solved_bytes)
+    for raw_stem in set(solved_targets) | set(restored_targets):
+        info = stem_src_map[raw_stem]
+        n_out, k_in = int(info["shape"][0]), int(info["shape"][1])
+        src_nb = int(info["src_nbytes"])
+        old_spec = solved_targets.get(raw_stem)
+        new_spec = restored_targets.get(raw_stem)
+        old_nb = (
+            src_nb
+            if old_spec is None
+            else _affine_tensor_bytes(n_out, k_in, old_spec[0], old_spec[1], scale_itemsize=scale_itemsize)
+        )
+        new_nb = (
+            src_nb
+            if new_spec is None
+            else _affine_tensor_bytes(n_out, k_in, new_spec[0], new_spec[1], scale_itemsize=scale_itemsize)
+        )
+        total += new_nb - old_nb
+    return int(total)
+
+
 def _plan_protected_trunk_compression(
     *,
     config: Qwen4Config,
@@ -2859,7 +2908,22 @@ def _plan_protected_trunk_compression(
 
         if free_recs:
             if trunk_budget_bytes is not None:
-                eff_budget: int | None = int(trunk_budget_bytes)
+                if int(trunk_budget_bytes) < int(non2d_trunk_bytes):
+                    raise ValueError(
+                        f"Infeasible trunk_budget_bytes={int(trunk_budget_bytes)}: "
+                        f"below fixed non-2D trunk floor ({int(non2d_trunk_bytes)} B) "
+                        f"by {int(non2d_trunk_bytes) - int(trunk_budget_bytes)} B."
+                    )
+                min_free_2d = sum(min(int(bmap[b]) for b in vbpws) for _rec, vbpws, bmap in free_recs)
+                eff_budget: int | None = int(trunk_budget_bytes) - int(non2d_trunk_bytes)
+                if eff_budget < int(pinned_bytes_est) + int(min_free_2d):
+                    min_tot = int(non2d_trunk_bytes) + int(pinned_bytes_est) + int(min_free_2d)
+                    raise ValueError(
+                        f"Infeasible trunk_budget_bytes={int(trunk_budget_bytes)}: "
+                        f"non-2D ({int(non2d_trunk_bytes)} B) + pinned 2D ({int(pinned_bytes_est)} B) + "
+                        f"min unpinned 2D ({int(min_free_2d)} B) = {min_tot} B "
+                        f"exceeds budget by {min_tot - int(trunk_budget_bytes)} B."
+                    )
             elif trunk_target_bpw is not None:
                 tb_canon = _canonical_bpw(trunk_target_bpw)
                 free_target = 0
@@ -2877,6 +2941,8 @@ def _plan_protected_trunk_compression(
                 )
             else:
                 coupling[:num_layers] = 1.0
+            # Trunk-only solve (`pi_counts_or_probs=None` -> `has_moe=False`); Wave 0B lossy
+            # MoE expert repacks are already gated upstream by `_check_omx_lossy_fences`.
             src_fmt = (
                 "bf16"
                 if (has_bf16_source or not base_is_quantized)
@@ -2915,7 +2981,11 @@ def _plan_protected_trunk_compression(
     for rec in records:
         raw_stem = rec["raw_stem"]
         src_info = rec["src_info"]
-        stem_src_map[raw_stem] = src_info
+        stem_src_map[raw_stem] = {
+            **src_info,
+            "src_nbytes": int(rec["src_nbytes"]),
+            "is_pinned": bool(rec["is_pinned"]),
+        }
         spec = chosen_specs.get(raw_stem)
         if spec is None or rec["is_pinned"]:
             total_trunk_bytes += int(rec["src_nbytes"])
@@ -2932,6 +3002,13 @@ def _plan_protected_trunk_compression(
         targets[raw_stem] = (t_bits, t_gs)
         total_trunk_bytes += _affine_tensor_bytes(
             rec["n_out"], rec["k_in"], t_bits, t_gs, scale_itemsize=target_scale_itemsize
+        )
+
+    if trunk_budget_bytes is not None and int(total_trunk_bytes) > int(trunk_budget_bytes):
+        raise ValueError(
+            f"Infeasible trunk_budget_bytes={int(trunk_budget_bytes)}: "
+            f"planned trunk_bytes ({int(total_trunk_bytes)} B, incl. {int(non2d_trunk_bytes)} B non-2D) "
+            f"exceeds budget by {int(total_trunk_bytes) - int(trunk_budget_bytes)} B."
         )
 
     return targets, stem_src_map, int(pinned_count), int(total_trunk_bytes)
@@ -3496,6 +3573,20 @@ def _pack_omx_xort_checkpoint_guarded(
             permutations=eff_permutations,
         )
         cal_source = dummy_cal.source
+        if use_rushton_trunk and (calibration is not None or calibration_path is not None):
+            if calibration_path is not None:
+                _cal_tmp = MixedBitCalibration.from_json_file(
+                    calibration_path, num_layers=l_cnt, num_experts=e_cnt
+                )
+            else:
+                _cal_tmp = (
+                    calibration
+                    if isinstance(calibration, MixedBitCalibration)
+                    else MixedBitCalibration.from_dict(
+                        calibration, num_layers=l_cnt, num_experts=e_cnt, source="in_memory"
+                    )
+                )
+            cal_kl_frozen = _cal_tmp.kl_frozen_layer
     elif (
         n_hot_seq is not None
         and calibration is None
@@ -3696,6 +3787,7 @@ def _pack_omx_xort_checkpoint_guarded(
         "allow_lossy_trunk_repack": bool(allow_lossy_trunk_repack),
     }
 
+    plan_targets_json, plan_targets_sha = _compute_trunk_plan_digest(trunk_targets)
     if resume:
         manifest = load_and_validate_pack_manifest_for_resume(
             odir,
@@ -3706,6 +3798,72 @@ def _pack_omx_xort_checkpoint_guarded(
             expected_num_layers=l_cnt,
             expected_pack_options=pack_options,
         )
+        if trunk_active or "trunk_plan_targets" in manifest.extra or "trunk_plan_sha256" in manifest.extra:
+            saved_raw_targets = manifest.extra.get("trunk_plan_targets")
+            saved_raw_sha = manifest.extra.get("trunk_plan_sha256")
+            if not isinstance(saved_raw_targets, Mapping) or not isinstance(saved_raw_sha, str) or not saved_raw_sha:
+                raise PackResumeIntegrityError(
+                    "Cannot --resume: missing or malformed trunk_plan_targets / trunk_plan_sha256 in pack_manifest.json"
+                )
+            restored_targets: dict[str, tuple[int, int]] = {}
+            for rk, rv in saved_raw_targets.items():
+                if (
+                    not isinstance(rk, str)
+                    or not isinstance(rv, Sequence)
+                    or isinstance(rv, (str, bytes, bytearray))
+                    or len(rv) != 2
+                    or isinstance(rv[0], bool)
+                    or isinstance(rv[1], bool)
+                    or not isinstance(rv[0], (int, np.integer))
+                    or not isinstance(rv[1], (int, np.integer))
+                ):
+                    raise PackResumeIntegrityError(
+                        f"Cannot --resume: malformed trunk_plan_targets entry for {rk!r}: {rv!r}"
+                    )
+                spec_pair = (int(rv[0]), int(rv[1]))
+                if spec_pair not in _AFFINE_SPEC_TO_BPW:
+                    raise PackResumeIntegrityError(
+                        f"Cannot --resume: unsupported trunk_plan_targets spec {spec_pair!r} for {rk!r}"
+                    )
+                if trunk_active:
+                    if rk not in trunk_stem_src_map:
+                        raise PackResumeIntegrityError(
+                            f"Cannot --resume: trunk_plan_targets references unknown stem {rk!r}"
+                        )
+                    if trunk_stem_src_map[rk].get("is_pinned"):
+                        raise PackResumeIntegrityError(
+                            f"Cannot --resume: trunk_plan_targets references pinned stem {rk!r}"
+                        )
+                restored_targets[rk] = spec_pair
+            saved_canon, saved_sha_calc = _compute_trunk_plan_digest(restored_targets)
+            if saved_sha_calc != saved_raw_sha:
+                raise PackResumeIntegrityError(
+                    "Cannot --resume: trunk_plan_targets SHA-256 mismatch in pack_manifest.json "
+                    f"(expected {saved_raw_sha}, computed {saved_sha_calc})"
+                )
+            if calibration is None and calibration_path is None and run_calibration is not True:
+                if trunk_active and trunk_bytes is not None:
+                    dt_norm = str(scale_dtype).strip().lower()
+                    s_item = 4 if dt_norm in ("float32", "f32", "fp32") else 2
+                    trunk_bytes = _recompute_trunk_bytes(
+                        trunk_targets,
+                        trunk_bytes,
+                        restored_targets,
+                        trunk_stem_src_map,
+                        scale_itemsize=s_item,
+                    )
+                    if trunk_budget_bytes is not None and int(trunk_bytes) > int(trunk_budget_bytes):
+                        raise PackResumeIntegrityError(
+                            f"Cannot --resume: restored trunk plan ({trunk_bytes} B) exceeds "
+                            f"trunk_budget_bytes ({trunk_budget_bytes} B)"
+                        )
+                trunk_targets = restored_targets
+            elif saved_sha_calc != plan_targets_sha or saved_canon != plan_targets_json:
+                raise PackResumeMismatchError(
+                    "Cannot --resume: solved trunk plan mismatch "
+                    f"(manifest sha={saved_sha_calc[:12]} != requested sha={plan_targets_sha[:12]}; "
+                    "calibration kl_frozen_layer or trunk allocation changed)"
+                )
         layers_resumed = sorted(int(li) for li in manifest.completed_layers)
     else:
         odir.mkdir(parents=True, exist_ok=True)
@@ -3728,6 +3886,8 @@ def _pack_omx_xort_checkpoint_guarded(
                 "router_verification": {},
                 "trunk_requant_overrides": {},
                 "trunk_requant_sources": {},
+                "trunk_plan_targets": plan_targets_json,
+                "trunk_plan_sha256": plan_targets_sha,
             },
         )
         _write_json_atomic(
@@ -4567,21 +4727,32 @@ def _pack_omx_xort_checkpoint_guarded(
                         ck = _canonical_omx_key(key_k)
                         if ck in ("lm_head", "lm_head.weight"):
                             qtbl.pop(key_k, None)
-            if trunk_overrides:
-                q_targets: list[dict[str, Any]] = []
-                if not isinstance(tbl_root.get("quantization"), dict):
-                    tbl_root["quantization"] = {}
-                q_targets.append(tbl_root["quantization"])
-                if isinstance(tbl_root.get("quantization_config"), dict):
-                    q_targets.append(tbl_root["quantization_config"])
-                for qtbl in q_targets:
-                    for raw_stem, ov in sorted(trunk_overrides.items()):
-                        canon_stem = _canonical_omx_key(raw_stem)
-                        for existing_k in list(qtbl):
-                            if _canonical_omx_key(existing_k) in (canon_stem, f"{canon_stem}.weight"):
-                                qtbl.pop(existing_k, None)
-                        qtbl[raw_stem] = dict(ov)
             tbl_root.pop("mixed_bit_experts", None)
+    if trunk_overrides:
+        # Only update already-present quantization dicts; never synthesize an empty
+        # `text_config["quantization"]` because `Qwen4Config.from_dict` shallow-merges
+        # `{**raw, **text_config}` and would shadow top-level quantization overrides.
+        tc_cfg = out_cfg.get("text_config") if isinstance(out_cfg.get("text_config"), dict) else None
+        q_targets: list[dict[str, Any]] = []
+        for tbl_root in (out_cfg, tc_cfg):
+            if tbl_root is None:
+                continue
+            for qk in ("quantization", "quantization_config"):
+                if isinstance(tbl_root.get(qk), dict):
+                    q_targets.append(tbl_root[qk])
+        has_quant_dict = isinstance(out_cfg.get("quantization"), dict) or (
+            tc_cfg is not None and isinstance(tc_cfg.get("quantization"), dict)
+        )
+        if not has_quant_dict:
+            out_cfg["quantization"] = {}
+            q_targets.append(out_cfg["quantization"])
+        for qtbl in q_targets:
+            for raw_stem, ov in sorted(trunk_overrides.items()):
+                canon_stem = _canonical_omx_key(raw_stem)
+                for existing_k in list(qtbl):
+                    if _canonical_omx_key(existing_k) in (canon_stem, f"{canon_stem}.weight"):
+                        qtbl.pop(existing_k, None)
+                qtbl[raw_stem] = dict(ov)
     omx_meta: dict[str, Any] = {
         "format": "omx_xort_v1",
         "xort_L": int(xort_L),

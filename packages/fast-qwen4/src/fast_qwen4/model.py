@@ -2886,9 +2886,9 @@ class ColdLMHeadWrapper(nn.Module):
         lead = tuple(int(d) for d in x.shape[:-1])
         n_rows = int(math.prod(lead)) if lead else 1
         v_size = self.size
+        if n_rows == 0 or v_size == 0:
+            return mx.zeros((*lead, v_size), dtype=self._out_dtype)
         if self._sample_indices is not None:
-            if n_rows == 0:
-                return mx.zeros((*lead, v_size), dtype=self._out_dtype)
             if v_size <= self._tile_rows:
                 return self._cold.rows(self._sample_indices)(x)
             x_2d = x.reshape(1, -1) if x.ndim == 1 else x.reshape(n_rows, int(x.shape[-1]))
@@ -2902,8 +2902,6 @@ class ColdLMHeadWrapper(nn.Module):
             return out.reshape(v_size) if x.ndim == 1 else out.reshape(*lead, v_size)
         if x.ndim == 1:
             return self._cold.compute_full_logits_1d(x)
-        if n_rows == 0:
-            return mx.zeros((*lead, v_size), dtype=self._out_dtype)
         x_2d = x.reshape(n_rows, int(x.shape[-1]))
         tiles = []
         # Stream each vocab tile once across all R rows (1 SSD pass instead of R).
@@ -2915,6 +2913,8 @@ class ColdLMHeadWrapper(nn.Module):
         return mx.concatenate(tiles, axis=-1).reshape(*lead, v_size)
 
     def exact_row(self, x: mx.array) -> mx.array:
+        if self.size == 0:
+            return mx.zeros((0,), dtype=self._out_dtype)
         if self._sample_indices is None:
             return self._cold.compute_full_logits_1d(x)
         v_size = int(self._sample_indices.size)
@@ -2941,13 +2941,74 @@ class ColdLMHeadWrapper(nn.Module):
         if n_rows == 0:
             return mx.zeros(lead, dtype=mx.int32)
         x_2d = x.reshape(n_rows, int(x.shape[-1]))
+        def _tiled_argmax(x_sub: mx.array) -> mx.array:
+            has_nan = mx.any(mx.isnan(x_sub), axis=-1)
+            any_valid_sub = mx.any(~has_nan)
+            mx.eval(has_nan, any_valid_sub)  # guard: allow-eval
+            if not bool(any_valid_sub.item()):
+                return mx.full((int(x_sub.shape[0]),), -1, dtype=mx.int32)
+            best_val: mx.array | None = None
+            best_id: mx.array | None = None
+            for start in range(0, v_size, self._tile_rows):
+                end = min(v_size, start + self._tile_rows)
+                if self._sample_indices is None:
+                    y_t = self._cold.rows(slice(start, end))(x_sub)
+                else:
+                    y_t = self._cold.rows(self._sample_indices[start:end])(x_sub)
+                y_f = y_t.astype(mx.float32)  # guard: allow-fp32
+                tile_nan = mx.any(mx.isnan(y_f), axis=-1)
+                y_safe = mx.where(
+                    mx.isnan(y_f),
+                    mx.array(-math.inf, dtype=mx.float32),  # guard: allow-fp32
+                    y_f,
+                )
+                t_idx = mx.argmax(y_safe, axis=-1).astype(mx.int32) + int(start)
+                t_val = mx.max(y_safe, axis=-1)
+                has_nan = has_nan | tile_nan
+                if best_val is None or best_id is None:
+                    best_val = t_val
+                    best_id = t_idx
+                else:
+                    better = t_val > best_val
+                    best_val = mx.where(better, t_val, best_val)
+                    best_id = mx.where(better, t_idx, best_id)
+                mx.eval(best_val, best_id, has_nan)  # guard: allow-eval
+            assert best_id is not None
+            return mx.where(has_nan, mx.array(-1, dtype=mx.int32), best_id)
+
         if self._sample_indices is None and hasattr(self._cold, "topk_exact"):
             nan_in = mx.any(mx.isnan(x_2d), axis=-1)
+            nonfin_in = ~mx.all(mx.isfinite(x_2d), axis=-1)
+            inf_only = nonfin_in & ~nan_in
             any_valid = mx.any(~nan_in)
             any_nan = mx.any(nan_in)
-            mx.eval(nan_in, any_valid, any_nan)  # guard: allow-eval
+            any_inf = mx.any(inf_only)
+            mx.eval(nan_in, nonfin_in, inf_only, any_valid, any_nan, any_inf)  # guard: allow-eval
             if not bool(any_valid.item()):
                 return mx.full(lead, -1, dtype=mx.int32)
+            # Note: read-only `cold_head._select_topk_from_scores` sorts NaN weight logits
+            # last (`nan_flag=True`) when finite rows exist; all-NaN outputs map to -1.
+            if bool(any_inf.item()):
+                # Route `+/-inf` rows through `_tiled_argmax` so they do not poison `x_norm`
+                # or the Cauchy-Schwarz union gate in `topk_exact`.
+                out_np = np.full((n_rows,), -1, dtype=np.int32)
+                fin_idx = np.flatnonzero(~np.asarray(nonfin_in, dtype=np.bool_))
+                inf_idx = np.flatnonzero(np.asarray(inf_only, dtype=np.bool_))
+                if fin_idx.size > 0:
+                    f_ids, f_vals = self._cold.topk_exact(
+                        x_2d[mx.array(fin_idx.astype(np.int32))], top_k=1
+                    )
+                    f_win = mx.where(
+                        mx.isnan(f_vals[:, 0]),
+                        mx.array(-1, dtype=mx.int32),
+                        f_ids[:, 0].astype(mx.int32),
+                    )
+                    mx.eval(f_win)  # guard: allow-eval
+                    out_np[fin_idx] = np.asarray(f_win, dtype=np.int32)
+                i_win = _tiled_argmax(x_2d[mx.array(inf_idx.astype(np.int32))])
+                mx.eval(i_win)  # guard: allow-eval
+                out_np[inf_idx] = np.asarray(i_win, dtype=np.int32)
+                return mx.array(out_np, dtype=mx.int32).reshape(lead)
             # Zero out NaN rows before `topk_exact` so they do not force sibling rows into a full scan.
             x_safe = (
                 mx.where(nan_in[:, None], mx.zeros_like(x_2d), x_2d)
@@ -2962,36 +3023,7 @@ class ColdLMHeadWrapper(nn.Module):
             )
             return winners.reshape(lead)
 
-        best_val: mx.array | None = None
-        best_id: mx.array | None = None
-        has_nan = mx.any(mx.isnan(x_2d), axis=-1)
-        for start in range(0, v_size, self._tile_rows):
-            end = min(v_size, start + self._tile_rows)
-            if self._sample_indices is None:
-                y_t = self._cold.rows(slice(start, end))(x_2d)
-            else:
-                y_t = self._cold.rows(self._sample_indices[start:end])(x_2d)
-            y_f = y_t.astype(mx.float32)  # guard: allow-fp32
-            tile_nan = mx.any(mx.isnan(y_f), axis=-1)
-            y_safe = mx.where(
-                mx.isnan(y_f),
-                mx.array(-math.inf, dtype=mx.float32),  # guard: allow-fp32
-                y_f,
-            )
-            t_idx = mx.argmax(y_safe, axis=-1).astype(mx.int32) + int(start)
-            t_val = mx.max(y_safe, axis=-1)
-            has_nan = has_nan | tile_nan
-            if best_val is None or best_id is None:
-                best_val = t_val
-                best_id = t_idx
-            else:
-                better = t_val > best_val
-                best_val = mx.where(better, t_val, best_val)
-                best_id = mx.where(better, t_idx, best_id)
-            mx.eval(best_val, best_id, has_nan)  # guard: allow-eval
-        assert best_id is not None
-        winners = mx.where(has_nan, mx.array(-1, dtype=mx.int32), best_id)
-        return winners.reshape(lead)
+        return _tiled_argmax(x_2d).reshape(lead)
 
     def argmax_rows(self, x: mx.array) -> mx.array:
         if x.ndim != 3:
