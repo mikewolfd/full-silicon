@@ -979,6 +979,9 @@ class FastGptOssModel:
         tokenizer_json_path: str | Path | None = None,
         compile_kernels: bool = True,
         use_cold_lm_head: bool = True,
+        cold_head_hi4_path: str | Path | None = None,
+        cold_head_lo4_path: str | Path | None = None,
+        cold_head_hi4_resident: bool | None = None,
         allow_quantized_router: bool | None = None,
         mmap_embed_tokens: bool | str = "auto",
     ) -> None:
@@ -1034,6 +1037,30 @@ class FastGptOssModel:
         )
         self.mscale_arr = mx.array([self.rope_mscale], dtype=mx.float32)
 
+        if (cold_head_hi4_path is None) != (cold_head_lo4_path is None):
+            raise ValueError(
+                "cold_head_hi4_path and cold_head_lo4_path must be supplied together"
+            )
+        if cold_head_hi4_resident is not None and not isinstance(cold_head_hi4_resident, bool):
+            raise ValueError(
+                "cold_head_hi4_resident must be bool or None, "
+                f"got {type(cold_head_hi4_resident).__name__}"
+            )
+        if cold_head_hi4_path is None and cold_head_hi4_resident is not None:
+            raise ValueError(
+                "cold_head_hi4_resident requires cold_head_hi4_path and cold_head_lo4_path"
+            )
+        if cold_head_hi4_path is not None:
+            if not use_cold_lm_head:
+                raise ValueError(
+                    "cold_head_hi4_path and cold_head_lo4_path require use_cold_lm_head=True"
+                )
+            if bool(self.raw_config.get("tie_word_embeddings", False)) and cold_head_hi4_resident is True:
+                raise ValueError(
+                    "Resident Q8 bit-weaving is prohibited on tied-embedding models (Wave-3 guardrail); "
+                    "use cold_head_hi4_resident=False (Pure-SSD) or an untied lm_head."
+                )
+
         self._cold_lm_head: dict[str, Any] | None = None
         self._mmap_embed: Any | None = None
         self._last_hf_2d: Any | None = None
@@ -1043,75 +1070,82 @@ class FastGptOssModel:
             if allow_quantized_router is None
             else bool(allow_quantized_router)
         )
-        self._load(
-            vocab_out=vocab_out,
-            vocab_remap_npz=vocab_remap_npz,
-            tokenizer_json_path=tokenizer_json_path,
-            use_cold_lm_head=bool(use_cold_lm_head),
-            allow_quantized_router=self.allow_quantized_router,
-        )
-
-        # Infer actual MoE intermediate_size from packed down_proj / oMX-XORT if config omitted it.
-        dn_s0 = self.layers[0].get("dn_s")
-        omx0 = self.layers[0].get("omx_moe")
-        if dn_s0 is not None and int(dn_s0.shape[-1]) * 32 != self.d_ff:
-            self.d_ff = int(dn_s0.shape[-1]) * 32
-            self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
-        elif omx0 is not None and int(omx0.interm_dim) != self.d_ff:
-            self.d_ff = int(omx0.interm_dim)
-            self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
-
-        self._lidx4 = mx.arange(4, dtype=mx.uint32)
-        self._empty_o_sys = mx.zeros((1, self.n_q, self.hd), dtype=mx.float16)
-        self._empty_lse_sys = mx.zeros((1, self.n_q), dtype=mx.float32)
-        mx.eval(self._lidx4, self._empty_o_sys, self._empty_lse_sys)
-
-        self._swiglu_c = _get_compiled_swiglu(self.config.swiglu_limit, self.config.swiglu_alpha)
-        self._route_c = _get_compiled_route(self.num_experts_per_tok)
-        self._add_resid_bf16_c = _get_compiled_add_resid_bf16()
-        self._b1_moe_combine_c = _get_compiled_b1_moe_combine()
-        self._nax_moe_combine_c = _get_compiled_nax_moe_combine()
-        self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
-        # Only select the tested uniform 20B layout. Mixed and larger packs use
-        # the bounded general implementation.
-        uniform_xort_20b = (
-            self.num_local_experts == 32
-            and self.num_experts_per_tok == 4 and self.H % 64 == 0 and self.d_ff % 64 == 0
-        ) and all(
-            (moe := layer.get("omx_moe")) is not None
-            and moe.n_hot == 0 and moe.L == 12 and moe.gu_layout == "split"
-            and moe.act == "clamped_swiglu" and moe.gu_bias is not None and moe.dn_bias is not None
-            for layer in self.layers
-        )
-        self._use_xort_nax = self._is_m5_nax_moe and uniform_xort_20b
-        self._use_xort_windowed_prefill = False
-        if uniform_xort_20b and self.H == self.d_ff == 2880 and not self._use_xort_nax:
-            from fast_shared.moe_xort_mixed_metal import supports_windowed_xort_prefill
-
-            self._use_xort_windowed_prefill = supports_windowed_xort_prefill(mx)
-        self._moe_hot_threshold = 4
-        self._moe_tile_chunk_tokens = 2048
-        self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
-        self._moe_nax_bm64_min_tokens = MOE_NAX_BM64_MIN_TOKENS
-        self._nax_params_cache: dict[tuple[int, int], Any] = {}
-        self._fast_all_quant = bool(
-            (not self.is_omx_xort)
-            and (self._mmap_embed is None)
-            and self.emb_quant
-            and self.lm_quant
-            and all(
-                (ld.get("omx_moe") is None)
-                and ld["qkv_quant"]
-                and ld["o_quant"]
-                and ld["r_quant"]
-                for ld in self.layers
+        try:
+            self._load(
+                vocab_out=vocab_out,
+                vocab_remap_npz=vocab_remap_npz,
+                tokenizer_json_path=tokenizer_json_path,
+                use_cold_lm_head=bool(use_cold_lm_head),
+                cold_head_hi4_path=cold_head_hi4_path,
+                cold_head_lo4_path=cold_head_lo4_path,
+                cold_head_hi4_resident=cold_head_hi4_resident,
+                allow_quantized_router=self.allow_quantized_router,
             )
-        )
 
-        self._kernels: dict[str, Any] | None = None
-        self._kernels_are_metal: bool = False
-        if compile_kernels:
-            self._ensure_kernels()
+            # Infer actual MoE intermediate_size from packed down_proj / oMX-XORT if config omitted it.
+            dn_s0 = self.layers[0].get("dn_s")
+            omx0 = self.layers[0].get("omx_moe")
+            if dn_s0 is not None and int(dn_s0.shape[-1]) * 32 != self.d_ff:
+                self.d_ff = int(dn_s0.shape[-1]) * 32
+                self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
+            elif omx0 is not None and int(omx0.interm_dim) != self.d_ff:
+                self.d_ff = int(omx0.interm_dim)
+                self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
+
+            self._lidx4 = mx.arange(4, dtype=mx.uint32)
+            self._empty_o_sys = mx.zeros((1, self.n_q, self.hd), dtype=mx.float16)
+            self._empty_lse_sys = mx.zeros((1, self.n_q), dtype=mx.float32)
+            mx.eval(self._lidx4, self._empty_o_sys, self._empty_lse_sys)
+
+            self._swiglu_c = _get_compiled_swiglu(self.config.swiglu_limit, self.config.swiglu_alpha)
+            self._route_c = _get_compiled_route(self.num_experts_per_tok)
+            self._add_resid_bf16_c = _get_compiled_add_resid_bf16()
+            self._b1_moe_combine_c = _get_compiled_b1_moe_combine()
+            self._nax_moe_combine_c = _get_compiled_nax_moe_combine()
+            self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
+            # Only select the tested uniform 20B layout. Mixed and larger packs use
+            # the bounded general implementation.
+            uniform_xort_20b = (
+                self.num_local_experts == 32
+                and self.num_experts_per_tok == 4 and self.H % 64 == 0 and self.d_ff % 64 == 0
+            ) and all(
+                (moe := layer.get("omx_moe")) is not None
+                and moe.n_hot == 0 and moe.L == 12 and moe.gu_layout == "split"
+                and moe.act == "clamped_swiglu" and moe.gu_bias is not None and moe.dn_bias is not None
+                for layer in self.layers
+            )
+            self._use_xort_nax = self._is_m5_nax_moe and uniform_xort_20b
+            self._use_xort_windowed_prefill = False
+            if uniform_xort_20b and self.H == self.d_ff == 2880 and not self._use_xort_nax:
+                from fast_shared.moe_xort_mixed_metal import supports_windowed_xort_prefill
+
+                self._use_xort_windowed_prefill = supports_windowed_xort_prefill(mx)
+            self._moe_hot_threshold = 4
+            self._moe_tile_chunk_tokens = 2048
+            self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
+            self._moe_nax_bm64_min_tokens = MOE_NAX_BM64_MIN_TOKENS
+            self._nax_params_cache: dict[tuple[int, int], Any] = {}
+            self._fast_all_quant = bool(
+                (not self.is_omx_xort)
+                and (self._mmap_embed is None)
+                and self.emb_quant
+                and self.lm_quant
+                and all(
+                    (ld.get("omx_moe") is None)
+                    and ld["qkv_quant"]
+                    and ld["o_quant"]
+                    and ld["r_quant"]
+                    for ld in self.layers
+                )
+            )
+
+            self._kernels: dict[str, Any] | None = None
+            self._kernels_are_metal: bool = False
+            if compile_kernels:
+                self._ensure_kernels()
+        except BaseException:
+            self.close()
+            raise
 
     def _read_tokenizer_vocab_size(
         self,
@@ -1194,6 +1228,39 @@ class FastGptOssModel:
                 kept_ids = None
         return kept_ids
 
+    def _open_bitwoven_cold_head(
+        self,
+        hi4_path: str | Path,
+        lo4_path: str | Path,
+        hi4_resident: bool | None,
+    ) -> Any:
+        from fast_shared.cold_head import BitWovenQ8ColdLMHead
+
+        tied = bool(self.raw_config.get("tie_word_embeddings", False))
+        eff_hi4_res = (not tied) if hi4_resident is None else hi4_resident
+        bw_head = BitWovenQ8ColdLMHead(
+            hi4_path,
+            lo4_path,
+            self.full_vocab_size,
+            hi4_resident=eff_hi4_res,
+            lo4_resident=False,
+            tied_embeddings=tied,
+            nocache=True,
+        )
+        if bw_head.full_vocab_size != int(self.full_vocab_size):
+            got_v = bw_head.full_vocab_size
+            bw_head.close()
+            raise ValueError(
+                f"Bit-woven cold head full_vocab_size={got_v} != model full_vocab_size={self.full_vocab_size}"
+            )
+        if bw_head.hidden_size != int(self.H):
+            got_h = bw_head.hidden_size
+            bw_head.close()
+            raise ValueError(
+                f"Bit-woven cold head hidden_size={got_h} != model hidden_size={self.H}"
+            )
+        return bw_head
+
     def _load(
         self,
         *,
@@ -1201,6 +1268,9 @@ class FastGptOssModel:
         vocab_remap_npz: str | Path | None,
         tokenizer_json_path: str | Path | None,
         use_cold_lm_head: bool = True,
+        cold_head_hi4_path: str | Path | None = None,
+        cold_head_lo4_path: str | Path | None = None,
+        cold_head_hi4_resident: bool | None = None,
         allow_quantized_router: bool = True,
     ) -> None:
         """Stream safetensors shards one file at a time, releasing raw tensors + `mx.clear_cache()` per shard.
@@ -1214,6 +1284,7 @@ class FastGptOssModel:
         import mlx.core as mx
 
         mdir = Path(self.model_dir)
+        has_bitwoven_sidecars = cold_head_hi4_path is not None and cold_head_lo4_path is not None
         shards = sorted(glob.glob(str(mdir / "*.safetensors")))
         if not shards:
             raise FileNotFoundError(f"No .safetensors files found in {self.model_dir}")
@@ -1352,12 +1423,25 @@ class FastGptOssModel:
                             (self.old_to_new[:effective_full] < 0)
                         ).astype(np.int32)
                         if use_cold_lm_head:
-                            self._cold_lm_head = {
-                                "cold_head": loader_head,
-                                "ids": cold_ids,
-                                "wired_bytes": loader_head.wired_bytes,
-                            }
-                            loader_head = None  # ownership transferred
+                            if has_bitwoven_sidecars:
+                                assert cold_head_hi4_path is not None and cold_head_lo4_path is not None
+                                bw_head = self._open_bitwoven_cold_head(
+                                    cold_head_hi4_path,
+                                    cold_head_lo4_path,
+                                    cold_head_hi4_resident,
+                                )
+                                self._cold_lm_head = {
+                                    "cold_head": bw_head,
+                                    "ids": cold_ids,
+                                    "wired_bytes": bw_head.wired_bytes,
+                                }
+                            else:
+                                self._cold_lm_head = {
+                                    "cold_head": loader_head,
+                                    "ids": cold_ids,
+                                    "wired_bytes": loader_head.wired_bytes,
+                                }
+                                loader_head = None  # ownership transferred
                         else:
                             c_sub = loader_head.rows(cold_ids)
                             cw = c_sub.weight if self.lm_quant else c_sub.weight.astype(mx.float16)
@@ -1378,6 +1462,13 @@ class FastGptOssModel:
                             if cb is not None:
                                 lm_eval.append(cb)
                     else:
+                        if has_bitwoven_sidecars:
+                            warnings.warn(
+                                "cold_head_hi4_path/cold_head_lo4_path ignored because the full "
+                                f"vocabulary ({self.vocab_n}/{effective_full}) is already resident.",
+                                UserWarning,
+                                stacklevel=2,
+                            )
                         self._cold_lm_head = None
 
                     mx.eval(*lm_eval)  # guard: allow-eval
@@ -1505,24 +1596,32 @@ class FastGptOssModel:
                         cold_ids = np.flatnonzero(
                             (self.old_to_new[:effective_full] < 0)
                         ).astype(np.int32)
-                        if use_cold_lm_head and "weight" in lm_head_sources:
-                            from fast_shared.cold_head import ColdLMHead
+                        if use_cold_lm_head and (has_bitwoven_sidecars or "weight" in lm_head_sources):
+                            if has_bitwoven_sidecars:
+                                assert cold_head_hi4_path is not None and cold_head_lo4_path is not None
+                                cold_head = self._open_bitwoven_cold_head(
+                                    cold_head_hi4_path,
+                                    cold_head_lo4_path,
+                                    cold_head_hi4_resident,
+                                )
+                            else:
+                                from fast_shared.cold_head import ColdLMHead
 
-                            cold_spec = (
-                                {
-                                    "group_size": int(self.lm_gs),
-                                    "bits": int(self.lm_bits),
-                                    "mode": "affine",
-                                }
-                                if self.lm_quant
-                                else None
-                            )
-                            cold_head = ColdLMHead(
-                                lm_head_sources,
-                                self.full_vocab_size,
-                                spec=cold_spec,
-                                nocache=True,
-                            )
+                                cold_spec = (
+                                    {
+                                        "group_size": int(self.lm_gs),
+                                        "bits": int(self.lm_bits),
+                                        "mode": "affine",
+                                    }
+                                    if self.lm_quant
+                                    else None
+                                )
+                                cold_head = ColdLMHead(
+                                    lm_head_sources,
+                                    self.full_vocab_size,
+                                    spec=cold_spec,
+                                    nocache=True,
+                                )
                             self._cold_lm_head = {
                                 "cold_head": cold_head,
                                 "ids": cold_ids,
@@ -1541,6 +1640,13 @@ class FastGptOssModel:
                             if cb is not None:
                                 shard_eval.append(cb)
                     else:
+                        if has_bitwoven_sidecars:
+                            warnings.warn(
+                                "cold_head_hi4_path/cold_head_lo4_path ignored because the full "
+                                f"vocabulary ({self.vocab_n}/{effective_full}) is already resident.",
+                                UserWarning,
+                                stacklevel=2,
+                            )
                         self._cold_lm_head = None
 
                     del lm_w, lm_s, lm_b
@@ -1674,17 +1780,21 @@ class FastGptOssModel:
         import mlx.core as mx
 
         sub = cold_head.rows(row_ids)
-        w = sub.weight if self.lm_quant else sub.weight.astype(mx.float16)
-        s = sub.scales.astype(mx.float16) if (self.lm_quant and sub.scales is not None) else None
-        b = sub.biases.astype(mx.float16) if (self.lm_quant and sub.biases is not None) else None
+        sub_spec = getattr(sub, "spec", None)
+        is_quant = self.lm_quant if sub_spec is None else True
+        bits = self.lm_bits if sub_spec is None else int(sub_spec["bits"])
+        group_size = self.lm_gs if sub_spec is None else int(sub_spec["group_size"])
+        w = sub.weight if is_quant else sub.weight.astype(mx.float16)
+        s = sub.scales.astype(mx.float16) if (is_quant and sub.scales is not None) else None
+        b = sub.biases.astype(mx.float16) if (is_quant and sub.biases is not None) else None
         return self._linear(
             hf_row,
             w,
             s,
             b,
-            is_quant=self.lm_quant,
-            bits=self.lm_bits,
-            group_size=self.lm_gs,
+            is_quant=is_quant,
+            bits=bits,
+            group_size=group_size,
         )
 
     def compute_candidate_logits_1d(
@@ -1783,6 +1893,13 @@ class FastGptOssModel:
         cold_head = cold.get("cold_head")
         if cold_head is not None:
             cold_ids = cold["ids"]
+            inv_perm = getattr(cold_head, "inv_perm", None)
+            if inv_perm is not None and len(cold_ids) > 4096:
+                # Stream chunks in stored-row order so a permuted table does 1 sequential
+                # scan instead of re-reading the entire payload once per 4096-row slice.
+                fwd = np.empty_like(inv_perm)
+                fwd[inv_perm] = np.arange(inv_perm.size, dtype=inv_perm.dtype)
+                cold_ids = np.asarray(cold_ids)[np.argsort(fwd[cold_ids], kind="mergesort")]
             for s_idx in range(0, len(cold_ids), 4096):
                 chunk_ids = cold_ids[s_idx : s_idx + 4096]
                 chunk_lg = self._project_cold_rows(hf_row, cold_head, chunk_ids)

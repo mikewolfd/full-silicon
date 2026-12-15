@@ -3509,6 +3509,7 @@ class Qwen4LanguageModel(nn.Module):
             embedding.close()
         if self._cold_lm_head is not None:
             self._cold_lm_head.close()
+            self._cold_lm_head = None
         if self._expert_offload_pool is not None:
             self._expert_offload_pool.close()
             self._expert_offload_pool = None

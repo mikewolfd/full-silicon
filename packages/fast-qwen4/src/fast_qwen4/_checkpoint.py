@@ -970,26 +970,42 @@ def _finish_head(
     _materialize(model.lm_head)
     if cold_head:
         if cold_head_hi4_path is not None:
-            from fast_shared.cold_head import BitWovenQ8ColdLMHead
-
-            eff_hi4_res = (
-                (not tied) if cold_head_hi4_resident is None else cold_head_hi4_resident
-            )
-            bw_head = BitWovenQ8ColdLMHead(
-                cold_head_hi4_path,
-                cold_head_lo4_path,
-                model.active_vocab_size,
-                hi4_resident=eff_hi4_res,
-                lo4_resident=False,
-                tied_embeddings=tied,
-            )
-            if bw_head.hidden_size != int(c.hidden_size):
-                got_h = bw_head.hidden_size
-                bw_head.close()
-                raise ValueError(
-                    f"Bit-woven cold head hidden_size={got_h} != model hidden_size={c.hidden_size}"
+            if model.sample_indices is None:
+                warnings.warn(
+                    "cold_head_hi4_path/cold_head_lo4_path ignored because the full "
+                    f"active vocabulary ({model.active_vocab_size}) is already resident "
+                    "(sample_indices is None).",
+                    UserWarning,
+                    stacklevel=2,
                 )
-            model._cold_lm_head = bw_head
+                model._cold_lm_head = None
+            else:
+                from fast_shared.cold_head import BitWovenQ8ColdLMHead
+
+                eff_hi4_res = (
+                    (not tied) if cold_head_hi4_resident is None else cold_head_hi4_resident
+                )
+                bw_head = BitWovenQ8ColdLMHead(
+                    cold_head_hi4_path,
+                    cold_head_lo4_path,
+                    model.active_vocab_size,
+                    hi4_resident=eff_hi4_res,
+                    lo4_resident=False,
+                    tied_embeddings=tied,
+                )
+                if bw_head.full_vocab_size != int(weight.shape[0]):
+                    got_v = bw_head.full_vocab_size
+                    bw_head.close()
+                    raise ValueError(
+                        f"Bit-woven cold head full_vocab_size={got_v} != checkpoint weight vocab_size={weight.shape[0]}"
+                    )
+                if bw_head.hidden_size != int(c.hidden_size):
+                    got_h = bw_head.hidden_size
+                    bw_head.close()
+                    raise ValueError(
+                        f"Bit-woven cold head hidden_size={got_h} != model hidden_size={c.hidden_size}"
+                    )
+                model._cold_lm_head = bw_head
         else:
             model._cold_lm_head = ColdLMHead(
                 {field: (files[key], key) for field, key in names.items()},

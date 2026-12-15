@@ -1402,7 +1402,7 @@ def _validate_perm_i32(perm: Any, vocab_size: int, *, name: str = "inv_perm") ->
         raise ValueError(
             f"Invalid {name}: values must be in [0, {vocab_size}), got [{min_v}, {max_v}]"
         )
-    arr_i32 = np.ascontiguousarray(arr, dtype=np.int32)
+    arr_i32 = np.array(arr, dtype=np.int32, copy=True, order="C")
     seen = np.zeros(vocab_size, dtype=np.bool_)
     seen[arr_i32] = True
     if not bool(seen.all()):
@@ -1412,9 +1412,18 @@ def _validate_perm_i32(perm: Any, vocab_size: int, *, name: str = "inv_perm") ->
     return arr_i32
 
 
+def _as_f64_array(values: Any) -> np.ndarray:
+    """Convert NumPy/sequence/MLX (including `bfloat16`) values to a `float64` NumPy array."""
+    if isinstance(values, mx.array):
+        arr_mx = values.astype(mx.float32) if values.dtype == mx.bfloat16 else values  # guard: allow-fp32
+        mx.eval(arr_mx)  # guard: allow-eval
+        return np.asarray(arr_mx, dtype=np.float64)
+    return np.asarray(values, dtype=np.float64)
+
+
 def _validate_cal_surv_counts(cal_surv_counts: Any, vocab_size: int) -> np.ndarray:
     """Validate 1D finite non-negative calibration survival counts of length `vocab_size`."""
-    cal = np.asarray(cal_surv_counts, dtype=np.float64)
+    cal = _as_f64_array(cal_surv_counts)
     if cal.ndim != 1 or cal.shape != (vocab_size,):
         raise ValueError(
             f"Invalid cal_surv_counts shape {cal.shape}; expected ({vocab_size},)"
@@ -1436,10 +1445,21 @@ def compute_perm_surv(
       - When `cal_surv_counts` is given: `lexsort((orig_ids, -r_norm, -cal_surv_counts))`.
       - Otherwise: descending `r_norm` with deterministic lowest-original-ID tie-break
         (`lexsort((orig_ids, -r_norm))`).
+
+    Empirical scope (`fs-rypq`, M4 Pro cold NVMe paired ABBA, `0` flips):
+      - Strictly opt-in (`cal_surv_counts + r_norm`) for **untied Hybrid**
+        (`hi4_resident=True, lo4_resident=False`) with `D >= 2048` (`gpt-oss-20B` `201,088x2,880`:
+        `7.15x` `B=1`, `3.78x` `B=2` [`1.56x` vs unperm], `2.80x` `B=4` [`1.21x` vs unperm],
+        `2.37x` `B=8`, `1.79x` `B=16`; `Qwen4-35B` live ABBA deferred per `fs-juzb`).
+      - **KILLED** on `Qwen3.5-0.8B` Pure-SSD (`D=1024`) `B >= 4` (`1.061x < 1.20x` median
+        `B=4..16` vs unpermuted).
+      - **Avoid `perm_rnorm`-only (`cal_surv_counts=None`):** on live `Qwen3.5-0.8B` decode states,
+        held-out `corr(surv, r_norm) = 0.3921` (vs `0.7819` for `cal_surv`), so sorting by `r_norm`
+        alone disrupts native BPE merge-order locality and increases coalesced spans across `B=1..16`.
+      - English-only `cal_surv_counts` leaves polyglot/OOD fail-closed sequential scans
+        unaccelerated (always keep `page_amp_max_frac` enabled).
     """
-    if isinstance(r_norm, mx.array):
-        mx.eval(r_norm)  # guard: allow-eval
-    r_f64 = np.asarray(r_norm, dtype=np.float64)
+    r_f64 = _as_f64_array(r_norm)
     if r_f64.ndim != 1 or r_f64.shape[0] <= 0:
         raise ValueError(f"Expected 1D non-empty r_norm, got shape {r_f64.shape}")
     v_dim = int(r_f64.shape[0])
@@ -1451,8 +1471,6 @@ def compute_perm_surv(
     if cal_surv_counts is None:
         order = np.lexsort((orig_ids, -r_f64))
     else:
-        if isinstance(cal_surv_counts, mx.array):
-            mx.eval(cal_surv_counts)  # guard: allow-eval
         cal_f64 = _validate_cal_surv_counts(cal_surv_counts, v_dim)
         order = np.lexsort((orig_ids, -r_f64, -cal_f64))
     return np.ascontiguousarray(order, dtype=np.int32)
@@ -1467,7 +1485,7 @@ def pack_q8_g64_to_hi4_lo4(
     scale_kind: str | None = None,
     chunk_rows: int = 4096,
     perm_surv: np.ndarray | Sequence[int] | None = None,
-    cal_surv_counts: np.ndarray | Sequence[int | float] | None = None,
+    cal_surv_counts: np.ndarray | Sequence[int | float] | mx.array | None = None,
     permute_by_survival: bool = False,
 ) -> dict[str, Any]:
     """Split MLX affine `Q8_g64` head into bit-exact `hi4` + `lo4` + upward-rounded `ceil_f16` l2 norms.
@@ -1476,12 +1494,18 @@ def pack_q8_g64_to_hi4_lo4(
     bytes; never applies `W^perp` row-centering) and computes exact FP64 residual l2 norms against
     the ACTUAL stored `(s_hi4, b_hi4)` rounded strictly upward with `mesc_pruner._fp16_ceil`.
 
-    Optional offline row permutation (`fs-rypq`, default disabled for backward compatibility):
+    Optional offline row permutation (`fs-rypq`, default disabled for backward compatibility;
+    recommended **only** as `cal_surv_counts + r_norm` on untied Hybrid `hi4_resident=True` heads
+    with `D >= 2048` — `gpt-oss-20B`: `7.15x B=1`, `3.78x B=2` [`1.56x` vs unperm], `2.80x B=4`,
+    `1.79x B=16`, `Qwen4-35B` deferred per `fs-juzb`; **KILLED** on `Qwen3.5-0.8B` Pure-SSD
+    `D=1024` `B >= 4` [`1.061x < 1.20x`]; avoid `perm_rnorm`-only without `cal_surv_counts` since
+    `corr=0.3921` increases spans across `B=1..16`; English-only calibration leaves polyglot/OOD
+    fail-closed scans unaccelerated):
       - `perm_surv`: explicit 1D bijection `int32[V]` (`new_row -> orig_vocab_id`).
       - `cal_surv_counts`: compute `compute_perm_surv(r_norm_ceil_f16, cal_surv_counts)` in one pass.
       - `permute_by_survival=True`: compute `r_norm`-only (or `cal_surv_counts + r_norm`) ordering.
-    When permuted, all packed row tensors are reordered via `arr[perm_surv]` and `inv_perm`
-    (`int32[V]`, inverse of placement `orig_id -> new_row`, i.e. `inv_perm[new_row] == orig_id`)
+    When permuted, all packed row tensors are reordered via `arr[perm_surv]` and a fresh `inv_perm`
+    copy (`int32[V]`, inverse of placement `orig_id -> new_row`, i.e. `inv_perm[new_row] == orig_id`)
     is included in the returned dict for persistence in the `hi4` safetensors file.
     """
     if int(group_size) != 64:
@@ -1716,13 +1740,23 @@ def _coalesce_row_spans(
 class BitWovenQ8ColdLMHead:
     """Exact `Q8_g64 -> hi4 + lo4` vertically bit-woven LM head with `ceil_f16` guard & `< 5 us` union gate.
 
-    Scoped promotion regime (`fs-l7rs`):
+    Scoped promotion regime (`fs-l7rs`, `fs-rypq`):
       - **Recommended default (untied `lm_head`, `hi4_resident=True, lo4_resident=False`):**
-        `4.32x` at `B=1` and `1.55x–1.74x` at `B=4..16` on untied `Qwen4-35B` (`0.53x` wired RAM vs
-        full Q8, `0` Top-1/Top-50 flips, `0 MiB` UBC, `<= 1.012x` fail-closed overhead).
+        `4.32x` at `B=1` and `1.55x–1.74x` at `B=4..16` on untied `Qwen4-35B`, and `5.73x` at `B=1`
+        / `2.18x` `B=8` / `1.66x` `B=16` on untied `gpt-oss-20B` (`0.53x` wired RAM vs full Q8,
+        `0` Top-1/Top-50 flips, `0 MiB` UBC, `<= 1.012x` fail-closed overhead).
+      - **Opt-in `perm_surv` (`lm_head.inv_perm` `I32[V]`, `cal_surv_counts + r_norm`):**
+        Scoped strictly to **untied Hybrid (`hi4_resident=True, lo4_resident=False`) with
+        `D >= 2048`** (`gpt-oss-20B`: `7.15x` `B=1`, `3.78x` `B=2` [`1.56x` vs unperm], `2.80x`
+        `B=4` [`1.21x` vs unperm], `2.37x` `B=8`, `1.79x` `B=16`, `0` flips; `Qwen4-35B` live ABBA
+        deferred per `fs-juzb`). **KILLED** on `Qwen3.5-0.8B` Pure-SSD (`D=1024`) `B >= 4`
+        (`1.061x < 1.20x` vs unpermuted); avoid `perm_rnorm`-only without `cal_surv_counts`
+        (`corr=0.3921`, increases spans across `B=1..16`). English-only calibration leaves
+        polyglot/OOD fail-closed sequential scans unaccelerated (`page_amp_max_frac` remains
+        mandatory).
       - **Pure-SSD (`hi4_resident=False`):** Recommended for `B=1` Top-1 only (`1.62x` on `0.8B`
-        tied embeddings); on unpermuted vocabularies at `B >= 2`, 32 rows share each 16 KiB APFS
-        `F_NOCACHE` page so scattered survivors touch ~99% of pages (`0.79x–1.19x`).
+        tied embeddings); on `D=1024` at `B >= 2`, 32 rows share each 16 KiB APFS `F_NOCACHE` page
+        so scattered survivors touch most pages (`0.79x–1.19x`).
       - **Tied-embedding guardrail:** `tied_embeddings=True` with `hi4_resident=True` raises
         `ValueError` so resident `hi4` never duplicates a tied embedding table.
 
@@ -1874,15 +1908,20 @@ class BitWovenQ8ColdLMHead:
             else:
                 self.tile_rows = int(tile_rows)
 
-            # Always keep compact +2 B/row `ceil_f16` residual norms resident (0.5 MiB for 248K vocab).
+            # Always keep compact `ceil_f16` residual norms resident; `wired_bytes` counts
+            # `r_f16.nbytes` (+2 B/row, matching the `fs-l7rs` accounting contract; runtime MLX copy
+            # `_r_norm_f32_mx` is 4 B/row), plus `inv_perm` and both NumPy/MLX active-row masks
+            # when `active_vocab_size < full_vocab_size`.
             r_raw = self._t_r_norm.read(0, self._table_rows)
             r_f16 = np.frombuffer(r_raw, dtype=np.float16).copy()
-            self._r_norm_f32_mx = mx.array(r_f16.astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
+            self._r_norm_f32_mx: mx.array | None = mx.array(r_f16.astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
             wired = int(r_f16.nbytes)
             if self._inv_perm is not None:
                 wired += int(self._inv_perm.nbytes)
             if self._active_row_mask_np is not None:
                 wired += int(self._active_row_mask_np.nbytes)
+            if self._active_row_mask_mx is not None:
+                wired += int(self._active_row_mask_mx.nbytes)
 
             self._w_hi4_mx: mx.array | None = None
             self._w_hi4_np: np.ndarray | None = None
@@ -2971,6 +3010,20 @@ class BitWovenQ8ColdLMHead:
                 io_pool.shutdown(wait=True)
                 self._io_pool = None
                 self._io_pool_pid = None
+            # Clear zero-copy NumPy UMA views before underlying MLX/Metal arrays.
+            self._w_hi4_np = None
+            self._w_lo4_np = None
+            self._w_hi4_mx = None
+            self._s_hi4_mx = None
+            self._b_hi4_mx = None
+            self._w_lo4_mx = None
+            self._scales_mx = None
+            self._biases_mx = None
+            self._r_norm_f32_mx = None
+            self._active_row_mask_np = None
+            self._active_row_mask_mx = None
+            self._inv_perm = None
+            self.wired_bytes = 0
             files = getattr(self, "_files", None)
             if files is not None:
                 files.close()

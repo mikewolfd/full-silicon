@@ -171,6 +171,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_calibrator_pad_anchor_cpu.py \
 		packages/fast-shared/tests/test_ficg_dead_channels_cpu.py \
 		packages/fast-shared/tests/test_cold_head_l7rs_cpu.py \
+		packages/fast-shared/tests/test_cold_head_perm_surv_cpu.py \
 		packages/fast-shared/tests/test_uma_candidate_head_cpu.py \
 		packages/fast-shared/tests/test_agx_telemetry_cpu.py \
 		packages/fast-shared/tests/test_anthropic_api_cpu.py \
