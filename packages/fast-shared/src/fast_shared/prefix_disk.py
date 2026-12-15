@@ -80,6 +80,46 @@ STATETIER_BLOB_CODEC: str = "statetier_vint8_v1"
 RHT128_STATETIER_BLOB_CODEC: str = "rht128_vint8_g32_fp16"
 EF4_GEOMETRY_TAG: str = "1.00_c15"
 _EF4_SCHEMA_MARKERS: frozenset[str] = frozenset({"gdn_i8ef4", "int8_ef4"})
+
+# Unified serialized codec/geometry versions stamped in `.pfxd`/`.pfxs` header `codec_versions`
+# whenever a quantized payload is present (`fs-s7yb`). Bump a tag whenever the on-disk bit layout,
+# sign seed, group/scale rule, or centroid table changes so stale caches fail closed as clean misses.
+# Keep version strings compact so combined headers stay well under +100 B JSON delta.
+CODEC_VERSIONS: dict[str, str] = {
+    "gdn_int8_ef4": EF4_GEOMETRY_TAG,  # block-32 int8 + BF16 scale + centered 15-level EF4
+    "gdn_int8_blk32": "v1",  # block-32 symmetric int8 RTN + BF16 scale
+    "kv_q4_quarot": "v1",  # MLX affine 4-bit KV + FWHT-64 QuaRot sign seed / scale rules
+    "kv_q8": "v1",  # MLX affine 8-bit KV scale/bias rules
+    "qsa_idx32_snap": "v1",  # QSAIndexer32BSnapshot Lloyd-Max centroids / Rademacher seeds
+}
+_CODEC_STRING_MARKERS: dict[str, str] = {
+    "gdn_i8ef4": "gdn_int8_ef4",
+    "int8_ef4": "gdn_int8_ef4",
+    "gdn_i8": "gdn_int8_blk32",
+    "int8_blk32": "gdn_int8_blk32",
+    # Reserved markers for upcoming quantized GDN codecs (`fs-i88d`, `fs-rmfk`); register via
+    # `register_codec_version()` when implemented so unregistered records fail closed.
+    "gdn_fovea": "gdn_fovea",
+    "log_int12_blk32": "gdn_log_int12_blk32",
+    "gdn_log_int12_blk32": "gdn_log_int12_blk32",
+    "gdn_log12": "gdn_log_int12_blk32",
+    "kv_q4_quarot": "kv_q4_quarot",
+    "kv_q8": "kv_q8",
+}
+_KV_MODE_STR_TO_CODEC: dict[str, str] = {
+    "q4_quarot": "kv_q4_quarot",
+    "kv_q4_quarot": "kv_q4_quarot",
+    "q8": "kv_q8",
+    "kv_q8": "kv_q8",
+}
+_KV_MODE_BYTES_TO_CODEC: dict[bytes, str] = {
+    b"q4_quarot": "kv_q4_quarot",
+    b"kv_q4_quarot": "kv_q4_quarot",
+    b"q8": "kv_q8",
+    b"kv_q8": "kv_q8",
+}
+_KV_QUANT_CODECS: frozenset[str] = frozenset({"kv_q4_quarot", "kv_q8"})
+_KV_QUANT_SCALE_DTYPES: frozenset[str] = frozenset({"bfloat16", "float16", "float32"})
 STATETIER_MIN_MATRIX_DIM: int = 32
 STATETIER_VALUE_AXIS: int = -2
 RHT128_MIN_KEY_DIM: int = 128
@@ -180,6 +220,25 @@ _BUILTIN_DATACLASS_IMPORT: dict[str, tuple[str, str]] = {
     "ple_snap": ("fast_qwen4.ple", "PLESnapshot"),
 }
 _REGISTRY_LOCK = threading.RLock()
+
+
+def register_codec_version(codec: str, version: str, *, markers: Sequence[str] = ()) -> None:
+    """Register or update a quantized payload `codec_versions` tag (e.g. `gdn_fovea`, `gdn_log_int12_blk32`)."""
+    global _CODEC_STRING_MARKERS
+    if not isinstance(codec, str) or not codec:
+        raise ValueError("codec must be a non-empty string")
+    if not isinstance(version, str) or not version:
+        raise ValueError("version must be a non-empty string")
+    for marker in markers:
+        if not isinstance(marker, str) or not marker:
+            raise ValueError("marker must be a non-empty string")
+    with _REGISTRY_LOCK:
+        CODEC_VERSIONS[codec] = version
+        if markers:
+            updated = dict(_CODEC_STRING_MARKERS)
+            for marker in markers:
+                updated[marker] = codec
+            _CODEC_STRING_MARKERS = updated
 
 
 def register_snapshot_dataclass(tag: str, cls: type[Any]) -> None:
@@ -411,28 +470,367 @@ def _is_ef4_packed_triple(c_node: Any, s_node: Any, e_node: Any) -> bool:
     )
 
 
-def _schema_has_ef4(schema: Any) -> bool:
-    """Return True if a serialized `.pfxd`/`.pfxs` schema tree contains an `int8_ef4` GDN state."""
-    if schema is None:
+def _is_blk32_packed_pair(c_node: Any, s_node: Any) -> bool:
+    """Return True if `(c_node, s_node)` is a serialized 4D `(int8, bfloat16)` block-32 GDN pair."""
+    if not (isinstance(c_node, dict) and isinstance(s_node, dict)):
         return False
+    if (
+        c_node.get("__t") != "mx"
+        or s_node.get("__t") != "mx"
+        or c_node.get("dt") != "int8"
+        or s_node.get("dt") != "bfloat16"
+    ):
+        return False
+    c_sh = c_node.get("sh")
+    s_sh = s_node.get("sh")
+    if not (isinstance(c_sh, list) and isinstance(s_sh, list)):
+        return False
+    if len(c_sh) != 4 or len(s_sh) != 4:
+        return False
+    dk = int(c_sh[3])
+    return dk >= 32 and (dk % 32) == 0 and c_sh[:3] == s_sh[:3] and int(s_sh[3]) == dk // 32
+
+
+def _is_mlx_quant_triple(w_node: Any, s_node: Any, b_node: Any) -> bool:
+    """Return True if `(w, s, b)` is a serialized MLX `mx.quantize` affine `(uint32, scale, bias)` triple."""
+    if not (isinstance(w_node, dict) and isinstance(s_node, dict) and isinstance(b_node, dict)):
+        return False
+    s_dt = s_node.get("dt")
+    if (
+        w_node.get("__t") != "mx"
+        or s_node.get("__t") != "mx"
+        or b_node.get("__t") != "mx"
+        or w_node.get("dt") != "uint32"
+        or s_dt not in _KV_QUANT_SCALE_DTYPES
+        or b_node.get("dt") != s_dt
+    ):
+        return False
+    w_sh = w_node.get("sh")
+    s_sh = s_node.get("sh")
+    b_sh = b_node.get("sh")
+    if not (isinstance(w_sh, list) and isinstance(s_sh, list) and isinstance(b_sh, list)):
+        return False
+    if len(w_sh) < 1 or len(w_sh) != len(s_sh) or len(s_sh) != len(b_sh):
+        return False
+    return (
+        w_sh[:-1] == s_sh[:-1] == b_sh[:-1]
+        and int(s_sh[-1]) == int(b_sh[-1])
+        and int(w_sh[-1]) >= 1
+        and int(s_sh[-1]) >= 1
+    )
+
+
+def _is_mx_4d_bf16(node: Any) -> bool:
+    return (
+        isinstance(node, dict)
+        and node.get("__t") == "mx"
+        and node.get("dt") == "bfloat16"
+        and isinstance(node.get("sh"), list)
+        and len(node["sh"]) == 4
+    )
+
+
+def _is_kv_win_segments_schema(segs_node: Any) -> bool:
+    """Return True if `segs_node` matches serialized `QuantizedKVCache.extract_window_payload` segments."""
+    if not (isinstance(segs_node, dict) and segs_node.get("__t") in ("tup", "lst")):
+        return False
+    segs = segs_node.get("v")
+    if not isinstance(segs, list) or not segs:
+        return False
+    for seg in segs:
+        if not (isinstance(seg, dict) and seg.get("__t") in ("tup", "lst")):
+            return False
+        sv = seg.get("v")
+        if not isinstance(sv, list):
+            return False
+        if (
+            len(sv) == 7
+            and isinstance(sv[0], dict)
+            and sv[0].get("__t") == "bytes"
+            and int(sv[0].get("n", -1)) == 5
+            and _is_mlx_quant_triple(sv[1], sv[2], sv[3])
+            and _is_mlx_quant_triple(sv[4], sv[5], sv[6])
+        ):
+            continue
+        if (
+            len(sv) == 3
+            and isinstance(sv[0], dict)
+            and sv[0].get("__t") == "bytes"
+            and int(sv[0].get("n", -1)) == 4
+            and _is_mx_4d_bf16(sv[1])
+            and _is_mx_4d_bf16(sv[2])
+        ):
+            continue
+        return False
+    return True
+
+
+def _schema_collect_codecs(schema: Any) -> tuple[set[str], bool]:
+    """Collect quantized codec keys present in a serialized schema tree.
+
+    Returns `(explicit_codecs, has_bytes_tagged_kv_quant)` where `has_bytes_tagged_kv_quant`
+    indicates a `QuantizedKVCache` payload whose exact mode tag (`q4_quarot` vs `q8`) lives in
+    a `bytes` blob (verified at header level against `_KV_QUANT_CODECS` and strictly after decode).
+    """
+    found: set[str] = set()
+    has_unlabeled_kv = False
+    if schema is None:
+        return found, False
+    markers = _CODEC_STRING_MARKERS
+    kv_str = _KV_MODE_STR_TO_CODEC
     stack: list[Any] = [schema]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, str):
-            if cur in _EF4_SCHEMA_MARKERS:
-                return True
+        if isinstance(cur, dict):
+            tag = cur.get("__t")
+            if tag in ("mx", "np", "bytes", "bytearray", "f64", "mx_dt", "np_dt"):
+                continue
+            if tag in ("tup", "lst"):
+                vals = cur.get("v")
+                if not isinstance(vals, list):
+                    continue
+                n = len(vals)
+                if n == 3 and _is_ef4_packed_triple(vals[0], vals[1], vals[2]):
+                    found.add("gdn_int8_ef4")
+                    continue
+                if n == 4 and _is_ef4_packed_triple(vals[1], vals[2], vals[3]):
+                    found.add("gdn_int8_ef4")
+                    continue
+                if n == 5 and isinstance(vals[0], str) and markers.get(vals[0]) == "gdn_int8_ef4":
+                    found.add("gdn_int8_ef4")
+                    continue
+                if n == 2 and _is_blk32_packed_pair(vals[0], vals[1]):
+                    found.add("gdn_int8_blk32")
+                    continue
+                if n == 3 and _is_blk32_packed_pair(vals[1], vals[2]):
+                    found.add("gdn_int8_blk32")
+                    continue
+                if (
+                    n == 3
+                    and _is_blk32_packed_pair(vals[0], vals[1])
+                    and isinstance(vals[2], dict)
+                    and vals[2].get("__t") == "mx_dt"
+                ):
+                    found.add("gdn_int8_blk32")
+                    continue
+                if (
+                    n == 4
+                    and _is_blk32_packed_pair(vals[1], vals[2])
+                    and isinstance(vals[3], dict)
+                    and vals[3].get("__t") == "mx_dt"
+                ):
+                    found.add("gdn_int8_blk32")
+                    continue
+                if (
+                    n == 7
+                    and _is_mlx_quant_triple(vals[1], vals[2], vals[3])
+                    and _is_mlx_quant_triple(vals[4], vals[5], vals[6])
+                ):
+                    v0 = vals[0]
+                    if isinstance(v0, str):
+                        mapped = kv_str.get(v0)
+                        if mapped is not None:
+                            found.add(mapped)
+                        continue
+                    if isinstance(v0, dict) and v0.get("__t") == "bytes":
+                        b_n = int(v0.get("n", -1))
+                        if b_n in (9, 12):
+                            found.add("kv_q4_quarot")
+                        elif b_n == 2:
+                            found.add("kv_q8")
+                        else:
+                            has_unlabeled_kv = True
+                        continue
+                if (
+                    n == 3
+                    and isinstance(vals[0], dict)
+                    and vals[0].get("__t") == "bytes"
+                    and int(vals[0].get("n", -1)) == 9
+                    and isinstance(vals[1], dict)
+                    and vals[1].get("__t") == "bytes"
+                    and int(vals[1].get("n", -1)) >= 14
+                    and _is_kv_win_segments_schema(vals[2])
+                ):
+                    has_unlabeled_kv = True
+                    continue
+                if n >= 2 and isinstance(vals[0], str) and vals[0] in ("kv_q", "kv_qwin"):
+                    if isinstance(vals[1], str):
+                        mapped = kv_str.get(vals[1])
+                        if mapped is not None:
+                            found.add(mapped)
+                stack.extend(vals)
+            elif tag == "dc":
+                dc_tag = cur.get("tag")
+                if dc_tag == "qsa_idx32_snap":
+                    found.add("qsa_idx32_snap")
+                f_list = cur.get("f")
+                if isinstance(f_list, list):
+                    for pair in f_list:
+                        if not (isinstance(pair, list) and len(pair) == 2):
+                            continue
+                        fname, fval = pair
+                        if dc_tag == "qsa_snap" and fname == "kv_mode" and isinstance(fval, str):
+                            mapped = kv_str.get(fval)
+                            if mapped is not None:
+                                found.add(mapped)
+                        elif dc_tag == "delta_slot_snap" and fname == "kind" and isinstance(fval, str):
+                            mapped = markers.get(fval)
+                            if mapped is not None:
+                                found.add(mapped)
+                        if fval is not None:
+                            stack.append(fval)
+            elif tag == "dct":
+                pairs = cur.get("v")
+                if isinstance(pairs, list):
+                    for pair in pairs:
+                        if isinstance(pair, list) and len(pair) == 2:
+                            stack.append(pair[0])
+                            stack.append(pair[1])
+        elif isinstance(cur, str):
+            mapped = markers.get(cur)
+            if mapped is not None:
+                found.add(mapped)
         elif isinstance(cur, list):
             stack.extend(cur)
+    return found, has_unlabeled_kv
+
+
+def _schema_has_ef4(schema: Any) -> bool:
+    """Return True if a serialized `.pfxd`/`.pfxs` schema tree contains an `int8_ef4` GDN state."""
+    codecs, _ = _schema_collect_codecs(schema)
+    return "gdn_int8_ef4" in codecs
+
+
+def _stamp_header_codec_versions(
+    hdr_dict: dict[str, Any],
+    *,
+    chunks_schema: Any,
+    snap_schema: Any,
+    codec_hints: set[str],
+) -> None:
+    """Populate `codec_versions` (and backward-compatible `ef4_geom`) on a header dict before serialization."""
+    codecs: set[str] = set(codec_hints)
+    c_req, _ = _schema_collect_codecs(chunks_schema)
+    codecs.update(c_req)
+    if snap_schema is not None:
+        s_req, _ = _schema_collect_codecs(snap_schema)
+        codecs.update(s_req)
+    if not codecs:
+        return
+    with _REGISTRY_LOCK:
+        cv_map: dict[str, str] = {}
+        for name in sorted(codecs):
+            ver = CODEC_VERSIONS.get(name)
+            if ver is None:
+                raise ValueError(
+                    f"Unregistered quantized codec {name!r} in PrefixDiskStore; register via register_codec_version()."
+                )
+            cv_map[name] = ver
+    hdr_dict["codec_versions"] = cv_map
+    if "gdn_int8_ef4" in cv_map:
+        hdr_dict["ef4_geom"] = cv_map["gdn_int8_ef4"]
+
+
+def _validate_header_codec_versions(hdr: dict[str, Any], *, has_snap: bool) -> None:
+    """Fail-closed validation of `codec_versions` and backward-compatible `ef4_geom` header fields."""
+    required, has_unlabeled_kv = _schema_collect_codecs(hdr.get("chunks_schema"))
+    if has_snap:
+        s_req, s_unlabeled = _schema_collect_codecs(hdr.get("snapshot_schema"))
+        required.update(s_req)
+        has_unlabeled_kv = has_unlabeled_kv or s_unlabeled
+
+    has_cv_field = "codec_versions" in hdr
+    cv_map: dict[str, str] = {}
+    if has_cv_field:
+        raw_cv = hdr["codec_versions"]
+        if not isinstance(raw_cv, dict):
+            raise ValueError(f"Invalid codec_versions header type: {type(raw_cv).__name__}")
+        for k, v in raw_cv.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError("Invalid non-string entry in codec_versions header")
+            cv_map[k] = v
+
+    if not required and not has_unlabeled_kv and not has_cv_field:
+        return
+
+    with _REGISTRY_LOCK:
+        expected_map = dict(CODEC_VERSIONS)
+
+    uses_ef4 = "gdn_int8_ef4" in required
+    exp_ef4 = expected_map.get("gdn_int8_ef4", EF4_GEOMETRY_TAG)
+    if uses_ef4 and hdr.get("ef4_geom") != exp_ef4:
+        raise ValueError(f"Incompatible int8_ef4 snapshot geometry {hdr.get('ef4_geom')!r} != {exp_ef4!r}")
+
+    for name, got_ver in cv_map.items():
+        exp_ver = expected_map.get(name)
+        if exp_ver is None or got_ver != exp_ver:
+            raise ValueError(f"Incompatible codec_versions[{name!r}]={got_ver!r} != {exp_ver!r}")
+
+    # Legacy PFXD0001 compatibility: pre-`fs-s7yb` files carrying `ef4_geom == EF4_GEOMETRY_TAG`
+    # without a `codec_versions` map satisfy `gdn_int8_ef4` (and only `gdn_int8_ef4`).
+    legacy_ef4_ok = uses_ef4 and (not has_cv_field) and hdr.get("ef4_geom") == exp_ef4
+    for name in sorted(required):
+        if name == "gdn_int8_ef4" and legacy_ef4_ok:
+            continue
+        exp_ver = expected_map.get(name)
+        if exp_ver is None:
+            raise ValueError(f"Unsupported quantized codec in schema: {name!r}")
+        if name not in cv_map:
+            raise ValueError(f"Missing codec_versions entry for {name!r} (expected {exp_ver!r})")
+
+    if has_unlabeled_kv and not (_KV_QUANT_CODECS & cv_map.keys()):
+        raise ValueError("Missing codec_versions entry for quantized KV payload")
+
+
+def _extract_bytes_seq_kv_codec(seq: tuple[Any, ...] | list[Any]) -> str | None:
+    """Return canonical KV codec key for live/decoded `bytes`-tagged `QuantizedKVCache` tuples."""
+    n = len(seq)
+    if n == 7 and isinstance(seq[0], (bytes, bytearray)):
+        mapped = _KV_MODE_BYTES_TO_CODEC.get(bytes(seq[0]))
+        if mapped is not None and all(_is_mlx_array(x) for x in seq[1:]):
+            return mapped
+    elif (
+        n == 3
+        and isinstance(seq[0], (bytes, bytearray))
+        and bytes(seq[0]) == b"kv_win_v1"
+        and isinstance(seq[1], (bytes, bytearray))
+    ):
+        segs = seq[2]
+        if isinstance(segs, (tuple, list)) and len(segs) > 0:
+            prefix = bytes(seq[1]).split(b":", 1)[0]
+            return _KV_MODE_BYTES_TO_CODEC.get(prefix)
+    return None
+
+
+def _verify_decoded_bytes_codecs(obj: Any, hdr: dict[str, Any]) -> None:
+    """Verify exact `bytes`-tagged `QuantizedKVCache` modes (`q4_quarot` vs `q8`) against `hdr['codec_versions']`."""
+    if obj is None:
+        return
+    raw_cv = hdr.get("codec_versions")
+    cv_map = raw_cv if isinstance(raw_cv, dict) else {}
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (tuple, list)):
+            codec = _extract_bytes_seq_kv_codec(cur)
+            if codec is not None:
+                if codec not in cv_map:
+                    raise ValueError(f"Missing codec_versions entry for decoded {codec!r} payload")
+                continue
+            for item in cur:
+                if isinstance(item, (tuple, list, dict)) or (is_dataclass(item) and not isinstance(item, type)):
+                    stack.append(item)
         elif isinstance(cur, dict):
-            if cur.get("__t") in ("tup", "lst"):
-                vals = cur.get("v")
-                if isinstance(vals, list):
-                    if len(vals) == 3 and _is_ef4_packed_triple(vals[0], vals[1], vals[2]):
-                        return True
-                    if len(vals) == 4 and _is_ef4_packed_triple(vals[1], vals[2], vals[3]):
-                        return True
-            stack.extend(cur.values())
-    return False
+            for k, v in cur.items():
+                if isinstance(k, (tuple, list, dict)) or (is_dataclass(k) and not isinstance(k, type)):
+                    stack.append(k)
+                if isinstance(v, (tuple, list, dict)) or (is_dataclass(v) and not isinstance(v, type)):
+                    stack.append(v)
+        elif is_dataclass(cur) and not isinstance(cur, type):
+            for f in dc_fields(cur):
+                v = getattr(cur, f.name)
+                if isinstance(v, (tuple, list, dict)) or (is_dataclass(v) and not isinstance(v, type)):
+                    stack.append(v)
 
 
 class _SectionEncoder:
@@ -467,6 +865,7 @@ class _SectionEncoder:
         self.rht128_encoded_any: bool = False
         self.rht128_fp16_passthrough_mask: int = 0
         self.rht128_fp16_passthrough_layers: list[int] = []
+        self.codec_hints: set[str] = set()
 
     def _alloc_blob(
         self,
@@ -525,8 +924,14 @@ class _SectionEncoder:
             node["o"] = self._alloc_blob(raw, len(raw), schema_node=node)
             return node
         if isinstance(obj, tuple):
+            hint = _extract_bytes_seq_kv_codec(obj)
+            if hint is not None:
+                self.codec_hints.add(hint)
             return {"__t": "tup", "v": [self.encode(item) for item in obj]}
         if isinstance(obj, list):
+            hint = _extract_bytes_seq_kv_codec(obj)
+            if hint is not None:
+                self.codec_hints.add(hint)
             return {"__t": "lst", "v": [self.encode(item) for item in obj]}
         if isinstance(obj, dict):
             return {"__t": "dct", "v": [[self.encode(k), self.encode(v)] for k, v in obj.items()]}
@@ -1892,13 +2297,7 @@ class PrefixDiskStore:
         ckey = _validate_key(str(hdr["chain_key"]))
         if path.stem != ckey:
             raise ValueError(f"Filename key {path.stem!r} != header chain_key {ckey!r}")
-        uses_ef4 = _schema_has_ef4(hdr.get("chunks_schema")) or (
-            has_snap and _schema_has_ef4(hdr.get("snapshot_schema"))
-        )
-        if uses_ef4 and hdr.get("ef4_geom") != EF4_GEOMETRY_TAG:
-            raise ValueError(
-                f"Incompatible int8_ef4 snapshot geometry {hdr.get('ef4_geom')!r} != {EF4_GEOMETRY_TAG!r}"
-            )
+        _validate_header_codec_versions(hdr, has_snap=has_snap)
 
         meta = DiskEntryMeta(
             chain_key=ckey,
@@ -2486,8 +2885,12 @@ class PrefixDiskStore:
                 hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
                 hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
                 hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
-            if _schema_has_ef4(chunks_schema) or (has_snap and _schema_has_ef4(snap_schema)):
-                hdr_dict["ef4_geom"] = EF4_GEOMETRY_TAG
+            _stamp_header_codec_versions(
+                hdr_dict,
+                chunks_schema=chunks_schema,
+                snap_schema=snap_schema if has_snap else None,
+                codec_hints=chunks_enc.codec_hints | (snap_enc.codec_hints if snap_enc is not None else set()),
+            )
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
@@ -2694,8 +3097,12 @@ class PrefixDiskStore:
                 hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
                 hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
                 hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
-            if _schema_has_ef4(snap_schema):
-                hdr_dict["ef4_geom"] = EF4_GEOMETRY_TAG
+            _stamp_header_codec_versions(
+                hdr_dict,
+                chunks_schema=None,
+                snap_schema=snap_schema,
+                codec_hints=snap_enc.codec_hints,
+            )
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
@@ -2885,6 +3292,7 @@ class PrefixDiskStore:
             )
             bytes_read += r_snap
             snap_obj = _reconstruct_from_schema(hdr["snapshot_schema"], snap_blobs, [0])
+            _verify_decoded_bytes_codecs(snap_obj, hdr)
             if mx_out:
                 import mlx.core as mx
 
@@ -2982,6 +3390,7 @@ class PrefixDiskStore:
                 bytes_read += r_snap
                 if load_snapshot:
                     snap_obj = _reconstruct_from_schema(hdr["snapshot_schema"], snap_blobs, [0])
+                    _verify_decoded_bytes_codecs(snap_obj, hdr)
 
             tok_and_chunks = _reconstruct_from_schema(hdr["chunks_schema"], chunk_blobs, [0])
             if not (isinstance(tok_and_chunks, tuple) and len(tok_and_chunks) == 2):
@@ -2989,6 +3398,7 @@ class PrefixDiskStore:
             tok_arr, chunks_tup = tok_and_chunks
             if not isinstance(chunks_tup, tuple):
                 raise ValueError("Corrupt chunks tuple")
+            _verify_decoded_bytes_codecs(chunks_tup, hdr)
             n_segs = meta.end_depth - meta.start_depth + 1
             if getattr(tok_arr, "shape", None) != (n_segs, meta.chunk_tokens) or len(chunks_tup) != n_segs:
                 raise ValueError("Decoded token/chunk count mismatch")
@@ -3122,6 +3532,7 @@ class PrefixDiskStore:
 
 __all__ = [
     "BLOB_ALIGN",
+    "CODEC_VERSIONS",
     "DEFAULT_BF16_CODEC",
     "DEFAULT_DISK_ADMISSION_MIN_HITS",
     "DEFAULT_DISK_BYTE_BUDGET",
@@ -3150,6 +3561,7 @@ __all__ = [
     "DiskLoadedSegment",
     "DiskSnapshotMeta",
     "PrefixDiskStore",
+    "register_codec_version",
     "register_snapshot_dataclass",
     "resolve_snapshot_codec",
 ]
