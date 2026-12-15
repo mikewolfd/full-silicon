@@ -169,16 +169,24 @@ def resolve_prefill_dequant_min_m(
     top_k: int,
     n_hot: int = 0,
     min_toks_per_expert: int = DEFAULT_PREFILL_MIN_TOKS_PER_EXPERT,
+    hot_format: str = "none",
 ) -> int:
-    """Resolve `E_cold`-scaled prefill dequant crossover (`None` -> auto; explicit int preserved)."""
+    """Resolve `E_cold`-scaled prefill dequant crossover (`None` -> auto; explicit int preserved).
+
+    When ``e_cold <= 0`` and ``hot_format == "xort3_g128"``, uniform ``xort3_g128``
+    also uses the zero-dequant Metal QMV path (unlike native ``mx.gather_qmm`` hot
+    formats), so scale the crossover by ``n_hot`` instead of dropping back to 16.
+    """
     if prefill_dequant_min_m is not None:
         return max(1, int(prefill_dequant_min_m))
     ec = max(0, int(e_cold))
-    if ec <= 0:
-        return DEFAULT_PREFILL_DEQUANT_MIN_M
     nh = max(0, int(n_hot))
     tk = max(1, int(top_k))
     mte = max(1, int(min_toks_per_expert))
+    if ec <= 0:
+        if nh > 0 and normalize_hot_format(hot_format) == "xort3_g128":
+            return max(DEFAULT_PREFILL_DEQUANT_MIN_M, int(math.ceil(float(mte * nh) / float(tk))))
+        return DEFAULT_PREFILL_DEQUANT_MIN_M
     e_tot = max(1, ec + nh)
     p_cold = max(0.05, float(ec) / float(e_tot))
     return max(
@@ -2939,6 +2947,7 @@ def moe_xort_mixed_qmv(
         top_k=eff_top_k,
         n_hot=nh,
         min_toks_per_expert=prefill_min_toks_per_expert,
+        hot_format=hfmt,
     )
     force_decoupled_f32 = x_2d.dtype == mx.float32 and hfmt == "xort3_g128"
 
@@ -3206,6 +3215,7 @@ def moe_xort_mixed_switch_glu(
         top_k=top_k,
         n_hot=nh,
         min_toks_per_expert=prefill_min_toks_per_expert,
+        hot_format=hfmt,
     )
     force_decoupled_f32 = x_2d.dtype == mx.float32 and hfmt == "xort3_g128"
 

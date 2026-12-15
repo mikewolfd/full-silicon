@@ -127,6 +127,10 @@ def test_resolve_prefill_dequant_min_m_cpu() -> None:
     assert omx.resolve_prefill_dequant_min_m(None, e_cold=208, top_k=8, n_hot=48) == 256
     # GPT-OSS: 32E, k=4, n_hot=0 -> ceil(8*32 / 4) = 64
     assert omx.resolve_prefill_dequant_min_m(None, e_cold=32, top_k=4, n_hot=0) == 64
+    # Uniform xort3_g128 (e_cold=0) scales by n_hot instead of dropping to 16 at B=16
+    assert omx.resolve_prefill_dequant_min_m(None, e_cold=0, top_k=4, n_hot=32, hot_format="xort3_g128") == 64
+    assert omx.resolve_prefill_dequant_min_m(None, e_cold=0, top_k=8, n_hot=256, hot_format="xort3_g128") == 256
+    assert omx.resolve_prefill_dequant_min_m(None, e_cold=0, top_k=8, n_hot=256, hot_format="affine_q4_g64") == 16
 
 
 @pytest.mark.parametrize(("n_hot", "e_cold"), [(3, 3), (4, 0)])
