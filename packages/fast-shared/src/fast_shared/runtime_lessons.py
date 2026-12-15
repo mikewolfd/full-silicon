@@ -2845,6 +2845,8 @@ class LiveMemoryGovernor:
         self._last_adaptation: MemoryAdaptation | None = None
         self._clean_streak: int = 0
         self._last_applied_cache_mb: int | None = None
+        self._last_cache_preserved_external: bool = False
+        self._cache_ceiling_mb: int | None = None
         self._last_applied_tier: ThrottleTier = "none"
         self._last_shed_mono: float = -1e9
         self._last_clear_mono: float = -1e9
@@ -2879,7 +2881,13 @@ class LiveMemoryGovernor:
         with self._lock:
             self._shed_callbacks = [c for c in self._shed_callbacks if c is not cb]
 
-    def _apply_mlx_limits(self, adaptation: MemoryAdaptation, *, now: float | None = None) -> None:
+    def _apply_mlx_limits(
+        self,
+        adaptation: MemoryAdaptation,
+        *,
+        now: float | None = None,
+        never_raise_existing: bool | None = None,
+    ) -> int | None:
         now_mono = time.monotonic() if now is None else float(now)
         is_hysteresis_hold = adaptation.reason.startswith("hysteresis_hold:")
         do_check_wired = False
@@ -2890,10 +2898,27 @@ class LiveMemoryGovernor:
                 do_check_wired = True
                 if self._last_snapshot is not None and int(self._last_snapshot.host_mem_bytes) > 0:
                     snap_host_bytes = int(self._last_snapshot.host_mem_bytes)
-            changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb
+            prev_applied_cache = self._last_applied_cache_mb
+            changed_cache = prev_applied_cache != adaptation.cache_limit_mb
             prev_sev = _TIER_SEVERITY[self._last_applied_tier]
             cur_sev = _TIER_SEVERITY[adaptation.throttle_tier]
             escalated = cur_sev > prev_sev
+            relaxing_cache = (
+                cur_sev < prev_sev
+                and prev_applied_cache is not None
+                and adaptation.cache_limit_mb > prev_applied_cache
+                and not self._last_cache_preserved_external
+            )
+            eff_never_raise = (
+                bool(never_raise_existing)
+                if never_raise_existing is not None
+                else (not relaxing_cache)
+            )
+            eff_min_existing_bytes: int | None = (
+                (max(0, int(prev_applied_cache)) << 20)
+                if (never_raise_existing is None and relaxing_cache and prev_applied_cache is not None)
+                else None
+            )
             in_shed_tier = (adaptation.throttle_tier in ("warn", "critical")) and (not is_hysteresis_hold)
             shed_cooldown_ready = (now_mono - self._last_shed_mono) >= self.shed_cooldown_sec
             clear_cooldown_ready = (now_mono - self._last_clear_mono) >= self.shed_cooldown_sec
@@ -2935,15 +2960,46 @@ class LiveMemoryGovernor:
                 pass
 
         if not (changed_cache or do_shed or do_clear):
-            return
+            return None
+        applied_cache_mb: int | None = None
         if changed_cache:
             try:
                 from .embeddings import set_mlx_cache_limit
 
-                set_mlx_cache_limit(adaptation.cache_limit_mb)
+                if eff_min_existing_bytes is not None:
+                    applied_bytes = set_mlx_cache_limit(
+                        adaptation.cache_limit_mb,
+                        never_raise_existing=eff_never_raise,
+                        min_existing_bytes=eff_min_existing_bytes,
+                    )
+                else:
+                    applied_bytes = set_mlx_cache_limit(
+                        adaptation.cache_limit_mb,
+                        never_raise_existing=eff_never_raise,
+                    )
+                if (
+                    applied_bytes is not None
+                    and not isinstance(applied_bytes, (bool, np.bool_))
+                    and isinstance(applied_bytes, (int, np.integer))
+                ):
+                    applied_mb = max(0, int(applied_bytes) >> 20)
+                else:
+                    applied_mb = int(adaptation.cache_limit_mb)
+                applied_cache_mb = applied_mb
                 with self._lock:
-                    self._last_applied_cache_mb = adaptation.cache_limit_mb
-                set_active_mlx_cache_limit_mb(int(adaptation.cache_limit_mb))
+                    self._last_applied_cache_mb = applied_mb
+                    self._last_cache_preserved_external = bool(
+                        (eff_never_raise or eff_min_existing_bytes is not None)
+                        and applied_mb < int(adaptation.cache_limit_mb)
+                    )
+                    if (
+                        eff_never_raise
+                        and prev_applied_cache is None
+                        and self._cache_ceiling_mb is None
+                        and applied_mb < int(adaptation.cache_limit_mb)
+                    ):
+                        self._cache_ceiling_mb = applied_mb
+                set_active_mlx_cache_limit_mb(applied_mb)
             except Exception:
                 pass
         if do_shed:
@@ -2963,6 +3019,7 @@ class LiveMemoryGovernor:
                     self.cache_clears += 1
             except Exception:
                 pass
+        return applied_cache_mb
 
     def adapt(
         self,
@@ -2972,11 +3029,15 @@ class LiveMemoryGovernor:
         min_b_slots: int | None = None,
         force_poll: bool = False,
         apply_mlx: bool = False,
+        never_raise_existing: bool | None = None,
         snapshot: HostMemorySnapshot | None = None,
     ) -> MemoryAdaptation:
         eff_min_b = self.min_b_slots if min_b_slots is None else max(1, int(min_b_slots))
         now = time.monotonic()
         with self._lock:
+            eff_base_cache_mb = max(0, int(base_cache_limit_mb))
+            if self._cache_ceiling_mb is not None:
+                eff_base_cache_mb = min(eff_base_cache_mb, self._cache_ceiling_mb)
             if snapshot is not None:
                 snap = snapshot
                 did_poll = True
@@ -2985,14 +3046,14 @@ class LiveMemoryGovernor:
                 cached = self._last_adaptation
                 b_scaled = compute_memory_adaptation(
                     base_b_slots=base_b_slots,
-                    base_cache_limit_mb=base_cache_limit_mb,
+                    base_cache_limit_mb=eff_base_cache_mb,
                     min_b_slots=eff_min_b,
                     uma_ceiling_fraction=self.uma_ceiling_fraction,
                     snapshot=self._last_snapshot,
                 )
                 return MemoryAdaptation(
                     b_slots=b_scaled.b_slots if self._active_tier != "none" else max(1, int(base_b_slots)),
-                    cache_limit_mb=b_scaled.cache_limit_mb if self._active_tier != "none" else max(0, int(base_cache_limit_mb)),
+                    cache_limit_mb=b_scaled.cache_limit_mb if self._active_tier != "none" else eff_base_cache_mb,
                     should_clear_cache=False,
                     throttle_tier=self._active_tier,
                     uma_fraction=cached.uma_fraction,
@@ -3016,7 +3077,7 @@ class LiveMemoryGovernor:
 
             raw = compute_memory_adaptation(
                 base_b_slots=base_b_slots,
-                base_cache_limit_mb=base_cache_limit_mb,
+                base_cache_limit_mb=eff_base_cache_mb,
                 min_b_slots=eff_min_b,
                 uma_ceiling_fraction=self.uma_ceiling_fraction,
                 snapshot=snap,
@@ -3039,7 +3100,7 @@ class LiveMemoryGovernor:
                     held = self._last_adaptation or raw
                     eff = MemoryAdaptation(
                         b_slots=max(eff_min_b, min(int(base_b_slots), held.b_slots)),
-                        cache_limit_mb=min(max(0, int(base_cache_limit_mb)), held.cache_limit_mb),
+                        cache_limit_mb=min(eff_base_cache_mb, held.cache_limit_mb),
                         should_clear_cache=False,
                         throttle_tier=self._active_tier,
                         uma_fraction=raw.uma_fraction,
@@ -3057,7 +3118,24 @@ class LiveMemoryGovernor:
             self._last_adaptation = eff
 
         if apply_mlx:
-            self._apply_mlx_limits(eff, now=now)
+            applied_mb = self._apply_mlx_limits(
+                eff,
+                now=now,
+                never_raise_existing=never_raise_existing,
+            )
+            if applied_mb is not None and applied_mb != eff.cache_limit_mb:
+                eff = MemoryAdaptation(
+                    b_slots=eff.b_slots,
+                    cache_limit_mb=applied_mb,
+                    should_clear_cache=eff.should_clear_cache,
+                    throttle_tier=eff.throttle_tier,
+                    uma_fraction=eff.uma_fraction,
+                    headroom_fraction=eff.headroom_fraction,
+                    pressure_level=eff.pressure_level,
+                    reason=eff.reason,
+                )
+                with self._lock:
+                    self._last_adaptation = eff
         return eff
 
     def stats(self) -> dict[str, Any]:
@@ -3311,7 +3389,11 @@ class EngineMemoryLifecycle:
         reclaimer: WaveMemoryReclaimer | None = None,
     ) -> None:
         self.cache_limit_bytes: int | None = (
-            int(cache_limit_bytes) if cache_limit_bytes is not None and int(cache_limit_bytes) > 0 else None
+            int(cache_limit_bytes)
+            if cache_limit_bytes is not None
+            and not isinstance(cache_limit_bytes, (bool, np.bool_))
+            and int(cache_limit_bytes) >= 0
+            else None
         )
         self.memory_limit_bytes: int | None = (
             int(memory_limit_bytes) if memory_limit_bytes is not None and int(memory_limit_bytes) > 0 else None
@@ -3356,9 +3438,13 @@ class EngineMemoryLifecycle:
         self.max_rec_ws_bytes: int = self._explicit_rec_max_bytes or 0
         self.applied_wired_limit_bytes: int | None = None
         self.effective_wired_limit_bytes: int | None = None
+        self.effective_cache_limit_bytes: int | None = None
         self.prev_wired_limit_bytes: int | None = None
         self.prev_cache_limit_bytes: int | None = None
+        self._preserved_cache_limit_bytes: int | None = None
         self.prev_memory_limit_bytes: int | None = None
+        self._prev_active_cache_limit_mb: int | None = None
+        self._has_prev_active_cache_limit: bool = False
         self._entered: bool = False
         self._closed: bool = False
 
@@ -3391,34 +3477,49 @@ class EngineMemoryLifecycle:
         limit: int,
         *,
         zero_is_unset: bool = False,
+        allow_zero: bool = False,
+        never_raise_override: bool | None = None,
     ) -> tuple[int | None, int | None]:
         setter = getattr(mx, setter_name, None)
-        if not callable(setter) or int(limit) <= 0:
+        limit_val = int(limit)
+        if not callable(setter) or (limit_val < 0 if allow_zero else limit_val <= 0):
             return None, None
         try:
-            raw_old = setter(int(limit))
+            raw_old = setter(limit_val)
         except Exception:
             return None, None
         old: int | None = None
-        if raw_old is not None and not isinstance(raw_old, bool):
-            if not (isinstance(raw_old, float) and not math.isfinite(raw_old)):
+        if raw_old is not None and not isinstance(raw_old, (bool, np.bool_)):
+            if not (isinstance(raw_old, (float, np.floating)) and not math.isfinite(float(raw_old))):
                 try:
                     old = int(raw_old)
                 except (TypeError, ValueError, OverflowError):
                     old = None
-        if self.never_raise_existing and old is not None:
-            if (old != 0 or not zero_is_unset) and old <= int(limit):
+        never_raise = self.never_raise_existing if never_raise_override is None else bool(never_raise_override)
+        if never_raise and old is not None and old >= 0:
+            if (old != 0 or not zero_is_unset) and old <= limit_val:
                 try:
-                    setter(old)
+                    if old < limit_val:
+                        setter(old)
                     if setter_name == "set_wired_limit":
                         self.effective_wired_limit_bytes = old
+                    elif setter_name == "set_cache_limit":
+                        self.effective_cache_limit_bytes = old
                 except Exception:
                     if setter_name == "set_wired_limit":
                         self.effective_wired_limit_bytes = None
+                        return None, None
+                    if setter_name == "set_cache_limit":
+                        # Rollback failed after `setter(limit_val)` succeeded; keep `limit_val`
+                        # (matching `set_mlx_cache_limit`) and return `old` so `close()` can retry.
+                        self.effective_cache_limit_bytes = limit_val
+                        return limit_val, old
                 return None, None
         if setter_name == "set_wired_limit":
-            self.effective_wired_limit_bytes = int(limit)
-        return int(limit), old
+            self.effective_wired_limit_bytes = limit_val
+        elif setter_name == "set_cache_limit":
+            self.effective_cache_limit_bytes = limit_val
+        return limit_val, old
 
     def enter(self) -> EngineMemoryLifecycle:
         """Apply configured MLX memory, cache, and safe wired limits (idempotent)."""
@@ -3482,12 +3583,22 @@ class EngineMemoryLifecycle:
                 self.prev_memory_limit_bytes = prev_mem
 
             if self.cache_limit_bytes is not None:
-                applied_cache, prev_cache = self._set_limit_guarded(mx, "set_cache_limit", self.cache_limit_bytes)
+                applied_cache, prev_cache = self._set_limit_guarded(
+                    mx, "set_cache_limit", self.cache_limit_bytes, allow_zero=True
+                )
                 self.prev_cache_limit_bytes = prev_cache
-                if applied_cache is not None:
-                    cache_mb = max(0, applied_cache >> 20)
-                    with self.governor._lock:
-                        self.governor._last_applied_cache_mb = cache_mb
+                self._preserved_cache_limit_bytes = (
+                    self.effective_cache_limit_bytes
+                    if (applied_cache is None and self.effective_cache_limit_bytes is not None)
+                    else None
+                )
+                eff_cache = (
+                    applied_cache
+                    if applied_cache is not None
+                    else self.effective_cache_limit_bytes
+                )
+                if eff_cache is not None:
+                    self._record_governor_cache_mb(max(0, int(eff_cache) >> 20), set_ceiling=self.never_raise_existing)
 
             if self.apply_wired_limit:
                 if self.never_raise_existing:
@@ -3549,6 +3660,105 @@ class EngineMemoryLifecycle:
             self.governor.unregister_shed_callback(cb)
             self._owned_callbacks = [c for c in self._owned_callbacks if c is not cb]
 
+    def _record_governor_cache_mb(self, cache_mb: int, *, set_ceiling: bool) -> None:
+        mb = max(0, int(cache_mb))
+        with self.governor._lock:
+            self.governor._last_applied_cache_mb = mb
+            self.governor._last_cache_preserved_external = False
+            if set_ceiling:
+                self.governor._cache_ceiling_mb = (
+                    mb
+                    if self.governor._cache_ceiling_mb is None
+                    else min(self.governor._cache_ceiling_mb, mb)
+                )
+        if not self._has_prev_active_cache_limit:
+            self._prev_active_cache_limit_mb = set_active_mlx_cache_limit_mb(mb)
+            self._has_prev_active_cache_limit = True
+        else:
+            set_active_mlx_cache_limit_mb(mb)
+
+    def tighten_cache_limit(self, limit_bytes: int) -> int | None:
+        """Lower the lifecycle cache cap without ever raising an existing tighter cap.
+
+        Preserves `prev_cache_limit_bytes` from `enter()` so `close()` restores
+        the original pre-lifecycle MLX cache limit.
+        """
+        if (
+            isinstance(limit_bytes, (bool, np.bool_))
+            or not isinstance(limit_bytes, (int, np.integer))
+            or int(limit_bytes) < 0
+        ):
+            raise ValueError(f"limit_bytes must be a non-negative integer, got {limit_bytes!r}")
+        target = int(limit_bytes)
+        with self._lock:
+            if self._entered and self.cache_limit_bytes is not None and target >= self.cache_limit_bytes:
+                return self.effective_cache_limit_bytes
+            self.cache_limit_bytes = (
+                target if self.cache_limit_bytes is None else min(self.cache_limit_bytes, target)
+            )
+            if not self._entered:
+                with self.governor._lock:
+                    target_mb = max(0, self.cache_limit_bytes >> 20)
+                    self.governor._cache_ceiling_mb = (
+                        target_mb
+                        if self.governor._cache_ceiling_mb is None
+                        else min(self.governor._cache_ceiling_mb, target_mb)
+                    )
+                return self.cache_limit_bytes
+            mx = self._resolve_mx()
+            if mx is None:
+                return self.effective_cache_limit_bytes
+            prior_eff_cache = self.effective_cache_limit_bytes
+            new_cap = self.cache_limit_bytes
+            with self.governor._lock:
+                gov_preserved_external = self.governor._last_cache_preserved_external
+                gov_throttled = (
+                    self.governor._last_applied_tier != "none" and not gov_preserved_external
+                )
+                gov_last_mb = self.governor._last_applied_cache_mb
+            self.effective_cache_limit_bytes = None
+            applied_cache, prev_cache = self._set_limit_guarded(
+                mx,
+                "set_cache_limit",
+                new_cap,
+                allow_zero=True,
+                never_raise_override=True,
+            )
+            if applied_cache is not None:
+                if self.prev_cache_limit_bytes is None:
+                    self.prev_cache_limit_bytes = (
+                        self._preserved_cache_limit_bytes
+                        if self._preserved_cache_limit_bytes is not None
+                        else prev_cache
+                    )
+                self._record_governor_cache_mb(max(0, int(applied_cache) >> 20), set_ceiling=True)
+                return applied_cache
+            if self.effective_cache_limit_bytes is None:
+                self.effective_cache_limit_bytes = prior_eff_cache
+                return prior_eff_cache
+            observed_old = int(self.effective_cache_limit_bytes)
+            if (
+                gov_throttled
+                and gov_last_mb is not None
+                and observed_old < new_cap
+                and (observed_old >> 20) == int(gov_last_mb)
+            ):
+                # Do not permanently latch an active temporary governor throttle into the ceiling.
+                clamped = new_cap if prior_eff_cache is None else min(int(prior_eff_cache), new_cap)
+                self.effective_cache_limit_bytes = clamped
+                clamped_mb = max(0, clamped >> 20)
+                with self.governor._lock:
+                    self.governor._cache_ceiling_mb = (
+                        clamped_mb
+                        if self.governor._cache_ceiling_mb is None
+                        else min(self.governor._cache_ceiling_mb, clamped_mb)
+                    )
+                return clamped
+            if self.prev_cache_limit_bytes is None and self._preserved_cache_limit_bytes is None:
+                self._preserved_cache_limit_bytes = observed_old
+            self._record_governor_cache_mb(max(0, observed_old >> 20), set_ceiling=True)
+            return observed_old
+
     def adapt(
         self,
         base_b_slots: int,
@@ -3557,15 +3767,20 @@ class EngineMemoryLifecycle:
         min_b_slots: int | None = None,
         force_poll: bool = False,
         apply_mlx: bool = True,
+        never_raise_existing: bool | None = None,
         snapshot: HostMemorySnapshot | None = None,
     ) -> MemoryAdaptation:
         eff_cache_mb = (
             int(base_cache_limit_mb)
             if base_cache_limit_mb is not None
             else (
-                max(0, self.cache_limit_bytes >> 20)
-                if self.cache_limit_bytes is not None
-                else DEFAULT_MLX_CACHE_LIMIT_MB
+                max(0, self.effective_cache_limit_bytes >> 20)
+                if self.effective_cache_limit_bytes is not None
+                else (
+                    max(0, self.cache_limit_bytes >> 20)
+                    if self.cache_limit_bytes is not None
+                    else DEFAULT_MLX_CACHE_LIMIT_MB
+                )
             )
         )
         return self.governor.adapt(
@@ -3574,6 +3789,7 @@ class EngineMemoryLifecycle:
             min_b_slots=min_b_slots,
             force_poll=force_poll,
             apply_mlx=apply_mlx,
+            never_raise_existing=never_raise_existing,
             snapshot=snapshot,
         )
 
@@ -3596,15 +3812,38 @@ class EngineMemoryLifecycle:
 
             prev_wl = self.prev_wired_limit_bytes
             prev_cl = self.prev_cache_limit_bytes
+            preserved_cl = self._preserved_cache_limit_bytes
             prev_ml = self.prev_memory_limit_bytes
             self.prev_wired_limit_bytes = None
             self.prev_cache_limit_bytes = None
+            self._preserved_cache_limit_bytes = None
             self.prev_memory_limit_bytes = None
             self.applied_wired_limit_bytes = None
             self.effective_wired_limit_bytes = None
+            self.effective_cache_limit_bytes = None
+            with self.governor._lock:
+                last_gov_cache_mb = self.governor._last_applied_cache_mb
+                last_gov_preserved_external = self.governor._last_cache_preserved_external
+                self.governor._cache_ceiling_mb = None
+                self.governor._last_applied_cache_mb = None
+                self.governor._last_cache_preserved_external = False
+            restore_cl = prev_cl
+            if (
+                restore_cl is None
+                and preserved_cl is not None
+                and last_gov_cache_mb is not None
+                and not last_gov_preserved_external
+                and int(last_gov_cache_mb) < max(0, int(preserved_cl) >> 20)
+            ):
+                restore_cl = preserved_cl
+            if self._has_prev_active_cache_limit:
+                prev_active = self._prev_active_cache_limit_mb
+                self._prev_active_cache_limit_mb = None
+                self._has_prev_active_cache_limit = False
+                set_active_mlx_cache_limit_mb(prev_active)
 
             mx = self._mx_mod
-            if mx is None and (prev_wl is not None or prev_cl is not None or prev_ml is not None or clear_cache):
+            if mx is None and (prev_wl is not None or restore_cl is not None or prev_ml is not None or clear_cache):
                 mx = sys.modules.get("mlx.core")
 
             if mx is not None:
@@ -3623,11 +3862,11 @@ class EngineMemoryLifecycle:
                             restore_wired_limit(prev_wl, mx_mod=mx)
                         except Exception:
                             pass
-                if prev_cl is not None:
+                if restore_cl is not None:
                     set_cl = getattr(mx, "set_cache_limit", None)
                     if callable(set_cl):
                         try:
-                            set_cl(int(prev_cl))
+                            set_cl(int(restore_cl))
                         except Exception:
                             pass
                 if prev_ml is not None:

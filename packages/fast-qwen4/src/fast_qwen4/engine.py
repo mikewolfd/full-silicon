@@ -40,6 +40,7 @@ from fast_shared.runtime_lessons import (
     EngineMemoryLifecycle,
     LiveMemoryGovernor,
     WaveMemoryReclaimer,
+    resolve_prefill_chunk_size,
     resolve_safe_wired_limit_bytes,
 )
 from fast_shared.serving_options import UnsupportedGenerationOption
@@ -68,10 +69,161 @@ from .tokenizer import Qwen4Tokenizer
 from .vocab import Qwen4VocabRemapper
 
 _CACHE_LIMIT = 256 << 20
+_LOW_RAM_16GB_BYTES = 16 << 30
+_LOW_MEM_CACHE_LIMIT_MB = 64
+_DEFAULT_PREFILL_CHUNK_SIZE = 512
+_LOW_MEM_PREFILL_CHUNK_SIZE = 256
 _LIMIT_LOCK = RLock()
 _LIMIT_USERS = 0
 _WIRED_LIMIT: int | None = None
 _SHARED_LIFECYCLE: EngineMemoryLifecycle | None = None
+
+
+def _has_non_resident_cold_head(
+    model: Any,
+    *,
+    resident_lm_head: bool | None = None,
+) -> bool:
+    """Return True when `model` serves `lm_head` through a non-resident cold-head wrapper."""
+    if model is None:
+        return False
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is not None and (
+        getattr(lm_head, "cold_head", None) is not None
+        or getattr(lm_head, "_cold", None) is not None
+    ):
+        return True
+    if resident_lm_head is True or isinstance(lm_head, HeadRows):
+        return False
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        if getattr(cfg, "cold_head_resident", None) is False:
+            return True
+        if (
+            bool(getattr(cfg, "bitwoven_lm_head", None))
+            and getattr(model, "_cold_lm_head", None) is not None
+        ):
+            return True
+    return False
+
+
+def _is_modeb_omx_xort(model: Any) -> bool:
+    """Return True for `modeb` mixed `omx_xort` checkpoints (`xort3_g128` hot with cold experts)."""
+    cfg = getattr(model, "config", None) if model is not None else None
+    omx = getattr(cfg, "omx_xort", None) if cfg is not None else None
+    if not isinstance(omx, Mapping):
+        return False
+    raw_hot = omx.get("hot_format")
+    if raw_hot is None:
+        return False
+    try:
+        from fast_shared.moe_xort_mixed_metal import normalize_hot_format
+
+        norm_hot = normalize_hot_format(str(raw_hot))
+    except (ImportError, ValueError):
+        return False
+    if norm_hot != "xort3_g128":
+        return False
+    n_hot = omx.get("n_hot_per_layer")
+    raw_num_experts = getattr(cfg, "num_experts", 0) or 0
+    num_experts = (
+        int(raw_num_experts)
+        if isinstance(raw_num_experts, (int, np.integer))
+        and not isinstance(raw_num_experts, (bool, np.bool_))
+        else 0
+    )
+    if (
+        isinstance(n_hot, Sequence)
+        and not isinstance(n_hot, (str, bytes, bytearray))
+        and len(n_hot) > 0
+        and num_experts > 0
+    ):
+        try:
+            if not any(int(v) < num_experts for v in n_hot):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _is_low_mem_qwen4_profile(
+    model: Any,
+    *,
+    host_bytes: int = 0,
+    resident_lm_head: bool | None = None,
+) -> bool:
+    """Return True when Qwen4 should pick tight 16 GB / `modeb` residency defaults."""
+    if 0 < int(host_bytes) <= _LOW_RAM_16GB_BYTES:
+        return True
+    if resident_lm_head is False:
+        return True
+    return _has_non_resident_cold_head(
+        model, resident_lm_head=resident_lm_head
+    ) or _is_modeb_omx_xort(model)
+
+
+def _normalize_prefill_chunk_policy(prefill_chunk_size: int | str) -> int | None:
+    """Validate `prefill_chunk_size`, returning `None` for `'auto'` or an explicit positive int."""
+    if isinstance(prefill_chunk_size, str):
+        if prefill_chunk_size.strip().lower() != "auto":
+            raise ValueError(
+                "prefill_chunk_size must be 'auto' or a positive integer; "
+                f"got {prefill_chunk_size!r}"
+            )
+        return None
+    if (
+        isinstance(prefill_chunk_size, (bool, np.bool_))
+        or not isinstance(prefill_chunk_size, (int, np.integer))
+        or int(prefill_chunk_size) < 1
+    ):
+        raise ValueError(
+            "prefill_chunk_size must be 'auto' or a positive integer; "
+            f"got {prefill_chunk_size!r}"
+        )
+    return int(prefill_chunk_size)
+
+
+def _resolve_qwen4_prefill_chunk_size(
+    explicit_chunk_size: int | None,
+    *,
+    is_low_mem: bool,
+    hidden_size: int = 2048,
+    total_tokens: int = 0,
+) -> int:
+    """Resolve Qwen4's prefill chunk width (`fs-tvon`), extensible for `fs-pcfv`/`fs-mwb1`."""
+    if explicit_chunk_size is not None:
+        return int(explicit_chunk_size)
+    if is_low_mem:
+        return _LOW_MEM_PREFILL_CHUNK_SIZE
+    # Keep 512 as the safe default on 24 GB+ / oQ4e via the shared helper until
+    # `fs-pcfv` validates 1024/2048 prefill chunks on Qwen4.
+    return resolve_prefill_chunk_size(
+        total_tokens=total_tokens,
+        is_low_ram=False,
+        is_moe=True,
+        hidden_size=hidden_size,
+        low_ram_chunk=_DEFAULT_PREFILL_CHUNK_SIZE,
+        high_ram_chunk=_DEFAULT_PREFILL_CHUNK_SIZE,
+    )
+
+
+def _normalize_indexer_transient_bf16_policy(
+    indexer_transient_bf16_prefill: bool | str,
+) -> bool | None:
+    """Validate `indexer_transient_bf16_prefill`, returning `None` for `'auto'` or an explicit bool."""
+    if isinstance(indexer_transient_bf16_prefill, str):
+        if indexer_transient_bf16_prefill.strip().lower() != "auto":
+            raise ValueError(
+                "indexer_transient_bf16_prefill must be 'auto', False, or True; "
+                f"got {indexer_transient_bf16_prefill!r}"
+            )
+        return None
+    if isinstance(indexer_transient_bf16_prefill, (bool, np.bool_)):
+        return bool(indexer_transient_bf16_prefill)
+    raise ValueError(
+        "indexer_transient_bf16_prefill must be 'auto', False, or True; "
+        f"got {indexer_transient_bf16_prefill!r}"
+    )
 
 
 def _metal_active():
@@ -81,8 +233,22 @@ def _metal_active():
 class Qwen4MemoryLimits:
     """Share process-wide MLX memory caps via `EngineMemoryLifecycle` and restore them after the last user."""
 
-    def __init__(self):
+    def __init__(self, *, cache_limit_bytes: int | None = _CACHE_LIMIT):
         self._active = False
+        if cache_limit_bytes is None:
+            self._cache_limit_bytes: int | None = None
+        elif (
+            isinstance(cache_limit_bytes, (bool, np.bool_))
+            or not isinstance(cache_limit_bytes, (int, np.integer))
+            or int(cache_limit_bytes) < 0
+        ):
+            raise ValueError(
+                "cache_limit_bytes must be None or a non-negative integer; "
+                f"got {cache_limit_bytes!r}"
+            )
+        else:
+            self._cache_limit_bytes = int(cache_limit_bytes)
+        self.lifecycle: EngineMemoryLifecycle | None = None
 
     def __enter__(self):
         global _LIMIT_USERS, _SHARED_LIFECYCLE, _WIRED_LIMIT
@@ -115,7 +281,7 @@ class Qwen4MemoryLimits:
                 ):
                     wired_cap = None
                 lifecycle = EngineMemoryLifecycle(
-                    cache_limit_bytes=_CACHE_LIMIT,
+                    cache_limit_bytes=self._cache_limit_bytes,
                     apply_wired_limit=True,
                     wired_limit_bytes=wired_cap,
                     respect_env=True,
@@ -124,9 +290,16 @@ class Qwen4MemoryLimits:
                     host_memory_bytes_fn=host_phys_memory_bytes,
                     mx_mod=mx,
                 )
-                lifecycle.enter()
+                try:
+                    lifecycle.enter()
+                except BaseException:
+                    lifecycle.close()
+                    raise
                 _SHARED_LIFECYCLE = lifecycle
                 _WIRED_LIMIT = lifecycle.effective_wired_limit_bytes
+            elif _SHARED_LIFECYCLE is not None and self._cache_limit_bytes is not None:
+                _SHARED_LIFECYCLE.tighten_cache_limit(self._cache_limit_bytes)
+            self.lifecycle = _SHARED_LIFECYCLE
             _LIMIT_USERS += 1
             self._active = True
         return self
@@ -136,6 +309,7 @@ class Qwen4MemoryLimits:
         with _LIMIT_LOCK:
             if self._active:
                 self._active = False
+                self.lifecycle = None
                 _LIMIT_USERS -= 1
                 if _LIMIT_USERS == 0:
                     _WIRED_LIMIT = None
@@ -472,6 +646,11 @@ def resolve_qsa_kv_mode(
 class FastQwen4Engine:
     """Load a local checkpoint or preset and reuse it across generation requests."""
 
+    # Per-token telemetry disables B=1 MTP, grammar FF-splice, pipelined decode, rolling
+    # tail handoff, and ColdLMHeadWrapper.argmax_batch (`fs-j0nr`), so pipeline callers use
+    # structural ExtractConf by default unless telemetry or a calibrator is explicitly requested.
+    auto_collect_extractconf_telemetry: bool = False
+
     def __init__(
         self,
         model_dir=None,
@@ -481,13 +660,13 @@ class FastQwen4Engine:
         tokenizer=None,
         vocab_out=None,
         home=None,
-        prefill_chunk_size=512,
+        prefill_chunk_size: int | str = "auto",
         gdn_state_mode="fp32",
         kv_mode="auto",
         indexer_mode="auto",
         indexer_jensen_beta: float | None = None,
         indexer_seed: int | None = None,
-        indexer_transient_bf16_prefill: bool = True,
+        indexer_transient_bf16_prefill: bool | str = "auto",
         load_mtp="auto",
         load_vision: bool = False,
         vision_model=None,
@@ -509,10 +688,26 @@ class FastQwen4Engine:
         suffix_cascade: bool | str | None = "auto",
         session_drafter_max_bytes: int = _MAX_SESSION_DRAFTER_BYTES,
         max_drafter_sessions: int = 8,
+        mlx_cache_limit_mb: int | None = None,
         **load_options,
     ):
-        if prefill_chunk_size < 1:
-            raise ValueError("prefill_chunk_size must be positive")
+        prefill_chunk_req = _normalize_prefill_chunk_policy(prefill_chunk_size)
+        idx_transient_req = _normalize_indexer_transient_bf16_policy(
+            indexer_transient_bf16_prefill
+        )
+        if mlx_cache_limit_mb is not None:
+            if (
+                isinstance(mlx_cache_limit_mb, (bool, np.bool_))
+                or not isinstance(mlx_cache_limit_mb, (int, np.integer))
+                or int(mlx_cache_limit_mb) < 0
+            ):
+                raise ValueError(
+                    "mlx_cache_limit_mb must be None or a non-negative integer; "
+                    f"got {mlx_cache_limit_mb!r}"
+                )
+            explicit_cache_mb: int | None = int(mlx_cache_limit_mb)
+        else:
+            explicit_cache_mb = None
         if kv_mode not in _VALID_KV_MODES:
             raise ValueError(
                 f"kv_mode must be 'bf16', 'q8', 'q4_quarot', or 'auto'; got {kv_mode!r}"
@@ -611,22 +806,45 @@ class FastQwen4Engine:
                 pin_session=self.prefix_disk_pin_sessions,
                 snapshot_codec=self.prefix_disk_snapshot_codec,
             )
-        self._lock = RLock()
-        self._limits = Qwen4MemoryLimits()
-        self._memory_lifecycle = EngineMemoryLifecycle(
-            cache_limit_bytes=_CACHE_LIMIT,
-            apply_wired_limit=False,
-            host_bytes=host_phys_memory_bytes(default=0) or None,
-            mx_mod=mx,
+        host_bytes = int(host_phys_memory_bytes(default=0) or 0)
+        raw_resident_head = load_options.get("resident_lm_head")
+        resident_head_opt = raw_resident_head if isinstance(raw_resident_head, bool) else None
+        init_low_mem = _is_low_mem_qwen4_profile(
+            model,
+            host_bytes=host_bytes,
+            resident_lm_head=resident_head_opt,
         )
-        self._memory_governor = self._memory_lifecycle.governor
-        self._wave_reclaimer = self._memory_lifecycle.reclaimer
-        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
+        if explicit_cache_mb is not None:
+            resolved_cache_mb = explicit_cache_mb
+        elif init_low_mem:
+            resolved_cache_mb = _LOW_MEM_CACHE_LIMIT_MB
+        else:
+            resolved_cache_mb = _CACHE_LIMIT >> 20
+        resolved_cache_bytes = resolved_cache_mb << 20
+        self._explicit_mlx_cache_limit_mb: int | None = explicit_cache_mb
+        self._mlx_cache_limit_mb: int = resolved_cache_mb
+        self._lock = RLock()
+        self._limits = Qwen4MemoryLimits(cache_limit_bytes=resolved_cache_bytes)
+        self._memory_lifecycle: EngineMemoryLifecycle | None = None
+        self._owns_memory_lifecycle: bool = False
+        self._memory_governor: LiveMemoryGovernor | None = None
+        self._wave_reclaimer: WaveMemoryReclaimer | None = None
         self._closed = False
         self.model = None
         self.vision_model = vision_model
         self._load_vision_opt = bool(load_vision)
-        self.prefill_chunk_size = prefill_chunk_size
+        self._prefill_chunk_size_policy: int | str = prefill_chunk_size
+        self._explicit_prefill_chunk_size: int | None = prefill_chunk_req
+        self._indexer_transient_bf16_policy: bool | str = indexer_transient_bf16_prefill
+        self._explicit_indexer_transient_bf16: bool | None = idx_transient_req
+        init_hidden_size = int(
+            getattr(getattr(model, "config", None), "hidden_size", 2048) or 2048
+        )
+        self.prefill_chunk_size: int = _resolve_qwen4_prefill_chunk_size(
+            prefill_chunk_req,
+            is_low_mem=init_low_mem,
+            hidden_size=init_hidden_size,
+        )
         self.gdn_state_mode = gdn_state_mode
         self.kv_mode = str(kv_mode)
         self.indexer_mode = str(indexer_mode)
@@ -636,7 +854,9 @@ class FastQwen4Engine:
         self.indexer_seed: int | None = (
             None if indexer_seed is None else int(indexer_seed)
         )
-        self.indexer_transient_bf16_prefill: bool = bool(indexer_transient_bf16_prefill)
+        self.indexer_transient_bf16_prefill: bool = (
+            (not init_low_mem) if idx_transient_req is None else idx_transient_req
+        )
         self._load_mtp_policy = load_mtp
         self._suffix_cascade_policy: bool | None = norm_suffix_cascade
         self._session_drafter_max_bytes: int = int(session_drafter_max_bytes)
@@ -652,6 +872,27 @@ class FastQwen4Engine:
         self.model_name = "fast-qwen4"
         self._limits.__enter__()
         try:
+            shared_lc = self._limits.lifecycle
+            if shared_lc is not None:
+                self._memory_lifecycle = shared_lc
+                self._owns_memory_lifecycle = False
+                eff_b = shared_lc.effective_cache_limit_bytes
+                if eff_b is not None:
+                    self._mlx_cache_limit_mb = max(0, int(eff_b) >> 20)
+            else:
+                self._memory_lifecycle = EngineMemoryLifecycle(
+                    cache_limit_bytes=resolved_cache_bytes,
+                    apply_wired_limit=False,
+                    never_raise_existing=True,
+                    host_bytes=host_bytes or None,
+                    mx_mod=mx,
+                )
+                self._owns_memory_lifecycle = True
+                with self._memory_lifecycle.governor._lock:
+                    self._memory_lifecycle.governor._cache_ceiling_mb = resolved_cache_mb
+            self._memory_governor = self._memory_lifecycle.governor
+            self._wave_reclaimer = self._memory_lifecycle.reclaimer
+            self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
             if model is None:
                 paths = resolve_paths(home)
                 directory = paths.resolve_model_dir(
@@ -734,6 +975,10 @@ class FastQwen4Engine:
             self._grammar_cache = GrammarHelperCache(
                 max_entries=DEFAULT_GRAMMAR_CACHE_ENTRIES
             )
+            self._finalize_low_mem_defaults(
+                host_bytes=host_bytes,
+                resident_lm_head=resident_head_opt,
+            )
             if self._load_vision_opt and self.vision_model is None:
                 self.ensure_vision_loaded()
         except BaseException:
@@ -747,6 +992,40 @@ class FastQwen4Engine:
 
     def __exit__(self, *_):
         self.close()
+
+    def _finalize_low_mem_defaults(
+        self,
+        *,
+        host_bytes: int,
+        resident_lm_head: bool | None,
+    ) -> None:
+        """Apply tight 16 GB / `modeb` defaults once `self.model` is loaded without overriding explicit caps."""
+        is_low_mem = _is_low_mem_qwen4_profile(
+            self.model,
+            host_bytes=host_bytes,
+            resident_lm_head=resident_lm_head,
+        )
+        if self._explicit_prefill_chunk_size is None:
+            hidden_size = int(
+                getattr(getattr(self.model, "config", None), "hidden_size", 2048) or 2048
+            )
+            self.prefill_chunk_size = _resolve_qwen4_prefill_chunk_size(
+                None,
+                is_low_mem=is_low_mem,
+                hidden_size=hidden_size,
+            )
+        if self._explicit_indexer_transient_bf16 is None:
+            self.indexer_transient_bf16_prefill = not is_low_mem
+        if self._explicit_mlx_cache_limit_mb is None and is_low_mem:
+            lifecycle = self._memory_lifecycle
+            if lifecycle is not None:
+                eff_b = lifecycle.tighten_cache_limit(_LOW_MEM_CACHE_LIMIT_MB << 20)
+                if eff_b is not None:
+                    self._mlx_cache_limit_mb = max(0, int(eff_b) >> 20)
+                else:
+                    self._mlx_cache_limit_mb = min(
+                        self._mlx_cache_limit_mb, _LOW_MEM_CACHE_LIMIT_MB
+                    )
 
     @contextmanager
     def _proud_batch_scope(
@@ -1045,7 +1324,10 @@ class FastQwen4Engine:
                 self._closed = True
                 lifecycle = getattr(self, "_memory_lifecycle", None)
                 if lifecycle is not None:
-                    lifecycle.close()
+                    if getattr(self, "_owns_memory_lifecycle", True):
+                        lifecycle.close()
+                    else:
+                        lifecycle.unregister_shed_callback(self._on_memory_shed)
                 for rolling_obj in list(self._rolling_cache.values()):
                     ptree = getattr(rolling_obj, "prefix_tree", None)
                     if ptree is not None and getattr(ptree, "disk_store", None) is not None:
@@ -1805,12 +2087,16 @@ class FastQwen4Engine:
                 )
                 for i, table in self.model.ple_embeddings.items()
             }
+            pending = None
             for start in range(0, len(ids), size):
                 sl = slice(start, min(start + size, len(ids)))
                 embeds = {}
                 for i, plan in plans.items():
                     _, embeds[i], cache.ple_states[i].prev_tokens = next(plan)
                 hidden = self._forward(tokens[:, sl], cache, embeds)
+                if pending is not None:
+                    mx.eval(pending)  # guard: allow-eval (bound _prefill async_eval depth to 1)
+                pending = hidden
             self._release_prefill_pooled_bf16(cache)
             if trace is not None:
                 trace.phase = "decode"
@@ -1871,7 +2157,11 @@ class FastQwen4Engine:
                         chunk_ids[1:], streams_chunk[:, :-1, :], mtp_pos
                     )
                     mtp_pos += w - 1
-                prev_stream = streams_chunk[:, -1:, :]
+                next_stream = streams_chunk[:, -1:, :]
+                mx.async_eval(next_stream)
+                if prev_stream is not None:
+                    mx.eval(prev_stream)  # guard: allow-eval (bound _prefill_with_streams async_eval depth to 1)
+                prev_stream = next_stream
             self._release_prefill_pooled_bf16(cache)
             if trace is not None:
                 trace.phase = "decode"

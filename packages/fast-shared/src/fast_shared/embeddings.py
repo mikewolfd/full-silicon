@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 from pathlib import Path
 import struct
 from typing import Any, Callable
@@ -27,14 +28,33 @@ _GATHER_OUT_DTYPES: dict[str, np.dtype[Any]] = {
 }
 
 
-def set_mlx_cache_limit(limit_mb: int = 512) -> int | None:
+def set_mlx_cache_limit(
+    limit_mb: int = 512,
+    *,
+    never_raise_existing: bool = False,
+    min_existing_bytes: int | None = None,
+) -> int | None:
     """Set MLX's free buffer cache limit in MiB when `mlx.core` is importable.
 
-    Returns the applied byte limit (`0` when `limit_mb <= 0` resets via
-    `mx.set_cache_limit(0)`), or `None` if `mlx.core` is unavailable.
+    Returns the effective byte limit (`0` when `limit_mb <= 0` disables caching
+    via `mx.set_cache_limit(0)`), or `None` if `mlx.core` is unavailable. When
+    `never_raise_existing=True`, any already-active cap `0 <= old <= target`
+    (including an explicit `0`-byte cap) is restored and returned while larger
+    caps are still lowered to `target`. When `min_existing_bytes` is provided,
+    an existing cap `0 <= old < min_existing_bytes` (with `old < target`) is
+    also restored and returned so a relaxing governor does not raise past a
+    tighter nested or external cap.
     """
-    if isinstance(limit_mb, bool) or not isinstance(limit_mb, (int, np.integer)):
+    if isinstance(limit_mb, (bool, np.bool_)) or not isinstance(limit_mb, (int, np.integer)):
         raise ValueError(f"`limit_mb` must be an integer, got {limit_mb!r}")
+    if min_existing_bytes is not None and (
+        isinstance(min_existing_bytes, (bool, np.bool_))
+        or not isinstance(min_existing_bytes, (int, np.integer))
+        or int(min_existing_bytes) < 0
+    ):
+        raise ValueError(
+            f"`min_existing_bytes` must be None or a non-negative integer, got {min_existing_bytes!r}"
+        )
     mb = int(limit_mb)
     try:
         import mlx.core as mx
@@ -43,12 +63,35 @@ def set_mlx_cache_limit(limit_mb: int = 512) -> int | None:
     set_limit = getattr(mx, "set_cache_limit", None)
     if not callable(set_limit):
         return None
-    if mb <= 0:
-        set_limit(0)
-        return 0
-    limit_bytes = mb * 1024 * 1024
-    set_limit(limit_bytes)
-    return limit_bytes
+    target_bytes = 0 if mb <= 0 else mb * 1024 * 1024
+    raw_old = set_limit(target_bytes)
+    if (never_raise_existing or min_existing_bytes is not None) and target_bytes > 0:
+        old: int | None = None
+        if raw_old is not None and not isinstance(raw_old, (bool, np.bool_)):
+            if not (isinstance(raw_old, (float, np.floating)) and not math.isfinite(float(raw_old))):
+                try:
+                    old = int(raw_old)
+                except (TypeError, ValueError, OverflowError):
+                    old = None
+        if old is not None and old >= 0:
+            if never_raise_existing and old <= target_bytes:
+                if old < target_bytes:
+                    try:
+                        set_limit(old)
+                    except Exception:
+                        return target_bytes
+                return old
+            if (
+                min_existing_bytes is not None
+                and old < int(min_existing_bytes)
+                and old < target_bytes
+            ):
+                try:
+                    set_limit(old)
+                except Exception:
+                    return target_bytes
+                return old
+    return target_bytes
 
 
 def _read_safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:

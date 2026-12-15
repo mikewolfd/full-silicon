@@ -72,7 +72,7 @@ def test_live_memory_governor_steady_warn_cooldown_and_immediate_escalation_cpu(
     shed_calls: list[float] = []
     clock = [100.0]
 
-    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb: cache_calls.append(int(mb)))
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb, **_kw: cache_calls.append(int(mb)))
     monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda mb=256: clear_calls.append((clock[0], int(mb))))
     monkeypatch.setattr(rl.time, "monotonic", lambda: clock[0])
 

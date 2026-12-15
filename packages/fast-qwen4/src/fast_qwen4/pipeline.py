@@ -14,10 +14,32 @@ from fast_shared.parquet_pipeline import (
 from fast_shared.pipeline_llm import (
     DEFAULT_TEXT_COLUMNS,
     ParquetExtractSummary,
+    _engine_accepts_explicit_kwarg,
     extract_jsonl as _shared_extract_jsonl,
     extract_parquet as _shared_extract_parquet,
     slice_first_pages_utf8,
 )
+
+
+def _apply_default_collect_telemetry(
+    engine: Any,
+    extra_gen_kwargs: dict[str, Any],
+    *,
+    emit_extractconf: bool,
+) -> None:
+    """Keep `collect_telemetry=False` by default on opt-out engines (such as FastQwen4Engine) unless explicitly requested or calibrated."""
+    if extra_gen_kwargs.get("collect_telemetry") is not None:
+        return
+    extra_gen_kwargs.pop("collect_telemetry", None)
+    if (
+        not emit_extractconf
+        or not _engine_accepts_explicit_kwarg(engine, "collect_telemetry")
+        or getattr(engine, "auto_collect_extractconf_telemetry", True)
+    ):
+        return
+    extra_gen_kwargs["collect_telemetry"] = (
+        extra_gen_kwargs.get("extractconf_calibrator") is not None
+    )
 
 
 def extract_parquet(
@@ -60,6 +82,7 @@ def extract_parquet(
     # Route through Qwen4's `generate_batch` (which dispatches to `FastQwen4RollingEngine`)
     # instead of the sibling direct-rolling path.
     extra_gen_kwargs.pop("use_rolling", None)
+    _apply_default_collect_telemetry(engine, extra_gen_kwargs, emit_extractconf=emit_extractconf)
     return _shared_extract_parquet(
         engine,
         input_path,
@@ -123,6 +146,7 @@ def extract_jsonl(
 ) -> dict[str, Any]:
     """Batch-extract structured JSON from JSON/JSONL into JSONL via `FastQwen4Engine.generate_batch`."""
     extra_gen_kwargs.pop("use_rolling", None)
+    _apply_default_collect_telemetry(engine, extra_gen_kwargs, emit_extractconf=emit_extractconf)
     return _shared_extract_jsonl(
         engine,
         input_path,

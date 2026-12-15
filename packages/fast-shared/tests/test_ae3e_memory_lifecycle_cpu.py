@@ -114,7 +114,7 @@ def test_engine_memory_lifecycle_wired_restore_pressure_shedding_and_cooldown_cp
     arena_clears: list[int] = []
     cache_limit_calls: list[int] = []
     monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda v=0: arena_clears.append(int(v)))
-    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb: cache_limit_calls.append(int(mb)))
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb, **_kw: cache_limit_calls.append(int(mb)))
     monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
 
     fake_clock = [100.0]

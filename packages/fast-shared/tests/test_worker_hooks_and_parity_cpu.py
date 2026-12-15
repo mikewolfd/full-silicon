@@ -686,7 +686,7 @@ def test_worker_hooks_production_wiring_and_zero_mlx_eager_import_cpu(
         host_headroom_fraction=14.0 / 24.0,
         source="synthetic_unit_test",
     )
-    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda _mb: None)
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda _mb, **_kw: None)
     monkeypatch.delenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
     gov_unset = LiveMemoryGovernor(poll_interval_sec=0.0)
     gov_unset.adapt(base_b_slots=8, base_cache_limit_mb=256, apply_mlx=True, snapshot=fake_snap)
@@ -1052,7 +1052,7 @@ def test_worker_hooks_safe_clamp_and_governor_never_raises_stricter_cpu(
     stricter_8g = 8 * gib
     state["wired"] = stricter_8g
     monkeypatch.setenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, str(12 * gib))
-    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda _mb: None)
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda _mb, **_kw: None)
     fake_snap = HostMemorySnapshot(
         platform="darwin",
         page_size_bytes=16384,
