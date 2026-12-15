@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import mlx.core as mx
 import numpy as np
@@ -24,8 +26,11 @@ from fast_qwen4.mtp import (
 from fast_qwen4.qsa import BatchQSAKVCache
 from fast_qwen4.rolling import Qwen4B1State
 from fast_shared.mtp_breaker import (
+    DEFAULT_REPROBE_AFTER_TOKENS,
     MtpCircuitBreaker,
     MtpCircuitBreakerConfig,
+    _horizon_adjusted_probe_threshold,
+    clear_mtp_breaker_hw_cache,
     recommended_mtp_breaker_config,
 )
 from fast_shared.suffix_drafter import SessionSuffixTree
@@ -1251,5 +1256,410 @@ def test_e2e_reprobe_degrades_cleanly_without_return_streams_or_mtp_capacity(
         assert st_t["circuit_breaker_state"] == "open"
         assert 1 not in m_tight.verify_lens
         assert tr2.cache.rotary_positions == list(range(len(tr2.cache.rotary_positions)))
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+# ---------------------------------------------------------------------------
+# 6. Blind-review regression tests (NumPy 2 bool, cross-family BW, omx_xort_v1,
+#    L5 box_bits, mid-probe exhaustion, huge bpw/int overflow, p=1/3, JSON FF)
+# ---------------------------------------------------------------------------
+
+
+def test_numpy2_bool_rejected_on_floats_and_accepted_on_bool_flags() -> None:
+    """NumPy 2 `np.bool_.__name__ == 'bool'` must be rejected for float/int fields & accepted for bool flags."""
+    assert DEFAULT_REPROBE_AFTER_TOKENS == 32
+    assert hasattr(mtp_mod, "DEFAULT_REPROBE_AFTER_TOKENS")
+    for bval in (np.bool_(True), np.bool_(False)):
+        for kw in (
+            {"min_tokens_per_round": bval},
+            {"backoff_multiplier": bval},
+            {"min_probe_tokens_per_round": bval},
+            {"min_rounds": bval},
+            {"reprobe_after_tokens": bval},
+            {"expected_draft_k": bval},
+        ):
+            with pytest.raises(ValueError):
+                MtpCircuitBreakerConfig(**kw)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            recommended_mtp_breaker_config(hw=_apple10_hw(), dram_bw_gbs=bval)  # type: ignore[arg-type]
+
+        # `hw["dram_bw_gbs"] = np.bool_` is safely ignored (falls back to baseline / brand).
+        hw_bad_bw = {"system": "Darwin", "machine": "arm64", "gpu_family": "Apple9", "dram_bw_gbs": bval}
+        assert recommended_mtp_breaker_config(hw=hw_bad_bw).min_tokens_per_round == 1.80
+
+        # Bool flags accept `np.bool_`.
+        cfg = recommended_mtp_breaker_config(
+            hw=_apple10_hw(),
+            has_grammar=bval,  # type: ignore[arg-type]
+            single_submission=bval,  # type: ignore[arg-type]
+            deferred_replay=bval,  # type: ignore[arg-type]
+            apple10_nax=np.bool_(True),  # type: ignore[arg-type]
+        )
+        assert cfg.min_tokens_per_round >= 1.05
+        br = MtpCircuitBreaker(MtpCircuitBreakerConfig(reprobe_after_tokens=4))
+        br.observe(3, 1, allow_trip=bval)  # type: ignore[arg-type]
+        br.record_skipped_tokens(1, allow_reprobe=bval)  # type: ignore[arg-type]
+
+
+def test_cross_family_dram_bw_not_borrowed_on_apple10_nax_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overriding `apple10_nax` must never borrow cross-family or live-host DRAM BW."""
+    import fast_shared.mtp_breaker as br_mod
+
+    m4_pro = _apple9_hw(brand="Apple M4 Pro")
+    m5 = _apple10_hw(brand="Apple M5")
+    m5_max = _apple10_hw(brand="Apple M5 Max")
+    monkeypatch.setattr(br_mod, "probe_host_hardware", lambda: m4_pro)
+    monkeypatch.setattr(mtp_mod, "probe_host_hardware", lambda: m4_pro)
+    clear_mtp_breaker_hw_cache()
+    clear_mtp_probe_cache()
+    try:
+        # Cross-family / live-host overrides stay at exact unshifted baselines.
+        assert recommended_mtp_breaker_config(apple10_nax=True).min_tokens_per_round == 2.15
+        assert recommended_mtp_breaker_config(apple10_nax=True, hw=m4_pro).min_tokens_per_round == 2.15
+        assert recommended_mtp_breaker_config(apple10_nax=False, hw=m5).min_tokens_per_round == 1.90
+        assert qwen4_recommended_breaker_config(apple10_nax=True).min_tokens_per_round == 2.15
+        assert qwen4_recommended_breaker_config(apple10_nax=True, hw=m4_pro).min_tokens_per_round == 2.15
+        assert qwen4_recommended_breaker_config(apple10_nax=False, hw=m5).min_tokens_per_round == 1.90
+
+        # Same-family explicit `hw` (and explicit `dram_bw_gbs`) still applies BW adjustment.
+        assert recommended_mtp_breaker_config(apple10_nax=True, hw=m5_max).min_tokens_per_round > 2.15
+        assert recommended_mtp_breaker_config(apple10_nax=True, hw=m4_pro, dram_bw_gbs=614.0).min_tokens_per_round > 2.15
+
+        # Without `apple10_nax` override, `qwen4_recommended_breaker_config` still honors `mtp.probe_host_hardware`.
+        assert qwen4_recommended_breaker_config().min_tokens_per_round == 1.80
+        monkeypatch.setattr(mtp_mod, "probe_host_hardware", lambda: m5_max)
+        clear_mtp_probe_cache()
+        assert qwen4_recommended_breaker_config().min_tokens_per_round > 2.15
+    finally:
+        clear_mtp_breaker_hw_cache()
+        clear_mtp_probe_cache()
+
+
+def test_resolve_model_codec_metadata_omx_xort_v1_l5_box_bits_and_mocks() -> None:
+    """Real `omx_xort_v1` schema (no `codec` key), `_l5_load_stats` `box_bits`, and `MagicMock`/`None`."""
+    a10 = _apple10_hw()
+
+    # Real omx_xort_v1: no `codec` key, `_xort_load_stats is None`, `config.quantization={"bits": 4}`.
+    m_v1 = SimpleNamespace(
+        config=SimpleNamespace(
+            omx_xort={"format": "omx_xort_v1", "hot_format": "affine_q4_g64", "xort_L": 12},
+            quantization={"bits": 4},
+        ),
+        _xort_load_stats=None,
+    )
+    assert _resolve_model_codec_metadata(m_v1) == ("xort_g128", "affine_q4_g64")
+    t_v1 = recommended_mtp_breaker_config(hw=a10, codec="xort_g128", hot_format="affine_q4_g64").min_tokens_per_round
+    t_q4 = recommended_mtp_breaker_config(hw=a10, codec="q4", hot_format="affine_q4_g64").min_tokens_per_round
+    assert t_v1 > t_q4 == 2.15  # skipped quantization fallthrough (3.2 bpw vs 4.0 bpw)
+
+    # `xort_L` alone and `cold_format` precedence.
+    m_xl = SimpleNamespace(config=SimpleNamespace(omx_xort={"xort_L": 14, "hot_format": "none"}))
+    assert _resolve_model_codec_metadata(m_xl) == ("xort_g128", "none")
+    m_cf = SimpleNamespace(
+        config=SimpleNamespace(
+            omx_xort={"format": "omx_xort_v1", "cold_format": "xort3_g128", "codec": "xort2", "hot_format": "none"}
+        )
+    )
+    assert _resolve_model_codec_metadata(m_cf) == ("xort3_g128", "none")
+
+    # `_l5_load_stats`: explicit `codec` first, else `box_bits` -> `max(1, bb - 1)` bpw, else `l5_box_g64`.
+    m_l5_codec = SimpleNamespace(config=SimpleNamespace(), _l5_load_stats={"codec": "l5_d8_g128_3bpw", "box_bits": 5})
+    assert _resolve_model_codec_metadata(m_l5_codec) == ("l5_d8_g128_3bpw", None)
+
+    m_l5_b4 = SimpleNamespace(config=SimpleNamespace(), _l5_load_stats={"box_bits": 4})
+    c4, h4 = _resolve_model_codec_metadata(m_l5_b4)
+    assert (c4, h4) == ("l5_box_3bpw", None)
+    assert (
+        recommended_mtp_breaker_config(hw=a10, codec=c4).min_tokens_per_round
+        == recommended_mtp_breaker_config(hw=a10, codec="xort3_g128").min_tokens_per_round
+        > 2.15
+    )
+
+    m_l5_b5 = SimpleNamespace(config=SimpleNamespace(), _l5_load_stats={"box_bits": 5})
+    c5, h5 = _resolve_model_codec_metadata(m_l5_b5)
+    assert (c5, h5) == ("l5_box_4bpw", None)
+    assert recommended_mtp_breaker_config(hw=a10, codec=c5).min_tokens_per_round == 2.15
+
+    # Invalid `box_bits` (bool / 0) does not produce a bogus codec or fall back to `l5_box_g64`.
+    assert _resolve_model_codec_metadata(SimpleNamespace(config=SimpleNamespace(), _l5_load_stats={"box_bits": True, "loaded_l5_layer_count": 4})) == (None, None)
+    assert _resolve_model_codec_metadata(SimpleNamespace(config=SimpleNamespace(), _l5_load_stats={"box_bits": 0, "loaded_l5_layer_count": 4})) == (None, None)
+
+    # `MagicMock` and `None` return `(None, None)` cleanly.
+    assert _resolve_model_codec_metadata(None) == (None, None)
+    assert _resolve_model_codec_metadata(MagicMock()) == (None, None)
+
+
+def test_bad_bpw_and_huge_int_overflow_guards_and_exact_one_third() -> None:
+    """Zero/huge bpw degrade neutrally; `10**400` never raises `OverflowError`; exact `p=1/3` passes."""
+    a10 = _apple10_hw()
+    for neutral_codec in ("e8_0bpw", "l5_box_0bpw", ("9" * 310) + "bpw", "q" + ("9" * 5000)):
+        assert recommended_mtp_breaker_config(hw=a10, codec=neutral_codec).min_tokens_per_round == 2.15
+
+    huge = 10**400
+    for kw in (
+        {"min_tokens_per_round": huge},
+        {"backoff_multiplier": huge},
+        {"min_probe_tokens_per_round": huge},
+    ):
+        with pytest.raises(ValueError):
+            MtpCircuitBreakerConfig(**kw)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        recommended_mtp_breaker_config(hw=a10, dram_bw_gbs=huge)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        recommended_mtp_breaker_config(hw=a10, k_cfg=huge)
+
+    # Huge `hw["dram_bw_gbs"]` is ignored cleanly instead of raising OverflowError.
+    hw_huge = {"system": "Darwin", "machine": "arm64", "gpu_family": "Apple10", "supports_apple10_nax": True, "dram_bw_gbs": huge}
+    assert recommended_mtp_breaker_config(hw=hw_huge).min_tokens_per_round == 2.15
+
+    # Exact integer ceil backoff on `reprobe_after_tokens = 10**400` (no `OverflowError`).
+    br_huge = MtpCircuitBreaker(
+        MtpCircuitBreakerConfig(
+            min_rounds=1,
+            window_size=1,
+            min_tokens_per_round=3.0,
+            max_zero_accept_streak=2,
+            reprobe_after_tokens=huge,
+            probe_rounds=1,
+            backoff_multiplier=1.5,
+            max_reprobe_after_tokens=2 * huge,
+        )
+    )
+    assert br_huge.observe(3, 0) is True
+    assert br_huge.current_cooldown == huge
+    assert br_huge.record_skipped_tokens(huge) is True
+    assert br_huge.observe(3, 0) is True
+    assert br_huge.current_cooldown == (huge * 3 + 1) // 2
+    assert br_huge.record_skipped_tokens(br_huge.current_cooldown) is True
+    assert br_huge.observe(3, 0) is True
+    assert br_huge.current_cooldown == 2 * huge
+
+    # `abort_reprobe` returns to `open` without increasing backoff and validates reason.
+    assert br_huge.record_skipped_tokens(2 * huge) is True
+    assert br_huge.abort_reprobe("mtp_exhausted") is True
+    assert br_huge.state == "open" and br_huge.tripped is True
+    assert br_huge.trip_reason == "mtp_exhausted" and br_huge.last_trip_reason == "mtp_exhausted"
+    assert br_huge.current_cooldown == huge  # apply_backoff=False
+    assert br_huge.abort_reprobe("mtp_exhausted") is False  # no-op when already open
+    with pytest.raises(ValueError):
+        br_huge.abort_reprobe("")
+
+    # Huge `k_ref` in `_horizon_adjusted_probe_threshold` completes in O(1) without overflow.
+    assert 1.0 < _horizon_adjusted_probe_threshold(1.5, k_ref=huge, probe_k=1) <= 1.5
+
+    # Exact `p = 1/3` (`E_3(1/3) = 40/27` -> `E_1(1/3) = 4/3`): probe TPR `4/3` passes cleanly!
+    thr_one_third = _horizon_adjusted_probe_threshold(40.0 / 27.0, k_ref=3, probe_k=1)
+    assert thr_one_third <= 4.0 / 3.0
+    assert math.isclose(thr_one_third, 4.0 / 3.0, rel_tol=1e-12, abs_tol=1e-12)
+    br_third = MtpCircuitBreaker(
+        MtpCircuitBreakerConfig(
+            min_rounds=1,
+            window_size=1,
+            min_tokens_per_round=40.0 / 27.0,
+            max_zero_accept_streak=4,
+            reprobe_after_tokens=4,
+            probe_rounds=3,
+            probe_draft_k=1,
+            expected_draft_k=3,
+        )
+    )
+    assert br_third.observe(3, 0) is True
+    assert br_third.record_skipped_tokens(4) is True
+    # `[2, 1, 1]` -> mean `4/3` -> must pass and recover to `closed`.
+    assert br_third.observe(1, 1) is False
+    assert br_third.observe(1, 0) is False
+    assert br_third.observe(1, 0) is False
+    assert br_third.state == "closed" and br_third.recovery_count == 1
+
+
+def test_e2e_mid_probe_mtp_exhaustion_aborts_to_fast_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `probe_rounds=2` fills the MTP tracker on probe round 1, abort back to `open` fast decode."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    monkeypatch.setattr(
+        mtp_mod,
+        "lm_head_argmax_rows",
+        lambda rows, _head: mx.argmax(rows, axis=-1).astype(mx.int32),
+    )
+    try:
+        tok = _MiniTokenizer(vocab_size=128, eos_id=0)
+        prompt = [1 + (i % 10) for i in range(20)]  # init MTP offset = 19 (> 16 min cap)
+        schedule = [20 + i for i in range(20)] + [tok.eos_token_id]
+        # 19 (prompt-1) + 1 (round 1) + 4 (cooldown) + 1 (probe round 1) = 25 -> exact exhaustion!
+        cfg = MtpCircuitBreakerConfig(
+            min_rounds=1,
+            window_size=2,
+            min_tokens_per_round=2.5,
+            max_zero_accept_streak=4,
+            reprobe_after_tokens=4,
+            probe_rounds=2,
+            probe_draft_k=1,
+            expected_draft_k=2,
+        )
+        model = _PhaseScriptedModel(prompt_len=len(prompt), schedule=schedule, draft_fn=lambda _rp: 120)
+        with FastQwen4Engine(model=model, tokenizer=tok, prefix_cache_mb=0) as eng:
+            eng._choose = lambda h, *_a, **_kw: (int(mx.argmax(h.reshape(-1)).item()), None)  # type: ignore[method-assign]
+            decode_calls = 0
+            orig_decode = eng._decode
+
+            def _spy_decode(tid: int, c: Any) -> Any:
+                nonlocal decode_calls
+                decode_calls += 1
+                return orig_decode(tid, c)
+
+            eng._decode = _spy_decode  # type: ignore[method-assign]
+            st, tr = _make_state_and_tracker(eng, model, prompt, remaining_tokens=32, mtp_cap=25)
+            res = run_decode_mtp(eng, st, draft_k=2, mtp_tracker=tr, breaker_config=cfg)
+            stats = dict(eng.last_mtp_stats)
+        assert res.token_ids == schedule[:-1]
+        assert stats["circuit_breaker_reprobes"] == 1
+        assert stats["circuit_breaker_recoveries"] == 0
+        assert stats["circuit_breaker_state"] == "open"
+        assert stats["circuit_breaker_tripped"] is True
+        assert stats["circuit_breaker_reason"] == "mtp_exhausted"
+        assert stats["circuit_breaker_last_reason"] == "mtp_exhausted"
+        assert model.verify_lens == [3, 2]  # round 1 (K=2) + probe round 1 (K=1); zero k0 spin!
+        assert decode_calls >= 10
+        assert tr.cache.rotary_positions == list(range(len(tr.cache.rotary_positions)))
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+class _MiniMatcher:
+    def __init__(self, *, ff_schedule: dict[int, list[int]] | None = None, stop_after: int = 100) -> None:
+        self.ff_schedule = dict(ff_schedule or {})
+        self.stop_after = int(stop_after)
+        self.consumed: list[int] = []
+
+    def is_stopped(self) -> bool:
+        return len(self.consumed) >= self.stop_after
+
+    def is_accepting(self) -> bool:
+        return self.is_stopped()
+
+    def validate_tokens(self, tokens: list[int]) -> bool:
+        return all(int(t) >= 0 for t in tokens)
+
+    def consume_token(self, tok: int) -> bool:
+        if int(tok) < 0:
+            return False
+        self.consumed.append(int(tok))
+        return True
+
+    def try_consume_tokens(self, tokens: list[int]) -> int:
+        for tok in tokens:
+            self.consumed.append(int(tok))
+        return len(tokens)
+
+    def rollback(self, count: int) -> None:
+        if count > 0:
+            del self.consumed[-count:]
+
+    def compute_ff_tokens(self) -> list[int]:
+        return list(self.ff_schedule.get(len(self.consumed), []))
+
+
+def test_e2e_constrained_json_ff_chunk_catchup_and_suffix_standby(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Constrained mode preserves multi-token FF chunk catch-up across re-probe and `suffix_standby`."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    monkeypatch.setattr(
+        mtp_mod,
+        "lm_head_argmax_rows",
+        lambda rows, _head: mx.argmax(rows, axis=-1).astype(mx.int32),
+    )
+
+    def _fake_topk(row: mx.array, _head: Any, k: int = 16) -> mx.array:
+        top = int(mx.argmax(row.reshape(-1)).item())
+        return mx.array([top] + [((top + i) % 120) + 1 for i in range(1, min(k, 4))], dtype=mx.int32)
+
+    monkeypatch.setattr(mtp_mod, "lm_head_topk_row", _fake_topk)
+    helper_stub = SimpleNamespace(
+        upfront_ff=(),
+        pick_valid_token=lambda _m, _adj, argmax, **_kw: (int(argmax), False),
+    )
+    try:
+        tok = _MiniTokenizer(vocab_size=128, eos_id=0)
+
+        # A. Multi-token FF splice (len 3) inside `breaker_handoff` with re-probe enabled -> zero rotary holes + recovery.
+        prompt = [1, 2, 3, 4]
+        schedule = [10 + i for i in range(30)] + [tok.eos_token_id]
+
+        def _draft_a(rp: int) -> int:
+            idx = rp + 2 - len(prompt)
+            return 120 if idx < 8 or idx >= 30 else schedule[idx]
+
+        # After step 0 consumes idx 0 (len=1) and round 1 mismatches idx 1 (len=2),
+        # splice 2 forced tokens [schedule[2], schedule[3]] -> pending_tokens has length 3 in breaker_handoff.
+        matcher_a = _MiniMatcher(ff_schedule={2: [schedule[2], schedule[3]]}, stop_after=24)
+        m_a = _PhaseScriptedModel(prompt_len=len(prompt), schedule=schedule, draft_fn=_draft_a)
+        cfg_a = MtpCircuitBreakerConfig(
+            min_rounds=1,
+            window_size=2,
+            min_tokens_per_round=2.2,
+            max_zero_accept_streak=4,
+            reprobe_after_tokens=6,
+            probe_rounds=1,
+            expected_draft_k=2,
+        )
+        with FastQwen4Engine(model=m_a, tokenizer=tok, prefix_cache_mb=0) as eng:
+            eng._choose = lambda h, *_a, **_kw: (int(mx.argmax(h.reshape(-1)).item()), None)  # type: ignore[method-assign]
+            st_a, tr_a = _make_state_and_tracker(eng, m_a, prompt, remaining_tokens=40)
+            st_a = replace(st_a, grammar=helper_stub, matcher=matcher_a)
+            res_a = run_decode_mtp(
+                eng, st_a, draft_k=2, mtp_tracker=tr_a, breaker_config=cfg_a, ff_splice=True
+            )
+            stats_a = dict(eng.last_mtp_stats)
+        assert res_a.token_ids == schedule[:24]
+        assert stats_a["ff_spliced"] >= 2
+        assert stats_a["circuit_breaker_reprobes"] >= 1
+        assert stats_a["circuit_breaker_recoveries"] == 1
+        assert stats_a["circuit_breaker_state"] == "closed"
+        assert tr_a.cache.rotary_positions == list(range(len(tr_a.cache.rotary_positions)))
+
+        # B. Constrained mode `suffix_standby`: cold intro trips breaker (`suffix_verify_calls == 0`),
+        #    then verbatim JSON span wakes `SessionSuffixTree` from `breaker_handoff`.
+        anchor = [5, 6, 7, 8]
+        verbatim = [30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+        cold = [60 + i for i in range(8)]
+        prompt_b = anchor + verbatim + [90, 91, 92, 93]
+        schedule_b = cold + anchor + verbatim + [tok.eos_token_id]
+        matcher_b = _MiniMatcher(stop_after=len(schedule_b) - 1)
+        m_b = _PhaseScriptedModel(prompt_len=len(prompt_b), schedule=schedule_b, draft_fn=lambda _rp: 120)
+        cfg_b = MtpCircuitBreakerConfig(
+            min_rounds=4,
+            window_size=4,
+            min_tokens_per_round=10.0,
+            max_zero_accept_streak=4,
+            reprobe_after_tokens=None,
+        )
+        with FastQwen4Engine(model=m_b, tokenizer=tok, prefix_cache_mb=0) as eng:
+            eng._choose = lambda h, *_a, **_kw: (int(mx.argmax(h.reshape(-1)).item()), None)  # type: ignore[method-assign]
+            st_b, tr_b = _make_state_and_tracker(eng, m_b, prompt_b, remaining_tokens=64)
+            st_b = replace(st_b, grammar=helper_stub, matcher=matcher_b)
+            sd_b = SessionSuffixTree(max_bytes=256 * 1024, min_ngram=3, adaptive_gate=True)
+            res_b = run_decode_mtp(
+                eng,
+                st_b,
+                draft_k=2,
+                mtp_tracker=tr_b,
+                breaker_config=cfg_b,
+                suffix_drafter=sd_b,
+                preserve_session=False,
+            )
+            stats_b = dict(eng.last_mtp_stats)
+        assert res_b.token_ids == schedule_b[:-1]
+        assert stats_b["mode"] == "constrained_walker"
+        assert stats_b["circuit_breaker_tripped"] is True
+        assert stats_b["suffix_rounds"] >= 1
+        assert stats_b["suffix_accepted"] >= 1
+        assert sd_b.total_tokens_streamed == 0
     finally:
         mx.set_default_device(prev_dev)

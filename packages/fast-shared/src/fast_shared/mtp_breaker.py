@@ -14,7 +14,8 @@ from .hw_check import _identify_chip_profile, probe_host_hardware, supports_appl
 
 _CACHED_HOST_HW: dict[str, Any] | None = None
 
-_DEFAULT_REPROBE_AFTER_TOKENS: int = 32
+DEFAULT_REPROBE_AFTER_TOKENS: int = 32
+_DEFAULT_REPROBE_AFTER_TOKENS: int = DEFAULT_REPROBE_AFTER_TOKENS
 _DEFAULT_BACKOFF_CAP_FACTOR: int = 8
 _REF_CODEC_BPW: float = 4.0
 _REF_BW_APPLE10_GBS: float = 153.0  # Base M5 nominal DRAM BW (fs-0a03 calibration baseline)
@@ -28,7 +29,7 @@ def _is_bool_like(val: Any) -> bool:
     if isinstance(val, bool):
         return True
     cls = type(val)
-    return cls.__module__ == "numpy" and cls.__name__ == "bool_"
+    return cls.__module__ == "numpy" and cls.__name__ in ("bool", "bool_")
 
 
 def _require_bool(val: Any, name: str) -> bool:
@@ -53,7 +54,7 @@ def _require_finite_float(val: Any, name: str) -> float:
         raise ValueError(f"{name} must be a finite real number; got {val!r}")
     try:
         fval = float(val)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must be a finite real number; got {val!r}") from exc
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite; got {val!r}")
@@ -88,20 +89,37 @@ def _estimate_format_bpw(label: str | None) -> float | None:
     if label.startswith("xort3"):
         return 3.0
     if label.startswith("l5_box"):
+        m_l5 = _BPW_SUFFIX_RE.search(label)
+        if m_l5 is not None:
+            try:
+                val = float(m_l5.group(1))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return val if (math.isfinite(val) and val > 0.0) else None
         return 4.0
     if label.startswith("e8"):
         m_e8 = _BPW_SUFFIX_RE.search(label)
         if m_e8 is not None:
-            return float(m_e8.group(1))
+            try:
+                val = float(m_e8.group(1))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return val if (math.isfinite(val) and val > 0.0) else None
         return 3.0
     m_bpw = _BPW_SUFFIX_RE.search(label)
     if m_bpw is not None:
-        val = float(m_bpw.group(1))
-        return val if val > 0.0 else None
+        try:
+            val = float(m_bpw.group(1))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return val if (math.isfinite(val) and val > 0.0) else None
     m_tok = _BPW_TOKEN_RE.search(label)
     if m_tok is not None:
-        val = float(int(m_tok.group(1)))
-        if 1.0 <= val <= 32.0:
+        try:
+            val = float(int(m_tok.group(1)))
+        except (ValueError, OverflowError):
+            return None
+        if math.isfinite(val) and 1.0 <= val <= 32.0:
             return val
     return None
 
@@ -124,7 +142,7 @@ def _resolve_dram_bw_gbs(info: Mapping[str, Any]) -> float | None:
         if raw is not None and not _is_bool_like(raw):
             try:
                 fval = float(raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if math.isfinite(fval) and fval > 0.0:
                 return fval
@@ -133,18 +151,39 @@ def _resolve_dram_bw_gbs(info: Mapping[str, Any]) -> float | None:
         profile = _identify_chip_profile(brand)
         if profile is not None:
             nom = profile.get("nominal_bw_gbs")
-            if nom is not None and not _is_bool_like(nom) and float(nom) > 0.0:
-                return float(nom)
+            if nom is not None and not _is_bool_like(nom):
+                try:
+                    nom_f = float(nom)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                if math.isfinite(nom_f) and nom_f > 0.0:
+                    return nom_f
     return None
 
 
 def _geometric_expected_tokens(p: float, k: int) -> float:
-    total = 1.0
-    p_pow = 1.0
-    for _ in range(k):
-        p_pow *= p
-        total += p_pow
-    return total
+    if p <= 0.0 or k <= 0:
+        return 1.0
+    if k == 1:
+        return 1.0 + p
+    if p < 1.0 - 1e-12:
+        if k > 10**16:
+            return 1.0 / (1.0 - p)
+        try:
+            return (1.0 - (p ** (k + 1))) / (1.0 - p)
+        except (OverflowError, ZeroDivisionError):
+            return 1.0 / (1.0 - p) if p < 1.0 else math.inf
+    try:
+        kp1 = float(k + 1)
+    except OverflowError:
+        return math.inf if p >= 1.0 else 1.0 / (1.0 - p)
+    if p >= 1.0:
+        return kp1
+    delta = 1.0 - p
+    try:
+        return -math.expm1(math.log1p(-delta) * kp1) / delta
+    except (OverflowError, ZeroDivisionError):
+        return 1.0 / delta
 
 
 def _horizon_adjusted_probe_threshold(
@@ -163,18 +202,27 @@ def _horizon_adjusted_probe_threshold(
     ref = probe_k if k_ref is None else max(probe_k, k_ref)
     if probe_k >= ref or min_tokens_per_round <= 1.0:
         return min_tokens_per_round
-    if min_tokens_per_round > float(1 + ref):
+    max_ref = 1 + ref
+    if min_tokens_per_round > max_ref:
         return min_tokens_per_round
-    if min_tokens_per_round >= float(1 + ref) - 1e-12:
-        return float(1 + probe_k)
+    near_ceil = (
+        min_tokens_per_round >= max_ref
+        if max_ref > 10**15
+        else (min_tokens_per_round >= float(max_ref) - 1e-12)
+    )
+    if near_ceil:
+        try:
+            return float(1 + probe_k)
+        except OverflowError:
+            return min_tokens_per_round
     lo, hi = 0.0, 1.0
-    for _ in range(40):
+    for _ in range(56):
         mid = 0.5 * (lo + hi)
         if _geometric_expected_tokens(mid, ref) < min_tokens_per_round:
             lo = mid
         else:
             hi = mid
-    return _geometric_expected_tokens(0.5 * (lo + hi), probe_k)
+    return _geometric_expected_tokens(lo, probe_k)
 
 
 def clear_mtp_breaker_hw_cache() -> None:
@@ -350,8 +398,14 @@ def recommended_mtp_breaker_config(
         if explicit_bw <= 0.0:
             raise ValueError(f"dram_bw_gbs must be > 0 or None; got {dram_bw_gbs!r}")
 
-    info: Mapping[str, Any] = hw if hw is not None else _get_host_hw()
-    is_a10 = a10_override if a10_override is not None else bool(supports_apple10_nax(dict(info)))
+    info: Mapping[str, Any]
+    if hw is None and a10_override is True:
+        info = {}
+        info_is_a10 = True
+    else:
+        info = hw if hw is not None else _get_host_hw()
+        info_is_a10 = bool(supports_apple10_nax(dict(info)))
+    is_a10 = a10_override if a10_override is not None else info_is_a10
     is_a9 = (not is_a10) and is_apple9_hw(info)
 
     if grammar_on:
@@ -381,7 +435,13 @@ def recommended_mtp_breaker_config(
     k_ref = 3 if (is_a10 or grammar_on or not is_a9) else 4
     if eff_k_cfg is not None and eff_k_cfg != k_ref:
         k_step = 0.12 if grammar_on else (0.20 if is_a10 else 0.15)
-        adj += float(eff_k_cfg - k_ref) * k_step
+        try:
+            k_delta = float(eff_k_cfg - k_ref) * k_step
+        except OverflowError as exc:
+            raise ValueError(f"k_cfg is too large; got {k_cfg!r}") from exc
+        if not math.isfinite(k_delta):
+            raise ValueError(f"k_cfg is too large; got {k_cfg!r}")
+        adj += k_delta
 
     # 2. Deferred ReplaySSM (`int8_ef4` / `int8_blk32`): amortizes GDN state writes/requantization
     #    across W=8..16 and makes rollback zero-cost, lowering verify-to-base overhead vs eager commit.
@@ -392,13 +452,21 @@ def recommended_mtp_breaker_config(
     #    when target MoE weights are lower-bpw (e.g. uniform xort2/xort3), raising break-even TPR,
     #    and dominates less on heavier codecs (q6/q8/fp8/bf16), lowering break-even TPR.
     eff_bpw = _resolve_effective_codec_bpw(norm_codec, norm_hot)
-    if eff_bpw is not None:
-        codec_delta = 0.14 * math.log2(_REF_CODEC_BPW / eff_bpw)
+    if eff_bpw is not None and math.isfinite(eff_bpw) and eff_bpw > 0.0:
+        codec_delta = 0.14 * (math.log2(_REF_CODEC_BPW) - math.log2(eff_bpw))
         adj += max(-0.20, min(0.20, codec_delta))
 
     # 4. DRAM bandwidth: weight reads scale as 1/BW while fixed host/dispatch sync latency does not,
     #    so higher-BW SKUs (e.g. Max/Ultra) require slightly higher TPR to amortize fixed syncs.
-    eff_bw = explicit_bw if explicit_bw is not None else _resolve_dram_bw_gbs(info)
+    #    Never borrow cross-family or live-host BW when `apple10_nax` overrides the chip family.
+    allow_hw_bw = (a10_override is None) or (
+        hw is not None and a10_override == info_is_a10
+    )
+    eff_bw = (
+        explicit_bw
+        if explicit_bw is not None
+        else (_resolve_dram_bw_gbs(info) if allow_hw_bw else None)
+    )
     if eff_bw is not None:
         ref_bw = (
             _REF_BW_APPLE10_GBS
@@ -406,13 +474,16 @@ def recommended_mtp_breaker_config(
             else (_REF_BW_APPLE9_GBS if is_a9 else _REF_BW_UNKNOWN_GBS)
         )
         bw_coeff = 0.04 if single_sub else 0.08
-        bw_delta = bw_coeff * math.log2(eff_bw / ref_bw)
+        bw_delta = bw_coeff * (math.log2(eff_bw) - math.log2(ref_bw))
         adj += max(-0.15, min(0.20, bw_delta))
 
-    min_tpr = round(max(1.05, base_tpr + adj), 4)
-    if eff_k_cfg is not None:
+    raw_tpr = max(1.05, base_tpr + adj)
+    if not math.isfinite(raw_tpr):
+        raise ValueError(f"k_cfg produces non-finite threshold; got k_cfg={k_cfg!r}")
+    min_tpr = round(raw_tpr, 4)
+    if eff_k_cfg is not None and min_tpr > 1 + eff_k_cfg:
         # Never exceed the hard physical ceiling `1 + k_cfg` unless already demanded at `k_cfg`.
-        min_tpr = min(min_tpr, float(1 + eff_k_cfg))
+        min_tpr = float(1 + eff_k_cfg)
 
     eff_reprobe: int | None = None
     if reprobe_after_tokens is not None:
@@ -458,7 +529,7 @@ class MtpCircuitBreaker:
             )
         self.config = config
         self._window: deque[int] = deque(maxlen=config.window_size)
-        self._probe_window: list[int] = []
+        self._probe_window: deque[int] = deque(maxlen=config.probe_rounds)
         self._closed_rounds: int = 0
         self.rounds: int = 0
         self.zero_accept_streak: int = 0
@@ -514,11 +585,19 @@ class MtpCircuitBreaker:
             return
         cap = self._effective_max_cooldown()
         assert cap is not None
-        nxt = float(self.current_cooldown) * float(self.config.backoff_multiplier)
-        if not math.isfinite(nxt) or nxt >= float(cap):
-            self.current_cooldown = cap
-        else:
-            self.current_cooldown = max(self.current_cooldown, min(cap, int(math.ceil(nxt))))
+        num, den = self.config.backoff_multiplier.as_integer_ratio()
+        nxt = (self.current_cooldown * num + den - 1) // den
+        self.current_cooldown = min(cap, max(self.current_cooldown, nxt))
+
+    def abort_reprobe(self, reason: str = "mtp_exhausted") -> bool:
+        """Transition an active `half_open` probe back to `open` without increasing backoff."""
+        norm_reason = _normalize_optional_label(reason, "reason")
+        if norm_reason is None:
+            raise ValueError(f"reason must be a non-empty string; got {reason!r}")
+        if self.state != "half_open":
+            return False
+        self._enter_open(norm_reason, apply_backoff=False)
+        return True
 
     def record_skipped_tokens(self, n_tokens: int, *, allow_reprobe: bool = True) -> bool:
         """Advance open-state cooldown by `n_tokens` non-MTP tokens; return True iff now half-open."""
@@ -603,10 +682,9 @@ class MtpCircuitBreaker:
             if self.config.min_probe_tokens_per_round is not None:
                 probe_thr = self.config.min_probe_tokens_per_round
             elif probe_k is not None:
-                k_ref = eff_k_cfg if eff_k_cfg is not None else self.config.expected_draft_k
                 probe_thr = _horizon_adjusted_probe_threshold(
                     self.config.min_tokens_per_round,
-                    k_ref=k_ref,
+                    k_ref=eff_k_cfg,
                     probe_k=probe_k,
                 )
             else:
@@ -647,6 +725,7 @@ class MtpCircuitBreaker:
 
 
 __all__ = [
+    "DEFAULT_REPROBE_AFTER_TOKENS",
     "MtpCircuitBreaker",
     "MtpCircuitBreakerConfig",
     "clear_mtp_breaker_hw_cache",

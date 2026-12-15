@@ -28,7 +28,7 @@ from fast_shared.hw_check import (
     supports_apple10_nax,
 )
 from fast_shared.mtp_breaker import (
-    _DEFAULT_REPROBE_AFTER_TOKENS,
+    DEFAULT_REPROBE_AFTER_TOKENS,
     MtpCircuitBreaker as _MtpCircuitBreaker,
     MtpCircuitBreakerConfig,
     clear_mtp_breaker_hw_cache,
@@ -614,7 +614,17 @@ def _resolve_model_codec_metadata(model: Any) -> tuple[str | None, str | None]:
     omx = getattr(cfg, "omx_xort", None)
     if isinstance(omx, Mapping):
         hot_format = _non_empty_str(omx.get("hot_format"))
-        codec = _non_empty_str(omx.get("codec")) or _non_empty_str(omx.get("cold_codec"))
+        codec = (
+            _non_empty_str(omx.get("cold_format"))
+            or _non_empty_str(omx.get("codec"))
+            or _non_empty_str(omx.get("cold_codec"))
+        )
+        if codec is None:
+            omx_fmt = _non_empty_str(omx.get("format"))
+            if (omx_fmt is not None and omx_fmt.lower() == "omx_xort_v1") or (
+                omx.get("xort_L") is not None
+            ):
+                codec = "xort_g128"
     if codec is None:
         xort_stats = getattr(model, "_xort_load_stats", None)
         if isinstance(xort_stats, Mapping):
@@ -624,13 +634,22 @@ def _resolve_model_codec_metadata(model: Any) -> tuple[str | None, str | None]:
         if isinstance(l5_stats, Mapping):
             codec = _non_empty_str(l5_stats.get("codec"))
             if codec is None:
-                cnt = l5_stats.get("loaded_l5_layer_count")
-                if (
-                    isinstance(cnt, (int, np.integer))
-                    and not isinstance(cnt, (bool, np.bool_))
-                    and int(cnt) > 0
-                ):
-                    codec = "l5_box_g64"
+                box_bits = l5_stats.get("box_bits")
+                if box_bits is not None:
+                    if (
+                        isinstance(box_bits, (int, np.integer))
+                        and not isinstance(box_bits, (bool, np.bool_))
+                        and int(box_bits) > 0
+                    ):
+                        codec = f"l5_box_{max(1, int(box_bits) - 1)}bpw"
+                else:
+                    cnt = l5_stats.get("loaded_l5_layer_count")
+                    if (
+                        isinstance(cnt, (int, np.integer))
+                        and not isinstance(cnt, (bool, np.bool_))
+                        and int(cnt) > 0
+                    ):
+                        codec = "l5_box_g64"
     if codec is None:
         quant = getattr(cfg, "quantization", None)
         if isinstance(quant, Mapping):
@@ -659,7 +678,7 @@ def recommended_mtp_breaker_config(
     hot_format: str | None = None,
     k_cfg: int | None = None,
     dram_bw_gbs: float | None = None,
-    reprobe_after_tokens: int | None = _DEFAULT_REPROBE_AFTER_TOKENS,
+    reprobe_after_tokens: int | None = DEFAULT_REPROBE_AFTER_TOKENS,
     probe_rounds: int = 2,
     probe_draft_k: int | None = None,
     backoff_multiplier: float = 2.0,
@@ -671,7 +690,7 @@ def recommended_mtp_breaker_config(
         has_grammar=has_grammar,
         single_submission=single_submission,
         apple10_nax=apple10_nax,
-        hw=hw if hw is not None else _get_host_hw(),
+        hw=hw if (hw is not None or apple10_nax is not None) else _get_host_hw(),
         deferred_replay=deferred_replay,
         codec=codec,
         hot_format=hot_format,
@@ -1436,6 +1455,13 @@ def _iter_decode_mtp(
                 and (breaker is None or not breaker.tripped or can_reprobe)
             )
 
+        def _abort_reprobe_if_exhausted() -> bool:
+            if mtp_exhausted and breaker is not None and breaker.is_half_open:
+                if breaker.abort_reprobe("mtp_exhausted"):
+                    _sync_breaker_stats()
+                    return True
+            return False
+
         def _enqueue_mtp_if_warm(
             committed_in: Sequence[int],
             seed_s: mx.array,
@@ -1457,6 +1483,7 @@ def _iter_decode_mtp(
                 )
             else:
                 mtp_exhausted = True
+                _abort_reprobe_if_exhausted()
 
         def _should_handoff_breaker() -> bool:
             # Do not hand off solely because `suffix_verify_calls == 0` (no suffix verify has
@@ -1853,6 +1880,9 @@ def _iter_decode_mtp(
                     if mtp_exhausted
                     else (tracker.free_columns() - len(tracker.pending_pairs))
                 )
+                if not mtp_exhausted and free_mtp <= 0:
+                    mtp_exhausted = True
+                aborted_mid_probe = _abort_reprobe_if_exhausted()
                 k_eff = min(
                     k_cfg,
                     MAX_MTP_DRAFT_K,
@@ -1882,6 +1912,22 @@ def _iter_decode_mtp(
                     )
                 else:
                     route = "mtp" if k_eff >= 1 else "k0"
+
+                if (
+                    route == "k0"
+                    and (
+                        aborted_mid_probe
+                        or (
+                            mtp_exhausted
+                            and breaker is not None
+                            and breaker.tripped
+                            and breaker.trip_reason == "mtp_exhausted"
+                        )
+                    )
+                    and _should_handoff_breaker()
+                ):
+                    breaker_handoff = True
+                    continue
 
                 if route == "k0":
                     # Ordinary exact step for the final token, tight boundary, hysteresis k0, or multi-pending tail.
@@ -2028,6 +2074,7 @@ def _iter_decode_mtp(
                     if k0_done:
                         reason = k0_reason
                         break
+                    _abort_reprobe_if_exhausted()
                     if staged_to_yield:
                         _advance_breaker_cooldown(
                             len(staged_to_yield), allow_probe=bool(remaining > 1)
