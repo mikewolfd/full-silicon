@@ -1807,6 +1807,20 @@ def scatter_kv_ragged(
     """Write newly computed K,V `[B, L_q, n_kv, D]` (or `[B, L_q, D]`) into `[B, T_cap, n_kv, D]` (or `[B, T_cap, D]`)."""
     B, L_q = int(k_new.shape[0]), int(k_new.shape[1])
     T_cap = int(k_doc.shape[1])
+    if L_q == 0:
+        return k_doc, v_doc
+    if doc_ring_cap > 0:
+        if T_cap <= 0:
+            raise ValueError(f"scatter_kv_ragged requires T_cap > 0 for ring cache, got T_cap={T_cap}")
+        if L_q > T_cap:
+            # Tail-slice to the trailing T_cap tokens so no ring slot is ever targeted twice in parallel.
+            trim = L_q - T_cap
+            k_new = k_new[:, trim:]
+            v_new = v_new[:, trim:]
+            off_b = off_b + trim
+            L_q = T_cap
+    elif L_q > T_cap:
+        raise ValueError(f"scatter_kv_ragged L_q={L_q} exceeds linear cache capacity T_cap={T_cap}")
     b_idx = mx.arange(B, dtype=mx.int32)
     is_pow2 = (T_cap & (T_cap - 1)) == 0
     if k_doc.ndim == 4 and k_new.ndim == 3:
@@ -2522,12 +2536,18 @@ def scatter_kv_slot_precomputed(
 ) -> None:
     """Zero-overhead BF16 KV scatter using precomputed `slot_idx` and `pos_slot` (`[B, Cap, n_kv, D]` or 3D)."""
     B, L_q = int(k_new.shape[0]), int(k_new.shape[1])
+    T_cap = int(k_doc.shape[1])
+    if L_q > T_cap:
+        raise ValueError(
+            f"scatter_kv_slot_precomputed L_q={L_q} exceeds cache capacity T_cap={T_cap}; "
+            "tail-slice ring writes to the trailing T_cap tokens before scattering."
+        )
     if k_doc.ndim == 4:
         n_kv, D = int(k_doc.shape[2]), int(k_doc.shape[3])
         if k_new.ndim == 3:
             k_new = k_new.reshape(B, L_q, n_kv, D)
             v_new = v_new.reshape(B, L_q, n_kv, D)
-        if L_q == 1:
+        if L_q == 1 and pos_slot.ndim == 1:
             k_doc[slot_idx, pos_slot] = k_new.reshape(B, n_kv, D)
             v_doc[slot_idx, pos_slot] = v_new.reshape(B, n_kv, D)
         else:
@@ -2539,7 +2559,7 @@ def scatter_kv_slot_precomputed(
     if k_new.ndim == 4:
         k_new = k_new.reshape(B, L_q, D)
         v_new = v_new.reshape(B, L_q, D)
-    if L_q == 1:
+    if L_q == 1 and pos_slot.ndim == 1:
         k_doc[slot_idx, pos_slot] = k_new.reshape(B, D)
         v_doc[slot_idx, pos_slot] = v_new.reshape(B, D)
     else:
@@ -2560,13 +2580,19 @@ def scatter_kv_i8_slot_precomputed(
 ) -> None:
     """Zero-overhead INT8 KV quantize + scatter using precomputed `slot_idx` and `pos_slot` (`[B, Cap, n_kv, D]` or 3D)."""
     B, L_q = int(k_new.shape[0]), int(k_new.shape[1])
+    T_cap = int(k_q_doc.shape[1])
+    if L_q > T_cap:
+        raise ValueError(
+            f"scatter_kv_i8_slot_precomputed L_q={L_q} exceeds cache capacity T_cap={T_cap}; "
+            "tail-slice ring writes to the trailing T_cap tokens before scattering."
+        )
     if k_q_doc.ndim == 4:
         n_kv, D = int(k_q_doc.shape[2]), int(k_q_doc.shape[3])
         if k_new.ndim == 3:
             k_new = k_new.reshape(B, L_q, n_kv, D)
             v_new = v_new.reshape(B, L_q, n_kv, D)
         kq, ks, vq, vs = quantize_kv_pair_i8(k_new, v_new)
-        if L_q == 1:
+        if L_q == 1 and pos_slot.ndim == 1:
             k_q_doc[slot_idx, pos_slot] = kq.reshape(B, n_kv, D)
             k_s_doc[slot_idx, pos_slot] = ks.reshape(B, n_kv)
             v_q_doc[slot_idx, pos_slot] = vq.reshape(B, n_kv, D)
@@ -2583,7 +2609,7 @@ def scatter_kv_i8_slot_precomputed(
         k_new = k_new.reshape(B, L_q, D)
         v_new = v_new.reshape(B, L_q, D)
     kq, ks, vq, vs = quantize_kv_pair_i8(k_new, v_new)
-    if L_q == 1:
+    if L_q == 1 and pos_slot.ndim == 1:
         k_q_doc[slot_idx, pos_slot] = kq.reshape(B, D)
         k_s_doc[slot_idx, pos_slot] = ks.reshape(B)
         v_q_doc[slot_idx, pos_slot] = vq.reshape(B, D)
@@ -2608,6 +2634,19 @@ def scatter_kv_ragged_slot(
 ) -> None:
     B, L_q = int(k_new.shape[0]), int(k_new.shape[1])
     T_cap = int(k_doc.shape[1])
+    if L_q == 0:
+        return
+    if doc_ring_cap > 0:
+        if T_cap <= 0:
+            raise ValueError(f"scatter_kv_ragged_slot requires T_cap > 0 for ring cache, got T_cap={T_cap}")
+        if L_q > T_cap:
+            trim = L_q - T_cap
+            k_new = k_new[:, trim:]
+            v_new = v_new[:, trim:]
+            off_b = off_b + trim
+            L_q = T_cap
+    elif L_q > T_cap:
+        raise ValueError(f"scatter_kv_ragged_slot L_q={L_q} exceeds linear cache capacity T_cap={T_cap}")
     b_idx = mx.arange(B, dtype=mx.int32) if slot_idx is None else slot_idx
     is_pow2 = (T_cap & (T_cap - 1)) == 0
     if L_q == 1:
@@ -2633,6 +2672,19 @@ def scatter_kv_ragged_i8_slot(
 ) -> None:
     B, L_q = int(k_new.shape[0]), int(k_new.shape[1])
     T_cap = int(k_q_doc.shape[1])
+    if L_q == 0:
+        return
+    if doc_ring_cap > 0:
+        if T_cap <= 0:
+            raise ValueError(f"scatter_kv_ragged_i8_slot requires T_cap > 0 for ring cache, got T_cap={T_cap}")
+        if L_q > T_cap:
+            trim = L_q - T_cap
+            k_new = k_new[:, trim:]
+            v_new = v_new[:, trim:]
+            off_b = off_b + trim
+            L_q = T_cap
+    elif L_q > T_cap:
+        raise ValueError(f"scatter_kv_ragged_i8_slot L_q={L_q} exceeds linear cache capacity T_cap={T_cap}")
     b_idx = mx.arange(B, dtype=mx.int32) if slot_idx is None else slot_idx
     is_pow2 = (T_cap & (T_cap - 1)) == 0
     if L_q == 1:
@@ -2850,11 +2902,17 @@ def scatter_v_only_slot_precomputed(
 ) -> None:
     """Zero-overhead single-buffer BF16 V-only scatter using precomputed `slot_idx` and `pos_slot` (`fs-eats`)."""
     B, L_q = int(v_new.shape[0]), int(v_new.shape[1])
+    T_cap = int(v_doc.shape[1])
+    if L_q > T_cap:
+        raise ValueError(
+            f"scatter_v_only_slot_precomputed L_q={L_q} exceeds cache capacity T_cap={T_cap}; "
+            "tail-slice ring writes to the trailing T_cap tokens before scattering."
+        )
     if v_doc.ndim == 4:
         n_kv, D = int(v_doc.shape[2]), int(v_doc.shape[3])
         if v_new.ndim == 3:
             v_new = v_new.reshape(B, L_q, n_kv, D)
-        if L_q == 1:
+        if L_q == 1 and pos_slot.ndim == 1:
             v_doc[slot_idx, pos_slot] = v_new.reshape(B, n_kv, D)
         else:
             s_idx = slot_idx[:, None] if slot_idx.ndim == 1 else slot_idx
@@ -2863,7 +2921,7 @@ def scatter_v_only_slot_precomputed(
     D = int(v_doc.shape[2])
     if v_new.ndim == 4:
         v_new = v_new.reshape(B, L_q, D)
-    if L_q == 1:
+    if L_q == 1 and pos_slot.ndim == 1:
         v_doc[slot_idx, pos_slot] = v_new.reshape(B, D)
     else:
         s_idx = slot_idx[:, None] if slot_idx.ndim == 1 else slot_idx
@@ -2879,12 +2937,18 @@ def scatter_v_only_i8_slot_precomputed(
 ) -> None:
     """Zero-overhead single-buffer INT8 V-only quantize + scatter using precomputed `slot_idx` and `pos_slot`."""
     B, L_q = int(v_new.shape[0]), int(v_new.shape[1])
+    T_cap = int(v_q_doc.shape[1])
+    if L_q > T_cap:
+        raise ValueError(
+            f"scatter_v_only_i8_slot_precomputed L_q={L_q} exceeds cache capacity T_cap={T_cap}; "
+            "tail-slice ring writes to the trailing T_cap tokens before scattering."
+        )
     if v_q_doc.ndim == 4:
         n_kv, D = int(v_q_doc.shape[2]), int(v_q_doc.shape[3])
         if v_new.ndim == 3:
             v_new = v_new.reshape(B, L_q, n_kv, D)
         vq, vs = quantize_v_only_i8(v_new)
-        if L_q == 1:
+        if L_q == 1 and pos_slot.ndim == 1:
             v_q_doc[slot_idx, pos_slot] = vq.reshape(B, n_kv, D)
             v_s_doc[slot_idx, pos_slot] = vs.reshape(B, n_kv)
         else:
@@ -2896,7 +2960,7 @@ def scatter_v_only_i8_slot_precomputed(
     if v_new.ndim == 4:
         v_new = v_new.reshape(B, L_q, D)
     vq, vs = quantize_v_only_i8(v_new)
-    if L_q == 1:
+    if L_q == 1 and pos_slot.ndim == 1:
         v_q_doc[slot_idx, pos_slot] = vq.reshape(B, D)
         v_s_doc[slot_idx, pos_slot] = vs.reshape(B)
     else:

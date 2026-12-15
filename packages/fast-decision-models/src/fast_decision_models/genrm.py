@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
+import inspect
 import json
 import math
 import os
@@ -61,6 +62,32 @@ _RAGTRUTH_CONTEXT_CHARS = 8000
 _PREFILL_CHUNK_TOKENS = 512
 AUDIT_MODE_RK3_DEEP_FAITHFULNESS: Literal["rk3_deep_faithfulness"] = "rk3_deep_faithfulness"
 _VALID_AUDIT_MODES: tuple[str, ...] = (AUDIT_MODE_RK3_DEEP_FAITHFULNESS,)
+_VALID_EARLY_EXIT_MODES: tuple[str, ...] = ("auto", "require", "off")
+_ALLOWED_EARLY_EXIT_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "gemma4",
+        "gemma4_text",
+        "gemma4_for_conditional_generation",
+    }
+)
+_RECURRENT_LAYER_TOKENS: tuple[str, ...] = (
+    "linear",
+    "gdn",
+    "gated_delta",
+    "delta_net",
+    "ssm",
+    "mamba",
+    "recurrent",
+    "rwkv",
+)
+_RECURRENT_MODEL_PREFIXES: tuple[str, ...] = (
+    "qwen3_5",
+    "qwen3_next",
+    "qwen4",
+    "mamba",
+    "jamba",
+    "rwkv",
+)
 # Audited fs-6p4x / fs-qybv stateless FlashSDPA RK3 ODE-damped mid-stack loop config (L12..L15, K=3, beta=0.0).
 RK3_DEEP_FAITHFULNESS_CONFIG: dict[str, int | float] = {
     "start_layer": 12,
@@ -219,6 +246,340 @@ def _validate_audit_mode(audit_mode: str | None) -> Literal["rk3_deep_faithfulne
             f"Unsupported audit_mode={audit_mode!r}; expected None or one of {_VALID_AUDIT_MODES!r}"
         )
     return AUDIT_MODE_RK3_DEEP_FAITHFULNESS
+
+
+def _validate_early_exit_mode(mode: str) -> Literal["auto", "require", "off"]:
+    if not isinstance(mode, str) or mode not in _VALID_EARLY_EXIT_MODES:
+        raise ValueError(
+            f"Unsupported early_exit={mode!r}; expected one of {_VALID_EARLY_EXIT_MODES!r}"
+        )
+    return mode  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class GenRMEarlyExitSpec:
+    """KV-shared EarlyExit gating descriptor for ``GenRMScorer`` (E2B ``EarlyExit14``, E4B ``Early23``)."""
+
+    eligible: bool
+    mode: str
+    exit_layer: int | None
+    first_kv_shared: int | None
+    num_layers: int
+    num_kv_shared: int
+    use_double_wide_mlp: bool
+    reason: str
+    incompatible_layers: tuple[int, ...] = ()
+
+
+def resolve_genrm_early_exit_spec(
+    target: Any,
+    *,
+    model_name: str | None = None,
+) -> GenRMEarlyExitSpec:
+    """Inspect an engine, model, config dict, or checkpoint path for KV-shared Gemma-4 EarlyExit eligibility.
+
+    Strictly enabled ONLY on KV-shared Gemma-4 models (``num_kv_shared_layers > 0`` and zero recurrent/GDN layers):
+      - Gemma-4-E2B (35L, 20 KV-shared, ``dw_mlp=True``) -> ``EarlyExit14`` (``exit_layer=14``)
+      - Gemma-4-E4B (42L, 18 KV-shared, ``dw_mlp=False``) -> ``Early23`` (``exit_layer=23``)
+
+    Explicitly fences out Gemma-4-26B/31B (0 KV-shared layers), Qwen3.5-4B (0 KV-shared + 24 recurrent GDN layers),
+    and all non-KV-shared architectures.
+    """
+    existing = getattr(target, "early_exit_spec", None)
+    if existing is not None and hasattr(existing, "eligible") and hasattr(existing, "mode"):
+        return GenRMEarlyExitSpec(
+            eligible=bool(existing.eligible),
+            mode=str(existing.mode),
+            exit_layer=None if existing.exit_layer is None else int(existing.exit_layer),
+            first_kv_shared=None if existing.first_kv_shared is None else int(existing.first_kv_shared),
+            num_layers=int(existing.num_layers),
+            num_kv_shared=int(existing.num_kv_shared),
+            use_double_wide_mlp=bool(getattr(existing, "use_double_wide_mlp", False)),
+            reason=str(getattr(existing, "reason", "")),
+            incompatible_layers=tuple(int(i) for i in getattr(existing, "incompatible_layers", ())),
+        )
+
+    obj = target
+    if isinstance(obj, (str, Path)):
+        p = Path(obj)
+        cfg_path = p / "config.json" if p.is_dir() else p
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"config.json not found at {cfg_path}")
+        obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if model_name is None:
+            model_name = p.name
+    elif not isinstance(obj, Mapping) and getattr(obj, "model", None) is not None:
+        obj = obj.model
+        inner_existing = getattr(obj, "early_exit_spec", None)
+        if inner_existing is not None and hasattr(inner_existing, "eligible") and hasattr(inner_existing, "mode"):
+            return GenRMEarlyExitSpec(
+                eligible=bool(inner_existing.eligible),
+                mode=str(inner_existing.mode),
+                exit_layer=None if inner_existing.exit_layer is None else int(inner_existing.exit_layer),
+                first_kv_shared=None if inner_existing.first_kv_shared is None else int(inner_existing.first_kv_shared),
+                num_layers=int(inner_existing.num_layers),
+                num_kv_shared=int(inner_existing.num_kv_shared),
+                use_double_wide_mlp=bool(getattr(inner_existing, "use_double_wide_mlp", False)),
+                reason=str(getattr(inner_existing, "reason", "")),
+                incompatible_layers=tuple(int(i) for i in getattr(inner_existing, "incompatible_layers", ())),
+            )
+
+    eff_name = str(model_name or (type(obj).__name__ if not isinstance(obj, Mapping) else "config"))
+    raw_mt = ""
+    text_mt = ""
+    num_layers = 0
+    num_kv_shared = 0
+    explicit_first: int | None = None
+    dw_mlp = False
+    incompatible: list[int] = []
+    implicit_hybrid = False
+
+    def _has_rec_tok(val: Any) -> bool:
+        s = str(val or "").strip().lower()
+        return any(tok in s for tok in _RECURRENT_LAYER_TOKENS)
+
+    if isinstance(obj, Mapping):
+        tc = obj.get("text_config")
+        tcfg = tc if isinstance(tc, Mapping) else obj
+        raw_mt = str(obj.get("model_type") or "").strip().lower()
+        text_mt = str(tcfg.get("model_type") or raw_mt).strip().lower()
+        raw_lt = tcfg.get("layer_types")
+        ltypes = [str(x) for x in raw_lt] if (isinstance(raw_lt, Sequence) and not isinstance(raw_lt, (str, bytes))) else []
+        num_layers = int(tcfg.get("num_hidden_layers") or len(ltypes) or 0)
+        num_kv_shared = int(tcfg.get("num_kv_shared_layers") or 0)
+        dw_mlp = bool(tcfg.get("use_double_wide_mlp", False))
+        for idx, lt in enumerate(ltypes):
+            if _has_rec_tok(lt):
+                incompatible.append(idx)
+        if not incompatible and (
+            tcfg.get("linear_num_value_heads") is not None
+            or tcfg.get("linear_key_head_dim") is not None
+            or tcfg.get("ssm_state_size") is not None
+            or any(text_mt.startswith(p) or raw_mt.startswith(p) for p in _RECURRENT_MODEL_PREFIXES)
+        ):
+            implicit_hybrid = True
+            full_int = int(tcfg.get("full_attention_interval") or 0)
+            if full_int > 1 and num_layers > 0:
+                incompatible = [i for i in range(num_layers) if (i + 1) % full_int != 0]
+    else:
+        cfg_attr = getattr(obj, "cfg", None)
+        raw_mt = str(
+            getattr(obj, "model_type", None)
+            or (getattr(cfg_attr, "model_type", None) if cfg_attr is not None else None)
+            or ""
+        ).strip().lower()
+        text_mt = raw_mt
+        lt_attr = getattr(obj, "layer_types", None)
+        ltypes = [str(x) for x in lt_attr] if (isinstance(lt_attr, Sequence) and not isinstance(lt_attr, (str, bytes))) else []
+        for idx, lt in enumerate(ltypes):
+            if _has_rec_tok(lt):
+                incompatible.append(idx)
+        layers_attr = getattr(obj, "layers", None)
+        if isinstance(layers_attr, Sequence):
+            for idx, ld in enumerate(layers_attr):
+                if isinstance(ld, Mapping):
+                    if bool(ld.get("is_linear", False)) or bool(ld.get("is_recurrent", False)) or _has_rec_tok(ld.get("layer_type")):
+                        if idx not in incompatible:
+                            incompatible.append(idx)
+                else:
+                    if bool(getattr(ld, "is_linear", False)) or bool(getattr(ld, "is_recurrent", False)) or _has_rec_tok(getattr(ld, "layer_type", None)):
+                        if idx not in incompatible:
+                            incompatible.append(idx)
+        if not incompatible and (
+            getattr(obj, "linear_num_value_heads", None) is not None
+            or (cfg_attr is not None and getattr(cfg_attr, "linear_num_value_heads", None) is not None)
+            or any(raw_mt.startswith(p) for p in _RECURRENT_MODEL_PREFIXES)
+        ):
+            implicit_hybrid = True
+        if not raw_mt:
+            cls_low = type(obj).__name__.lower()
+            if "qwen3_5" in cls_low or "qwen35" in cls_low or "qwen4" in cls_low or "mamba" in cls_low:
+                implicit_hybrid = True
+            elif "qwen" in cls_low or "llama" in cls_low or "gptoss" in cls_low:
+                raw_mt = cls_low
+                text_mt = cls_low
+        num_layers = int(
+            getattr(obj, "num_layers", None)
+            or getattr(obj, "num_hidden_layers", None)
+            or (len(layers_attr) if isinstance(layers_attr, Sequence) else 0)
+            or len(ltypes)
+        )
+        raw_nks = getattr(obj, "num_kv_shared", None)
+        if raw_nks is None:
+            raw_nks = getattr(obj, "num_kv_shared_layers", None)
+        if raw_nks is None and cfg_attr is not None:
+            raw_nks = getattr(cfg_attr, "num_kv_shared_layers", None)
+        num_kv_shared = int(raw_nks or 0)
+        raw_fks = getattr(obj, "first_kv_shared", None)
+        if raw_fks is not None:
+            explicit_first = int(raw_fks)
+        dw_mlp = bool(
+            getattr(obj, "use_double_wide_mlp", False)
+            or (cfg_attr is not None and getattr(cfg_attr, "use_double_wide_mlp", False))
+        )
+
+    if incompatible or implicit_hybrid:
+        return GenRMEarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=dw_mlp,
+            reason=(
+                f"{eff_name}: violates DAG dead-code invariance — recurrent/linear layers detected "
+                f"(incompatible={len(incompatible)}, num_kv_shared_layers={num_kv_shared}); EarlyExit disabled."
+            ),
+            incompatible_layers=tuple(sorted(set(incompatible))),
+        )
+
+    # Fail closed on missing or non-Gemma-4 model_type tags (allow empty model_type ONLY on FastGemma4Model instances).
+    check_mt = text_mt or raw_mt
+    is_gemma4_instance = (
+        not isinstance(obj, Mapping)
+        and any(
+            cls.__name__ == "FastGemma4Model" and cls.__module__.startswith("fast_gemma4")
+            for cls in type(obj).__mro__
+        )
+    )
+    if check_mt not in _ALLOWED_EARLY_EXIT_MODEL_TYPES and not (is_gemma4_instance and not check_mt):
+        return GenRMEarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=dw_mlp,
+            reason=(
+                f"{eff_name}: model_type={check_mt!r} is missing or not a KV-shared Gemma-4 architecture "
+                f"(allowed={sorted(_ALLOWED_EARLY_EXIT_MODEL_TYPES)}); EarlyExit disabled."
+            ),
+        )
+
+    first_kv_shared = num_layers - num_kv_shared
+    if num_layers <= 0 or num_kv_shared <= 0 or first_kv_shared <= 0 or first_kv_shared >= num_layers:
+        return GenRMEarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=dw_mlp,
+            reason=(
+                f"{eff_name}: num_kv_shared_layers={num_kv_shared} (requires 0 < num_kv_shared_layers < "
+                f"num_layers={num_layers}); non-KV-shared architectures are fenced out of EarlyExit."
+            ),
+        )
+
+    if explicit_first is not None and explicit_first != first_kv_shared:
+        return GenRMEarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=dw_mlp,
+            reason=f"{eff_name}: inconsistent first_kv_shared={explicit_first} != {first_kv_shared}; EarlyExit disabled.",
+        )
+
+    if not isinstance(obj, Mapping):
+        layers_attr = getattr(obj, "layers", None)
+        if isinstance(layers_attr, Sequence) and len(layers_attr) == num_layers:
+            split_ld = layers_attr[first_kv_shared - 1]
+            split_is_shared = (
+                bool(split_ld.get("is_shared", False))
+                if isinstance(split_ld, Mapping)
+                else bool(getattr(split_ld, "is_shared", False))
+            )
+            if split_is_shared:
+                return GenRMEarlyExitSpec(
+                    eligible=False,
+                    mode="disabled",
+                    exit_layer=None,
+                    first_kv_shared=None,
+                    num_layers=num_layers,
+                    num_kv_shared=num_kv_shared,
+                    use_double_wide_mlp=dw_mlp,
+                    reason=f"{eff_name}: split layer {first_kv_shared - 1} unexpectedly marked is_shared=True.",
+                )
+
+    exit_layer = first_kv_shared - 1
+    mode = "EarlyExit14" if exit_layer == 14 else ("Early23" if exit_layer == 23 else f"EarlyExit{exit_layer}")
+    return GenRMEarlyExitSpec(
+        eligible=True,
+        mode=mode,
+        exit_layer=exit_layer,
+        first_kv_shared=first_kv_shared,
+        num_layers=num_layers,
+        num_kv_shared=num_kv_shared,
+        use_double_wide_mlp=dw_mlp,
+        reason=(
+            f"{eff_name}: {mode} enabled (exit_layer={exit_layer}, first_kv_shared={first_kv_shared}/"
+            f"{num_layers}, num_kv_shared={num_kv_shared}, dw_mlp={dw_mlp})."
+        ),
+    )
+
+
+def _encode_genrm_chat_prompt(
+    tokenizer: Any,
+    prompt: str,
+    *,
+    system_prompt: str | None = None,
+    enable_thinking: bool = False,
+) -> list[int]:
+    """Encode a chat prompt across both Qwen3 (`encode_chat(prompt, system_prompt=...)`) and Gemma-4 (`encode_chat(messages)`)."""
+    enc_chat = getattr(tokenizer, "encode_chat", None)
+    if not callable(enc_chat):
+        raise TypeError(f"Tokenizer {type(tokenizer).__name__!r} must implement encode_chat()")
+    use_messages_api = False
+    try:
+        sig = inspect.signature(enc_chat)
+        params = list(sig.parameters.values())
+        has_sys = "system_prompt" in sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        first_name = params[0].name if params else ""
+        if not has_sys and (first_name in ("messages", "conversation", "conversations") or not has_varkw):
+            use_messages_api = True
+    except (TypeError, ValueError):
+        use_messages_api = False
+
+    if use_messages_api:
+        msgs: list[dict[str, str]] = []
+        if system_prompt:
+            msgs.append({"role": "system", "content": system_prompt})
+        msgs.append({"role": "user", "content": prompt})
+        return list(enc_chat(msgs, add_generation_prompt=True, enable_thinking=enable_thinking))
+    return list(enc_chat(prompt, system_prompt=system_prompt, enable_thinking=enable_thinking))
+
+
+def _invoke_custom_logprob_scorer(
+    custom_fn: Callable[..., Any],
+    full_seqs: Sequence[Sequence[int]],
+    cand_groups: Sequence[Sequence[int]],
+    *,
+    batch_size: int,
+    use_early_exit: Literal["auto", "require", "off"],
+    fp32_candidate_head: bool,
+    shared_prefix_len: int | None = None,
+) -> Any:
+    """Invoke engine ``score_next_token_logprobs`` passing optional EarlyExit/FP32/prefix kwargs only when accepted."""
+    kwargs: dict[str, Any] = {"batch_size": batch_size}
+    try:
+        sig = inspect.signature(custom_fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "use_early_exit" in sig.parameters or has_varkw:
+            kwargs["use_early_exit"] = use_early_exit
+        if "fp32_candidate_head" in sig.parameters or has_varkw:
+            kwargs["fp32_candidate_head"] = fp32_candidate_head
+        if shared_prefix_len is not None and ("shared_prefix_len" in sig.parameters or has_varkw):
+            kwargs["shared_prefix_len"] = int(shared_prefix_len)
+    except (TypeError, ValueError):
+        pass
+    return custom_fn(full_seqs, cand_groups, **kwargs)
 
 
 def load_ragtruth_profile(
@@ -1437,10 +1798,17 @@ def score_next_token_logprobs_mlx(
     compress_gdn_prefix_int8: bool = False,
     prefix_profile: str = "auto",
     audit_mode: Literal["rk3_deep_faithfulness"] | None = None,
+    use_early_exit: Literal["auto", "require", "off"] = "auto",
+    shared_prefix_len: int | None = None,
     _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
-    """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
+    """Run batched prefill-only forward passes on ``FastQwen3Engine`` (or KV-shared ``FastGemma4Engine``) and return option probabilities."""
     eff_audit_mode = _validate_audit_mode(audit_mode)
+    eff_early_exit = _validate_early_exit_mode(use_early_exit)
+    if eff_early_exit == "require":
+        ee_spec = resolve_genrm_early_exit_spec(engine)
+        if not ee_spec.eligible:
+            raise ValueError(f"use_early_exit='require' rejected: {ee_spec.reason}")
     if eff_audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS and len(candidate_groups) != 2:
         raise ValueError(
             f"audit_mode='rk3_deep_faithfulness' supports only binary (2-option) faithfulness "
@@ -1452,6 +1820,18 @@ def score_next_token_logprobs_mlx(
     n_groups = len(candidate_groups)
     if n_groups == 0:
         return [[] for _ in prompt_id_seqs]
+
+    custom_fn = getattr(engine, "score_next_token_logprobs", None)
+    if eff_audit_mode is None and callable(custom_fn) and not hasattr(engine, "_resolve_kv_i8"):
+        return _invoke_custom_logprob_scorer(
+            custom_fn,
+            prompt_id_seqs,
+            candidate_groups,
+            batch_size=max(1, int(batch_size)),
+            use_early_exit=eff_early_exit,
+            fp32_candidate_head=bool(fp32_candidate_head),
+            shared_prefix_len=shared_prefix_len,
+        )
 
     import mlx.core as mx
 
@@ -2242,6 +2622,7 @@ class GenRMScorer:
         audit_mode: Literal["rk3_deep_faithfulness"] | None = None,
         rk3_platt_a: float | None = None,
         rk3_platt_b: float | None = None,
+        early_exit: Literal["auto", "require", "off"] = "auto",
     ) -> None:
         if engine is not None and engine_factory is not None:
             raise ValueError("Provide at most one of `engine` or `engine_factory`")
@@ -2253,6 +2634,7 @@ class GenRMScorer:
         if raw_batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
 
+        eff_early_exit = _validate_early_exit_mode(early_exit)
         eff_audit_mode = _validate_audit_mode(audit_mode)
         if eff_audit_mode is None and (rk3_platt_a is not None or rk3_platt_b is not None):
             raise ValueError(
@@ -2302,6 +2684,7 @@ class GenRMScorer:
         self.prefix_admission_min_hits: int = int(prefix_admission_min_hits)
         self.compress_gdn_prefix_int8: bool = bool(compress_gdn_prefix_int8)
         self.prefix_profile: str = str(prefix_profile).strip() or "auto"
+        self.early_exit: Literal["auto", "require", "off"] = eff_early_exit
         self.audit_mode: Literal["rk3_deep_faithfulness"] | None = eff_audit_mode
         self.rk3_platt_a: float = eff_rk3_a
         from fast_shared.runtime_lessons import EngineMemoryLifecycle
@@ -2372,6 +2755,14 @@ class GenRMScorer:
     def is_initialized(self) -> bool:
         return self._engine is not None
 
+    @property
+    def early_exit_spec(self) -> GenRMEarlyExitSpec | None:
+        """Return KV-shared EarlyExit descriptor for the initialized engine (or ``None`` before init)."""
+        eng = self._engine
+        if eng is None:
+            return None
+        return resolve_genrm_early_exit_spec(eng)
+
     def _get_engine(self) -> Any:
         eng = self._engine
         if eng is not None:
@@ -2410,6 +2801,7 @@ class GenRMScorer:
         _gdn_state_mode: str | None = None,
         _pin_singleton_bf16: bool = False,
         _batch_size: int | None = None,
+        _share_prefix: bool = False,
         fp32_candidate_head: bool | None = None,
     ) -> list[list[float]]:
         """Score each prompt over ``option_labels`` via 1-pass prefill next-token logprobs."""
@@ -2451,11 +2843,15 @@ class GenRMScorer:
             return normed
 
         eng = self._get_engine()
+        if self.early_exit == "require":
+            ee_spec = resolve_genrm_early_exit_spec(eng)
+            if not ee_spec.eligible:
+                raise ValueError(f"early_exit='require' rejected: {ee_spec.reason}")
         tok = eng.tokenizer
         cand_groups = resolve_option_token_groups(tok, eff_variants)
         suffix_ids = tok.encode(verdict_suffix, add_special_tokens=False)
         full_seqs = [
-            tok.encode_chat(p, system_prompt=system_prompt, enable_thinking=False) + suffix_ids
+            _encode_genrm_chat_prompt(tok, p, system_prompt=system_prompt, enable_thinking=False) + suffix_ids
             for p in prompt_list
         ]
         if _check_sequence is not None:
@@ -2464,11 +2860,30 @@ class GenRMScorer:
         if _observations is not None:
             _observations.extend(_PrefillObservation(len(seq)) for seq in full_seqs)
 
+        eff_shared_prefix_len: int | None = None
+        if _share_prefix and len(full_seqs) > 1:
+            min_len = min(len(s) for s in full_seqs)
+            limit = max(0, min_len - 1)
+            first_s = full_seqs[0]
+            lcp_len = 0
+            while lcp_len < limit and all(s[lcp_len] == first_s[lcp_len] for s in full_seqs[1:]):
+                lcp_len += 1
+            if lcp_len > 0:
+                eff_shared_prefix_len = lcp_len
+
         eff_fp32_head = self.fp32_candidate_head if fp32_candidate_head is None else bool(fp32_candidate_head)
         resolved_batch = self.batch_size if _batch_size is None else _batch_size
         custom_fn = getattr(eng, "score_next_token_logprobs", None)
         if callable(custom_fn) and self.audit_mode is None:
-            raw_rows = custom_fn(full_seqs, cand_groups, batch_size=resolved_batch)
+            raw_rows = _invoke_custom_logprob_scorer(
+                custom_fn,
+                full_seqs,
+                cand_groups,
+                batch_size=resolved_batch,
+                use_early_exit=self.early_exit,
+                fp32_candidate_head=eff_fp32_head,
+                shared_prefix_len=eff_shared_prefix_len,
+            )
         else:
             raw_rows = score_next_token_logprobs_mlx(
                 eng,
@@ -2483,6 +2898,8 @@ class GenRMScorer:
                 compress_gdn_prefix_int8=self.compress_gdn_prefix_int8,
                 prefix_profile=self.prefix_profile,
                 audit_mode=self.audit_mode,
+                use_early_exit=self.early_exit,
+                shared_prefix_len=eff_shared_prefix_len,
             )
         if _check_sequence is not None:
             _validate_audit_scores(raw_rows, (len(prompt_list), k))
@@ -2495,6 +2912,63 @@ class GenRMScorer:
                 for row in normed
             ]
         return normed
+
+    def score_shared_prefix_choices(
+        self,
+        shared_prefix: str,
+        suffixes: Sequence[str],
+        option_labels: Sequence[str],
+        *,
+        system_prompt: str | None = None,
+        verdict_suffix: str = "Answer:",
+        option_variants: Sequence[Sequence[str]] | None = None,
+        batch_size: int | None = None,
+        separator: str = "\n\n",
+    ) -> list[list[float]]:
+        """Score ``Q`` suffixes sharing ``shared_prefix`` via KV-shared EarlyExit (Gemma-4 E2B/E4B) or standard scoring."""
+        suffix_list = [str(s) for s in suffixes]
+        if not suffix_list:
+            return []
+        prefix_str = str(shared_prefix or "")
+        prompts = [f"{prefix_str}{separator}{s}" if prefix_str else s for s in suffix_list]
+        eff_batch = self.batch_size if batch_size is None else int(batch_size)
+        return self.score_choice_logprob(
+            prompts,
+            option_labels,
+            system_prompt=system_prompt,
+            verdict_suffix=verdict_suffix,
+            option_variants=option_variants,
+            _batch_size=eff_batch,
+            _share_prefix=bool(prefix_str and len(suffix_list) > 1),
+        )
+
+    def score_shared_prefix_yes_no(
+        self,
+        shared_prefix: str,
+        questions: Sequence[str],
+        *,
+        system_prompt: str | None = None,
+        verdict_suffix: str = _VERDICT_SUFFIX,
+        yes_variants: Sequence[str] | None = None,
+        no_variants: Sequence[str] | None = None,
+        batch_size: int | None = None,
+        separator: str = "\n\n",
+    ) -> list[float]:
+        """Return ``P(Yes)`` for ``Q`` verification questions sharing ``shared_prefix``."""
+        rows = self.score_shared_prefix_choices(
+            shared_prefix,
+            questions,
+            ("Yes", "No"),
+            system_prompt=system_prompt,
+            verdict_suffix=verdict_suffix,
+            option_variants=(
+                self.yes_variants if yes_variants is None else yes_variants,
+                self.no_variants if no_variants is None else no_variants,
+            ),
+            batch_size=batch_size,
+            separator=separator,
+        )
+        return [float(min(1.0, max(0.0, row[0]))) for row in rows]
 
     def score_yes_no_logprob(
         self,
@@ -2572,7 +3046,9 @@ class GenRMScorer:
         eng = self._engine
         model_dir = getattr(eng, "model_dir", None)
         if model_dir is not None:
-            template_ids = eng.tokenizer.encode_chat(template_text, system_prompt=system_prompt, enable_thinking=False)
+            template_ids = _encode_genrm_chat_prompt(
+                eng.tokenizer, template_text, system_prompt=system_prompt, enable_thinking=False
+            )
             suffix_ids = eng.tokenizer.encode(verdict_suffix, add_special_tokens=False)
             template = json.dumps([template_ids + suffix_ids, y_var, n_var, context_chars], separators=(",", ":"))
         pinned_bs = (
@@ -3285,6 +3761,7 @@ __all__ = [
     "ClaimAudit",
     "EvidenceAttempt",
     "GenRMChoiceRerankResult",
+    "GenRMEarlyExitSpec",
     "GenRMNoGoldAbstention",
     "GenRMPairwiseResult",
     "GenRMScorer",
@@ -3305,6 +3782,7 @@ __all__ = [
     "load_ragtruth_profile",
     "load_ragtruth_rk3_profile",
     "logsumexp_group_probs",
+    "resolve_genrm_early_exit_spec",
     "resolve_option_token_groups",
     "score_next_token_logprobs_mlx",
     "truncate_balanced",

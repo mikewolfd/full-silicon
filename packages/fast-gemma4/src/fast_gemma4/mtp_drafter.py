@@ -12,7 +12,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from fast_shared.grammar import take_ff_prefix
+from fast_shared.grammar import (
+    consume_tokens_non_poisoning,
+    take_ff_prefix,
+    validate_token_non_poisoning,
+)
 from fast_shared.suffix_drafter import (
     ConstrainedMtpWalker as _ConstrainedMtpWalker,
     resolve_mtp_ff_splice,
@@ -931,7 +935,7 @@ def run_decode_mtp(
         pen = {} if penalized else _row_repeat_penalties(orig_b, constrained=True)
         if row_logits is None:
             t_orig = int(new_to_old[argmax_j])
-            if (pen and t_orig in pen) or not m.validate_tokens([t_orig]):
+            if (pen and t_orig in pen) or not validate_token_non_poisoning(m, t_orig, vocab_size=vocab_sz):
                 return False
         else:
             if pen:
@@ -939,7 +943,12 @@ def run_decode_mtp(
             t_orig, fell = _pick_valid_token_safe(h, model, m, row_logits, argmax_j, x_row_mx=x_row_mx)
             if fell:
                 mask_fallbacks += 1
-        m.consume_token(t_orig)
+        if not consume_tokens_non_poisoning(
+            m, [t_orig], allow_guard_fail_open=True, vocab_size=vocab_sz
+        ):
+            done[orig_b] = True
+            queues[orig_b].clear()
+            return True
         _append_tok(orig_b, t_orig)
         if m.is_stopped() and m.is_accepting():
             done[orig_b] = True
@@ -947,8 +956,9 @@ def run_decode_mtp(
             return True
         queues[orig_b].append(t_orig)
         ff = m.compute_ff_tokens()
-        if ff:
-            m.consume_tokens(ff)
+        if ff and consume_tokens_non_poisoning(
+            m, ff, allow_guard_fail_open=True, vocab_size=vocab_sz
+        ):
             _append_toks(orig_b, ff)
             ff_skipped += len(ff)
             if m.is_stopped() and m.is_accepting():
@@ -1137,6 +1147,15 @@ def run_decode_mtp(
                 continue
 
         if not spliced_b1_handled:
+            cur_swa_cap = FastGemma4Model._cache_swa_cap(cache)
+            win_sz = int(getattr(model, "window_size", 512))
+            if cur_k > 0 and cur_swa_cap > 0 and cur_swa_cap < win_sz + cur_k:
+                priv_max = int(mx.max(off_cur).item()) - int(cache.get("l_sys", 0))  # guard: allow-sync (ring wrap check)
+                if priv_max + cur_k >= cur_swa_cap:
+                    safe_wrap = max(0, cur_swa_cap - win_sz)
+                    safe_prewrap = max(0, cur_swa_cap - priv_max - 1)
+                    cur_k = min(cur_k, max(safe_wrap, safe_prewrap))
+                    L_step = cur_k + 1
             batch_seq = np.full((B_cur, L_step), fallback_pad, dtype=np.int32)
             n_ff_feed = [0] * B_cur
             first_toks = [fallback_pad] * B_cur
@@ -1152,7 +1171,7 @@ def run_decode_mtp(
                 n_ff_feed[r] = len(fed)
                 if fed:
                     first_toks[r] = int(fed[0])
-                if not q and len(fed) == 1 and seed_valid[r]:
+                if cur_k > 0 and not q and len(fed) == 1 and seed_valid[r]:
                     need_mtp_rows.append(r)
                     mtp_anchors.append(int(fed[0]))
                 else:
@@ -1281,7 +1300,15 @@ def run_decode_mtp(
                     ff_pre = take_ff_prefix(m_b, stop_token_ids)
                     if ff_pre and _can_bypass_ff_tok(m_b, int(ff_pre[0])):
                         ftok = int(ff_pre[0])
-                        m_b.consume_token(ftok)
+                        if not consume_tokens_non_poisoning(
+                            m_b, [ftok], allow_guard_fail_open=True, vocab_size=vocab_sz
+                        ):
+                            done[b] = True
+                            queues[b].clear()
+                            acc_lens[r] = nf + matched
+                            seed_col_idx[r] = pos
+                            stopped = True
+                            break
                         _append_tok(b, ftok)
                         ff_bypassed += 1
                         ff_skipped += 1
@@ -1305,7 +1332,10 @@ def run_decode_mtp(
                             ttok = int(raw_tail)
                             if not _can_bypass_ff_tok(m_b, ttok):
                                 break
-                            m_b.consume_token(ttok)
+                            if not consume_tokens_non_poisoning(
+                                m_b, [ttok], allow_guard_fail_open=True, vocab_size=vocab_sz
+                            ):
+                                break
                             _append_tok(b, ttok)
                             queues[b].append(ttok)
                             ff_skipped += 1
@@ -1348,7 +1378,7 @@ def run_decode_mtp(
                     stopped = True
                     break
 
-                if not m_b.validate_tokens([pred_orig]):
+                if not validate_token_non_poisoning(m_b, pred_orig, vocab_size=vocab_sz):
                     if adj_lg is None:
                         sample_and_queue(b, _row_step_logits(r, pos), eff_am, x_row_mx=x_step[r, pos], penalized=False)
                     else:
@@ -1362,7 +1392,15 @@ def run_decode_mtp(
                     stopped = True
                     break
                 if pred_orig == d_tok:
-                    m_b.consume_token(pred_orig)
+                    if not consume_tokens_non_poisoning(
+                        m_b, [pred_orig], allow_guard_fail_open=True, vocab_size=vocab_sz
+                    ):
+                        done[b] = True
+                        queues[b].clear()
+                        acc_lens[r] = nf + matched
+                        seed_col_idx[r] = pos
+                        stopped = True
+                        break
                     _append_tok(b, pred_orig)
                     matched += 1
                     mtp_accepted += 1
@@ -1386,16 +1424,24 @@ def run_decode_mtp(
                                 n_ff_in_dr += 1
                         if n_ff_in_dr > 0:
                             ff_in = ff[:n_ff_in_dr]
-                            m_b.consume_tokens(ff_in)
-                            _append_toks(b, ff_in)
-                            ff_skipped += n_ff_in_dr
-                            matched += n_ff_in_dr
-                            mtp_accepted += n_ff_in_dr
+                            if consume_tokens_non_poisoning(
+                                m_b, ff_in, allow_guard_fail_open=True, vocab_size=vocab_sz
+                            ):
+                                _append_toks(b, ff_in)
+                                ff_skipped += n_ff_in_dr
+                                matched += n_ff_in_dr
+                                mtp_accepted += n_ff_in_dr
+                            else:
+                                n_ff_in_dr = 0
                         ff_rem = ff[n_ff_in_dr:]
                         if ff_rem:
-                            m_b.consume_tokens(ff_rem)
-                            _append_toks(b, ff_rem)
-                            ff_skipped += len(ff_rem)
+                            if consume_tokens_non_poisoning(
+                                m_b, ff_rem, allow_guard_fail_open=True, vocab_size=vocab_sz
+                            ):
+                                _append_toks(b, ff_rem)
+                                ff_skipped += len(ff_rem)
+                            else:
+                                ff_rem = []
                         if (m_b.is_stopped() and m_b.is_accepting()) or len(gen_toks[b]) >= max_tokens:
                             done[b] = True
                             queues[b].clear()
@@ -1442,7 +1488,10 @@ def run_decode_mtp(
                                 btok = int(raw_bt)
                                 if not _can_bypass_ff_tok(m_b, btok):
                                     break
-                                m_b.consume_token(btok)
+                                if not consume_tokens_non_poisoning(
+                                    m_b, [btok], allow_guard_fail_open=True, vocab_size=vocab_sz
+                                ):
+                                    break
                                 _append_tok(b, btok)
                                 queues[b].append(btok)
                                 ff_skipped += 1
@@ -1568,18 +1617,30 @@ def _run_decode_mtp_unconstrained(
 
         B_cur = len(active)
         cur_k = int(draft_k) if draft_k is not None else recommended_mtp_draft_k(B_cur, has_grammar=False)
+        cur_swa_cap = FastGemma4Model._cache_swa_cap(cache)
+        win_sz = int(getattr(model, "window_size", 512))
+        if cur_k > 0 and cur_swa_cap > 0 and cur_swa_cap < win_sz + cur_k:
+            priv_max = int(mx.max(off_cur).item()) - int(cache.get("l_sys", 0))  # guard: allow-sync (ring wrap check)
+            if priv_max + cur_k >= cur_swa_cap:
+                safe_wrap = max(0, cur_swa_cap - win_sz)
+                safe_prewrap = max(0, cur_swa_cap - priv_max - 1)
+                cur_k = min(cur_k, max(safe_wrap, safe_prewrap))
         anchor_mx = mx.array(anchors, dtype=mx.int32)[:, None]
 
         # Fuse all K draft steps + singleton target verify into ONE GPU submission!
-        drafts_mx = drafter.draft_k(
-            anchor_mx,
-            seed_h,
-            cache,
-            off_cur,
-            cur_k,
-            slot_idx=(slot_mx if is_slot_cache else None),
-        )
-        verify_toks = mx.concatenate([anchor_mx, drafts_mx], axis=1)
+        if cur_k > 0:
+            drafts_mx = drafter.draft_k(
+                anchor_mx,
+                seed_h,
+                cache,
+                off_cur,
+                cur_k,
+                slot_idx=(slot_mx if is_slot_cache else None),
+            )
+            verify_toks = mx.concatenate([anchor_mx, drafts_mx], axis=1)
+        else:
+            drafts_mx = mx.zeros((B_cur, 0), dtype=mx.int32)
+            verify_toks = anchor_mx
         if hasattr(model, "forward_verify_mtp_slot"):
             x_step, am_mx = model.forward_verify_mtp_slot(
                 verify_toks,
