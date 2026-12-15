@@ -29,6 +29,56 @@ from .batch_templates import DEFAULT_TEMPLATE, WorkerTemplate, resolve_template,
 
 _ROOT = ".batch-prefix"
 _HASH = re.compile("[0-9a-f]{64}")
+# BatchCache backs a prompt-prefix KV store (`PrefixDiskStore`), never a
+# completion cache. `FastGemma4Engine` (currently the only model with
+# `supports_prefix_cache=True`) and `FastGptOssEngine` do not vary cached prefix
+# KV precision by `max_tokens` or `seed`, whereas `FastQwen4Engine` and
+# `FastQwen3Engine` switch `bf16 <-> q4_quarot/q8` based on `len(prompt) + max_tokens`
+# under `"auto"` KV mode. Always strip `seed`; strip `max_tokens` only for
+# `gemma4`/`gpt-oss` or when an explicit non-`"auto"` `kv_mode`/`kv_i8` is set.
+_PREFIX_CACHE_ALWAYS_IGNORED_GEN_KWARGS: frozenset[str] = frozenset({"seed"})
+_PREFIX_CACHE_IGNORED_GEN_KWARGS: frozenset[str] = frozenset({"max_tokens", "seed"})
+_MAX_TOKENS_SAFE_PREFIX_MODELS: frozenset[str] = frozenset({"gemma4", "gpt-oss"})
+
+
+def _has_explicit_kv_precision(payload) -> bool:
+    """Return True when `kv_mode` or `kv_i8` is pinned to a non-`'auto'` value."""
+    gen_kw = payload.get("gen_kwargs") if isinstance(payload, dict) else None
+    fac_kw = payload.get("factory_kwargs") if isinstance(payload, dict) else None
+    for key in ("kv_mode", "kv_i8"):
+        for source in (gen_kw, fac_kw):
+            if isinstance(source, dict) and key in source and source[key] is not None:
+                val = source[key]
+                if isinstance(val, bool):
+                    return True
+                if isinstance(val, str) and val.strip().lower() not in ("", "auto"):
+                    return True
+                # Per-call `gen_kwargs` overrides `factory_kwargs` for this key.
+                break
+    return False
+
+
+def _can_strip_max_tokens(payload) -> bool:
+    tmpl = template_for_factory(payload.get("factory") if isinstance(payload, dict) else None)
+    if tmpl is not None and tmpl.model_id in _MAX_TOKENS_SAFE_PREFIX_MODELS:
+        return True
+    return _has_explicit_kv_precision(payload)
+
+
+def _prefix_gen_kwargs(gen_kwargs, *, strip_max_tokens: bool = True):
+    """Drop `seed` (and `max_tokens` when KV-precision-safe) while preserving key/tool order."""
+    if not isinstance(gen_kwargs, dict):
+        return gen_kwargs
+    ignored = _PREFIX_CACHE_IGNORED_GEN_KWARGS if strip_max_tokens else _PREFIX_CACHE_ALWAYS_IGNORED_GEN_KWARGS
+    out = {}
+    for key, value in gen_kwargs.items():
+        if key in ignored:
+            continue
+        if key == "_requested_options" and isinstance(value, (list, tuple)):
+            filtered = [opt for opt in value if not (isinstance(opt, str) and opt in ignored)]
+            value = tuple(filtered) if isinstance(value, tuple) else filtered
+        out[key] = value
+    return out
 
 
 def read_scope(path: Path) -> str:
@@ -213,9 +263,12 @@ def _begin(root, payload, runtime):
     # The model proof includes the checkpoint, pack, tokenizer and adapters.
     # Preserve template/tool serialization order. PrefixTree itself checks
     # every effective token and its position, allowing suffix edits to share.
+    strip_max_tokens = _can_strip_max_tokens(payload)
     namespace = digest([state["generation"], runtime, payload["_model_sha256"],
                         payload.get("model_name"), payload["factory"], payload["kind"],
-                        payload.get("factory_kwargs"), json.dumps(payload.get("gen_kwargs"))])
+                        payload.get("factory_kwargs"),
+                        json.dumps(_prefix_gen_kwargs(payload.get("gen_kwargs"),
+                                                      strip_max_tokens=strip_max_tokens))])
     directory = root / namespace
     keep = state["namespace"] == namespace and directory.exists() and _files(directory) == state["files"]
     _discard(root, namespace if keep else None)

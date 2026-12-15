@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import importlib.util
 import json
 import os
@@ -26,6 +26,7 @@ from pathlib import Path
 import plistlib
 import re
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -50,6 +51,62 @@ ModelKind = Literal["chat", "embedding"]
 OLLAMA_DEFAULT_PORT = 11434
 DEFAULT_GATEWAY_PORT = 8080
 DEFAULT_IDLE_UNLOAD_SEC = 300.0
+DEFAULT_QWEN4_APPROX_RAM_GB = 22.0
+_GIB = float(1024**3)
+_QWEN4_FACTORIES: frozenset[str] = frozenset({
+    "fast_qwen4.engine:FastQwen4Engine",
+    "fast_qwen4:FastQwen4Engine",
+})
+_QWEN4_PRESET_REPOS: dict[str, str] = {
+    "oq3e": "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+    "oq4e": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "oq6e": "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+    "oq8e": "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+}
+_QWEN4_REPO_PRESETS: dict[str, str] = {repo.lower(): key for key, repo in _QWEN4_PRESET_REPOS.items()}
+_QWEN4_PRESET_APPROX_RAM_GB: dict[str, float] = {
+    "oq3e": 17.3,
+    "oq4e": DEFAULT_QWEN4_APPROX_RAM_GB,
+    "oq6e": 28.6,
+    "oq8e": 36.2,
+}
+_QWEN4_HOT_FORMAT_BPW: dict[str, float] = {
+    "affine_q4_g64": 4.5,
+    "q4_g64": 4.5,
+    "affine_q4": 4.5,
+    "q4": 4.5,
+    "mxfp4": 4.25,
+    "xort3_g128": 3.125,
+    "xort3": 3.125,
+    "xort3_l12": 3.125,
+    "xort3_g128_v1": 3.125,
+    "none": 2.25,
+    "": 2.25,
+    "uniform": 2.25,
+    "uniform_xort": 2.25,
+    "xort": 2.25,
+}
+_QWEN4_XORT3_HOT_FORMATS: frozenset[str] = frozenset({"xort3_g128", "xort3", "xort3_l12", "xort3_g128_v1"})
+_QWEN4_UNIFORM_HOT_FORMATS: frozenset[str] = frozenset({"none", "", "uniform", "uniform_xort", "xort"})
+_QWEN4_COLD_XORT_BPW = 2.25
+_QWEN4_REF_TRUNK_BYTES = int(1.785 * _GIB)
+_QWEN4_REF_TRUNK_UNITS = 40 * 2048 * 2048
+_QWEN4_REF_PLE_BYTES = int(11.92 * _GIB)
+_QWEN4_REF_VISION_BYTES = int(0.83 * _GIB)
+_QWEN4_REF_MTP_BYTES = int(0.48 * _GIB)
+_QWEN4_OVERHEAD_STANDARD_GIB = 1.5
+_QWEN4_OVERHEAD_LOW_MEM_GIB = 0.9
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+_MIN_HEADER_ESTIMATE_BYTES = 64 * 1024 * 1024
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_SPLIT_SHARD_RE = re.compile(r".+-\d+-of-\d+\.safetensors")
+_HF_REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+_OVERLAY_CODEC_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "xort": (".packed", ".meta", ".bias"),
+    "l5": (".fused", ".bias", ".rht_sign_bits"),
+    "e8": (".codes", ".scales", ".biases", ".bias", ".weight", ".meta"),
+}
+_BASE_DENSE_WEIGHT_SUFFIXES: frozenset[str] = frozenset({"weight", "scales", "biases", "weight_scale_inv"})
 
 
 @dataclass(frozen=True)
@@ -80,6 +137,7 @@ class ModelSpec:
     batch_profile: str = "gpu"
     batch_require: dict[str, Any] | None = None
     setup_hint: str = ""
+    approx_ram_gb_auto: bool = False
 
     def worker_template(self) -> Any | None:
         from .batch_templates import template_for_factory
@@ -260,14 +318,14 @@ BUILTIN_MODEL_CATALOG: tuple[ModelSpec, ...] = (
         kind="chat",
         package="fast_qwen4",
         factory="fast_qwen4.engine:FastQwen4Engine",
-        factory_kwargs={"local_files_only": True},
+        factory_kwargs={"local_files_only": True, "fp32_router": True},
         aliases=(
             "fast-qwen4",
             "qwen4-35b",
             "qwen4-35b-a3b",
             "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
         ),
-        approx_ram_gb=22.0,
+        approx_ram_gb=DEFAULT_QWEN4_APPROX_RAM_GB,
         uses_gpu=True,
         family="qwen4",
         parameter_size="35B",
@@ -282,6 +340,7 @@ BUILTIN_MODEL_CATALOG: tuple[ModelSpec, ...] = (
         local_weight_relpaths=("artifacts/hf_model/config.json",),
         hf_repos=("mlx-community/Qwen4-35B-A3B-oQ4e-mtp",),
         setup_hint="python scripts/setup_all.py --only qwen4",
+        approx_ram_gb_auto=True,
     ),
     ModelSpec(
         model_id="gpt-oss",
@@ -347,25 +406,780 @@ def _hf_hub_cache_roots() -> list[Path]:
     return roots
 
 
-def _has_hf_snapshot(repo_id: str) -> bool:
+def _find_hf_snapshot(repo_id: str) -> Path | None:
+    """Return a locally cached HF snapshot directory for `repo_id`, preferring `refs/main` and weights."""
     slug = "models--" + repo_id.replace("/", "--")
+    fallback: Path | None = None
     for hub in _hf_hub_cache_roots():
-        snaps_dir = hub / slug / "snapshots"
+        repo_dir = hub / slug
+        snaps_dir = repo_dir / "snapshots"
         if not snaps_dir.is_dir():
             continue
+        main_snap: Path | None = None
+        ref_main = repo_dir / "refs" / "main"
+        if ref_main.is_file():
+            try:
+                rev = ref_main.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                rev = ""
+            if rev and "/" not in rev and "\\" not in rev and rev not in (".", ".."):
+                cand_main = snaps_dir / rev
+                if cand_main.is_dir():
+                    main_snap = cand_main
         try:
-            for snap in snaps_dir.iterdir():
-                if not snap.is_dir():
-                    continue
-                if any((snap / marker).exists() for marker in ("config.json", "weights", "ane_models")):
-                    return True
-                # Some prebuilt repos contain weights/ or *.npz directly
-                for child in snap.iterdir():
-                    if child.suffix in (".safetensors", ".npz") or child.name.endswith(".mlmodelc"):
-                        return True
+            ordered = list(reversed(sorted(p for p in snaps_dir.iterdir() if p.is_dir() and p != main_snap)))
         except OSError:
             continue
+        snaps = ([main_snap] if main_snap is not None else []) + ordered
+        for snap in snaps:
+            try:
+                has_weight = False
+                for child in snap.iterdir():
+                    if (
+                        (child.suffix in (".safetensors", ".npz") and child.is_file())
+                        or (child.name.endswith(".mlmodelc") and child.exists())
+                    ):
+                        has_weight = True
+                        break
+                if has_weight or (snap / "weights").exists() or (snap / "ane_models").exists():
+                    return snap
+                if fallback is None and (snap / "config.json").is_file():
+                    fallback = snap
+            except OSError:
+                continue
+    return fallback
+
+
+def _has_hf_snapshot(repo_id: str) -> bool:
+    return _find_hf_snapshot(repo_id) is not None
+
+
+def _is_qwen4_factory(factory: str | None) -> bool:
+    return isinstance(factory, str) and factory.strip() in _QWEN4_FACTORIES
+
+
+def _apply_qwen4_factory_defaults(factory: str, factory_kwargs: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Default `fp32_router=True` strictly for `FastQwen4Engine`, preserving explicit caller overrides."""
+    fkw = dict(factory_kwargs or {})
+    if _is_qwen4_factory(factory) and fkw.get("fp32_router") is None:
+        fkw["fp32_router"] = True
+    return fkw
+
+
+def _pos_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _safe_rel_safetensors(root: Path, rel_name: Any) -> Path | None:
+    if not isinstance(rel_name, str) or not rel_name:
+        return None
+    rel = Path(rel_name)
+    if rel.is_absolute() or ".." in rel.parts or rel.suffix != ".safetensors":
+        return None
+    return root / rel
+
+
+def _read_safetensors_header(path: Path) -> tuple[dict[str, Any], int, int] | None:
+    """Read only the JSON header and stat size of a `.safetensors` file (pure stdlib, zero payload read)."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 8:
+            return None
+        with path.open("rb") as stream:
+            prefix = stream.read(8)
+            if len(prefix) != 8:
+                return None
+            hdr_len = int(struct.unpack("<Q", prefix)[0])
+            if hdr_len <= 0 or hdr_len > _MAX_SAFETENSORS_HEADER_BYTES or (8 + hdr_len) > file_size:
+                return None
+            hdr = json.loads(stream.read(hdr_len).decode("utf-8"))
+        if not isinstance(hdr, dict):
+            return None
+        return hdr, hdr_len, file_size
+    except (OSError, ValueError, struct.error, UnicodeDecodeError):
+        return None
+
+
+def _load_qwen4_config(model_dir: Path) -> dict[str, Any] | None:
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    tc = raw.get("text_config")
+    if isinstance(tc, Mapping):
+        merged = {**raw, **tc}
+        # Preserve top-level quantization/pack tables if `text_config` contains an empty dict.
+        for key in ("quantization", "quantization_config", "omx_xort", "bitwoven_lm_head"):
+            if not merged.get(key) and raw.get(key):
+                merged[key] = raw[key]
+        return merged
+    return dict(raw)
+
+
+def _is_qwen4_modeb_omx(cfg: Mapping[str, Any]) -> bool:
+    omx = cfg.get("omx_xort")
+    if not isinstance(omx, Mapping):
+        return False
+    hot_fmt = str(omx.get("hot_format") or "").strip().lower()
+    if hot_fmt not in _QWEN4_XORT3_HOT_FORMATS:
+        return False
+    n_hot = omx.get("n_hot_per_layer")
+    num_experts = _pos_int(cfg.get("num_experts")) or 0
+    if isinstance(n_hot, list) and n_hot and num_experts > 0:
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in n_hot):
+            return False
+        return any(v < num_experts for v in n_hot)
+    return True
+
+
+def _qwen4_residency_flags(
+    cfg: Mapping[str, Any],
+    factory_kwargs: Mapping[str, Any],
+) -> tuple[bool, bool, bool, bool, bool, bool, bool, Mapping[str, Any] | None]:
+    """Return `(load_vision, load_mtp_eager, ple_mmap, mmap_emb, resident_head, hi4_resident, low_mem, bw_cfg)`."""
+    load_vision = bool(factory_kwargs.get("load_vision", False))
+    load_mtp_eager = factory_kwargs.get("load_mtp") is True
+    ple_opt = factory_kwargs.get("ple_mmap", "auto")
+    if ple_opt is False or ple_opt == "off":
+        eff_ple_mmap = False
+    elif ple_opt is True or ple_opt == "on":
+        eff_ple_mmap = True
+    else:
+        profile = str(factory_kwargs.get("profile", "interactive") or "interactive").strip().lower()
+        host_bytes = host_phys_memory_bytes() or 0
+        host_gib = (host_bytes / _GIB) if host_bytes > 0 else 48.0
+        eff_ple_mmap = (profile == "interactive") or (host_gib < 64.0)
+    raw_mmap_emb = factory_kwargs.get("mmap_embeddings")
+    mmap_emb = bool(raw_mmap_emb) if raw_mmap_emb is not None else bool(cfg.get("mmap_embeddings", False))
+    cold_head = bool(factory_kwargs.get("cold_head", True))
+    raw_bw = cfg.get("bitwoven_lm_head")
+    bw_cfg = raw_bw if (cold_head and isinstance(raw_bw, Mapping) and raw_bw) else None
+    raw_res_head = factory_kwargs.get("resident_lm_head")
+    if raw_res_head is not None:
+        resident_head = bool(raw_res_head)
+    elif not cold_head:
+        resident_head = True
+    elif cfg.get("cold_head_resident") is not None:
+        resident_head = bool(cfg.get("cold_head_resident"))
+    else:
+        resident_head = bw_cfg is None
+    if bw_cfg is not None:
+        raw_hi4 = factory_kwargs.get("cold_head_hi4_resident")
+        hi4_resident = bool(raw_hi4) if raw_hi4 is not None else bool(bw_cfg.get("hi4_resident", False))
+    else:
+        hi4_resident = False
+    low_mem = (not resident_head) or mmap_emb or _is_qwen4_modeb_omx(cfg)
+    return load_vision, load_mtp_eager, eff_ple_mmap, mmap_emb, resident_head, hi4_resident, low_mem, bw_cfg
+
+
+@dataclass(frozen=True)
+class _Qwen4OverlayInfo:
+    replaced_moe_layers: frozenset[int]
+    replaced_dense_stems: Mapping[int, frozenset[str]]
+    replaced_dense_bias_stems: Mapping[int, frozenset[str]]
+    moe_overlay_bytes: int
+    dense_overlay_bytes: int
+    other_overlay_bytes: int
+    seen_paths: frozenset[Path]
+
+    @property
+    def total_bytes(self) -> int:
+        return self.moe_overlay_bytes + self.dense_overlay_bytes + self.other_overlay_bytes
+
+
+def _is_excluded_path(
+    path: Path,
+    root: Path,
+    excluded_rel: frozenset[Path] | set[Path],
+    excluded_resolved: frozenset[Path] | set[Path],
+) -> bool:
+    try:
+        if path.relative_to(root) in excluded_rel:
+            return True
+    except ValueError:
+        pass
+    try:
+        if path.resolve(strict=False) in excluded_resolved:
+            return True
+    except OSError:
+        pass
     return False
+
+
+def _load_qwen4_overlay_info(factory_kwargs: Mapping[str, Any]) -> _Qwen4OverlayInfo:
+    """Inspect configured `e8_dir`/`l5_dir`/`xort_dir` layer headers without double-counting files."""
+    replaced_moe: set[int] = set()
+    dense_stems: dict[int, set[str]] = {}
+    dense_bias_stems: dict[int, set[str]] = {}
+    seen_paths: set[Path] = set()
+    parsed_cache: dict[Path, tuple[dict[str, Any], int, int] | None] = {}
+    moe_bytes = 0
+    dense_bytes = 0
+    other_bytes = 0
+
+    for codec in ("e8", "l5", "xort"):
+        raw_dir = factory_kwargs.get(f"{codec}_dir")
+        if not raw_dir:
+            continue
+        root = Path(str(raw_dir)).expanduser()
+        manifest_path = root / f"{codec}_manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(manifest, Mapping):
+            continue
+        layer_files = manifest.get("layer_files")
+        if not isinstance(layer_files, Mapping):
+            continue
+        suffixes = _OVERLAY_CODEC_SUFFIXES[codec]
+        for raw_li, rel_name in layer_files.items():
+            if isinstance(raw_li, bool):
+                continue
+            try:
+                li = int(raw_li)
+            except (TypeError, ValueError):
+                continue
+            if li < 0:
+                continue
+            lp = _safe_rel_safetensors(root, rel_name)
+            if lp is None:
+                continue
+            try:
+                rp = lp.resolve(strict=True)
+            except OSError:
+                continue
+            first_visit = rp not in seen_paths
+            if first_visit:
+                parsed = _read_safetensors_header(lp)
+                parsed_cache[rp] = parsed
+                if parsed is None:
+                    continue
+                seen_paths.add(rp)
+            else:
+                parsed = parsed_cache.get(rp)
+                if parsed is None:
+                    continue
+
+            hdr, hdr_len, file_size = parsed
+            data_limit = file_size - 8 - hdr_len
+            file_intervals: list[tuple[int, int, str]] = []
+            layer_moe = False
+            layer_dense: set[str] = set()
+            layer_dense_bias: set[str] = set()
+            valid_file = True
+            for raw_k, meta in hdr.items():
+                if raw_k == "__metadata__" or not isinstance(meta, Mapping):
+                    continue
+                offsets = meta.get("data_offsets")
+                if (
+                    not isinstance(offsets, list)
+                    or len(offsets) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, int) for v in offsets)
+                ):
+                    valid_file = False
+                    break
+                lo, hi = offsets
+                if lo < 0 or hi < lo or hi > data_limit:
+                    valid_file = False
+                    break
+                norm_k = raw_k
+                if norm_k.startswith("language_model."):
+                    norm_k = norm_k[len("language_model.") :]
+                if norm_k.startswith("model."):
+                    norm_k = norm_k[len("model.") :]
+                match = _LAYER_IDX_RE.match(norm_k)
+                if match is None:
+                    if first_visit:
+                        file_intervals.append((lo, hi, "other"))
+                    continue
+                key_li = int(match.group(1))
+                tail = norm_k[match.end() :]
+                matched_suf = next((suf for suf in suffixes if tail.endswith(suf)), None)
+                stem = tail[: -len(matched_suf)] if matched_suf is not None else tail
+                is_moe_key = stem.startswith(("mlp.switch_mlp.", "mlp.experts."))
+                if first_visit:
+                    bucket = "moe" if is_moe_key else ("dense" if matched_suf is not None else "other")
+                    file_intervals.append((lo, hi, bucket))
+                if key_li != li:
+                    continue
+                if is_moe_key:
+                    if (
+                        stem == "mlp.switch_mlp.gate_up_proj"
+                        or (codec == "l5" and stem.startswith("mlp.switch_mlp.") and matched_suf == ".fused")
+                        or (codec == "e8" and stem.startswith("mlp.switch_mlp."))
+                    ):
+                        layer_moe = True
+                elif matched_suf == ".bias":
+                    layer_dense_bias.add(stem)
+                elif matched_suf is not None and codec in ("xort", "l5"):
+                    layer_dense.add(stem)
+
+            if not valid_file:
+                parsed_cache[rp] = None
+                continue
+            if layer_moe:
+                replaced_moe.add(li)
+            if layer_dense:
+                dense_stems.setdefault(li, set()).update(layer_dense)
+            if layer_dense_bias:
+                dense_bias_stems.setdefault(li, set()).update(layer_dense_bias)
+
+            if first_visit:
+                file_intervals.sort(key=lambda item: (item[0], item[1]))
+                prev_hi = 0
+                f_moe = 0
+                f_dense = 0
+                f_other = 0
+                for lo, hi, bucket in file_intervals:
+                    eff_lo = max(lo, prev_hi)
+                    if hi <= eff_lo:
+                        continue
+                    sz = hi - eff_lo
+                    prev_hi = hi
+                    if bucket == "moe":
+                        f_moe += sz
+                    elif bucket == "dense":
+                        f_dense += sz
+                    else:
+                        f_other += sz
+                moe_bytes += f_moe
+                dense_bytes += f_dense
+                other_bytes += f_other
+
+    return _Qwen4OverlayInfo(
+        replaced_moe_layers=frozenset(replaced_moe),
+        replaced_dense_stems={li: frozenset(stems) for li, stems in dense_stems.items()},
+        replaced_dense_bias_stems={li: frozenset(stems) for li, stems in dense_bias_stems.items()},
+        moe_overlay_bytes=moe_bytes,
+        dense_overlay_bytes=dense_bytes,
+        other_overlay_bytes=other_bytes,
+        seen_paths=frozenset(seen_paths),
+    )
+
+
+def _estimate_qwen4_from_headers(
+    model_dir: Path,
+    *,
+    load_vision: bool,
+    load_mtp_eager: bool,
+    ple_mmap: bool,
+    mmap_emb: bool,
+    resident_head: bool,
+    hi4_resident: bool,
+    bw_cfg: Mapping[str, Any] | None,
+    overlay: _Qwen4OverlayInfo,
+) -> int | None:
+    """Sum resident Qwen4 payload bytes from `.safetensors` headers, or `None` if shards are incomplete."""
+    excluded_rel: set[Path] = set()
+    excluded_resolved: set[Path] = set(overlay.seen_paths)
+    hi4_path: Path | None = None
+    if bw_cfg is not None:
+        for key in ("hi4_file", "lo4_file"):
+            raw_rel = bw_cfg.get(key)
+            cand = _safe_rel_safetensors(model_dir, raw_rel)
+            if cand is not None:
+                excluded_rel.add(Path(str(raw_rel)))
+                try:
+                    excluded_resolved.add(cand.resolve(strict=False))
+                except OSError:
+                    pass
+                if key == "hi4_file":
+                    hi4_path = cand
+
+    idx_path = model_dir / "model.safetensors.index.json"
+    shard_paths: list[Path] = []
+    if not idx_path.is_file():
+        candidates = sorted(model_dir.glob("*.safetensors.index.json"))
+        if candidates:
+            idx_path = candidates[0]
+    if idx_path.is_file():
+        try:
+            idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        wmap = idx_doc.get("weight_map") if isinstance(idx_doc, Mapping) else None
+        if not isinstance(wmap, Mapping) or not wmap or not all(isinstance(v, str) for v in wmap.values()):
+            return None
+        for shard_name in sorted(set(wmap.values())):
+            sp = _safe_rel_safetensors(model_dir, shard_name)
+            if sp is None:
+                return None
+            if not _is_excluded_path(sp, model_dir, excluded_rel, excluded_resolved):
+                shard_paths.append(sp)
+    else:
+        try:
+            shard_paths = sorted(
+                p for p in model_dir.glob("*.safetensors")
+                if not _is_excluded_path(p, model_dir, excluded_rel, excluded_resolved)
+            )
+        except OSError:
+            return None
+        if len(shard_paths) != 1 or _SPLIT_SHARD_RE.fullmatch(shard_paths[0].name):
+            return None
+
+    if not shard_paths:
+        return None
+
+    total_payload = 0
+    resident_bytes = 0
+    seen_tensors: set[str] = set()
+    for sp in shard_paths:
+        parsed = _read_safetensors_header(sp)
+        if parsed is None:
+            return None
+        hdr, hdr_len, file_size = parsed
+        data_limit = file_size - 8 - hdr_len
+        shard_entries: list[tuple[int, int, bool]] = []
+        for name, meta in hdr.items():
+            if name == "__metadata__" or not isinstance(meta, Mapping):
+                continue
+            if name in seen_tensors:
+                continue
+            seen_tensors.add(name)
+            offsets = meta.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in offsets)
+            ):
+                return None
+            lo, hi = offsets
+            if lo < 0 or hi < lo or hi > data_limit:
+                return None
+            is_resident = True
+            if "vision_tower" in name or "visual" in name or "vision_model." in name:
+                is_resident = load_vision
+            elif ".ple.ple_embedding." in name or "per_layer" in name:
+                is_resident = not ple_mmap
+            elif name.startswith("mtp.") or ".mtp." in name:
+                is_resident = load_mtp_eager
+            elif "embed_tokens" in name:
+                is_resident = not mmap_emb
+            elif "lm_head" in name:
+                is_resident = resident_head
+            else:
+                match = _LAYER_IDX_RE.search(name)
+                if match is not None:
+                    li = int(match.group(1))
+                    field = name[match.end() :]
+                    if li in overlay.replaced_moe_layers and field.startswith(("mlp.switch_mlp.", "mlp.experts.")):
+                        is_resident = False
+                    else:
+                        dense_for_li = overlay.replaced_dense_stems.get(li)
+                        if dense_for_li:
+                            base_stem, dot, suf = field.rpartition(".")
+                            if dot and suf in _BASE_DENSE_WEIGHT_SUFFIXES and base_stem in dense_for_li:
+                                is_resident = False
+                            elif dot and suf == "bias" and base_stem in overlay.replaced_dense_bias_stems.get(li, ()):
+                                is_resident = False
+            shard_entries.append((lo, hi, is_resident))
+
+        shard_entries.sort(key=lambda item: (item[0], item[1]))
+        prev_hi = 0
+        shard_total = 0
+        shard_resident = 0
+        for lo, hi, is_resident in shard_entries:
+            if lo < prev_hi:
+                return None
+            sz = hi - lo
+            prev_hi = hi
+            shard_total += sz
+            if is_resident:
+                shard_resident += sz
+        total_payload += min(shard_total, data_limit)
+        resident_bytes += min(shard_resident, data_limit)
+
+    if (not resident_head) and hi4_resident:
+        if hi4_path is None or not hi4_path.is_file():
+            return None
+        try:
+            hi4_sz = hi4_path.stat().st_size
+        except OSError:
+            return None
+        resident_bytes += hi4_sz
+        total_payload += hi4_sz
+
+    if total_payload < _MIN_HEADER_ESTIMATE_BYTES:
+        return None
+    return resident_bytes + overlay.total_bytes
+
+
+def _estimate_qwen4_from_config(
+    cfg: Mapping[str, Any],
+    *,
+    load_vision: bool,
+    load_mtp_eager: bool,
+    ple_mmap: bool,
+    mmap_emb: bool,
+    resident_head: bool,
+    hi4_resident: bool,
+    bw_cfg: Mapping[str, Any] | None,
+    overlay: _Qwen4OverlayInfo,
+) -> int | None:
+    """Estimate resident Qwen4 weight bytes analytically from `config.json` when shards are absent."""
+    num_layers = _pos_int(cfg.get("num_hidden_layers"))
+    hidden_size = _pos_int(cfg.get("hidden_size"))
+    num_experts = _pos_int(cfg.get("num_experts"))
+    moe_inter = _pos_int(cfg.get("moe_intermediate_size"))
+    if num_layers is None or hidden_size is None or num_experts is None or moe_inter is None:
+        return None
+    vocab_size = _pos_int(cfg.get("vocab_size")) or 248320
+    params_per_expert = 3 * hidden_size * moe_inter
+    trunk_scale = (num_layers * hidden_size * hidden_size) / float(_QWEN4_REF_TRUNK_UNITS)
+
+    omx = cfg.get("omx_xort")
+    if isinstance(omx, Mapping) and omx:
+        hot_fmt = str(omx.get("hot_format") or "none").strip().lower()
+        hot_bpw = _QWEN4_HOT_FORMAT_BPW.get(hot_fmt)
+        if hot_bpw is None:
+            return None
+        n_hot = omx.get("n_hot_per_layer")
+        if isinstance(n_hot, list) and len(n_hot) == num_layers and all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= num_experts for v in n_hot
+        ):
+            total_hot = sum(n_hot)
+        elif hot_fmt in _QWEN4_UNIFORM_HOT_FORMATS:
+            total_hot = 0
+        else:
+            return None
+        total_cold = (num_layers * num_experts) - total_hot
+        expert_bytes = int((total_hot * hot_bpw + total_cold * _QWEN4_COLD_XORT_BPW) * params_per_expert / 8.0)
+        cascaded = omx.get("cascaded_repack")
+        raw_trunk = cascaded.get("trunk_bytes") if isinstance(cascaded, Mapping) else None
+        trunk_bytes = _pos_int(raw_trunk) or int(_QWEN4_REF_TRUNK_BYTES * trunk_scale)
+        embed_bpw = 8.5
+        head_bpw = 6.5
+    else:
+        qcfg = cfg.get("quantization") or cfg.get("quantization_config")
+        qmap = qcfg if isinstance(qcfg, Mapping) else {}
+        bits = _pos_int(qmap.get("bits"))
+        if bits in (2, 3, 4, 5, 6, 8):
+            gs = _pos_int(qmap.get("group_size")) or 64
+            bpw = float(bits) + (32.0 / float(gs))
+        elif str(qmap.get("quant_method") or "").strip().lower() == "fp8":
+            bpw = 8.0
+        elif str(cfg.get("torch_dtype") or cfg.get("dtype") or "").strip().lower() in (
+            "bfloat16",
+            "float16",
+            "bf16",
+            "fp16",
+        ):
+            bpw = 16.0
+        else:
+            return None
+        expert_bytes = int(num_layers * num_experts * params_per_expert * bpw / 8.0)
+        trunk_bpw_scale = (bpw / 4.5) if bpw > 8.5 else 1.0
+        trunk_bytes = int(_QWEN4_REF_TRUNK_BYTES * trunk_scale * trunk_bpw_scale)
+        embed_bpw = max(bpw, 8.5)
+        head_bpw = max(bpw, 6.5)
+
+    if overlay.replaced_moe_layers:
+        replaced_cnt = sum(1 for li in overlay.replaced_moe_layers if 0 <= li < num_layers)
+        if replaced_cnt > 0:
+            expert_bytes = int(expert_bytes * (1.0 - (replaced_cnt / float(num_layers)))) + overlay.moe_overlay_bytes
+    elif overlay.moe_overlay_bytes > 0:
+        expert_bytes += overlay.moe_overlay_bytes
+
+    # Dense overlays replace existing trunk linear weights in place; avoid double-counting them
+    # when base shard headers are unavailable while staying conservative (never under-estimating).
+    if overlay.replaced_dense_stems and overlay.dense_overlay_bytes > 0:
+        trunk_bytes = max(trunk_bytes, overlay.dense_overlay_bytes)
+    if overlay.other_overlay_bytes > 0:
+        trunk_bytes += overlay.other_overlay_bytes
+
+    embed_bytes = 0 if mmap_emb else int(vocab_size * hidden_size * embed_bpw / 8.0)
+    if resident_head:
+        head_bytes = int(vocab_size * hidden_size * head_bpw / 8.0)
+    elif bw_cfg is not None and hi4_resident:
+        head_bytes = int(vocab_size * hidden_size * 4.5 / 8.0)
+    else:
+        head_bytes = 0
+
+    extra_bytes = 0
+    if not ple_mmap:
+        ple_ids = cfg.get("ple_layer_ids")
+        if isinstance(ple_ids, list) and ple_ids:
+            n_ple = len(ple_ids)
+            ngram_base = _pos_int(cfg.get("ngram_vocab_size_base"))
+            ple_dim = _pos_int(cfg.get("ple_embed_dim"))
+            if ngram_base is not None and ple_dim is not None:
+                # 4-bit g=32 n-gram PLE tables with BF16 scales/biases (~5.0 bpw).
+                extra_bytes += int(n_ple * ngram_base * ple_dim * (5.0 / 8.0))
+            else:
+                extra_bytes += n_ple * _QWEN4_REF_PLE_BYTES
+    if load_vision and isinstance(cfg.get("vision_config"), Mapping) and cfg["vision_config"]:
+        if not bool(cfg.get("language_model_only", False)):
+            extra_bytes += _QWEN4_REF_VISION_BYTES
+    if load_mtp_eager and (cfg.get("mtp") or _pos_int(cfg.get("mtp_num_hidden_layers"))):
+        n_mtp = _pos_int(cfg.get("mtp_num_hidden_layers")) or 1
+        extra_bytes += n_mtp * _QWEN4_REF_MTP_BYTES
+
+    return expert_bytes + trunk_bytes + embed_bytes + head_bytes + extra_bytes
+
+
+def _estimate_qwen4_dir_approx_ram_gb(model_dir: Path, factory_kwargs: Mapping[str, Any]) -> float | None:
+    cfg = _load_qwen4_config(model_dir)
+    if cfg is None:
+        return None
+    (
+        load_vision,
+        load_mtp_eager,
+        ple_mmap,
+        mmap_emb,
+        resident_head,
+        hi4_resident,
+        low_mem,
+        bw_cfg,
+    ) = _qwen4_residency_flags(cfg, factory_kwargs)
+    overlay = _load_qwen4_overlay_info(factory_kwargs)
+    resident_bytes = _estimate_qwen4_from_headers(
+        model_dir,
+        load_vision=load_vision,
+        load_mtp_eager=load_mtp_eager,
+        ple_mmap=ple_mmap,
+        mmap_emb=mmap_emb,
+        resident_head=resident_head,
+        hi4_resident=hi4_resident,
+        bw_cfg=bw_cfg,
+        overlay=overlay,
+    )
+    if resident_bytes is None:
+        resident_bytes = _estimate_qwen4_from_config(
+            cfg,
+            load_vision=load_vision,
+            load_mtp_eager=load_mtp_eager,
+            ple_mmap=ple_mmap,
+            mmap_emb=mmap_emb,
+            resident_head=resident_head,
+            hi4_resident=hi4_resident,
+            bw_cfg=bw_cfg,
+            overlay=overlay,
+        )
+    if resident_bytes is None:
+        return None
+    overhead = _QWEN4_OVERHEAD_LOW_MEM_GIB if low_mem else _QWEN4_OVERHEAD_STANDARD_GIB
+    return max(0.5, round((resident_bytes / _GIB) + overhead, 2))
+
+
+def _resolve_qwen4_explicit_ref(raw: Any) -> tuple[Path | None, str | None, str | None]:
+    """Resolve a Qwen4 path, preset alias, or `org/repo` into `(local_dir, source, preset_key)`."""
+    if isinstance(raw, Path):
+        cand = raw.expanduser()
+        if cand.exists():
+            return (cand if cand.is_dir() else cand.parent), "local", None
+        return None, None, None
+    raw_str = str(raw).strip() if raw is not None else ""
+    if not raw_str:
+        return None, None, None
+    cand = Path(raw_str).expanduser()
+    if cand.exists():
+        return (cand if cand.is_dir() else cand.parent), "local", None
+    preset_key = raw_str.lower()
+    if preset_key in _QWEN4_REPO_PRESETS:
+        preset_key = _QWEN4_REPO_PRESETS[preset_key]
+    if preset_key in _QWEN4_PRESET_REPOS:
+        snap = _find_hf_snapshot(_QWEN4_PRESET_REPOS[preset_key])
+        if snap is not None:
+            return snap, "hf", preset_key
+        return None, None, preset_key
+    if _HF_REPO_RE.fullmatch(raw_str):
+        snap = _find_hf_snapshot(raw_str)
+        if snap is not None:
+            return snap, "hf", None
+    return None, None, None
+
+
+def estimate_qwen4_approx_ram_gb(
+    factory_kwargs: Mapping[str, Any] | None = None,
+    *,
+    model_dir: str | Path | None = None,
+    home_env_var: str = "FAST_QWEN4_HOME",
+    package_dir_name: str = "fast-qwen4",
+    local_weight_relpaths: Sequence[str] = ("artifacts/hf_model/config.json",),
+    hf_repos: Sequence[str] = ("mlx-community/Qwen4-35B-A3B-oQ4e-mtp",),
+    default: float = DEFAULT_QWEN4_APPROX_RAM_GB,
+) -> float:
+    """Estimate Qwen4-35B-A3B resident RAM in GiB from pack metadata/headers without importing MLX."""
+    fkw = dict(factory_kwargs or {})
+    explicit = model_dir if model_dir is not None else fkw.get("model_dir")
+    if explicit is None:
+        env_raw = (os.environ.get("FAST_QWEN4_MODEL_DIR") or "").strip()
+        if env_raw:
+            explicit = env_raw
+
+    if explicit is not None:
+        explicit_str = str(explicit).strip() if not isinstance(explicit, Path) else str(explicit)
+        if explicit_str:
+            resolved_dir, _, preset_key = _resolve_qwen4_explicit_ref(explicit)
+            if resolved_dir is not None:
+                est = _estimate_qwen4_dir_approx_ram_gb(resolved_dir, fkw)
+                if est is not None:
+                    return est
+            if preset_key is not None:
+                return float(_QWEN4_PRESET_APPROX_RAM_GB[preset_key])
+            return float(default)
+
+    if package_dir_name:
+        pkg_dir = _package_origin_dir("fast_qwen4")
+        if pkg_dir is not None:
+            try:
+                home = resolve_home_dir(
+                    pkg_dir / "__init__.py",
+                    env_var=(home_env_var or "FAST_QWEN4_HOME"),
+                    cache_name=package_dir_name,
+                    depth_up=3,
+                    home=fkw.get("home"),
+                    marker_dirs=("artifacts",),
+                )
+                for rel in local_weight_relpaths:
+                    rel_path = home / rel
+                    if rel_path.exists():
+                        est = _estimate_qwen4_dir_approx_ram_gb(
+                            rel_path if rel_path.is_dir() else rel_path.parent,
+                            fkw,
+                        )
+                        if est is not None:
+                            return est
+            except Exception:
+                pass
+
+    for repo_id in hf_repos:
+        snap = _find_hf_snapshot(repo_id)
+        if snap is not None:
+            est = _estimate_qwen4_dir_approx_ram_gb(snap, fkw)
+            if est is not None:
+                return est
+    return float(default)
+
+
+def _resolve_qwen4_spec(
+    spec: ModelSpec,
+    *,
+    model_dir: str | Path | None = None,
+    fkw: Mapping[str, Any] | None = None,
+) -> ModelSpec:
+    """Refine `approx_ram_gb` for auto-sized Qwen4 specs (preserving explicit overrides like 22.0)."""
+    if not _is_qwen4_factory(spec.factory) or not spec.approx_ram_gb_auto:
+        return spec
+    eff_fkw = spec.factory_kwargs if fkw is None else fkw
+    est = estimate_qwen4_approx_ram_gb(
+        eff_fkw,
+        model_dir=model_dir,
+        home_env_var=spec.home_env_var or "FAST_QWEN4_HOME",
+        package_dir_name=spec.package_dir_name or "fast-qwen4",
+        local_weight_relpaths=spec.local_weight_relpaths or ("artifacts/hf_model/config.json",),
+        hf_repos=spec.hf_repos or (),
+        default=DEFAULT_QWEN4_APPROX_RAM_GB,
+    )
+    return replace(spec, approx_ram_gb=est) if est != spec.approx_ram_gb else spec
 
 
 def _package_origin_dir(package_name: str) -> Path | None:
@@ -397,15 +1211,53 @@ def probe_model_spec(spec: ModelSpec) -> ModelProbeStatus:
     # Custom explicit model_dir in factory_kwargs
     explicit_model_dir = spec.factory_kwargs.get("model_dir")
     if explicit_model_dir:
-        p = Path(str(explicit_model_dir)).expanduser()
-        if p.exists():
-            return ModelProbeStatus(spec=spec, package_installed=True, weights_ready=True, reason="custom model_dir ready")
-        return ModelProbeStatus(
-            spec=spec,
-            package_installed=True,
-            weights_ready=False,
-            reason="configured model_dir does not exist",
-        )
+        if _is_qwen4_factory(spec.factory):
+            explicit_str = str(explicit_model_dir).strip() if not isinstance(explicit_model_dir, Path) else str(explicit_model_dir)
+            if explicit_str:
+                resolved_dir, source, _ = _resolve_qwen4_explicit_ref(explicit_model_dir)
+                if resolved_dir is not None:
+                    reason = "custom model_dir ready" if source == "local" else "HF hub cache ready"
+                    return ModelProbeStatus(
+                        spec=_resolve_qwen4_spec(spec, model_dir=explicit_model_dir),
+                        package_installed=True,
+                        weights_ready=True,
+                        reason=reason,
+                    )
+                return ModelProbeStatus(
+                    spec=_resolve_qwen4_spec(spec, model_dir=explicit_model_dir),
+                    package_installed=True,
+                    weights_ready=False,
+                    reason="configured model_dir does not exist",
+                )
+        else:
+            p = Path(str(explicit_model_dir)).expanduser()
+            if p.exists():
+                return ModelProbeStatus(spec=spec, package_installed=True, weights_ready=True, reason="custom model_dir ready")
+            return ModelProbeStatus(
+                spec=spec,
+                package_installed=True,
+                weights_ready=False,
+                reason="configured model_dir does not exist",
+            )
+
+    if _is_qwen4_factory(spec.factory):
+        env_model_dir = (os.environ.get("FAST_QWEN4_MODEL_DIR") or "").strip()
+        if env_model_dir:
+            resolved_dir, source, _ = _resolve_qwen4_explicit_ref(env_model_dir)
+            if resolved_dir is not None:
+                reason = "local model_dir ready" if source == "local" else "HF hub cache ready"
+                return ModelProbeStatus(
+                    spec=_resolve_qwen4_spec(spec, model_dir=env_model_dir),
+                    package_installed=True,
+                    weights_ready=True,
+                    reason=reason,
+                )
+            return ModelProbeStatus(
+                spec=_resolve_qwen4_spec(spec, model_dir=env_model_dir),
+                package_installed=True,
+                weights_ready=False,
+                reason="configured FAST_QWEN4_MODEL_DIR is not staged locally",
+            )
 
     # Check package artifacts home (worktree-aware, pure stdlib)
     if spec.package_dir_name:
@@ -418,9 +1270,11 @@ def probe_model_spec(spec: ModelSpec) -> ModelProbeStatus:
                 marker_dirs=("artifacts",),
             )
             for rel in spec.local_weight_relpaths:
-                if (home / rel).exists():
+                rel_p = home / rel
+                if rel_p.exists():
+                    resolved = _resolve_qwen4_spec(spec, model_dir=(rel_p if rel_p.is_dir() else rel_p.parent))
                     return ModelProbeStatus(
-                        spec=spec,
+                        spec=resolved,
                         package_installed=True,
                         weights_ready=True,
                         reason="local artifacts ready",
@@ -431,7 +1285,7 @@ def probe_model_spec(spec: ModelSpec) -> ModelProbeStatus:
                 for child in wdir.iterdir():
                     if child.suffix in (".npz", ".safetensors"):
                         return ModelProbeStatus(
-                            spec=spec,
+                            spec=_resolve_qwen4_spec(spec),
                             package_installed=True,
                             weights_ready=True,
                             reason="local artifacts/weights ready",
@@ -440,9 +1294,10 @@ def probe_model_spec(spec: ModelSpec) -> ModelProbeStatus:
             pass
 
     for repo_id in spec.hf_repos:
-        if _has_hf_snapshot(repo_id):
+        snap = _find_hf_snapshot(repo_id)
+        if snap is not None:
             return ModelProbeStatus(
-                spec=spec,
+                spec=_resolve_qwen4_spec(spec, model_dir=snap),
                 package_installed=True,
                 weights_ready=True,
                 reason="HF hub cache ready",
@@ -474,15 +1329,29 @@ def load_custom_model_specs(config_path: str | Path) -> list[ModelSpec]:
                 f"Model config entry #{idx} requires `model_id`, `kind` (chat|embedding), and `factory` (module:qualname)"
             )
         pkg = str(row.get("package") or factory.split(":", 1)[0].split(".", 1)[0])
+        fkw = _apply_qwen4_factory_defaults(factory, row.get("factory_kwargs"))
+        raw_ram = row.get("approx_ram_gb")
+        approx_ram_auto = False
+        if raw_ram is not None:
+            approx_ram = float(raw_ram)
+        elif _is_qwen4_factory(factory):
+            approx_ram_auto = True
+            approx_ram = estimate_qwen4_approx_ram_gb(
+                fkw,
+                hf_repos=tuple(str(r) for r in (row.get("hf_repos") or ())),
+                default=DEFAULT_QWEN4_APPROX_RAM_GB,
+            )
+        else:
+            approx_ram = 4.0
         specs.append(
             ModelSpec(
                 model_id=mid,
                 kind=kind,  # type: ignore[arg-type]
                 package=pkg,
                 factory=factory,
-                factory_kwargs=dict(row.get("factory_kwargs") or {}),
+                factory_kwargs=fkw,
                 aliases=tuple(str(a) for a in (row.get("aliases") or ())),
-                approx_ram_gb=float(row.get("approx_ram_gb", 4.0)),
+                approx_ram_gb=approx_ram,
                 uses_gpu=bool(row.get("uses_gpu", True)),
                 family=str(row.get("family") or "full-silicon"),
                 parameter_size=str(row.get("parameter_size") or "unknown"),
@@ -494,6 +1363,7 @@ def load_custom_model_specs(config_path: str | Path) -> list[ModelSpec]:
                 extra_key=str(row.get("extra_key") or "fast_chat"),
                 batch_profile=str(row.get("batch_profile") or "gpu"),
                 batch_require=(dict(row["batch_require"]) if isinstance(row.get("batch_require"), Mapping) else None),
+                approx_ram_gb_auto=approx_ram_auto,
             )
         )
     return specs
@@ -816,13 +1686,19 @@ class UnifiedModelGateway:
         preload_set = {m.strip().lower() for m in preload_models if m.strip()}
         eff_idle = (float(idle_unload_sec) if (idle_unload_sec is not None and float(idle_unload_sec) > 0.0) else None)
 
-        for spec in self.specs:
-            fkw = dict(spec.factory_kwargs)
+        resolved_specs: list[ModelSpec] = []
+        for raw_spec in self.specs:
+            fkw = _apply_qwen4_factory_defaults(raw_spec.factory, raw_spec.factory_kwargs)
             if allow_downloads:
                 if "local_files_only" in fkw:
                     fkw["local_files_only"] = False
                 if "auto_prebuilt" in fkw:
                     fkw["auto_prebuilt"] = True
+
+            spec = _resolve_qwen4_spec(raw_spec, fkw=fkw)
+            if fkw != spec.factory_kwargs:
+                spec = replace(spec, factory_kwargs=dict(fkw))
+            resolved_specs.append(spec)
 
             sub_disk_dir: str | None = None
             if prefix_disk_dir is not None and spec.kind == "chat":
@@ -832,7 +1708,7 @@ class UnifiedModelGateway:
                 if not cand_disk.is_relative_to(root_disk):
                     raise ValueError(f"Unsafe prefix_disk_dir subdir for model_id={spec.model_id!r}")
                 sub_disk_dir = str(cand_disk)
-                if spec.factory == "fast_qwen4.engine:FastQwen4Engine":
+                if _is_qwen4_factory(spec.factory):
                     # Qwen4 creates its rolling prefix trees lazily, after worker startup.
                     fkw.update(prefix_disk_dir=sub_disk_dir, prefix_disk_budget_mb=prefix_disk_budget_mb)
 
@@ -882,6 +1758,8 @@ class UnifiedModelGateway:
                 )
             else:
                 self.embedding_engines[spec.model_id] = mgr
+
+        self.specs = resolved_specs
 
         self.server = UnifiedOpenAIServer(
             embedding_engines=self.embedding_engines,
@@ -1484,6 +2362,7 @@ __all__ = [
     "DEFAULT_GATEWAY_PORT",
     "DEFAULT_IDLE_UNLOAD_SEC",
     "DEFAULT_LAUNCHD_LABEL",
+    "DEFAULT_QWEN4_APPROX_RAM_GB",
     "ModelKind",
     "ModelProbeStatus",
     "ModelSpec",
@@ -1494,6 +2373,7 @@ __all__ = [
     "default_gateway_state_dir",
     "default_launchd_plist_path",
     "discover_catalog",
+    "estimate_qwen4_approx_ram_gb",
     "load_custom_model_specs",
     "main",
     "main_serve",

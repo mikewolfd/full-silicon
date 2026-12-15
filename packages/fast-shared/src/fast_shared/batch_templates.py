@@ -200,6 +200,7 @@ BUILTIN_WORKER_TEMPLATES: tuple[WorkerTemplate, ...] = (
         dist_name="fast-qwen4",
         default_options=(
             ("local_files_only", True),
+            ("fp32_router", True),
         ),
         allowed_kinds=("chat", "completions"),
         extra_runtime_modules=("tiktoken",),
