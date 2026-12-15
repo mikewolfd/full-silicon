@@ -43,6 +43,11 @@ extract = [
     "msgspec-schemaorg==0.2.1",
     "msgspec==0.21.1",
 ]
+# Optional cold-cache build headers for Metal 4 placement-sparse KV (`fast_shared.sparse_kv`),
+# matching MLX 0.32.x nanobind internals ABI v22 (macOS Apple Silicon only; Linux stays free of it).
+sparse = [
+    "nanobind>=3.1.0,<3.2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 
 [tool.uv.workspace]
 members = ["packages/*"]

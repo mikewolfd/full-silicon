@@ -25,6 +25,11 @@ from fast_shared.prefix_tree import (
     recommended_prefix_budget_bytes,
     snapshot_boundaries,
 )
+from fast_shared.sparse_kv import (
+    estimate_sparse_kv_uma_bucket_fit,
+    probe_sparse_kv_capabilities,
+    validate_use_placement_sparse,
+)
 
 from ._head import _logit_tile
 from ._slots import maximum_slots
@@ -456,6 +461,8 @@ class FastQwen4RollingEngine:
         tail_ff_max_b: int = 2,
         speculative: bool | str | None = None,
         resident_weight_gib: float | None = None,
+        use_placement_sparse: bool | Literal["auto"] = False,
+        sparse_kv_budget_bytes: int | None = None,
     ) -> None:
         if engine is None or getattr(engine, "model", None) is None:
             raise ValueError("FastQwen4RollingEngine requires a live FastQwen4Engine")
@@ -513,6 +520,22 @@ class FastQwen4RollingEngine:
         self.max_ff_drain = eff_max_ff_drain
         self.tail_ff_max_b = eff_tail_ff_max_b
         self.speculative = speculative
+        eff_sparse = validate_use_placement_sparse(use_placement_sparse)
+        if eff_sparse is True:
+            raise RuntimeError(
+                "use_placement_sparse=True is not yet wired for Qwen4 BatchQSAKVCache "
+                "(requires QSA scatter-primitive promotion in fast_qwen4.qsa without hidden copy); "
+                "use use_placement_sparse='auto' or False, or inspect sparse_kv_uma_plan()."
+            )
+        self.use_placement_sparse: bool | Literal["auto"] = eff_sparse
+        self.sparse_kv_budget_bytes: int | None = (
+            _validate_pos_int(sparse_kv_budget_bytes, "sparse_kv_budget_bytes")
+            if sparse_kv_budget_bytes is not None
+            else None
+        )
+        self._resident_weight_gib: float | None = (
+            float(resident_weight_gib) if resident_weight_gib is not None else None
+        )
 
         self.prefix_disk_snapshot_stride: int = _validate_nonneg_int(
             prefix_disk_snapshot_stride, "prefix_disk_snapshot_stride"
@@ -597,6 +620,76 @@ class FastQwen4RollingEngine:
         return {
             layer_idx: cache.stats()
             for layer_idx, cache in self.ple_packed_caches.items()
+        }
+
+    def sparse_kv_uma_plan(
+        self,
+        *,
+        avg_seq_len: int = 2048,
+        shared_prefix_len: int = 0,
+        capacity: int | None = None,
+        b_slots: int | None = None,
+        runtime_overhead_bytes: int = 1 << 30,
+    ) -> dict[str, Any]:
+        """Compute placement-sparse KV footprint and 8/16/24/36/48 GB UMA bucket fit for this Qwen4 model."""
+        model = self.engine.model
+        full_layers = [ly for ly in getattr(model, "layers", ()) if not getattr(ly, "is_linear", True)]
+        n_full = len(full_layers)
+        sa0 = getattr(full_layers[0], "self_attn", None) if full_layers else None
+        cfg = getattr(model, "config", None)
+        n_kv = int(
+            getattr(
+                sa0,
+                "n_kv_heads",
+                getattr(sa0, "num_kv_heads", getattr(cfg, "num_key_value_heads", 2)),
+            )
+        )
+        head_dim = int(getattr(sa0, "head_dim", getattr(cfg, "head_dim", 256)))
+        eff_b = self.b_slots if b_slots is None else int(b_slots)
+        eff_cap = (self.capacity or max(4096, int(avg_seq_len))) if capacity is None else int(capacity)
+        est_gib = (
+            self._resident_weight_gib
+            if self._resident_weight_gib is not None
+            else _estimate_resident_weight_gib(model)
+        )
+        weight_bytes = int((float(est_gib) if est_gib is not None else 0.0) * (1 << 30))
+        caps = probe_sparse_kv_capabilities()
+        if n_full == 0:
+            fit: dict[str, Any] = {
+                "scope": "bf16_kv_banks_only",
+                "contiguous_kv_bytes": 0,
+                "sparse_kv_bytes": 0,
+                "sparse_aliased_kv_bytes": 0,
+                "sparse_kv_reduction_pct": 0.0,
+                "sparse_aliased_kv_reduction_pct": 0.0,
+                "ram_reduction_pct": 0.0,
+                "buckets": [],
+            }
+        else:
+            fit = estimate_sparse_kv_uma_bucket_fit(
+                n_full_layers=n_full,
+                b_slots=eff_b,
+                cap=eff_cap,
+                avg_seq_len=int(avg_seq_len),
+                shared_prefix_len=int(shared_prefix_len),
+                n_kv=n_kv,
+                head_dim=head_dim,
+                model_weight_bytes=weight_bytes,
+                runtime_overhead_bytes=int(runtime_overhead_bytes),
+            )
+            fit["scope"] = "bf16_kv_banks_only"
+        return {
+            "active": False,
+            "scope": "bf16_kv_banks_only",
+            "reason": "qsa_kv_requires_qsa_scatter_promotion",
+            "hardware_available": caps.available,
+            "hardware_reason": caps.reason,
+            "n_full_layers": n_full,
+            "n_kv_heads": n_kv,
+            "head_dim": head_dim,
+            "b_slots": eff_b,
+            "capacity": eff_cap,
+            "uma_fit": fit,
         }
 
     def pin_prefix_session(
@@ -1880,13 +1973,10 @@ class FastQwen4RollingEngine:
                                     if stop_pos is not None
                                     else raw_up
                                 )
-                                cand = cand[:up_limit]
+                                cand = [int(t) for t in cand[:up_limit]]
                                 if cand:
                                     n_acc = int(matcher.try_consume_tokens(cand))
                                     if n_acc > 0:
-                                        upfront_accepted = [
-                                            int(t) for t in cand[:n_acc]
-                                        ]
                                         slot.output_ids.extend(upfront_accepted)
                                         slot.remaining_tokens -= n_acc
                                         stats["upfront_ff_tokens"] += n_acc
@@ -1996,11 +2086,10 @@ class FastQwen4RollingEngine:
                                 if stop_pos is not None
                                 else raw_ff
                             )
-                            cand = cand[:ff_limit]
+                            cand = [int(t) for t in cand[:ff_limit]]
                             if cand:
                                 n_acc = int(slot.matcher.try_consume_tokens(cand))
                                 if n_acc > 0:
-                                    accepted = [int(t) for t in cand[:n_acc]]
                                     loop_cut = None
                                     if loop_abort:
                                         probe_out = list(slot.output_ids)
@@ -2804,6 +2893,14 @@ class FastQwen4RollingEngine:
             stats["valid_json_count"] = sum(1 for it in out_items if it.valid_json)
             stats["valid_schema_count"] = sum(1 for it in out_items if it.valid_schema)
             stats["ple_cache"] = self.ple_cache_stats()
+            if self.use_placement_sparse == "auto":
+                caps = probe_sparse_kv_capabilities()
+                stats["sparse_kv"] = {
+                    "active": False,
+                    "requested": "auto",
+                    "hardware_available": caps.available,
+                    "reason": "qsa_kv_requires_qsa_scatter_promotion",
+                }
             if self.prefix_tree is not None:
                 stats["prefix_tree"] = self.prefix_tree.stats()
             if self.prefix_disk_store is not None:

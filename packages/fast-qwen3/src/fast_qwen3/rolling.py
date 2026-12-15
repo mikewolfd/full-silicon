@@ -5,13 +5,22 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import numpy as np
 
 from fast_shared.gdn_cache import RollingDeltaSlotCache as _SharedRollingDeltaSlotCache
+from fast_shared.sparse_kv import (
+    SparseKvPagePool,
+    SparseKvSlotBuffer,
+    SparsePrefixPagesChunk,
+    probe_sparse_kv_capabilities,
+    recommended_sparse_kv_budget_bytes,
+    validate_use_placement_sparse,
+)
 from fast_shared.grammar import (
     GrammarHelper,
     _effective_rollback_cap,
@@ -506,22 +515,49 @@ def attend_rolling_flash_decode(
 
 
 class RollingKVCache:
-    """Preallocated `(B_slots, Cap, n_kv, hd)` BF16 KV slot buffer with in-place MLX scatter."""
+    """Preallocated `(B_slots, Cap, n_kv, hd)` BF16 KV slot buffer (contiguous or Metal 4 Placement Sparse)."""
 
-    def __init__(self, b_slots: int, cap: int, n_kv: int, head_dim: int) -> None:
+    def __init__(
+        self,
+        b_slots: int,
+        cap: int,
+        n_kv: int,
+        head_dim: int,
+        *,
+        sparse_pool: SparseKvPagePool | None = None,
+    ) -> None:
         self.b_slots = int(b_slots)
         self.cap = int(cap)
         self.n_kv = int(n_kv)
         self.head_dim = int(head_dim)
-        self.k_buf: mx.array = mx.zeros(
-            (self.b_slots, self.cap, self.n_kv, self.head_dim), dtype=mx.bfloat16
-        )
-        self.v_buf: mx.array = mx.zeros(
-            (self.b_slots, self.cap, self.n_kv, self.head_dim), dtype=mx.bfloat16
-        )
+        self._sparse_slot: SparseKvSlotBuffer | None = None
+        if sparse_pool is not None:
+            slot_buf = SparseKvSlotBuffer(
+                sparse_pool,
+                b_slots=self.b_slots,
+                cap=self.cap,
+                n_kv=self.n_kv,
+                head_dim=self.head_dim,
+                dtype_name="bfloat16",
+            )
+            self._sparse_slot = slot_buf
+            self.cap = slot_buf.cap_aligned
+            self.k_buf: mx.array = slot_buf.k_buf
+            self.v_buf: mx.array = slot_buf.v_buf
+        else:
+            self.k_buf = mx.zeros(
+                (self.b_slots, self.cap, self.n_kv, self.head_dim), dtype=mx.bfloat16
+            )
+            self.v_buf = mx.zeros(
+                (self.b_slots, self.cap, self.n_kv, self.head_dim), dtype=mx.bfloat16
+            )
         self._shared_k: mx.array | None = None
         self._shared_v: mx.array | None = None
         self._shared_len: int = 0
+
+    @property
+    def is_placement_sparse(self) -> bool:
+        return self._sparse_slot is not None
 
     @property
     def shared_prefix_len(self) -> int:
@@ -537,7 +573,85 @@ class RollingKVCache:
         return int(self._shared_k.nbytes + self._shared_v.nbytes)
 
     def local_kv_nbytes(self) -> int:
+        if self._sparse_slot is not None:
+            return self._sparse_slot.physical_mapped_bytes()
+        if self.k_buf is None or self.v_buf is None:
+            return 0
         return int(self.k_buf.nbytes + self.v_buf.nbytes)
+
+    def virtual_kv_nbytes(self) -> int:
+        if self._sparse_slot is not None:
+            return self._sparse_slot.virtual_reserved_bytes
+        if self.k_buf is None or self.v_buf is None:
+            return 0
+        return int(self.k_buf.nbytes + self.v_buf.nbytes)
+
+    def apply_alias_fence(self) -> bool:
+        """Apply pending lazy `MTLSharedEvent` alias fence if this layer is placement-sparse."""
+        if self._sparse_slot is None:
+            return False
+        fenced = self._sparse_slot.apply_alias_fence_if_needed()
+        if fenced:
+            self.k_buf = self._sparse_slot.k_buf
+            self.v_buf = self._sparse_slot.v_buf
+        return fenced
+
+    def alias_prefix_from_slot(
+        self,
+        src_slot: int,
+        dst_slot: int,
+        n_tokens: int,
+        *,
+        deferred_fence: bool = False,
+    ) -> int:
+        """Zero-copy alias `src_slot`'s first `n_tokens` physical pages onto `dst_slot`."""
+        if self._sparse_slot is None:
+            raise RuntimeError("alias_prefix_from_slot requires a placement-sparse RollingKVCache")
+        n_aliased = self._sparse_slot.alias_prefix_from_slot(
+            src_slot, dst_slot, n_tokens, deferred_fence=deferred_fence
+        )
+        self.k_buf = self._sparse_slot.k_buf
+        self.v_buf = self._sparse_slot.v_buf
+        return n_aliased
+
+    def export_prefix_pages(
+        self, slot_id: int, start_tok: int, end_tok: int
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Retain and return `(k_phys_pages, v_phys_pages)` for page-aligned `[start_tok, end_tok)`."""
+        if self._sparse_slot is None:
+            raise RuntimeError("export_prefix_pages requires a placement-sparse RollingKVCache")
+        return self._sparse_slot.export_prefix_pages(slot_id, start_tok, end_tok)
+
+    def attach_aliased_prefix_pages(
+        self,
+        slot_id: int,
+        start_tok: int,
+        k_phys_pages: Sequence[int],
+        v_phys_pages: Sequence[int],
+        *,
+        deferred_fence: bool = False,
+    ) -> int:
+        """Zero-copy map retained physical pages into `slot_id` starting at page-aligned `start_tok`."""
+        if self._sparse_slot is None:
+            raise RuntimeError("attach_aliased_prefix_pages requires a placement-sparse RollingKVCache")
+        n_tok = self._sparse_slot.map_aliased_pages(
+            slot_id, start_tok, k_phys_pages, v_phys_pages, deferred_fence=deferred_fence
+        )
+        self.k_buf = self._sparse_slot.k_buf
+        self.v_buf = self._sparse_slot.v_buf
+        return n_tok
+
+    def close(self) -> None:
+        slot = self._sparse_slot
+        self._sparse_slot = None
+        # Clear wrapped MLX array references so C++ SparseKvContext refcount drops to 0 immediately.
+        self.k_buf = None  # type: ignore[assignment]
+        self.v_buf = None  # type: ignore[assignment]
+        self._shared_k = None
+        self._shared_v = None
+        self._shared_len = 0
+        if slot is not None:
+            slot.close()
 
     def attach_shared_prefix(self, k_1_h_l_d: mx.array, v_1_h_l_d: mx.array) -> int:
         """Attach `[1, n_kv, L_sys, hd]` BF16 shared prefix zero-copy across all `b_slots`."""
@@ -557,8 +671,22 @@ class RollingKVCache:
         self._shared_v = None
         self._shared_len = 0
 
-    def reset_slots(self, slot_ids: mx.array | Sequence[int]) -> None:
-        """Zero KV buffers for the given `slot_ids`."""
+    def reset_slots(
+        self,
+        slot_ids: mx.array | Sequence[int],
+        *,
+        deferred_fence: bool = False,
+    ) -> None:
+        """Reset KV buffers for `slot_ids` (unmapping physical pages when placement-sparse)."""
+        if self._sparse_slot is not None:
+            sids = (
+                [int(x) for x in slot_ids.tolist()]
+                if isinstance(slot_ids, mx.array)
+                else [int(x) for x in slot_ids]
+            )
+            if sids:
+                self._sparse_slot.reset_slots(sids, deferred_fence=deferred_fence)
+            return
         idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
         n = int(idx.size)
         if n == 0:
@@ -573,6 +701,8 @@ class RollingKVCache:
         k_1_h_s_d: mx.array,
         v_1_h_s_d: mx.array,
         start_pos: int = 0,
+        *,
+        already_mapped: bool = False,
     ) -> None:
         """Scatter single-slot prefill `(1, n_kv, s, hd)` into `(B_slots, Cap, n_kv, hd)` in-place."""
         sid = int(slot_id)
@@ -586,6 +716,18 @@ class RollingKVCache:
             )
         if s_len == 0:
             return
+        if self._sparse_slot is not None:
+            self._sparse_slot.scatter_prefill(
+                [sid],
+                k_1_h_s_d.astype(mx.bfloat16),
+                v_1_h_s_d.astype(mx.bfloat16),
+                start_pos=s0,
+                slot_ids_arr=mx.array([sid], dtype=mx.int32),
+                already_mapped=already_mapped,
+            )
+            self.k_buf = self._sparse_slot.k_buf
+            self.v_buf = self._sparse_slot.v_buf
+            return
         self.k_buf[sid, s0:end_pos] = k_1_h_s_d[0].transpose(1, 0, 2).astype(mx.bfloat16)
         self.v_buf[sid, s0:end_pos] = v_1_h_s_d[0].transpose(1, 0, 2).astype(mx.bfloat16)
 
@@ -595,6 +737,10 @@ class RollingKVCache:
         k_b_h_s_d: mx.array,
         v_b_h_s_d: mx.array,
         start_pos: int = 0,
+        *,
+        slot_ids_host: Sequence[int] | None = None,
+        already_mapped: bool = False,
+        valid_lens_arr: mx.array | None = None,
     ) -> None:
         """Scatter batched prefill `(b_act, n_kv, s, hd)` starting at `start_pos` across `slot_ids`."""
         s0 = int(start_pos) - self._shared_len
@@ -608,6 +754,29 @@ class RollingKVCache:
         if s_len == 0:
             return
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
+        if self._sparse_slot is not None:
+            if slot_ids_host is not None:
+                sids_host = [int(x) for x in slot_ids_host]
+            elif isinstance(slot_ids, mx.array):
+                sids_host = (
+                    list(range(int(k_b_h_s_d.shape[0])))
+                    if already_mapped
+                    else [int(x) for x in slot_ids.tolist()]
+                )
+            else:
+                sids_host = [int(x) for x in slot_ids]
+            self._sparse_slot.scatter_prefill(
+                sids_host,
+                k_b_h_s_d.astype(mx.bfloat16),
+                v_b_h_s_d.astype(mx.bfloat16),
+                start_pos=s0,
+                slot_ids_arr=slot_idx,
+                already_mapped=already_mapped,
+                valid_lens_arr=valid_lens_arr,
+            )
+            self.k_buf = self._sparse_slot.k_buf
+            self.v_buf = self._sparse_slot.v_buf
+            return
         pos_idx = s0 + mx.arange(s_len, dtype=mx.int32)
         self.k_buf[slot_idx[:, None], pos_idx[None, :]] = k_b_h_s_d.transpose(0, 2, 1, 3).astype(mx.bfloat16)
         self.v_buf[slot_idx[:, None], pos_idx[None, :]] = v_b_h_s_d.transpose(0, 2, 1, 3).astype(mx.bfloat16)
@@ -618,6 +787,10 @@ class RollingKVCache:
         positions: mx.array | Sequence[int],
         k_b_h_1_d: mx.array,
         v_b_h_1_d: mx.array,
+        *,
+        slot_ids_host: Sequence[int] | None = None,
+        positions_host: Sequence[int] | None = None,
+        already_mapped: bool = False,
     ) -> None:
         """In-place scatter of `(b_act, n_kv, 1, hd)` (or `s>=1`) at per-slot `positions`."""
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
@@ -625,6 +798,41 @@ class RollingKVCache:
         if self._shared_len > 0:
             pos_idx = pos_idx - self._shared_len
         s_len = int(k_b_h_1_d.shape[2])
+        if self._sparse_slot is not None:
+            if s_len == 0:
+                return
+            if slot_ids_host is not None:
+                sids_host = [int(x) for x in slot_ids_host]
+            elif isinstance(slot_ids, mx.array):
+                sids_host = (
+                    list(range(int(k_b_h_1_d.shape[0])))
+                    if already_mapped
+                    else [int(x) for x in slot_ids.tolist()]
+                )
+            else:
+                sids_host = [int(x) for x in slot_ids]
+            if positions_host is not None:
+                pos_host = [int(p) - self._shared_len for p in positions_host]
+            elif isinstance(positions, mx.array):
+                pos_host = (
+                    [0] * len(sids_host)
+                    if already_mapped
+                    else [int(p) for p in pos_idx.tolist()]
+                )
+            else:
+                pos_host = [int(p) - self._shared_len for p in positions]
+            self._sparse_slot.scatter_decode(
+                sids_host,
+                pos_host,
+                k_b_h_1_d.astype(mx.bfloat16),
+                v_b_h_1_d.astype(mx.bfloat16),
+                slot_ids_arr=slot_idx,
+                pos_ids_arr=pos_idx,
+                already_mapped=already_mapped,
+            )
+            self.k_buf = self._sparse_slot.k_buf
+            self.v_buf = self._sparse_slot.v_buf
+            return
         if s_len == 1:
             self.k_buf[slot_idx, pos_idx] = k_b_h_1_d[:, :, 0, :].astype(mx.bfloat16)
             self.v_buf[slot_idx, pos_idx] = v_b_h_1_d[:, :, 0, :].astype(mx.bfloat16)
@@ -669,6 +877,8 @@ class RollingKVCache:
         use_apple10_force_fused: bool = False,
     ) -> mx.array:
         """Single-doc SDPA `(1, n_q, s, hd)` against `(1, n_kv, cur_len, hd)`."""
+        if self._sparse_slot is not None and self._sparse_slot._needs_alias_fence:
+            self.apply_alias_fence()
         sid = int(slot_id)
         clen = int(cur_len)
         eff_mask: str | None = None if int(q_1_h_s_d.shape[2]) == 1 else "causal"
@@ -716,6 +926,8 @@ class RollingKVCache:
         use_apple10_force_fused: bool = False,
     ) -> mx.array:
         """Batched causal prefill SDPA `(b_act, n_q, s, hd)` against `(b_act, n_kv, cur_len, hd)`."""
+        if self._sparse_slot is not None and self._sparse_slot._needs_alias_fence:
+            self.apply_alias_fence()
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
         clen = int(cur_len)
         eff_mask: str | None = None if int(q_b_h_s_d.shape[2]) == 1 else "causal"
@@ -780,6 +992,8 @@ class RollingKVCache:
         max_valid: int | None = None,
     ) -> mx.array:
         """Gather active KV slices up to `max_valid` and attend with a valid/causal mask matching `q_b_h_1_d.dtype`."""
+        if self._sparse_slot is not None and self._sparse_slot._needs_alias_fence:
+            self.apply_alias_fence()
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
         if max_valid is not None:
             eff_max = int(max_valid)
@@ -871,6 +1085,8 @@ class RollingKVCache:
         kv_step: int | None = None,
     ) -> GrowingKVCache:
         """Extract one slot's active BF16 KV state into a detached `B=1` `GrowingKVCache`."""
+        if self._sparse_slot is not None and self._sparse_slot._needs_alias_fence:
+            self.apply_alias_fence()
         sid = int(slot_id)
         if not (0 <= sid < self.b_slots):
             raise ValueError(f"slot_id={sid} out of bounds for b_slots={self.b_slots}")
@@ -954,6 +1170,10 @@ def _full_attn_step(
     prefill_start: int = 0,
     prefill_cur_len: int = 0,
     max_valid: int | None = None,
+    slot_ids_host: Sequence[int] | None = None,
+    positions_host: Sequence[int] | None = None,
+    sparse_already_mapped: bool = False,
+    prefill_valid_lens: mx.array | None = None,
 ) -> mx.array:
     """Shared `FullAttentionLayer` forward reusing existing `model` weights with zero duplication."""
     sa = layer.self_attn
@@ -973,8 +1193,14 @@ def _full_attn_step(
 
     if is_prefill:
         if b_act == 1:
-            sid = int(slot_ids[0]) if not isinstance(slot_ids, mx.array) else int(slot_ids.item())
-            kv_cache.scatter_prefill(sid, k, v, start_pos=prefill_start)
+            sid = (
+                int(slot_ids_host[0])
+                if slot_ids_host is not None
+                else (int(slot_ids[0]) if not isinstance(slot_ids, mx.array) else int(slot_ids.item()))
+            )
+            kv_cache.scatter_prefill(
+                sid, k, v, start_pos=prefill_start, already_mapped=sparse_already_mapped
+            )
             attn_out = kv_cache.attend_slot_single(
                 sid,
                 q,
@@ -983,7 +1209,15 @@ def _full_attn_step(
                 use_apple10_force_fused=sa._use_apple10_force_fused,
             )
         else:
-            kv_cache.scatter_prefill_batch(slot_ids, k, v, start_pos=prefill_start)
+            kv_cache.scatter_prefill_batch(
+                slot_ids,
+                k,
+                v,
+                start_pos=prefill_start,
+                slot_ids_host=slot_ids_host,
+                already_mapped=sparse_already_mapped,
+                valid_lens_arr=prefill_valid_lens,
+            )
             attn_out = kv_cache.attend_prefill_batch(
                 slot_ids,
                 q,
@@ -993,7 +1227,15 @@ def _full_attn_step(
             )
     else:
         assert positions is not None and valid_lens is not None
-        kv_cache.scatter_decode_step(slot_ids, positions, k, v)
+        kv_cache.scatter_decode_step(
+            slot_ids,
+            positions,
+            k,
+            v,
+            slot_ids_host=slot_ids_host,
+            positions_host=positions_host,
+            already_mapped=sparse_already_mapped,
+        )
         if b_act == 1 and s_len == 1:
             sid = int(slot_ids[0]) if not isinstance(slot_ids, mx.array) else int(slot_ids.item())
             vlen_0 = (
@@ -1044,6 +1286,52 @@ def _full_attn_step(
     return res
 
 
+def _estimate_qwen3_model_and_runtime_bytes(
+    model: Any, *, b_slots: int, gdn_state_mode: str
+) -> int:
+    """Estimate resident Qwen3 model weights + GDN slot state + runtime headroom without syncing."""
+    seen: set[int] = set()
+    seen_c: set[int] = set()
+    weight_bytes = 0
+    params_fn = getattr(model, "parameters", None)
+    if callable(params_fn):
+        stack: list[Any] = [params_fn()]
+        while stack:
+            obj = stack.pop()
+            if obj is None:
+                continue
+            if isinstance(obj, mx.array):
+                oid = id(obj)
+                if oid not in seen:
+                    seen.add(oid)
+                    weight_bytes += int(obj.nbytes)
+            elif isinstance(obj, dict):
+                cid = id(obj)
+                if cid not in seen_c:
+                    seen_c.add(cid)
+                    stack.extend(obj.values())
+            elif isinstance(obj, (list, tuple)):
+                cid = id(obj)
+                if cid not in seen_c:
+                    seen_c.add(cid)
+                    stack.extend(obj)
+    gdn_bytes = 0
+    for li, layer in enumerate(getattr(model, "layers", ()) or ()):
+        if getattr(layer, "is_linear", False):
+            la = getattr(layer, "linear_attn", None)
+            if la is not None:
+                conv_d = max(0, int(getattr(la, "conv_k", 4)) - 1)
+                conv_dim = int(getattr(la, "conv_dim", 0))
+                nv = int(getattr(la, "num_v_heads", 0))
+                hv = int(getattr(la, "head_v_dim", 0))
+                hk = int(getattr(la, "head_k_dim", 0))
+                lmode = gdn_layer_state_mode(gdn_state_mode, li)
+                rec_bpe = 1 if lmode in GDN_BLK32_STATE_MODES else 4
+                gdn_bytes += int(b_slots) * (conv_d * conv_dim * 2 + nv * hv * hk * rec_bpe)
+    runtime_headroom = (512 << 20) if weight_bytes >= (256 << 20) else (64 << 20)
+    return weight_bytes + gdn_bytes + runtime_headroom
+
+
 class RollingHybridCache:
     """Hybrid persistent slot cache (`3/4` `RollingDeltaSlotCache` + `1/4` `RollingKVCache`) for `FastQwen3Model`."""
 
@@ -1055,7 +1343,11 @@ class RollingHybridCache:
         cap: int,
         gdn_state_mode: str = "auto",
         shared_prefix_cache: Sequence[DeltaSlotCache | GrowingKVCache] | None = None,
+        use_placement_sparse: bool | Literal["auto"] = False,
+        sparse_kv_budget_bytes: int | None = None,
+        sparse_pool: SparseKvPagePool | None = None,
     ) -> None:
+        eff_sparse = validate_use_placement_sparse(use_placement_sparse)
         self.model = model
         self.b_slots = int(b_slots)
         self.cap = int(cap)
@@ -1072,47 +1364,94 @@ class RollingHybridCache:
                     break
         local_kv_cap = max(1, self.cap - shared_pfx_len) if shared_pfx_len > 0 else self.cap
         self.shared_prefix_len: int = shared_pfx_len
+
+        self.sparse_pool: SparseKvPagePool | None = None
+        self._owns_sparse_pool: bool = False
+        self._sparse_requested: bool | Literal["auto"] = eff_sparse
         self.layer_caches: list[RollingDeltaSlotCache | RollingKVCache] = []
-        for layer_idx, layer in enumerate(model.layers):
-            if layer.is_linear:
-                la = layer.linear_attn
-                self.layer_caches.append(
-                    RollingDeltaSlotCache(
-                        self.b_slots,
-                        la.conv_k,
-                        la.conv_dim,
-                        la.num_v_heads,
-                        la.head_v_dim,
-                        la.head_k_dim,
-                        gdn_state_mode=gdn_layer_state_mode(self.gdn_state_mode, layer_idx),
-                        layer_idx=layer_idx,
-                    )
+
+        if sparse_pool is not None:
+            self.sparse_pool = sparse_pool
+        elif eff_sparse is True or eff_sparse == "auto":
+            caps = probe_sparse_kv_capabilities()
+            if caps.available:
+                full_layers = [ly for ly in model.layers if not ly.is_linear]
+                if full_layers:
+                    sa0 = full_layers[0].self_attn
+                    if sparse_kv_budget_bytes is not None:
+                        eff_budget = int(sparse_kv_budget_bytes)
+                    else:
+                        model_rt_bytes = _estimate_qwen3_model_and_runtime_bytes(
+                            model,
+                            b_slots=self.b_slots,
+                            gdn_state_mode=self.gdn_state_mode,
+                        )
+                        eff_budget = recommended_sparse_kv_budget_bytes(
+                            n_full_layers=len(full_layers),
+                            b_slots=self.b_slots,
+                            cap=local_kv_cap,
+                            n_kv=int(sa0.num_kv_heads),
+                            head_dim=int(sa0.head_dim),
+                            model_and_runtime_bytes=model_rt_bytes,
+                        )
+                    self.sparse_pool = SparseKvPagePool(budget_bytes=eff_budget)
+                    self._owns_sparse_pool = True
+            elif eff_sparse is True:
+                raise RuntimeError(
+                    f"use_placement_sparse=True requested on RollingHybridCache, "
+                    f"but Metal 4 Placement Sparse is unavailable: {caps.reason}"
                 )
-            else:
-                sa = layer.self_attn
-                rk = RollingKVCache(self.b_slots, local_kv_cap, sa.num_kv_heads, sa.head_dim)
-                if shared_prefix_cache is not None and shared_pfx_len > 0:
-                    src = shared_prefix_cache[layer_idx]
-                    if isinstance(src, GrowingKVCache) and src.offset == shared_pfx_len:
-                        if src._qcache is not None:
-                            k_dq, v_dq = src._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
-                            if bool(getattr(src, "use_quarot", False) or getattr(src._qcache, "use_quarot", False)):
-                                bank = get_hadamard_bank(int(k_dq.shape[-1]))
-                                k_dq = bank.transform(k_dq, inverse=True)
-                                v_dq = bank.transform(v_dq, inverse=True)
-                            rk.attach_shared_prefix(k_dq, v_dq)
-                        elif src._shared_prefix_bf16 is not None:
-                            kp, vp = src._shared_prefix_bf16
-                            if src._offset > 0 and src.keys is not None and src.values is not None:
-                                kp = mx.concatenate([kp, src.keys[:, :, : src._offset, :]], axis=2)
-                                vp = mx.concatenate([vp, src.values[:, :, : src._offset, :]], axis=2)
-                            rk.attach_shared_prefix(kp, vp)
-                        elif src.keys is not None and src.values is not None:
-                            rk.attach_shared_prefix(
-                                src.keys[:, :, :shared_pfx_len, :],
-                                src.values[:, :, :shared_pfx_len, :],
-                            )
-                self.layer_caches.append(rk)
+
+        try:
+            for layer_idx, layer in enumerate(model.layers):
+                if layer.is_linear:
+                    la = layer.linear_attn
+                    self.layer_caches.append(
+                        RollingDeltaSlotCache(
+                            self.b_slots,
+                            la.conv_k,
+                            la.conv_dim,
+                            la.num_v_heads,
+                            la.head_v_dim,
+                            la.head_k_dim,
+                            gdn_state_mode=gdn_layer_state_mode(self.gdn_state_mode, layer_idx),
+                            layer_idx=layer_idx,
+                        )
+                    )
+                else:
+                    sa = layer.self_attn
+                    rk = RollingKVCache(
+                        self.b_slots,
+                        local_kv_cap,
+                        sa.num_kv_heads,
+                        sa.head_dim,
+                        sparse_pool=self.sparse_pool,
+                    )
+                    if shared_prefix_cache is not None and shared_pfx_len > 0:
+                        src = shared_prefix_cache[layer_idx]
+                        if isinstance(src, GrowingKVCache) and src.offset == shared_pfx_len:
+                            if src._qcache is not None:
+                                k_dq, v_dq = src._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+                                if bool(getattr(src, "use_quarot", False) or getattr(src._qcache, "use_quarot", False)):
+                                    bank = get_hadamard_bank(int(k_dq.shape[-1]))
+                                    k_dq = bank.transform(k_dq, inverse=True)
+                                    v_dq = bank.transform(v_dq, inverse=True)
+                                rk.attach_shared_prefix(k_dq, v_dq)
+                            elif src._shared_prefix_bf16 is not None:
+                                kp, vp = src._shared_prefix_bf16
+                                if src._offset > 0 and src.keys is not None and src.values is not None:
+                                    kp = mx.concatenate([kp, src.keys[:, :, : src._offset, :]], axis=2)
+                                    vp = mx.concatenate([vp, src.values[:, :, : src._offset, :]], axis=2)
+                                rk.attach_shared_prefix(kp, vp)
+                            elif src.keys is not None and src.values is not None:
+                                rk.attach_shared_prefix(
+                                    src.keys[:, :, :shared_pfx_len, :],
+                                    src.values[:, :, :shared_pfx_len, :],
+                                )
+                    self.layer_caches.append(rk)
+        except BaseException:
+            self.close()
+            raise
 
         self.slot_pos: list[int] = [0] * self.b_slots
         self.slot_valid_len: list[int] = [0] * self.b_slots
@@ -1130,22 +1469,259 @@ class RollingHybridCache:
                     arrs.append(entry.rec_state)
                 if entry.replay_ring is not None and entry.replay_ring.has_pending:
                     arrs.extend(entry.replay_ring.arrays())
-            else:
+            elif entry.k_buf is not None and entry.v_buf is not None:
                 arrs.extend((entry.k_buf, entry.v_buf))
         return arrs
+
+    @property
+    def is_placement_sparse(self) -> bool:
+        return self.sparse_pool is not None
+
+    def ensure_sparse_pages_for_step(
+        self,
+        slot_ids_host: Sequence[int],
+        start_positions_host: Sequence[int],
+        s_len: int | Sequence[int],
+    ) -> int:
+        """Batch-map missing sparse KV pages (and GPU-CoW any shared pages) across all full-attn layers."""
+        if self.sparse_pool is None or not slot_ids_host:
+            return 0
+        if isinstance(s_len, int) and s_len <= 0:
+            return 0
+        total_new = 0
+        try:
+            for entry in self.layer_caches:
+                if isinstance(entry, RollingKVCache) and entry._sparse_slot is not None:
+                    loc_pos = [int(p) - entry.shared_prefix_len for p in start_positions_host]
+                    total_new += entry._sparse_slot.ensure_mapped_batch_for_write(
+                        slot_ids_host, loc_pos, s_len, deferred_fence=True
+                    )
+                    # Sync k_buf/v_buf in case GPU CoW replaced them with alias-fenced arrays.
+                    entry.k_buf = entry._sparse_slot.k_buf
+                    entry.v_buf = entry._sparse_slot.v_buf
+        finally:
+            if total_new > 0 or self.sparse_pool.has_uncommitted_fence:
+                self.sparse_pool.commit_map_fence()
+        return total_new
+
+    def export_sparse_prefix_chunk(
+        self, slot_id: int, start_tok: int, end_tok: int
+    ) -> SparsePrefixPagesChunk:
+        """Retain and export a zero-copy `SparsePrefixPagesChunk` across all full-attention layers."""
+        if self.sparse_pool is None:
+            raise RuntimeError("export_sparse_prefix_chunk requires placement-sparse RollingHybridCache")
+        layer_pages: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+        try:
+            for li, entry in enumerate(self.layer_caches):
+                if isinstance(entry, RollingKVCache) and entry._sparse_slot is not None:
+                    s0 = int(start_tok) - entry.shared_prefix_len
+                    s1 = int(end_tok) - entry.shared_prefix_len
+                    layer_pages[li] = entry.export_prefix_pages(slot_id, s0, s1)
+        except Exception:
+            for kp, vp in layer_pages.values():
+                self.sparse_pool.release_pages(kp)
+                self.sparse_pool.release_pages(vp)
+            raise
+        return SparsePrefixPagesChunk(
+            self.sparse_pool,
+            n_tokens=int(end_tok) - int(start_tok),
+            layer_pages=layer_pages,
+        )
+
+    def alias_sparse_prefix_chunks(
+        self,
+        slot_id: int,
+        chunks: Sequence[SparsePrefixPagesChunk],
+        *,
+        start_tok: int = 0,
+    ) -> int:
+        """Zero-copy alias a sequence of `SparsePrefixPagesChunk`s into `slot_id` with 1 map fence + alias fences."""
+        if self.sparse_pool is None:
+            raise RuntimeError("alias_sparse_prefix_chunks requires placement-sparse RollingHybridCache")
+        if not chunks:
+            return 0
+        sid = int(slot_id)
+        if not (0 <= sid < self.b_slots):
+            raise ValueError(f"slot_id={sid} out of bounds for b_slots={self.b_slots}")
+        cur_tok = int(start_tok)
+        if cur_tok < self.shared_prefix_len:
+            raise ValueError(
+                f"start_tok={cur_tok} precedes shared_prefix_len={self.shared_prefix_len}"
+            )
+        expected_layers = {
+            li
+            for li, entry in enumerate(self.layer_caches)
+            if isinstance(entry, RollingKVCache) and entry._sparse_slot is not None
+        }
+        total_tok = 0
+        for ch in chunks:
+            if not isinstance(ch, SparsePrefixPagesChunk):
+                raise TypeError(f"Expected SparsePrefixPagesChunk, got {type(ch).__name__}")
+            if ch.released:
+                raise RuntimeError("Cannot alias from an already-released SparsePrefixPagesChunk")
+            if ch.pool is not self.sparse_pool:
+                raise RuntimeError(
+                    "Refusing cross-pool SparsePrefixPagesChunk aliasing: chunk belongs to a different SparseKvPagePool"
+                )
+            if set(ch.layer_pages.keys()) != expected_layers:
+                raise RuntimeError(
+                    f"SparsePrefixPagesChunk layer mismatch: chunk has {sorted(ch.layer_pages.keys())}, "
+                    f"cache requires {sorted(expected_layers)}"
+                )
+            total_tok += int(ch.n_tokens)
+        if cur_tok + total_tok > self.cap:
+            raise ValueError(
+                f"Aliased prefix range [{cur_tok}, {cur_tok + total_tok}) exceeds cap={self.cap}"
+            )
+
+        need_unmap_fence = any(
+            isinstance(entry, RollingKVCache)
+            and entry._sparse_slot is not None
+            and sum(entry._sparse_slot.slot_mapped_pages(sid)) > 0
+            for entry in self.layer_caches
+        )
+        if need_unmap_fence:
+            self.sparse_pool.begin_unmap_fence()
+        touched_layers: list[RollingKVCache] = []
+        try:
+            for ch in chunks:
+                for li in sorted(expected_layers):
+                    kp, vp = ch.layer_pages[li]
+                    entry = self.layer_caches[li]
+                    assert isinstance(entry, RollingKVCache) and entry._sparse_slot is not None
+                    entry.attach_aliased_prefix_pages(
+                        sid, cur_tok - entry.shared_prefix_len, kp, vp, deferred_fence=True
+                    )
+                    if entry not in touched_layers:
+                        touched_layers.append(entry)
+                cur_tok += int(ch.n_tokens)
+        finally:
+            if touched_layers or need_unmap_fence:
+                self.sparse_pool.commit_map_fence()
+            for entry in touched_layers:
+                entry.apply_alias_fence()
+        self.slot_pos[sid] = cur_tok
+        self.slot_valid_len[sid] = cur_tok
+        return cur_tok - int(start_tok)
+
+    def alias_prefix_from_slot(self, src_slot: int, dst_slot: int, n_tokens: int) -> int:
+        """Zero-copy alias `src_slot`'s first `n_tokens` KV pages onto `dst_slot` across all full-attn layers."""
+        if self.sparse_pool is None:
+            raise RuntimeError("alias_prefix_from_slot requires placement-sparse RollingHybridCache")
+        if n_tokens <= 0:
+            return 0
+        s_dst = int(dst_slot)
+        if not (0 <= s_dst < self.b_slots):
+            raise ValueError(f"dst_slot={s_dst} out of bounds for b_slots={self.b_slots}")
+        need_unmap_fence = any(
+            isinstance(entry, RollingKVCache)
+            and entry._sparse_slot is not None
+            and sum(entry._sparse_slot.slot_mapped_pages(s_dst)) > 0
+            for entry in self.layer_caches
+        )
+        if need_unmap_fence:
+            self.sparse_pool.begin_unmap_fence()
+        touched: list[RollingKVCache] = []
+        aliased = 0
+        try:
+            for entry in self.layer_caches:
+                if isinstance(entry, RollingKVCache) and entry._sparse_slot is not None:
+                    loc_n = int(n_tokens) - entry.shared_prefix_len
+                    if loc_n > 0:
+                        aliased = entry.alias_prefix_from_slot(
+                            src_slot, s_dst, loc_n, deferred_fence=True
+                        )
+                        touched.append(entry)
+        finally:
+            if touched or need_unmap_fence:
+                self.sparse_pool.commit_map_fence()
+            for entry in touched:
+                entry.apply_alias_fence()
+        total_aliased = aliased + self.shared_prefix_len if aliased > 0 else 0
+        if total_aliased > 0:
+            self.slot_pos[s_dst] = total_aliased
+            self.slot_valid_len[s_dst] = total_aliased
+        return total_aliased
+
+    def sparse_kv_stats(self) -> dict[str, Any]:
+        """Return placement-sparse vs contiguous KV footprint and pool telemetry."""
+        kv_layers = [e for e in self.layer_caches if isinstance(e, RollingKVCache)]
+        phys_bytes = sum(e.local_kv_nbytes() for e in kv_layers)
+        virt_bytes = sum(e.virtual_kv_nbytes() for e in kv_layers)
+        red_pct = (1.0 - phys_bytes / virt_bytes) * 100.0 if virt_bytes > 0 else 0.0
+        out: dict[str, Any] = {
+            "enabled": self.sparse_pool is not None,
+            "full_attn_layers": len(kv_layers),
+            "physical_mapped_bytes": phys_bytes,
+            "virtual_reserved_bytes": virt_bytes,
+            "ram_reduction_pct": round(red_pct, 2),
+        }
+        if self.sparse_pool is not None and not self.sparse_pool.closed:
+            out["pool"] = self.sparse_pool.stats()
+        return out
+
+    def close(self) -> None:
+        """Release all placement-sparse virtual buffers and owned physical heap."""
+        pool = self.sparse_pool
+        same_thread = (
+            pool is None
+            or pool.gpu_thread_id is None
+            or threading.get_ident() == pool.gpu_thread_id
+        )
+        if self._owns_sparse_pool and pool is not None and not same_thread:
+            # Close the owned pool first so off-thread slot closes do not touch MLX's
+            # CommandEncoder or drop slabs prematurely; ctx->slabs remains retained
+            # until the last wrapped mx.array held by an in-flight CB runs skv_release_ctx.
+            pool.close()
+        for entry in self.layer_caches:
+            if isinstance(entry, RollingKVCache):
+                entry.close()
+        if self._owns_sparse_pool and pool is not None:
+            pool.close()
+
+    def __enter__(self) -> RollingHybridCache:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def reset_slots(self, slot_ids: Sequence[int]) -> None:
         """Reset linear + KV + metadata state for `slot_ids`."""
         if not slot_ids:
             return
-        idx = mx.array(slot_ids, dtype=mx.int32)
-        for entry in self.layer_caches:
-            entry.reset_slots(idx)
-        for s in slot_ids:
-            si = int(s)
+        sids = [int(s) for s in slot_ids]
+        idx = mx.array(sids, dtype=mx.int32)
+        if self.sparse_pool is not None:
+            kv_has_mapped = any(
+                isinstance(entry, RollingKVCache)
+                and entry._sparse_slot is not None
+                and any(sum(entry._sparse_slot.slot_mapped_pages(s)) > 0 for s in sids)
+                for entry in self.layer_caches
+            )
+            if kv_has_mapped:
+                self.sparse_pool.begin_unmap_fence()
+            try:
+                for entry in self.layer_caches:
+                    if isinstance(entry, RollingKVCache):
+                        entry.reset_slots(sids, deferred_fence=True)
+                    else:
+                        entry.reset_slots(idx)
+            finally:
+                if kv_has_mapped or self.sparse_pool.has_uncommitted_fence:
+                    self.sparse_pool.commit_map_fence()
+        else:
+            for entry in self.layer_caches:
+                entry.reset_slots(idx)
+        for si in sids:
             self.slot_pos[si] = 0
             self.slot_valid_len[si] = 0
-        self.cur_h[idx] = mx.zeros((len(slot_ids), int(self.cur_h.shape[1])), dtype=self.cur_h.dtype)
+        self.cur_h[idx] = mx.zeros((len(sids), int(self.cur_h.shape[1])), dtype=self.cur_h.dtype)
 
     def restore_slot_from_hybrid_cache(
         self,
@@ -1229,6 +1805,8 @@ class RollingHybridCache:
         slot_idx = mx.array([sid], dtype=mx.int32)
         for c0 in range(int(start_pos), total_len, max(1, int(prefill_chunk_size))):
             c1 = min(total_len, c0 + max(1, int(prefill_chunk_size)))
+            if self.sparse_pool is not None:
+                self.ensure_sparse_pages_for_step([sid], [c0], c1 - c0)
             chunk_ids = [int(t) for t in prompt_ids[c0:c1]]
             h = self.model.embed_tokens(mx.array([chunk_ids], dtype=mx.int32))
             for layer, entry in zip(self.model.layers, self.layer_caches):
@@ -1252,6 +1830,8 @@ class RollingHybridCache:
                         is_prefill=True,
                         prefill_start=c0,
                         prefill_cur_len=c1,
+                        slot_ids_host=[sid],
+                        sparse_already_mapped=(self.sparse_pool is not None),
                     )
                 h = h + layer.mlp(layer.post_attention_layernorm(h))
 
@@ -1333,6 +1913,12 @@ class RollingHybridCache:
                 v_lens = None
 
             slot_idx = mx.array(act_slots, dtype=mx.int32)
+            if self.sparse_pool is not None:
+                self.ensure_sparse_pages_for_step(
+                    act_slots,
+                    [c0] * len(act_slots),
+                    rem_lens if chunk_has_pad else s_c,
+                )
             h = self.model.embed_tokens(mx.array(padded_chunk, dtype=mx.int32))
             for layer, entry in zip(self.model.layers, self.layer_caches):
                 if layer.is_linear:
@@ -1360,6 +1946,9 @@ class RollingHybridCache:
                         is_prefill=True,
                         prefill_start=c0,
                         prefill_cur_len=c1,
+                        slot_ids_host=act_slots,
+                        sparse_already_mapped=(self.sparse_pool is not None),
+                        prefill_valid_lens=v_lens,
                     )
                 h = h + layer.mlp(layer.post_attention_layernorm(h))
 
@@ -1484,6 +2073,16 @@ def forward_hidden_rolling(
         if not isinstance(slot_ids, mx.array)
         else [int(x) for x in slot_idx.tolist()]
     )
+    pos_host: list[int] | None = None
+    sparse_mapped = False
+    if getattr(cache, "sparse_pool", None) is not None:
+        pos_host = (
+            [int(p) for p in positions]
+            if not isinstance(positions, mx.array)
+            else [int(p) for p in pos_arr.tolist()]
+        )
+        cache.ensure_sparse_pages_for_step(active_list, pos_host, s_len)
+        sparse_mapped = True
 
     for layer, entry in zip(model.layers, cache.layer_caches):
         if layer.is_linear:
@@ -1604,6 +2203,9 @@ def forward_hidden_rolling(
                 valid_lens=valid_arr,
                 is_prefill=False,
                 max_valid=eff_max_valid,
+                slot_ids_host=active_list,
+                positions_host=pos_host,
+                sparse_already_mapped=sparse_mapped,
             )
         h = h + layer.mlp(layer.post_attention_layernorm(h))
 
@@ -2084,16 +2686,7 @@ def continue_qwen3_b1_from_rolling(
                                     and spec_matcher is not None
                                 ):
                                     if use_zc_spec:
-                                        if int(spec_matcher.try_consume_tokens([t_out])) != 1:
-                                            raise RuntimeError(
-                                                f"Speculative grammar matcher failed to consume verified token {t_out}"
-                                            )
                                         spec_consumed += 1
-                                    else:
-                                        if spec_matcher.consume_token(t_out) is False:
-                                            raise RuntimeError(
-                                                f"Speculative grammar matcher failed to consume verified token {t_out}"
-                                            )
                                 return t_out
 
                             with _preserve_whitespace_guard(matcher, enabled=use_zc_spec):
@@ -2375,8 +2968,11 @@ def run_qwen3_decode_rolling(
     suffix_drafter: Any | None = None,
     b1_mtp_handoff: bool = True,
     ignore_eos: bool = False,
+    use_placement_sparse: bool | Literal["auto"] = False,
+    sparse_kv_budget_bytes: int | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, tail FF drain, and B=1 straggler handoff."""
+    use_placement_sparse = validate_use_placement_sparse(use_placement_sparse)
     n_docs = len(encoded_prompts)
     if n_docs == 0:
         return [], {
@@ -2496,7 +3092,10 @@ def run_qwen3_decode_rolling(
         cap=eff_cap,
         gdn_state_mode=gdn_state_mode,
         shared_prefix_cache=shared_prefix_cache,
+        use_placement_sparse=use_placement_sparse,
+        sparse_kv_budget_bytes=sparse_kv_budget_bytes,
     )
+    sparse_kv_snapshot: dict[str, Any] | None = None
 
     slot_doc: list[int] = [-1] * eff_b_slots
     slot_queue: list[list[int]] = [[] for _ in range(eff_b_slots)]
@@ -2538,6 +3137,8 @@ def run_qwen3_decode_rolling(
         )
         slot_doc[slot_id] = -1
         slot_queue[slot_id].clear()
+        if rolling_cache.is_placement_sparse:
+            rolling_cache.reset_slots([slot_id])
         free_slots.append(slot_id)
 
     def _consume_picked_token(slot_id: int, tid: int, tel: dict[str, float] | None) -> None:
@@ -2667,84 +3268,96 @@ def run_qwen3_decode_rolling(
             _consume_picked_token(s_i, int(tids[r]), tels_adm[r])
         decode_sec += time.perf_counter() - td0
 
-    # Initial wave fill
-    init_k = min(len(free_slots), len(pending))
-    init_docs = pending[:init_k]
-    del pending[:init_k]
-    init_slots = free_slots[:init_k]
-    del free_slots[:init_k]
-    _admit_docs(init_docs, init_slots)
+    # Initial wave fill + rolling decode loop guarded by try/finally so sparse pools never leak.
+    try:
+        init_k = min(len(free_slots), len(pending))
+        init_docs = pending[:init_k]
+        del pending[:init_k]
+        init_slots = free_slots[:init_k]
+        del free_slots[:init_k]
+        _admit_docs(init_docs, init_slots)
 
-    has_async_eval = callable(getattr(mx, "async_eval", None))
-    eff_refill_min = (
-        max(1, eff_b_slots // 4)
-        if refill_min is None
-        else max(1, min(eff_b_slots, int(refill_min)))
-    )
+        has_async_eval = callable(getattr(mx, "async_eval", None))
+        eff_refill_min = (
+            max(1, eff_b_slots // 4)
+            if refill_min is None
+            else max(1, min(eff_b_slots, int(refill_min)))
+        )
 
-    while True:
-        active_slots = [s for s in range(eff_b_slots) if slot_doc[s] >= 0]
-        if pending and free_slots:
-            if (
-                not active_slots
-                or len(free_slots) >= eff_refill_min
-                or len(pending) <= len(free_slots)
-            ):
-                k_refill = min(len(free_slots), len(pending))
-                r_docs = pending[:k_refill]
-                del pending[:k_refill]
-                r_slots = free_slots[:k_refill]
-                del free_slots[:k_refill]
-                _admit_docs(r_docs, r_slots)
-                refills += 1
-                active_slots = [s for s in range(eff_b_slots) if slot_doc[s] >= 0]
+        while True:
+            active_slots = [s for s in range(eff_b_slots) if slot_doc[s] >= 0]
+            if pending and free_slots:
+                if (
+                    not active_slots
+                    or len(free_slots) >= eff_refill_min
+                    or len(pending) <= len(free_slots)
+                ):
+                    k_refill = min(len(free_slots), len(pending))
+                    r_docs = pending[:k_refill]
+                    del pending[:k_refill]
+                    r_slots = free_slots[:k_refill]
+                    del free_slots[:k_refill]
+                    _admit_docs(r_docs, r_slots)
+                    refills += 1
+                    active_slots = [s for s in range(eff_b_slots) if slot_doc[s] >= 0]
 
-        if not active_slots:
-            if not pending:
-                break
-            continue
-
-        # Tail forced-token chunk drain (`tail_ff_max_b=2`): drain queued FF spans in uniform chunks
-        # (leaving 1 final token for sampling) instead of stepping 1 forced token per dense step.
-        if (
-            not pending
-            and eff_tail_ff_max_b > 0
-            and 0 < len(active_slots) <= eff_tail_ff_max_b
-        ):
-            while True:
-                drain_slots = [s for s in active_slots if len(slot_queue[s]) >= 3]
-                if not drain_slots:
+            if not active_slots:
+                if not pending:
                     break
-                td_drain0 = time.perf_counter()
-                k_drain = min(
-                    max_ff_drain_chunk,
-                    *(len(slot_queue[s]) - 1 for s in drain_slots),
-                )
-                drain_toks: list[list[int]] = []
-                drain_pos: list[int] = []
-                drain_valid: list[int] = []
-                drain_max_v = 0
-                for s in drain_slots:
-                    chunk = slot_queue[s][:k_drain]
-                    del slot_queue[s][:k_drain]
-                    pos_s = rolling_cache.slot_pos[s]
-                    vlen_s = rolling_cache.slot_valid_len[s] + k_drain
-                    if vlen_s > eff_cap:
-                        raise ValueError(f"Slot {s} decode length {vlen_s} exceeds Cap={eff_cap}")
-                    drain_toks.append(chunk)
-                    drain_pos.append(pos_s)
-                    drain_valid.append(vlen_s)
-                    rolling_cache.slot_pos[s] = pos_s + k_drain
-                    rolling_cache.slot_valid_len[s] = vlen_s
-                    if vlen_s > drain_max_v:
-                        drain_max_v = vlen_s
-                drain_ctx = (
-                    exact_verify_context(True)
-                    if (float(temperature) <= 0.0 and len(drain_slots) == 1 and not is_moe_model)
-                    else None
-                )
-                if drain_ctx is not None:
-                    with drain_ctx:
+                continue
+
+            # Tail forced-token chunk drain (`tail_ff_max_b=2`): drain queued FF spans in uniform chunks
+            # (leaving 1 final token for sampling) instead of stepping 1 forced token per dense step.
+            if (
+                not pending
+                and eff_tail_ff_max_b > 0
+                and 0 < len(active_slots) <= eff_tail_ff_max_b
+            ):
+                while True:
+                    drain_slots = [s for s in active_slots if len(slot_queue[s]) >= 3]
+                    if not drain_slots:
+                        break
+                    td_drain0 = time.perf_counter()
+                    k_drain = min(
+                        max_ff_drain_chunk,
+                        *(len(slot_queue[s]) - 1 for s in drain_slots),
+                    )
+                    drain_toks: list[list[int]] = []
+                    drain_pos: list[int] = []
+                    drain_valid: list[int] = []
+                    drain_max_v = 0
+                    for s in drain_slots:
+                        chunk = slot_queue[s][:k_drain]
+                        del slot_queue[s][:k_drain]
+                        pos_s = rolling_cache.slot_pos[s]
+                        vlen_s = rolling_cache.slot_valid_len[s] + k_drain
+                        if vlen_s > eff_cap:
+                            raise ValueError(f"Slot {s} decode length {vlen_s} exceeds Cap={eff_cap}")
+                        drain_toks.append(chunk)
+                        drain_pos.append(pos_s)
+                        drain_valid.append(vlen_s)
+                        rolling_cache.slot_pos[s] = pos_s + k_drain
+                        rolling_cache.slot_valid_len[s] = vlen_s
+                        if vlen_s > drain_max_v:
+                            drain_max_v = vlen_s
+                    drain_ctx = (
+                        exact_verify_context(True)
+                        if (float(temperature) <= 0.0 and len(drain_slots) == 1 and not is_moe_model)
+                        else None
+                    )
+                    if drain_ctx is not None:
+                        with drain_ctx:
+                            sh_drain = forward_hidden_rolling(
+                                model,
+                                rolling_cache,
+                                mx.array(drain_toks, dtype=mx.int32),
+                                drain_slots,
+                                drain_pos,
+                                drain_valid,
+                                max_valid=drain_max_v,
+                                exact_order=True,
+                            )
+                    else:
                         sh_drain = forward_hidden_rolling(
                             model,
                             rolling_cache,
@@ -2753,180 +3366,177 @@ def run_qwen3_decode_rolling(
                             drain_pos,
                             drain_valid,
                             max_valid=drain_max_v,
-                            exact_order=True,
+                            exact_order=(True if float(temperature) <= 0.0 else None),
                         )
-                else:
-                    sh_drain = forward_hidden_rolling(
-                        model,
-                        rolling_cache,
-                        mx.array(drain_toks, dtype=mx.int32),
-                        drain_slots,
-                        drain_pos,
-                        drain_valid,
-                        max_valid=drain_max_v,
-                        exact_order=(True if float(temperature) <= 0.0 else None),
+                    llm_steps += 1
+                    tail_drains += 1
+                    tail_drained_tokens += k_drain * len(drain_slots)
+                    rolling_cache.cur_h[mx.array(drain_slots, dtype=mx.int32)] = sh_drain[:, -1, :].astype(
+                        rolling_cache.cur_h.dtype
                     )
-                llm_steps += 1
-                tail_drains += 1
-                tail_drained_tokens += k_drain * len(drain_slots)
-                rolling_cache.cur_h[mx.array(drain_slots, dtype=mx.int32)] = sh_drain[:, -1, :].astype(
-                    rolling_cache.cur_h.dtype
-                )
-                if has_async_eval:
-                    mx.async_eval(*rolling_cache.state_arrays(), rolling_cache.cur_h)  # guard: allow-eval
-                else:
-                    mx.eval(*rolling_cache.state_arrays(), rolling_cache.cur_h)  # guard: allow-eval
-                decode_sec += time.perf_counter() - td_drain0
+                    if has_async_eval:
+                        mx.async_eval(*rolling_cache.state_arrays(), rolling_cache.cur_h)  # guard: allow-eval
+                    else:
+                        mx.eval(*rolling_cache.state_arrays(), rolling_cache.cur_h)  # guard: allow-eval
+                    decode_sec += time.perf_counter() - td_drain0
 
-        # Sole-slot B=1 straggler handoff (`fs-p75t` Part A, mirroring `fast-qwen4/rolling.py:1717-1757`).
-        if (
-            b1_mtp_handoff
-            and not pending
-            and len(active_slots) == 1
-            and float(temperature) <= 0.0
-            and not collect_telemetry
-            and (
-                b1_handoff_fn is not None
-                or ((not is_moe_model) and (mtp_drafter is not None or suffix_drafter is not None))
-            )
-        ):
-            s_sole = active_slots[0]
-            d_sole = slot_doc[s_sole]
-            rem_sole = eff_max_tokens - len(ans_ids[d_sole])
-            m_sole = matchers[d_sole]
-            m_rollback_ok = bool(
-                b1_handoff_fn is not None
-                or m_sole is None
-                or supports_zero_clone_rollback(m_sole)
-                or supports_deep_copy(m_sole)
-            )
-            if rem_sole > 1 and len(slot_queue[s_sole]) == 1 and m_rollback_ok:
-                td_h0 = time.perf_counter()
-                b1_cache = rolling_cache.extract_b1_cache(s_sole, b1_cap=eff_cap)
-                cur_h_b1 = mx.contiguous(rolling_cache.cur_h[s_sole])
-                b1_arrs = _collect_b1_cache_arrays(b1_cache)
-                mx.eval(cur_h_b1, *b1_arrs)  # guard: allow-eval
-                # Release the multi-slot rolling banks before B=1 speculative continuation (0 extra peak RAM).
-                rolling_cache.layer_caches.clear()
-                handoff_state = Qwen3B1HandoffState(
-                    doc_index=d_sole,
-                    slot_id=s_sole,
-                    cache=b1_cache,
-                    cur_h_1d=cur_h_b1,
-                    prompt_ids=list(encoded_prompts[d_sole]),
-                    prefill_ids=list(prefill_ids_by_doc[d_sole]),
-                    answer_ids=list(ans_ids[d_sole]),
-                    pending_token=int(slot_queue[s_sole][0]),
-                    remaining_tokens=rem_sole,
-                    max_tokens=eff_max_tokens,
-                    position=int(rolling_cache.slot_pos[s_sole]),
-                    grammar=grammars[d_sole],
-                    matcher=m_sole,
-                    schema_obj=schema_objs[d_sole],
-                    mtp_drafter=mtp_drafter,
-                    suffix_drafter=suffix_drafter,
+            # Sole-slot B=1 straggler handoff (`fs-p75t` Part A, mirroring `fast-qwen4/rolling.py:1717-1757`).
+            if (
+                b1_mtp_handoff
+                and not pending
+                and len(active_slots) == 1
+                and float(temperature) <= 0.0
+                and not collect_telemetry
+                and (
+                    b1_handoff_fn is not None
+                    or ((not is_moe_model) and (mtp_drafter is not None or suffix_drafter is not None))
                 )
-                slot_doc[s_sole] = -1
-                slot_queue[s_sole].clear()
-                free_slots.append(s_sole)
-
-                if b1_handoff_fn is not None:
-                    ho_res = b1_handoff_fn(handoff_state)
-                else:
-                    ho_res = continue_qwen3_b1_from_rolling(
-                        model,
-                        tokenizer,
-                        handoff_state,
-                        finalize_item_fn,
-                        select_tokens_fn,
+            ):
+                s_sole = active_slots[0]
+                d_sole = slot_doc[s_sole]
+                rem_sole = eff_max_tokens - len(ans_ids[d_sole])
+                m_sole = matchers[d_sole]
+                m_rollback_ok = bool(
+                    b1_handoff_fn is not None
+                    or m_sole is None
+                    or supports_zero_clone_rollback(m_sole)
+                    or supports_deep_copy(m_sole)
+                )
+                if rem_sole > 1 and len(slot_queue[s_sole]) == 1 and m_rollback_ok:
+                    td_h0 = time.perf_counter()
+                    b1_cache = rolling_cache.extract_b1_cache(s_sole, b1_cap=eff_cap)
+                    cur_h_b1 = mx.contiguous(rolling_cache.cur_h[s_sole])
+                    b1_arrs = _collect_b1_cache_arrays(b1_cache)
+                    mx.eval(cur_h_b1, *b1_arrs)  # guard: allow-eval
+                    # Release the multi-slot rolling banks before B=1 speculative continuation (0 extra peak RAM).
+                    if rolling_cache.is_placement_sparse:
+                        sparse_kv_snapshot = rolling_cache.sparse_kv_stats()
+                    rolling_cache.close()
+                    rolling_cache.layer_caches.clear()
+                    handoff_state = Qwen3B1HandoffState(
+                        doc_index=d_sole,
+                        slot_id=s_sole,
+                        cache=b1_cache,
+                        cur_h_1d=cur_h_b1,
+                        prompt_ids=list(encoded_prompts[d_sole]),
+                        prefill_ids=list(prefill_ids_by_doc[d_sole]),
+                        answer_ids=list(ans_ids[d_sole]),
+                        pending_token=int(slot_queue[s_sole][0]),
+                        remaining_tokens=rem_sole,
+                        max_tokens=eff_max_tokens,
+                        position=int(rolling_cache.slot_pos[s_sole]),
+                        grammar=grammars[d_sole],
+                        matcher=m_sole,
+                        schema_obj=schema_objs[d_sole],
                         mtp_drafter=mtp_drafter,
                         suffix_drafter=suffix_drafter,
-                        ignore_eos=doc_ignore_eos[d_sole],
                     )
+                    slot_doc[s_sole] = -1
+                    slot_queue[s_sole].clear()
+                    free_slots.append(s_sole)
 
-                if isinstance(ho_res, tuple) and len(ho_res) == 2 and isinstance(ho_res[1], dict):
-                    ho_item, ho_meta = ho_res
-                else:
-                    ho_item = ho_res
-                    ho_meta = {
-                        "used_mtp": bool(mtp_drafter is not None),
-                        "used_suffix": bool(suffix_drafter is not None),
-                    }
+                    if b1_handoff_fn is not None:
+                        ho_res = b1_handoff_fn(handoff_state)
+                    else:
+                        ho_res = continue_qwen3_b1_from_rolling(
+                            model,
+                            tokenizer,
+                            handoff_state,
+                            finalize_item_fn,
+                            select_tokens_fn,
+                            mtp_drafter=mtp_drafter,
+                            suffix_drafter=suffix_drafter,
+                            ignore_eos=doc_ignore_eos[d_sole],
+                        )
 
-                results[d_sole] = ho_item
-                b1_handoffs += 1
-                if ho_meta.get("used_mtp"):
-                    b1_mtp_handoffs += 1
-                if ho_meta.get("used_suffix"):
-                    b1_suffix_handoffs += 1
-                llm_steps += int(ho_meta.get("llm_steps", 0) or 0)
-                ff_tokens_count += int(ho_meta.get("ff_tokens", 0) or 0)
-                mask_fallbacks += int(ho_meta.get("mask_fallbacks", 0) or 0)
-                loop_aborts += int(ho_meta.get("loop_aborts", 0) or 0)
-                spec_verify_calls += int(ho_meta.get("spec_verify_calls", 0) or 0)
-                total_draft_proposed += int(ho_meta.get("total_draft_proposed", 0) or 0)
-                total_draft_accepted += int(ho_meta.get("total_draft_accepted", 0) or 0)
-                decode_sec += time.perf_counter() - td_h0
-                break
+                    if isinstance(ho_res, tuple) and len(ho_res) == 2 and isinstance(ho_res[1], dict):
+                        ho_item, ho_meta = ho_res
+                    else:
+                        ho_item = ho_res
+                        ho_meta = {
+                            "used_mtp": bool(mtp_drafter is not None),
+                            "used_suffix": bool(suffix_drafter is not None),
+                        }
 
-        td0 = time.perf_counter()
-        step_toks: list[int] = []
-        step_pos: list[int] = []
-        step_valid: list[int] = []
-        need_rows: list[int] = []
-        max_v = 0
-        for r, s in enumerate(active_slots):
-            tok = slot_queue[s].pop(0)
-            pos_s = rolling_cache.slot_pos[s]
-            vlen_s = rolling_cache.slot_valid_len[s] + 1
-            if vlen_s > eff_cap:
-                raise ValueError(f"Slot {s} decode length {vlen_s} exceeds Cap={eff_cap}")
-            step_toks.append(tok)
-            step_pos.append(pos_s)
-            step_valid.append(vlen_s)
-            rolling_cache.slot_pos[s] = pos_s + 1
-            rolling_cache.slot_valid_len[s] = vlen_s
-            if vlen_s > max_v:
-                max_v = vlen_s
-            if not slot_queue[s]:
-                need_rows.append(r)
+                    results[d_sole] = ho_item
+                    b1_handoffs += 1
+                    if ho_meta.get("used_mtp"):
+                        b1_mtp_handoffs += 1
+                    if ho_meta.get("used_suffix"):
+                        b1_suffix_handoffs += 1
+                    llm_steps += int(ho_meta.get("llm_steps", 0) or 0)
+                    ff_tokens_count += int(ho_meta.get("ff_tokens", 0) or 0)
+                    mask_fallbacks += int(ho_meta.get("mask_fallbacks", 0) or 0)
+                    loop_aborts += int(ho_meta.get("loop_aborts", 0) or 0)
+                    spec_verify_calls += int(ho_meta.get("spec_verify_calls", 0) or 0)
+                    total_draft_proposed += int(ho_meta.get("total_draft_proposed", 0) or 0)
+                    total_draft_accepted += int(ho_meta.get("total_draft_accepted", 0) or 0)
+                    decode_sec += time.perf_counter() - td_h0
+                    break
 
-        sh = forward_hidden_rolling(
-            model,
-            rolling_cache,
-            mx.array(step_toks, dtype=mx.int32)[:, None],
-            active_slots,
-            step_pos,
-            step_valid,
-            max_valid=max_v,
-        )
-        llm_steps += 1
-        h_2d = sh[:, 0, :]
-        rolling_cache.cur_h[mx.array(active_slots, dtype=mx.int32)] = h_2d.astype(rolling_cache.cur_h.dtype)
+            td0 = time.perf_counter()
+            step_toks: list[int] = []
+            step_pos: list[int] = []
+            step_valid: list[int] = []
+            need_rows: list[int] = []
+            max_v = 0
+            for r, s in enumerate(active_slots):
+                tok = slot_queue[s].pop(0)
+                pos_s = rolling_cache.slot_pos[s]
+                vlen_s = rolling_cache.slot_valid_len[s] + 1
+                if vlen_s > eff_cap:
+                    raise ValueError(f"Slot {s} decode length {vlen_s} exceeds Cap={eff_cap}")
+                step_toks.append(tok)
+                step_pos.append(pos_s)
+                step_valid.append(vlen_s)
+                rolling_cache.slot_pos[s] = pos_s + 1
+                rolling_cache.slot_valid_len[s] = vlen_s
+                if vlen_s > max_v:
+                    max_v = vlen_s
+                if not slot_queue[s]:
+                    need_rows.append(r)
 
-        if has_async_eval:
-            mx.async_eval(*rolling_cache.state_arrays())  # guard: allow-eval
+            sh = forward_hidden_rolling(
+                model,
+                rolling_cache,
+                mx.array(step_toks, dtype=mx.int32)[:, None],
+                active_slots,
+                step_pos,
+                step_valid,
+                max_valid=max_v,
+            )
+            llm_steps += 1
+            h_2d = sh[:, 0, :]
+            rolling_cache.cur_h[mx.array(active_slots, dtype=mx.int32)] = h_2d.astype(rolling_cache.cur_h.dtype)
 
-        tids_step, tels_step, step_fb = select_tokens_fn(
-            h_2d,
-            need_rows,
-            len(active_slots),
-            matchers=[matchers[slot_doc[s]] for s in active_slots],
-            grammars=[grammars[slot_doc[s]] for s in active_slots],
-            recent_tokens_by_row=[ans_ids[slot_doc[s]] for s in active_slots],
-            rngs=[rngs[slot_doc[s]] for s in active_slots],
-            temperature=float(temperature),
-            top_p=float(top_p),
-            repeat_penalty=True,
-            collect_telemetry=collect_telemetry,
-        )
-        if not has_async_eval:
-            mx.eval(*rolling_cache.state_arrays())  # guard: allow-eval
+            if has_async_eval:
+                mx.async_eval(*rolling_cache.state_arrays())  # guard: allow-eval
 
-        mask_fallbacks += int(step_fb)
-        for r in need_rows:
-            _consume_picked_token(active_slots[r], int(tids_step[r]), tels_step[r])
-        decode_sec += time.perf_counter() - td0
+            tids_step, tels_step, step_fb = select_tokens_fn(
+                h_2d,
+                need_rows,
+                len(active_slots),
+                matchers=[matchers[slot_doc[s]] for s in active_slots],
+                grammars=[grammars[slot_doc[s]] for s in active_slots],
+                recent_tokens_by_row=[ans_ids[slot_doc[s]] for s in active_slots],
+                rngs=[rngs[slot_doc[s]] for s in active_slots],
+                temperature=float(temperature),
+                top_p=float(top_p),
+                repeat_penalty=True,
+                collect_telemetry=collect_telemetry,
+            )
+            if not has_async_eval:
+                mx.eval(*rolling_cache.state_arrays())  # guard: allow-eval
+
+            mask_fallbacks += int(step_fb)
+            for r in need_rows:
+                _consume_picked_token(active_slots[r], int(tids_step[r]), tels_step[r])
+            decode_sec += time.perf_counter() - td0
+
+        if rolling_cache.is_placement_sparse and sparse_kv_snapshot is None:
+            sparse_kv_snapshot = rolling_cache.sparse_kv_stats()
+    finally:
+        rolling_cache.close()
 
     final_items = [r for r in results if r is not None]
     stats: dict[str, Any] = {
@@ -2952,6 +3562,8 @@ def run_qwen3_decode_rolling(
         "total_draft_proposed": total_draft_proposed,
         "total_draft_accepted": total_draft_accepted,
     }
+    if sparse_kv_snapshot is not None:
+        stats["sparse_kv"] = sparse_kv_snapshot
     return final_items, stats
 
 
