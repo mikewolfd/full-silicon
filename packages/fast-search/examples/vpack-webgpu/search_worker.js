@@ -309,6 +309,7 @@ function enqueueInit(fn) {
 function disposeHandlesForReinit() {
   state.generation += 1;
   state.metaEpoch += 1;
+  state.mode = null;
   state.refreshPromise = null;
 
   safeFree(state.denseOffline);
