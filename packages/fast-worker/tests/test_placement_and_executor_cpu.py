@@ -2221,6 +2221,40 @@ def test_executor_bundle_python_mode_and_pythonpath_e2e_fs_sm9y(
     assert data_none["pp"] == "/custom/only"
     assert data_none["art"] is None
 
+    # fs-besp: shell -c wrapper warns in receipt.placement_warnings on relative .venv/bin/ and
+    # prepends base_repo/.venv/bin to PATH so bare `python` resolves without rewriting cmd.
+    shell_receipt = execute_job(
+        ExecutionSpec(
+            job_id="fs-besp-shell-warn",
+            cmd=["sh", "-c", ".venv/bin/python -V >/dev/null 2>&1 || true"],
+            cwd=str(workdir),
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=str(base_repo),
+            log_path=str(tmp_path / "shell_warn.log"),
+        )
+    )
+    assert shell_receipt.state == "succeeded"
+    assert any(".venv/bin/python" in w for w in shell_receipt.placement_warnings)
+
+    which_out = tmp_path / "which_python.txt"
+    which_receipt = execute_job(
+        ExecutionSpec(
+            job_id="fs-besp-shell-path",
+            cmd=["sh", "-c", f'command -v python > "{which_out}"'],
+            cwd=str(workdir),
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=str(base_repo),
+            log_path=str(tmp_path / "shell_path.log"),
+        )
+    )
+    assert which_receipt.state == "succeeded"
+    assert not any(".venv/bin/" in w for w in which_receipt.placement_warnings)
+    assert which_out.read_text(encoding="utf-8").strip() == str(
+        Path(os.path.realpath(base_repo)) / ".venv" / "bin" / "python"
+    )
+
 
 def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_path: Path) -> None:
     """Fake-clock executor test: pause/resume once, time out during second pause, verify split receipt (fs-d9i1)."""

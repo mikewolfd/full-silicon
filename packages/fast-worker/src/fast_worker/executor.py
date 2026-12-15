@@ -2782,6 +2782,7 @@ class JobExecutor:
             if spec.sync_mode == "bundle" and spec.python_mode != "none" and spec.cwd:
                 from fast_worker.sync import resolve_bundle_execution
 
+                bundle_warnings: list[str] = []
                 resolved_cmd, resolved_spec_env = resolve_bundle_execution(
                     resolved_cmd,
                     resolved_spec_env,
@@ -2790,7 +2791,10 @@ class JobExecutor:
                     python_mode=spec.python_mode,
                     base_repo_dir=spec.base_repo_dir,
                     base_env=base_env_for_child,
+                    warnings_out=bundle_warnings,
                 )
+                if bundle_warnings:
+                    plan.warnings.extend(bundle_warnings)
 
             child_env = build_child_env(
                 placement_req,

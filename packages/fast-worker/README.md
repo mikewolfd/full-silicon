@@ -77,7 +77,7 @@ fast-worker run --url "http://${COORD_HOST:?set COORD_HOST}:7842" \
 
 To preview a launchd or systemd agent configuration, run `fast-worker install-service --role agent --print` with the same coordinator URL and token-file options.
 
-The bundle carries the Python source. The worker resolves `.venv/bin/python` from its configured base checkout. For probes under `scratch/`, use `--include` for the needed files. To retrieve generated output, use `--artifact` and `--artifact-out`.
+The bundle carries the Python source; when `--bundle-include` selects files under `packages/<pkg>/src/`, transitive sibling workspace dependencies declared in `packages/*/pyproject.toml` have their `src/` and `pyproject.toml` auto-included under normal excludes. Under `--python-mode auto`, the worker rewrites `cmd[0]` (such as `.venv/bin/python`) from its configured base checkout and prepends base-repo `.venv/bin` to `PATH` for shell `-c` wrappers, warning if a shell `-c` script calls a relative `.venv/bin/` path instead of invoking it directly or using the bare tool name. For probes under `scratch/`, use `--include` for the needed files. To retrieve generated output, use `--artifact` and `--artifact-out`.
 
 > **macOS 15+ Local Network Privacy note:** User `LaunchAgents` running raw Python binaries can be blocked by macOS Local Network Privacy (`Errno 65: No route to host`) when targeting RFC1918/LAN `.local` coordinators. For unattended remote Macs, connect over **Tailscale** (recommended), install as a system `/Library/LaunchDaemons/` unit (`UserName` set to your user), or run `fast-worker agent` inside an attributed Terminal/`tmux` session.
 
