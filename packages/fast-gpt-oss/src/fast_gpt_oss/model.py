@@ -119,56 +119,16 @@ def validate_omx_xort_metadata(
     num_experts: int,
 ) -> dict[str, Any] | None:
     """Fail-closed validation for ``config.json['omx_xort']`` (``omx_xort_v1`` ABI)."""
-    omx = raw_config.get("omx_xort")
-    if omx is None:
-        return None
-    if not isinstance(omx, dict):
-        raise ValueError(f"config.json['omx_xort'] must be a dict, got {type(omx).__name__}")
-
-    fmt = omx.get("format")
-    if fmt != "omx_xort_v1":
-        raise ValueError(f"Unsupported omx_xort format={fmt!r}; expected 'omx_xort_v1'")
-
-    xort_l = omx.get("xort_L")
-    if isinstance(xort_l, bool) or not isinstance(xort_l, int) or xort_l not in (12, 14, 16):
-        raise ValueError(f"Invalid omx_xort.xort_L={xort_l!r}; expected one of (12, 14, 16)")
-
     from fast_shared.moe_xort_mixed_metal import (
-        normalize_gu_layout,
-        normalize_hot_format,
-        normalize_moe_act,
+        validate_omx_xort_metadata as _shared_validate_omx_xort_metadata,
     )
 
-    hot_format = normalize_hot_format(omx.get("hot_format", "none"))
-    gu_layout = normalize_gu_layout(omx.get("gu_layout", "split"))
-    act = normalize_moe_act(omx.get("act", "clamped_swiglu"))
-
-    n_hot_raw = omx.get("n_hot_per_layer")
-    if not isinstance(n_hot_raw, (list, tuple)) or len(n_hot_raw) != int(num_layers):
-        raise ValueError(
-            f"omx_xort.n_hot_per_layer must be a list of length num_layers={num_layers}, "
-            f"got {type(n_hot_raw).__name__} len={len(n_hot_raw) if isinstance(n_hot_raw, (list, tuple)) else 'N/A'}"
-        )
-    n_hot_per_layer: list[int] = []
-    for li, val in enumerate(n_hot_raw):
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > int(num_experts):
-            raise ValueError(
-                f"Invalid omx_xort.n_hot_per_layer[{li}]={val!r}; expected int in [0, {num_experts}]"
-            )
-        if val > 0 and hot_format == "none":
-            raise ValueError(
-                f"omx_xort.n_hot_per_layer[{li}]={val} > 0 requires hot_format != 'none'"
-            )
-        n_hot_per_layer.append(int(val))
-
-    out = dict(omx)
-    out["format"] = "omx_xort_v1"
-    out["xort_L"] = int(xort_l)
-    out["hot_format"] = hot_format
-    out["gu_layout"] = gu_layout
-    out["act"] = act
-    out["n_hot_per_layer"] = n_hot_per_layer
-    return out
+    return _shared_validate_omx_xort_metadata(
+        raw_config,
+        num_layers=num_layers,
+        num_experts=num_experts,
+        default_act="clamped_swiglu",
+    )
 
 
 def _peek_all_checkpoint_keys(model_dir: Path, shards: Sequence[str]) -> set[str] | None:
@@ -3630,7 +3590,18 @@ class FastGptOssModel:
         n_heads_tot = self.n_q + self.n_kv
         last_layer_idx = self.num_layers - 1
 
-        group_decode_tasks = getattr(self, "_use_xort_nax", False) and 2 <= b_sz <= 8
+        group_decode_tasks = (
+            bool(getattr(self, "is_omx_xort", False))
+            and bool(self.layers)
+            and 2 <= b_sz <= 16
+            and (b_sz * self.num_experts_per_tok) <= 64
+            and all(
+                (moe := layer.get("omx_moe")) is not None
+                and moe.L == 12
+                and moe.gu_layout == "split"
+                for layer in self.layers
+            )
+        )
         for li, ld in enumerate(self.layers):
             bc_l = batch_cache["layers"][li]
             xn = self.rms_f16(h, ld["in_ln"])
