@@ -1,6 +1,7 @@
 """Metal epilogues for the BF16, 4-stream Qwen4 single-token decode path."""
 
 from functools import lru_cache
+import math
 import struct
 
 import mlx.core as mx
@@ -9,6 +10,8 @@ import mlx.nn as nn
 from fast_shared.moe_router_metal import (
     moe_gate_logits_fp32 as _shared_moe_gate_logits_fp32,
 )
+
+_TWO_PI_OVER_2P64: float = (2.0 * math.pi) / float(1 << 64)
 
 
 _SIGMOID = r"""
@@ -31,7 +34,7 @@ inline const device uchar* _q4_as_u8(const device uchar* p) { return p; }
 inline const constant uchar* _q4_as_u8(const constant uchar* p) { return p; }
 inline const device uchar4* _q4_as_u8x4(const device uchar* p) { return (const device uchar4*)p; }
 inline const constant uchar4* _q4_as_u8x4(const constant uchar* p) { return (const constant uchar4*)p; }
-"""
+""" + f"constant constexpr float TWO_PI_OVER_2P64 = {_TWO_PI_OVER_2P64:.12e}f;\n"
 
 _MOE_WRITE_PRE = r"""
     bfloat sc[8];
@@ -692,9 +695,12 @@ _QSA_PREP = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 32) {
-        float angle = float(pos_arr[t]) * inv_freq[tid];
-        float c = metal::cos(angle);
-        float s = metal::sin(angle);
+        ulong w = ulong(w_u32[2u * tid]) | (ulong(w_u32[2u * tid + 1u]) << 32);
+        ulong pos_u = ulong(long(pos_arr[t]));
+        long ph_s = as_type<long>(pos_u * w);
+        float angle = float(ph_s) * TWO_PI_OVER_2P64;
+        float c;
+        float s = metal::sincos(angle, c);
         float a = float(sh[tid]);
         float z = float(sh[tid + 32]);
         dst[tid] = bfloat(a * c - z * s);
@@ -824,7 +830,7 @@ def _kernel(name):
             _MOE_ROUTE,
         ),
         "qsa_prep": (
-            ["q_gate", "k_raw", "q_scale", "k_scale", "inv_freq", "pos_arr"],
+            ["q_gate", "k_raw", "q_scale", "k_scale", "w_u32", "pos_arr"],
             ["q_out", "gate_out", "k_out"],
             _QSA_PREP,
         ),
@@ -1105,11 +1111,16 @@ def moe_route_b1_fp32(logits_f32, x, sg_weight):
     return moe_route_fp32(logits_f32, x, sg_weight)
 
 
-def qsa_prep_b1(q_gate, k_raw, q_scale, k_scale, inv_freq, pos_arr, eps):
+def qsa_prep_b1(q_gate, k_raw, q_scale, k_scale, w_u32, pos_arr, eps):
+    if w_u32.dtype != mx.uint32 or w_u32.shape != (64,):
+        raise ValueError(
+            "qsa_prep_b1 requires packed Q0.64 uint32[64] phase increments "
+            f"(rotary_emb._phase_inc_u32), got {w_u32.dtype}{tuple(w_u32.shape)}"
+        )
     t = q_gate.shape[1]
     return run(
         "qsa_prep",
-        [q_gate, k_raw, q_scale, k_scale, inv_freq, pos_arr],
+        [q_gate, k_raw, q_scale, k_scale, w_u32, pos_arr],
         [(1, 16, t, 256), (1, t, 4096), (1, t, 2, 256)],
         (64, 18, t),
         (64, 1, 1),

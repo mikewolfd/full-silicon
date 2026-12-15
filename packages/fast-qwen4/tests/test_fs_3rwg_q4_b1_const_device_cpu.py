@@ -145,18 +145,17 @@ def test_q4_b1_small_buffer_le_4kib_gpu_smoke_and_parity() -> None:
         assert abs(float(shg_f32[0, 0].item()) - ref_sg) < 1e-4
         assert abs(float(shg_bf[0, 0].item()) - ref_sg) < 2e-2
 
-        # 2. qsa_prep: mixed device q_gate (16 KiB) + constant k_raw (1 KiB), scales (1 KiB), inv_freq (128 B), pos (4 B)
+        # 2. qsa_prep: mixed device q_gate (16 KiB) + constant k_raw (1 KiB), scales (1 KiB), w_u32 (256 B), pos (4 B)
+        from fast_qwen4.qsa import Qwen4RotaryEmbedding  # noqa: PLC0415
+
         q_gate = mx.array(rng.standard_normal((1, 1, 16 * 512)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
         k_raw = mx.array(rng.standard_normal((1, 1, 2 * 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
         q_scale = mx.array(rng.uniform(0.5, 1.5, size=(256,)).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
         k_scale = mx.array(rng.uniform(0.5, 1.5, size=(256,)).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
-        inv_freq = mx.array(
-            (1.0 / (10000.0 ** (np.arange(0, 64, 2) / 64.0))).astype(np.float32),
-            dtype=mx.float32,  # guard: allow-fp32
-        )
+        w_u32 = Qwen4RotaryEmbedding(64, theta=10000.0)._phase_inc_u32
         pos_arr = mx.array([9], dtype=mx.int32)
-        assert k_raw.nbytes == 1024 and q_scale.nbytes == 1024 and k_scale.nbytes == 1024
-        qo, go, ko = q4d.qsa_prep_b1(q_gate, k_raw, q_scale, k_scale, inv_freq, pos_arr, 1e-6)
+        assert k_raw.nbytes == 1024 and q_scale.nbytes == 1024 and k_scale.nbytes == 1024 and w_u32.nbytes == 256
+        qo, go, ko = q4d.qsa_prep_b1(q_gate, k_raw, q_scale, k_scale, w_u32, pos_arr, 1e-6)
         mx.eval(qo, go, ko)
         assert qo.shape == (1, 16, 1, 256) and go.shape == (1, 1, 4096) and ko.shape == (1, 1, 2, 256)
         assert bool(mx.all(mx.isfinite(qo)).item()) and bool(mx.all(mx.isfinite(ko)).item())

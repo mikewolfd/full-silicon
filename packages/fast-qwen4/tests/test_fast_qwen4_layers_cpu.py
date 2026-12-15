@@ -837,7 +837,7 @@ def test_fused_decode_and_prefill_kernels_bit_exact():
     rope = Qwen4RotaryEmbedding(64)
     pos = mx.array([[5, 6, 7]], dtype=mx.int32)
     q_got, g_got, k_got = b1.qsa_prep_b1(
-        q_gate, k_raw, q_norm.scale, k_norm.scale, rope.inv_freq, pos[0], 1e-6
+        q_gate, k_raw, q_norm.scale, k_norm.scale, rope._phase_inc_u32, pos[0], 1e-6
     )
     q_raw, g_ref = mx.split(q_gate.reshape(1, 3, 16, 512), 2, axis=-1)
     q_ref = rope(q_norm(q_raw).transpose(0, 2, 1, 3), pos)

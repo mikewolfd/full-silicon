@@ -6021,7 +6021,7 @@ def _collect_fast_qwen4_qsa(ctx: _CollectorCtx) -> None:
         buf_overrides={
             "x": "const device bfloat16_t*",
             "positions": "const device int*",
-            "freq": "const device float*",
+            "w_u32": "const device uint*",
             "selector": "const device int*",
             "y": "device bfloat16_t*",
         },
@@ -6081,7 +6081,7 @@ def _collect_fast_qwen4_decode_kernels(ctx: _CollectorCtx) -> None:
         "k_raw": "const device bfloat16_t*",
         "q_scale": "const device bfloat16_t*",
         "k_scale": "const device bfloat16_t*",
-        "inv_freq": "const device float*",
+        "w_u32": "const device uint*",
         "pos_arr": "const device int*",
         "q_out": "device bfloat16_t*",
         "gate_out": "device bfloat16_t*",

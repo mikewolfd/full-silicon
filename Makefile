@@ -379,6 +379,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_rc5q_b6_optin_cpu.py \
 		packages/fast-qwen4/tests/test_rht128_prefix_tree_cpu.py \
 		packages/fast-qwen4/tests/test_fs_3rwg_q4_b1_const_device_cpu.py \
+		packages/fast-qwen4/tests/test_fs_2bq2_qsa_indexer_mrope_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_document_fidelity_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
