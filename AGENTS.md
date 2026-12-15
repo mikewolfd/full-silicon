@@ -44,6 +44,7 @@ Apply the [profiling guide](packages/fast-shared/skills/apple-silicon-ml-optimiz
 
 - Always consider **B=1** and multiple batch sizes including **B>8**. B means examples processed together. Test 1, 2, 4, 8 and 16 plus relevant production sizes where safe. Report requested, admitted and observed active B. Explain any gaps or clamps.
 - Gate on accuracy independently for each capability. Review critical errors case by case. Judge speed and memory separately for each workload and batch. Choose the fastest qualified option that fits, and the smallest qualified option meeting the throughput and latency requirements.
+- **Treat "hard" floors and ceilings as signals, not absolutes.** Always go with what is best holistically across real end-to-end quality, latency/throughput, memory fit, and complexity (do not let an arbitrary metric cutoff reject a strict Pareto improvement or select a worse overall option). Keep every raw receipt, missed target, and caveat visible, and keep genuine physical, safety, and correctness boundaries intact (real OOM/swap pressure, memory safety, parity/data integrity, and zero-leak guards).
 - Check the measured full-job peak against **8, 16, 24, 36 and 48 GB** decimal buckets under the chosen 78–80% policy. Reuse the measurement for every fitting bucket. Keep hardware support and live headroom separate. Withhold a winner when evidence is incomplete.
 
 ### Standard benchmarks
