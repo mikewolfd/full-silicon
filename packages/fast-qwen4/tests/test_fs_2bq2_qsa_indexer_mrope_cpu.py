@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from fast_qwen4 import _decode_kernels as q4d
 from fast_qwen4 import _qsa_indexer_metal as qim
 from fast_qwen4 import qsa
 from fast_qwen4._qsa_indexer_metal import (
@@ -21,6 +22,14 @@ from fast_qwen4._qsa_indexer_metal import (
 )
 from fast_shared.kv_sketch import RoPEProfile
 from fast_shared.topk_metal import _argpartition_topk_fallback
+
+
+def _gpu_available() -> bool:
+    return (
+        os.environ.get("FAST_SILICON_CPU_ONLY") != "1"
+        and os.environ.get("MLX_DEFAULT_DEVICE", "").strip().lower() != "cpu"
+        and bool(mx.metal.is_available())
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -456,43 +465,199 @@ def test_select_topk_zero_per_tile_asarray_and_host_complete_cpu(
         fused_qsa_indexer_select_topk_metal(q, k_pool, [1] * t_sz, k=k_top)
 
 
+def test_resolve_qsa_indexer_scratch_forwarding_and_huge_host_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify huge host ints avoid float overflow and partial headroom calls keep `host_bytes=None`."""
+    assert resolve_qsa_indexer_scratch_config(host_bytes=1 << 2000, uma_headroom_bytes=8 << 30) == (
+        128 << 20,
+        256,
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _spy_headroom(**kwargs: Any) -> int:
+        seen_calls.append(dict(kwargs))
+        return 2 << 30
+
+    monkeypatch.setattr(qim, "host_phys_memory_bytes", lambda default=0: 48 << 30)
+    monkeypatch.setattr(qim, "estimate_uma_headroom_bytes", _spy_headroom)
+    assert resolve_qsa_indexer_scratch_config(available_bytes=2 << 30) == (64 << 20, 256)
+    assert seen_calls[-1] == {
+        "host_bytes": None,
+        "used_bytes": None,
+        "available_bytes": 2 << 30,
+        "respect_env": True,
+    }
+    assert resolve_qsa_indexer_scratch_config(used_bytes=1 << 30) == (64 << 20, 256)
+    assert seen_calls[-1] == {
+        "host_bytes": None,
+        "used_bytes": 1 << 30,
+        "available_bytes": None,
+        "respect_env": True,
+    }
+    assert resolve_qsa_indexer_scratch_config(host_bytes=48 << 30, available_bytes=2 << 30) == (
+        64 << 20,
+        256,
+    )
+    assert seen_calls[-1]["host_bytes"] == 48 << 30
+    assert seen_calls[-1]["respect_env"] is False
+
+
+def test_select_topk_mx_complete_clamping_and_conflict_validation_cpu() -> None:
+    """Verify `mx.array` `complete` clamping (`int64 ±1e12`, `uint64`, `INT32_MIN`, `int8`), dtype rejection, and host conflict."""
+    b_sz, t_sz, n_sz, k_top = 1, 4, 24, 6
+    rng = np.random.default_rng(314)
+    q = mx.array(rng.normal(scale=0.5, size=(b_sz, 2, t_sz, 8)), dtype=mx.bfloat16)
+    k_pool = mx.array(rng.normal(scale=0.5, size=(b_sz, n_sz, 8)), dtype=mx.bfloat16)
+
+    cases = [
+        (
+            mx.array(np.array([[-10**12, 0, 5, 10**12]], dtype=np.int64), dtype=mx.int64),
+            np.array([[0, 0, 5, n_sz]], dtype=np.int32),
+        ),
+        (
+            mx.array(np.array([[0, 5, (1 << 63) + 7, (1 << 64) - 1]], dtype=np.uint64), dtype=mx.uint64),
+            np.array([[0, 5, n_sz, n_sz]], dtype=np.int32),
+        ),
+        (
+            mx.array(np.array([[-(1 << 31), -1, 10, (1 << 31) - 1]], dtype=np.int32), dtype=mx.int32),
+            np.array([[0, 0, 10, n_sz]], dtype=np.int32),
+        ),
+        (
+            mx.array(np.array([[-10, 0, 7, 127]], dtype=np.int8), dtype=mx.int8),
+            np.array([[0, 0, 7, n_sz]], dtype=np.int32),
+        ),
+    ]
+    for comp_mx, exp_comp in cases:
+        ref_sc = np.array(qim._reference_score_and_mask(q, k_pool, mx.array(exp_comp)), dtype=np.float32)
+        # Exercise: (a) <= 8 MiB auto fast path, (b) explicit single-shot, (c) chunked + streaming.
+        for kwargs in (
+            {},
+            {"max_scratch_bytes": 1 << 20},
+            {"max_t_chunk": 2, "max_scratch_bytes": 4096, "stream_n_chunk": 8},
+        ):
+            got = fused_qsa_indexer_select_topk_metal(q, k_pool, comp_mx, k=k_top, **kwargs)
+            _assert_exact_topk_parity(got, ref_sc, exp_comp, k_top)
+        # (d) n_sz <= k path
+        k_short = k_pool[:, :4, :]
+        exp_short = np.clip(exp_comp, 0, 4)
+        ref_short = np.array(qim._reference_score_and_mask(q, k_short, mx.array(exp_short)), dtype=np.float32)
+        got_short = fused_qsa_indexer_select_topk_metal(q, k_short, comp_mx, k=k_top)
+        _assert_exact_topk_parity(got_short, ref_short, exp_short, k_top)
+
+    # Direct `_stream_topk_over_n_tiles` defense in depth against `INT32_MIN` underflow.
+    comp_min = mx.array([[-(1 << 31), -(1 << 31), 3, 10]], dtype=mx.int32)
+    exp_min = np.array([[0, 0, 3, 10]], dtype=np.int32)
+    ref_min = np.array(qim._reference_score_and_mask(q, k_pool, mx.array(exp_min)), dtype=np.float32)
+    got_min = qim._stream_topk_over_n_tiles(q, k_pool, comp_min, k=k_top, n_eff=n_sz, n_chunk=8, force_metal=False)
+    _assert_exact_topk_parity(got_min, ref_min, exp_min, k_top)
+
+    # Reject mx.bool_ and floating mx.array complete (including on empty T=0).
+    for bad_dt in (mx.bool_, mx.float32, mx.bfloat16):
+        with pytest.raises(TypeError, match="integer dtype"):
+            fused_qsa_indexer_select_topk_metal(q, k_pool, mx.zeros((b_sz, t_sz), dtype=bad_dt), k=k_top)
+        with pytest.raises(TypeError, match="integer dtype"):
+            fused_qsa_indexer_select_topk_metal(
+                mx.zeros((1, 2, 0, 8), dtype=mx.bfloat16),
+                k_pool,
+                mx.zeros((1, 0), dtype=bad_dt),
+                k=k_top,
+            )
+
+    # Reject host `complete` combined with `complete_host` or `max_complete`.
+    for host_comp in (n_sz, [n_sz] * t_sz, np.full((b_sz, t_sz), n_sz, dtype=np.int32)):
+        with pytest.raises(ValueError, match="only be passed when complete is an mx.array"):
+            fused_qsa_indexer_select_topk_metal(q, k_pool, host_comp, k=k_top, complete_host=n_sz)
+        with pytest.raises(ValueError, match="only be passed when complete is an mx.array"):
+            fused_qsa_indexer_select_topk_metal(q, k_pool, host_comp, k=k_top, max_complete=n_sz)
+
+    # Reject bool/float max_complete ndarray with TypeError, non-1D integer ndarray with ValueError.
+    comp_ok = mx.full((b_sz, t_sz), n_sz, dtype=mx.int32)
+    for bad_mc in (np.array([True], dtype=np.bool_), np.array([1.0], dtype=np.float32)):
+        with pytest.raises(TypeError, match="integer dtype"):
+            fused_qsa_indexer_select_topk_metal(q, k_pool, comp_ok, k=k_top, max_complete=bad_mc)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="1D"):
+        fused_qsa_indexer_select_topk_metal(
+            q, k_pool, comp_ok, k=k_top, max_complete=np.array([[n_sz]], dtype=np.int32)  # type: ignore[arg-type]
+        )
+
+
 def test_select_topk_bounded_inflight_scratch_across_batches_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify unevaluated score scratch stays `<= budget` across `B in {1, 2, 4, 8, 16}`."""
+    """Verify unevaluated score scratch tracks exact evaluated tile IDs and applies `6x` fallback weighting."""
     budget = 4096
     orig_score = qim.fused_qsa_indexer_score_and_mask_metal
+    orig_topk = qim._select_topk_from_scores
     orig_eval = qim.mx.eval
-    live_bytes = 0
-    peak_bytes = 0
 
-    def _spy_score(qs: mx.array, ks: mx.array, cs: mx.array, *, force_metal: bool = False) -> mx.array:
-        nonlocal live_bytes, peak_bytes
-        tile_b = int(qs.shape[0]) * int(qs.shape[2]) * int(ks.shape[1]) * 4
-        live_bytes += tile_b
-        peak_bytes = max(peak_bytes, live_bytes)
-        return orig_score(qs, ks, cs, force_metal=force_metal)
-
-    def _spy_eval(*args: Any, **kwargs: Any) -> None:
-        nonlocal live_bytes
-        orig_eval(*args, **kwargs)
-        live_bytes = 0
-
-    monkeypatch.setattr(qim, "fused_qsa_indexer_score_and_mask_metal", _spy_score)
-    monkeypatch.setattr(qim.mx, "eval", _spy_eval)
-
-    for b_sz in (1, 2, 4, 8, 16):
-        live_bytes = 0
+    for use_hist11 in (True, False):
+        live_tiles: dict[int, int] = {}
+        inflight_score_bytes: list[int] = []
         peak_bytes = 0
-        q = mx.zeros((b_sz, 2, 16, 8), dtype=mx.bfloat16)
-        k_pool = mx.zeros((b_sz, 32, 8), dtype=mx.bfloat16)
-        # 16 * 32 * 4 = 2048 B per batch item (<= budget=4096); B >= 3 exceeds single-shot and flushes.
-        out = fused_qsa_indexer_select_topk_metal(
-            q, k_pool, 32, k=4, max_t_chunk=16, max_scratch_bytes=budget
-        )
-        orig_eval(out)
-        assert out.shape == (b_sz, 16, 4)
-        assert peak_bytes <= budget, f"B={b_sz}: peak unevaluated scratch {peak_bytes} > {budget}"
+        max_live_count = 0
+        eval_calls = 0
+
+        def _spy_score(qs: mx.array, ks: mx.array, cs: mx.array, *, force_metal: bool = False) -> mx.array:
+            nonlocal peak_bytes, max_live_count
+            tile_b = int(qs.shape[0]) * int(qs.shape[2]) * int(ks.shape[1]) * 4
+            inflight_score_bytes.append(tile_b)
+            peak_bytes = max(peak_bytes, sum(live_tiles.values()) + sum(inflight_score_bytes))
+            max_live_count = max(max_live_count, len(live_tiles) + len(inflight_score_bytes))
+            return orig_score(qs, ks, cs, force_metal=force_metal)
+
+        def _spy_topk(scores: mx.array, complete: mx.array, k: int) -> mx.array:
+            blk = _argpartition_topk_fallback(scores, complete, k, stable_ties=True)
+            if inflight_score_bytes:
+                live_tiles[id(blk)] = inflight_score_bytes.pop(0)
+            return blk
+
+        def _spy_eval(*args: Any, **kwargs: Any) -> None:
+            nonlocal eval_calls
+            eval_calls += 1
+            orig_eval(*args, **kwargs)
+            for item in args:
+                if isinstance(item, (list, tuple)):
+                    for sub in item:
+                        live_tiles.pop(id(sub), None)
+                else:
+                    live_tiles.pop(id(item), None)
+
+        monkeypatch.setattr(qim, "should_use_hist11_topk_metal", lambda r, n, k, v=use_hist11: v)
+        monkeypatch.setattr(qim, "fused_qsa_indexer_score_and_mask_metal", _spy_score)
+        monkeypatch.setattr(qim, "_select_topk_from_scores", _spy_topk)
+        monkeypatch.setattr(qim.mx, "eval", _spy_eval)
+
+        for b_sz in (1, 2, 4, 8, 16):
+            live_tiles.clear()
+            inflight_score_bytes.clear()
+            peak_bytes = 0
+            max_live_count = 0
+            eval_calls = 0
+            q = mx.zeros((b_sz, 2, 16, 8), dtype=mx.bfloat16)
+            k_pool = mx.zeros((b_sz, 32, 8), dtype=mx.bfloat16)
+            # 16 * 32 * 4 = 2048 B base per tile (<= budget=4096); B >= 3 enters chunked path.
+            out = fused_qsa_indexer_select_topk_metal(
+                q, k_pool, 32, k=4, max_t_chunk=16, max_scratch_bytes=budget
+            )
+            # Unrelated mx.eval must not falsely clear tracked live tiles.
+            before_dummy = dict(live_tiles)
+            _spy_eval(mx.array(0, dtype=mx.int32))
+            assert live_tiles == before_dummy
+            eval_calls -= 1
+            orig_eval(out)
+            assert out.shape == (b_sz, 16, 4)
+            assert peak_bytes <= budget, f"hist11={use_hist11} B={b_sz}: peak={peak_bytes} > {budget}"
+            if b_sz >= 3 and not use_hist11:
+                # 6x fallback weight (12288 > 4096) flushes each prior tile before the next begins.
+                assert max_live_count == 1
+                assert eval_calls == b_sz - 1
+            elif b_sz >= 4 and use_hist11:
+                # 1x hist11 weight allows 2 tiles (4096 B) concurrently before flushing.
+                assert max_live_count == 2
+                assert eval_calls == (b_sz - 1) // 2
+    assert orig_topk is not None
 
 
 @pytest.mark.parametrize("dims", [2, 32, 64, 128])
@@ -695,3 +860,135 @@ def test_qwen4_mrope_short_range_empty_and_msl_contract_cpu() -> None:
                     assert res.compile_ok, res.compile_error
                     assert res.spill_bytes == 0, f"{res.label}: spill_bytes={res.spill_bytes}"
                     assert not res.const_device_violation, f"{res.label}: const_device_violation"
+
+
+def test_qwen4_mrope_small_theta_u64_msb_shapeless_and_qsa_prep_contract_cpu() -> None:
+    """Verify `theta=0.1` (`w_u64 >= 2**63`), shapeless `_modular_phase_rad`, and `qsa_prep_b1` Q0.64 parity contract."""
+    rot = qsa.Qwen4RotaryEmbedding(4, theta=0.1)
+    u64 = np.array(rot._phase_inc_u64, dtype=np.uint64)
+    assert np.any(u64 >= np.uint64(1 << 63)), f"expected w_u64 >= 2^63 for theta=0.1, got {u64}"
+
+    inv_f64 = 1.0 / (0.1 ** (np.arange(0, 4, 2, dtype=np.float64) / 4.0))
+    for shp in ((1, 3, 1), (2, 7, 2), (1, 0, 1)):
+        if shp[1] == 0:
+            p_np = np.zeros(shp, dtype=np.int32)
+        elif shp == (1, 3, 1):
+            p_np = np.array([[[-524_001], [0], [1_048_576]]], dtype=np.int32)
+        else:
+            p_np = np.broadcast_to(
+                np.array([-13, -1, 0, 1, 7, 524_001, 1_048_001], dtype=np.int32)[None, :, None],
+                shp,
+            ).copy()
+        ang = np.array(qsa._modular_phase_rad(mx.array(p_np), rot._phase_inc_u64), dtype=np.float64)
+        if shp[1] > 0:
+            ref = p_np.astype(np.float64) * inv_f64
+            assert float(np.max(np.abs(np.cos(ang) - np.cos(ref)))) <= 1e-5
+            assert float(np.max(np.abs(np.sin(ang) - np.sin(ref)))) <= 1e-5
+
+    # Verify qsa_prep_b1 and qwen4_mrope share the exact same Q0.64 constant, w_u32 input, and MSL phase math.
+    assert qsa._TWO_PI_OVER_2P64 == q4d._TWO_PI_OVER_2P64
+    from fast_shared import spill_guard as sg
+
+    prep_recs = sg._capture_kernels(lambda: q4d._kernel.__wrapped__("qsa_prep"))
+    assert len(prep_recs) == 1
+    prep = prep_recs[0]
+    assert list(prep["input_names"]) == ["q_gate", "k_raw", "q_scale", "k_scale", "w_u32", "pos_arr"]
+    assert "TWO_PI_OVER_2P64" in prep["header"]
+    assert "as_type<long>(pos_u * w)" in prep["source"]
+    assert "metal::sincos(angle, c)" in prep["source"]
+
+    # Confirm both kernels share identical Q0.64 angle simulation at 524K and 1M.
+    rot64 = qsa.Qwen4RotaryEmbedding(64)
+    w_u32 = np.array(rot64._phase_inc_u32, dtype=np.uint32)
+    w64 = w_u32[0::2].astype(np.uint64) | (w_u32[1::2].astype(np.uint64) << np.uint64(32))
+    pos = np.array([-13, 0, 524_001, 1_048_001], dtype=np.int32)
+    with np.errstate(over="ignore"):
+        ang_sim = (
+            (pos.astype(np.int64).astype(np.uint64)[:, None] * w64[None, :]).view(np.int64).astype(np.float32)
+            * np.float32(q4d._TWO_PI_OVER_2P64)
+        ).astype(np.float32)
+    ang_mrope = np.array(qsa._modular_phase_rad(mx.array(pos)[:, None], rot64._phase_inc_u64), dtype=np.float32)
+    np.testing.assert_array_equal(ang_sim, ang_mrope)
+
+
+@pytest.mark.skipif(
+    not _gpu_available(),
+    reason="Requires Metal GPU (FAST_SILICON_CPU_ONLY=1 or Metal unavailable)",
+)
+def test_fs_2bq2_mrope_stream_topk_and_qsa_prep_b1_parity_gpu() -> None:
+    """Guarded GPU parity for `qwen4_mrope` (1D/3D), `_stream_topk_over_n_tiles` uint64 merge, and `qsa_prep_b1`."""
+    from fast_qwen4.hc import Qwen4RMSNorm
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        # 1. qwen4_mrope GPU FP64 parity (1D & 3D, negative, 524,001, 1,048,001, 1,048,576).
+        rot = qsa.Qwen4RotaryEmbedding(64)
+        inv_f64 = 1.0 / (10_000_000.0 ** (np.arange(0, 64, 2, dtype=np.float64) / 64.0))
+        pos_1d = np.array([-524_001, -13, 0, 1, 524_001, 1_048_001, 1_048_576], dtype=np.int32)
+        pos_2d = np.stack([pos_1d, pos_1d[::-1]], axis=0)
+        pos_3d = np.stack([pos_2d, pos_2d + 524_001, -pos_2d - 13], axis=0)
+        rng = np.random.default_rng(20261215)
+        x_np = rng.normal(scale=1.0, size=(2, 3, len(pos_1d), 128)).astype(np.float32)
+        x_mx = mx.array(x_np)
+        sel = np.array(rot.selector, dtype=np.int32)
+        for pos_case in (pos_1d, pos_3d):
+            y_gpu = rot(x_mx, mx.array(pos_case, dtype=mx.int32))
+            mx.eval(y_gpu)
+            if pos_case.ndim == 1:
+                p_exp = np.broadcast_to(pos_case[None, :, None], (2, len(pos_1d), 32))
+            else:
+                p_exp = pos_case[sel].transpose(1, 2, 0)
+            ang = p_exp.astype(np.float64)[:, None] * inv_f64[None, None, None]
+            x64 = x_np.astype(np.float64)
+            want = np.concatenate(
+                [
+                    x64[..., :32] * np.cos(ang) - x64[..., 32:64] * np.sin(ang),
+                    x64[..., 32:64] * np.cos(ang) + x64[..., :32] * np.sin(ang),
+                    x64[..., 64:],
+                ],
+                axis=-1,
+            )
+            got = np.array(y_gpu, dtype=np.float64)
+            assert float(np.max(np.abs(got[..., :64] - want[..., :64]))) <= 1e-5
+            np.testing.assert_array_equal(got[..., 64:], x_np[..., 64:].astype(np.float64))
+
+        # 2. _stream_topk_over_n_tiles uint64 argpartition parity with exact ties across tile boundary.
+        q_s = -mx.ones((1, 2, 6, 8), dtype=mx.float32)
+        k_s_np = np.ones((1, 64, 8), dtype=np.float32)
+        k_s_np[:, [7, 15, 16, 31, 32, 60], :] = -1.5
+        k_s = mx.array(k_s_np)
+        c_s_np = np.array([[0, 3, 16, 32, 61, 64]], dtype=np.int32)
+        ref_sc = np.array(qim._reference_score_and_mask(q_s, k_s, mx.array(c_s_np)), dtype=np.float32)
+        got_s = qim._stream_topk_over_n_tiles(
+            q_s, k_s, mx.array(c_s_np), k=6, n_eff=64, n_chunk=16, force_metal=False
+        )
+        _assert_exact_topk_parity(got_s, ref_sc, c_s_np, k=6)
+
+        # 3. qsa_prep_b1 bit-exact parity vs Qwen4RotaryEmbedding (qwen4_mrope) at 524K/1M.
+        t_len = 5
+        q_gate = mx.array(rng.normal(scale=0.3, size=(1, t_len, 16 * 512)), dtype=mx.bfloat16)
+        k_raw = mx.array(rng.normal(scale=0.3, size=(1, t_len, 2 * 256)), dtype=mx.bfloat16)
+        q_norm = Qwen4RMSNorm(256, eps=1e-6)
+        k_norm = Qwen4RMSNorm(256, eps=1e-6)
+        q_norm.weight = mx.array(rng.normal(scale=0.3, size=(256,)), dtype=mx.bfloat16)
+        k_norm.weight = mx.array(rng.normal(scale=0.3, size=(256,)), dtype=mx.bfloat16)
+        pos_b1 = mx.array([[0, 5, 524_001, 1_048_001, -13]], dtype=mx.int32)
+        q_got, g_got, k_got = q4d.qsa_prep_b1(
+            q_gate, k_raw, q_norm.scale, k_norm.scale, rot._phase_inc_u32, pos_b1[0], 1e-6
+        )
+        q_raw, g_ref = mx.split(q_gate.reshape(1, t_len, 16, 512), 2, axis=-1)
+        q_ref = rot(q_norm(q_raw).transpose(0, 2, 1, 3), pos_b1)
+        k_ref = rot(k_norm(k_raw.reshape(1, t_len, 2, 256)).transpose(0, 2, 1, 3), pos_b1).transpose(
+            0, 2, 1, 3
+        )
+        mx.eval(q_got, g_got, k_got, q_ref, g_ref, k_ref)
+        np.testing.assert_array_equal(np.array(q_got.view(mx.uint16)), np.array(q_ref.view(mx.uint16)))
+        np.testing.assert_array_equal(
+            np.array(g_got.view(mx.uint16)), np.array(g_ref.reshape(1, t_len, 4096).view(mx.uint16))
+        )
+        np.testing.assert_array_equal(np.array(k_got.view(mx.uint16)), np.array(k_ref.view(mx.uint16)))
+    finally:
+        mx.synchronize()
+        mx.clear_cache()
+        mx.set_default_device(prev)

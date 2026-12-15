@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 import math
 from typing import Any
 
@@ -150,7 +150,7 @@ def _cached_u32_1(val: int) -> mx.array:
     return mx.array([int(val)], dtype=mx.uint32)
 
 
-_TWO_PI_OVER_2P64: float = (2.0 * math.pi) / float(1 << 64)
+_TWO_PI_OVER_2P64: float = b1._TWO_PI_OVER_2P64
 
 
 def _rope_phase_inc_tables(dims: int, theta: float) -> tuple[mx.array, mx.array, mx.array]:
@@ -173,14 +173,15 @@ def _rope_phase_inc_tables(dims: int, theta: float) -> tuple[mx.array, mx.array,
     for w in w_u64:
         w_u32.append(w & 0xFFFFFFFF)
         w_u32.append((w >> 32) & 0xFFFFFFFF)
-    return (
-        mx.array(inv_f64, dtype=mx.float32),
-        mx.array(w_u64, dtype=mx.uint64),
-        mx.array(w_u32, dtype=mx.uint32),
+    w_u32_arr = mx.array(w_u32, dtype=mx.uint32)
+    # Assemble uint64 from packed uint32 lo/hi so values >= 2^63 (e.g. 0 < theta < 1) avoid signed int64 cast.
+    w_u64_arr = w_u32_arr[0::2].astype(mx.uint64) | (
+        w_u32_arr[1::2].astype(mx.uint64) << mx.array(32, dtype=mx.uint64)
     )
+    return mx.array(inv_f64, dtype=mx.float32), w_u64_arr, w_u32_arr
 
 
-@mx.compile
+@partial(mx.compile, shapeless=True)
 def _modular_phase_rad(positions, phase_inc_u64):
     # Exact two's-complement mod-2^64 phase accumulation (mirrors `qsa_indexer_32b` Q0.64 turns)
     # before scaling the signed fractional turn in [-0.5, 0.5) to FP32 radians in [-pi, pi].
@@ -2965,7 +2966,7 @@ class Qwen4SparseAttention(nn.Module):
                 projected["k"],
                 self.q_norm.scale,
                 self.k_norm.scale,
-                self.rotary_emb.inv_freq,
+                self.rotary_emb._phase_inc_u32,
                 pos_arr,
                 self.q_norm.eps,
             )
@@ -3237,7 +3238,7 @@ class Qwen4SparseAttention(nn.Module):
                 projected["k"],
                 self.q_norm.scale,
                 self.k_norm.scale,
-                self.rotary_emb.inv_freq,
+                self.rotary_emb._phase_inc_u32,
                 positions[0],
                 self.q_norm.eps,
             )
