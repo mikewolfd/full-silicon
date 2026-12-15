@@ -336,6 +336,26 @@ def test_tree_wy_nan_padded_ragged_ring_deferred_commit_cpu() -> None:
         for p_after, p_before in zip(st_q, st_q_before):
             np.testing.assert_array_equal(_raw_bits(p_after), p_before)
 
+    # Verify centered odd 1.00/15 bound (<= 1/30 * sc) and nib==0 zero-init sentinel parity in tree verify.
+    c_ef, s_ef, e_ef = quantize_gdn_state_ef4(s0_mx)
+    deq_ef = gdn_k.dequantize_gdn_state_ef4(c_ef, s_ef, e_ef)
+    mx.eval(c_ef, s_ef, e_ef, deq_ef)
+    sc_el = np.repeat(np.asarray(s_ef.astype(mx.float32)), 32, axis=-1)
+    assert np.all(np.abs(np.asarray(deq_ef) - np.asarray(s0_mx)) <= (1.0 / 30.0) * sc_el + 1e-6)
+    ring_i8 = ReplaySsmRingBuffer(window_size=16)
+    ring_i8.append_ragged(mx.array(rk_np[:, :6]), mx.array(rv_np[:, :6]), valid_lengths=[6, 0], log_g=mx.array(rlg_np[:, :6]))
+    y_i8, vt_i8 = gdn_tree_wy_verify(
+        mx.array(q_np), mx.array(k_np), mx.array(v_np), mx.array(g_np), mx.array(beta_np),
+        (c_ef, s_ef), parents, state_mode="int8_blk32", exact_order=False, ring_buffer=ring_i8,
+    )
+    y_sent, vt_sent = gdn_tree_wy_verify(
+        mx.array(q_np), mx.array(k_np), mx.array(v_np), mx.array(g_np), mx.array(beta_np),
+        (c_ef, s_ef, mx.zeros_like(e_ef)), parents, state_mode="int8_ef4", exact_order=False, ring_buffer=ring_i8,
+    )
+    mx.eval(y_i8, vt_i8, y_sent, vt_sent)
+    np.testing.assert_array_equal(_raw_bits(y_sent), _raw_bits(y_i8))
+    np.testing.assert_array_equal(_raw_bits(vt_sent), _raw_bits(vt_i8))
+
 
 def test_fallback_no_mx_stack_loop_and_no_hardcoded_const_device_cpu() -> None:
     """Verify fallback eliminated `O(N^3)` `mx.stack` loops and `gdn_kernels.py` uses overloaded state loads."""
@@ -513,3 +533,16 @@ def test_opa7_spill_guard_const_device_and_tg_sram_budget_cpu() -> None:
         assert (r.tg_sram_bytes or 0) <= 16384, (
             f"{r.key}: tg={r.tg_sram_bytes} B > 16384 B"
         )
+
+
+def test_int8_ef4_metal_template_constants_and_fp32_step_parity_cpu() -> None:
+    """Verify Metal template sources embed exact 1.00/15 centered-odd constants matching float32(1/15)."""
+    assert gdn_k.GDN_EF4_DECAY == 1.0
+    assert gdn_k._EF4_DENOM == 15.0
+    assert "15.0f" in gdn_k._EF4_CODES_FROM_ST
+    assert "14.0f" not in gdn_k._EF4_CODES_FROM_ST
+    step_lit = f"{gdn_k._EF4_STEP:.9g}f"
+    load_src, store_src, _, _ = gdn_k._gdn_state_io("i8_ef4", suffix="_in", row="size_t(n)")
+    assert f"constexpr float kEfStep = {step_lit};" in load_src
+    assert "15.0f" in store_src and "14.0f" not in store_src
+    assert np.float32(float(f"{gdn_k._EF4_STEP:.9g}")) == np.float32(1.0) / np.float32(15.0)

@@ -29,6 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import time
@@ -106,7 +107,16 @@ _LHS_REPEAT_CACHE: dict[tuple[int, int], mx.array] = {}
 _ALPHA_CACHE: dict[tuple[float, ...], mx.array] = {}
 
 
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _metal_active() -> bool:
+    if _cpu_only_env():
+        return False
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
@@ -303,6 +313,8 @@ def _nearest_e8_warped_2b(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact nearest point in warped 2-bit ``E_8`` codebook ``L0 U L1`` preserving ``D_8`` bit-0 parity."""
     v2 = np.asarray(v, dtype=np.float64).reshape(-1, E8_DIM)
+    if not bool(np.all(np.isfinite(v2))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
     y0, u0, d0 = _nearest_d8_warped_4(v2, l0)
     y1, u1, d1 = _nearest_d8_warped_4(v2, l1)
     coset = (d1 < d0).astype(np.uint32)
@@ -374,6 +386,8 @@ def nearest_d8(x: np.ndarray) -> np.ndarray:
     v = np.asarray(x, dtype=np.float64)
     orig_shape = v.shape
     v2 = v.reshape(-1, E8_DIM)
+    if not bool(np.all(np.isfinite(v2))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
     f = np.rint(v2)
     diff = v2 - f
     parity_odd = (np.sum(f.astype(np.int64), axis=-1) & 1) != 0
@@ -409,6 +423,8 @@ def nearest_e8(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def nearest_d8_bounded(v: np.ndarray, lo: int, hi: int) -> np.ndarray:
     """Exact nearest point in ``D_8 intersect [lo, hi]^8`` via separable convex parity flip."""
     v2 = np.asarray(v, dtype=np.float64).reshape(-1, E8_DIM)
+    if not bool(np.all(np.isfinite(v2))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
     f = np.clip(np.rint(v2), float(lo), float(hi))
     parity_odd = (np.sum(f.astype(np.int64), axis=-1) & 1) != 0
     if np.any(parity_odd):
@@ -605,16 +621,24 @@ def pack_e8_2b_cl1152(
     Non-aligned ``N`` or ``K % 64 == 0`` (e.g., ``N=133, K=192``) are losslessly zero-scale-padded.
     """
     c_u32 = np.asarray(codes, dtype=np.uint32)
-    sc = np.asarray(scales, dtype=np.float16)
-    if c_u32.ndim != 3 or sc.ndim != 3:
+    sc_raw = np.asarray(scales)
+    if c_u32.ndim != 3 or sc_raw.ndim != 3:
         raise ValueError(
-            f"Expected 3D (E, N, *) tensors, got codes={c_u32.shape}, scales={sc.shape}"
+            f"Expected 3D (E, N, *) tensors, got codes={c_u32.shape}, scales={sc_raw.shape}"
         )
-    e_dim, n_dim, num_groups = sc.shape
+    e_dim, n_dim, num_groups = sc_raw.shape
     if c_u32.shape != (e_dim, n_dim, num_groups * 4):
         raise ValueError(
-            f"Shape mismatch for E8-2b cl1152: codes={c_u32.shape}, scales={sc.shape}"
+            f"Shape mismatch for E8-2b cl1152: codes={c_u32.shape}, scales={sc_raw.shape}"
         )
+    if sc_raw.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(f"Expected numeric scales array, got dtype {sc_raw.dtype}")
+    if not bool(np.all(np.isfinite(sc_raw))):
+        raise ValueError("Non-finite scale passed to pack_e8_2b_cl1152")
+    with np.errstate(over="ignore"):
+        sc = np.asarray(sc_raw, dtype=np.float16)
+    if not bool(np.all(np.isfinite(sc))):
+        raise ValueError("Non-finite scale passed to pack_e8_2b_cl1152 (overflows FP16 range)")
 
     n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
     pad_n = n_blk4 * E8_CL1152_TILE_ROWS - n_dim
@@ -1027,7 +1051,8 @@ def _e8_validate_restore_hessian(
         if bool(np.any(h_arr < 0.0)):
             raise ValueError(f"1D h_diag must be non-negative, got min {float(np.min(h_arr))}")
         if damp_f > 0.0:
-            mean_h = float(np.mean(h_arr))
+            alive = h_arr > 1e-12
+            mean_h = float(np.mean(h_arr[alive])) if bool(np.any(alive)) else 0.0
             if mean_h > 0.0:
                 h_arr = h_arr + damp_f * mean_h
         return np.ascontiguousarray(h_arr, dtype=np.float64)
@@ -1037,7 +1062,9 @@ def _e8_validate_restore_hessian(
                 f"Expected 2D full-rank Hessian of shape ({k_dim}, {k_dim}), got {h_arr.shape}"
             )
         if damp_f > 0.0:
-            mean_d = float(np.mean(np.diag(h_arr)))
+            diag = np.diag(h_arr)
+            alive = diag > 1e-12
+            mean_d = float(np.mean(diag[alive])) if bool(np.any(alive)) else 0.0
             if mean_d > 0.0:
                 h_arr = h_arr + (damp_f * mean_d) * np.eye(k_dim, dtype=np.float64)
         return np.ascontiguousarray(h_arr, dtype=np.float64)
@@ -1450,6 +1477,8 @@ def quantize_e8_block(
     e_dim, n_dim, k_dim = w_f64.shape
     if k_dim % E8_GROUP_SIZE != 0:
         raise ValueError(f"K={k_dim} must be divisible by {E8_GROUP_SIZE}")
+    if not bool(np.all(np.isfinite(w_f64))):
+        raise ValueError("w must contain only finite values (found NaN or Inf)")
 
     num_groups = k_dim // E8_GROUP_SIZE
     wg = w_f64.reshape(e_dim * n_dim * num_groups, E8_GROUP_SIZE // E8_DIM, E8_DIM)
@@ -1469,6 +1498,8 @@ def quantize_e8_block(
             if alpha_grid is None
             else tuple(float(a) for a in alpha_grid)
         )
+        if not eff_alphas or not all(math.isfinite(a) for a in eff_alphas):
+            raise ValueError("alpha_grid must be non-empty and contain only finite values")
         for sign in (1.0, -1.0):
             wg_s = wg if sign > 0.0 else -wg
             wn_s = wn if sign > 0.0 else -wn
@@ -1486,7 +1517,7 @@ def quantize_e8_block(
                     ),
                     0.0,
                 )
-                s_mag_f16 = s_opt.astype(np.float16)
+                s_mag_f16 = np.clip(s_opt, 0.0, 65504.0).astype(np.float16)
                 s_signed = s_mag_f16 if sign > 0.0 else (-s_mag_f16)
                 s_f16 = np.where(
                     s_mag_f16 == np.float16(0.0), np.float16(0.0), s_signed
@@ -1501,6 +1532,8 @@ def quantize_e8_block(
     else:
         if alpha_grid is None:
             alpha_grid = DEFAULT_E8_ALPHA_GRID_2B if bits == 2 else DEFAULT_E8_ALPHA_GRID_3B
+        if not alpha_grid or not all(math.isfinite(float(a)) for a in alpha_grid):
+            raise ValueError("alpha_grid must be non-empty and contain only finite values")
 
         for alpha in alpha_grid:
             y_flat, u_flat, c_flat = nearest_e8_bounded(
@@ -1513,7 +1546,7 @@ def quantize_e8_block(
                 np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12),
                 0.0,
             )
-            s_f16 = s_opt.astype(np.float16)
+            s_f16 = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
             xh = yg * s_f16.astype(np.float64)[:, None, None]
             err = np.sum((wg - xh) ** 2, axis=(1, 2))
             better = err < best_err

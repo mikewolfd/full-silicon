@@ -848,7 +848,8 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "command", "") != "HEAD":
+            self.wfile.write(body)
         self.wfile.flush()
         if half_close:
             try:
@@ -1114,10 +1115,10 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 self._handle_upload_bundle()
                 return
             if n == 3:
-                if method != "GET":
+                if method not in ("GET", "HEAD"):
                     raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
                 bundle_id = _validate_bundle_id(unquote(parts[2]))
-                self._handle_download_bundle(bundle_id)
+                self._handle_download_bundle(bundle_id, head_only=(method == "HEAD"))
                 return
             raise NotFoundError("Route not found")
 
@@ -1585,14 +1586,36 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _handle_download_bundle(self, bundle_id: str) -> None:
+    def _handle_download_bundle(self, bundle_id: str, *, head_only: bool = False) -> None:
         coord = self.server.coordinator
-        coord.store.get_bundle(bundle_id)
+        meta = coord.store.get_bundle(bundle_id)
         target = coord._bundles_dir / f"{bundle_id}.tar.gz"
         real_root = os.path.realpath(str(coord._bundles_dir))
         real_target = os.path.realpath(str(target))
         if not real_target.startswith(real_root + os.sep) or not target.is_file():
             raise NotFoundError(f"bundle {bundle_id!r} not found")
+        if head_only:
+            try:
+                st = target.stat()
+                if not target.is_file():
+                    raise NotFoundError(f"bundle {bundle_id!r} not found")
+                size = st.st_size
+            except FileNotFoundError as exc:
+                raise NotFoundError(f"bundle {bundle_id!r} not found") from exc
+            recorded_size = int(meta.get("size_bytes", -1))
+            if recorded_size >= 0 and size != recorded_size:
+                raise NotFoundError(f"bundle {bundle_id!r} not found")
+            # Refresh bundle timestamp so disk GC respects recent dedup reuse.
+            coord.store.record_bundle(bundle_id=bundle_id, sha256=bundle_id, size_bytes=size)
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", CONTENT_TYPE_OCTET_STREAM)
+            self.send_header("Content-Length", str(size))
+            self.send_header(HEADER_SHA256, bundle_id)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            return
         self._send_file(target)
 
     def _handle_upload_artifact(self, job_id: str) -> None:

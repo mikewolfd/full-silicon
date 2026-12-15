@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 from typing import Any
+import warnings
 
 import mlx.core as mx
 import numpy as np
@@ -41,6 +42,8 @@ class Qwen3KktPackReport:
     tensors_copied: int
     quant_method: str = "rtn"
     lock_telemetry: dict[str, Any] | None = None
+    tensors_preserved_verbatim: int = 0
+    cascaded_repack: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -53,9 +56,12 @@ class Qwen3KktPackReport:
             "scale_dtype": self.scale_dtype,
             "tensors_requantized": self.tensors_requantized,
             "tensors_copied": self.tensors_copied,
+            "tensors_preserved_verbatim": self.tensors_preserved_verbatim,
         }
         if self.lock_telemetry is not None:
             out["lock_telemetry"] = dict(self.lock_telemetry)
+        if self.cascaded_repack is not None:
+            out["cascaded_repack"] = dict(self.cascaded_repack)
         return out
 
 
@@ -153,9 +159,31 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
         mx.set_default_device(mx.gpu if (device == "gpu" and mx.metal.is_available()) else mx.cpu)
         requantized = 0
         copied = 0
+        preserved_verbatim = 0
+        cascaded_repack_projections = 0
+        cascaded_transitions: set[str] = set()
+        same_group_boundaries = False
+        repack_rel_rms_sum = 0.0
         seen_layers: set[int] = set()
         used_scale_dtypes: set[str] = set()
         quant_overrides: dict[str, dict[str, Any]] = {}
+
+        def _resolve_stem_src_quant(stem_name: str, w_arr: mx.array, s_arr: mx.array) -> tuple[int, int]:
+            stem_cfg = qcfg.get(stem_name)
+            if isinstance(stem_cfg, Mapping) and ("bits" in stem_cfg or "group_size" in stem_cfg):
+                return int(stem_cfg.get("bits", src_bits)), int(stem_cfg.get("group_size", src_gs))
+            if "bits" in qcfg or "group_size" in qcfg:
+                return int(src_bits), int(src_gs)
+            # Infer from packed uint32 weight & scale column ratio when config lacks quantization block.
+            if w_arr.ndim >= 2 and s_arr.ndim >= 2:
+                w_cols = int(w_arr.shape[-1])
+                s_cols = int(s_arr.shape[-1])
+                for gs_cand in (int(group_size), 64, 32, 128):
+                    in_f = s_cols * gs_cand
+                    for b_cand in (4, 8, 3, 2, 6):
+                        if (in_f * b_cand) == (w_cols * 32):
+                            return b_cand, gs_cand
+            return int(src_bits), int(src_gs)
 
         try:
             shard_paths = sorted(sdir.glob("*.safetensors"))
@@ -164,38 +192,82 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
             for sp in shard_paths:
                 tensors: dict[str, mx.array] = mx.load(str(sp))  # type: ignore[assignment]
                 out_tensors: dict[str, mx.array] = {}
-                skip_keys: set[str] = set()
-                for k, arr in tensors.items():
-                    if k in skip_keys:
-                        continue
+                # Pre-index MLP stems & their .scales/.biases before iterating so alphabetical
+                # ordering never copies/counts .biases or .scales ahead of .weight (fs-bgpy).
+                mlp_stems: dict[str, tuple[int, int]] = {}
+                mlp_aux_keys: set[str] = set()
+                for k in tensors:
                     m = _MLP_LAYER_RE.search(k)
-                    if m is None:
+                    if m is not None:
+                        li = int(m.group(1))
+                        stem = k[: -len(".weight")]
+                        mlp_stems[stem] = (li, 4 if li in layers_4b_set else 3)
+                        mlp_aux_keys.add(f"{stem}.scales")
+                        mlp_aux_keys.add(f"{stem}.biases")
+
+                for k, arr in tensors.items():
+                    if k in mlp_aux_keys:
+                        continue
+                    stem = k[: -len(".weight")] if k.endswith(".weight") else ""
+                    if stem not in mlp_stems:
                         out_tensors[k] = arr
                         copied += 1
                         continue
-                    li = int(m.group(1))
+                    li, target_bits = mlp_stems[stem]
                     seen_layers.add(li)
-                    stem = k[: -len(".weight")]
-                    target_bits = 4 if li in layers_4b_set else 3
                     s_key = f"{stem}.scales"
                     b_key = f"{stem}.biases"
                     if s_key in tensors:
+                        s_arr = tensors[s_key]
+                        layer_src_bits, layer_src_gs = _resolve_stem_src_quant(stem, arr, s_arr)
+                        if target_bits == layer_src_bits and int(group_size) == layer_src_gs:
+                            # Bit-exact verbatim copy: zero double-quantization, zero code flips,
+                            # zero scale drift (fs-bgpy / Paper 10 Thm 7(i)).
+                            out_tensors[k] = arr
+                            out_tensors[s_key] = s_arr
+                            copied += 2
+                            if b_key in tensors:
+                                out_tensors[b_key] = tensors[b_key]
+                                copied += 1
+                            used_scale_dtypes.add("float16" if s_arr.dtype == mx.float16 else "bfloat16")
+                            quant_overrides[stem] = {"group_size": int(layer_src_gs), "bits": int(target_bits)}
+                            preserved_verbatim += 1
+                            continue
                         w_dense = mx.dequantize(
                             arr,
-                            tensors[s_key],
+                            s_arr,
                             tensors.get(b_key),
-                            group_size=src_gs,
-                            bits=src_bits,
+                            group_size=layer_src_gs,
+                            bits=layer_src_bits,
                             mode="affine",
                         )
-                        skip_keys.add(s_key)
-                        if b_key in tensors:
-                            skip_keys.add(b_key)
+                        wq, sq, bq, used_dt = _quantize_affine_safe_scale(
+                            w_dense, bits=target_bits, group_size=group_size, scale_dtype=scale_dtype
+                        )
+                        w_re = mx.dequantize(
+                            wq,
+                            sq,
+                            bq,
+                            group_size=group_size,
+                            bits=target_bits,
+                            mode="affine",
+                        )
+                        w_src_f32 = w_dense.astype(mx.float32)  # guard: allow-fp32
+                        w_re_f32 = w_re.astype(mx.float32)  # guard: allow-fp32
+                        err_rms = mx.sqrt(mx.mean(mx.square(w_re_f32 - w_src_f32)))
+                        src_rms = mx.sqrt(mx.mean(mx.square(w_src_f32)))
+                        mx.eval(err_rms, src_rms)  # guard: allow-eval
+                        repack_rel_rms_sum += float(err_rms.item()) / max(float(src_rms.item()), 1e-12)
+                        cascaded_repack_projections += 1
+                        cascaded_transitions.add(
+                            f"affine_q{layer_src_bits}_g{layer_src_gs}->affine_q{target_bits}_g{int(group_size)}"
+                        )
+                        if int(group_size) == layer_src_gs:
+                            same_group_boundaries = True
                     else:
-                        w_dense = arr
-                    wq, sq, bq, used_dt = _quantize_affine_safe_scale(
-                        w_dense, bits=target_bits, group_size=group_size, scale_dtype=scale_dtype
-                    )
+                        wq, sq, bq, used_dt = _quantize_affine_safe_scale(
+                            arr, bits=target_bits, group_size=group_size, scale_dtype=scale_dtype
+                        )
                     used_scale_dtypes.add(used_dt)
                     out_tensors[f"{stem}.weight"] = wq
                     out_tensors[f"{stem}.scales"] = sq
@@ -221,6 +293,36 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
             if aux.is_file() and aux.suffix != ".safetensors" and aux.name != "config.json":
                 shutil.copy2(aux, odir / aux.name)
 
+        collinearity_risk = "none"
+        if cascaded_repack_projections > 0:
+            collinearity_risk = "moderate" if same_group_boundaries else "low"
+        cascaded_warning: str | None = None
+        if cascaded_repack_projections > 0:
+            trans_str = ", ".join(sorted(cascaded_transitions))
+            cascaded_warning = (
+                f"Cascaded lossy repack on {cascaded_repack_projections} MLP projection(s) ({trans_str}): "
+                "re-quantizing from a pre-quantized affine source adds +12-13% excess MSE (-0.54 dB) "
+                "from positive error collinearity (Paper 10 Thm 7(i)); prefer a BF16 source when available."
+            )
+            warnings.warn(cascaded_warning, UserWarning, stacklevel=2)
+        cascaded_repack_meta: dict[str, Any] = {
+            "is_cascaded_repack": bool(cascaded_repack_projections > 0),
+            "cascaded_repack_projections": int(cascaded_repack_projections),
+            "preserved_verbatim_projections": int(preserved_verbatim),
+            "transitions": sorted(cascaded_transitions),
+            "collinearity_check": {
+                "same_group_boundaries": bool(same_group_boundaries),
+                "collinearity_risk": collinearity_risk,
+                "expected_rho_h_sign": "positive" if same_group_boundaries else "none",
+                "mean_repack_rel_rms": (
+                    round(float(repack_rel_rms_sum / cascaded_repack_projections), 6)
+                    if cascaded_repack_projections > 0
+                    else 0.0
+                ),
+            },
+            "warning": cascaded_warning,
+        }
+
         q_out = dict(cfg.get("quantization") or {"group_size": int(group_size), "bits": 4})
         q_out.update(quant_overrides)
         cfg["quantization"] = q_out
@@ -230,6 +332,7 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
             "layers_4b": sorted(layers_4b_set),
             "scale_dtype": eff_scale_dtype,
             "kkt_allocation": kkt_meta,
+            "cascaded_repack": cascaded_repack_meta,
         }
         (odir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
@@ -247,6 +350,8 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
             tensors_copied=copied,
             quant_method="rtn",
             lock_telemetry=final_lock_telemetry,
+            tensors_preserved_verbatim=preserved_verbatim,
+            cascaded_repack=cascaded_repack_meta,
         )
         (odir / "kkt_pack_report.json").write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
         return report

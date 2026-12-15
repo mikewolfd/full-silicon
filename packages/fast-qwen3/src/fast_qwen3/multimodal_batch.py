@@ -22,6 +22,7 @@ from fast_shared.grammar import (
     GrammarHelper,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     detect_catastrophic_token_loop,
     safe_argmax_1d,
     sample_unconstrained,
@@ -995,7 +996,12 @@ def batched_multimodal_generate(
             ff_clean: list[int] = []
             stopped_ff = False
             if m_i is not None:
-                m_i.consume_token(tid)
+                vsz_mm = int(getattr(tokenizer, "vocab_size", 0) or 0) or None
+                if not consume_tokens_non_poisoning(
+                    m_i, [tid], allow_guard_fail_open=True, vocab_size=vsz_mm
+                ):
+                    done_w[w_i] = True
+                    return
                 if m_i.is_stopped():
                     done_w[w_i] = True
                     return
@@ -1012,8 +1018,12 @@ def batched_multimodal_generate(
                         break
                     ff_clean.append(fti)
                 if ff_clean:
-                    m_i.consume_tokens(ff_clean)
-                    ans_all[orig_i].extend(ff_clean)
+                    if consume_tokens_non_poisoning(
+                        m_i, ff_clean, allow_guard_fail_open=True, vocab_size=vsz_mm
+                    ):
+                        ans_all[orig_i].extend(ff_clean)
+                    else:
+                        ff_clean = []
                 if stopped_ff or m_i.is_stopped():
                     done_w[w_i] = True
                     hit_eos_all[orig_i] = stopped_ff

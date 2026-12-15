@@ -659,6 +659,7 @@ def render_kernel_sources(
             "output_names": ["Out"],
             "header": hdr,
             "source": f"""
+#pragma clang fp reassociate(off)
 uint row = threadgroup_position_in_grid.x;
 uint tid = thread_index_in_threadgroup;
 uint sg  = simdgroup_index_in_threadgroup;
@@ -666,19 +667,16 @@ uint lane = thread_index_in_simdgroup;
 
 auto xp = X + (size_t)row * {H}u;
 float ss = 0.0f;
-{{
-#pragma clang fp reassociate(off)
 for (uint i = tid; i < {H}u; i += 128u) {{
   float v = float(xp[i]);
   ss += v * v;
-}}
 }}
 float ws = simd_sum(ss);
 threadgroup float tg_s[4];
 if (lane == 0u) tg_s[sg] = ws;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 float tot = tg_s[0] + tg_s[1] + tg_s[2] + tg_s[3];
-float inv = rsqrt(tot * (1.0f / {float(H):.1f}f) + Params[0]);
+float inv = metal::precise::rsqrt(tot * (1.0f / {float(H):.1f}f) + Params[0]);
 
 device half* op = Out + (size_t)row * {H}u;
 for (uint i = tid; i < {H}u; i += 128u) {{
@@ -691,6 +689,7 @@ for (uint i = tid; i < {H}u; i += 128u) {{
             "output_names": ["OutF16", "OutF32"],
             "header": hdr,
             "source": f"""
+#pragma clang fp reassociate(off)
 uint row = threadgroup_position_in_grid.x;
 uint tid = thread_index_in_threadgroup;
 uint sg  = simdgroup_index_in_threadgroup;
@@ -698,19 +697,16 @@ uint lane = thread_index_in_simdgroup;
 
 auto xp = X + (size_t)row * {H}u;
 float ss = 0.0f;
-{{
-#pragma clang fp reassociate(off)
 for (uint i = tid; i < {H}u; i += 128u) {{
   float v = float(xp[i]);
   ss += v * v;
-}}
 }}
 float ws = simd_sum(ss);
 threadgroup float tg_s[4];
 if (lane == 0u) tg_s[sg] = ws;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 float tot = tg_s[0] + tg_s[1] + tg_s[2] + tg_s[3];
-float inv = rsqrt(tot * (1.0f / {float(H):.1f}f) + Params[0]);
+float inv = metal::precise::rsqrt(tot * (1.0f / {float(H):.1f}f) + Params[0]);
 
 device half* op16 = OutF16 + (size_t)row * {H}u;
 device float* op32 = OutF32 + (size_t)row * {H}u;
@@ -726,6 +722,7 @@ for (uint i = tid; i < {H}u; i += 128u) {{
             "output_names": ["OutBF16", "OutF32"],
             "header": hdr,
             "source": f"""
+#pragma clang fp reassociate(off)
 uint row = threadgroup_position_in_grid.x;
 uint tid = thread_index_in_threadgroup;
 uint sg  = simdgroup_index_in_threadgroup;
@@ -733,19 +730,16 @@ uint lane = thread_index_in_simdgroup;
 
 size_t base = (size_t)row * {H}u;
 float ss = 0.0f;
-{{
-#pragma clang fp reassociate(off)
 for (uint i = tid; i < {H}u; i += 128u) {{
   float v = float(X[base + i]);
   ss += v * v;
-}}
 }}
 float ws = simd_sum(ss);
 threadgroup float tg_s[4];
 if (lane == 0u) tg_s[sg] = ws;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 float tot = tg_s[0] + tg_s[1] + tg_s[2] + tg_s[3];
-float inv = rsqrt(tot * (1.0f / {float(H):.1f}f) + float(Params[0]));
+float inv = metal::precise::rsqrt(tot * (1.0f / {float(H):.1f}f) + float(Params[0]));
 
 for (uint i = tid; i < {H}u; i += 128u) {{
   float val = float(X[base + i]) * inv * float(W[i]);

@@ -753,6 +753,37 @@ def _engine_defaults_document_prefix(engine: Any) -> bool:
     return bool(getattr(tok, "document_prefix", "") and hasattr(tok, "encode_contextual_document"))
 
 
+_EMB2_Q512_QR_VECTOR_SPACE = "emb2_q512_qr_v1"
+_EMB2_Q512_DIM = 512
+
+
+def _resolve_embedding_api_vector_space(
+    raw_vector_space: Any,
+    *,
+    req_dims: Any,
+    target_dim: int,
+) -> tuple[str, str | None, int]:
+    """Validate HTTP API `vector_space` selector (`None` defaults to `'mrl'`; fail closed on mismatch)."""
+    if raw_vector_space is None:
+        return "mrl", None, target_dim
+    if isinstance(raw_vector_space, (bool, np.bool_)) or not isinstance(raw_vector_space, str):
+        raise ValueError(
+            f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+        )
+    if raw_vector_space == "mrl":
+        return "mrl", "mrl", target_dim
+    if raw_vector_space in ("q512_qr", _EMB2_Q512_QR_VECTOR_SPACE):
+        if req_dims is not None and int(target_dim) != _EMB2_Q512_DIM:
+            raise ValueError(
+                f"vector_space={raw_vector_space!r} requires dimensions={_EMB2_Q512_DIM} (or omitted), "
+                f"got dimensions={req_dims!r}"
+            )
+        return _EMB2_Q512_QR_VECTOR_SPACE, _EMB2_Q512_QR_VECTOR_SPACE, _EMB2_Q512_DIM
+    raise ValueError(
+        f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+    )
+
+
 def run_embedding_request(
     engine: Any,
     req: dict[str, Any],
@@ -786,6 +817,7 @@ def run_embedding_request(
     max_dim = int(getattr(engine, "max_dim", default_dim))
     supports_dims = bool(getattr(engine, "supports_dimensions", False))
     req_dims = extract_request_param(req, "dimensions")
+    req_vector_space = extract_request_param(req, "vector_space", None)
     try:
         target_dim = resolve_embedding_dim(
             req_dims,
@@ -793,17 +825,36 @@ def run_embedding_request(
             default_dim=default_dim,
             supports_dimensions=supports_dims,
         )
+        enc_vector_space, resp_vector_space, target_dim = _resolve_embedding_api_vector_space(
+            req_vector_space,
+            req_dims=req_dims,
+            target_dim=target_dim,
+        )
     except ValueError as exc:
         return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}
 
+    if enc_vector_space != "mrl" and not (
+        accepts_kwarg(getattr(engine, "encode_query", None), "vector_space")
+        or accepts_kwarg(getattr(engine, "encode_corpus", None), "vector_space")
+    ):
+        return 400, {
+            "error": {
+                "message": f"Engine {type(engine).__name__!r} does not support vector_space={req_vector_space!r}",
+                "type": "invalid_request_error",
+            }
+        }
+
     req_model = str(req.get("model") or eff_model)
     if not texts:
-        return 200, {
+        empty_resp: dict[str, Any] = {
             "object": "list",
             "data": [],
             "model": req_model,
             "usage": {"prompt_tokens": 0, "total_tokens": 0},
         }
+        if resp_vector_space is not None:
+            empty_resp["vector_space"] = resp_vector_space
+        return 200, empty_resp
 
     defaults_doc_prefix = _engine_defaults_document_prefix(engine)
     raw_add_query = extract_request_param(req, "add_query_prefix", None)
@@ -860,30 +911,58 @@ def run_embedding_request(
 
     prompt_tokens = sum(len(x) for x in tok_lists)
     eng_lock = lock if lock is not None else get_engine_lock(engine)
-    with eng_lock:
-        if not use_doc_span and len(tok_lists) == 1 and (is_single_query or len(tok_lists[0]) <= ane_query_max_len):
-            q_kw: dict[str, Any] = {}
-            if req_dims is not None and accepts_kwarg(engine.encode_query, "dimensions"):
-                q_kw["dimensions"] = target_dim
-            if mode is not None:
-                if accepts_kwarg(engine.encode_query, "mode"):
-                    q_kw["mode"] = mode
-                elif accepts_kwarg(engine.encode_query, "prefer_ane"):
-                    if mode == "gpu":
-                        q_kw["prefer_ane"] = False
-                    elif mode == "ane":
-                        q_kw["prefer_ane"] = True
-            vecs = engine.encode_query(tok_lists[0], **q_kw)[None, :]
-        else:
-            c_kw: dict[str, Any] = {"mode": mode}
-            if req_dims is not None and accepts_kwarg(engine.encode_corpus, "dimensions"):
-                c_kw["dimensions"] = target_dim
-            if use_doc_span:
-                c_kw["exclude_document_prefix"] = True
-            vecs = engine.encode_corpus(tok_lists, **c_kw)
-        clear_mlx_arena(256)
+    try:
+        with eng_lock:
+            if not use_doc_span and len(tok_lists) == 1 and (is_single_query or len(tok_lists[0]) <= ane_query_max_len):
+                q_kw: dict[str, Any] = {}
+                if (req_dims is not None or enc_vector_space != "mrl") and accepts_kwarg(engine.encode_query, "dimensions"):
+                    q_kw["dimensions"] = target_dim
+                if accepts_kwarg(engine.encode_query, "vector_space"):
+                    q_kw["vector_space"] = enc_vector_space
+                elif enc_vector_space != "mrl":
+                    raise ValueError(
+                        f"Engine {type(engine).__name__!r}.encode_query does not support vector_space={req_vector_space!r}"
+                    )
+                if mode is not None:
+                    if accepts_kwarg(engine.encode_query, "mode"):
+                        q_kw["mode"] = mode
+                    elif accepts_kwarg(engine.encode_query, "prefer_ane"):
+                        if mode == "gpu":
+                            q_kw["prefer_ane"] = False
+                        elif mode == "ane":
+                            q_kw["prefer_ane"] = True
+                vecs = engine.encode_query(tok_lists[0], **q_kw)[None, :]
+            else:
+                c_kw: dict[str, Any] = {"mode": mode}
+                if (req_dims is not None or enc_vector_space != "mrl") and accepts_kwarg(engine.encode_corpus, "dimensions"):
+                    c_kw["dimensions"] = target_dim
+                if accepts_kwarg(engine.encode_corpus, "vector_space"):
+                    c_kw["vector_space"] = enc_vector_space
+                elif enc_vector_space != "mrl":
+                    raise ValueError(
+                        f"Engine {type(engine).__name__!r}.encode_corpus does not support vector_space={req_vector_space!r}"
+                    )
+                if use_doc_span:
+                    c_kw["exclude_document_prefix"] = True
+                vecs = engine.encode_corpus(tok_lists, **c_kw)
+            clear_mlx_arena(256)
+    except ValueError as exc:
+        return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}
 
-    vecs = truncate_and_normalize(vecs, target_dim)
+    if enc_vector_space != "mrl":
+        vecs = np.asarray(vecs, dtype=np.float32)
+        if vecs.ndim != 2 or int(vecs.shape[1]) != target_dim:
+            return 400, {
+                "error": {
+                    "message": (
+                        f"Expected {target_dim}D vectors for vector_space={enc_vector_space!r}, "
+                        f"got shape {vecs.shape} (MRL prefix truncation is disallowed)"
+                    ),
+                    "type": "invalid_request_error",
+                }
+            }
+    else:
+        vecs = truncate_and_normalize(vecs, target_dim)
     arr = np.asarray(vecs, dtype="<f4")
     if enc_fmt == "base64":
         data = [
@@ -893,12 +972,15 @@ def run_embedding_request(
     else:
         vecs_list = arr.astype(np.float32).tolist()
         data = [{"object": "embedding", "index": i, "embedding": vecs_list[i]} for i in range(len(vecs_list))]
-    return 200, {
+    resp: dict[str, Any] = {
         "object": "list",
         "data": data,
         "model": req_model,
         "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
     }
+    if resp_vector_space is not None:
+        resp["vector_space"] = resp_vector_space
+    return 200, resp
 
 
 def make_embedding_handler(

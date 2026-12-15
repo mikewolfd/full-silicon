@@ -1,0 +1,14 @@
+{
+  "svb_perlist": {
+    "ram_b_per_id": 10.903,
+    "wire_zstd19_b_per_id": 6.016
+  },
+  "ag_hybrid_perlist": {
+    "ram_b_per_id": 7.391,
+    "wire_zstd19_b_per_id": 6.26
+  },
+  "optpfd128_perlist": {
+    "ram_b_per_id": 7.182,
+    "wire_zstd19_b_per_id": 6.184
+  }
+}

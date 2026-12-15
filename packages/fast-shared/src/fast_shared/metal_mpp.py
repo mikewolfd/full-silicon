@@ -128,7 +128,7 @@ def make_mpp_gemm_source(
                 int r = tg_y + (int)idx[1];
                 int c = tg_x + (int)idx[0];
                 if (r < M && c < N) {
-                    cO[i] = static_cast<half>(cF[i] + (float)Bias[c] + (float)Res[r * N + c]);
+                    cO[i] = static_cast<half>(cF[i] + (float)Bias[c] + (float)Res[(size_t)r * (size_t)N + (size_t)c]);
                 }
             }
         }
@@ -222,7 +222,7 @@ def make_mpp_gemm_source(
                 int c = tg_x + (int)idx[0];
                 if (r < M && c < N) {{
                     float g = cF[i];
-                    float p = (float)PLI[r * N + c];
+                    float p = (float)PLI[(size_t)r * (size_t)N + (size_t)c];
                     cO[i] = static_cast<half>({gelu_expr} * p);
                 }}
             }}

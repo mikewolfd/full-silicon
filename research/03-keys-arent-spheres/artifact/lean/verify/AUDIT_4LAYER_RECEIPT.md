@@ -1,6 +1,7 @@
 # 4-Layer Mechanical Soundness Audit Receipt (`4D-Verify`)
 
 **Date:** 2026-12-09
+**Directory Archival Scope Note:** This receipt is retained verbatim from the multi-deliverable `4D-1` audit campaign. **Only Suite 1 (`Thm4D1Defs.lean`, `Thm4D1Spec.lean`, `Thm4D1Proofs.lean`, covering Paper #3 Theorems 1(b) & 5(c) in Groups 4–5 alongside 20 Paper #2 theorems in Groups 1–3) is bundled in `research/03-keys-arent-spheres/artifact/lean/`.** The unrelated Paper #5/#6 modules (`BW16FarkasShard*`, `D4LiuSpec`) and pre-archival workspace helpers (`verify/dump_types_*.lean`, `layer_b_vacuity_audit.py`, `layer_c_numerical_audit.py`) listed below are NOT present in this directory.
 **Auditor:** `4D-Verify` (independent, strictly read-only auditor; executed in an isolated pre-archival verification workspace prior to packaging `artifact/lean/verify/`)
 **Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0`, cached Mathlib `v4.36.0`)
 **Scope:**
@@ -135,9 +136,11 @@ To guarantee zero false negatives (neither parser artifacts nor downstream theor
 **Result: `35 / 35` PASS (ZERO vacuous proofs, ZERO contradictory hypothesis sets).** (Per-theorem logs summarized from the pre-archival `layer_b_isolated_results.json` run.)
 
 ### Non-Blocking Unused-Variable Linter Notes (Informational)
-Lean's unused-variable linter flagged two hypotheses in `Thm4D1Proofs.lean` that are mathematically stronger than needed (matching the paper's physical domain hypotheses, NOT vacuity bugs):
+Lean's unused-variable linter flags four hypotheses in `Thm4D1Proofs.lean` that are mathematically redundant for the proof (matching the paper's physical domain hypotheses, NOT vacuity bugs):
 - `moe_layer_cake_integral_cap` (L963): `hf : 0 < f_max` is unused because the integral identity holds for all `f_max : ℝ` by linearity.
 - `cot_critical_no_finite_excursion` (L1253): `hq_lt : q_F < 1` is unused because no positive solution `E₁` exists for any `q_F ≥ qCrit(p_det)`.
+- `renyi2_fisher_quad_bound` (L1331): `hmax : ∀ y, p y ≤ p y₁` is unused because the variance inequality holds for any `y₁ : Fin V` (tightest when `y₁` attains `max_y p y`).
+- `block_hadamard_commutator_diag_entry` (L1942): `hg : 0 < g` is unused because `i : Fin g` already witnesses `0 < g` and `1 / (g : ℝ)` collects symbolically into `blockMean σ r`.
 
 ---
 

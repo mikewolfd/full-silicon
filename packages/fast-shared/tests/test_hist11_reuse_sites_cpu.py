@@ -190,12 +190,20 @@ def test_grammar_gather_topk_row58_bypass_and_parity_cpu(
 
     calls: list[tuple[tuple[int, ...], int]] = []
 
-    def _spy(scores: mx.array, complete: mx.array | None = None, *, k: int = 512, force_metal: bool = False) -> mx.array:
+    def _spy(
+        scores: mx.array,
+        complete: mx.array | None = None,
+        *,
+        k: int = 512,
+        force_metal: bool = False,
+        stable_ties: bool = False,
+    ) -> mx.array:
         calls.append((tuple(int(d) for d in scores.shape), int(k)))
         return tm._argpartition_topk_fallback(
             scores,
             mx.full(scores.shape[:-1], int(scores.shape[-1]), dtype=mx.int32) if complete is None else complete,
             int(k),
+            stable_ties=stable_ties,
         )
 
     monkeypatch.setattr(tm, "hist11_fp16bin_topk_f32_metal", _spy)
@@ -260,12 +268,21 @@ def test_chunked_dynamic_kl_row58_bypass_and_grad_parity_cpu(
 
     calls: list[tuple[tuple[int, ...], int]] = []
 
-    def _spy(scores: mx.array, complete: mx.array | None = None, *, k: int = 512, force_metal: bool = False) -> mx.array:
+    def _spy(
+        scores: mx.array,
+        complete: mx.array | None = None,
+        *,
+        k: int = 512,
+        force_metal: bool = False,
+        stable_ties: bool = False,
+    ) -> mx.array:
+        assert stable_ties is True
         calls.append((tuple(int(d) for d in scores.shape), int(k)))
         return tm._argpartition_topk_fallback(
             scores,
             mx.full(scores.shape[:-1], int(scores.shape[-1]), dtype=mx.int32) if complete is None else complete,
             int(k),
+            stable_ties=stable_ties,
         )
 
     monkeypatch.setattr(ch, "hist11_fp16bin_topk_f32_metal", _spy)

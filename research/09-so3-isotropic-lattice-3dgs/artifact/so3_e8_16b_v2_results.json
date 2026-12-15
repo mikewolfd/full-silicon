@@ -1,0 +1,215 @@
+{
+  "negative_controls": {
+    "e8_shell1_bijection_240": true,
+    "illegal_shell1_code_241_rejected": true,
+    "nocvp_3b_4b_exact_zero_err": true,
+    "voronoi_legal_3b_4b_exact_zero_err": true,
+    "adversarial_splats_finite_and_bitexact": true,
+    "ac_klt_cov_so3_rel_diff": 3.878779788308284e-16
+  },
+  "wire_format": {
+    "bytes_per_splat": 16.0,
+    "bits_per_splat": 128,
+    "layout": "uint32[4] zero-split-field (w0=Y_l12_32b, w1=Y_l3_24b|C1_l12_8b, w2=C1_l3_8b|DC_10+7+7b, w3=uFP16_scY_15b|r_l3_3b|r_c1_3b|r_c2_3b|C2_l12_8b)",
+    "n_quad": 1024,
+    "n_splats": 100000
+  },
+  "codecs": {
+    "SO3-E8-16B-v2 NoCVP (KLT, 36B)": {
+      "bytes_per_splat": 16.0,
+      "bit_exact_roundtrip_blocks_verified": 462144,
+      "bit_exact_roundtrip_failures": 0,
+      "psnr_clamp_db": 37.40831384565825,
+      "psnr_lin_db": 36.6757207859095,
+      "sh_sqnr_db": 24.60380860948787,
+      "graz_rmse": 0.018112642831028727,
+      "graz_p999": 0.14400698244571686,
+      "graz_max": 0.30623507499694824,
+      "all_max_err": 0.4459748864173889,
+      "by_band_mse_pct": {
+        "l0": 0.24,
+        "l1": 25.47,
+        "l2": 31.89,
+        "l3": 42.41
+      },
+      "by_material": {
+        "diffuse": {
+          "psnr_clamp_db": 44.06,
+          "graz_p999": 0.0332,
+          "graz_max": 0.0701
+        },
+        "glossy": {
+          "psnr_clamp_db": 43.57,
+          "graz_p999": 0.0326,
+          "graz_max": 0.0759
+        },
+        "metal": {
+          "psnr_clamp_db": 31.29,
+          "graz_p999": 0.1724,
+          "graz_max": 0.3062
+        }
+      },
+      "so3_64rot": {
+        "psnr_mean_db": 37.108775947908484,
+        "psnr_std_db": 0.06053343237602094,
+        "psnr_range_db": 0.2765046003861258,
+        "graz_p999_mean": 0.1286355279153213,
+        "graz_p999_std": 0.004736917407443325,
+        "graz_p999_range": 0.02432332932949066,
+        "l2_cv_pct": 1.3880313072684887,
+        "l4_cv_pct": 7.061177017714393,
+        "l6_cv_pct": 20.657730174905378,
+        "l4_max_min": 1.430478765671154,
+        "l6_max_min": 2.8319436578630968
+      },
+      "elapsed_s": 1.54
+    },
+    "SO3-E8-16B-v2 NoCVP (OPP, 0B)": {
+      "bytes_per_splat": 16.0,
+      "bit_exact_roundtrip_blocks_verified": 462144,
+      "bit_exact_roundtrip_failures": 0,
+      "psnr_clamp_db": 37.34388345515679,
+      "psnr_lin_db": 36.591803723909905,
+      "sh_sqnr_db": 24.520092666513577,
+      "graz_rmse": 0.018285155151279476,
+      "graz_p999": 0.1468363255262375,
+      "graz_max": 0.30768507719039917,
+      "all_max_err": 0.44027453660964966,
+      "by_band_mse_pct": {
+        "l0": 0.23,
+        "l1": 25.4,
+        "l2": 31.32,
+        "l3": 43.05
+      },
+      "by_material": {
+        "diffuse": {
+          "psnr_clamp_db": 44.1,
+          "graz_p999": 0.0329,
+          "graz_max": 0.0612
+        },
+        "glossy": {
+          "psnr_clamp_db": 43.58,
+          "graz_p999": 0.0324,
+          "graz_max": 0.0644
+        },
+        "metal": {
+          "psnr_clamp_db": 31.21,
+          "graz_p999": 0.1774,
+          "graz_max": 0.3077
+        }
+      },
+      "so3_64rot": {
+        "psnr_mean_db": 36.994764668895606,
+        "psnr_std_db": 0.053339265425855854,
+        "psnr_range_db": 0.23216240039532465,
+        "graz_p999_mean": 0.13146164012141526,
+        "graz_p999_std": 0.0047184691246847845,
+        "graz_p999_range": 0.02001633495092392,
+        "l2_cv_pct": 1.2242702550020037,
+        "l4_cv_pct": 5.5168792335006875,
+        "l6_cv_pct": 16.293583701231828,
+        "l4_max_min": 1.2774659056593607,
+        "l6_max_min": 2.060946359626236
+      },
+      "elapsed_s": 1.46
+    },
+    "SO3-E8-16B-v2 Legal-Voronoi (KLT, 36B)": {
+      "bytes_per_splat": 16.0,
+      "bit_exact_roundtrip_blocks_verified": 462144,
+      "bit_exact_roundtrip_failures": 0,
+      "psnr_clamp_db": 37.616690968822965,
+      "psnr_lin_db": 36.87297569882909,
+      "sh_sqnr_db": 24.800657541979838,
+      "graz_rmse": 0.017725230227149412,
+      "graz_p999": 0.14187800884246826,
+      "graz_max": 0.2941993474960327,
+      "all_max_err": 0.43860572576522827,
+      "by_band_mse_pct": {
+        "l0": 0.25,
+        "l1": 26.33,
+        "l2": 33.74,
+        "l3": 39.68
+      },
+      "by_material": {
+        "diffuse": {
+          "psnr_clamp_db": 44.38,
+          "graz_p999": 0.0325,
+          "graz_max": 0.0604
+        },
+        "glossy": {
+          "psnr_clamp_db": 43.86,
+          "graz_p999": 0.0323,
+          "graz_max": 0.0686
+        },
+        "metal": {
+          "psnr_clamp_db": 31.48,
+          "graz_p999": 0.1733,
+          "graz_max": 0.2942
+        }
+      },
+      "so3_64rot": {
+        "psnr_mean_db": 37.29832861480887,
+        "psnr_std_db": 0.04919107435338995,
+        "psnr_range_db": 0.23002542843240548,
+        "graz_p999_mean": 0.1269977028714493,
+        "graz_p999_std": 0.0051428353426287475,
+        "graz_p999_range": 0.02541874349117279,
+        "l2_cv_pct": 1.131511921152222,
+        "l4_cv_pct": 5.962927019208565,
+        "l6_cv_pct": 15.272338081264204,
+        "l4_max_min": 1.3468153817850081,
+        "l6_max_min": 1.8654817005637079
+      },
+      "elapsed_s": 5.17
+    },
+    "SO3-E8-16B-v2 Legal-Voronoi (OPP, 0B)": {
+      "bytes_per_splat": 16.0,
+      "bit_exact_roundtrip_blocks_verified": 462144,
+      "bit_exact_roundtrip_failures": 0,
+      "psnr_clamp_db": 37.55324326368095,
+      "psnr_lin_db": 36.79030011130224,
+      "sh_sqnr_db": 24.71828786957544,
+      "graz_rmse": 0.017849840501003404,
+      "graz_p999": 0.14388786256313324,
+      "graz_max": 0.2897593379020691,
+      "all_max_err": 0.4806537628173828,
+      "by_band_mse_pct": {
+        "l0": 0.24,
+        "l1": 26.21,
+        "l2": 33.04,
+        "l3": 40.5
+      },
+      "by_material": {
+        "diffuse": {
+          "psnr_clamp_db": 44.41,
+          "graz_p999": 0.0323,
+          "graz_max": 0.0669
+        },
+        "glossy": {
+          "psnr_clamp_db": 43.86,
+          "graz_p999": 0.0322,
+          "graz_max": 0.0718
+        },
+        "metal": {
+          "psnr_clamp_db": 31.4,
+          "graz_p999": 0.1763,
+          "graz_max": 0.2898
+        }
+      },
+      "so3_64rot": {
+        "psnr_mean_db": 37.17997342390415,
+        "psnr_std_db": 0.041073992359397266,
+        "psnr_range_db": 0.19054187234988973,
+        "graz_p999_mean": 0.1298772644950077,
+        "graz_p999_std": 0.004250387199705244,
+        "graz_p999_range": 0.022062554955482483,
+        "l2_cv_pct": 0.9457706827701865,
+        "l4_cv_pct": 5.388802662938867,
+        "l6_cv_pct": 14.809757805211943,
+        "l4_max_min": 1.2642517698433688,
+        "l6_max_min": 1.8816705724260088
+      },
+      "elapsed_s": 5.79
+    }
+  }
+}

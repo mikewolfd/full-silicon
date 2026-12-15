@@ -2,18 +2,23 @@
 """
 Full 4-Layer Mechanical Soundness Verification for `4C-Lean` (`Leech4CProofs`, Ticket `fs-25va`):
   - Layer 1 (Audit & Vacuity):
-      * Static `audit_lean_proof.py` on EVERY module in `lean4/` (0 sorry/admit/native_decide/axiom/unsafe).
+      * Static `audit_lean_proof.py` on EVERY module in `lean4_4c/` (0 sorry/admit/native_decide/axiom/unsafe).
       * Official `audit_lean_proof.py Leech4CProofs.lean --spec Leech4CSpec.lean --run-lean --vacuity-check` (12/12).
       * Raw kernel `Expr` equivalence (`Leech4CSpec` vs `Leech4CProofs`, 12/12 bit-for-bit identical).
       * `#print axioms` on all 12 theorems (strictly subset of `{propext, Classical.choice, Quot.sound}`).
   - Layer 2: `lake env leanchecker Leech4CProofs`
   - Layer 3: `lake env leanchecker-paranoid Leech4CProofs`
   - Layer 4: Independent Rust kernel `nanoda_bin` via `lake env leanexport`
-  - Layer C: Direct `.lean` parse of `Leech4CCensusData.lean` vs `audit_21_orbits_receipt.json` (307/307 & 21/21 parity)
+  - Layer C: Direct `.lean` parse of `Leech4CCensusData.lean` vs `../thm_4c/audit_21_orbits_receipt.json` (307/307 & 21/21 parity + exact rational checks)
   - Layer D Prep: Generate comment-stripped files in `verify/stripped/` for Fresh-Context Blind Referee.
+
+Use `--layer-c-only` to run the pure-stdlib Layer C census & 21-orbit parity check without invoking Lean.
 """
+import argparse
+from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -24,14 +29,17 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 AUDIT = Path(os.environ.get("AUDIT_LEAN_PROOF_PATH", str(REPO_ROOT / ".agents" / "skills" / "frontier-math-prover" / "scripts" / "audit_lean_proof.py")))
-SCRATCH = Path(__file__).resolve().parent.parent
-LEAN_DIR = SCRATCH
+LEAN_DIR = Path(__file__).resolve().parent.parent
 VERIFY_DIR = Path(__file__).resolve().parent
 STRIP_DIR = VERIFY_DIR / "stripped"
 OUT_JSON = VERIFY_DIR / "verify_4c_lean_receipt.json"
+AUDIT21_JSON = LEAN_DIR.parent / "thm_4c" / "audit_21_orbits_receipt.json"
 
 ENV = os.environ.copy()
-ENV["PATH"] = str(Path.home() / ".elan/bin") + ":" + ENV.get("PATH", "")
+_TOOLCHAIN_BIN = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+_PATH_PREFIX = [str(p) for p in (_TOOLCHAIN_BIN, Path.home() / ".elan/bin") if p.is_dir()]
+if _PATH_PREFIX:
+    ENV["PATH"] = ":".join(_PATH_PREFIX) + ":" + ENV.get("PATH", "")
 
 THEOREMS = [
     "g24_parameters",
@@ -93,7 +101,88 @@ def run_timed(cmd, cwd=LEAN_DIR):
     }
 
 
+CO0_ORDER = 8315553613086720000
+
+
+def verify_layer_c_census_parity() -> dict:
+    """Strictly verify Leech4CCensusData.lean against exact-Q sums and ../thm_4c/audit_21_orbits_receipt.json."""
+    census_src = (LEAN_DIR / "Leech4CCensusData.lean").read_text()
+    parsed = re.findall(r'⟨"([^"]+)",\s*(true|false),\s*(\d+),\s*(\d+)⟩', census_src)
+    assert len(parsed) == 307, f"Expected 307 parsed census rows, got {len(parsed)}"
+    idx21 = [int(x) for x in re.findall(r'⟨(\d+),\s*by decide⟩', census_src)]
+    assert len(idx21) == 21 and len(set(idx21)) == 21, f"Expected 21 unique uncounted indices, got {idx21}"
+
+    deep_count = sum(1 for _, d, _, _ in parsed if d == "true")
+    shallow_count = sum(1 for _, d, _, _ in parsed if d == "false")
+    assert deep_count == 23 and shallow_count == 284, f"Expected 23 deep + 284 shallow, got {deep_count} + {shallow_count}"
+
+    assert CO0_ORDER * 74613 == math.factorial(24)
+    total_vol = Fraction(0)
+    for idx, (_, _, g_s, svol_s) in enumerate(parsed):
+        g_i, svol_i = int(g_s), int(svol_s)
+        assert g_i > 0 and svol_i > 0, f"Non-positive entry at idx {idx}: g={g_i}, svol={svol_i}"
+        assert CO0_ORDER % g_i == 0, f"g={g_i} at idx {idx} does not divide |Co_0|"
+        total_vol += Fraction(svol_i, g_i)
+    assert total_vol == Fraction(74613, 1), f"Expected total sum 74613, got {total_vol}"
+
+    vol21 = sum(Fraction(int(parsed[i][3]), int(parsed[i][2])) for i in idx21)
+    share21 = vol21 / total_vol
+    assert share21 == Fraction(719, 162792), f"Expected 21-orbit share 719/162792, got {share21}"
+
+    assert AUDIT21_JSON.is_file(), f"Missing 21-orbit audit receipt: {AUDIT21_JSON}"
+    aud21 = json.loads(AUDIT21_JSON.read_text())
+    orbits21 = aud21.get("orbits_21")
+    assert isinstance(orbits21, list) and len(orbits21) == 21, (
+        f"Expected 21-element 'orbits_21' list in {AUDIT21_JSON}, got {type(orbits21).__name__}"
+        + (f" len={len(orbits21)}" if isinstance(orbits21, list) else "")
+    )
+    seen_idx = set()
+    for row in orbits21:
+        assert "shimada_number" in row, f"Missing shimada_number in {row}"
+        idx = int(row["shimada_number"]) - 1
+        assert idx in idx21, f"Orbit idx {idx} missing from Lean uncounted21List"
+        assert idx not in seen_idx, f"Duplicate orbit idx {idx} in orbits_21"
+        seen_idx.add(idx)
+        name_l, deep_l, g_l, svol_l = parsed[idx]
+        assert name_l == row["census_name"], f"name mismatch at idx {idx}: {name_l!r} vs {row['census_name']!r}"
+        assert (deep_l == "true") == (row["kind"] == "deep"), f"kind mismatch at idx {idx}: {deep_l} vs {row['kind']}"
+        assert int(g_l) == int(row["g_bcq"]), f"g mismatch at idx {idx}: {g_l} vs {row['g_bcq']}"
+        assert int(svol_l) == int(row["svol_24fact_vol"]), f"svol mismatch at idx {idx}: {svol_l} vs {row['svol_24fact_vol']}"
+    assert seen_idx == set(idx21), f"Index set mismatch: {seen_idx ^ set(idx21)}"
+
+    return {
+        "parsed_orbits": len(parsed),
+        "deep_count": deep_count,
+        "shallow_count": shallow_count,
+        "uncounted21_count": len(idx21),
+        "checked_orbits_21": len(seen_idx),
+        "total_vol_sum_exact": str(total_vol),
+        "share_21_exact": f"{share21.numerator}/{share21.denominator}",
+        "source_audit21_receipt": "../thm_4c/audit_21_orbits_receipt.json",
+        "exact_match_audit21": True,
+    }
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Verify 4C-Lean (Leech4CProofs) mechanical layers and Layer C census parity.")
+    parser.add_argument(
+        "--layer-c-only",
+        action="store_true",
+        help="Run only the pure-stdlib Layer C census and 21-orbit parity check (no Lean/nanoda invocation, no receipt overwrite).",
+    )
+    args = parser.parse_args()
+
+    if args.layer_c_only:
+        res = verify_layer_c_census_parity()
+        print(
+            f"[PASS] Layer C census parity: {res['parsed_orbits']}/307 rows "
+            f"({res['deep_count']} deep, {res['shallow_count']} shallow), "
+            f"sum={res['total_vol_sum_exact']}, 21-share={res['share_21_exact']}, "
+            f"{res['checked_orbits_21']}/21 orbits matched {res['source_audit21_receipt']}",
+            flush=True,
+        )
+        return
+
     VERIFY_DIR.mkdir(parents=True, exist_ok=True)
     receipt = {"status": "RUNNING", "base_swap_mib": swap_used_mb()}
     print(f"=== 4C-Lean (Leech4CProofs) 4-Layer Mechanical Audit (base_swap={receipt['base_swap_mib']:.2f} MiB) ===", flush=True)
@@ -252,29 +341,14 @@ def main():
     print(f"[PASS] Layer 4b Rust nanoda_bin Leech4CProofs: wall={r_nan['wall_s']}s rss={r_nan['max_rss_gib']}GiB fp={r_nan['peak_fp_mib']}MiB", flush=True)
     print("  nanoda output:", receipt["layer4_nanoda_rust"]["nanoda_out_tail"], flush=True)
 
-    # 5. Layer C: Direct census parity check against audit_21_orbits_receipt.json
-    census_src = (LEAN_DIR / "Leech4CCensusData.lean").read_text()
-    parsed = re.findall(r'⟨"([^"]+)",\s*(true|false),\s*(\d+),\s*(\d+)⟩', census_src)
-    assert len(parsed) == 307, f"Expected 307 parsed census rows, got {len(parsed)}"
-    idx21 = [int(x) for x in re.findall(r'⟨(\d+),\s*by decide⟩', census_src)]
-    assert len(idx21) == 21 and len(set(idx21)) == 21
-    aud21 = json.loads((SCRATCH / "audit_21_orbits_receipt.json").read_text())
-    orbits21 = aud21.get("orbits") or aud21.get("uncounted_21") or []
-    if orbits21:
-        assert len(orbits21) == 21
-        for row in orbits21:
-            idx = row["index_1based"] - 1 if "index_1based" in row else row["idx_0based"]
-            assert idx in idx21, f"Missing index {idx} in Lean uncounted21List"
-            name_l, _, g_l, svol_l = parsed[idx]
-            assert int(g_l) == int(row["g"]), f"g mismatch at idx {idx}: {g_l} vs {row['g']}"
-    receipt["layerC_census_parity"] = {
-        "parsed_orbits": len(parsed),
-        "deep_count": sum(1 for _, d, _, _ in parsed if d == "true"),
-        "shallow_count": sum(1 for _, d, _, _ in parsed if d == "false"),
-        "uncounted21_count": len(idx21),
-        "exact_match_audit21": True,
-    }
-    print(f"[PASS] Layer C census parity: 307/307 rows (23 deep, 284 shallow) & 21/21 uncounted indices verified", flush=True)
+    # 5. Layer C: Direct census parity check against ../thm_4c/audit_21_orbits_receipt.json
+    receipt["layerC_census_parity"] = verify_layer_c_census_parity()
+    print(
+        f"[PASS] Layer C census parity: 307/307 rows (23 deep, 284 shallow) & "
+        f"{receipt['layerC_census_parity']['checked_orbits_21']}/21 uncounted indices verified against "
+        f"{receipt['layerC_census_parity']['source_audit21_receipt']}",
+        flush=True,
+    )
 
     # 6. Layer D Prep: Generate comment-stripped files for Fresh-Context Blind Referee
     STRIP_DIR.mkdir(parents=True, exist_ok=True)
@@ -288,7 +362,11 @@ def main():
             capture_output=True, text=True, check=True,
         )
         (STRIP_DIR / f"{mod}.stripped.lean").write_text(p_st.stdout)
-    receipt["stripped_files"] = [str(STRIP_DIR / f"{m}.stripped.lean") for m in strip_targets]
+    receipt["stripped_modules"] = strip_targets
+    receipt["stripped_files_note"] = (
+        "Transient comment-stripped files written to verify/stripped/ are not committed to git; "
+        "regenerate via verify/verify_4c_lean.py or audit_lean_proof.py --strip-comments."
+    )
     print(f"[PASS] Generated {len(strip_targets)} comment-stripped files in {STRIP_DIR}", flush=True)
 
     receipt["status"] = "PASS"

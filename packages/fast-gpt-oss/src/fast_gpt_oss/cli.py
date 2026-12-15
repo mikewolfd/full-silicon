@@ -197,6 +197,7 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         eden_beta=args.eden_beta,
         n_hot=args.n_hot,
         hot_format=args.hot_format,
+        allow_lossy_hot_repack=args.allow_lossy_hot_repack,
         embed_quant=args.embed_quant,
         lm_head_quant=args.lm_head_quant,
         attn_quant=args.attn_quant,
@@ -671,6 +672,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pk.add_argument("--n-hot", type=int, default=0)
     pk.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64"), default=None)
+    pk.add_argument(
+        "--allow-lossy-hot-repack",
+        action="store_true",
+        help="Explicitly allow lossy MXFP4 -> affine_q4_g64 hot-expert double-quantization.",
+    )
     pk.add_argument("--embed-quant", choices=VALID_EMBED_HEAD_QUANTS, default="bf16")
     pk.add_argument("--lm-head-quant", choices=VALID_EMBED_HEAD_QUANTS, default="bf16")
     pk.add_argument("--attn-quant", choices=VALID_ATTN_QUANTS, default="bf16")

@@ -84,6 +84,8 @@ from .models import (
     NodeConfig,
     NodeRecord,
     NodeTelemetry,
+    OwnerConfig,
+    QueueConfig,
     QuiesceMode,
     WorkloadClass,
     compute_code_fingerprint,
@@ -116,6 +118,7 @@ from .quiescence import (
     format_contender_summary,
     scan_quiescence,
 )
+from .scheduler import BoPFAgedSJFPolicy, JobScore
 from .telemetry import (
     HostBurdenSample,
     HostHardwareProfile,
@@ -1286,6 +1289,7 @@ class WorkerAgent:
         self._shutdown_requested: bool = False
         self._external_flock_until: float = 0.0
         self._strict_contended_until: float = 0.0
+        self._policy = BoPFAgedSJFPolicy()
         self._legacy_ticket_bridge = legacy_lock.LegacyQueueTicketBridge(
             node_id=self._node_id,
             queue_root=config.legacy_queue_root,
@@ -2240,9 +2244,21 @@ class WorkerAgent:
             return
 
         now_ts = time.time()
-        candidates: list[tuple[tuple[int, int, float, float, str], JobRecord]] = []
+        queues_by_name: dict[str, QueueConfig] = {
+            q.name: q
+            for q in (getattr(st, "queues", ()) or ())
+            if isinstance(q, QueueConfig)
+        }
+        default_gpu_queue = queues_by_name.get("gpu") or QueueConfig(
+            name="gpu",
+            max_concurrent=1,
+        )
+        eligible_jobs: list[JobRecord] = []
         for job in getattr(st, "jobs", ()) or ():
             if getattr(job, "state", None) != JobState.QUEUED:
+                continue
+            not_before = getattr(job, "not_before", None)
+            if not_before is not None and float(not_before) > now_ts:
                 continue
             req = getattr(job, "require", None) or {}
             req_nid = req.get("node_id") or req.get("node")
@@ -2250,20 +2266,36 @@ class WorkerAgent:
                 continue
             if isinstance(req_nid, (list, tuple, set)) and self._node_id not in req_nid:
                 continue
-            waited = max(0.0, now_ts - float(job.enqueued_at))
-            max_wait = float(getattr(job, "max_wait_sec", 1800.0) or 1800.0)
-            promoted = max_wait > 0.0 and waited >= max_wait
-            eff_prio = 0 if (int(job.priority) >= 1 and promoted) else int(job.priority)
-            est = max(1.0, float(getattr(job, "est_sec", 60.0) or 60.0))
-            aged_est = est / (1.0 + waited / 600.0)
-            sort_key = (
-                eff_prio,
-                0 if promoted else 1,
-                float(job.enqueued_at) if promoted else aged_est,
-                float(job.enqueued_at),
-                str(job.job_id),
+            eligible_jobs.append(job)
+
+        owner_configs: dict[str, OwnerConfig] | None = None
+        if any(getattr(job, "owner", "") for job in eligible_jobs):
+            list_owners_fn = getattr(self._client, "list_owners", None)
+            if callable(list_owners_fn):
+                try:
+                    owner_configs = {
+                        o.owner: o
+                        for o in (list_owners_fn() or ())
+                        if isinstance(o, OwnerConfig)
+                    }
+                except Exception:
+                    owner_configs = None
+
+        candidates: list[tuple[tuple[int, int, float, float, str], JobScore, JobRecord]] = []
+        for job in eligible_jobs:
+            q_name = str(getattr(job, "queue", "gpu") or "gpu")
+            queue_cfg = queues_by_name.get(q_name) or (
+                default_gpu_queue
+                if q_name == "gpu"
+                else QueueConfig(name=q_name, max_concurrent=1)
             )
-            candidates.append((sort_key, job))
+            jscore = self._policy.score_job(
+                job,
+                queue_cfg,
+                now_ts,
+                owner_configs=owner_configs,
+            )
+            candidates.append((jscore.sort_key, jscore, job))
 
         if not candidates:
             self._legacy_ticket_handoff_until = 0.0
@@ -2271,12 +2303,12 @@ class WorkerAgent:
             return
 
         candidates.sort(key=lambda item: item[0])
-        top = candidates[0][1]
+        _, top_score, top = candidates[0]
         self._legacy_ticket_bridge.upsert(
             lock_path,
             est_sec=float(top.est_sec),
             enqueued_at=float(top.enqueued_at),
-            priority=int(top.priority),
+            priority=int(top_score.effective_priority),
             label=f"fast-worker:{top.label or top.job_id}",
         )
         self._legacy_ticket_handoff_until = now_mono + 2.0

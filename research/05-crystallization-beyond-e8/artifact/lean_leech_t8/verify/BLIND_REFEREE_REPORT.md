@@ -85,3 +85,17 @@ All 8 comment-stripped files under `verify/stripped/` were audited independently
 - **P2-3 (Optional strengthening):** Adding a cheap `decide +kernel` lemma in `LeechT8Core` certifying `∀ u : Fin 4096, u.val ≠ 0 → 8 ≤ boolWeight24 (fun i => golayGenBit u.val i.val)` would formally certify `d_min(G₂₄) = 8` (and hence absence of norm-2 roots in `Λ₂₄`) inside the kernel.
 
 **Final Verdict: `ACCEPT`** — mathematically faithful, algebraically airtight, pure-kernel, zero-`sorry` implementation of `L1–L7` and the `oid = 1329` `600×600` canary.
+
+---
+
+## Addendum — Modular All-3-Box Exterior Canary Extension (`dsBox0` + `dsBox1` + `dsBox2` = `8/8` Dawson–Sankoff Vertices on `oid = 1329`)
+
+A fresh-context Layer-D Blind Referee audited the modularized 5-file canary extension (`LeechT8CertCanaryBase.lean`, `LeechT8CertCanaryBox0.lean`, `LeechT8CertCanaryBox1.lean`, `LeechT8CertCanaryBox2.lean`, `LeechT8CertCanary.lean`), `lakefile.toml`, `README.md`, `verify_leech_t8_canary_all3_receipt.json`, and `verify_leech_t8_l8_addendum_receipt.json`:
+
+1. **Upstream Integrity & Pure-`Init` Audit:** Verified `0` diff across all `8` upstream modules (`LeechT8Core`, `LeechT8Defs`, `LeechT8CertKernel`, `LeechT8Spec`, `LeechT8Proofs`, `LeechT8EnvelopesProof`, `LeechT8BurnsideData`, `LeechT8InnerBallData`), `defaultTargets = ["LeechT8Proofs"]` and `moreLeanArgs = ["-j1"]` preserved in `lakefile.toml`, `0` forbidden constructs (`sorry`/`admit`/`axiom`/`native_decide`/`partial`/`unsafe`/`opaque`/`@[extern]`), `0` Mathlib imports across all `5` canary modules, and bit-for-bit identity of `k0_1329`, `base_1329`, `aMat_1329`, `rCols_1329`, and `orbitCert1329Box0` vs. the original `Box0` canary.
+2. **Independent Exact-Integer Re-Verification (Parsed from Comment-Stripped Lean Sources):** Recomputed `BaseMomentsExact k0_1329 base_1329` over all `98,280` `R₄⁺` vectors (100% bit-exact) and verified strict diagonal dominance on all `600/600` rows of `E = H600Int - (Rᵀ R) · 2²⁷` (`bRBits = 6`) across all 3 boxes:
+   - `dsBox0 = ⟨22874, 2747, 24083284⟩` (`s=819, g=51, al=13`): min integer margin `50,801,183,591,552` (`+92.406815`, row `23`), min dominance ratio `1.6739`, `max|R| = 3161`.
+   - `dsBox1 = ⟨22920, 2909, 0⟩` (`s=1000, g=35, al=20`): min integer margin `272,627,624,057,920` (`+495.906759`, row `119`), min dominance ratio `4.6977`, `max|R| = 2942`.
+   - `dsBox2 = ⟨25331, 3114, 0⟩` (`s=1200, g=51, al=20`): min integer margin `381,615,954,072,064` (`+694.155377`, row `71`), min dominance ratio `5.5807`, `max|R| = 3158`.
+3. **4-Layer Receipt, SHA-256 & Leak Audit:** Verified `13/13` `.lean` SHA-256 hashes, `12` compiled modules / `115` public theorems, `292/292` `nanoda_bin` targets (`7` `Base` + `3 × 95` `Box{0,1,2}`), `607/607` timed runs with `proc_swaps == 0`, `swap_delta_mib <= 0.0`, peak RSS `2.665 GiB <= 4.0 GiB`, and `0` leaks.
+4. **Findings Resolution:** Round 1 found `0 CRITICAL, 0 MAJOR` on Lean proofs/math and `4 MINOR` documentation/receipt wording notes (`Base` `leanexport` RSS `0.881 GiB` breakout, `11/12` direct `nanoda_bin` vs. Layers 1–3 umbrella wording, `swap_delta_mib <= 0` scoping to the 5 canary modules on Layers 2–3, and `verify_leech_t8_l8_addendum_receipt.json` scope cross-reference + this addendum), all resolved in the subsequent revision.

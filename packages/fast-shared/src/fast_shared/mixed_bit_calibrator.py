@@ -28,8 +28,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Sequence
+import warnings
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -54,6 +56,72 @@ from .moe_router_preprocess import (
 
 DEFAULT_FORK_THRESHOLD: float = 0.3
 DEFAULT_QWEN3_PAD_TOKEN_ID: int = 248044
+DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT: float = 0.20
+DOMAIN_DIVERGENCE_ETA_THRESHOLD: float = 0.3049  # Paper 10 Thm 8(ii) anti-lobotomy divergence trigger
+
+DEFAULT_GENERAL_ANCHOR_SEQUENCES: tuple[str, ...] = (
+    "<|im_start|>user\nSummarize the architectural trade-offs between LSM-trees and B+ trees for write-heavy "
+    "storage engines, covering write amplification, compaction, and range scans.\n<|im_end|>\n"
+    "<|im_start|>assistant\nLSM-trees buffer writes in memory and flush sorted runs sequentially, cutting random "
+    "write amplification at the cost of background compaction and multi-level read lookups. B+ trees update pages "
+    "in place for predictable range scans and low read amplification, but incur heavier random write I/O.<|im_end|>",
+    "<|im_start|>user\nWrite a Python function `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]` "
+    "that merges overlapping closed intervals in O(n log n) time.\n<|im_end|>\n"
+    "<|im_start|>assistant\n```python\ndef merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:\n"
+    "    if not intervals:\n        return []\n    ordered = sorted(intervals)\n    merged = [ordered[0]]\n"
+    "    for lo, hi in ordered[1:]:\n        prev_lo, prev_hi = merged[-1]\n"
+    "        if lo <= prev_hi:\n            merged[-1] = (prev_lo, max(prev_hi, hi))\n"
+    "        else:\n            merged.append((lo, hi))\n    return merged\n```<|im_end|>",
+    '<|im_start|>user\nExtract strict JSON with keys `vendor`, `invoice_id`, `total_usd` from: '
+    '"Invoice #INV-8841 from Northstar Cloud LLC dated 2026-04-12. Grand Total: $1,420.00."\n<|im_end|>\n'
+    '<|im_start|>assistant\n{"vendor": "Northstar Cloud LLC", "invoice_id": "INV-8841", "total_usd": 1420.0}<|im_end|>',
+    "<|im_start|>user\nExplain how DNS recursive resolution works from a stub resolver through root, TLD, and "
+    "authoritative nameservers, including TTL caching.\n<|im_end|>\n"
+    "<|im_start|>assistant\nA stub resolver queries a recursive resolver, which checks its cache before walking "
+    "from the root nameservers to the TLD referral and finally the authoritative server. Each record is cached "
+    "for its advertised TTL seconds to avoid repeated lookups.<|im_end|>",
+    "<|im_start|>user\nWrite a SQL query using a CTE and `ROW_NUMBER()` to return the top 3 products by revenue "
+    "per category from `sales(category, product_id, revenue)`.\n<|im_end|>\n"
+    "<|im_start|>assistant\n```sql\nWITH ranked AS (\n"
+    "  SELECT category, product_id, revenue,\n"
+    "         ROW_NUMBER() OVER (PARTITION BY category ORDER BY revenue DESC) AS rn\n"
+    "  FROM sales\n)\nSELECT category, product_id, revenue FROM ranked WHERE rn <= 3;\n```<|im_end|>",
+    '<|im_start|>user\nConvert this request into a JSON tool call `{"name": "create_calendar_event", "arguments": {...}}`: '
+    "Schedule a 45-minute architecture review with Dana and Priya next Tuesday at 2:30 PM Eastern in Room 4B.\n<|im_end|>\n"
+    '<|im_start|>assistant\n{"name": "create_calendar_event", "arguments": {"title": "Architecture review", '
+    '"attendees": ["Dana", "Priya"], "duration_minutes": 45, "time": "next Tuesday 14:30 ET", "location": "Room 4B"}}<|im_end|>',
+    "<|im_start|>user\nOutline the clinical workflow for triaging acute chest pain in an emergency department, "
+    "distinguishing ECG findings, serial troponin kinetics, and risk stratification.\n<|im_end|>\n"
+    "<|im_start|>assistant\nImmediate 12-lead ECG within 10 minutes identifies STEMI for urgent reperfusion. "
+    "Serial high-sensitivity troponin measurements track rise-and-fall myocardial injury kinetics alongside "
+    "structured HEART risk scoring to guide admission or outpatient follow-up.<|im_end|>",
+    "<|im_start|>user\nDescribe the difference between sliding-window local attention and full global attention "
+    "in hybrid transformers, focusing on KV-cache memory scaling.\n<|im_end|>\n"
+    "<|im_start|>assistant\nSliding-window attention caps KV-cache memory at O(W) per layer regardless of sequence "
+    "length, while full global attention scales as O(T) to preserve unrestricted long-range retrieval.<|im_end|>",
+)
+
+_MATH_DOMAIN_RE = re.compile(
+    r"(?:\\boxed\{|solve\s+step\s+by\s+step|solve\s+the\s+following\s+math|math\s+problem|"
+    r"definite\s+integral|perfect\s+square|harmonic\s+mean|geometric\s+mean|mathematical\s+induction|"
+    r"divisible\s+by|right\s+triangle|circumference|interior\s+angles|distinct\s+permutations|"
+    r"derivative\s+of|odd\s+integers|remainder\s+when|factor\s+the\s+quadratic|two\s+fair\s+dice|"
+    r"\bgcd\s*\(|\blog_\d+\s*\(|\bcompute\s+c\s*\(|\bsimplify\s*\(|prove\s+that\s+for\s+all|"
+    r"final\s+answer:\s*\\boxed)",
+    re.IGNORECASE,
+)
+_JSON_DOMAIN_RE = re.compile(
+    r"(?:\bstrict\s+json\b|\bstructured\s+json\b|\bvalid\s+json\b|\bjson\s+tool\s+call\b|"
+    r"\bmatching\s+schema\b|\bextract\b.*\bjson\b|\bparse\b.*\bjson\b)",
+    re.IGNORECASE,
+)
+_CODE_DOMAIN_RE = re.compile(
+    r"(?:```(?:python|sql|rust|c\+\+|javascript|typescript)?|\bwrite\s+a\s+(?:clean\s+)?(?:python|sql)\b|"
+    r"\bdef\s+\w+\s*\(|\bselect\b[\s\S]{0,80}\bfrom\b|\bwindow\s+function\b|\blru\s+cache\b|"
+    r"\basyncio\b|\bcollections\.ordereddict\b)",
+    re.IGNORECASE,
+)
+_CALIBRATION_DOMAINS: tuple[str, ...] = ("math", "code", "json", "general_prose")
 
 DEFAULT_CALIBRATION_SEQUENCES: tuple[str, ...] = (
     "<|im_start|>user\nSolve step by step: Find all real x such that x^2 - 5x + 6 = 0.\n<|im_end|>\n"
@@ -474,69 +542,224 @@ def _format_math500_cot_sequence(item: dict[str, Any]) -> str:
     )
 
 
+def classify_calibration_domain(text: str) -> str:
+    """Classify a calibration sequence into `('math', 'code', 'json', 'general_prose')` (`fs-qhx9`)."""
+    s = str(text)
+    if _JSON_DOMAIN_RE.search(s):
+        return "json"
+    if _CODE_DOMAIN_RE.search(s):
+        return "code"
+    if _MATH_DOMAIN_RE.search(s):
+        return "math"
+    if "<think>" in s and ("final answer" in s.lower() or "\\boxed" in s):
+        return "math"
+    return "general_prose"
+
+
+def compute_domain_divergence_eta(
+    dist_a: Sequence[float] | np.ndarray,
+    dist_b: Sequence[float] | np.ndarray | None = None,
+) -> float:
+    """Compute Total Variation domain divergence ``eta = 0.5 * ||p - q||_1`` in ``[0, 1]`` (Paper 10 Thm 8(ii)).
+
+    When ``dist_b`` is ``None``, compares ``dist_a`` against the uniform distribution of equal length.
+    """
+    a = np.maximum(np.asarray(dist_a, dtype=np.float64).ravel(), 0.0)
+    if a.size == 0:
+        return 0.0
+    sa = float(np.sum(a))
+    p = (a / sa) if sa > 0.0 else np.full(a.size, 1.0 / float(a.size), dtype=np.float64)
+    if dist_b is None:
+        q = np.full(a.size, 1.0 / float(a.size), dtype=np.float64)
+    else:
+        b = np.maximum(np.asarray(dist_b, dtype=np.float64).ravel(), 0.0)
+        if b.shape != a.shape:
+            raise ValueError(f"dist_a shape {a.shape} != dist_b shape {b.shape}")
+        sb = float(np.sum(b))
+        q = (b / sb) if sb > 0.0 else np.full(b.size, 1.0 / float(b.size), dtype=np.float64)
+    return float(0.5 * np.sum(np.abs(p - q)))
+
+
+def enforce_general_anchor_mix(
+    texts: Sequence[str],
+    ids: Sequence[str] | None = None,
+    *,
+    min_general_anchor_weight: float = DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT,
+    allow_unanchored_calibration: bool = False,
+    anchor_pool: Sequence[str] = DEFAULT_GENERAL_ANCHOR_SEQUENCES,
+    anchor_id_prefix: str = "general_anchor",
+    warn_divergence: bool = True,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Enforce Paper 10 Thm 8(i-ii) anti-lobotomy general anchor floor (`alpha >= 0.20`) & `eta > 0.3049` guard.
+
+    If the calibration mix's general (non-math) fraction falls below `min_general_anchor_weight`
+    and `allow_unanchored_calibration` is False, replaces trailing narrow-domain entries with diverse
+    general-domain anchors (prose, code, JSON, factual QA) while keeping leading entries and total
+    sequence count intact. Emits a `UserWarning` and metadata whenever domain divergence `eta > 0.3049`.
+    """
+    min_w = float(min_general_anchor_weight)
+    if not math.isfinite(min_w) or min_w < 0.0 or min_w > 1.0:
+        raise ValueError(f"min_general_anchor_weight must be in [0.0, 1.0], got {min_general_anchor_weight!r}")
+
+    out_texts = [str(t) for t in texts]
+    n_tot = len(out_texts)
+    out_ids = [str(x) for x in ids] if ids is not None else [f"cal_{i:04d}" for i in range(n_tot)]
+    if len(out_ids) != n_tot:
+        raise ValueError(f"texts ({n_tot}) and ids ({len(out_ids)}) length mismatch")
+
+    if n_tot == 0:
+        return out_texts, out_ids, {
+            "min_general_anchor_weight": min_w,
+            "allow_unanchored_calibration": bool(allow_unanchored_calibration),
+            "raw_alpha_general": 0.0,
+            "alpha_general": 0.0,
+            "anchors_injected": 0,
+            "domain_counts": {d: 0 for d in _CALIBRATION_DOMAINS},
+            "raw_domain_divergence_eta": 0.0,
+            "domain_divergence_eta": 0.0,
+            "eta_threshold": DOMAIN_DIVERGENCE_ETA_THRESHOLD,
+            "eta_exceeds_threshold": False,
+            "warning": None,
+            "anchor_mask": [],
+        }
+
+    raw_domains = [classify_calibration_domain(t) for t in out_texts]
+    raw_counts = {d: sum(1 for x in raw_domains if x == d) for d in _CALIBRATION_DOMAINS}
+    raw_is_general = [d != "math" for d in raw_domains]
+    raw_n_general = sum(1 for g in raw_is_general if g)
+    raw_alpha_general = float(raw_n_general) / float(n_tot)
+    raw_eta = compute_domain_divergence_eta([raw_counts[d] for d in _CALIBRATION_DOMAINS])
+
+    anchors_injected = 0
+    if (not allow_unanchored_calibration) and min_w > 0.0 and raw_alpha_general < min_w - 1e-12:
+        if not anchor_pool:
+            raise ValueError("anchor_pool must be non-empty when min_general_anchor_weight > 0")
+        req_general = min(n_tot, max(1, int(math.ceil(min_w * float(n_tot) - 1e-12))))
+        n_needed = max(0, req_general - raw_n_general)
+        # Replace trailing narrow-domain (math) slots so index 0 and leading ordering stay intact.
+        narrow_indices = [i for i, is_g in enumerate(raw_is_general) if not is_g]
+        replace_slots = narrow_indices[-n_needed:] if n_needed > 0 else []
+        for k_ins, slot_idx in enumerate(replace_slots):
+            out_texts[slot_idx] = str(anchor_pool[k_ins % len(anchor_pool)])
+            out_ids[slot_idx] = f"{anchor_id_prefix}_{k_ins:02d}"
+            anchors_injected += 1
+
+    post_domains = [classify_calibration_domain(t) for t in out_texts]
+    post_counts = {d: sum(1 for x in post_domains if x == d) for d in _CALIBRATION_DOMAINS}
+    anchor_mask = [d != "math" for d in post_domains]
+    post_alpha_general = float(sum(1 for g in anchor_mask if g)) / float(n_tot)
+    post_eta = compute_domain_divergence_eta([post_counts[d] for d in _CALIBRATION_DOMAINS])
+    eta_exceeds = bool(post_eta > DOMAIN_DIVERGENCE_ETA_THRESHOLD)
+
+    div_warning: str | None = None
+    if eta_exceeds or (allow_unanchored_calibration and post_alpha_general < min_w - 1e-12):
+        div_warning = (
+            f"Calibration domain divergence eta={post_eta:.4f} exceeds Paper 10 Thm 8(ii) threshold "
+            f"{DOMAIN_DIVERGENCE_ETA_THRESHOLD:.4f} (alpha_general={post_alpha_general:.2f}, "
+            f"domains={post_counts}, anchors_injected={anchors_injected}); narrow single-domain calibration "
+            "risks out-of-domain KL blowup unless anchored with >=20% diverse general sequences (`fs-qhx9`)."
+        )
+        if warn_divergence:
+            warnings.warn(div_warning, UserWarning, stacklevel=2)
+
+    meta: dict[str, Any] = {
+        "min_general_anchor_weight": min_w,
+        "allow_unanchored_calibration": bool(allow_unanchored_calibration),
+        "raw_alpha_general": round(raw_alpha_general, 4),
+        "alpha_general": round(post_alpha_general, 4),
+        "anchors_injected": int(anchors_injected),
+        "domain_counts": post_counts,
+        "raw_domain_divergence_eta": round(raw_eta, 4),
+        "domain_divergence_eta": round(post_eta, 4),
+        "eta_threshold": DOMAIN_DIVERGENCE_ETA_THRESHOLD,
+        "eta_exceeds_threshold": eta_exceeds,
+        "warning": div_warning,
+        "anchor_mask": anchor_mask,
+    }
+    return out_texts, out_ids, meta
+
+
 def load_calibration_sequences(
     dataset_path: str | Path | None,
     n_cal: int,
     *,
     text_col: str | None = None,
-) -> tuple[list[str], list[str]]:
-    """Load calibration sequences from MATH-500 JSONL, generic JSONL, plain text, or built-in CoT fallback."""
+    min_general_anchor_weight: float = DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT,
+    allow_unanchored_calibration: bool = False,
+    return_meta: bool = False,
+) -> tuple[list[str], list[str]] | tuple[list[str], list[str], dict[str, Any]]:
+    """Load calibration sequences with Paper 10 Thm 8 anti-lobotomy anchor floor (`alpha >= 0.20`, `fs-qhx9`).
+
+    Enforces `min_general_anchor_weight=0.20` by default (pass `allow_unanchored_calibration=True` or
+    `min_general_anchor_weight=0.0` to opt out explicitly) and emits `eta > 0.3049` domain-divergence
+    warnings/metadata.
+    """
     target_n = max(1, int(n_cal))
+    texts: list[str]
+    ids: list[str]
     if dataset_path is None:
         base = list(DEFAULT_CALIBRATION_SEQUENCES)
         texts = [base[i % len(base)] for i in range(target_n)]
         ids = [f"builtin_cot_{i:02d}" for i in range(target_n)]
-        return texts, ids
+    else:
+        p = Path(dataset_path)
+        raw_lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not raw_lines:
+            raise ValueError(f"Calibration dataset {p} is empty")
 
-    p = Path(dataset_path)
-    raw_lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if not raw_lines:
-        raise ValueError(f"Calibration dataset {p} is empty")
+        if p.suffix.lower() in (".jsonl", ".json"):
+            rows = [json.loads(ln) for ln in raw_lines]
+            if text_col is None and all(k in rows[0] for k in ("problem", "solution", "answer")):
+                # Level-stratified deterministic draw for MATH-500 style datasets
+                by_level: dict[int, list[dict[str, Any]]] = {lv: [] for lv in range(1, 6)}
+                extras: list[dict[str, Any]] = []
+                for r in rows:
+                    lv = int(r.get("level", 3))
+                    if lv in by_level:
+                        by_level[lv].append(r)
+                    else:
+                        extras.append(r)
+                selected: list[dict[str, Any]] = []
+                idx = 0
+                while len(selected) < target_n:
+                    added = False
+                    for lv in (1, 2, 3, 4, 5):
+                        if idx < len(by_level[lv]) and len(selected) < target_n:
+                            selected.append(by_level[lv][idx])
+                            added = True
+                    if not added:
+                        break
+                    idx += 1
+                if len(selected) < target_n and extras:
+                    selected.extend(extras[: target_n - len(selected)])
+                texts = [_format_math500_cot_sequence(it) for it in selected]
+                ids = [str(it.get("unique_id", f"math_{i:04d}")) for i, it in enumerate(selected)]
+            else:
+                col = text_col
+                if col is None:
+                    for cand in ("text", "prompt", "content", "input"):
+                        if cand in rows[0]:
+                            col = cand
+                            break
+                if col is None:
+                    raise ValueError(f"Could not infer text column in {p}; pass --text-col explicitly")
+                sel = rows[:target_n]
+                texts = [str(r[col]) for r in sel]
+                ids = [str(r.get("unique_id", r.get("id", f"row_{i:04d}"))) for i, r in enumerate(sel)]
+        else:
+            sel_lines = raw_lines[:target_n]
+            texts = sel_lines
+            ids = [f"line_{i:04d}" for i in range(len(sel_lines))]
 
-    if p.suffix.lower() in (".jsonl", ".json"):
-        rows = [json.loads(ln) for ln in raw_lines]
-        if text_col is None and all(k in rows[0] for k in ("problem", "solution", "answer")):
-            # Level-stratified deterministic draw for MATH-500 style datasets
-            by_level: dict[int, list[dict[str, Any]]] = {lv: [] for lv in range(1, 6)}
-            extras: list[dict[str, Any]] = []
-            for r in rows:
-                lv = int(r.get("level", 3))
-                if lv in by_level:
-                    by_level[lv].append(r)
-                else:
-                    extras.append(r)
-            selected: list[dict[str, Any]] = []
-            idx = 0
-            while len(selected) < target_n:
-                added = False
-                for lv in (1, 2, 3, 4, 5):
-                    if idx < len(by_level[lv]) and len(selected) < target_n:
-                        selected.append(by_level[lv][idx])
-                        added = True
-                if not added:
-                    break
-                idx += 1
-            if len(selected) < target_n and extras:
-                selected.extend(extras[: target_n - len(selected)])
-            texts = [_format_math500_cot_sequence(it) for it in selected]
-            ids = [str(it.get("unique_id", f"math_{i:04d}")) for i, it in enumerate(selected)]
-            return texts, ids
-
-        col = text_col
-        if col is None:
-            for cand in ("text", "prompt", "content", "input"):
-                if cand in rows[0]:
-                    col = cand
-                    break
-        if col is None:
-            raise ValueError(f"Could not infer text column in {p}; pass --text-col explicitly")
-        sel = rows[:target_n]
-        texts = [str(r[col]) for r in sel]
-        ids = [str(r.get("unique_id", r.get("id", f"row_{i:04d}"))) for i, r in enumerate(sel)]
-        return texts, ids
-
-    sel_lines = raw_lines[:target_n]
-    return sel_lines, [f"line_{i:04d}" for i in range(len(sel_lines))]
+    out_texts, out_ids, anchor_meta = enforce_general_anchor_mix(
+        texts,
+        ids,
+        min_general_anchor_weight=min_general_anchor_weight,
+        allow_unanchored_calibration=allow_unanchored_calibration,
+    )
+    if return_meta:
+        return out_texts, out_ids, anchor_meta
+    return out_texts, out_ids
 
 
 def _forward_layer_attn(layer: Any, h: mx.array) -> mx.array:
@@ -625,6 +848,57 @@ def _resolve_calibrator_head(model: Any) -> Any:
     return model.project_logits
 
 
+def _build_padded_token_batches(
+    token_id_seqs: Sequence[Sequence[int]],
+    *,
+    seq_len: int,
+    batch_size: int,
+    pad_token_id: int,
+) -> list[mx.array]:
+    """Pack token sequences into micro-batches trimmed to each batch's max real length (`<= seq_len`, `fs-1q05`)."""
+    max_seq = max(1, int(seq_len))
+    b_sz = max(1, int(batch_size))
+    pad_id = int(pad_token_id)
+    batches: list[mx.array] = []
+    for i in range(0, len(token_id_seqs), b_sz):
+        chunk = [list(seq)[:max_seq] for seq in token_id_seqs[i : i + b_sz]]
+        eff_t = max(1, max((len(seq) for seq in chunk), default=1))
+        padded = [
+            seq + [pad_id] * (eff_t - len(seq)) if len(seq) < eff_t else seq
+            for seq in chunk
+        ]
+        batches.append(mx.array(padded, dtype=mx.int32))
+    return batches
+
+
+def _select_eligible_token_indices(
+    row_ids: np.ndarray,
+    *,
+    start_tok: int,
+    pad_token_id: int | None,
+) -> tuple[np.ndarray, int]:
+    """Return `(elig_idx, n_pad_excluded)` excluding trailing `<pad>` tokens before fork masking (`fs-1q05`)."""
+    t_len = int(row_ids.shape[0])
+    if pad_token_id is None:
+        return np.arange(start_tok, t_len, dtype=np.int64), 0
+    pad_id = int(pad_token_id)
+    valid_len = t_len
+    while valid_len > 0 and int(row_ids[valid_len - 1]) == pad_id:
+        valid_len -= 1
+    non_pad_mask = np.zeros((t_len,), dtype=np.bool_)
+    if valid_len > 0:
+        non_pad_mask[:valid_len] = row_ids[:valid_len] != pad_id
+    n_pad_excluded = int(t_len - int(np.count_nonzero(non_pad_mask)))
+    non_pad_idx = np.flatnonzero(non_pad_mask)
+    if non_pad_idx.size == 0:
+        return np.empty((0,), dtype=np.int64), n_pad_excluded
+    eff_start = min(int(start_tok), int(non_pad_idx[-1]))
+    elig = non_pad_idx[non_pad_idx >= eff_start]
+    if elig.size == 0:
+        elig = non_pad_idx[-1:]
+    return elig.astype(np.int64, copy=False), n_pad_excluded
+
+
 def calibrate_qwen3_hutchinson_kkt(
     model: Any,
     ids_batches: Sequence[mx.array],
@@ -638,6 +912,8 @@ def calibrate_qwen3_hutchinson_kkt(
     deduplicate_shared_prefix: bool = True,
     shared_prefix_tokens: int | None = None,
     chunk_tokens: int = 64,
+    pad_token_id: int | None = None,
+    general_anchor_mask: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
     """Exact unbiased batched ``O(V)`` Forking-Token Hutchinson Fisher sensitivity across dense MLP layers.
 
@@ -696,14 +972,19 @@ def calibrate_qwen3_hutchinson_kkt(
         masked_acc = 0.0
         n_batches_done = 0
 
-        # Detect shared prefix across all calibration sequences once (fs-xzgh):
-        # keep prefix tokens only on global sequence 0 so B=16..32 shared prompts do not bias Fisher trace.
+        # Detect shared prefix across all calibration sequences once (fs-xzgh, fs-1q05):
+        # strip trailing pad_token_id before prefix detection so <pad> never masquerades as prefix.
         all_rows_for_pfx: list[list[int]] = []
         if deduplicate_shared_prefix:
             for ib in ids_batches:
                 ib_np = np.asarray(ib)
                 for r_i in range(int(ib_np.shape[0])):
-                    all_rows_for_pfx.append(ib_np[r_i].tolist())
+                    row_l = ib_np[r_i].tolist()
+                    if pad_token_id is not None:
+                        pad_id_i = int(pad_token_id)
+                        while row_l and int(row_l[-1]) == pad_id_i:
+                            row_l.pop()
+                    all_rows_for_pfx.append(row_l)
         detected_pfx = (
             (
                 detect_shared_prefix_len(all_rows_for_pfx)
@@ -714,14 +995,24 @@ def calibrate_qwen3_hutchinson_kkt(
             else 0
         )
 
-        for _ in range(int(k_probes)):
+        pad_tokens_excluded = 0
+        anchor_mask_list = [bool(x) for x in general_anchor_mask] if general_anchor_mask is not None else None
+        lam_primary_acc = np.zeros(num_layers, dtype=np.float64)
+        lam_general_acc = np.zeros(num_layers, dtype=np.float64)
+        n_primary_batches = 0
+        n_general_batches = 0
+
+        for probe_i in range(int(k_probes)):
             global_seq_idx = 0
             for ids_b, h_ref, ent_batch in zip(ids_batches, ref_h_batches, ref_ent_batches):
                 b_sz, t_len = int(ids_b.shape[0]), int(ids_b.shape[1])
+                ids_b_np = np.asarray(ids_b)
                 h_dim = int(h_ref.shape[-1])
                 h_flat = h_ref.reshape(b_sz * t_len, h_dim)
                 g_h_chunks: list[mx.array] = []
                 masked_total = 0
+                seq_m_indices: list[np.ndarray] = []
+                batch_anchor_flags: list[bool] = []
 
                 for b_i in range(b_sz):
                     ent_np = ent_batch[b_i]
@@ -730,8 +1021,19 @@ def calibrate_qwen3_hutchinson_kkt(
                         if (deduplicate_shared_prefix and detected_pfx > 0 and global_seq_idx > 0)
                         else 0
                     )
+                    if anchor_mask_list is not None and global_seq_idx < len(anchor_mask_list):
+                        batch_anchor_flags.append(anchor_mask_list[global_seq_idx])
                     global_seq_idx += 1
-                    elig_idx = np.arange(start_tok, t_len)
+                    elig_idx, n_pad_row = _select_eligible_token_indices(
+                        ids_b_np[b_i],
+                        start_tok=start_tok,
+                        pad_token_id=pad_token_id,
+                    )
+                    if probe_i == 0:
+                        pad_tokens_excluded += n_pad_row
+                    if elig_idx.size == 0:
+                        seq_m_indices.append(elig_idx)
+                        continue
                     if use_fork_mask:
                         sub_ent = ent_np[elig_idx]
                         m_rel = np.where(sub_ent >= float(fork_threshold))[0]
@@ -740,18 +1042,26 @@ def calibrate_qwen3_hutchinson_kkt(
                         m_idx = elig_idx[m_rel]
                     else:
                         m_idx = elig_idx
+                    seq_m_indices.append(m_idx)
+
+                active_b = sum(1 for m_idx in seq_m_indices if m_idx.size > 0)
+                if active_b == 0:
+                    continue
+
+                for b_i, m_idx in enumerate(seq_m_indices):
                     m_cnt = int(m_idx.size)
-                    masked_total += m_cnt
-                    m_mx = mx.array(m_idx.astype(np.int32))
-                    h_m = mx.take(h_flat[b_i * t_len : (b_i + 1) * t_len], m_mx, axis=0)
-                    g_hm = chunked_hutchinson_head_grad(
-                        cal_head,
-                        h_m,
-                        inv_scale=1.0 / math.sqrt(float(b_sz * m_cnt)),
-                        chunk_size=eff_chunk_tokens,
-                    )
                     g_seq = mx.zeros((t_len, h_dim), dtype=mx.float32)  # guard: allow-fp32
-                    g_seq[m_mx] = g_hm
+                    if m_cnt > 0:
+                        masked_total += m_cnt
+                        m_mx = mx.array(m_idx.astype(np.int32))
+                        h_m = mx.take(h_flat[b_i * t_len : (b_i + 1) * t_len], m_mx, axis=0)
+                        g_hm = chunked_hutchinson_head_grad(
+                            cal_head,
+                            h_m,
+                            inv_scale=1.0 / math.sqrt(float(active_b * m_cnt)),
+                            chunk_size=eff_chunk_tokens,
+                        )
+                        g_seq[m_mx] = g_hm
                     mx.eval(g_seq)  # guard: allow-eval
                     g_h_chunks.append(g_seq)
 
@@ -791,13 +1101,23 @@ def calibrate_qwen3_hutchinson_kkt(
                 assert_fp32_calibration_hooks(grads_d, context="hutchinson_mlp_grads")
                 mx.eval(grads_d, saved_x)  # guard: allow-eval
 
+                batch_lam = np.zeros(num_layers, dtype=np.float64)
                 for p_idx, (l_idx, nm, out_d) in enumerate(mlp_specs):
                     g_y = grads_d[p_idx].reshape(-1, out_d).astype(mx.float32)  # guard: allow-fp32
                     x_i = saved_x[p_idx].reshape(-1, int(saved_x[p_idx].shape[-1])).astype(mx.float32)  # guard: allow-fp32
                     g_w = g_y.T @ x_i
                     g_w2_grp = mx.sum(mx.square(g_w).reshape(out_d, -1, int(group_size)), axis=-1)
-                    lam_acc[l_idx] += 0.5 * float(mx.sum(g_w2_grp * mlp_d_vars[l_idx][nm]).item())
-                masked_acc += masked_total / float(b_sz)
+                    val_l = 0.5 * float(mx.sum(g_w2_grp * mlp_d_vars[l_idx][nm]).item())
+                    lam_acc[l_idx] += val_l
+                    batch_lam[l_idx] += val_l
+                if batch_anchor_flags:
+                    if all(batch_anchor_flags):
+                        lam_general_acc += batch_lam
+                        n_general_batches += 1
+                    elif not any(batch_anchor_flags):
+                        lam_primary_acc += batch_lam
+                        n_primary_batches += 1
+                masked_acc += masked_total / float(active_b)
                 n_batches_done += 1
                 mx.clear_cache()
 
@@ -809,7 +1129,26 @@ def calibrate_qwen3_hutchinson_kkt(
             os.environ["FAST_QWEN3_USE_GDN_METAL"] = prev_gdn_metal
 
     lam_acc /= float(max(1, n_batches_done))
-    return {
+    sens_eta: float | None = None
+    sens_eta_exceeds = False
+    if n_primary_batches > 0 and n_general_batches > 0:
+        sens_eta = round(
+            compute_domain_divergence_eta(
+                lam_primary_acc / float(n_primary_batches),
+                lam_general_acc / float(n_general_batches),
+            ),
+            4,
+        )
+        sens_eta_exceeds = bool(sens_eta > DOMAIN_DIVERGENCE_ETA_THRESHOLD)
+        if sens_eta_exceeds:
+            warnings.warn(
+                f"Measured Fisher sensitivity domain divergence eta={sens_eta:.4f} > "
+                f"{DOMAIN_DIVERGENCE_ETA_THRESHOLD:.4f} between primary and general-anchor batches (`fs-qhx9`).",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    out_calib: dict[str, Any] = {
         "lambda_mlp": lam_acc.tolist(),
         "grad_parity_err": grad_parity_err,
         "ref_precompute_sec": round(ref_sec, 3),
@@ -818,7 +1157,13 @@ def calibrate_qwen3_hutchinson_kkt(
         "n_batches": n_batches_done,
         "mean_masked_tokens_per_seq": round(masked_acc / max(1, n_batches_done), 2),
         "deduplicated_shared_prefix_tokens": int(detected_pfx),
+        "pad_token_id": pad_token_id,
+        "pad_tokens_excluded": int(pad_tokens_excluded),
     }
+    if sens_eta is not None:
+        out_calib["sensitivity_domain_divergence_eta"] = sens_eta
+        out_calib["sensitivity_eta_exceeds_threshold"] = sens_eta_exceeds
+    return out_calib
 
 
 def certify_prop91_hellinger_chord(
@@ -1005,6 +1350,17 @@ def build_hutchinson_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--group-size", type=int, default=64, help="Affine quantization group size (default: 64)")
     parser.add_argument("--seed", type=int, default=2026, help="PRNG seed for Rademacher probes (default: 2026)")
     parser.add_argument("--pad-token-id", type=int, default=DEFAULT_QWEN3_PAD_TOKEN_ID, help="Right-pad token ID")
+    parser.add_argument(
+        "--min-general-anchor-weight",
+        type=float,
+        default=DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT,
+        help="Minimum general-domain anchor fraction alpha (default: 0.20, Paper 10 Thm 8(i))",
+    )
+    parser.add_argument(
+        "--allow-unanchored-calibration",
+        action="store_true",
+        help="Explicitly disable the >=20%% anti-lobotomy general-anchor floor",
+    )
     parser.add_argument("--verify-prop91", action="store_true", help="Also certify Prop 9.1 Hellinger chord bound")
     parser.add_argument("--prop91-bits", type=int, nargs="+", default=[3, 4], help="Bit-widths for Prop 9.1 check")
     parser.add_argument(
@@ -1030,17 +1386,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         else resolve_hf_model_dir(None, str(args.model_dir))
     )
     tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-    cal_texts, cal_ids = load_calibration_sequences(args.dataset, args.n_cal, text_col=args.text_col)
-    rows: list[list[int]] = []
-    for txt in cal_texts:
-        ids = tok.encode(txt).ids[: args.seq_len]
-        if len(ids) < args.seq_len:
-            ids = ids + [int(args.pad_token_id)] * (args.seq_len - len(ids))
-        rows.append(ids)
-    ids_batches = [
-        mx.array(rows[i : i + args.batch_size], dtype=mx.int32)
-        for i in range(0, len(rows), args.batch_size)
-    ]
+    cal_texts, cal_ids, anchor_meta = load_calibration_sequences(
+        args.dataset,
+        args.n_cal,
+        text_col=args.text_col,
+        min_general_anchor_weight=float(args.min_general_anchor_weight),
+        allow_unanchored_calibration=bool(args.allow_unanchored_calibration),
+        return_meta=True,
+    )
+    raw_id_seqs = [tok.encode(txt).ids[: args.seq_len] for txt in cal_texts]
+    ids_batches = _build_padded_token_batches(
+        raw_id_seqs,
+        seq_len=int(args.seq_len),
+        batch_size=int(args.batch_size),
+        pad_token_id=int(args.pad_token_id),
+    )
 
     lock_ctx = (
         locked_swap_window(args.lock_path, label="fast_hutchinson_kkt")
@@ -1069,6 +1429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=int(args.seed),
             group_size=int(args.group_size),
             deduplicate_shared_prefix=not bool(args.no_dedup_prefix),
+            pad_token_id=int(args.pad_token_id),
+            general_anchor_mask=anchor_meta["anchor_mask"],
         )
         kkt = solve_hutchinson_kkt_allocation(
             np.asarray(calib["lambda_mlp"], dtype=np.float64),
@@ -1105,6 +1467,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "fork_threshold": float(args.fork_threshold),
         "use_fork_mask": not bool(args.no_fork_mask),
         "cal_item_ids": cal_ids,
+        "alpha_general": anchor_meta["alpha_general"],
+        "domain_divergence_eta": anchor_meta["domain_divergence_eta"],
+        "eta_exceeds_threshold": anchor_meta["eta_exceeds_threshold"],
+        "anti_lobotomy": {k: v for k, v in anchor_meta.items() if k != "anchor_mask"},
         "load_sec": round(load_sec, 3),
         "lock_telemetry": lock_info,
         "memory": {

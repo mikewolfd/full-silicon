@@ -147,7 +147,29 @@ from fast_shared.outcome_eval import (
     STOCK_MLX_FOR_FAST_PACKAGE,
     stage_tier_datasets,
     stage_us_gov_ocr,
-    stratified_sha256_sample,)
+    stratified_sha256_sample,
+    DEFAULT_CAL_SCORE_MIN_SEQS,
+    DEFAULT_CAL_SCORE_SEQ_LEN,
+    DEFAULT_CAT4_JSON_N,
+    DEFAULT_MATH500_N,
+    DEFAULT_MATH_MAX_TOKENS,
+    DEFAULT_MATH_SAMPLED_SEED,
+    DEFAULT_MATH_SAMPLED_TEMPERATURE,
+    DEFAULT_MATH_SAMPLED_TOP_P,
+    DEFAULT_MEMORY_BUCKETS_GB,
+    DEFAULT_MMLU_NT_N,
+    DEFAULT_QWEN35_4B_BF16_MATH_MEAN_TOKENS,
+    DEFAULT_UMA_POLICY_FRACTION,
+    PTQ_DEFAULT_BATCH_SIZE,
+    PTQ_FREERUN_SCHEMA_VERSION,
+    PTQ_FREERUN_SUITE_NAME,
+    PtqGateConfig,
+    evaluate_ptq_freerun_comparison_gate,
+    format_ptq_compare_markdown,
+    format_ptq_freerun_markdown,
+    is_ptq_freerun_receipt,
+    run_ptq_freerun_qwen3_eval,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "scripts") not in sys.path:
@@ -6636,11 +6658,12 @@ def _spawn_isolated_worker(
         spec = _SPEC_BY_NAME[pkg_name]
         env.setdefault(spec.home_env_var, str(resolve_package_home(spec)))
 
+    eff_timeout = int(args.timeout_sec if args.timeout_sec is not None else 900)
     res = run_isolated_json_worker(
         cmd,
         worker_out_arg="--worker-out-file",
         marker=_WORKER_MARKER,
-        timeout_sec=int(args.timeout_sec),
+        timeout_sec=eff_timeout,
         cwd=_REPO_ROOT,
         env=env,
         skip_exit_codes=(EXIT_SKIP,),
@@ -6655,7 +6678,7 @@ def _spawn_isolated_worker(
                 "category": _SPEC_BY_NAME[pkg_name].category if pkg_name in _SPEC_BY_NAME else 3,
                 "config_label": label or "default",
                 "status": "failed",
-                "error": f"timeout after {args.timeout_sec}s",
+                "error": f"timeout after {eff_timeout}s",
                 "stderr_tail": res["stderr_tail"],
                 "gate_verdict": "FAIL",
             }
@@ -7221,6 +7244,39 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     cand_doc = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
     if any("qualification_manifest" in doc for doc in (base_doc, cand_doc)):
         return strict.blocked("codec reports require --qualify and --qualification-manifest")
+    if getattr(args, "suite", "default") == PTQ_FREERUN_SUITE_NAME or (
+        is_ptq_freerun_receipt(base_doc) and is_ptq_freerun_receipt(cand_doc)
+    ):
+        ptq_cfg = PtqGateConfig(
+            max_uma_fraction=float(getattr(args, "ptq_max_uma_fraction", DEFAULT_UMA_POLICY_FRACTION)),
+            fail_on_res32_warning=bool(getattr(args, "fail_on_res32_warning", False)),
+        )
+        comp = evaluate_ptq_freerun_comparison_gate(
+            base_doc,
+            cand_doc,
+            config=ptq_cfg,
+            host_mem_gb=args.host_mem_gb,
+        )
+        md_out = format_ptq_compare_markdown(comp)
+        if getattr(args, "markdown_out", None):
+            out_m = Path(args.markdown_out)
+            out_m.parent.mkdir(parents=True, exist_ok=True)
+            out_m.write_text(md_out + "\n", encoding="utf-8")
+        if getattr(args, "markdown", False):
+            print(md_out)
+        else:
+            print(
+                json.dumps(
+                    {
+                        "suite": PTQ_FREERUN_SUITE_NAME,
+                        "baseline": str(args.baseline),
+                        "candidate": str(args.candidate),
+                        **comp,
+                    },
+                    indent=2,
+                )
+            )
+        return 0 if bool(comp.get("passed")) else 1
     errors: list[str] = []
     if (base_doc.get("dataset_lock_sha256") and cand_doc.get("dataset_lock_sha256")
             and base_doc["dataset_lock_sha256"] != cand_doc["dataset_lock_sha256"]):
@@ -7510,6 +7566,13 @@ def compute_public_comparisons(
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    if getattr(args, "suite", "default") == PTQ_FREERUN_SUITE_NAME:
+        if getattr(args, "qualify", False) or getattr(args, "expected_manifest", None):
+            print("--suite ptq-freerun cannot be combined with --qualify or --expected-manifest", file=sys.stderr)
+            return 1
+        return _cmd_ptq_freerun(args)
+    if getattr(args, "timeout_sec", None) is None:
+        args.timeout_sec = 900
     lock, lock_sha = load_lockfile(args.lockfile)
     env_meta = strict.host_metadata() if args.qualify else collect_env_telemetry()
     host_mem = _host_mem_gb(env_meta)
@@ -7870,6 +7933,303 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 1 if (errors or failed or gate_failed or comp_failed) else 0
 
 
+_PTQ_WORKER_MARKER = "__PTQ_FREERUN_WORKER_JSON__="
+
+
+def _add_ptq_freerun_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ptq-model-dir", default=None, help="Local HF snapshot dir for PTQ free-running eval (default: cached Qwen3.5-4B)")
+    parser.add_argument("--ptq-label", default="", help="Optional label recorded in receipt config.config_label")
+    parser.add_argument("--ptq-quant-mode", default="bf16", help="Quantization mode label recorded in receipt (e.g. bf16, xort3_ub2_L12)")
+    parser.add_argument("--ptq-prompts-json", default=None, help="Optional pinned prompt manifest JSON (eval_mmlu_nothink/eval_cat4_json/eval_math500)")
+    parser.add_argument("--ptq-mmlu-n", type=int, default=DEFAULT_MMLU_NT_N, help="MMLU-nt item count (default: 64)")
+    parser.add_argument("--ptq-cat4-n", type=int, default=DEFAULT_CAT4_JSON_N, help="Cat-4 JSON item count (default: 32)")
+    parser.add_argument("--ptq-math-n", type=int, default=DEFAULT_MATH500_N, help="MATH-500 L1-3 item count (default: 48)")
+    parser.add_argument("--ptq-batch-size", type=int, default=PTQ_DEFAULT_BATCH_SIZE, help="Free-running generation batch size B (default: 16)")
+    parser.add_argument("--ptq-math-max-tokens", type=int, default=DEFAULT_MATH_MAX_TOKENS, help="Max generation tokens for MATH-500 (default: 1536, zero forced </think>)")
+    parser.add_argument("--ptq-skip-sampled-math", action="store_true", help="Skip sampled (t=0.6/p=0.95) MATH-500 pass")
+    parser.add_argument("--ptq-sampled-temp", type=float, default=DEFAULT_MATH_SAMPLED_TEMPERATURE, help="Sampled MATH-500 temperature (default: 0.6)")
+    parser.add_argument("--ptq-sampled-top-p", type=float, default=DEFAULT_MATH_SAMPLED_TOP_P, help="Sampled MATH-500 top-p (default: 0.95)")
+    parser.add_argument("--ptq-sampled-seed", type=int, default=DEFAULT_MATH_SAMPLED_SEED, help="Sampled MATH-500 RNG seed (default: 42)")
+    parser.add_argument("--ptq-bf16-math-mean-tokens", type=float, default=DEFAULT_QWEN35_4B_BF16_MATH_MEAN_TOKENS, help="BF16 MATH-500 mean token denominator for CTIR")
+    parser.add_argument("--ptq-skip-kl", action="store_true", help="Skip widened cal_score KL/EAR pass")
+    parser.add_argument("--ptq-cal-score-npz", default=None, help="Optional NPZ with cal_score_32_ids or val_heldout_ids+ood_nothink_ids")
+    parser.add_argument("--ptq-cal-score-min-seqs", type=int, default=DEFAULT_CAL_SCORE_MIN_SEQS, help="Widened cal_score sequence count (default: 32 -> 8,192 tok)")
+    parser.add_argument("--ptq-cal-score-seq-len", type=int, default=DEFAULT_CAL_SCORE_SEQ_LEN, help="Widened cal_score sequence length (default: 256)")
+    parser.add_argument("--ptq-ref-hidden-npz", default=None, help="Optional BF16 teacher ref_hidden_f32/ref_hidden_f16 NPZ for zero-duplicate-RAM KL")
+    parser.add_argument("--ptq-capture-ref-hidden-out", default=None, help="Optional output NPZ path to persist BF16 teacher hidden states")
+    parser.add_argument("--ptq-capture-logits-out", default=None, help="Optional output NPZ path for shared per-token KL/EAR/entropy/logit capture (fs-28fe/fs-gtju)")
+    parser.add_argument("--ptq-capture-mode", choices=("summary", "topk", "full_fp16"), default="summary", help="Per-token logit capture detail level")
+    parser.add_argument("--ptq-capture-topk", type=int, default=32, help="Top-K width when --ptq-capture-mode=topk")
+    parser.add_argument("--ptq-capture-traces-out", default=None, help="Optional output JSON path to persist MATH-500 token traces for fs-gtju")
+    parser.add_argument("--ptq-xort-dir", default=None, help="Optional XORT weight directory to install onto the model")
+    parser.add_argument("--ptq-l5-dir", default=None, help="Optional L5 weight directory to load onto the model")
+    parser.add_argument("--ptq-baseline-json", default=None, help="Optional baseline ptq-freerun receipt JSON to run comparison gate immediately")
+    parser.add_argument("--ptq-max-uma-fraction", type=float, default=DEFAULT_UMA_POLICY_FRACTION, help="Maximum host UMA fraction ceiling (default: 0.78)")
+
+
+def _run_ptq_freerun_worker_main(args: argparse.Namespace) -> int:
+    receipt = run_ptq_freerun_qwen3_eval(
+        model_dir=args.ptq_model_dir,
+        config_label=str(args.ptq_label or ""),
+        quant_mode=str(args.ptq_quant_mode or "bf16"),
+        prompts_json=args.ptq_prompts_json,
+        mmlu_n=int(args.ptq_mmlu_n),
+        cat4_n=int(args.ptq_cat4_n),
+        math_n=int(args.ptq_math_n),
+        batch_size=int(args.ptq_batch_size),
+        math_max_tokens=int(args.ptq_math_max_tokens),
+        run_sampled_math=not bool(args.ptq_skip_sampled_math),
+        sampled_temperature=float(args.ptq_sampled_temp),
+        sampled_top_p=float(args.ptq_sampled_top_p),
+        sampled_seed=int(args.ptq_sampled_seed),
+        bf16_math_mean_tokens=float(args.ptq_bf16_math_mean_tokens),
+        run_kl=not bool(args.ptq_skip_kl),
+        cal_score_npz=args.ptq_cal_score_npz,
+        cal_score_min_seqs=int(args.ptq_cal_score_min_seqs),
+        cal_score_seq_len=int(args.ptq_cal_score_seq_len),
+        ref_hidden_npz=args.ptq_ref_hidden_npz,
+        capture_ref_hidden_out=args.ptq_capture_ref_hidden_out,
+        capture_logits_out=args.ptq_capture_logits_out,
+        capture_mode=str(args.ptq_capture_mode),
+        capture_topk=int(args.ptq_capture_topk),
+        capture_traces_out=args.ptq_capture_traces_out,
+        xort_dir=args.ptq_xort_dir,
+        l5_dir=args.ptq_l5_dir,
+        lock_path=args.lockfile,
+        cache_dir=args.cache_dir,
+        local_files_only=bool(args.local_files_only),
+        max_uma_fraction=float(args.ptq_max_uma_fraction),
+        smoke=bool(args.smoke),
+    )
+    write_worker_json(receipt, worker_out_file=getattr(args, "worker_out_file", None), marker=_PTQ_WORKER_MARKER)
+    return 0
+
+
+def _cmd_ptq_freerun(args: argparse.Namespace) -> int:
+    env_meta = collect_env_telemetry()
+    quiescence = check_system_quiescence()
+    smoke = bool(getattr(args, "smoke", False))
+    eff_mmlu = min(int(args.ptq_mmlu_n), 8) if smoke else int(args.ptq_mmlu_n)
+    eff_cat4 = min(int(args.ptq_cat4_n), 4) if smoke else int(args.ptq_cat4_n)
+    eff_math = min(int(args.ptq_math_n), 6) if smoke else int(args.ptq_math_n)
+    eff_math_max = min(int(args.ptq_math_max_tokens), 512) if smoke else int(args.ptq_math_max_tokens)
+    opt_lock_path = getattr(args, "lock_path", None)
+    opt_min_free_gib = getattr(args, "min_free_mem_gib", None)
+    eff_timeout_sec = int(args.timeout_sec) if getattr(args, "timeout_sec", None) is not None else 1800
+
+    if getattr(args, "dry_run", False):
+        plan = {
+            "dry_run": True,
+            "schema_version": PTQ_FREERUN_SCHEMA_VERSION,
+            "suite": PTQ_FREERUN_SUITE_NAME,
+            "smoke": smoke,
+            "timeout_sec": eff_timeout_sec,
+            "zero_forced_think": True,
+            "quant_mode": str(args.ptq_quant_mode or "bf16"),
+            "config_label": str(args.ptq_label or args.ptq_quant_mode or "bf16"),
+            "sub_suites": {
+                "mmlu_nothink": {"n_items": eff_mmlu, "temperature": 0.0, "enable_thinking": False},
+                "cat4_json_nothink": {"n_items": eff_cat4, "temperature": 0.0, "enable_thinking": False},
+                "math500_greedy": {
+                    "n_items": eff_math,
+                    "temperature": 0.0,
+                    "enable_thinking": True,
+                    "max_tokens": eff_math_max,
+                    "zero_forced_think": True,
+                },
+                "math500_sampled_t06_p95": None
+                if bool(args.ptq_skip_sampled_math)
+                else {
+                    "n_items": eff_math,
+                    "temperature": float(args.ptq_sampled_temp),
+                    "top_p": float(args.ptq_sampled_top_p),
+                    "seed": int(args.ptq_sampled_seed),
+                    "enable_thinking": True,
+                    "max_tokens": eff_math_max,
+                    "zero_forced_think": True,
+                },
+            },
+            "cal_score_kl": None
+            if bool(args.ptq_skip_kl)
+            else {
+                "min_seqs": int(args.ptq_cal_score_min_seqs),
+                "seq_len": int(args.ptq_cal_score_seq_len),
+                "min_tokens": int(args.ptq_cal_score_min_seqs) * int(args.ptq_cal_score_seq_len),
+                "cal_score_npz": args.ptq_cal_score_npz,
+                "ref_hidden_npz": args.ptq_ref_hidden_npz,
+                "per_seq_stats": ["mean", "median", "trimmed10", "p95", "max"],
+                "ear_and_forking": True,
+            },
+            "capture": {
+                "logits_out": args.ptq_capture_logits_out,
+                "capture_mode": str(args.ptq_capture_mode),
+                "ref_hidden_out": args.ptq_capture_ref_hidden_out,
+                "traces_out": args.ptq_capture_traces_out,
+            },
+            "batch_size_requested": int(args.ptq_batch_size),
+            "uma_policy_fraction": float(args.ptq_max_uma_fraction),
+            "memory_buckets_gb": list(DEFAULT_MEMORY_BUCKETS_GB),
+            "baseline_json": args.ptq_baseline_json,
+            "lock_path": (
+                str(opt_lock_path)
+                if opt_lock_path is not None
+                else (_LOCK_PATH if _LOCK_PATH != _INITIAL_LOCK_PATH else str(resolve_default_gpu_lock_path()))
+            ),
+            "environment": env_meta,
+            "quiescence_warnings": quiescence,
+        }
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    if quiescence and not getattr(args, "allow_contended", False):
+        print(f"QUIESCENCE WARNING ({len(quiescence)} active contenders):", file=sys.stderr)
+        for line in quiescence:
+            print(f"  {line}", file=sys.stderr)
+        print("Aborting: re-run when quiet or pass --allow-contended.", file=sys.stderr)
+        return 2
+
+    cmd = [
+        str(getattr(args, "python", sys.executable)),
+        str(Path(__file__).resolve()),
+        "_ptq_freerun_worker",
+        "--ptq-quant-mode",
+        str(args.ptq_quant_mode or "bf16"),
+        "--ptq-mmlu-n",
+        str(int(args.ptq_mmlu_n)),
+        "--ptq-cat4-n",
+        str(int(args.ptq_cat4_n)),
+        "--ptq-math-n",
+        str(int(args.ptq_math_n)),
+        "--ptq-batch-size",
+        str(int(args.ptq_batch_size)),
+        "--ptq-math-max-tokens",
+        str(int(args.ptq_math_max_tokens)),
+        "--ptq-sampled-temp",
+        str(float(args.ptq_sampled_temp)),
+        "--ptq-sampled-top-p",
+        str(float(args.ptq_sampled_top_p)),
+        "--ptq-sampled-seed",
+        str(int(args.ptq_sampled_seed)),
+        "--ptq-bf16-math-mean-tokens",
+        str(float(args.ptq_bf16_math_mean_tokens)),
+        "--ptq-cal-score-min-seqs",
+        str(int(args.ptq_cal_score_min_seqs)),
+        "--ptq-cal-score-seq-len",
+        str(int(args.ptq_cal_score_seq_len)),
+        "--ptq-capture-mode",
+        str(args.ptq_capture_mode),
+        "--ptq-capture-topk",
+        str(int(args.ptq_capture_topk)),
+        "--ptq-max-uma-fraction",
+        str(float(args.ptq_max_uma_fraction)),
+    ]
+    for flag, val in (
+        ("--ptq-model-dir", args.ptq_model_dir),
+        ("--ptq-label", args.ptq_label),
+        ("--ptq-prompts-json", args.ptq_prompts_json),
+        ("--ptq-cal-score-npz", args.ptq_cal_score_npz),
+        ("--ptq-ref-hidden-npz", args.ptq_ref_hidden_npz),
+        ("--ptq-capture-ref-hidden-out", args.ptq_capture_ref_hidden_out),
+        ("--ptq-capture-logits-out", args.ptq_capture_logits_out),
+        ("--ptq-capture-traces-out", args.ptq_capture_traces_out),
+        ("--ptq-xort-dir", args.ptq_xort_dir),
+        ("--ptq-l5-dir", args.ptq_l5_dir),
+        ("--lockfile", getattr(args, "lockfile", None)),
+        ("--cache-dir", getattr(args, "cache_dir", None)),
+    ):
+        if val:
+            cmd.extend([flag, str(val)])
+    if bool(args.ptq_skip_sampled_math):
+        cmd.append("--ptq-skip-sampled-math")
+    if bool(args.ptq_skip_kl):
+        cmd.append("--ptq-skip-kl")
+    if bool(getattr(args, "local_files_only", False)):
+        cmd.append("--local-files-only")
+    if smoke:
+        cmd.append("--smoke")
+
+    env = dict(os.environ)
+    eff_lock_arg = opt_lock_path or (
+        _LOCK_PATH if _LOCK_PATH != _INITIAL_LOCK_PATH else str(resolve_default_gpu_lock_path())
+    )
+    resolved_eff = os.path.realpath(str(eff_lock_arg))
+    env["FAST_SILICON_GPU_LOCK_HELD"] = "1"
+    env[GPU_LOCK_HELD_PATH_ENV] = resolved_eff
+    if resolved_eff != os.path.realpath(DEFAULT_M5_GPU_LOCK_PATH):
+        env["M4_GPU_LOCK_HELD"] = "1"
+    py_paths = [
+        str(_REPO_ROOT / "scripts"),
+        str(_REPO_ROOT / "packages" / "fast-shared" / "src"),
+        str(_REPO_ROOT / "packages" / "fast-qwen3" / "src"),
+    ]
+    if env.get("PYTHONPATH"):
+        py_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+    lock_ctx = (
+        _hw_lock()
+        if (opt_lock_path is None and opt_min_free_gib is None)
+        else _hw_lock(opt_lock_path, min_free_mem_gib=opt_min_free_gib)
+    )
+    try:
+        with lock_ctx as lock_info:
+            wres = run_isolated_json_worker(
+                cmd,
+                marker=_PTQ_WORKER_MARKER,
+                timeout_sec=float(eff_timeout_sec),
+                env=env,
+            )
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
+
+    if wres.get("status") != "ok" or not isinstance(wres.get("payload"), Mapping):
+        print(
+            json.dumps(
+                {
+                    "suite": PTQ_FREERUN_SUITE_NAME,
+                    "gate_verdict": "FAIL",
+                    "status": wres.get("status"),
+                    "returncode": wres.get("returncode"),
+                    "stderr_tail": wres.get("stderr_tail"),
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    receipt: dict[str, Any] = dict(wres["payload"])
+    if isinstance(lock_info, Mapping):
+        receipt["lock_telemetry"] = dict(lock_info)
+
+    comp_passed = True
+    if args.ptq_baseline_json:
+        base_doc = json.loads(Path(args.ptq_baseline_json).read_text(encoding="utf-8"))
+        ptq_cfg = PtqGateConfig(max_uma_fraction=float(args.ptq_max_uma_fraction))
+        comp = evaluate_ptq_freerun_comparison_gate(base_doc, receipt, config=ptq_cfg)
+        receipt["comparison"] = comp
+        comp_passed = bool(comp.get("passed"))
+
+    md = format_ptq_freerun_markdown(receipt)
+    if "comparison" in receipt:
+        md += "\n\n" + format_ptq_compare_markdown(receipt["comparison"])
+
+    if getattr(args, "json_out", None):
+        out_j = Path(args.json_out)
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if getattr(args, "markdown_out", None):
+        out_m = Path(args.markdown_out)
+        out_m.parent.mkdir(parents=True, exist_ok=True)
+        out_m.write_text(md + "\n", encoding="utf-8")
+
+    print(md)
+    if bool(getattr(args, "advisory_gates", False)):
+        return 0
+    return 0 if (receipt.get("gate_verdict") == "PASS" and comp_passed) else 1
+
+
 def _cmd_parity_gate_v2(args: argparse.Namespace) -> int:
     """Evaluate batch-invariance-aware Parity Gate v2 on a saved probe or ABBA JSON receipt."""
     receipt_path = Path(args.receipt)
@@ -7985,6 +8345,12 @@ def build_parser() -> argparse.ArgumentParser:
     sg.set_defaults(func=_cmd_stage_gov)
 
     rn = sub.add_parser("run", help="Run isolated Tier-1 / Tier-2 objective outcome benchmarks under GPU lock")
+    rn.add_argument(
+        "--suite",
+        choices=("default", PTQ_FREERUN_SUITE_NAME),
+        default="default",
+        help="Evaluation suite: 'default' outcome suite or canonical 'ptq-freerun' quantization gate",
+    )
     rn.add_argument("--tier", choices=("tier1", "tier2"), default="tier1")
     rn.add_argument(
         "--packages",
@@ -8038,7 +8404,12 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--local-files-only", action="store_true")
     rn.add_argument("--python", default=sys.executable)
     rn.add_argument("--cooldown-sec", type=float, default=1.0)
-    rn.add_argument("--timeout-sec", type=int, default=900)
+    rn.add_argument(
+        "--timeout-sec",
+        type=int,
+        default=None,
+        help="Per-worker timeout in seconds (default: 900; 1800 for --suite ptq-freerun)",
+    )
     rn.add_argument("--no-wired-limit", action="store_true")
     rn.add_argument("--allow-contended", action="store_true")
     rn.add_argument("--skip-gpt-oss", action="store_true")
@@ -8058,10 +8429,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rn.add_argument("--json-out", default=None)
     rn.add_argument("--markdown-out", default=None)
+    _add_ptq_freerun_args(rn)
     strict.options(rn)
     rn.set_defaults(func=_cmd_run)
 
+    pf = sub.add_parser(
+        PTQ_FREERUN_SUITE_NAME,
+        help="Run canonical free-running PTQ suite (MMLU-nt + Cat-4 JSON + MATH-500 greedy/sampled + widened >=32x256 KL)",
+    )
+    _add_ptq_freerun_args(pf)
+    pf.add_argument("--smoke", action="store_true", help="Fast end-to-end smoke slice")
+    pf.add_argument("--dry-run", action="store_true", help="Print JSON execution plan without GPU work")
+    pf.add_argument("--cache-dir", default=None)
+    pf.add_argument("--lockfile", default=None)
+    pf.add_argument("--local-files-only", action="store_true")
+    pf.add_argument("--python", default=sys.executable)
+    pf.add_argument("--timeout-sec", type=int, default=1800)
+    pf.add_argument("--allow-contended", action="store_true")
+    pf.add_argument("--advisory-gates", action="store_true")
+    pf.add_argument("--lock-path", default=None)
+    pf.add_argument("--min-free-mem-gib", type=_parse_nonneg_float, default=None)
+    pf.add_argument("--json-out", default=None)
+    pf.add_argument("--markdown-out", default=None)
+    pf.set_defaults(func=_cmd_ptq_freerun)
+
     cp = sub.add_parser("compare", help="Compare two saved outcomes_*.json reports via Two-Gate promotion rules")
+    cp.add_argument(
+        "--suite",
+        choices=("default", PTQ_FREERUN_SUITE_NAME),
+        default="default",
+        help="Comparison gate mode (auto-detects ptq-freerun receipts when both inputs match)",
+    )
+    cp.add_argument("--fail-on-res32-warning", action="store_true", help="Promote RES32 p95/Top-1 early warning to blocking FAIL")
+    cp.add_argument("--ptq-max-uma-fraction", type=float, default=DEFAULT_UMA_POLICY_FRACTION)
     cp.add_argument("--expected-manifest", help="Require these exact workload IDs, including both arms")
     cp.add_argument("baseline", help="Path to baseline outcomes JSON")
     cp.add_argument("candidate", help="Path to candidate outcomes JSON")
@@ -8124,6 +8524,15 @@ def build_parser() -> argparse.ArgumentParser:
     wk.add_argument("--qualify", action="store_true")
     wk.add_argument("--policy-hash")
     wk.set_defaults(func=_run_worker_main)
+
+    pwk = sub.add_parser("_ptq_freerun_worker", help=argparse.SUPPRESS)
+    _add_ptq_freerun_args(pwk)
+    pwk.add_argument("--smoke", action="store_true")
+    pwk.add_argument("--cache-dir", default=None)
+    pwk.add_argument("--lockfile", default=None)
+    pwk.add_argument("--local-files-only", action="store_true")
+    pwk.add_argument("--worker-out-file", default=None)
+    pwk.set_defaults(func=_run_ptq_freerun_worker_main)
     return p
 
 

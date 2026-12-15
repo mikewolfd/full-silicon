@@ -39,4 +39,4 @@ Run matched, repeated comparisons in alternating order. Check every repeat for c
 - **Speed** chooses the fastest qualified configuration within the memory cap. Use lower peak memory to break a demonstrated speed tie.
 - **Memory** chooses the lowest measured peak among qualified configurations meeting the service floor. Use speed to break a demonstrated memory tie.
 
-For each workload and batch, report capability scores and changes, critical cases, service metrics, peak bytes, fitting buckets and the two decisions with reasons. State when no candidate qualifies. Never pool across loads to hide a regression or change serving defaults on a screening result.
+For each workload and batch, report capability scores and changes, critical cases, service metrics, peak bytes, fitting buckets and the two decisions with reasons. State when no candidate qualifies. For PTQ evaluations (`fs-e4w5`, Row 291), disable serving loop-breakers (`repeat_penalty`, `abort_on_catastrophic_loop`) and never project teacher reference hidden states through a candidate quantized `lm_head`. Never pool across loads to hide a regression or change serving defaults on a screening result.

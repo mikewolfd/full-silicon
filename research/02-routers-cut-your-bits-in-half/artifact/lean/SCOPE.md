@@ -2,7 +2,7 @@
 
 **Module:** `Thm4D1Defs.lean`, `Thm4D1Spec.lean`, `Thm4D1Proofs.lean` (`leanprover/lean4:v4.36.0`, Mathlib `v4.36.0`)  
 **Paper #2 Declarations:** 20 frozen theorems (within the shared 29-theorem `Thm4D1` bundle; the remaining 9 theorems support Paper #3).  
-**Audit Verdict:** `leanchecker` & `leanchecker-paranoid` **PASS**, `20/20` opaque-conclusion vacuity probes **PASS**, fresh-context comment-stripped blind referee **`PASS WITH SCOPE NOTES`** (`0 P0`, `0 P1`, `SC-1`–`SC-4` below; see `verify/AUDIT_4LAYER_RECEIPT.md` and `verify/BLIND_REFEREE_REPORT.md`).
+**Audit Verdict:** `leanchecker` & `leanchecker-paranoid` **PASS**, `29/29` opaque-conclusion vacuity probes **PASS** (`20/20` Paper #2 + `9/9` Paper #3), fresh-context comment-stripped blind referee **`PASS WITH SCOPE NOTES`** (`0 P0`, `0 P1`, `SC-1`–`SC-6` below; see `verify/AUDIT_4LAYER_RECEIPT.md` and `verify/BLIND_REFEREE_REPORT.md`).
 
 ---
 
@@ -23,7 +23,7 @@
 ### `SC-3` — Lemma 2 & Theorem 2: Deterministic Post-Expectation Scaling Core (`4` declarations)
 - **What IS kernel-checked:** `vocab_free_softmax_kl_perturbation` (exact match to Lemma 2), `moe_layer_cake_integral_cap` (exact Tonelli layer-cake integral), `moe_single_swap_kl_lower_bound` (deterministic single-swap KL perturbation step), and `moe_router_flip_two_sided_scaling` (two-sided `Θ(2^{-R})` sandwich and `KL_flip / KL_free → 1` limit).
 - **What is NOT formalized in Lean:**
-  1. `moe_router_flip_two_sided_scaling` takes the post-expectation / post-Markov / post-Tonelli inequalities (`h_lb`, `h_ub_split`, `h_pflip`, `h_frz`) directly as deterministic hypotheses on abstract real functions `KL_free, KL_frz, P_flip : ℝ → ℝ`. No probability space, random variables, conditional Markov inequality, or Tonelli derivation from `(A1)`–`(A4)` is constructed in Lean.
+  1. `moe_router_flip_two_sided_scaling` takes the post-expectation / post-Markov / post-Tonelli inequalities (`h_lb`, `h_ub_split`, `h_pflip`, `h_frz`) directly as deterministic hypotheses on abstract real functions `KL_free, KL_frz, P_flip : ℝ → ℝ`. No probability space, random variables, conditional Markov inequality, or Tonelli derivation from `(A1)`–`(A4)` is constructed in Lean. (At the degenerate boundary `D_max = 0`, `h_lb` and `h_ub_split` become mutually inconsistent for large `R`; this is harmless in application where `D_max ≥ δ_exp > 0`, and the theorem is globally non-vacuous for realistic `D_max > 0`.)
   2. The deterministic Top-$k$ single-swap order-statistics isolation lemma, the Paley–Zygmund verification of `(A4)` (`q_0 = 1/24`), and the exact asymptotic limit Eq. (8) (`lim 2^R E[KL_free(R)] = C_asymp`) are proved in `main.tex` Appendix A and lie outside Lean.
 
 ### `SC-4` — Theorem 3(2) & Lemma 3(1): Deterministic Fixed-Point & Rényi-2 Trace Core (`8` declarations)
@@ -35,5 +35,18 @@
 
 ---
 
-## Shared Bundle Note (`SC-5`–`SC-6`)
-The remaining 9 declarations in `Thm4D1Defs.lean` / `Thm4D1Spec.lean` / `Thm4D1Proofs.lean` (Groups 4–5: `cone_*`, `sylvester_*`, `block_hadamard_*`, `pre_gate_*`) formalize companion algebraic cores for Paper #3 (`research/03-keys-arent-spheres/`), whose scope boundaries (`SC-5`–`SC-6`) are documented in Paper #3's `SCOPE.md`.
+## Shared Bundle Scope Notes (`SC-5`–`SC-6`, Paper #3 Companion Declarations)
+
+The remaining 9 declarations in `Thm4D1Defs.lean` / `Thm4D1Spec.lean` / `Thm4D1Proofs.lean` (Groups 4–5: `cone_*`, `sylvester_*`, `block_hadamard_*`, `pre_gate_*`) formalize companion algebraic cores for Paper #3 (`research/03-keys-arent-spheres/`):
+
+### `SC-5` — Paper #3 Theorem 1(b): Multiplicative-Cone Blow-Up & NSR Invariance (`3` declarations)
+- **What IS kernel-checked:** `cone_pointwise_energy_split`, `cone_blowup_identity` (exact weighted energy-inflation ratio `1 + κ^2 (1 - r_bar^2 / E_r2)` over finite discrete distributions `IsProbDist w`), and `cone_nsr_invariance_vs_blowup` (exact inner-product invariance and squared NSR comparison between additive centering and rank-1 deflation under `dotProd q μ_hat = 0`).
+- **What is NOT formalized in Lean:**
+  1. `cone_nsr_invariance_vs_blowup` takes `V0_mc` and `V0_defl` as abstract scalar parameters and assumes `q ⊥ μ_hat` (`dotProd q μ_hat = 0`), rather than constructing a random quantizer variance model.
+  2. Paper #3 Theorem 1(a) (Haar `O(d - 1)` unbiasedness and variance), Theorem 1(c) (32 B packing / `Defl240` subspace projection), and Corollary 1 (`e_0^\star`) lie outside `Thm4D1Spec.lean`.
+
+### `SC-6` — Paper #3 Theorem 5(c): Block-`g` Hadamard Gate Commutator & Pre-Gate Contraction (`6` declarations)
+- **What IS kernel-checked:** `sylvester_hadamard_orthogonal_and_flat`, `block_hadamard_gate_commutator` (exact Frobenius identity `‖Hᵀ D_σ H - D_σ‖_F^2 = 2 ∑_r ∑_i (σ(r, i) - blockMean σ r)^2`), `block_hadamard_commutator_eq_zero_iff`, `block_hadamard_commutator_diag_entry` (exact diagonal entry `blockMean σ r - σ(r, i)`), `pre_gate_inverse_fwht_contraction`, and `pre_gate_sigmoid_strict_contraction`.
+- **What is NOT formalized in Lean:**
+  1. `pre_gate_inverse_fwht_contraction` and `pre_gate_sigmoid_strict_contraction` quantify over an arbitrary unconstrained matrix `H : Matrix ι ι ℝ` and compare `‖D_σ o_tilde - D_σ o‖_2^2` directly against `‖o_tilde - o‖_2^2` where `o_tilde := Hᵀ.mulVec o_tilde_H` (matching Paper #3 Theorem 5(c)'s contraction step, where `H` orthogonality enters in Theorem 5(a) and in `y_post - y_pre = (Hᵀ D_σ H - D_σ) o_tilde`).
+  2. The explicit spectral-norm corollary `‖Hᵀ D_σ H - D_σ‖_2 ≥ max_{r,i} |σ(r, i) - blockMean σ r|`, the identity `y_post - y_pre = (Hᵀ D_σ H - D_σ) o_tilde`, and Paper #3 Theorem 5(a)–(b) (Stage-1/Stage-2 additive separation with `tanh(ω_S / 4)` and group-`g` Rademacher Hoeffding incoherence) lie outside `Thm4D1Spec.lean`.

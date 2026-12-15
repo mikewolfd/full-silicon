@@ -6008,6 +6008,339 @@ def test_gpu_headroom_four_thread_external_agx_above_and_below_threshold_fs_l8gq
         store.close()
 
 
+def test_fs_hadt_multislot_band0_capacity_drain_and_jump_accounting(tmp_path: Path) -> None:
+    """fs-hadt: capacity-blocked CPU/mem waiters record jumps and enforce Band-0 capacity drain."""
+    policy = BoPFAgedSJFPolicy()
+    node = NodeRecord(
+        node_id="probe-node",
+        caps=NodeCapabilities(
+            chip_family="M4 Pro",
+            gpu_family="Apple9",
+            cpu_cores=12,
+            perf_cores=8,
+            eff_cores=4,
+            gpu_cores=20,
+            mem_gb=24.0,
+        ),
+        config=NodeConfig(max_uma_fraction=0.78),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=18.0,
+            agx_util_pct=0.0,
+            swap_delta_10s_mib=0.0,
+            swap_free_mib=4096.0,
+        ),
+    )
+    queues = {
+        "cpu": QueueConfig(
+            name="cpu",
+            max_concurrent=4,
+            bopf_max_jumps=4,
+            aging_half_life_sec=600.0,
+            coexec_cpu_during_gpu_decode=2,
+        ),
+        "mem": QueueConfig(name="mem", max_concurrent=4, bopf_max_jumps=4, aging_half_life_sec=600.0),
+        "gpu": QueueConfig(name="gpu", max_concurrent=1, bopf_max_jumps=4, aging_half_life_sec=600.0),
+    }
+
+    # 1. Band-0 starvation-promoted 8-core CPU job drains instead of starving 0/100 behind 1-core jobs.
+    j_big = JobRecord(
+        job_id="job-big-8c",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="cpu",
+            workload_class=WorkloadClass.CPU_COMPUTE,
+            est_sec=300.0,
+            priority=0,
+            max_jumps=4,
+            max_wait_sec=1800.0,
+            cpu_cores=8,
+            mem_gb=2.0,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=0.0,
+    )
+    j_active_5c = JobRecord(
+        job_id="job-active-5c",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="cpu",
+            workload_class=WorkloadClass.CPU_COMPUTE,
+            est_sec=60.0,
+            cpu_cores=5,
+            mem_gb=1.0,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.RUNNING,
+        enqueued_at=10.0,
+    )
+    now = 7200.0
+    assert policy.score_job(j_big, queues["cpu"], now).starvation_promoted is True
+
+    small_admitted = 0
+    for step in range(100):
+        t_step = now + step * 5.0
+        j_small = JobRecord(
+            job_id=f"job-small-{step:03d}",
+            spec=JobSpec(
+                cmd=["true"],
+                queue="cpu",
+                workload_class=WorkloadClass.CPU_COMPUTE,
+                est_sec=10.0,
+                priority=0,
+                max_jumps=4,
+                max_wait_sec=1800.0,
+                cpu_cores=1,
+                mem_gb=0.5,
+                quiesce=QuiesceMode.NONE,
+            ),
+            state=JobState.QUEUED,
+            enqueued_at=t_step - 0.1,
+        )
+        sel = policy.select_next_job(node, queues, [j_big, j_small], [j_active_5c], [j_active_5c], now=t_step)
+        if sel.selected_job is not None:
+            small_admitted += 1
+        else:
+            assert sel.reason.startswith("capacity_drain:cpu_cores_exhausted(")
+            assert sel.needs_strict_drain is False
+    assert small_admitted == 0
+
+    # Once j_active_5c completes, j_big is immediately dispatched ahead of a newcomer.
+    sel_drained = policy.select_next_job(node, queues, [j_big, j_small], [], [], now=now + 505.0)
+    assert sel_drained.selected_job is not None
+    assert sel_drained.selected_job.job_id == "job-big-8c"
+
+    # 2. Band-0 MEM_HEAVY 16 GB job blocked by uma_budget_exceeded drains instead of being bypassed.
+    j_mem_big = JobRecord(
+        job_id="job-mem-16g",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="mem",
+            workload_class=WorkloadClass.MEM_HEAVY,
+            est_sec=600.0,
+            priority=0,
+            max_jumps=4,
+            max_wait_sec=1800.0,
+            cpu_cores=2,
+            mem_gb=16.0,
+            min_free_mem_gb=2.0,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=0.0,
+    )
+    j_mem_act = JobRecord(
+        job_id="job-mem-act-6g",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="mem",
+            workload_class=WorkloadClass.MEM_HEAVY,
+            est_sec=60.0,
+            cpu_cores=2,
+            mem_gb=6.0,
+            min_free_mem_gb=2.0,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.RUNNING,
+        enqueued_at=10.0,
+    )
+    j_mem_small = JobRecord(
+        job_id="job-mem-small-2g",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="mem",
+            workload_class=WorkloadClass.MEM_HEAVY,
+            est_sec=10.0,
+            priority=0,
+            max_jumps=4,
+            max_wait_sec=1800.0,
+            cpu_cores=1,
+            mem_gb=2.0,
+            min_free_mem_gb=2.0,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=now - 0.1,
+    )
+    # While unpromoted (now=100s), j_mem_small backfills AND records a jump against j_mem_big.
+    mem_sel_unprom = policy.select_next_job(
+        node, queues, [j_mem_big, j_mem_small], [j_mem_act], [j_mem_act], now=100.0
+    )
+    assert mem_sel_unprom.selected_job is not None
+    assert mem_sel_unprom.selected_job.job_id == "job-mem-small-2g"
+    assert mem_sel_unprom.jumped_job_ids == ["job-mem-16g"]
+
+    # Once starvation-promoted (now=7200s), j_mem_big enforces capacity drain.
+    mem_sel_prom = policy.select_next_job(
+        node, queues, [j_mem_big, j_mem_small], [j_mem_act], [j_mem_act], now=now
+    )
+    assert mem_sel_prom.selected_job is None
+    assert mem_sel_prom.reason.startswith("capacity_drain:uma_budget_exceeded(")
+
+    # 3. Urgent (priority=-1) newcomer still bypasses Band-0 (priority=0) waiter and records a jump.
+    j_urgent = JobRecord(
+        job_id="job-urgent-1c",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="cpu",
+            workload_class=WorkloadClass.CPU_COMPUTE,
+            est_sec=10.0,
+            priority=-1,
+            cpu_cores=1,
+            mem_gb=0.5,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=now - 1.0,
+    )
+    sel_urgent = policy.select_next_job(
+        node, queues, [j_big, j_urgent], [j_active_5c], [j_active_5c], now=now
+    )
+    assert sel_urgent.selected_job is not None
+    assert sel_urgent.selected_job.job_id == "job-urgent-1c"
+    assert sel_urgent.jumped_job_ids == ["job-big-8c"]
+
+    # 4. Cross-queue non-conflicting GPU job is NOT stalled by CPU drain when it coexists with j_big,
+    #    while an impossible 16-core job on a 12-core node never blocks newcomers or accrues jumps.
+    j_gpu = JobRecord(
+        job_id="job-gpu-1c",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="gpu",
+            workload_class=WorkloadClass.GPU_DECODE,
+            est_sec=30.0,
+            cpu_cores=1,
+            mem_gb=4.0,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=now - 1.0,
+    )
+    sel_xqueue = policy.select_next_job(
+        node, queues, [j_big, j_small, j_gpu], [j_active_5c], [j_active_5c], now=now
+    )
+    assert sel_xqueue.selected_job is not None
+    assert sel_xqueue.selected_job.job_id == "job-gpu-1c"
+    assert sel_xqueue.jumped_job_ids == []
+
+    # When coexec_cpu_during_gpu_decode==0, PhaseGate means j_gpu WOULD block j_big -> blocked!
+    queues_no_coexec = {
+        **queues,
+        "cpu": QueueConfig(
+            name="cpu",
+            max_concurrent=4,
+            bopf_max_jumps=4,
+            aging_half_life_sec=600.0,
+            coexec_cpu_during_gpu_decode=0,
+        ),
+    }
+    sel_xqueue_blocked = policy.select_next_job(
+        node, queues_no_coexec, [j_big, j_small, j_gpu], [j_active_5c], [j_active_5c], now=now
+    )
+    assert sel_xqueue_blocked.selected_job is None
+    assert sel_xqueue_blocked.reason.startswith("capacity_drain:cpu_cores_exhausted(")
+
+    j_impossible = JobRecord(
+        job_id="job-impossible-16c",
+        spec=JobSpec(
+            cmd=["true"],
+            queue="cpu",
+            workload_class=WorkloadClass.CPU_COMPUTE,
+            est_sec=300.0,
+            max_wait_sec=1800.0,
+            cpu_cores=16,
+            mem_gb=2.0,
+            quiesce=QuiesceMode.NONE,
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=0.0,
+    )
+    sel_imp = policy.select_next_job(
+        node, queues, [j_impossible, j_small], [j_active_5c], [j_active_5c], now=now
+    )
+    assert sel_imp.selected_job is not None
+    assert sel_imp.selected_job.job_id == j_small.job_id
+    assert sel_imp.jumped_job_ids == []
+
+    # 5. End-to-end StateStore BoPF cycle: unpromoted 8-core job accumulates jumps until max_jumps=3
+    #    promotes it to Band 0, then drains active jobs and runs immediately.
+    store = StateStore(tmp_path / "hadt_bopf.db")
+    try:
+        store.register_node(
+            "m4-12c",
+            node.caps,
+            config=node.config,
+            telemetry=node.telemetry,
+            now=0.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["true"],
+                cpu_cores=5,
+                mem_gb=1.0,
+                est_sec=60.0,
+            ),
+            job_id="active-5c",
+            now=1.0,
+        )
+        c_act = store.claim_next_job("m4-12c", now=2.0)
+        assert c_act.job is not None and c_act.job.job_id == "active-5c"
+
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["true"],
+                cpu_cores=8,
+                mem_gb=2.0,
+                est_sec=300.0,
+                max_jumps=3,
+                max_wait_sec=7200.0,
+            ),
+            job_id="wide-8c",
+            now=10.0,
+        )
+
+        # First 3 small newcomers backfill and increment wide-8c.jumps_suffered: 1, 2, 3.
+        for i in range(3):
+            jid = f"small-{i}"
+            store.submit_job(
+                JobSpec.from_profile(Profile.CPU, ["true"], cpu_cores=1, mem_gb=0.5, est_sec=10.0),
+                job_id=jid,
+                now=20.0 + i,
+            )
+            cl = store.claim_next_job("m4-12c", now=25.0 + i)
+            assert cl.job is not None and cl.job.job_id == jid
+            assert store.get_job("wide-8c").jumps_suffered == i + 1
+            store.complete_job(jid, "m4-12c", cl.job.fencing_token, state=JobState.SUCCEEDED, exit_code=0, now=26.0 + i)
+
+        # 4th small newcomer is held back because wide-8c is now Band-0 promoted (jumps=3/3)!
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["true"], cpu_cores=1, mem_gb=0.5, est_sec=10.0),
+            job_id="small-blocked",
+            now=40.0,
+        )
+        cl_drain = store.claim_next_job("m4-12c", now=41.0)
+        assert cl_drain.job is None
+        assert cl_drain.reason.startswith("capacity_drain:cpu_cores_exhausted(")
+
+        # Once active-5c finishes, wide-8c claims immediately ahead of small-blocked.
+        store.complete_job(
+            "active-5c",
+            "m4-12c",
+            c_act.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=42.0,
+        )
+        cl_wide = store.claim_next_job("m4-12c", now=43.0)
+        assert cl_wide.job is not None and cl_wide.job.job_id == "wide-8c"
+    finally:
+        store.close()
+
+
+
 
 
 

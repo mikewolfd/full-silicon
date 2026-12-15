@@ -3,7 +3,7 @@
   ====================
   Pure-kernel Lean 4.36 machine-checked proofs for all 12 frozen Paper #8 theorems
   in `Paper8OCRSpec.lean`, aligned 1-to-1 with `research/08-gated-vlms-attention-hallucination/main.tex`
-  (Theorem 1 Parts 1–3, Theorem 2 Parts 1–3b, and Proposition 2.1).
+  (Theorem 1 Parts 1–3, Theorem 2, Proposition 2.1 Parts 1–2b, and Proposition 2.2).
 
   Companion T2B-track proofs (outside Paper #8's published `main.tex`) are preserved
   in `Paper8T2BCompanionProofs.lean`.
@@ -1281,7 +1281,7 @@ theorem gated_attention_output_perturbation_with_gate_drift {V d : ℕ} [NeZero 
     exact h1.trans (mul_le_mul_of_nonneg_left h2 hΔg_nn)
   exact (p8Norm_add_le _ _).trans (add_le_add htermA' htermB)
 
-/-! ### Group 2: Theorem 2 & Proposition 2.1 — Split-CRC, SCRC-I-DKW, SCRC-PAC & Oracle Floor -/
+/-! ### Group 2: Theorem 2 & Propositions 2.1–2.2 — Split-CRC, SCRC-I-DKW, SCRC-PAC & Oracle Floor -/
 
 theorem split_crc_finite_sample_exchangeable_bound (n : ℕ)
     (s l : Fin (n + 1) → ℝ) (α B : ℝ)

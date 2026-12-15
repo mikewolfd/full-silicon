@@ -654,13 +654,15 @@ def test_minority_hard_subgroup_coverage_and_mvp_patching_cpu(p_hard: float) -> 
         assert hard_cov >= target - 0.04, f"p_hard={p_hard} mode={mode}: hard_cov={hard_cov:.4f} < {target - 0.04:.4f}"
         assert easy_cov >= target - 0.025, f"p_hard={p_hard} mode={mode}: easy_cov={easy_cov:.4f} < {target - 0.025:.4f}"
 
-    # Under explicit stronger L2 shrinkage, BatchMVP MUST actively emit mvp_patches_ (not drop them at s_hi)
-    # and lift minority hard subgroup coverage dramatically above regularized BatchGCP.
+    # Under explicit stronger L2 shrinkage (l2_reg=0.50; post-fs-ug22 sublinear
+    # sqrt(n_j) scaling keeps l2_reg=0.07 well-calibrated at ~0.85), BatchMVP MUST
+    # actively emit mvp_patches_ (not drop them at s_hi) and lift minority hard
+    # subgroup coverage dramatically above strongly regularized BatchGCP.
     r_gcp_reg = BatchGroupConformalRouter(
-        static_r, mode="batch_gcp", min_group_size=10, l2_reg=0.07
+        static_r, mode="batch_gcp", min_group_size=10, l2_reg=0.50
     ).fit_groups(cal_p, cal_y, cal_g)
     r_mvp_reg = BatchGroupConformalRouter(
-        static_r, mode="batch_mvp", min_group_size=10, l2_reg=0.07
+        static_r, mode="batch_mvp", min_group_size=10, l2_reg=0.50
     ).fit_groups(cal_p, cal_y, cal_g)
     assert len(r_mvp_reg.mvp_patches_) >= 1, "Expected BatchMVP to apply subgroup patches instead of clipping at s_hi"
     cov_gcp_reg = r_gcp_reg.evaluate_groups(ev_p, ev_y, ev_g)["per_group"]["hard"]["coverage"]

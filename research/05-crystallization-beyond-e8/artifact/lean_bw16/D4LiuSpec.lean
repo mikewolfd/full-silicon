@@ -1,8 +1,8 @@
 /-
   D4LiuSpec.lean
   ==============
-  Frozen Wave-2 challenge specification (`sorry` stubs ONLY; strictly separate from
-  the 0-`sorry` proved modules `Thm4D1Proofs.lean` and `D4LiuW2M1Proofs.lean`)
+  Frozen challenge specification (`sorry` stubs ONLY; strictly separate from
+  0-`sorry` `D4LiuW2M1Proofs.lean` & `D4LiuW2M2Proofs.lean`, which close 7/8 verbatim)
   formalizing Tianle Liu (`arXiv:2611.00100v2`, "The optimal four-dimensional
   lattice quantizer and bounds from Voronoi facets"):
     1. Exact Lebesgue-integral Normalized Second Moment (NSM) `G(L)` of full-rank
@@ -15,7 +15,7 @@
        sphere bound `G(B_d)`, and exact 2D hexagonal recovery `5 / (36 √3)`.
 
   Shared `0 sorry` definitions reside in `D4LiuDefs.lean`.
-  See `scratch/thm_4d_lean4/D4_BLUEPRINT_DAG.md` for the Wave-2 proof architecture.
+  See `SCOPE.md` for the full proof-closure status and formalization scope card.
 -/
 
 import D4LiuDefs

@@ -1604,7 +1604,13 @@ class FastEmbeddingGemma2:
             return outs
 
         if len(seqs) == 1 and eff_mode in ("gpu", "hetero", "hetero2", "hetero3"):
-            v = self.encode_query(seqs[0][1], prefer_ane=(eff_mode != "gpu"), dimensions=eff_dim)
+            q_kw: dict[str, Any] = {
+                "prefer_ane": (eff_mode != "gpu"),
+                "dimensions": eff_dim,
+            }
+            if _fn_accepts_kwarg(self.encode_query, "vector_space"):
+                q_kw["vector_space"] = "mrl"
+            v = self.encode_query(seqs[0][1], **q_kw)
             on_ane = eff_mode != "gpu" and self.ane_available and len(seqs[0][1]) <= self.ane_query_max_len
             self.last_stats = {
                 "gpu_toks": 0 if on_ane else len(seqs[0][1]),
@@ -1983,14 +1989,16 @@ class FastEmbeddingGemma2:
                     raise ValueError(f"titles length ({len(titles)}) must match texts length ({len(items)})")
                 items = [self.tokenizer.format_document_text(t, ttl) for t, ttl in zip(items, titles)]
                 add_document_prefix = False
-            raw_768 = self.encode_texts(
-                items,
-                is_query=False,
-                add_document_prefix=add_document_prefix,
-                max_length=max_length,
-                mode=mode,
-                dimensions=EMBED_DIM,
-            )
+            enc_kw_768: dict[str, Any] = {
+                "is_query": False,
+                "add_document_prefix": add_document_prefix,
+                "max_length": max_length,
+                "mode": mode,
+                "dimensions": EMBED_DIM,
+            }
+            if _fn_accepts_kwarg(self.encode_texts, "vector_space"):
+                enc_kw_768["vector_space"] = "mrl"
+            raw_768 = self.encode_texts(items, **enc_kw_768)
             return qr.project_768_to_512(raw_768)
         if not items:
             if titles is not None and len(titles) != 0:
@@ -2008,7 +2016,7 @@ class FastEmbeddingGemma2:
             "mode": mode,
             "dimensions": eff_dim,
         }
-        if eff_dim == EMB2_SUBSPACE_DIM and _fn_accepts_kwarg(self.encode_texts, "vector_space"):
+        if _fn_accepts_kwarg(self.encode_texts, "vector_space"):
             enc_kw["vector_space"] = "mrl"
         return self.encode_texts(items, **enc_kw)
 
@@ -2059,6 +2067,7 @@ class FastEmbeddingGemma2:
                     sub_chunk_chars=int(sub_chunk_chars),
                     dimensions=EMBED_DIM,
                     encode_mode=encode_mode,
+                    vector_space="mrl",
                 )
                 vecs = qr.project_768_to_512(vecs_768)
                 return CompactRetrievalIndex(
@@ -2084,16 +2093,21 @@ class FastEmbeddingGemma2:
             elif not corpus:
                 vecs = np.empty((0, EMB2_SUBSPACE_DIM), dtype=np.float32)
             elif isinstance(corpus[0], str):
-                vecs_768 = self.encode_documents(
-                    corpus,  # type: ignore[arg-type]
-                    titles=titles,
-                    mode=encode_mode,
-                    dimensions=EMBED_DIM,
-                    add_document_prefix=add_document_prefix,
-                )
+                doc_kw_q: dict[str, Any] = {
+                    "titles": titles,
+                    "mode": encode_mode,
+                    "dimensions": EMBED_DIM,
+                    "add_document_prefix": add_document_prefix,
+                }
+                if _fn_accepts_kwarg(self.encode_documents, "vector_space"):
+                    doc_kw_q["vector_space"] = "mrl"
+                vecs_768 = self.encode_documents(corpus, **doc_kw_q)  # type: ignore[arg-type]
                 vecs = qr.project_768_to_512(vecs_768)
             else:
-                vecs_768 = self.encode_corpus(corpus, mode=encode_mode, dimensions=EMBED_DIM)  # type: ignore[arg-type]
+                corp_kw_q: dict[str, Any] = {"mode": encode_mode, "dimensions": EMBED_DIM}
+                if _fn_accepts_kwarg(self.encode_corpus, "vector_space"):
+                    corp_kw_q["vector_space"] = "mrl"
+                vecs_768 = self.encode_corpus(corpus, **corp_kw_q)  # type: ignore[arg-type]
                 vecs = qr.project_768_to_512(vecs_768)
             return CompactRetrievalIndex(
                 vecs,
@@ -2128,21 +2142,27 @@ class FastEmbeddingGemma2:
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
                 encode_mode=encode_mode,
+                vector_space="mrl",
             )
         if isinstance(corpus, np.ndarray):
             vecs = corpus
         elif not corpus:
             vecs = np.empty((0, EMBED_DIM), dtype=np.float32)
         elif isinstance(corpus[0], str):
-            vecs = self.encode_documents(
-                corpus,  # type: ignore[arg-type]
-                titles=titles,
-                mode=encode_mode,
-                dimensions=EMBED_DIM,
-                add_document_prefix=add_document_prefix,
-            )
+            doc_kw_mrl: dict[str, Any] = {
+                "titles": titles,
+                "mode": encode_mode,
+                "dimensions": EMBED_DIM,
+                "add_document_prefix": add_document_prefix,
+            }
+            if _fn_accepts_kwarg(self.encode_documents, "vector_space"):
+                doc_kw_mrl["vector_space"] = "mrl"
+            vecs = self.encode_documents(corpus, **doc_kw_mrl)  # type: ignore[arg-type]
         else:
-            vecs = self.encode_corpus(corpus, mode=encode_mode, dimensions=EMBED_DIM)  # type: ignore[arg-type]
+            corp_kw_mrl: dict[str, Any] = {"mode": encode_mode, "dimensions": EMBED_DIM}
+            if _fn_accepts_kwarg(self.encode_corpus, "vector_space"):
+                corp_kw_mrl["vector_space"] = "mrl"
+            vecs = self.encode_corpus(corpus, **corp_kw_mrl)  # type: ignore[arg-type]
         return CompactRetrievalIndex(
             vecs,
             doc_offsets=list(doc_offsets) if doc_offsets is not None and not isinstance(doc_offsets, np.ndarray) else doc_offsets,
@@ -2262,6 +2282,7 @@ class FastEmbeddingGemma2:
                     sub_chunk_chars=int(sub_chunk_chars),
                     dimensions=encode_dim,
                     encode_mode=encode_mode,
+                    vector_space="mrl",
                 )
                 vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
             elif not corpus:
@@ -2272,17 +2293,22 @@ class FastEmbeddingGemma2:
                     else doc_offsets
                 )
             elif isinstance(corpus[0], str):
-                raw_vecs = self.encode_documents(
-                    corpus,  # type: ignore[arg-type]
-                    titles=eff_titles,
-                    mode=encode_mode,
-                    dimensions=encode_dim,
-                    add_document_prefix=add_document_prefix,
-                )
+                doc_kw_c: dict[str, Any] = {
+                    "titles": eff_titles,
+                    "mode": encode_mode,
+                    "dimensions": encode_dim,
+                    "add_document_prefix": add_document_prefix,
+                }
+                if _fn_accepts_kwarg(self.encode_documents, "vector_space"):
+                    doc_kw_c["vector_space"] = "mrl"
+                raw_vecs = self.encode_documents(corpus, **doc_kw_c)  # type: ignore[arg-type]
                 vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
                 eff_offsets = doc_offsets
             else:
-                raw_vecs = self.encode_corpus(corpus, mode=encode_mode, dimensions=encode_dim)  # type: ignore[arg-type]
+                corp_kw_c: dict[str, Any] = {"mode": encode_mode, "dimensions": encode_dim}
+                if _fn_accepts_kwarg(self.encode_corpus, "vector_space"):
+                    corp_kw_c["vector_space"] = "mrl"
+                raw_vecs = self.encode_corpus(corpus, **corp_kw_c)  # type: ignore[arg-type]
                 vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
                 eff_offsets = doc_offsets
 
@@ -2513,6 +2539,8 @@ class FastEmbeddingGemma2:
                 tdim = _resolve_compressed_target_dim(int(corpus.shape[1]), is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim)
                 vecs = truncate_and_normalize(corpus.astype(np.float32, copy=False), tdim) if tdim < corpus.shape[1] else np.ascontiguousarray(corpus, dtype=np.float32)
         elif sub_chunk_chars is not None and corpus:
+            if not isinstance(corpus[0], str):
+                raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
             from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
 
             enc_dim = EMBED_DIM if qr is not None else inferred_target_dim
@@ -2523,24 +2551,29 @@ class FastEmbeddingGemma2:
                 sub_chunk_chars=int(sub_chunk_chars),
                 dimensions=enc_dim,
                 encode_mode=encode_mode,
+                vector_space="mrl",
             )
             vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
         elif not corpus:
             vecs = np.empty((0, EMB2_SUBSPACE_DIM if qr is not None else inferred_target_dim), dtype=np.float32)
         elif isinstance(corpus[0], str):
             enc_dim = EMBED_DIM if qr is not None else inferred_target_dim
-            raw_vecs = self.encode_documents(
-                corpus,  # type: ignore[arg-type]
-                titles=titles,
-                mode=encode_mode,
-                dimensions=enc_dim,
-                add_document_prefix=add_document_prefix,
-                vector_space="mrl",
-            )
+            doc_kw_ivf: dict[str, Any] = {
+                "titles": titles,
+                "mode": encode_mode,
+                "dimensions": enc_dim,
+                "add_document_prefix": add_document_prefix,
+            }
+            if _fn_accepts_kwarg(self.encode_documents, "vector_space"):
+                doc_kw_ivf["vector_space"] = "mrl"
+            raw_vecs = self.encode_documents(corpus, **doc_kw_ivf)  # type: ignore[arg-type]
             vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
         else:
             enc_dim = EMBED_DIM if qr is not None else inferred_target_dim
-            raw_vecs = self.encode_corpus(corpus, mode=encode_mode, dimensions=enc_dim, vector_space="mrl")  # type: ignore[arg-type]
+            corp_kw_ivf: dict[str, Any] = {"mode": encode_mode, "dimensions": enc_dim}
+            if _fn_accepts_kwarg(self.encode_corpus, "vector_space"):
+                corp_kw_ivf["vector_space"] = "mrl"
+            raw_vecs = self.encode_corpus(corpus, **corp_kw_ivf)  # type: ignore[arg-type]
             vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
 
         return _build_ivf_index(
@@ -2599,6 +2632,11 @@ class FastEmbeddingGemma2:
                     context="FastEmbeddingGemma2.search_ivf",
                 )
             q_list = [queries] if was_single else list(queries)
+            ivf_vs_kw: dict[str, Any] = (
+                {"vector_space": "mrl"}
+                if _fn_accepts_kwarg(self.encode_texts, "vector_space")
+                else {}
+            )
             if idx_vs == EMB2_Q512_QR_VECTOR_SPACE:
                 q_768 = self.encode_texts(
                     q_list,
@@ -2609,7 +2647,7 @@ class FastEmbeddingGemma2:
                     mode=encode_mode,
                     max_length=max_length,
                     dimensions=EMBED_DIM,
-                    vector_space="mrl",
+                    **ivf_vs_kw,
                 )
                 q_vecs = self.get_qr_subspace().project_768_to_512(q_768)
                 eff_q_vs = EMB2_Q512_QR_VECTOR_SPACE
@@ -2623,7 +2661,7 @@ class FastEmbeddingGemma2:
                     mode=encode_mode,
                     max_length=max_length,
                     dimensions=index.dim,
-                    vector_space="mrl",
+                    **ivf_vs_kw,
                 )
                 eff_q_vs = None
             q_vecs = as_ivf_query_batch(index, q_vecs)
@@ -2707,15 +2745,35 @@ class FastEmbeddingGemma2:
         batch_size: int = 8,
         dimensions: int | None = None,
         vision_model_dir: str | Path | None = None,
+        vector_space: Emb2VectorSpace = "auto",
     ) -> np.ndarray:
         """Lazily encode images (and optional paired text) into `(N, dim)` L2-normalized embeddings.
 
-        Defaults to `max_soft_tokens=140` (`2.18x` faster visual retrieval at equal `R@1`); pass `70`/`280`/`560`/`1120` to trade off throughput vs spatial detail.
+        Defaults to `max_soft_tokens=140` (`2.18x` faster visual retrieval at equal `R@1`); pass
+        `70`/`280`/`560`/`1120` to trade off throughput vs spatial detail. `vector_space` follows
+        the same `'auto'` / `'mrl'` / `'q512_qr'` semantics as `encode_texts` so cross-modal 512D
+        image and text queries always land in the same vector space (`fs-1esg`).
         """
         items = list(images)
         eff_dim = self._resolve_dim(dimensions)
+        vs_mode, _ = self._resolve_vector_space(vector_space, target_dim=eff_dim)
         if texts is not None and len(texts) != len(items):
             raise ValueError(f"texts length ({len(texts)}) must match images length ({len(items)})")
+        if vs_mode == "q512_qr":
+            _validate_q512_requested_dim(dimensions, param_name="dimensions")
+            qr = self.get_qr_subspace()
+            if not items:
+                return np.empty((0, EMB2_SUBSPACE_DIM), dtype=np.float32)
+            raw_768 = self.encode_images(
+                items,
+                texts=texts,
+                max_soft_tokens=max_soft_tokens,
+                batch_size=batch_size,
+                dimensions=EMBED_DIM,
+                vision_model_dir=vision_model_dir,
+                vector_space="mrl",
+            )
+            return qr.project_768_to_512(raw_768)
         if not items:
             return np.empty((0, eff_dim), dtype=np.float32)
 
@@ -2858,19 +2916,26 @@ class FastEmbeddingGemma2:
         vector_space: Emb2VectorSpace = "mrl",
     ) -> CompactRetrievalIndex:
         """Build a `CompactRetrievalIndex` over visual embeddings of images (plus optional captions; defaults to `max_soft_tokens=140`)."""
-        vs_mode, abi_vs = _normalize_emb2_vector_space(vector_space)
+        auto_target_dim = (
+            int(mrl_dim)
+            if mrl_dim is not None and not isinstance(mrl_dim, (bool, np.bool_))
+            else (EMB2_SUBSPACE_DIM if mode in ("auto", "mrl_int8") else EMBED_DIM)
+        )
+        vs_mode, abi_vs = self._resolve_vector_space(vector_space, target_dim=auto_target_dim)
         qr: CanonicalQRSubspace | None = None
         if vs_mode == "q512_qr":
             _validate_q512_requested_dim(mrl_dim, param_name="mrl_dim")
             qr = self.get_qr_subspace()
-        vecs = self.encode_images(
-            images,
-            texts=texts,
-            max_soft_tokens=max_soft_tokens,
-            batch_size=batch_size,
-            dimensions=EMBED_DIM,
-            vision_model_dir=vision_model_dir,
-        )
+        img_kw: dict[str, Any] = {
+            "texts": texts,
+            "max_soft_tokens": max_soft_tokens,
+            "batch_size": batch_size,
+            "dimensions": EMBED_DIM,
+            "vision_model_dir": vision_model_dir,
+        }
+        if _fn_accepts_kwarg(self.encode_images, "vector_space"):
+            img_kw["vector_space"] = "mrl"
+        vecs = self.encode_images(images, **img_kw)
         if qr is not None:
             vecs = qr.project_768_to_512(vecs)
             return CompactRetrievalIndex(

@@ -1,7 +1,7 @@
 {
   "status": "PASS",
   "toolchain": "leanprover/lean4:v4.36.0",
-  "scope": "4-layer independent verification addendum covering newly added LeechT8EnvelopesProof.lean (L8), tightened L6, and envelope-free corollary L7' (leech_t8_orbit_cert_sound_uncond) alongside LeechT8Proofs.lean; complements verify_leech_t8_receipt.json (which covers LeechT8CertCanary).",
+  "scope": "4-layer independent verification addendum covering newly added LeechT8EnvelopesProof.lean (L8), tightened L6, and envelope-free corollary L7' (leech_t8_orbit_cert_sound_uncond) alongside LeechT8Proofs.lean; complements verify_leech_t8_receipt.json (original Box0 canary) and verify_leech_t8_canary_all3_receipt.json (modularized all-3-box dsBox0/dsBox1/dsBox2 canary on oid=1329).",
   "source_sha256": {
     "LeechT8Core.lean": "9fa7db4a7dbcc1e2476cedbae9ade6b38aec8e62002e82b1957ed7cc8c8bc324",
     "LeechT8BurnsideData.lean": "a89e4b4913b119606c6367bf03f8e563dbb75ab9851d3b5cf157a3633511aeb3",
@@ -11,7 +11,11 @@
     "LeechT8CertKernel.lean": "7133bcb76956f94bd9721f5b016f1d2fb063bce931130526b2eead62e3e2b52c",
     "LeechT8Proofs.lean": "cf66fe038d85daa6022320e9f69bc919037d51127af2add105d39674a155f5c8",
     "LeechT8Spec.lean": "89202461f519bc7002040d7363a9a7d3baab5e3648911e9cf88bc506dec81188",
-    "LeechT8CertCanary.lean": "ce3648aad224a822d1360a18706cf8fa3557fa47eeef6e30eb4bd5eefada376d"
+    "LeechT8CertCanary.lean": "2e813ba55b7b588c42e512b1169c807271f7f9c2af617d27c8c30e1f150c2346",
+    "LeechT8CertCanaryBase.lean": "2382cc2ccd9cfd78a7d8c6dfc1b62b5beb0f03a0f994c9b07f116c2acaa2d658",
+    "LeechT8CertCanaryBox0.lean": "9ef5bf5a0177dc8ab6cca710e0a9b63d0ce6d8701a336eed17459f8d275ed6e8",
+    "LeechT8CertCanaryBox1.lean": "e4209828d5ecb8f201ba93cc0d8f88ecdbb9646169a2c2c77e3902767a519f3f",
+    "LeechT8CertCanaryBox2.lean": "916ab19ccd08267833eff0167c0db9bc0122c7dbec5f199a5b2ef448c7ad5dcd"
   },
   "builds": {
     "LeechT8Core": {
@@ -278,5 +282,13 @@
       "nanoda_polled_rss_gib": 6.43,
       "swaps": 0
     }
+  },
+  "canary_all3_addendum": {
+    "receipt": "verify/verify_leech_t8_canary_all3_receipt.json",
+    "status": "ALL_4_LAYERS_PASS",
+    "total_nanoda_targets": 292,
+    "max_rss_gib_across_all_layers": 2.665,
+    "all_proc_swaps_zero": true,
+    "dawson_sankoff_vertices_covered": "8/8 (dsBox0 4/8 + dsBox1 2/8 + dsBox2 2/8)"
   }
 }

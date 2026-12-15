@@ -7271,6 +7271,182 @@ def test_documented_non_pausable_cpu_job_waits_for_admission_and_never_suspends_
         store.close()
 
 
+def test_fs_hadt_legacy_queue_ticket_bridge_delegates_to_bopf_policy(tmp_path: Path) -> None:
+    """fs-hadt: _sync_legacy_queue_ticket delegates to BoPFAgedSJFPolicy.score_job."""
+    import json
+    from types import SimpleNamespace
+
+    from fast_worker import legacy_lock
+    from fast_worker.models import QueueConfig
+    from fast_worker.quiescence import BurdenAssessment, QuiescenceReport
+    from fast_worker.scheduler import BoPFAgedSJFPolicy
+
+    lock_path = tmp_path / "gpu.lock"
+    lock_path.write_text("", encoding="utf-8")
+    q_root = tmp_path / "legacy_queues"
+    q_dir = legacy_lock.legacy_queue_dir_for_lock(lock_path, queue_root=q_root)
+    q_dir.mkdir(parents=True)
+    # Place an active legacy waiter ticket so has_legacy_queue_tickets returns True.
+    (q_dir / "legacy_waiter_1.json").write_text(
+        json.dumps(
+            {
+                "ticket_id": "legacy_waiter_1",
+                "pid": os.getpid(),
+                "state": "queued",
+                "est_sec": 60.0,
+                "enqueued_at": time.time(),
+                "priority": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state_holder: dict[str, Any] = {"status": None}
+
+    class _StatusClient(FakeCoordinatorClient):
+        def status(self, **_kw: Any) -> Any:
+            return state_holder["status"]
+
+    client = _StatusClient()
+    probe = FakeProbe()
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            node_id="m4-hadt",
+            state_dir=tmp_path / "agent",
+            legacy_gpu_lock_path=str(lock_path),
+            legacy_queue_root=q_root,
+        ),
+        probe=probe,
+        executor=MockExecutor(),
+    )
+    assessment = BurdenAssessment(
+        burden_state="contended_external",
+        allow_gpu=False,
+        allow_cpu=True,
+        allow_ane=True,
+        allow_strict_bench=False,
+        reasons=["external_flock_held"],
+        telemetry=probe.sample_burden(),
+        quiescence=QuiescenceReport(
+            quiescent=False,
+            contender_count=0,
+            categories=[],
+            contenders=[],
+            agx_util_pct=0.0,
+            external_flock_held=True,
+            reason="external_flock_held",
+        ),
+    )
+    snap = {
+        "lock_path": str(lock_path),
+        "self_holds_lock": False,
+        "draining": False,
+    }
+    policy = BoPFAgedSJFPolicy()
+    now_ts = time.time()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1, bopf_max_jumps=4, aging_half_life_sec=600.0)
+
+    try:
+        # Case A: explicit max_wait_sec=0.0 disables wait promotion (must NOT clobber to 1800.0).
+        j_low_nowait = JobRecord(
+            job_id="low-nowait",
+            spec=JobSpec.from_profile(
+                Profile.GPU,
+                ["true"],
+                est_sec=600.0,
+                priority=1,
+                max_jumps=4,
+                max_wait_sec=0.0,
+                label="low-nowait",
+            ),
+            state=JobState.QUEUED,
+            enqueued_at=now_ts - 2400.0,
+        )
+        j_fresh_p0 = JobRecord(
+            job_id="fresh-p0",
+            spec=JobSpec.from_profile(
+                Profile.GPU,
+                ["true"],
+                est_sec=30.0,
+                priority=0,
+                max_jumps=4,
+                max_wait_sec=1800.0,
+                label="fresh-p0",
+            ),
+            state=JobState.QUEUED,
+            enqueued_at=now_ts - 1.0,
+        )
+        assert (
+            policy.score_job(j_fresh_p0, q_gpu, now_ts).sort_key
+            < policy.score_job(j_low_nowait, q_gpu, now_ts).sort_key
+        )
+        state_holder["status"] = SimpleNamespace(jobs=[j_low_nowait, j_fresh_p0], queues=[q_gpu])
+        agent._sync_legacy_queue_ticket(assessment=assessment, snap=snap, external_flock=True)
+        tpath = agent._legacy_ticket_bridge.active_path
+        assert tpath is not None and tpath.exists()
+        t_a = json.loads(tpath.read_text(encoding="utf-8"))
+        assert t_a["label"] == "fast-worker:fresh-p0"
+        assert t_a["priority"] == 0
+
+        # Case B: jumps_suffered >= effective_max_jumps promotes long job ahead of short newcomer.
+        j_jumped = JobRecord(
+            job_id="jumped-4x",
+            spec=JobSpec.from_profile(
+                Profile.GPU,
+                ["true"],
+                est_sec=600.0,
+                priority=1,
+                max_jumps=4,
+                max_wait_sec=1800.0,
+                label="jumped-4x",
+            ),
+            state=JobState.QUEUED,
+            enqueued_at=now_ts - 60.0,
+            jumps_suffered=4,
+        )
+        j_short_new = JobRecord(
+            job_id="short-new",
+            spec=JobSpec.from_profile(
+                Profile.GPU,
+                ["true"],
+                est_sec=5.0,
+                priority=0,
+                max_jumps=4,
+                max_wait_sec=1800.0,
+                label="short-new",
+            ),
+            state=JobState.QUEUED,
+            enqueued_at=now_ts - 1.0,
+        )
+        sc_jumped = policy.score_job(j_jumped, q_gpu, now_ts)
+        sc_short = policy.score_job(j_short_new, q_gpu, now_ts)
+        assert sc_jumped.starvation_promoted is True
+        assert sc_jumped.effective_priority == 0
+        assert sc_jumped.sort_key < sc_short.sort_key
+        state_holder["status"] = SimpleNamespace(jobs=[j_short_new, j_jumped], queues=[q_gpu])
+        agent._sync_legacy_queue_ticket(assessment=assessment, snap=snap, external_flock=True)
+        t_b = json.loads(tpath.read_text(encoding="utf-8"))
+        assert t_b["label"] == "fast-worker:jumped-4x"
+        assert t_b["priority"] == 0
+
+        # Case C: queue.bopf_max_jumps == 0 enforces strict FIFO (older long beats younger short).
+        q_fifo = QueueConfig(name="gpu", max_concurrent=1, bopf_max_jumps=0, aging_half_life_sec=600.0)
+        j_old_long = JobRecord(
+            job_id="old-long",
+            spec=JobSpec.from_profile(Profile.GPU, ["true"], est_sec=900.0, priority=0, label="old-long"),
+            state=JobState.QUEUED,
+            enqueued_at=now_ts - 30.0,
+        )
+        state_holder["status"] = SimpleNamespace(jobs=[j_short_new, j_old_long], queues=[q_fifo])
+        agent._sync_legacy_queue_ticket(assessment=assessment, snap=snap, external_flock=True)
+        t_c = json.loads(tpath.read_text(encoding="utf-8"))
+        assert t_c["label"] == "fast-worker:old-long"
+    finally:
+        agent._legacy_ticket_bridge.clear()
+
+
+
 
 
 

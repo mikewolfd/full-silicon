@@ -268,27 +268,29 @@ class LogprobConfidence:
     p05_margin: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        # Emit lossless IEEE-754 float64 scores so exact strict-`<` conformal cutoffs
+        # (`conformal_escalation.py`) never flip ESCALATE -> ACCEPT on boundary ties.
         out: dict[str, Any] = {
             "n_tokens": int(self.n_tokens),
-            "mean_logprob": round(float(self.mean_logprob), 6),
-            "mean_prob": round(float(self.mean_prob), 6),
-            "min_window_logprob": round(float(self.min_window_logprob), 6),
-            "p05_logprob": round(float(self.p05_logprob), 6),
-            "low_conf_frac": round(float(self.low_conf_frac), 6),
+            "mean_logprob": float(self.mean_logprob),
+            "mean_prob": float(self.mean_prob),
+            "min_window_logprob": float(self.min_window_logprob),
+            "p05_logprob": float(self.p05_logprob),
+            "low_conf_frac": float(self.low_conf_frac),
             "window_size": int(self.window_size),
             "low_logprob_threshold": float(self.low_logprob_threshold),
         }
         if self.mean_margin is not None:
-            out["mean_margin"] = round(float(self.mean_margin), 6)
+            out["mean_margin"] = float(self.mean_margin)
         if self.min_window_margin is not None:
-            out["min_window_margin"] = round(float(self.min_window_margin), 6)
+            out["min_window_margin"] = float(self.min_window_margin)
         if self.p05_margin is not None:
-            out["p05_margin"] = round(float(self.p05_margin), 6)
+            out["p05_margin"] = float(self.p05_margin)
         if self.low_margin_frac is not None:
-            out["low_margin_frac"] = round(float(self.low_margin_frac), 6)
+            out["low_margin_frac"] = float(self.low_margin_frac)
             out["low_margin_threshold"] = float(self.low_margin_threshold)
         if self.mean_entropy is not None:
-            out["mean_entropy"] = round(float(self.mean_entropy), 6)
+            out["mean_entropy"] = float(self.mean_entropy)
         return out
 
 

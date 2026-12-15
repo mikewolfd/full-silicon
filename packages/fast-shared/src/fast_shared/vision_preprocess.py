@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -89,32 +89,25 @@ def rotate_image_cw(image: Image.Image, degrees_cw: int) -> Image.Image:
     raise ValueError(f"Unsupported clockwise rotation angle: {degrees_cw}")
 
 
-def detect_ink_bbox(
-    image: Image.Image,
+def _finalize_ink_bbox(
+    w: int,
+    h: int,
+    min_x: int,
+    min_y: int,
+    max_x: int,
+    max_y: int,
+    fg_count: int,
     *,
-    white_threshold: int = 246,
-    pad_px: int = 24,
-    min_save_ratio: float = 0.08,
-    downsample_stride: int = 2,
+    stride: int,
+    pad_px: int,
+    min_save_ratio: float,
 ) -> tuple[int, int, int, int] | None:
-    """Find a tight bounding box around non-white foreground pixels, returning `None` if savings are minor."""
-    w, h = image.size
-    if w < 64 or h < 64:
+    if fg_count < 16 or max_x < min_x or max_y < min_y:
         return None
-    stride = max(1, int(downsample_stride))
-    gray = np.asarray(image.convert("L"), dtype=np.uint8)
-    sub = gray[::stride, ::stride]
-    fg_mask = sub < int(white_threshold)
-    if not np.any(fg_mask):
-        return None
-    ys, xs = np.where(fg_mask)
-    if ys.size < 16:
-        return None
-
-    top = max(0, int(ys.min()) * stride - int(pad_px))
-    bottom = min(h, (int(ys.max()) + 1) * stride + int(pad_px))
-    left = max(0, int(xs.min()) * stride - int(pad_px))
-    right = min(w, (int(xs.max()) + 1) * stride + int(pad_px))
+    top = max(0, int(min_y) * stride - int(pad_px))
+    bottom = min(h, (int(max_y) + 1) * stride + int(pad_px))
+    left = max(0, int(min_x) * stride - int(pad_px))
+    right = min(w, (int(max_x) + 1) * stride + int(pad_px))
 
     kept_area = (right - left) * (bottom - top)
     full_area = w * h
@@ -123,6 +116,260 @@ def detect_ink_bbox(
     if (right - left) < 64 or (bottom - top) < 64:
         return None
     return (left, top, right, bottom)
+
+
+def _has_dark_8nbr_gray(gray: np.ndarray, fx: int, fy: int, thr: int) -> bool:
+    h, w = int(gray.shape[0]), int(gray.shape[1])
+    y0 = 0 if fy <= 0 else fy - 1
+    y1 = h if fy + 2 > h else fy + 2
+    x0 = 0 if fx <= 0 else fx - 1
+    x1 = w if fx + 2 > w else fx + 2
+    # (fx, fy) is already known < thr, so >= 2 dark pixels in 3x3 implies >= 1 dark 8-neighbor.
+    return int(np.count_nonzero(gray[y0:y1, x0:x1] < thr)) >= 2
+
+
+def _has_dark_8nbr_rgb(arr: np.ndarray, fx: int, fy: int, thr: int) -> bool:
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    y0 = 0 if fy <= 0 else fy - 1
+    y1 = h if fy + 2 > h else fy + 2
+    x0 = 0 if fx <= 0 else fx - 1
+    x1 = w if fx + 2 > w else fx + 2
+    patch = arr[y0:y1, x0:x1]
+    luma = (
+        19595 * patch[:, :, 0].astype(np.uint32)
+        + 38470 * patch[:, :, 1].astype(np.uint32)
+        + 7471 * patch[:, :, 2].astype(np.uint32)
+        + 32768
+    ) >> 16
+    return int(np.count_nonzero(luma < thr)) >= 2
+
+
+def _peel_supported_ink_bbox_np(
+    fg_mask: np.ndarray,
+    *,
+    stride: int,
+    has_nbr_fn: Callable[[int, int], bool],
+) -> tuple[int, int, int, int, int] | None:
+    """Inward border-peeling 8-neighbor despeckled bbox over strided boolean `fg_mask`.
+
+    Rejects isolated 1x1 scan dust while keeping 100% of >=2x2 punctuation/diacritics and
+    archival sepia backgrounds intact with exact parity to native `peel_supported_ink_bbox`.
+    """
+    cand_rows = np.flatnonzero(np.any(fg_mask, axis=1))
+    if cand_rows.size == 0:
+        return None
+
+    def _row_has_supported(ry_sub: int) -> bool:
+        xs = np.flatnonzero(fg_mask[ry_sub])
+        fy = ry_sub * stride
+        for rx_sub in xs:
+            if has_nbr_fn(int(rx_sub) * stride, fy):
+                return True
+        return False
+
+    top_sub = -1
+    for ry in cand_rows:
+        ry_i = int(ry)
+        if _row_has_supported(ry_i):
+            top_sub = ry_i
+            break
+    if top_sub < 0:
+        return None
+
+    bot_sub = top_sub
+    for ry in cand_rows[::-1]:
+        ry_i = int(ry)
+        if ry_i <= top_sub:
+            break
+        if _row_has_supported(ry_i):
+            bot_sub = ry_i
+            break
+
+    sub_band = fg_mask[top_sub : bot_sub + 1, :]
+    cand_cols = np.flatnonzero(np.any(sub_band, axis=0))
+    if cand_cols.size == 0:
+        return None
+
+    def _col_has_supported(rx_sub: int) -> bool:
+        ys_rel = np.flatnonzero(sub_band[:, rx_sub])
+        fx = rx_sub * stride
+        for dy in ys_rel:
+            if has_nbr_fn(fx, (top_sub + int(dy)) * stride):
+                return True
+        return False
+
+    left_sub = -1
+    for rx in cand_cols:
+        rx_i = int(rx)
+        if _col_has_supported(rx_i):
+            left_sub = rx_i
+            break
+    if left_sub < 0:
+        return None
+
+    right_sub = left_sub
+    for rx in cand_cols[::-1]:
+        rx_i = int(rx)
+        if rx_i <= left_sub:
+            break
+        if _col_has_supported(rx_i):
+            right_sub = rx_i
+            break
+
+    raw_box_cnt = int(np.count_nonzero(sub_band[:, left_sub : right_sub + 1]))
+    if raw_box_cnt < 16:
+        return (left_sub, top_sub, right_sub, bot_sub, raw_box_cnt)
+
+    sup_hits = 0
+    for dy in range(bot_sub - top_sub + 1):
+        xs_rel = np.flatnonzero(sub_band[dy, left_sub : right_sub + 1])
+        if xs_rel.size == 0:
+            continue
+        fy = (top_sub + dy) * stride
+        for dx in xs_rel:
+            if has_nbr_fn((left_sub + int(dx)) * stride, fy):
+                sup_hits += 1
+                if sup_hits >= 16:
+                    return (left_sub, top_sub, right_sub, bot_sub, raw_box_cnt)
+    return (left_sub, top_sub, right_sub, bot_sub, sup_hits)
+
+
+def detect_ink_bbox_rgb(
+    rgb_buf: bytes | bytearray | memoryview | np.ndarray,
+    width: int,
+    height: int,
+    *,
+    white_threshold: int = 246,
+    pad_px: int = 24,
+    min_save_ratio: float = 0.08,
+    downsample_stride: int = 2,
+) -> tuple[int, int, int, int] | None:
+    """Find a tight foreground bounding box directly over contiguous RGB888 bytes/ndarray (zero gray copy)."""
+    w = int(width)
+    h = int(height)
+    if w < 64 or h < 64:
+        return None
+    stride = max(1, int(downsample_stride))
+    thr = int(white_threshold)
+
+    from ._vimage_preprocess import vimage_detect_ink_bbox_rgb
+
+    nat = vimage_detect_ink_bbox_rgb(rgb_buf, w, h, white_threshold=thr, stride=stride)
+    if nat is not None:
+        return _finalize_ink_bbox(
+            w, h, nat[0], nat[1], nat[2], nat[3], nat[4],
+            stride=stride, pad_px=pad_px, min_save_ratio=min_save_ratio,
+        )
+
+    if isinstance(rgb_buf, np.ndarray) and rgb_buf.ndim == 3 and rgb_buf.shape == (h, w, 3):
+        arr = rgb_buf
+    else:
+        arr = np.frombuffer(rgb_buf, dtype=np.uint8).reshape(h, w, 3)
+    sub = arr[::stride, ::stride]
+    luma = (
+        19595 * sub[:, :, 0].astype(np.uint32)
+        + 38470 * sub[:, :, 1].astype(np.uint32)
+        + 7471 * sub[:, :, 2].astype(np.uint32)
+        + 32768
+    ) >> 16
+    fg_mask = luma < thr
+    peeled = _peel_supported_ink_bbox_np(
+        fg_mask,
+        stride=stride,
+        has_nbr_fn=lambda fx, fy: _has_dark_8nbr_rgb(arr, fx, fy, thr),
+    )
+    if peeled is None:
+        return None
+    return _finalize_ink_bbox(
+        w, h, peeled[0], peeled[1], peeled[2], peeled[3], peeled[4],
+        stride=stride, pad_px=pad_px, min_save_ratio=min_save_ratio,
+    )
+
+
+def detect_ink_bbox(
+    image: Image.Image | np.ndarray,
+    *,
+    white_threshold: int = 246,
+    pad_px: int = 24,
+    min_save_ratio: float = 0.08,
+    downsample_stride: int = 2,
+) -> tuple[int, int, int, int] | None:
+    """Find a tight bounding box around non-white foreground pixels, returning `None` if savings are minor."""
+    stride = max(1, int(downsample_stride))
+    thr = int(white_threshold)
+    if isinstance(image, np.ndarray):
+        if image.ndim == 3 and image.shape[2] == 3 and image.dtype == np.uint8:
+            return detect_ink_bbox_rgb(
+                image,
+                int(image.shape[1]),
+                int(image.shape[0]),
+                white_threshold=thr,
+                pad_px=pad_px,
+                min_save_ratio=min_save_ratio,
+                downsample_stride=stride,
+            )
+        if image.ndim == 2 and image.dtype == np.uint8:
+            h, w = int(image.shape[0]), int(image.shape[1])
+            if w < 64 or h < 64:
+                return None
+            from ._vimage_preprocess import vimage_detect_ink_bbox_gray
+
+            nat = vimage_detect_ink_bbox_gray(image, w, h, white_threshold=thr, stride=stride)
+            if nat is not None:
+                return _finalize_ink_bbox(
+                    w, h, nat[0], nat[1], nat[2], nat[3], nat[4],
+                    stride=stride, pad_px=pad_px, min_save_ratio=min_save_ratio,
+                )
+            sub = image[::stride, ::stride]
+            fg_mask = sub < thr
+            peeled = _peel_supported_ink_bbox_np(
+                fg_mask,
+                stride=stride,
+                has_nbr_fn=lambda fx, fy: _has_dark_8nbr_gray(image, fx, fy, thr),
+            )
+            if peeled is None:
+                return None
+            return _finalize_ink_bbox(
+                w, h, peeled[0], peeled[1], peeled[2], peeled[3], peeled[4],
+                stride=stride, pad_px=pad_px, min_save_ratio=min_save_ratio,
+            )
+        image = load_image(image)
+
+    w, h = image.size
+    if w < 64 or h < 64:
+        return None
+
+    from ._vimage_preprocess import vimage_available, vimage_detect_ink_bbox_gray
+
+    if vimage_available():
+        if image.mode == "L":
+            nat = vimage_detect_ink_bbox_gray(image.tobytes(), w, h, white_threshold=thr, stride=stride)
+        else:
+            gray_im = image.convert("L")
+            try:
+                nat = vimage_detect_ink_bbox_gray(gray_im.tobytes(), w, h, white_threshold=thr, stride=stride)
+            finally:
+                gray_im.close()
+        if nat is not None:
+            return _finalize_ink_bbox(
+                w, h, nat[0], nat[1], nat[2], nat[3], nat[4],
+                stride=stride, pad_px=pad_px, min_save_ratio=min_save_ratio,
+            )
+
+    gray = np.asarray(image.convert("L"), dtype=np.uint8)
+    sub = gray[::stride, ::stride]
+    fg_mask = sub < thr
+    peeled = _peel_supported_ink_bbox_np(
+        fg_mask,
+        stride=stride,
+        has_nbr_fn=lambda fx, fy: _has_dark_8nbr_gray(gray, fx, fy, thr),
+    )
+    if peeled is None:
+        return None
+    return _finalize_ink_bbox(
+        w, h, peeled[0], peeled[1], peeled[2], peeled[3], peeled[4],
+        stride=stride, pad_px=pad_px, min_save_ratio=min_save_ratio,
+    )
 
 
 def crop_to_ink(
@@ -176,7 +423,7 @@ def smart_resize_qwen(
 
 
 def build_qwen_vision_inputs(
-    image: Image.Image,
+    image: Image.Image | np.ndarray,
     *,
     patch_size: int = 16,
     temporal_patch_size: int = 2,
@@ -187,33 +434,82 @@ def build_qwen_vision_inputs(
     image_std: Sequence[float] = (0.5, 0.5, 0.5),
 ) -> QwenVisionInputs:
     """Resize and patchify an RGB image into exact `(N_patches, C * tps * ps * ps)` layout."""
-    from PIL import Image as _PILImage
-
-    rgb = image.convert("RGB") if image.mode != "RGB" else image
-    w, h = rgb.size
-    factor = int(patch_size) * int(merge_size)
-    target_h, target_w = smart_resize_qwen(
-        h,
-        w,
-        factor=factor,
-        min_pixels=int(min_pixels),
-        max_pixels=int(max_pixels),
-    )
-    if (target_w, target_h) != (w, h):
-        rgb = rgb.resize((target_w, target_h), resample=_PILImage.Resampling.BICUBIC)
-
-    arr_hwc = np.asarray(rgb, dtype=np.float32) * (1.0 / 255.0)
-    mean = np.asarray(image_mean, dtype=np.float32)[None, None, :]
-    std = np.asarray(image_std, dtype=np.float32)[None, None, :]
-    arr_hwc = (arr_hwc - mean) / std
-    arr_chw = np.transpose(arr_hwc, (2, 0, 1))
+    from ._vimage_preprocess import vimage_resize_rgb_to_qwen_patches_f32
 
     tps = int(temporal_patch_size)
     ps = int(patch_size)
     ms = int(merge_size)
-    grid_t = 1
-    grid_h = target_h // ps
-    grid_w = target_w // ps
+    factor = ps * ms
+
+    if isinstance(image, np.ndarray) and image.ndim == 3 and image.shape[2] == 3 and image.dtype == np.uint8:
+        h, w = int(image.shape[0]), int(image.shape[1])
+        target_h, target_w = smart_resize_qwen(
+            h, w, factor=factor, min_pixels=int(min_pixels), max_pixels=int(max_pixels),
+        )
+        grid_h = target_h // ps
+        grid_w = target_w // ps
+        flat = vimage_resize_rgb_to_qwen_patches_f32(
+            image, w, h, target_w, target_h,
+            patch_size=ps, merge_size=ms, temporal_patch_size=tps,
+            mean=image_mean, std=image_std, mode="keys_bicubic",
+        )
+        if flat is not None:
+            return QwenVisionInputs(
+                pixel_values=flat,
+                grid_thw=(1, grid_h, grid_w),
+                resized_height=target_h,
+                resized_width=target_w,
+                num_visual_tokens=(grid_h * grid_w) // (ms * ms),
+            )
+        image = load_image(image)
+
+    from PIL import Image as _PILImage
+
+    rgb = image.convert("RGB") if image.mode != "RGB" else image
+    owned_rgb = rgb is not image
+    try:
+        w, h = rgb.size
+        target_h, target_w = smart_resize_qwen(
+            h,
+            w,
+            factor=factor,
+            min_pixels=int(min_pixels),
+            max_pixels=int(max_pixels),
+        )
+        grid_t = 1
+        grid_h = target_h // ps
+        grid_w = target_w // ps
+
+        flat_vi = vimage_resize_rgb_to_qwen_patches_f32(
+            rgb.tobytes(), w, h, target_w, target_h,
+            patch_size=ps, merge_size=ms, temporal_patch_size=tps,
+            mean=image_mean, std=image_std, mode="keys_bicubic",
+        )
+        if flat_vi is not None:
+            return QwenVisionInputs(
+                pixel_values=flat_vi,
+                grid_thw=(grid_t, grid_h, grid_w),
+                resized_height=target_h,
+                resized_width=target_w,
+                num_visual_tokens=(grid_t * grid_h * grid_w) // (ms * ms),
+            )
+
+        work = rgb
+        if (target_w, target_h) != (w, h):
+            work = rgb.resize((target_w, target_h), resample=_PILImage.Resampling.BICUBIC)
+        try:
+            arr_hwc = np.asarray(work, dtype=np.float32) * (1.0 / 255.0)
+        finally:
+            if work is not rgb:
+                work.close()
+    finally:
+        if owned_rgb:
+            rgb.close()
+
+    mean = np.asarray(image_mean, dtype=np.float32)[None, None, :]
+    std = np.asarray(image_std, dtype=np.float32)[None, None, :]
+    arr_hwc = (arr_hwc - mean) / std
+    arr_chw = np.transpose(arr_hwc, (2, 0, 1))
     c = arr_chw.shape[0]
 
     patches = np.repeat(arr_chw[None, None, ...], tps, axis=1)
@@ -275,7 +571,15 @@ def white_pad_to_grid_bucket(
         max_pixels=int(max_pixels),
     )
     if (target_w, target_h) != (rgb.width, rgb.height):
-        rgb = rgb.resize((target_w, target_h), resample=_PILImage.Resampling.BICUBIC)
+        from ._vimage_preprocess import vimage_resize_rgb_to_u8
+
+        resized_u8 = vimage_resize_rgb_to_u8(
+            rgb.tobytes(), rgb.width, rgb.height, target_w, target_h, mode="keys_bicubic",
+        )
+        if resized_u8 is not None:
+            rgb = _PILImage.fromarray(resized_u8, mode="RGB")
+        else:
+            rgb = rgb.resize((target_w, target_h), resample=_PILImage.Resampling.BICUBIC)
 
     step = max(1, int(bucket_step_patches))
     if step <= 1:

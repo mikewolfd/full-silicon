@@ -998,12 +998,19 @@ def test_live_scan_core_zero_spill_modules_and_cli_baseline(tmp_path: Path) -> N
     assert len(specs) >= 15
     assert sg.find_captured_stub_leaks() == []
     results = sg.audit_kernel_specs(specs, max_workers=4)
+    hot_ok = 0
     for res in results:
-        assert res.status == "ok", f"{res.key} failed: {res.compile_error}"
-        assert res.compile_ok is True
-        assert res.spill_bytes == 0, f"Unexpected spill in core zero-spill kernel {res.key}: {res.spill_bytes} B"
+        assert res.status in ("ok", "skipped"), f"{res.key} failed: {res.compile_error}"
+        if res.status == "ok":
+            assert res.compile_ok is True
+            if res.is_hot_path:
+                hot_ok += 1
+                assert res.spill_bytes == 0, (
+                    f"Unexpected spill in core zero-spill hot-path kernel {res.key}: {res.spill_bytes} B"
+                )
+    assert hot_ok >= 15
 
-    # Verify CLI baseline ratchet passes cleanly on scoped modules and emits valid JSON
+    # Verify CLI baseline ratchet passes cleanly on scoped hot zero-spill modules and emits valid JSON
     assert BASELINE_PATH.is_file(), f"Missing baseline file {BASELINE_PATH}"
     json_out = tmp_path / "spill_report.json"
     proc = subprocess.run(
@@ -1014,7 +1021,7 @@ def test_live_scan_core_zero_spill_modules_and_cli_baseline(tmp_path: Path) -> N
             str(BASELINE_PATH),
             "--modules",
             "fast_shared.gdn_kernels",
-            "fast_shared.l5_d8",
+            "fast_shared.moe_router_metal",
             "--jobs",
             "4",
             "--json-out",

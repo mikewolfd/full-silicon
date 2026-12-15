@@ -15,6 +15,8 @@ from typing import Any, Literal, Sequence
 
 import numpy as np
 
+from .grammar import consume_tokens_non_poisoning
+
 MarkdownTableMode = Literal["gfm", "html", "hybrid"]
 DEFAULT_TABLE_MODE: MarkdownTableMode = "hybrid"
 
@@ -1328,12 +1330,19 @@ class DynamicTableRowGrammar:
     def advance_text_and_maybe_lock(self, delta_text: str, tok_id: int) -> list[int]:
         """Track newly emitted token/text, activate C-column Lark lock after a GFM header line, and return any FF tokens."""
         ff_tokens: list[int] = []
+        vsz_raw = getattr(self._llg_tok, "vocab_size", None)
+        eff_vsz = int(vsz_raw) if isinstance(vsz_raw, int) and vsz_raw > 0 else None
         if self._matcher is not None:
-            self._matcher.consume_token(int(tok_id))
+            ok = consume_tokens_non_poisoning(
+                self._matcher, [int(tok_id)], allow_guard_fail_open=True, vocab_size=eff_vsz
+            )
+            if not ok:
+                return ff_tokens
             if not self._matcher.is_stopped():
                 ff = [int(t) for t in self._matcher.compute_ff_tokens()]
-                if ff:
-                    self._matcher.consume_tokens(ff)
+                if ff and consume_tokens_non_poisoning(
+                    self._matcher, ff, allow_guard_fail_open=True, vocab_size=eff_vsz
+                ):
                     ff_tokens.extend(ff)
             if self._matcher.is_stopped():
                 self._matcher = None
@@ -1360,8 +1369,9 @@ class DynamicTableRowGrammar:
                         self._activate_lock(len(cells))
                         if self._matcher is not None:
                             ff = [int(t) for t in self._matcher.compute_ff_tokens()]
-                            if ff:
-                                self._matcher.consume_tokens(ff)
+                            if ff and consume_tokens_non_poisoning(
+                                self._matcher, ff, allow_guard_fail_open=True, vocab_size=eff_vsz
+                            ):
                                 ff_tokens.extend(ff)
             else:
                 self._line_buf += ch

@@ -21,6 +21,34 @@ from .parquet_pipeline import embed_parquet
 from .server import EmbeddingHTTPServer
 
 
+_EMB2_Q512_QR_VECTOR_SPACE = "emb2_q512_qr_v1"
+_EMB2_Q512_DIM = 512
+
+
+def _normalize_cli_vector_space(raw_vector_space: Any, *, req_dim: Any = None) -> str:
+    """Normalize explicit CLI vector-space selector for `embed` (`None`/`'mrl'` -> `'mrl'`; fail closed)."""
+    if raw_vector_space is None or raw_vector_space == "mrl":
+        return "mrl"
+    if isinstance(raw_vector_space, (bool, np.bool_)) or not isinstance(raw_vector_space, str):
+        raise ValueError(
+            f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+        )
+    if raw_vector_space in ("q512_qr", _EMB2_Q512_QR_VECTOR_SPACE):
+        if req_dim is not None and (
+            isinstance(req_dim, (bool, np.bool_))
+            or not isinstance(req_dim, (int, np.integer))
+            or int(req_dim) != _EMB2_Q512_DIM
+        ):
+            raise ValueError(
+                f"vector_space={raw_vector_space!r} requires --dimensions {_EMB2_Q512_DIM} (or omitted), "
+                f"got {req_dim!r}"
+            )
+        return _EMB2_Q512_QR_VECTOR_SPACE
+    raise ValueError(
+        f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+    )
+
+
 def add_embed_arguments(
     parser: argparse.ArgumentParser,
     *,
@@ -28,6 +56,7 @@ def add_embed_arguments(
     default_mode: str,
     allow_doc_prefix: bool = False,
     allow_dimensions: bool = False,
+    allow_vector_space: bool | None = None,
 ) -> None:
     parser.add_argument("texts", nargs="*")
     parser.add_argument("--stdin", action="store_true")
@@ -54,6 +83,13 @@ def add_embed_arguments(
             default=None,
             help="Matryoshka output embedding dimensions (e.g. 128, 256, 512, 768)",
         )
+    if allow_dimensions if allow_vector_space is None else bool(allow_vector_space):
+        parser.add_argument(
+            "--vector-space",
+            choices=("mrl", "q512_qr", _EMB2_Q512_QR_VECTOR_SPACE),
+            default="mrl",
+            help="Output vector space (default: mrl; pass q512_qr / emb2_q512_qr_v1 for canonical 512D QR subspace)",
+        )
     parser.add_argument("--mode", choices=tuple(mode_choices), default=default_mode)
     parser.add_argument("--no-warmup", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -67,6 +103,7 @@ def add_parquet_arguments(
     default_max_body_tokens: int | None = None,
     allow_doc_prefix: bool = False,
     allow_dimensions: bool = False,
+    allow_vector_space: bool | None = None,
 ) -> None:
     parser.add_argument("--input", required=True, help="Parquet file, directory of .parquet files, or glob")
     parser.add_argument("--output", required=True, help="Output .parquet file or shard directory")
@@ -81,6 +118,13 @@ def add_parquet_arguments(
             type=int,
             default=None,
             help="Matryoshka output embedding dimensions (e.g. 128, 256, 512, 768)",
+        )
+    if allow_dimensions if allow_vector_space is None else bool(allow_vector_space):
+        parser.add_argument(
+            "--vector-space",
+            choices=("mrl", "q512_qr", _EMB2_Q512_QR_VECTOR_SPACE),
+            default="mrl",
+            help="Output vector space (default: mrl; pass q512_qr / emb2_q512_qr_v1 for canonical 512D QR subspace)",
         )
     parser.add_argument("--batch-rows", type=int, default=4096, help="Source rows per preparation batch; use a smaller value for long documents")
     parser.add_argument("--encode-batch-rows", type=int, default=4096, help="Maximum chunks per model call, after chunk expansion")
@@ -166,15 +210,28 @@ def run_embed_command(args: argparse.Namespace, make_engine: Callable[[argparse.
     if getattr(args, "prompt_name", None) is not None:
         kw["prompt_name"] = args.prompt_name
     req_dim = getattr(args, "dimensions", None)
-    if req_dim is not None and accepts_kwarg(eng.encode_texts, "dimensions"):
-        kw["dimensions"] = req_dim
+    eff_vs = _normalize_cli_vector_space(getattr(args, "vector_space", None), req_dim=req_dim)
+    if (req_dim is not None or eff_vs != "mrl") and accepts_kwarg(eng.encode_texts, "dimensions"):
+        kw["dimensions"] = _EMB2_Q512_DIM if (eff_vs != "mrl" and req_dim is None) else req_dim
+    if accepts_kwarg(eng.encode_texts, "vector_space"):
+        kw["vector_space"] = eff_vs
+    elif eff_vs != "mrl":
+        raise ValueError(
+            f"Engine {type(eng).__name__!r}.encode_texts does not support vector_space={eff_vs!r}"
+        )
 
     t0 = time.perf_counter()
     vecs = eng.encode_texts(texts, **kw)
     dt_ms = (time.perf_counter() - t0) * 1e3
     if vecs.ndim == 1:
         vecs = vecs[None, :]
-    if req_dim is not None:
+    if eff_vs != "mrl":
+        if int(vecs.shape[1]) != _EMB2_Q512_DIM:
+            raise ValueError(
+                f"Expected {_EMB2_Q512_DIM}D embeddings for vector_space={eff_vs!r}, "
+                f"got shape {vecs.shape} (MRL prefix truncation is disallowed)"
+            )
+    elif req_dim is not None:
         vecs = truncate_and_normalize(vecs, req_dim)
 
     if args.json:
@@ -183,6 +240,7 @@ def run_embed_command(args: argparse.Namespace, make_engine: Callable[[argparse.
                 {
                     "count": int(vecs.shape[0]),
                     "dim": int(vecs.shape[1]),
+                    "vector_space": eff_vs,
                     "mode": args.mode,
                     "latency_ms": round(dt_ms, 3),
                     "embeddings": vecs.tolist(),
@@ -192,7 +250,7 @@ def run_embed_command(args: argparse.Namespace, make_engine: Callable[[argparse.
     else:
         for i, row in enumerate(vecs):
             print(f"[{i}] norm={np.linalg.norm(row):.6f} vec[:6]={np.round(row[:6], 5).tolist()}")
-        print(f"Encoded {vecs.shape[0]} text(s) in {dt_ms:.2f} ms (mode={args.mode})")
+        print(f"Encoded {vecs.shape[0]} text(s) in {dt_ms:.2f} ms (mode={args.mode}, vector_space={eff_vs})")
     return 0
 
 
@@ -227,6 +285,7 @@ def run_parquet_command(args: argparse.Namespace, make_engine: Callable[[argpars
         header_col=getattr(args, "header_col", None),
         header_text=getattr(args, "header_text", None),
         dimensions=getattr(args, "dimensions", None),
+        vector_space=getattr(args, "vector_space", None),
         compression=args.compression,
         resume=args.resume,
         limit=args.limit,
@@ -707,8 +766,18 @@ def run_search_command(
                     q_vs_out = str(idx_vs)
                 else:
                     q_kw["vector_space"] = "mrl"
+            elif idx_vs:
+                raise ValueError(
+                    f"Index requires vector_space={idx_vs!r}, but {type(eng).__name__!r}.encode_texts "
+                    "does not support vector_space"
+                )
             vecs_out = eng.encode_texts(texts_in, **q_kw)
         else:
+            if idx_vs:
+                raise ValueError(
+                    f"Index requires vector_space={idx_vs!r}, but {type(eng).__name__!r} "
+                    "does not expose encode_texts(..., vector_space=...)"
+                )
             vecs_out = eng.encode_queries(texts_in, dimensions=idx_dim, mode=args.mode)
         return np.asarray(vecs_out, dtype=np.float32), q_vs_out
     t0 = time.perf_counter()

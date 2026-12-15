@@ -32,7 +32,7 @@ from pathlib import Path
 import queue
 import threading
 import time
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 import uuid
 
 import numpy as np
@@ -53,6 +53,7 @@ from fast_shared.grammar import (
 from fast_shared.hw_check import host_phys_memory_gib
 from fast_shared.prefix_tree import ROOT_KEY, chain_key
 from fast_shared.serving_options import buffered_chunk, check_requirements, checked_kwargs, receive_chunk
+from fast_shared.sparse_kv import validate_use_placement_sparse
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -1689,6 +1690,8 @@ class Qwen3RollingSlotBackend:
         max_slots: int,
         doc_cap_full: int = DEFAULT_SLOT_DOC_CAP,
         gdn_state_mode: str | None = None,
+        use_placement_sparse: bool | Literal["auto"] = False,
+        sparse_kv_budget_bytes: int | None = None,
     ) -> None:
         self.engine = engine
         self.model = engine.model
@@ -1697,6 +1700,10 @@ class Qwen3RollingSlotBackend:
         self._cap = max(256, int(doc_cap_full))
         raw_mode = gdn_state_mode or getattr(engine, "gdn_state_mode", None)
         self._gdn_state_mode: str = str(raw_mode) if raw_mode else ("int8_ef4" if self.max_slots >= 4 else "auto")
+        self._use_placement_sparse: bool | Literal["auto"] = validate_use_placement_sparse(use_placement_sparse)
+        self._sparse_kv_budget_bytes: int | None = (
+            int(sparse_kv_budget_bytes) if sparse_kv_budget_bytes is not None else None
+        )
         self._tok_lock = threading.Lock()
         self._cache: Any = None
         self._slots: dict[int, _GenericSlotState] = {}
@@ -1710,12 +1717,16 @@ class Qwen3RollingSlotBackend:
         return getattr(self.engine, "prefix_tree", None)
 
     def stats(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "backend": "qwen3",
             "max_slots": self.max_slots,
             "gdn_state_mode": self._gdn_state_mode,
             "active_slots": len(self._slots),
+            "use_placement_sparse": self._use_placement_sparse,
         }
+        if self._cache is not None and callable(getattr(self._cache, "sparse_kv_stats", None)):
+            out["sparse_kv"] = self._cache.sparse_kv_stats()
+        return out
 
     def _decode_ids(self, ids: Sequence[int]) -> str:
         if self.tokenizer is None:
@@ -1730,10 +1741,31 @@ class Qwen3RollingSlotBackend:
         need_cap = max(self._cap, int(required_cap))
         if self._cache is not None and int(getattr(self._cache, "cap", need_cap)) >= need_cap:
             return self._cache
+        old_cache = self._cache
+        self._cache = None
+        if old_cache is not None and callable(getattr(old_cache, "close", None)):
+            try:
+                old_cache.close()
+            except Exception:
+                pass
         new_cap = 1 << (max(need_cap, 256) - 1).bit_length()
         hook = getattr(self.model, "make_rolling_hybrid_cache", None)
         if callable(hook):
-            self._cache = hook(b_slots=self.max_slots, cap=new_cap, state_mode=self._gdn_state_mode)
+            try:
+                self._cache = hook(
+                    b_slots=self.max_slots,
+                    cap=new_cap,
+                    state_mode=self._gdn_state_mode,
+                    use_placement_sparse=self._use_placement_sparse,
+                    sparse_kv_budget_bytes=self._sparse_kv_budget_bytes,
+                )
+            except TypeError as exc:
+                if self._use_placement_sparse is True:
+                    raise RuntimeError(
+                        "use_placement_sparse=True requested, but model.make_rolling_hybrid_cache "
+                        f"does not accept placement-sparse kwargs: {exc}"
+                    ) from exc
+                self._cache = hook(b_slots=self.max_slots, cap=new_cap, state_mode=self._gdn_state_mode)
         else:
             from fast_qwen3.rolling import RollingHybridCache
 
@@ -1741,7 +1773,9 @@ class Qwen3RollingSlotBackend:
                 self.model,
                 b_slots=self.max_slots,
                 cap=new_cap,
-                state_mode=self._gdn_state_mode,
+                gdn_state_mode=self._gdn_state_mode,
+                use_placement_sparse=self._use_placement_sparse,
+                sparse_kv_budget_bytes=self._sparse_kv_budget_bytes,
             )
         self._cap = new_cap
         return self._cache
@@ -1928,7 +1962,13 @@ class Qwen3RollingSlotBackend:
 
     def reset_cache(self) -> None:
         self._slots.clear()
+        old_cache = self._cache
         self._cache = None
+        if old_cache is not None and callable(getattr(old_cache, "close", None)):
+            try:
+                old_cache.close()
+            except Exception:
+                pass
         clear_mlx_arena(0)
 
 
@@ -2205,7 +2245,13 @@ class Qwen4RollingSlotBackend:
 
     def reset_cache(self) -> None:
         self._slots.clear()
+        old_cache = self._cache
         self._cache = None
+        if old_cache is not None and callable(getattr(old_cache, "close", None)):
+            try:
+                old_cache.close()
+            except Exception:
+                pass
         clear_mlx_arena(0)
 
 
@@ -3282,8 +3328,11 @@ def build_rolling_slot_backend(
     kv_i8: bool | None = None,
     use_prefix_tree: bool = True,
     allow_generator_fallback: bool = True,
+    use_placement_sparse: bool | Literal["auto"] = False,
+    sparse_kv_budget_bytes: int | None = None,
 ) -> RollingSlotBackend:
     """Auto-select a ``RollingSlotBackend`` across Gemma-4, Qwen4, Qwen3, GPT-OSS, or fallback."""
+    eff_sparse = validate_use_placement_sparse(use_placement_sparse)
     model = getattr(engine, "model", None)
     if (
         model is not None
@@ -3291,6 +3340,11 @@ def build_rolling_slot_backend(
         and callable(getattr(model, "prefill_slots_lazy_lg", None))
         and callable(getattr(model, "forward_decode_step_slot", None))
     ):
+        if eff_sparse is True:
+            raise RuntimeError(
+                "use_placement_sparse=True is not supported by Gemma4RollingSlotBackend; "
+                "use use_placement_sparse='auto' or False."
+            )
         return Gemma4RollingSlotBackend(
             engine,
             max_slots=max_slots,
@@ -3303,6 +3357,11 @@ def build_rolling_slot_backend(
         and callable(getattr(model, "make_rolling_cache", None))
         and callable(getattr(model, "forward_streams", None))
     ):
+        if eff_sparse is True:
+            raise RuntimeError(
+                "use_placement_sparse=True is not supported by Qwen4RollingSlotBackend; "
+                "use use_placement_sparse='auto' or False."
+            )
         return Qwen4RollingSlotBackend(
             engine,
             max_slots=max_slots,
@@ -3323,18 +3382,30 @@ def build_rolling_slot_backend(
             engine,
             max_slots=max_slots,
             doc_cap_full=doc_cap_full,
+            use_placement_sparse=eff_sparse,
+            sparse_kv_budget_bytes=sparse_kv_budget_bytes,
         )
     if (
         model is not None
         and callable(getattr(model, "make_b1_cache", None))
         and callable(getattr(model, "forward_b1", None))
     ):
+        if eff_sparse is True:
+            raise RuntimeError(
+                "use_placement_sparse=True is not supported by GptOssRollingSlotBackend; "
+                "use use_placement_sparse='auto' or False."
+            )
         return GptOssRollingSlotBackend(
             engine,
             max_slots=max_slots,
             doc_cap_full=doc_cap_full,
         )
     if allow_generator_fallback and callable(getattr(engine, "generate_chat_stream", None)):
+        if eff_sparse is True:
+            raise RuntimeError(
+                "use_placement_sparse=True is not supported by StreamingGeneratorSlotBackend; "
+                "use use_placement_sparse='auto' or False."
+            )
         return StreamingGeneratorSlotBackend(engine, max_slots=max_slots)
     raise TypeError(
         f"Engine {type(engine).__name__} does not expose Gemma-4/Qwen4/Qwen3/GPT-OSS slot-rolling primitives; "
@@ -3507,6 +3578,8 @@ class ContinuousStreamingDispatcher:
         enable_radixflow: bool | None = None,
         radixflow_max_skips: int = DEFAULT_RADIXFLOW_MAX_SKIPS,
         use_prefix_tree: bool = True,
+        use_placement_sparse: bool | Literal["auto"] = False,
+        sparse_kv_budget_bytes: int | None = None,
     ) -> None:
         profile = detect_engine_profile(engine) if engine is not None else {}
         eff_moe_256e = bool(profile.get("is_moe_256e", False)) if is_moe_256e is None else bool(is_moe_256e)
@@ -3530,7 +3603,13 @@ class ContinuousStreamingDispatcher:
         self._enable_radixflow: bool = bool(eff_gdn) if enable_radixflow is None else bool(enable_radixflow)
         self._radixflow_max_skips: int = max(1, int(radixflow_max_skips))
 
+        eff_sparse = validate_use_placement_sparse(use_placement_sparse)
         if backend is not None:
+            if eff_sparse is True:
+                raise ValueError(
+                    "use_placement_sparse=True cannot be combined with an explicit `backend=` instance; "
+                    "configure placement-sparse KV directly on the provided backend"
+                )
             self.backend: RollingSlotBackend = backend
         elif engine is not None:
             self.backend = build_rolling_slot_backend(
@@ -3539,6 +3618,8 @@ class ContinuousStreamingDispatcher:
                 doc_cap_full=doc_cap_full,
                 kv_i8=kv_i8,
                 use_prefix_tree=use_prefix_tree,
+                use_placement_sparse=eff_sparse,
+                sparse_kv_budget_bytes=sparse_kv_budget_bytes,
             )
         else:
             raise ValueError("Provide either `engine` or `backend` to ContinuousStreamingDispatcher")
@@ -3566,6 +3647,11 @@ class ContinuousStreamingDispatcher:
         self._seq: int = 0
         self._closed: bool = False
         self._worker_error: BaseException | None = None
+        self._reset_call_lock = threading.Lock()
+        self._reset_requested: bool = False
+        self._reset_done_ev = threading.Event()
+        self._reset_error: BaseException | None = None
+        self._worker_did_final_reset: bool = False
 
         # Live telemetry counters
         self._completed_total: int = 0
@@ -3897,173 +3983,214 @@ class ContinuousStreamingDispatcher:
 
     def _worker_loop(self) -> None:
         was_busy = False
-        while True:
-            self._reap_cancelled_slots()
-
-            admit_pairs: list[tuple[int, _StreamRequest]] = []
-            active_pairs: list[tuple[int, _StreamRequest]] = []
-            dead_pending: list[_StreamRequest] = []
-
-            with self._cv:
-                while not self._closed and not self._pending and not self._active:
-                    if was_busy:
-                        was_busy = False
-                        if self._clear_arena_on_idle_mib >= 0:
-                            clear_mlx_arena(self._clear_arena_on_idle_mib)
-                    self._cv.wait()
-
-                if self._closed and not self._active and not self._pending:
-                    return
-
-                # Admit one shortest-first length-compatible group whenever free slots exist
-                # (with RadixFlow state-ready traversal when enabled or explicit prefix keys present).
-                waiting_for_external_producer = False
-                if self._pending and self._free_slots and not self._closed:
-                    live_pending = []
-                    for req in self._pending:
-                        # External cancellation can race this partition.
-                        if req.cancelled.is_set():
-                            req.finished = True
-                            self._cancelled_total += 1
-                            dead_pending.append(req)
-                        else:
-                            live_pending.append(req)
-
-                    ext_inflight: set[str] = set()
-                    ext_fn = getattr(self.backend, "inflight_prefix_keys", None)
-                    if callable(ext_fn):
-                        try:
-                            ext_inflight = {str(k) for k in (ext_fn() or ())}
-                        except Exception:
-                            ext_inflight = set()
-                    all_inflight = set(self._inflight_prefix_producers.keys()) | ext_inflight
-                    if self._enable_radixflow_explicit is False:
-                        use_rf = False
-                    else:
-                        use_rf = bool(
-                            self._enable_radixflow
-                            or ext_inflight
-                            or any(
-                                isinstance(r.prepared.extra.get("radixflow_prefix_key"), str)
-                                for r in live_pending
-                            )
-                        )
-                    backend_cached_fn = getattr(self.backend, "is_prefix_cached", None)
-
-                    def _check_cached(toks: Sequence[int], pkey: str) -> bool:
-                        if callable(backend_cached_fn):
-                            try:
-                                return bool(backend_cached_fn(toks, pkey))
-                            except TypeError:
-                                return bool(backend_cached_fn(pkey))
-                        return _is_prefix_key_cached_in_engine(self.engine, toks, pkey)
-
-                    chosen, rest, rf_metrics = _select_radixflow_prefill_group(
-                        live_pending,
-                        max_group_size=len(self._free_slots),
-                        max_len_delta=self._prefill_len_group_delta,
-                        inflight_prefix_keys=all_inflight,
-                        radixflow_enabled=use_rf,
-                        radixflow_max_skips=self._radixflow_max_skips,
-                        is_prefix_cached_fn=_check_cached,
-                    )
-                    self._radixflow_hol_skips_total += int(rf_metrics["hol_skips"])
-                    self._radixflow_blocked_waits_total += int(rf_metrics["blocked_waits"])
-                    self._radixflow_forced_admissions_total += int(rf_metrics["forced_admissions"])
-
-                    # Deadlock guard: if all pending requests were blocked and no producer is active,
-                    # either wait briefly for an external async producer or force-admit immediately.
-                    if not chosen and live_pending and not self._active:
-                        if ext_inflight:
-                            waiting_for_external_producer = True
-                            self._pending = rest
-                        else:
-                            chosen = [live_pending[0]]
-                            rest = live_pending[1:]
-                            self._radixflow_forced_admissions_total += 1
-                            self._pending = rest
-                    else:
-                        self._pending = rest
-
-                    for req in chosen:
-                        sid = self._free_slots.pop(0)
-                        req.slot_id = sid
-                        self._active[sid] = req
-                        if use_rf and req.prefix_key:
-                            self._inflight_prefix_producers.setdefault(req.prefix_key, req.request_seq)
-                        admit_pairs.append((sid, req))
-                    if len(self._active) > self._max_active_slots_seen:
-                        self._max_active_slots_seen = len(self._active)
-
-                if not admit_pairs and self._active:
-                    active_pairs = sorted(self._active.items(), key=lambda kv: kv[0])
-                elif waiting_for_external_producer and not admit_pairs and not self._active and not self._closed:
-                    self._cv.wait(timeout=0.005)
-
-            # Release SALT tickets for dropped pending requests outside `self._cv` to preserve lock ordering.
-            for dead in dead_pending:
-                self._release_slot(None, dead)
-
-            # Step A: Prefill newly admitted length-compatible group (emits token 0 immediately).
-            if admit_pairs:
-                was_busy = True
-                slot_req_map = {sid: req for sid, req in admit_pairs}
-                try:
-                    with self._engine_lock:
-                        outputs = self.backend.prefill_slots(
-                            [(sid, req.prepared) for sid, req in admit_pairs]
-                        )
-                    with self._lock:
-                        self._prefill_groups_total += 1
-                    self._emit_step_outputs(outputs, slot_req_map)
-                    if self._on_step is not None:
-                        self._on_step(
-                            {"kind": "prefill", "slots": [sid for sid, _ in admit_pairs], "batch": len(admit_pairs)}
-                        )
-                except BaseException as exc:
-                    self._fail_slots(admit_pairs, exc)
-                finally:
-                    with self._cv:
-                        for _, req in admit_pairs:
-                            if req.prefix_key and self._inflight_prefix_producers.get(req.prefix_key) == req.request_seq:
-                                self._inflight_prefix_producers.pop(req.prefix_key, None)
-                        self._cv.notify_all()
-
-                # Fair interleaving: after prefilling a group, immediately advance existing
-                # active slots by 1 decode step so in-flight streams stay smooth.
+        try:
+            while True:
                 self._reap_cancelled_slots()
+
+                admit_pairs: list[tuple[int, _StreamRequest]] = []
+                active_pairs: list[tuple[int, _StreamRequest]] = []
+                dead_pending: list[_StreamRequest] = []
+                do_reset = False
+
                 with self._cv:
-                    active_pairs = sorted(self._active.items(), key=lambda kv: kv[0])
-                if not active_pairs:
+                    while (
+                        not self._closed
+                        and not self._pending
+                        and not self._active
+                        and not self._reset_requested
+                    ):
+                        if was_busy:
+                            was_busy = False
+                            if self._clear_arena_on_idle_mib >= 0:
+                                clear_mlx_arena(self._clear_arena_on_idle_mib)
+                        self._cv.wait()
+
+                    if self._reset_requested and not self._active:
+                        self._reset_requested = False
+                        do_reset = True
+
+                    if not do_reset:
+                        if self._closed and not self._active and not self._pending:
+                            return
+
+                        # Admit one shortest-first length-compatible group whenever free slots exist
+                        # (with RadixFlow state-ready traversal when enabled or explicit prefix keys present).
+                        waiting_for_external_producer = False
+                        if self._pending and self._free_slots and not self._closed:
+                            live_pending = []
+                            for req in self._pending:
+                                # External cancellation can race this partition.
+                                if req.cancelled.is_set():
+                                    req.finished = True
+                                    self._cancelled_total += 1
+                                    dead_pending.append(req)
+                                else:
+                                    live_pending.append(req)
+
+                            ext_inflight: set[str] = set()
+                            ext_fn = getattr(self.backend, "inflight_prefix_keys", None)
+                            if callable(ext_fn):
+                                try:
+                                    ext_inflight = {str(k) for k in (ext_fn() or ())}
+                                except Exception:
+                                    ext_inflight = set()
+                            all_inflight = set(self._inflight_prefix_producers.keys()) | ext_inflight
+                            if self._enable_radixflow_explicit is False:
+                                use_rf = False
+                            else:
+                                use_rf = bool(
+                                    self._enable_radixflow
+                                    or ext_inflight
+                                    or any(
+                                        isinstance(r.prepared.extra.get("radixflow_prefix_key"), str)
+                                        for r in live_pending
+                                    )
+                                )
+                            backend_cached_fn = getattr(self.backend, "is_prefix_cached", None)
+
+                            def _check_cached(toks: Sequence[int], pkey: str) -> bool:
+                                if callable(backend_cached_fn):
+                                    try:
+                                        return bool(backend_cached_fn(toks, pkey))
+                                    except TypeError:
+                                        return bool(backend_cached_fn(pkey))
+                                return _is_prefix_key_cached_in_engine(self.engine, toks, pkey)
+
+                            chosen, rest, rf_metrics = _select_radixflow_prefill_group(
+                                live_pending,
+                                max_group_size=len(self._free_slots),
+                                max_len_delta=self._prefill_len_group_delta,
+                                inflight_prefix_keys=all_inflight,
+                                radixflow_enabled=use_rf,
+                                radixflow_max_skips=self._radixflow_max_skips,
+                                is_prefix_cached_fn=_check_cached,
+                            )
+                            self._radixflow_hol_skips_total += int(rf_metrics["hol_skips"])
+                            self._radixflow_blocked_waits_total += int(rf_metrics["blocked_waits"])
+                            self._radixflow_forced_admissions_total += int(rf_metrics["forced_admissions"])
+
+                            # Deadlock guard: if all pending requests were blocked and no producer is active,
+                            # either wait briefly for an external async producer or force-admit immediately.
+                            if not chosen and live_pending and not self._active:
+                                if ext_inflight:
+                                    waiting_for_external_producer = True
+                                    self._pending = rest
+                                else:
+                                    chosen = [live_pending[0]]
+                                    rest = live_pending[1:]
+                                    self._radixflow_forced_admissions_total += 1
+                                    self._pending = rest
+                            else:
+                                self._pending = rest
+
+                            for req in chosen:
+                                sid = self._free_slots.pop(0)
+                                req.slot_id = sid
+                                self._active[sid] = req
+                                if use_rf and req.prefix_key:
+                                    self._inflight_prefix_producers.setdefault(req.prefix_key, req.request_seq)
+                                admit_pairs.append((sid, req))
+                            if len(self._active) > self._max_active_slots_seen:
+                                self._max_active_slots_seen = len(self._active)
+
+                        if not admit_pairs and self._active:
+                            active_pairs = sorted(self._active.items(), key=lambda kv: kv[0])
+                        elif waiting_for_external_producer and not admit_pairs and not self._active and not self._closed:
+                            self._cv.wait(timeout=0.005)
+
+                if do_reset:
+                    reset_err: BaseException | None = None
+                    try:
+                        with self._engine_lock:
+                            self.backend.reset_cache()
+                    except BaseException as exc:
+                        reset_err = exc
+                    with self._cv:
+                        self._reset_error = reset_err
+                        self._reset_done_ev.set()
+                        self._cv.notify_all()
                     continue
 
-            # Step B: Batched concurrent decode step across ALL active slots.
-            if active_pairs:
-                was_busy = True
-                live_sids = [sid for sid, req in active_pairs if not req.cancelled.is_set()]
-                if not live_sids:
+                # Release SALT tickets for dropped pending requests outside `self._cv` to preserve lock ordering.
+                for dead in dead_pending:
+                    self._release_slot(None, dead)
+
+                # Step A: Prefill newly admitted length-compatible group (emits token 0 immediately).
+                if admit_pairs:
+                    was_busy = True
+                    slot_req_map = {sid: req for sid, req in admit_pairs}
+                    try:
+                        with self._engine_lock:
+                            outputs = self.backend.prefill_slots(
+                                [(sid, req.prepared) for sid, req in admit_pairs]
+                            )
+                        with self._lock:
+                            self._prefill_groups_total += 1
+                        self._emit_step_outputs(outputs, slot_req_map)
+                        if self._on_step is not None:
+                            self._on_step(
+                                {"kind": "prefill", "slots": [sid for sid, _ in admit_pairs], "batch": len(admit_pairs)}
+                            )
+                    except BaseException as exc:
+                        self._fail_slots(admit_pairs, exc)
+                    finally:
+                        with self._cv:
+                            for _, req in admit_pairs:
+                                if req.prefix_key and self._inflight_prefix_producers.get(req.prefix_key) == req.request_seq:
+                                    self._inflight_prefix_producers.pop(req.prefix_key, None)
+                            self._cv.notify_all()
+
+                    # Fair interleaving: after prefilling a group, immediately advance existing
+                    # active slots by 1 decode step so in-flight streams stay smooth.
                     self._reap_cancelled_slots()
-                    continue
-                slot_req_map = {sid: req for sid, req in active_pairs}
-                try:
-                    with self._engine_lock:
-                        outputs = self.backend.decode_step_slots(live_sids)
-                    with self._lock:
-                        self._decode_steps_total += 1
-                        if len(live_sids) == 1:
-                            self._decode_b1_steps_total += 1
-                        else:
-                            self._decode_batched_steps_total += 1
-                    self._emit_step_outputs(outputs, slot_req_map)
-                    if self._on_step is not None:
-                        self._on_step({"kind": "decode", "slots": list(live_sids), "batch": len(live_sids)})
-                except BaseException as exc:
-                    self._fail_slots([(sid, slot_req_map[sid]) for sid in live_sids], exc)
+                    with self._cv:
+                        active_pairs = sorted(self._active.items(), key=lambda kv: kv[0])
+                    if not active_pairs:
+                        continue
 
-            # If closing with leftover requests, drain cancelled/failed cleanly.
+                # Step B: Batched concurrent decode step across ALL active slots.
+                if active_pairs:
+                    was_busy = True
+                    live_sids = [sid for sid, req in active_pairs if not req.cancelled.is_set()]
+                    if not live_sids:
+                        self._reap_cancelled_slots()
+                        continue
+                    slot_req_map = {sid: req for sid, req in active_pairs}
+                    try:
+                        with self._engine_lock:
+                            outputs = self.backend.decode_step_slots(live_sids)
+                        with self._lock:
+                            self._decode_steps_total += 1
+                            if len(live_sids) == 1:
+                                self._decode_b1_steps_total += 1
+                            else:
+                                self._decode_batched_steps_total += 1
+                        self._emit_step_outputs(outputs, slot_req_map)
+                        if self._on_step is not None:
+                            self._on_step({"kind": "decode", "slots": list(live_sids), "batch": len(live_sids)})
+                    except BaseException as exc:
+                        self._fail_slots([(sid, slot_req_map[sid]) for sid in live_sids], exc)
+
+                # If closing with leftover requests, drain cancelled/failed cleanly.
+                with self._cv:
+                    if self._closed and not self._active and not self._pending:
+                        return
+        finally:
+            # Release backend KV caches on the owning GPU worker thread before exit so
+            # thread-local MLX CommandEncoders / Metal 4 Placement Sparse pools tear down cleanly.
+            final_err: BaseException | None = None
+            try:
+                with self._engine_lock:
+                    self.backend.reset_cache()
+            except BaseException as exc:
+                final_err = exc
             with self._cv:
-                if self._closed and not self._active and not self._pending:
-                    return
+                self._worker_did_final_reset = True
+                if self._reset_requested:
+                    self._reset_requested = False
+                    self._reset_error = final_err
+                self._reset_done_ev.set()
+                self._cv.notify_all()
 
     def _fail_slots(self, pairs: Sequence[tuple[int, _StreamRequest]], exc: BaseException) -> None:
         with self._cv:
@@ -4074,10 +4201,46 @@ class ContinuousStreamingDispatcher:
         for sid, req in active:
             self._release_slot(sid, req)
 
-    def reset_backend_cache(self) -> None:
-        """Release backend KV cache buffers when idle (used by ``IdleEvictionManager``)."""
-        with self._engine_lock:
-            self.backend.reset_cache()
+    def reset_backend_cache(self, *, timeout: float = 5.0) -> None:
+        """Release backend KV cache buffers on the owning GPU worker thread when idle."""
+        if threading.current_thread() is self._worker:
+            with self._engine_lock:
+                self.backend.reset_cache()
+            return
+        with self._reset_call_lock:
+            run_direct = False
+            wait_worker_exit = False
+            with self._cv:
+                if self._closed:
+                    if self._worker.is_alive():
+                        wait_worker_exit = True
+                    else:
+                        run_direct = not self._worker_did_final_reset
+                elif not self._worker.is_alive():
+                    run_direct = True
+                else:
+                    self._reset_error = None
+                    self._reset_done_ev.clear()
+                    self._reset_requested = True
+                    self._cv.notify_all()
+            if wait_worker_exit:
+                self._worker.join(timeout=timeout)
+                if not self._worker.is_alive() and not self._worker_did_final_reset:
+                    with self._engine_lock:
+                        self.backend.reset_cache()
+                return
+            if run_direct:
+                with self._engine_lock:
+                    self.backend.reset_cache()
+                return
+            finished = self._reset_done_ev.wait(timeout=timeout)
+            with self._cv:
+                err = self._reset_error
+                self._reset_error = None
+                if not finished:
+                    self._reset_requested = False
+            if err is not None:
+                raise err
 
     def close(self, *, timeout: float = 5.0) -> None:
         pending_drop: list[_StreamRequest] = []
@@ -4102,11 +4265,12 @@ class ContinuousStreamingDispatcher:
             self._release_slot(None, req)
 
         self._worker.join(timeout=timeout)
-        with self._engine_lock:
-            try:
-                self.backend.reset_cache()
-            except Exception:
-                pass
+        if not self._worker.is_alive() and not self._worker_did_final_reset:
+            with self._engine_lock:
+                try:
+                    self.backend.reset_cache()
+                except Exception:
+                    pass
 
 
 def _has_lifecycle_api(engine: Any) -> bool:

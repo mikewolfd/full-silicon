@@ -27,6 +27,7 @@ from fast_shared.grammar import (
     ZeroCloneGaaDSpeculativeVerifier,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     _effective_rollback_cap,
     _token_tail_repeat_4gram_rate,
     detect_catastrophic_token_loop,
@@ -76,6 +77,7 @@ from .numeric_recovery import (
     compute_missing_numeric_crop_boxes_px,
     find_filtered_missing_numbers,
     find_recovered_numbers,
+    is_pure_table_page,
     should_trigger_confidence_zoom,
 )
 from .paths import (
@@ -95,6 +97,7 @@ from .preprocess import (
     load_image,
     normalize_faded_scan_image,
     render_pdf_pages,
+    rotate_box_normalized,
     rotate_image_cw,
     smart_resize_qwen,
     strip_running_headers_footers,
@@ -805,16 +808,37 @@ class _BypassFilteredFFMatcher:
         )
 
     def validate_tokens(self, tokens: Sequence[int]) -> Any:
-        return self._inner.validate_tokens(tokens)
+        toks = [int(t) for t in tokens]
+        if any(t < 0 or (self._vocab_size is not None and t >= self._vocab_size) for t in toks):
+            return False
+        return self._inner.validate_tokens(toks)
 
     def try_consume_tokens(self, tokens: Sequence[int]) -> int:
-        return int(self._inner.try_consume_tokens(tokens))
+        toks = [int(t) for t in tokens]
+        allowed = 0
+        for t in toks:
+            if t < 0 or (self._vocab_size is not None and t >= self._vocab_size):
+                break
+            allowed += 1
+        if allowed == 0:
+            return 0
+        return int(self._inner.try_consume_tokens(toks[:allowed]))
 
     def consume_token(self, tok_id: int) -> bool:
-        return bool(self._inner.consume_token(tok_id))
+        return consume_tokens_non_poisoning(
+            self._inner,
+            [int(tok_id)],
+            allow_guard_fail_open=True,
+            vocab_size=self._vocab_size,
+        )
 
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
-        return bool(self._inner.consume_tokens(tokens))
+        return consume_tokens_non_poisoning(
+            self._inner,
+            tokens,
+            allow_guard_fail_open=True,
+            vocab_size=self._vocab_size,
+        )
 
     def rollback(self, count: int) -> bool:
         n = int(count)
@@ -1087,6 +1111,8 @@ def _trim_json_drafts_for_verify_b1(
     trimmed: list[int] = []
     trimmed_is_ff: list[bool] = []
     consumed = 0
+    gram_vsz_raw = getattr(getattr(json_gram, "ltok", None), "vocab_size", None)
+    eff_vsz = gram_vsz_raw if isinstance(gram_vsz_raw, int) else None
     try:
         idx = 0
         while idx < n_d and not json_matcher.is_stopped():
@@ -1097,7 +1123,12 @@ def _trim_json_drafts_for_verify_b1(
                     m_ff += 1
                 if m_ff > 0:
                     chunk = ff[:m_ff]
-                    if json_matcher.consume_tokens(chunk) is False:
+                    if not consume_tokens_non_poisoning(
+                        json_matcher,
+                        chunk,
+                        allow_guard_fail_open=True,
+                        vocab_size=eff_vsz,
+                    ):
                         break
                     consumed += m_ff
                     trimmed.extend(chunk)
@@ -1105,7 +1136,12 @@ def _trim_json_drafts_for_verify_b1(
                     idx += m_ff
                     continue
             dt = int(drafts[idx])
-            if int(json_matcher.try_consume_tokens([dt])) != 1:
+            if not consume_tokens_non_poisoning(
+                json_matcher,
+                [dt],
+                allow_guard_fail_open=False,
+                vocab_size=eff_vsz,
+            ):
                 break
             consumed += 1
             trimmed.append(dt)
@@ -1211,10 +1247,10 @@ def _trim_stopping_suffix_from_gaad_plan(
     try:
         for tok, is_ff in out:
             if is_ff:
-                if json_matcher.consume_tokens([int(tok)]) is False:
+                if not consume_tokens_non_poisoning(json_matcher, [int(tok)], allow_guard_fail_open=True):
                     break
             else:
-                if int(json_matcher.try_consume_tokens([int(tok)])) != 1:
+                if not consume_tokens_non_poisoning(json_matcher, [int(tok)], allow_guard_fail_open=False):
                     break
             consumed += 1
         del out[consumed:]
@@ -1367,7 +1403,13 @@ def _verify_ovis_json_gaad_round(
             if target_tok in stop_ids:
                 stopped = True
                 break
-            if not json_matcher.consume_token(target_tok):
+            if (
+                target_tok < 0
+                or (verifier.vocab_size is not None and target_tok >= verifier.vocab_size)
+                or not consume_tokens_non_poisoning(
+                    json_matcher, [target_tok], allow_guard_fail_open=True, vocab_size=verifier.vocab_size
+                )
+            ):
                 raise RuntimeError(f"pick_token_fn returned grammar-invalid token {target_tok}")
             matcher_consumed += 1
             emitted.append(target_tok)
@@ -1390,7 +1432,13 @@ def _verify_ovis_json_gaad_round(
                 if bonus_tok in stop_ids:
                     stopped = True
                 else:
-                    if not json_matcher.consume_token(bonus_tok):
+                    if (
+                        bonus_tok < 0
+                        or (verifier.vocab_size is not None and bonus_tok >= verifier.vocab_size)
+                        or not consume_tokens_non_poisoning(
+                            json_matcher, [bonus_tok], allow_guard_fail_open=True, vocab_size=verifier.vocab_size
+                        )
+                    ):
                         raise RuntimeError(f"bonus pick_token_fn returned grammar-invalid token {bonus_tok}")
                     matcher_consumed += 1
                     emitted.append(bonus_tok)
@@ -2219,6 +2267,7 @@ class FastOvisOCREngine:
                 up_min = compute_adaptive_min_pixels(
                     vision_res.analysis,
                     oriented_img.size,
+                    cropped_size=img.size,
                     max_pixels=eff_max_pixels,
                 )
                 if up_min is not None:
@@ -2753,7 +2802,12 @@ class FastOvisOCREngine:
                 gen_ids.append(first_tok)
                 pending_tokens = [first_tok]
                 if json_matcher is not None:
-                    json_matcher.consume_token(first_tok)
+                    consume_tokens_non_poisoning(
+                        json_matcher,
+                        [first_tok],
+                        allow_guard_fail_open=True,
+                        vocab_size=self.tokenizer.vocab_size,
+                    )
                     if not json_matcher.is_stopped():
                         if eff_ff_splice:
                             ff = _take_bypassable_ovis_ff(
@@ -2765,8 +2819,12 @@ class FastOvisOCREngine:
                             )
                             if ff:
                                 used = ff[: max(0, tok_cap - len(gen_ids))]
-                                if used:
-                                    json_matcher.consume_tokens(used)
+                                if used and consume_tokens_non_poisoning(
+                                    json_matcher,
+                                    used,
+                                    allow_guard_fail_open=True,
+                                    vocab_size=self.tokenizer.vocab_size,
+                                ):
                                     gen_ids.extend(used)
                                     pending_tokens.extend(used)
                                     if json_matcher.is_stopped():
@@ -3062,17 +3120,17 @@ class FastOvisOCREngine:
                             if spec_gram is not None:
                                 _ = spec_gram.advance_text_and_maybe_lock(_decode_tokens([tok]), tok)
                             if spec_json_matcher is not None:
+                                if not consume_tokens_non_poisoning(
+                                    spec_json_matcher,
+                                    [tok],
+                                    allow_guard_fail_open=True,
+                                    vocab_size=self.tokenizer.vocab_size,
+                                ):
+                                    raise RuntimeError(
+                                        f"Speculative JSON matcher failed to consume verified token {tok}"
+                                    )
                                 if use_zc_json:
-                                    if int(spec_json_matcher.try_consume_tokens([tok])) != 1:
-                                        raise RuntimeError(
-                                            f"Speculative JSON matcher failed to consume verified token {tok}"
-                                        )
                                     spec_json_consumed += 1
-                                else:
-                                    if spec_json_matcher.consume_token(tok) is False:
-                                        raise RuntimeError(
-                                            f"Speculative JSON matcher failed to consume verified token {tok}"
-                                        )
                         return tok
 
                     try:
@@ -3112,7 +3170,12 @@ class FastOvisOCREngine:
                         gen_ids.append(etok)
                         next_pending = [etok]
                         if json_matcher is not None:
-                            json_matcher.consume_token(etok)
+                            consume_tokens_non_poisoning(
+                                json_matcher,
+                                [etok],
+                                allow_guard_fail_open=True,
+                                vocab_size=self.tokenizer.vocab_size,
+                            )
                             if json_matcher.is_stopped():
                                 if last_e:
                                     next_pending = []
@@ -3128,8 +3191,12 @@ class FastOvisOCREngine:
                                 )
                                 if ff:
                                     used = ff[: max(0, tok_cap - len(gen_ids))]
-                                    if used:
-                                        json_matcher.consume_tokens(used)
+                                    if used and consume_tokens_non_poisoning(
+                                        json_matcher,
+                                        used,
+                                        allow_guard_fail_open=True,
+                                        vocab_size=self.tokenizer.vocab_size,
+                                    ):
                                         gen_ids.extend(used)
                                         next_pending.extend(used)
                                         if json_matcher.is_stopped():
@@ -3186,7 +3253,12 @@ class FastOvisOCREngine:
             gen_ids.append(nxt_tok)
             pending_tokens = [nxt_tok]
             if json_matcher is not None:
-                json_matcher.consume_token(nxt_tok)
+                consume_tokens_non_poisoning(
+                    json_matcher,
+                    [nxt_tok],
+                    allow_guard_fail_open=True,
+                    vocab_size=self.tokenizer.vocab_size,
+                )
                 if json_matcher.is_stopped():
                     pending_tokens = []
                     break
@@ -3200,8 +3272,12 @@ class FastOvisOCREngine:
                     )
                     if ff:
                         used = ff[: max(0, tok_cap - len(gen_ids))]
-                        if used:
-                            json_matcher.consume_tokens(used)
+                        if used and consume_tokens_non_poisoning(
+                            json_matcher,
+                            used,
+                            allow_guard_fail_open=True,
+                            vocab_size=self.tokenizer.vocab_size,
+                        ):
                             gen_ids.extend(used)
                             pending_tokens.extend(used)
                             if json_matcher.is_stopped():
@@ -3445,6 +3521,9 @@ class FastOvisOCREngine:
 
         zoom_meta: dict[str, Any] | None = None
         if do_zoom and vision_res is not None and vision_res.lines:
+            all_stripped_furniture = list(stripped_furniture)
+            if cont_meta and cont_meta.get("stripped_furniture"):
+                all_stripped_furniture.extend(str(x) for x in cont_meta["stripped_furniture"])
             rendered, raw_text, z_res, zoom_meta = self._run_zoom_recovery(
                 oriented_img,
                 vision_res,
@@ -3462,6 +3541,8 @@ class FastOvisOCREngine:
                 temperature=temperature,
                 mode=zoom_mode,
                 conf_summary=conf_summary,
+                stripped_furniture=all_stripped_furniture,
+                do_strip_hf=do_strip_hf,
             )
             if z_res is not None:
                 prep_ms += float(z_res.timings.preprocess_ms)
@@ -3885,6 +3966,8 @@ class FastOvisOCREngine:
         temperature: float,
         mode: ZoomRecoverMode = "append",
         conf_summary: LogprobConfidence | Mapping[str, Any] | None = None,
+        stripped_furniture: Sequence[str] | None = None,
+        do_strip_hf: bool = False,
     ) -> tuple[str, str, OCRResult | None, dict[str, Any] | None]:
         """Run targeted 2x zoom crop pass(es) when ANE Vision detects multi-digit numbers absent from VLM text."""
         zoom_mode = normalize_zoom_recover_mode(mode)
@@ -3895,13 +3978,33 @@ class FastOvisOCREngine:
             should_zoom, conf_gate_meta = should_trigger_confidence_zoom(conf_summary)
             if not should_zoom:
                 return rendered, raw_text, None, None
+        line_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
+        active_lines = vision_res.lines
         vision_text = vision_res.text or vision_res.raw_text
-        missing_nums = find_filtered_missing_numbers(vision_text, rendered)
+        if do_strip_hf and active_lines:
+            kept_lines = []
+            for ln in active_lines:
+                rb = (ln.box.x0, ln.box.y0, ln.box.x1, ln.box.y1)
+                if line_rot != 0:
+                    rb = rotate_box_normalized(rb, line_rot)
+                if rb[3] <= 0.08 or rb[1] >= 0.92:
+                    continue
+                kept_lines.append(ln)
+            if not kept_lines:
+                return rendered, raw_text, None, None
+            if len(kept_lines) < len(active_lines):
+                active_lines = tuple(kept_lines)
+                vision_text = "\n".join(ln.text for ln in active_lines)
+        candidate_for_diff = rendered
+        if stripped_furniture:
+            furn_text = "\n".join(str(x) for x in stripped_furniture if x)
+            if furn_text:
+                candidate_for_diff = f"{rendered}\n{furn_text}"
+        missing_nums = find_filtered_missing_numbers(vision_text, candidate_for_diff)
         if not missing_nums:
             return rendered, raw_text, None, None
-        line_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
         crop_boxes = compute_missing_numeric_crop_boxes_px(
-            vision_res.lines,
+            active_lines,
             missing_nums,
             oriented_img.size,
             rotation_cw=line_rot,
@@ -3909,6 +4012,23 @@ class FastOvisOCREngine:
         )
         if not crop_boxes:
             return rendered, raw_text, None, None
+        if zoom_mode != "metadata" and is_pure_table_page(rendered):
+            skip_meta: dict[str, Any] = {
+                "triggered": False,
+                "mode": zoom_mode,
+                "appended": False,
+                "missing_numbers": missing_nums,
+                "recovered_numbers": [],
+                "recovered_text": "",
+                "crops": [],
+                "crop_boxes_px": [list(b) for b in crop_boxes],
+                "zoom_ms": 0.0,
+                "skip_reason": "pre_decode_pure_table_skip",
+                "skipped_append_reason": "pre_decode_pure_table_skip",
+            }
+            if conf_gate_meta is not None:
+                skip_meta["confidence_gate"] = conf_gate_meta
+            return rendered, raw_text, None, skip_meta
 
         z_spec: SpeculativeMode = "off" if speculative == "off" else "self"
         cur_raw = raw_text
@@ -4342,6 +4462,10 @@ class FastOvisOCREngine:
             and all(sc is None for sc in schema_seq)
             and not eff_loop_breaker
         )
+        can_auto_conf = bool(
+            can_gpu_conf
+            or (float(temperature) <= 0.0 and any(sc is not None for sc in schema_seq))
+        )
         rolling_eligible = bool(can_gpu_conf and not eff_drop_white)
         use_batch_pld = bool(rolling_eligible and spec_req != "off")
 
@@ -4417,24 +4541,6 @@ class FastOvisOCREngine:
                 )
                 if apx < 16_777_216:
                     adap_cap = apx
-                    if im.width * im.height > apx:
-                        eff_item_min_px = _item_min_px(i)
-                        eff_adapt_min_px = _resolve_ovis_min_pixels(
-                            im.size,
-                            min_pixels=eff_item_min_px,
-                            max_pixels=_item_max_px(i),
-                            output_format=fmt,
-                            schema=schema_seq[i],
-                        )
-                        rh, rw = smart_resize_qwen(
-                            im.height,
-                            im.width,
-                            factor=32,
-                            min_pixels=eff_adapt_min_px,
-                            max_pixels=apx,
-                        )
-                        if (rw, rh) != im.size:
-                            im = im.resize((rw, rh), Image.Resampling.BICUBIC)
             proc_imgs.append(im)
             rot_cws.append(rot_cw)
             crop_boxes.append(crop_box)
@@ -4532,6 +4638,7 @@ class FastOvisOCREngine:
                     up_min = compute_adaptive_min_pixels(
                         pre_seq[i].analysis,
                         oriented_imgs[i].size,
+                        cropped_size=proc_imgs[i].size,
                         max_pixels=item_cap,
                     )
                     if up_min is not None:
@@ -4539,6 +4646,25 @@ class FastOvisOCREngine:
                 auto_mins.append(base_min_i)
             if any(m != eff_min_pixels for m in auto_mins):
                 eff_min_px_per_item = auto_mins
+
+        eff_max_px_per_item: list[int | None] | None = (
+            list(max_px_per_item) if max_px_per_item is not None else None
+        )
+        if eff_max_px_per_item is None and any(cap is not None for cap in adaptive_caps):
+            eff_max_px_per_item = [
+                int(cap) if cap is not None else int(eff_max_pixels)
+                for cap in adaptive_caps
+            ]
+        if eff_max_px_per_item is not None:
+            for i in range(n_items):
+                min_i = (
+                    int(eff_min_px_per_item[i])
+                    if (eff_min_px_per_item is not None and eff_min_px_per_item[i] is not None)
+                    else int(eff_min_pixels)
+                )
+                max_i = eff_max_px_per_item[i]
+                if max_i is not None and int(max_i) < min_i:
+                    eff_max_px_per_item[i] = min_i
 
         eff_rolling_max = 8
         if (
@@ -4562,8 +4688,8 @@ class FastOvisOCREngine:
                             else eff_min_pixels
                         ),
                         max_pixels=(
-                            max_px_per_item[i]
-                            if max_px_per_item is not None and max_px_per_item[i] is not None
+                            eff_max_px_per_item[i]
+                            if eff_max_px_per_item is not None and eff_max_px_per_item[i] is not None
                             else eff_max_pixels
                         ),
                     )
@@ -4661,7 +4787,7 @@ class FastOvisOCREngine:
             max_tokens=tok_cap,
             temperature=temperature,
             repeat_penalty=eff_loop_breaker,
-            collect_telemetry=(eff_conf_mode == "on" or (eff_conf_mode == "auto" and can_gpu_conf)),
+            collect_telemetry=(eff_conf_mode == "on" or (eff_conf_mode == "auto" and can_auto_conf)),
             batch_size=eff_bs,
             kv_step=512,
             kv_i8_resolver=_ovis_kv_i8,
@@ -4672,7 +4798,7 @@ class FastOvisOCREngine:
             max_pixels=eff_max_pixels,
             drop_white_patches=eff_drop_white,
             min_pixels_per_item=eff_min_px_per_item,
-            max_pixels_per_item=max_px_per_item,
+            max_pixels_per_item=eff_max_px_per_item,
             gdn_state_mode=use_gdn_mode,
             stop_ids=self.tokenizer.stop_token_ids,
             pad_token_id=self.tokenizer.eos_token_id,
@@ -4885,7 +5011,11 @@ class FastOvisOCREngine:
                 summarize_logprob_confidence(
                     [float(step["logprob"]) for step in mm_tel],
                     probs=[float(step["prob"]) for step in mm_tel] if all("prob" in step for step in mm_tel) else None,
-                    margins=[float(step["margin"]) for step in mm_tel] if all("margin" in step for step in mm_tel) else None,
+                    margins=(
+                        [float(step.get("margin", 0.0)) for step in mm_tel]
+                        if any("margin" in step for step in mm_tel)
+                        else None
+                    ),
                     entropies=[float(step["entropy"]) for step in mm_tel] if all("entropy" in step for step in mm_tel) else None,
                 )
                 if mm_tel
@@ -4894,6 +5024,9 @@ class FastOvisOCREngine:
 
             zoom_meta: dict[str, Any] | None = None
             if do_zoom_req and (schema_seq[i] is None) and vision_res is not None and vision_res.lines:
+                all_stripped_furniture_i = list(stripped_furniture_i)
+                if cont_meta and cont_meta.get("stripped_furniture"):
+                    all_stripped_furniture_i.extend(str(x) for x in cont_meta["stripped_furniture"])
                 rendered, raw_text, z_res, zoom_meta = self._run_zoom_recovery(
                     oriented_imgs[i],
                     vision_res,
@@ -4911,6 +5044,8 @@ class FastOvisOCREngine:
                     temperature=temperature,
                     mode=zoom_mode_req,
                     conf_summary=conf_summary_i,
+                    stripped_furniture=all_stripped_furniture_i,
+                    do_strip_hf=do_strip_hf,
                 )
                 if z_res is not None:
                     prep_ms += float(z_res.timings.preprocess_ms)

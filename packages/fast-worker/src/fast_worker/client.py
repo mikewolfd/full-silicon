@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import fcntl
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -796,20 +797,94 @@ class HttpCoordinatorClient:
         )
         return LogChunk.from_dict(data)
 
+    _upload_bundle_dedups: bool = True
+
+    def _head_bundle(self, bundle_id: str) -> int | None:
+        """Probe ``HEAD /v1/bundles/{bundle_id}`` for content-addressed upload dedup.
+
+        Returns the stored byte length (or ``-1`` if Content-Length is omitted) on HTTP 200,
+        or ``None`` on HTTP 404 (not found), 405 (legacy coordinator), or 501.
+        """
+        url = f"{self._base_url}{bundle_path(bundle_id)}"
+        req_headers: dict[str, str] = {
+            HEADER_AUTHORIZATION: f"Bearer {self._token}",
+            "User-Agent": _USER_AGENT,
+        }
+        req = urllib.request.Request(url=url, data=None, headers=req_headers, method="HEAD")
+        try:
+            with self._opener.open(req, timeout=self._timeout_sec) as resp:
+                if int(resp.status) != 200:
+                    return None
+                raw_cl = resp.headers.get("Content-Length")
+                if raw_cl is not None:
+                    try:
+                        val = int(str(raw_cl).strip(), 10)
+                        if val >= 0:
+                            return val
+                    except ValueError:
+                        pass
+                return -1
+        except urllib.error.HTTPError as exc:
+            status_code = int(exc.code)
+            raw_err = b""
+            try:
+                raw_err = exc.read()
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            if status_code in (404, 405, 501):
+                return None
+            payload: dict[str, Any] | None = None
+            if raw_err:
+                try:
+                    parsed = json.loads(raw_err.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                except (UnicodeDecodeError, ValueError):
+                    payload = None
+            raise error_from_http(
+                status_code,
+                payload,
+                fallback_message=str(exc.reason or f"HTTP {status_code}"),
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise CoordinatorUnreachableError(
+                f"Cannot reach coordinator at {self._base_url}: {exc}"
+            ) from exc
+
+    def bundle_exists(self, bundle_id: str) -> bool:
+        """HEAD /v1/bundles/{bundle_id}; returns False cleanly on 404/405/501."""
+        return self._head_bundle(bundle_id) is not None
+
     def upload_bundle(
         self,
         data: bytes,
         *,
         sha256: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/bundles (bounded <= 20 MiB tar.gz)."""
+        """POST /v1/bundles with content-addressed HEAD pre-check dedup (<= 20 MiB tar.gz)."""
+        raw = bytes(data)
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if sha256 is None or sha256.strip().lower() == actual_sha:
+            head_size = self._head_bundle(actual_sha)
+            if head_size is not None and (head_size < 0 or head_size == len(raw)):
+                return {
+                    "bundle_id": actual_sha,
+                    "sha256": actual_sha,
+                    "size_bytes": len(raw),
+                    "deduplicated": True,
+                }
         headers: dict[str, str] = {"Content-Type": CONTENT_TYPE_OCTET_STREAM}
         if sha256 is not None:
             headers[_HEADER_SHA256] = sha256
         return self._request_json(
             "POST",
             ROUTE_BUNDLES,
-            raw_body=bytes(data),
+            raw_body=raw,
             headers=headers,
         )
 

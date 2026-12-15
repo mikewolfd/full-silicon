@@ -17,12 +17,13 @@ and helpers load lazily on first access via PEP 562 module `__getattr__`.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal
 
 import numpy as np
 
@@ -411,6 +412,7 @@ _RESIDUAL_CLAMP_OPS: dict[str, Any] | None = None
 _RMS_NORM_OPS: dict[str, Any] | None = None
 _CPU_RMS_NORM_D1_OP: Any | None = None
 DEFAULT_CPU_CLAMP_CHUNK_ROWS: int = 4096
+DEFAULT_LOW_RANK_COMPENSATED_MIN_ROWS: int = 256
 
 
 def _build_residual_norm_clamp_msl_sources() -> tuple[str, str]:
@@ -717,10 +719,19 @@ def apply_residual_norm_clamp(
         if rows > DEFAULT_CPU_CLAMP_CHUNK_ROWS:
             d_2d = delta.reshape(rows, d_dim)
             y_2d = y_base.reshape(rows, d_dim)
-            chunks = [
-                _clamp_block(d_2d[i : i + DEFAULT_CPU_CLAMP_CHUNK_ROWS], y_2d[i : i + DEFAULT_CPU_CLAMP_CHUNK_ROWS])
-                for i in range(0, rows, DEFAULT_CPU_CLAMP_CHUNK_ROWS)
-            ]
+            chunks: list[Any] = []
+            can_eval = True
+            for i in range(0, rows, DEFAULT_CPU_CLAMP_CHUNK_ROWS):
+                blk = _clamp_block(
+                    d_2d[i : i + DEFAULT_CPU_CLAMP_CHUNK_ROWS],
+                    y_2d[i : i + DEFAULT_CPU_CLAMP_CHUNK_ROWS],
+                )
+                if can_eval:
+                    try:
+                        mx.eval(blk)
+                    except ValueError:
+                        can_eval = False
+                chunks.append(blk)
             return mx.concatenate(chunks, axis=0).reshape(delta.shape)
 
     return _clamp_block(delta, y_base)
@@ -1055,6 +1066,124 @@ def project_lora_grad_nullspace_mx(
     return proj.astype(orig_dt)
 
 
+def _project_chunked_basis(
+    x: Any,
+    p_sg: Any,
+    *,
+    chunk_rows: int = DEFAULT_CPU_CLAMP_CHUNK_ROWS,
+) -> Any:
+    """Compute exact FP32 `x @ P_fixed` via bounded row chunks (`fs-n30l`) without full `[B, T, D]` FP32 materialization.
+
+    When `n_rows > chunk_rows` on low-precision inputs (e.g., BF16 at `B=8..32, T=4K`), evaluates
+    each chunk's tiny `[chunk_rows, r]` subspace projection so Metal frees and reuses the single
+    `[chunk_rows, D]` FP32 slice immediately instead of retaining all chunks in one command buffer.
+    Falls back cleanly to lazy concatenation inside `mx.compile` / `vmap` transforms.
+    """
+    import mlx.core as mx  # noqa: PLC0415
+
+    if x.dtype == mx.float32:
+        return mx.matmul(x, p_sg)
+    lead = x.shape[:-1]
+    d_in = int(x.shape[-1])
+    rank = int(p_sg.shape[-1])
+    n_rows = int(x.size) // d_in if d_in > 0 else 0
+    if n_rows == 0:
+        return mx.zeros((*lead, rank), dtype=mx.float32)  # guard: allow-fp32 (empty subspace projection)
+    if n_rows <= chunk_rows:
+        return mx.matmul(x.astype(mx.float32), p_sg)  # guard: allow-fp32 (bounded <=chunk_rows Table S24 isometry)
+    x_2d = x.reshape(n_rows, d_in)
+    z_chunks: list[Any] = []
+    can_eval = True
+    for i in range(0, n_rows, chunk_rows):
+        x_blk = x_2d[i : i + chunk_rows].astype(mx.float32)  # guard: allow-fp32 (bounded chunk Table S24 isometry)
+        z_blk = mx.matmul(x_blk, p_sg)
+        if can_eval:
+            try:
+                mx.eval(z_blk)
+            except ValueError:
+                can_eval = False
+        z_chunks.append(z_blk)
+    return mx.concatenate(z_chunks, axis=0).reshape(*lead, rank)
+
+
+def _project_chunked_low_rank(
+    x: Any,
+    p_sg: Any,
+    b_weight: Any,
+    *,
+    out_dtype: Any,
+    chunk_rows: int = DEFAULT_CPU_CLAMP_CHUNK_ROWS,
+) -> Any:
+    """Compute `(x @ P_fixed) @ B^T` emitting `delta_raw` directly in `out_dtype` (`fs-n30l`).
+
+    Preserves exact FP32 Table S24 `x @ P_fixed` projection via `_project_chunked_basis` and avoids
+    full `[B, T, D]` FP32 `delta_raw` materialization on native BF16 inputs via a single compensated
+    `3r` BF16 GEMM (`[z_hi, z_lo, z_hi] @ [B_hi, B_hi, B_lo]^T`, FP32 register accumulation rounded
+    once to BF16 -> `rel_l2 <= 1e-3`, exact FP32 VJP w.r.t. both `B` and `x`, and `>=3x` peak
+    transient Metal memory reduction at `B=16..32, T=4K`). Uses direct FP32 matmul + cast on tiny
+    decode batches (`<= DEFAULT_LOW_RANK_COMPENSATED_MIN_ROWS`) for zero `B=1` decode overhead.
+    """
+    import mlx.core as mx  # noqa: PLC0415
+
+    z = _project_chunked_basis(x, p_sg, chunk_rows=chunk_rows)
+    if out_dtype == mx.float32:
+        return mx.matmul(z, b_weight.T)
+    d_in = int(x.shape[-1])
+    n_rows = int(x.size) // d_in if d_in > 0 else 0
+    if n_rows <= DEFAULT_LOW_RANK_COMPENSATED_MIN_ROWS:
+        return mx.matmul(z, b_weight.T).astype(out_dtype)
+    zero_f32 = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32 (scalar residual guard)
+    z_hi = z.astype(out_dtype)
+    z_rem = mx.stop_gradient(z - z_hi.astype(mx.float32))  # guard: allow-fp32 (tiny [..., r] low-rank residual)
+    z_lo = mx.where(mx.isfinite(z_rem), z_rem, zero_f32).astype(out_dtype)
+    b_hi = b_weight.astype(out_dtype)
+    b_rem = mx.stop_gradient(b_weight - b_hi.astype(mx.float32))  # guard: allow-fp32 (tiny [D, r] weight residual)
+    b_lo = mx.where(mx.isfinite(b_rem), b_rem, zero_f32).astype(out_dtype)
+    z_aug = mx.concatenate([z_hi, z_lo, z_hi], axis=-1)
+    b_aug = mx.concatenate([b_hi, b_hi, b_lo], axis=-1)
+    return mx.matmul(z_aug, b_aug.T)
+
+
+def _project_chunked_dense(
+    x: Any,
+    delta_w_sg: Any,
+    *,
+    out_dtype: Any,
+    chunk_rows: int = DEFAULT_CPU_CLAMP_CHUNK_ROWS,
+) -> Any:
+    """Compute `x @ delta_w^T` via bounded FP32 row chunks emitting `out_dtype` (`fs-n30l`)."""
+    import mlx.core as mx  # noqa: PLC0415
+
+    if out_dtype == mx.float32 and x.dtype == mx.float32:
+        return mx.matmul(x, delta_w_sg.T)
+    lead = x.shape[:-1]
+    d_in = int(x.shape[-1])
+    d_out = int(delta_w_sg.shape[0])
+    n_rows = int(x.size) // d_in if d_in > 0 else 0
+    if n_rows == 0:
+        return mx.zeros((*lead, d_out), dtype=out_dtype)
+    if n_rows <= chunk_rows:
+        x_f32 = x if x.dtype == mx.float32 else x.astype(mx.float32)  # guard: allow-fp32 (bounded <=chunk_rows)
+        out_f32 = mx.matmul(x_f32, delta_w_sg.T)
+        return out_f32 if out_dtype == mx.float32 else out_f32.astype(out_dtype)
+    x_2d = x.reshape(n_rows, d_in)
+    d_chunks: list[Any] = []
+    can_eval = True
+    for i in range(0, n_rows, chunk_rows):
+        x_blk = x_2d[i : i + chunk_rows]
+        x_f32 = x_blk if x_blk.dtype == mx.float32 else x_blk.astype(mx.float32)  # guard: allow-fp32 (bounded chunk)
+        d_blk = mx.matmul(x_f32, delta_w_sg.T)
+        if out_dtype != mx.float32:
+            d_blk = d_blk.astype(out_dtype)
+        if can_eval:
+            try:
+                mx.eval(d_blk)
+            except ValueError:
+                can_eval = False
+        d_chunks.append(d_blk)
+    return mx.concatenate(d_chunks, axis=0).reshape(*lead, d_out)
+
+
 _MLX_CLASSES: dict[str, Any] | None = None
 
 
@@ -1102,9 +1231,14 @@ def _build_mlx_adapter_classes() -> dict[str, Any]:
             return self._frozen_basis[0]
 
         def __call__(self, u: Any, y_base: Any) -> tuple[Any, dict[str, Any]]:
-            u_f32 = u.astype(mx.float32)  # guard: allow-fp32
-            z = mx.matmul(u_f32, mx.stop_gradient(self.P_fixed))
-            delta = mx.matmul(z, self.B.T)
+            native_dts = (mx.bfloat16, mx.float32)
+            out_dtype = y_base.dtype if y_base.dtype in native_dts else mx.float32
+            delta = _project_chunked_low_rank(
+                u,
+                mx.stop_gradient(self.P_fixed),
+                self.B,
+                out_dtype=out_dtype,
+            )
             if self.norm_clamp_ratio is not None:
                 delta = apply_residual_norm_clamp(delta, y_base, max_ratio=self.norm_clamp_ratio)
             return delta, {}
@@ -1286,27 +1420,7 @@ def _build_mlx_adapter_classes() -> dict[str, Any]:
             w_d = mx.logaddexp(mx.array(0.0, dtype=mx.float32), self.w_d_raw)  # guard: allow-fp32
             gamma = mx.sigmoid(w_d * d_kl + self.b_d)
 
-            p_sg = mx.stop_gradient(self.P_fixed)
-            if u_dt == mx.float32:
-                z = mx.matmul(u_in, p_sg)
-            else:
-                lead_u = u_in.shape[:-1]
-                d_in = int(u_in.shape[-1])
-                n_rows = int(u_in.size) // d_in if d_in > 0 else 0
-                if n_rows == 0:
-                    z = mx.zeros((*lead_u, self.rank), dtype=mx.float32)  # guard: allow-fp32
-                else:
-                    u_2d = u_in.reshape(n_rows, d_in)
-                    chunk_rows = DEFAULT_CPU_CLAMP_CHUNK_ROWS
-                    if n_rows <= chunk_rows:
-                        z_2d = mx.matmul(u_2d.astype(mx.float32), p_sg)  # guard: allow-fp32 (exact FP32 P_fixed isometry)
-                    else:
-                        z_chunks = [
-                            mx.matmul(u_2d[i : i + chunk_rows].astype(mx.float32), p_sg)  # guard: allow-fp32 (bounded chunk FP32 P_fixed)
-                            for i in range(0, n_rows, chunk_rows)
-                        ]
-                        z_2d = mx.concatenate(z_chunks, axis=0)
-                    z = z_2d.reshape(*lead_u, self.rank)
+            z = _project_chunked_basis(u_in, mx.stop_gradient(self.P_fixed))
             lead_shape = z.shape[:-1]
             z_grp = z.reshape(*lead_shape, self.num_groups, self.group_dim)
             z_routed = (z_grp * (q[..., :, None] * float(self.num_groups))).reshape(*lead_shape, self.rank)
@@ -1410,16 +1524,25 @@ def _build_mlx_adapter_classes() -> dict[str, Any]:
 
         def __call__(self, x: Any, *args: Any, **kwargs: Any) -> Any:
             y_base = self._base_box[0](x, *args, **kwargs)
-            x_f32 = x.astype(mx.float32)  # guard: allow-fp32
+            native_dts = (mx.bfloat16, mx.float32)
+            out_dtype = y_base.dtype if y_base.dtype in native_dts else mx.float32
             if self._factors:
                 p_mx, b_mx = self._factors
-                z = mx.matmul(x_f32, mx.stop_gradient(p_mx))
-                delta = mx.matmul(z, mx.stop_gradient(b_mx).T)
+                delta = _project_chunked_low_rank(
+                    x,
+                    mx.stop_gradient(p_mx),
+                    mx.stop_gradient(b_mx),
+                    out_dtype=out_dtype,
+                )
             else:
-                delta = mx.matmul(x_f32, mx.stop_gradient(self._delta_box[0]).T)
+                delta = _project_chunked_dense(
+                    x,
+                    mx.stop_gradient(self._delta_box[0]),
+                    out_dtype=out_dtype,
+                )
             if self.norm_clamp_ratio is not None:
                 delta = apply_residual_norm_clamp(delta, y_base, max_ratio=self.norm_clamp_ratio)
-            return y_base + delta.astype(y_base.dtype)
+            return y_base + (delta if delta.dtype == y_base.dtype else delta.astype(y_base.dtype))
 
     _MLX_CLASSES = {
         "StationaryProudClampedAdapter": StationaryProudClampedAdapter,
@@ -1446,16 +1569,77 @@ def __getattr__(name: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
+class _LazyProudDeltaMapping(Mapping[str, np.ndarray]):
+    """Read-only lazy mapping computing dense FP32 `B @ P^T` deltas strictly on demand (`fs-46ai`).
+
+    Preserves full `Mapping[str, np.ndarray]` backward compatibility for callers indexing
+    `payload.deltas[key]` while avoiding `77x-125x` eager dead FP32 RAM bloat at load time.
+    """
+
+    __slots__ = ("_dense", "_p_fixed", "_b_weights", "_keys")
+
+    def __init__(
+        self,
+        dense_deltas: Mapping[str, np.ndarray],
+        p_fixed: Mapping[str, np.ndarray],
+        b_weights: Mapping[str, np.ndarray],
+    ) -> None:
+        self._dense: dict[str, np.ndarray] = dict(dense_deltas)
+        self._p_fixed: Mapping[str, np.ndarray] = p_fixed
+        self._b_weights: Mapping[str, np.ndarray] = b_weights
+        factored_keys = tuple(k for k in self._p_fixed.keys() if k in self._b_weights)
+        self._keys: tuple[str, ...] = tuple(dict.fromkeys((*self._dense.keys(), *factored_keys)))
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        if key in self._p_fixed and key in self._b_weights:
+            return np.ascontiguousarray(self._b_weights[key] @ self._p_fixed[key].T, dtype=np.float32)
+        if key in self._dense:
+            return self._dense[key]
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and (
+            (key in self._p_fixed and key in self._b_weights) or key in self._dense
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"_LazyProudDeltaMapping(len={len(self._keys)}, "
+            f"factored={len(self._p_fixed)}, dense={len(self._dense)})"
+        )
+
+
 @dataclass(frozen=True)
 class ProudAdapterPayload:
     """Pure-NumPy deserialized `proud_basis.npz` adapter bundle (zero MLX import required)."""
 
     adapter_id: str
-    deltas: dict[str, np.ndarray]  # target key -> dense [d_out, d_in] float32 delta (or B @ P_fixed^T)
+    deltas: Mapping[str, np.ndarray]  # target key -> dense [d_out, d_in] float32 delta (lazy B @ P_fixed^T by default)
     p_fixed: dict[str, np.ndarray] = field(default_factory=dict)
     b_weights: dict[str, np.ndarray] = field(default_factory=dict)
     norm_clamp_ratio: float | None = DEFAULT_RESIDUAL_CLAMP_RATIO
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def target_keys(self) -> tuple[str, ...]:
+        """Ordered adapter target keys without materializing lazy dense `B @ P^T` matrices."""
+        return tuple(dict.fromkeys((*self.deltas.keys(), *self.p_fixed.keys())))
+
+    def materialize_delta(self, key: str) -> np.ndarray:
+        """Return dense `[d_out, d_in]` FP32 delta for `key`, computing `B @ P^T` on demand if lazy."""
+        if isinstance(self.deltas, dict) and key in self.deltas:
+            return self.deltas[key]
+        if key in self.p_fixed and key in self.b_weights:
+            return np.ascontiguousarray(self.b_weights[key] @ self.p_fixed[key].T, dtype=np.float32)
+        if key in self.deltas:
+            return self.deltas[key]
+        raise KeyError(key)
 
 
 def save_proud_adapter_npz(
@@ -1495,8 +1679,18 @@ def save_proud_adapter_npz(
     return dest
 
 
-def load_proud_adapter_npz(path: str | Path) -> ProudAdapterPayload:
-    """Load a `proud_basis.npz` file on pure CPU and materialize exact FP32 linear deltas `B @ P^T`."""
+def load_proud_adapter_npz(
+    path: str | Path,
+    *,
+    materialize_deltas: bool = False,
+) -> ProudAdapterPayload:
+    """Load a `proud_basis.npz` file on pure CPU without eager dense `B @ P^T` bloat (`fs-46ai`).
+
+    By default (`materialize_deltas=False`), keeps low-rank `(P_fixed, B)` factors only and exposes
+    `payload.deltas` as a backward-compatible read-only lazy mapping that computes `B @ P^T` on
+    demand. Pass `materialize_deltas=True` to eagerly populate a plain `dict[str, np.ndarray]` of
+    dense FP32 deltas.
+    """
     src = Path(path).expanduser()
     if not src.is_file():
         raise FileNotFoundError(f"PROUD basis file not found: {src}")
@@ -1506,14 +1700,14 @@ def load_proud_adapter_npz(path: str | Path) -> ProudAdapterPayload:
             meta = json.loads(str(raw["__meta_json__"].item()))
         p_map: dict[str, np.ndarray] = {}
         b_map: dict[str, np.ndarray] = {}
-        deltas: dict[str, np.ndarray] = {}
+        dense_deltas: dict[str, np.ndarray] = {}
         for k in raw.files:
             if k.startswith("P__"):
                 p_map[k[3:]] = np.ascontiguousarray(raw[k], dtype=np.float32)
             elif k.startswith("B__"):
                 b_map[k[3:]] = np.ascontiguousarray(raw[k], dtype=np.float32)
             elif k.startswith("delta__"):
-                deltas[k[7:]] = np.ascontiguousarray(raw[k], dtype=np.float32)
+                dense_deltas[k[7:]] = np.ascontiguousarray(raw[k], dtype=np.float32)
         if not p_map and "P_fixed" in raw and "B" in raw:
             p_map["default"] = np.ascontiguousarray(raw["P_fixed"], dtype=np.float32)
             b_map["default"] = np.ascontiguousarray(raw["B"], dtype=np.float32)
@@ -1523,9 +1717,21 @@ def load_proud_adapter_npz(path: str | Path) -> ProudAdapterPayload:
             b_arr = b_map[tgt]
             if p_arr.ndim != 2 or b_arr.ndim != 2 or p_arr.shape[1] != b_arr.shape[1]:
                 raise ValueError(f"Mismatched PROUD rank for {tgt!r}: P={p_arr.shape}, B={b_arr.shape}")
-            deltas[tgt] = np.ascontiguousarray(b_arr @ p_arr.T, dtype=np.float32)
-        if not deltas:
+        for tgt in b_map:
+            if tgt not in p_map:
+                raise ValueError(f"Missing P__{tgt} matching B__{tgt} in {src}")
+        if not p_map and not dense_deltas:
             raise ValueError(f"No PROUD adapter tensors found in {src}")
+        deltas: Mapping[str, np.ndarray]
+        if materialize_deltas:
+            eager_deltas = dict(dense_deltas)
+            for tgt, p_arr in p_map.items():
+                eager_deltas[tgt] = np.ascontiguousarray(b_map[tgt] @ p_arr.T, dtype=np.float32)
+            deltas = eager_deltas
+        else:
+            for tgt in p_map:
+                dense_deltas.pop(tgt, None)
+            deltas = _LazyProudDeltaMapping(dense_deltas, p_map, b_map)
         return ProudAdapterPayload(
             adapter_id=str(meta.get("adapter_id", src.stem)),
             deltas=deltas,
@@ -1606,7 +1812,9 @@ class ProudAdapterRuntime:
     def adapter_id(self) -> str:
         return self.payload.adapter_id
 
-    def _get_mlx_factors(self, key: str, delta_np: np.ndarray) -> tuple[Any | None, Any | None, Any | None]:
+    def _get_mlx_factors(
+        self, key: str, delta_np: np.ndarray | None = None
+    ) -> tuple[Any | None, Any | None, Any | None]:
         cached = self._mlx_cache.get(key)
         if cached is not None:
             return cached
@@ -1619,7 +1827,8 @@ class ProudAdapterRuntime:
             b_mx = mx.array(np.ascontiguousarray(b_np, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
             entry: tuple[Any | None, Any | None, Any | None] = (p_mx, b_mx, None)
         else:
-            d_mx = mx.array(np.ascontiguousarray(delta_np, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+            raw_delta = delta_np if delta_np is not None else self.payload.materialize_delta(key)
+            d_mx = mx.array(np.ascontiguousarray(raw_delta, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
             entry = (None, None, d_mx)
         self._mlx_cache[key] = entry
         return entry
@@ -1630,7 +1839,7 @@ class ProudAdapterRuntime:
             return len(self._saved)
         saved: list[tuple[Any, str | int, Any, bool]] = []
         bypass_cls: Any | None = None
-        for key, delta_np in self.payload.deltas.items():
+        for key in self.payload.target_keys:
             loc = _resolve_model_target(self._model, key)
             if loc is None:
                 continue
@@ -1638,6 +1847,7 @@ class ProudAdapterRuntime:
             is_mapping_slot = isinstance(parent, dict) and slot in parent
             mod = parent[slot] if is_mapping_slot else getattr(parent, str(slot))
             if isinstance(mod, np.ndarray):
+                delta_np = self.payload.materialize_delta(key)
                 orig = mod.copy()
                 updated = (mod.astype(np.float32) + delta_np).astype(mod.dtype)
                 if is_mapping_slot:
@@ -1646,13 +1856,14 @@ class ProudAdapterRuntime:
                     setattr(parent, str(slot), updated)
                 saved.append((parent, slot, orig, is_mapping_slot))
             elif (not callable(mod)) and hasattr(mod, "weight") and isinstance(mod.weight, np.ndarray):
+                delta_np = self.payload.materialize_delta(key)
                 w_orig = mod.weight
                 mod.weight = (w_orig.astype(np.float32) + delta_np).astype(w_orig.dtype)
                 saved.append((mod, "weight", w_orig.copy(), False))
             elif callable(mod):
                 if bypass_cls is None:
                     bypass_cls = _build_mlx_adapter_classes()["ProudClampedBypassModule"]
-                p_mx, b_mx, d_mx = self._get_mlx_factors(key, delta_np)
+                p_mx, b_mx, d_mx = self._get_mlx_factors(key)
                 wrapper = bypass_cls(
                     mod,
                     p_fixed=p_mx,

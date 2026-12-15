@@ -25,6 +25,7 @@ from fast_shared.grammar import (
     GrammarHelperCache,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     gather_topk_stats_mlx,
     is_repeat_loop_abort,
     safe_argmax_1d,
@@ -32,6 +33,7 @@ from fast_shared.grammar import (
     take_ff_prefix,
     try_sample_topk_row,
     validate_json_against_schema,
+    validate_token_non_poisoning,
 )
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
 from fast_shared.runtime_lessons import (
@@ -2461,14 +2463,19 @@ class FastQwen4Engine:
                     if picked < 0:
                         reason = "invalid_logits"
                         break
-                    if matcher is not None and not matcher.validate_tokens([picked]):
+                    if matcher is not None and not validate_token_non_poisoning(
+                        matcher, picked, vocab_size=model_vocab_sz
+                    ):
                         reason = "no_valid_token"
                         break
                     if picked in ar_stop_ids:
                         reason = "stop"
                         break
-                    if matcher is not None:
-                        matcher.consume_token(picked)
+                    if matcher is not None and not consume_tokens_non_poisoning(
+                        matcher, [picked], allow_guard_fail_open=True, vocab_size=model_vocab_sz
+                    ):
+                        reason = "no_valid_token"
+                        break
                     output.append(picked)
                     if stats is not None and step is not None:
                         stats.append(step)
@@ -2493,7 +2500,9 @@ class FastQwen4Engine:
                                 and not has_cold_head
                             ):
                                 break
-                            if not matcher.validate_tokens([ftok]) or not matcher.consume_token(ftok):
+                            if not consume_tokens_non_poisoning(
+                                matcher, [ftok], allow_guard_fail_open=True, vocab_size=model_vocab_sz
+                            ):
                                 break
                             output.append(ftok)
                             step_feed.append(ftok)
@@ -2689,14 +2698,20 @@ class FastQwen4Engine:
                 if picked < 0:
                     reason = "invalid_logits"
                     break
-                if matcher is not None and not matcher.validate_tokens([picked]):
+                vsz_ans = int(getattr(self.tokenizer, "vocab_size", 0) or 0) or None
+                if matcher is not None and not validate_token_non_poisoning(
+                    matcher, picked, vocab_size=vsz_ans
+                ):
                     reason = "no_valid_token"
                     break
                 if picked in ans_stops:
                     reason = "stop"
                     break
-                if matcher is not None:
-                    matcher.consume_token(picked)
+                if matcher is not None and not consume_tokens_non_poisoning(
+                    matcher, [picked], allow_guard_fail_open=True, vocab_size=vsz_ans
+                ):
+                    reason = "no_valid_token"
+                    break
                 output.append(picked)
                 if stats is not None and step is not None:
                     stats.append(step)
@@ -3503,14 +3518,20 @@ class FastQwen4Engine:
                     if picked < 0:
                         reason = "invalid_logits"
                         break
-                    if matcher is not None and not matcher.validate_tokens([picked]):
+                    vsz_st = int(getattr(self.tokenizer, "vocab_size", 0) or 0) or None
+                    if matcher is not None and not validate_token_non_poisoning(
+                        matcher, picked, vocab_size=vsz_st
+                    ):
                         reason = "no_valid_token"
                         break
                     if picked in ans_stops:
                         reason = "stop"
                         break
-                    if matcher is not None:
-                        matcher.consume_token(picked)
+                    if matcher is not None and not consume_tokens_non_poisoning(
+                        matcher, [picked], allow_guard_fail_open=True, vocab_size=vsz_st
+                    ):
+                        reason = "no_valid_token"
+                        break
                     output.append(picked)
                     for ev in _stream_token_events(picked):
                         yield ev

@@ -36,6 +36,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import os
+import sys
 import time
 from typing import Any
 
@@ -50,13 +51,26 @@ from .l5_lattice import (
     nearest_l5,
 )
 
-try:
-    import mlx.core as mx
-    import mlx.nn as nn
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
 
-    _HAS_MLX = True
-    _NNModuleBase: Any = nn.Module
-except ImportError:
+
+if sys.modules.get("mlx.core") is not None or not _cpu_only_env():
+    try:
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        _HAS_MLX = True
+        _NNModuleBase: Any = nn.Module
+    except ImportError:
+        mx = None  # type: ignore[assignment]
+        nn = None  # type: ignore[assignment]
+        _HAS_MLX = False
+        _NNModuleBase = object
+else:
     mx = None  # type: ignore[assignment]
     nn = None  # type: ignore[assignment]
     _HAS_MLX = False
@@ -921,6 +935,8 @@ def quantize_l5_d8_g128_np(
         )
     if fwht_block > 0 and k_dim % fwht_block != 0:
         raise ValueError(f"K={k_dim} must be divisible by fwht_block={fwht_block}")
+    if not bool(np.all(np.isfinite(w_f64))):
+        raise ValueError("w must contain only finite values (found NaN or Inf)")
 
     w_proc = _apply_fwht_np(w_f64, fwht_block)
     row_prefix = orig_shape[:-1]
@@ -1039,24 +1055,32 @@ def quantize_l5_d8_g128_np(
 
 
 def _require_mlx() -> None:
+    global mx, nn, _HAS_MLX
     if not _HAS_MLX:
-        raise ImportError("fast_shared.l5_d8 MLX/Metal runtime requires the 'mlx' package.")
+        try:
+            import mlx.core as _mx
+            import mlx.nn as _nn
+        except ImportError as exc:
+            raise ImportError(
+                "fast_shared.l5_d8 MLX/Metal runtime requires the 'mlx' package."
+            ) from exc
+        mx = _mx
+        nn = _nn
+        _HAS_MLX = True
 
 
-_METAL_AVAILABLE: bool = bool(mx.metal.is_available()) if _HAS_MLX else False
-
-
-def _cpu_only_env() -> bool:
-    val = os.environ.get("FAST_SILICON_CPU_ONLY")
-    if not val:
-        return False
-    return val.strip().lower() in ("1", "true", "yes", "on")
+_METAL_AVAILABLE: bool | None = None
 
 
 def _metal_active() -> bool:
     if _cpu_only_env():
         return False
-    return _METAL_AVAILABLE and (mx.default_device() == mx.gpu)
+    if not _HAS_MLX:
+        return False
+    global _METAL_AVAILABLE
+    if _METAL_AVAILABLE is None:
+        _METAL_AVAILABLE = bool(mx.metal.is_available())
+    return bool(_METAL_AVAILABLE) and (mx.default_device() == mx.gpu)
 
 
 def _fmt_u32_array(arr: np.ndarray, per_line: int = 8) -> str:

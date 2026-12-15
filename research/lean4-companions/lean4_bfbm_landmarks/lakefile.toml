@@ -1,0 +1,22 @@
+name = "bfbm_landmarks"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["FlatOrthGlobalProofs", "NestedLatticeRealProofs"]
+moreLeanArgs = ["-j1"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "FlatOrthGlobalSpec"
+
+[[lean_lib]]
+name = "FlatOrthGlobalProofs"
+
+[[lean_lib]]
+name = "NestedLatticeRealSpec"
+
+[[lean_lib]]
+name = "NestedLatticeRealProofs"

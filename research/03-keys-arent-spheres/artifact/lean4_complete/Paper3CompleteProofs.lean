@@ -1,7 +1,7 @@
 /-
   Paper3CompleteProofs.lean
   =========================
-  Pure-kernel Lean 4.36 machine-checked proofs for all 18 frozen theorems in
+  Pure-kernel Lean 4.36 machine-checked proofs for all 19 frozen theorems in
   `Paper3CompleteSpec.lean` (Paper #3: `research/03-keys-arent-spheres/main.tex`).
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.

@@ -1173,5 +1173,551 @@ def decode_fn(layers, max_tokens, x):
     assert elapsed < 2.0, f"quadratic regression: big_synthetic scan took {elapsed:.2f}s"
 
 
+def test_fs_xh68_metal_divergent_simd_shuffle_positive_and_negative_cpu() -> None:
+    """Verify `METAL_DIVERGENT_SIMD_SHUFFLE` catches divergent ternaries/branches while respecting repo guardrails."""
+    bad_src = """
+import mlx.core as mx
+
+def _build_bad(r: int):
+    # 1. True arm of ternary
+    s1 = f"uint wnext_{r} = (sub2 == 0u) ? simd_shuffle_xor(w0_{r}, 1u) : (meta_{r} & 0xFFFu);"
+    # 2. False arm of ternary
+    s2 = "uint wnext_b = (sub2 != 0u) ? (meta_b & 0xFFFu) : simd_shuffle_xor(w0_b, 1u);"
+    # 3. Nested C++ namespace call inside ternary arm
+    s3 = "float m = (sub2 == 0u) ? metal::max(v, simd_shuffle_xor(v, 1u)) : 0.0f;"
+    # 4. Inside lane-divergent `if` block
+    s4 = '''
+    if (lane < 16u) {
+        val += simd_shuffle_down(val, 16u);
+    }
+    '''
+    # 5. Inside `if (g_valid)` block
+    s5 = '''
+    if (g_valid) {
+        uint peer = simd_shuffle_xor(w0, 1u);
+    }
+    '''
+    # 6. Single-statement lane-divergent `if`
+    s6 = "if (sub2 == 0u) peer = simd_shuffle_xor(w0, 1u);"
+    # 7. `col_base` lane-divergent `if`
+    s7 = '''
+    if (col_base < K) {
+        uint peer = simd_shuffle_xor(w0, 1u);
+    }
+    '''
+    # 8. `else` branch following a lane-divergent `if`
+    s8 = '''
+    if (lane < 16u) {
+        acc += 1.0f;
+    } else {
+        uint peer = simd_shuffle_xor(w0, 1u);
+    }
+    '''
+    # 9. Lane-divergent `for` loop header
+    s9 = '''
+    for (uint g = lane_k; g < num_groups; g += K_LANES) {
+        uint peer = simd_shuffle_xor(w0, 1u);
+    }
+    '''
+    return s1, s2, s3, s4, s5, s6, s7, s8, s9
+"""
+    rep = check_mlx_source(bad_src, filename="bad_shuffle.py")
+    errs = [f for f in rep.errors if f.rule_id == "METAL_DIVERGENT_SIMD_SHUFFLE"]
+    assert len(errs) == 9, [f.format() for f in errs]
+
+    clean_src = """
+import mlx.core as mx
+
+def _build_clean(r: int):
+    # 1. Hoisted uniform shuffle before ternary
+    s1 = f"uint peer_{r} = simd_shuffle_xor(w0_{r}, 1u); uint wnext_{r} = (sub2 == 0u) ? peer_{r} : (meta_{r} & 0xFFFu);"
+    # 2. C++ scope `::` (`metal::max(..., simd_shuffle_xor(...))`)
+    s2 = "float m = metal::max(v, simd_shuffle_xor(v, 1u));"
+    # 3. Uniform shuffle with ternary INSIDE arguments (`_kv_decode_metal.py`, `l5_d8.py`, `_qsa_prefill.py`)
+    s3 = "float a01 = (odd_l ? v1 : v0) + simd_shuffle_xor(odd_l ? v0 : v1, 1);"
+    s4 = "uint sh0 = simd_shuffle_xor((sub == 0u) ? q.y : q.x, 1u);"
+    s5 = "float mb = simd_shuffle(_bl, ushort((my_col < 4) ? 0 : 1));"
+    # 4. Prior sibling call arg has ternary, shuffle is a separate uniform arg
+    s6 = "float r0 = metal::max(odd_l ? 1.0f : 2.0f, simd_shuffle_xor(v, 1u));"
+    # 5. Uniform simdgroup-level `if` / `else` and uniform `for` loop
+    s7 = '''
+    if (sid == 0) {
+        float ov = simd_shuffle_down(fv, offset);
+    } else {
+        float ov_else = simd_shuffle_xor(fv, 1u);
+    }
+    if ((tid >> 5) == 0u) {
+        float ov2 = simd_shuffle_xor(fv, 1u);
+    }
+    for (uint s = 0u; s < 4u; ++s) {
+        float ov3 = simd_shuffle_xor(fv, 1u);
+    }
+    '''
+    # 6. Explicit allow comment
+    s8 = "uint w_ok = (sub2 == 0u) ? simd_shuffle_xor(w0, 1u) : 0u;"  # guard: allow-simd-shuffle
+    return s1, s2, s3, s4, s5, s6, s7, s8
+"""
+    rep_ok = check_mlx_source(clean_src, filename="clean_shuffle.py")
+    assert not any(f.rule_id == "METAL_DIVERGENT_SIMD_SHUFFLE" for f in rep_ok.findings), [
+        f.format() for f in rep_ok.findings
+    ]
+
+
+def test_fs_xh68_metal_half_hadd_overflow_positive_and_negative_cpu() -> None:
+    """Verify `METAL_HALF_HADD_OVERFLOW` catches FP16 horizontal adds before FP32 widening."""
+    bad_src = """
+def _build_bad(r: int):
+    s1 = '''
+    half2 dh0 = half2(0.0h), dh1 = half2(0.0h);
+    float a = float(dh0.x + dh0.y);
+    float b = float((dh0.x + dh0.y) + (dh1.x + dh1.y));
+    float c = (float)(dh0.x + dh0.y);
+    float d = static_cast<float>(dh1.x - dh1.y);
+    half2 dh[2];
+    float e = float(dh[0].x + dh[0].y);
+    '''
+    s2 = f"acc_{r} = fma(float(dh_{r}.x + dh_{r}.y), sc_{r}, acc_{r});"
+    return s1, s2
+"""
+    rep = check_mlx_source(bad_src, filename="bad_hadd.py")
+    errs = [f for f in rep.errors if f.rule_id == "METAL_HALF_HADD_OVERFLOW"]
+    assert len(errs) == 6, [f.format() for f in errs]
+
+    clean_src = """
+def _build_clean():
+    s1 = '''
+    half2 dh0 = half2(0.0h), dh1 = half2(0.0h);
+    float a = float(dh0.x) + float(dh0.y);
+    float b = (float(dh0.x) + float(dh0.y)) + (float(dh1.x) + float(dh1.y));
+    float c = float(float(dh0.x) + float(dh0.y));
+    int2 iv0 = int2(1, 2), iv1 = int2(3, 4);
+    float d = float(iv0.x + iv1.y);
+    int2 iv_arr[2];
+    float d2 = float(iv_arr[0].x + iv_arr[0].y);
+    float4 fv = float4(1.0f);
+    float e = float(fv.x + fv.y);
+    '''
+    s2 = "float ok = float(dh0.x + dh0.y);"  # guard: allow-half-hadd
+    return s1, s2
+"""
+    rep_ok = check_mlx_source(clean_src, filename="clean_hadd.py")
+    assert not any(f.rule_id == "METAL_HALF_HADD_OVERFLOW" for f in rep_ok.findings), [
+        f.format() for f in rep_ok.findings
+    ]
+
+
+def test_fs_xh68_metal_inactive_lane_zero_mul_positive_and_negative_cpu() -> None:
+    """Verify `METAL_INACTIVE_LANE_ZERO_MUL` catches `* g_mask` / `* float(g_valid)` scale zeroing."""
+    bad_src = """
+def _build_bad(r: int):
+    s1 = f"float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16))) * g_mask;"
+    s2 = "float sc = float(as_type<half>(ushort(mw >> 16))) * float(g_valid);"
+    s3 = "float sc = (gv ? 1.0f : 0.0f) * float(as_type<half>(ushort(mw >> 16)));"
+    s4 = '''
+    bool g_valid = (g < n_g128);
+    float gm = g_valid ? 1.0f : 0.0f;
+    float sc = float(as_type<half>(ushort(mw >> 16))) * gm;
+    sc *= gm;
+    '''
+    s5 = "sc *= g_mask;"
+    s6 = "float sc = float(h) * (col_base < K ? 1.0f : 0.0f);"
+    s7 = "sc *= (g < num_groups ? 1.0f : 0.0f);"
+    return s1, s2, s3, s4, s5, s6, s7
+"""
+    rep = check_mlx_source(bad_src, filename="bad_mask_mul.py")
+    errs = [f for f in rep.errors if f.rule_id == "METAL_INACTIVE_LANE_ZERO_MUL"]
+    assert len(errs) == 8, [f.format() for f in errs]
+
+    clean_src = """
+import mlx.core as mx
+
+def _build_clean(kl, valid_mask):
+    s1 = '''
+    bool gv = (g < n_g128);
+    float sc = float(as_type<half>(ushort(mw >> 16)));
+    if (gv) {
+        acc = fma(ds, sc, acc);
+    }
+    '''
+    s2 = '''
+    for (uint g = lane_k; g < num_groups; g += K_LANES) {
+        float sc = float(as_type<half>(ushort(w3)));
+        acc = fma(dv, sc, acc);
+    }
+    '''
+    # Python array math using a variable named `valid_mask` is not MSL
+    loss = mx.sum(kl * valid_mask) / mx.sum(valid_mask)
+    s3 = "float sc = float(h) * g_mask;"  # guard: allow-inactive-lane-mul
+    return s1, s2, loss, s3
+"""
+    rep_ok = check_mlx_source(clean_src, filename="clean_mask_mul.py")
+    assert not any(f.rule_id == "METAL_INACTIVE_LANE_ZERO_MUL" for f in rep_ok.findings), [
+        f.format() for f in rep_ok.findings
+    ]
+
+
+def test_fs_xh68_mlx_truncated_uint32_rng_positive_and_negative_cpu() -> None:
+    """Verify `MLX_BENCH_TRUNCATED_UINT32_RNG` catches truncated `< 2^32` uint32 `mx.random.randint`."""
+    bad_src = """
+import mlx.core as mx
+
+def make_bad_payloads():
+    a = mx.random.randint(0, 1 << 30, (64, 8), dtype=mx.uint32)
+    b = mx.random.randint(0, 2 ** 31, (64, 8), dtype=mx.uint32)
+    c = mx.random.randint(0, 0x7FFFFFFF, shape=(64,), dtype=mx.uint32)
+    d = mx.random.randint(0, 65536, (32,), dtype=mx.uint32)
+    return a, b, c, d
+"""
+    rep = check_mlx_source(bad_src, filename="bad_rng.py")
+    errs = [f for f in rep.errors if f.rule_id == "MLX_BENCH_TRUNCATED_UINT32_RNG"]
+    assert [f.line for f in errs] == [5, 6, 7, 8], [f.format() for f in errs]
+
+    clean_src = """
+import mlx.core as mx
+import numpy as np
+
+def make_clean_payloads(rng, vocab: int):
+    full_mlx = mx.random.bits((64, 8))
+    full_u32 = mx.random.randint(0, 1 << 32, (64, 8), dtype=mx.uint32)
+    full_np = mx.array(rng.integers(0, 1 << 32, size=(64, 8), dtype=np.uint32), dtype=mx.uint32)
+    tok_ids = mx.random.randint(0, vocab, (32,))
+    small_i32 = mx.random.randint(0, 1024, (32,), dtype=mx.int32)
+    allowed = mx.random.randint(0, 1024, (32,), dtype=mx.uint32)  # guard: allow-uint32-rng
+    return full_mlx, full_u32, full_np, tok_ids, small_i32, allowed
+"""
+    rep_ok = check_mlx_source(clean_src, filename="clean_rng.py")
+    assert not any(f.rule_id == "MLX_BENCH_TRUNCATED_UINT32_RNG" for f in rep_ok.findings), [
+        f.format() for f in rep_ok.findings
+    ]
+
+
+def test_fs_xh68_metal_fp16_viterbi_state0_shift_positive_and_negative_cpu() -> None:
+    """Verify `METAL_FP16_VITERBI_STATE0_SHIFT` catches `a_buf[...][0]` anchoring in FP16 Viterbi DP."""
+    bad_src = """
+def _build_bad_viterbi():
+    k1 = '''
+    threadgroup half a_buf[2][4096];
+    for (int t = 127; t >= 1; --t) {
+        float base_shift = float(a_buf[cur][0]);
+        float c0 = fma(om, d0, float(a_buf[cur][ns0]) - base_shift);
+        a_buf[nxt][s] = half(min(c0, 60000.0f));
+    }
+    '''
+    k2 = '''
+    threadgroup half dp_cur[4096];
+    float c = float(dp_cur[s]) - float(dp_cur[0u]);
+    float c2 = float(dp_cur[s]) - static_cast<float>(dp_cur[0]);
+    '''
+    frag = "float base_shift = float(a_buf[cur][0]);"
+    frag2 = "float base_shift = static_cast<float>(a_buf[cur][0]);"
+    return k1, k2, frag, frag2
+"""
+    rep = check_mlx_source(bad_src, filename="bad_viterbi.py")
+    errs = [f for f in rep.errors if f.rule_id == "METAL_FP16_VITERBI_STATE0_SHIFT"]
+    assert len(errs) == 5, [f.format() for f in errs]
+
+    clean_src = """
+def _build_clean_viterbi():
+    k_fp16_min = '''
+    threadgroup half a_buf[2][4096];
+    a_buf[0][pb + 0u] = half(0.0h);
+    float sg_m = simd_min(local_min);
+    float step_min = min(red_c[0], red_c[1]);
+    a_buf[nxt][pb + 0u] = half(min(vals[0] - step_min, 60000.0f));
+    '''
+    k_fp32 = '''
+    threadgroup float a_buf[2][1024];
+    float base_shift = a_buf[cur][0];
+    float c0 = a_buf[cur][ns0] - base_shift;
+    '''
+    allowed = "float base_shift = float(a_buf[cur][0]);"  # guard: allow-fp16-viterbi-shift
+    return k_fp16_min, k_fp32, allowed
+"""
+    rep_ok = check_mlx_source(clean_src, filename="clean_viterbi.py")
+    assert not any(f.rule_id == "METAL_FP16_VITERBI_STATE0_SHIFT" for f in rep_ok.findings), [
+        f.format() for f in rep_ok.findings
+    ]
+
+
+def test_fs_xh68_ptq_curvature_weighted_pre_viterbi_rms_positive_and_negative_cpu() -> None:
+    """Verify `PTQ_CURVATURE_WEIGHTED_PRE_VITERBI_RMS` catches `sqrt(sum(om * w^2) / sum(om))`."""
+    bad_src = """
+import mlx.core as mx
+import numpy as np
+
+def bad_viterbi_init(w_mx, om_1d, w_raw, om_2d):
+    om_row = om_1d[None, :]
+    om_sum = mx.maximum(mx.sum(om_1d), 1e-12)
+    r1 = mx.sqrt(mx.sum(om_row * w_mx * w_mx, axis=-1, keepdims=True) / om_sum) + 1e-12
+    r2 = np.sqrt(np.sum(om_2d * (w_raw ** 2), axis=-1, keepdims=True) / np.sum(om_2d, axis=-1, keepdims=True))
+    r3 = np.sqrt((om_2d * w_raw * w_raw).sum(axis=-1, keepdims=True) / om_2d.sum(axis=-1, keepdims=True))
+    r4 = mx.sqrt(mx.sum(om_1d * mx.square(w_mx), axis=-1) / mx.maximum(mx.sum(om_1d, axis=-1), 1e-12))
+    # Split 2-line form inside a Viterbi function
+    w_ss = mx.sum(om_row * w_mx * w_mx, axis=-1, keepdims=True)
+    r5 = mx.sqrt(w_ss / om_sum)
+    return r1, r2, r3, r4, r5
+
+def bad_ann_assign_split(w_mx, om_1d):
+    om_sum: mx.array = mx.maximum(mx.sum(om_1d), 1e-12)
+    w_ss: mx.array = mx.sum(om_1d * w_mx * w_mx, axis=-1, keepdims=True)
+    om_weighted_rms = mx.sqrt(w_ss / om_sum) + 1e-12
+    return om_weighted_rms
+"""
+    rep = check_mlx_source(bad_src, filename="bad_ptq_rms.py")
+    errs = [f for f in rep.errors if f.rule_id == "PTQ_CURVATURE_WEIGHTED_PRE_VITERBI_RMS"]
+    assert [f.line for f in errs] == [8, 9, 10, 11, 14, 20], [f.format() for f in errs]
+
+    clean_src = """
+import mlx.core as mx
+import numpy as np
+
+def clean_viterbi_init(w_mx, w_raw, w_hat, om_1d, om_2d):
+    r_unw_mx = mx.sqrt(mx.mean(w_mx * w_mx, axis=-1, keepdims=True)) + 1e-12
+    r_unw_np = np.sqrt(np.mean(w_raw ** 2, axis=-1, keepdims=True))
+    om_sum = mx.maximum(mx.sum(om_1d), 1e-12)
+    r_allowed = mx.sqrt(mx.sum(om_1d * w_mx * w_mx, axis=-1) / om_sum)  # guard: allow-ptq-rms
+    # Weighted RMSE evaluation metrics on residuals `(w - w_hat)` must not false-positive
+    wrmse1 = np.sqrt(np.sum(om_2d * ((w_raw - w_hat) ** 2)) / np.sum(om_2d))
+    wrmse2 = mx.sqrt(mx.sum(om_1d * mx.square(w_mx - w_hat)) / om_sum)
+    wrmse3 = mx.sqrt(mx.sum(om_1d * (w_mx - w_hat) * (w_mx - w_hat)) / om_sum)
+    return r_unw_mx, r_unw_np, r_allowed, wrmse1, wrmse2, wrmse3
+
+def quantize_e8_weighted(wg, om_e_bc):
+    # Non-Viterbi E8/L5 CVP split 2-line weighted RMS remains cleanly exempt
+    om_e_sum = np.sum(om_e_bc, axis=(2, 3), keepdims=True)
+    w_ss = np.sum(om_e_bc * (wg * wg), axis=(2, 3), keepdims=True)
+    g_rms = np.sqrt(w_ss / np.maximum(om_e_sum, 1e-30)) + 1e-12
+    return g_rms
+"""
+    rep_ok = check_mlx_source(clean_src, filename="clean_ptq_rms.py")
+    assert not any(f.rule_id == "PTQ_CURVATURE_WEIGHTED_PRE_VITERBI_RMS" for f in rep_ok.findings), [
+        f.format() for f in rep_ok.findings
+    ]
+
+
+def test_fs_ummu_msl_int32_index_wrap_positive_and_negative_cpu() -> None:
+    """Verify `fs-ummu`: `MSL_INT32_INDEX_WRAP` (Blaze TV-ADDR-WIDTH) catches signed int32 wraps with 0 false positives."""
+    from fast_shared import metal_mpp
+
+    bad_src = """
+def _build_bad_kernels():
+    # 1. Pre-fix metal_mpp.py:L131 bias_res fragment
+    k_bias_res = '''
+    auto idx = cF.get_multidimensional_index(i);
+    int r = tg_y + (int)idx[1];
+    int c = tg_x + (int)idx[0];
+    if (r < M && c < N) {
+        cO[i] = static_cast<half>(cF[i] + (float)Bias[c] + (float)Res[r * N + c]);
+    }
+    '''
+    # 2. Pre-fix metal_mpp.py:L225 gelu_mul_pli full body
+    k_pli = '''
+    int M = (int)A_shape[0], K = (int)A_shape[1], N = (int)B_shape[0];
+    int tg_y = (int)(threadgroup_position_in_grid.y * 64);
+    int tg_x = (int)(threadgroup_position_in_grid.x * 64);
+    int r = tg_y + (int)idx[1];
+    int c = tg_x + (int)idx[0];
+    if (r < M && c < N) {
+        float p = (float)PLI[r * N + c];
+    }
+    '''
+    # 3. Direct 2D subscript with signed int32 row * stride
+    k_direct = '''
+    int row = (int)thread_position_in_grid.y;
+    int col = (int)thread_position_in_grid.x;
+    int stride = (int)X_shape[1];
+    out[row * stride + col] = X[row * stride + col];
+    '''
+    # 4. Signed int32 offset temporary indexing device buffer
+    k_temp = '''
+    int row = (int)thread_position_in_grid.y;
+    int col = (int)thread_position_in_grid.x;
+    int stride = (int)X_shape[1];
+    int off = row * stride + col;
+    out[off] = X[off];
+    '''
+    # 5. Pointer declaration offset with signed int32 product
+    k_ptr = '''
+    int row = (int)thread_position_in_grid.y;
+    int stride = (int)X_shape[1];
+    auto src_row = X + row * stride;
+    device half* dst_row = Y + row * stride;
+    dst_row[0] = src_row[0];
+    '''
+    # 6. Parenthesized signed int32 sum * stride
+    k_paren = '''
+    int t_base = (int)thread_position_in_grid.y;
+    int r = (int)thread_position_in_grid.x;
+    int total_stride = H * D;
+    float v = float(v_buf[(t_base + r) * total_stride + d]);
+    '''
+    # 7. `for (int t = 0; t < T; ++t)` loop variable & function parameter `(int r, int N)`
+    k_for_and_param = '''
+    void helper(int r, int N, device float* out, int T) {
+        out[r * N] = 1.0f;
+        for (int t = 0; t < T; ++t) {
+            out[t * N + r] = 2.0f;
+        }
+    }
+    '''
+    # 8. Outer dynamic `int r` must NOT be poisoned by an inner small `for (int r = 0; r < 4; ++r)`
+    k_shadow_for = '''
+    int r = (int)thread_position_in_grid.y;
+    int c = (int)thread_position_in_grid.x;
+    out[r * N + c] = 1.0f;
+    for (int r = 0; r < 4; ++r) {
+        out[r] = 0.0f;
+    }
+    '''
+    # 9. Nested brackets & multiline subscript
+    k_nested = '''
+    int r = (int)thread_position_in_grid.y;
+    int c = (int)thread_position_in_grid.x;
+    float a = float(Res[r * B_shape[0] + (int)idx[0]]);
+    float b = float(Res[
+        r * N
+        + c
+    ]);
+    '''
+    # 10. Literal stride >= 16 & threadgroup dim constant must NOT exempt device buffers
+    k_lit_and_tg = '''
+    int row = (int)thread_position_in_grid.y;
+    int c = (int)thread_position_in_grid.x;
+    threadgroup float sh[D];
+    sh[c] = float(X[row * 4096 + c]);
+    out[row * D + c] = sh[c];
+    '''
+    # 11. Wide-sliced base pointer with inner int32 subscript, post-overflow `(size_t)off`, `device half *p`, `auto p = X + off`, and `size_t(r * N)`
+    k_subtle = '''
+    int b = (int)thread_position_in_grid.z;
+    int r = (int)thread_position_in_grid.y;
+    int c = (int)thread_position_in_grid.x;
+    int N = (int)X_shape[1];
+    auto base = X + size_t(b) * size_t(N);
+    float v0 = float(base[r * N + c]);
+    int off = r * N + c;
+    float v1 = float(Y[(size_t)off]);
+    device half *p1 = Z + r * N;
+    auto p2 = W + off;
+    out[size_t(r * N) + c] = static_cast<half>(v0 + v1 + (float)p1[0] + (float)p2[0]);
+    out[static_cast<size_t>(r * N) + c] = 0.0h;
+    '''
+    return (
+        k_bias_res,
+        k_pli,
+        k_direct,
+        k_temp,
+        k_ptr,
+        k_paren,
+        k_for_and_param,
+        k_shadow_for,
+        k_nested,
+        k_lit_and_tg,
+        k_subtle,
+    )
+"""
+    rep_bad = check_mlx_source(bad_src, filename="bad_int32_idx.py")
+    assert not rep_bad.ok
+    wrap_hits = [f for f in rep_bad.errors if f.rule_id == "MSL_INT32_INDEX_WRAP"]
+    # Expect: 7 (cases 1-6) + 2 (k_for_and_param) + 1 (k_shadow_for) + 2 (k_nested) + 2 (k_lit_and_tg) + 6 (k_subtle) = 20.
+    assert len(wrap_hits) == 20, [f.format() for f in wrap_hits]
+    assert all(f.severity == "error" for f in wrap_hits)
+
+    clean_src = """
+def _build_clean_kernels():
+    # 1. Fixed metal_mpp.py 64-bit size_t indexing
+    k_mpp_fixed = '''
+    auto idx = cF.get_multidimensional_index(i);
+    int r = tg_y + (int)idx[1];
+    int c = tg_x + (int)idx[0];
+    if (r < M && c < N) {
+        cO[i] = static_cast<half>(cF[i] + (float)Bias[c] + (float)Res[(size_t)r * (size_t)N + (size_t)c]);
+        float p = (float)PLI[(size_t)r * (size_t)N + (size_t)c];
+    }
+    '''
+    # 2. ulong / uint64_t / size_t / static_cast<size_t> & parenthesized chained products
+    k_wide = '''
+    int row = (int)thread_position_in_grid.y;
+    int col = (int)thread_position_in_grid.x;
+    int stride = (int)X_shape[1];
+    size_t row64 = size_t(row);
+    auto p1 = X + size_t(row) * size_t(stride);
+    auto p2 = X + ulong(row) * ulong(stride);
+    out[row64 * stride + col] = p1[col];
+    out[uint64_t(row) * uint64_t(stride) + uint64_t(col)] = p2[col];
+    out[(size_t)row * stride + col] = X[(ulong)row * stride + col];
+    out[static_cast<size_t>(row) * stride + col] = X[row * static_cast<size_t>(stride) + col];
+    out[(size_t(row) + 1) * stride * D + col] = 1.0f;
+    '''
+    # 3. Threadgroup SRAM arrays/pointers (<= 32 KiB), small bounded loops, `#pragma unroll`, `static_assert` bounds, and float arithmetic
+    k_tg_and_small = '''
+    static_assert(MAX_N == 8 || MAX_N == 16 || MAX_N == 32, "small tree bound");
+    constexpr int E = 256 / 32;
+    int lane = (int)thread_index_in_simdgroup;
+    int sg = (int)simdgroup_index_in_threadgroup;
+    int row = (int)thread_position_in_grid.y;
+    float y = 1.0f;
+    float scale = 0.5f;
+    auto z = y + row * scale;
+    int bin = (int)(row * scale);
+    out[bin] = z;
+    threadgroup float sh[TILE_R * LD_S];
+    threadgroup float* sw = sh;
+    sh[row * LD_S + lane] = 1.0f;
+    for (int r = 0; r < 8; ++r) {
+        float v = sw[r * LD_S + lane];
+        out[qbase + lane * E + r] = v;
+    }
+    #pragma unroll
+    for (int pb = 0; pb < kQuads; ++pb) {
+        int d0 = pb * 32 + lane * 4;
+        out[d0] = 0.0f;
+    }
+    for (int p = 0; p < MAX_N / 8; ++p) {
+        int ti = sg * (MAX_N / 8) + p;
+        out[ti * MAX_N + lane] = 0.0f;
+    }
+    '''
+    # 4. Remainder idiom (`idx - q * N`) with 64-bit subscript cast
+    k_rem = '''
+    int idx = (int)thread_position_in_threadgroup.x;
+    int dvl = idx / MAX_N;
+    int ti = idx - dvl * MAX_N;
+    float vv = float(v_base[size_t(ti) * size_t(total_stride) + dvl]);
+    '''
+    # 5. Host C++ test code must not trigger MSL rule
+    cpp_host = '''
+    #include <vector>
+    int main() {
+        int Q = 5, D = 99;
+        std::vector<float> a(Q * D);
+        int qi = 1, k = 2;
+        return (int)a[qi * D + k];
+    }
+    '''
+    # 6. Explicit ignore comment
+    k_allowed = '''
+    int r = (int)thread_position_in_grid.y;
+    int N = (int)X_shape[1];
+    float v = float(X[r * N]);  // guard: allow-int32-index
+    '''
+    return k_mpp_fixed, k_wide, k_tg_and_small, k_rem, cpp_host, k_allowed
+"""
+    rep_clean = check_mlx_source(clean_src, filename="clean_int32_idx.py")
+    assert not any(f.rule_id == "MSL_INT32_INDEX_WRAP" for f in rep_clean.findings), [
+        f.format() for f in rep_clean.findings
+    ]
+
+    # Verify live metal_mpp.py source uses 64-bit indexing and passes guard cleanly
+    for ep in ("bias_res", "gelu_mul_pli", "gelu_tanh_mul_pli"):
+        src_ep = metal_mpp.make_mpp_gemm_source(epilogue=ep)
+        assert "(size_t)r * (size_t)N + (size_t)c" in src_ep
+        assert "[r * N + c]" not in src_ep
+    rep_mpp = ir_dtype_guard.check_mlx_file(Path(metal_mpp.__file__))
+    assert rep_mpp.findings == [], [f.format() for f in rep_mpp.findings]
+
+
+
+
 
 

@@ -58,6 +58,8 @@ DEFAULT_XORT_MAX_DEQUANT_BYTES: int = 512 * 1024 * 1024  # 512 MiB transient ful
 DEFAULT_XORT_L16_MAX_WORKERS: int = 128  # A1 persistent L2-resident worker pool cap
 DEFAULT_XORT_ALPHA_GRID_1A: tuple[float, ...] = (0.80,)
 DEFAULT_XORT_ALPHA_GRID_2A: tuple[float, ...] = (0.72, 0.90)
+DEFAULT_XORT_DEAD_FLOOR_FRAC: float = 0.10  # fs-ficg Part A: prevents 60x-107x Viterbi dead-channel garbage-dump
+XORT_DEAD_CHANNEL_EPS: float = 1e-12
 
 # Fixed zero-byte FP4 (E2M1) palette table [p in 0..3, b' in 0..3] (arXiv:2610.00432v1)
 FP4_PALETTES: np.ndarray = np.array(
@@ -1029,11 +1031,13 @@ def _get_qmv_kernel(
             f"        uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});"
         )
         load_lines.append(
-            f"        float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16))) * g_mask;"
+            f"        float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));"
         )
-        load_lines.append(f"        float4 dot4_{r} = float4(0.0f);")
 
-    dec_lines: list[str] = []
+    acc_cond = "g_valid" if k_aligned else "g_valid && (col_base < K)"
+    dec_lines: list[str] = [f"        if ({acc_cond}) {{"]
+    for r in range(rn):
+        dec_lines.append(f"            float4 dot4_{r} = float4(0.0f);")
     comps = ("x", "y", "z", "w")
     for wi in range(4):
         dec_lines.append(f"        {{ // w{wi}")
@@ -1068,9 +1072,10 @@ def _get_qmv_kernel(
 
     for r in range(rn):
         dec_lines.append(
-            f"        float ds_{r} = (dot4_{r}.x + dot4_{r}.y) + (dot4_{r}.z + dot4_{r}.w);"
+            f"            float ds_{r} = (dot4_{r}.x + dot4_{r}.y) + (dot4_{r}.z + dot4_{r}.w);"
         )
-        dec_lines.append(f"        acc{r} = fma(ds_{r}, sc_{r}, acc{r});")
+        dec_lines.append(f"            acc{r} = fma(ds_{r}, sc_{r}, acc{r});")
+    dec_lines.append("        }")
 
     if k_lanes == 32:
         reduce_code = "\n".join(f"    acc{r} = simd_sum(acc{r});" for r in range(rn))
@@ -1121,7 +1126,6 @@ def _get_qmv_kernel(
         uint g = g_base + g_in_step;
         bool g_valid = (g < n_g128);
         uint g_clamped = g_valid ? g : 0u;
-        float g_mask = g_valid ? 1.0f : 0.0f;
         uint col_base = g_clamped * 128u + sub2 * 64u;
         auto x_lane = x_ptr + col_base;
         (void)x_lane;
@@ -3022,8 +3026,18 @@ def _prepare_h_diag_blocks_np(
     orig_prefix: tuple[int, ...],
     k_dim: int,
     n_g128: int,
+    dead_floor_frac: float = DEFAULT_XORT_DEAD_FLOOR_FRAC,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build padded ``(n_rows, n_g128, 128)`` weights for Viterbi & scale opt (zero on pad cols)."""
+    """Build padded ``(n_rows, n_g128, 128)`` weights for Viterbi & scale opt (zero on pad cols).
+
+    Inside mixed active+dead 128-blocks (`fs-ficg` Part A), floors dead valid channels
+    (`h <= 1e-12`) to `dead_floor_frac * mean_alive` so Viterbi DP state transitions cannot dump
+    garbage into zero-weighted channels; all-dead 128-blocks fall back cleanly to uniform weight
+    over valid (non-pad) columns.
+    """
+    dff = float(dead_floor_frac)
+    if (not math.isfinite(dff)) or dff < 0.0:
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
     k_pad = n_g128 * XORT_GROUP_SIZE
     n_rows = int(math.prod(orig_prefix))
     valid_mask = np.zeros((k_pad,), dtype=np.float64)
@@ -3052,11 +3066,25 @@ def _prepare_h_diag_blocks_np(
 
     om_blk = om_pad.reshape(n_rows, n_g128, XORT_GROUP_SIZE)
     valid_blk = valid_mask.reshape(1, n_g128, XORT_GROUP_SIZE)
-    blk_sum = np.sum(om_blk, axis=-1, keepdims=True)
-    # All-zero h_diag blocks fall back cleanly to uniform weight over valid (non-pad) columns.
+    valid_bool = valid_blk > 0.0
     valid_cnt = np.maximum(np.sum(valid_blk, axis=-1, keepdims=True), 1.0)
-    om_prob = np.where(blk_sum > 0.0, om_blk / np.maximum(blk_sum, 1e-300), valid_blk / valid_cnt)
-    om_vit = np.where(blk_sum > 0.0, om_blk, valid_blk)
+
+    alive_blk = valid_bool & (om_blk > XORT_DEAD_CHANNEL_EPS)
+    alive_cnt = np.sum(alive_blk, axis=-1, keepdims=True)
+    has_alive = alive_cnt > 0
+    alive_sum = np.sum(np.where(alive_blk, om_blk, 0.0), axis=-1, keepdims=True)
+    mean_alive = np.where(has_alive, alive_sum / np.maximum(alive_cnt, 1), 0.0)
+
+    if dff > 0.0 and h_diag is not None:
+        dead_valid = valid_bool & ~alive_blk & has_alive
+        om_eff = np.where(dead_valid, np.maximum(om_blk, dff * mean_alive), om_blk)
+    else:
+        om_eff = om_blk
+
+    blk_sum = np.sum(om_eff, axis=-1, keepdims=True)
+    # All-dead 128-blocks fall back cleanly to uniform weight over valid (non-pad) columns.
+    om_prob = np.where(has_alive, om_eff / np.maximum(blk_sum, 1e-300), valid_blk / valid_cnt)
+    om_vit = np.where(has_alive, om_eff, valid_blk)
     return om_vit, om_prob
 
 
@@ -3070,6 +3098,7 @@ def quantize_xor_trellis_weights(
     normalize_omega: bool = True,
     chunk_blocks: int | None = None,
     return_stats: bool = False,
+    dead_floor_frac: float = DEFAULT_XORT_DEAD_FLOOR_FRAC,
 ) -> tuple[Any, Any] | tuple[Any, Any, XortQuantStats]:
     """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into ``xort_g128`` ``(packed, meta)``.
 
@@ -3133,7 +3162,11 @@ def quantize_xor_trellis_weights(
         w_pad[:, :k_dim] = w_2d
 
     om_vit_blk, om_prob_blk = _prepare_h_diag_blocks_np(
-        h_diag, orig_prefix=orig_prefix, k_dim=k_dim, n_g128=n_g128
+        h_diag,
+        orig_prefix=orig_prefix,
+        k_dim=k_dim,
+        n_g128=n_g128,
+        dead_floor_frac=dead_floor_frac,
     )
 
     n_blocks = n_rows * n_g128
@@ -3316,6 +3349,7 @@ def quantize_xor_trellis_weights(
 __all__ = [
     "DEFAULT_XORT_ALPHA_GRID_1A",
     "DEFAULT_XORT_ALPHA_GRID_2A",
+    "DEFAULT_XORT_DEAD_FLOOR_FRAC",
     "DEFAULT_XORT_L",
     "DEFAULT_XORT_L16_MAX_WORKERS",
     "DEFAULT_XORT_MAX_DEQUANT_BYTES",

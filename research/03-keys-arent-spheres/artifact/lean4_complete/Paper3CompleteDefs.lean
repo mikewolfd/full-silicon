@@ -47,7 +47,7 @@ def p3NormSq {d : ℕ} (u : Fin d → ℝ) : ℝ :=
 noncomputable def p3Norm {d : ℕ} (u : Fin d → ℝ) : ℝ :=
   Real.sqrt (p3NormSq u)
 
-/-- Finite probability distribution predicate on `Fin V`. -/
+/-- Finite probability distribution predicate on `Fin V` (auxiliary; unused in `Paper3CompleteSpec`). -/
 def p3IsProbDist {V : ℕ} (p : Fin V → ℝ) : Prop :=
   (∀ y : Fin V, 0 ≤ p y) ∧ (∑ y : Fin V, p y = 1)
 
@@ -110,7 +110,7 @@ def perpComponent {d : ℕ} (v e : Fin d → ℝ) : Fin d → ℝ :=
 
 /-! ### 4. Thm. 2: Forster Gram Matrix, Gale Polytope, and R^4 Divided Differences -/
 
-/-- Exact Gram matrix `Aᵀ A` for the all-`k`-subsets sign matrix `A = 2 R_{C(N,k)} - J`. -/
+/-- Closed-form equicorrelated Gram matrix matching `Aᵀ A` for `A = 2 R_{C(N,k)} - J` (real `k, M`). -/
 noncomputable def forsterKSubsetGram (N : ℕ) (k M : ℝ) : Matrix (Fin N) (Fin N) ℝ :=
   Matrix.of fun i j =>
     if i = j then M

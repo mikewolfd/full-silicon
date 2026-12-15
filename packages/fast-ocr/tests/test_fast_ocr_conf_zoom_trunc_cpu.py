@@ -203,11 +203,18 @@ def test_confidence_gated_zoom_skips_clean_and_guards_table_overlap_cpu(
 
     img = Image.new("RGB", (800, 1000), "white")
     vis = _sample_vision_table()
+    # Mixed prose+table page (>=15 non-table prose words) so OCR-8/OCR-13 post-decode guard applies
+    # (`fs-043a` pre-decode pure-table skip intentionally bypasses prose-free tables).
+    prose_intro = (
+        "Quarterly department expense reconciliation summary prepared by finance operations "
+        "covering operating expenses across regional offices during the reporting period.\n\n"
+    )
     base_gfm = (
-        "| Item | Status | Amount |\n"
-        "| --- | --- | ---: |\n"
-        "| Office Supplies | Paid | $1,250.00 |\n"
-        "| Cloud Compute | Paid | $3,400.50 |"
+        prose_intro
+        + "| Item | Status | Amount |\n"
+        + "| --- | --- | ---: |\n"
+        + "| Office Supplies | Paid | $1,250.00 |\n"
+        + "| Cloud Compute | Paid | $3,400.50 |"
     )
 
     eng = object.__new__(FastOvisOCREngine)
@@ -328,11 +335,16 @@ def test_ocr_images_batched_confidence_zoom_and_non_loop_truncation_cpu(
     eng, ftok = _make_stub_ovis(tmp_path)
     vis = _sample_vision_table()
 
+    prose_intro = (
+        "Quarterly department expense reconciliation summary prepared by finance operations "
+        "covering operating expenses across regional offices during the reporting period.\n\n"
+    )
     base_md = (
-        "| Item | Status | Amount |\n"
-        "| --- | --- | ---: |\n"
-        "| Office Supplies | Paid | $1,250.00 |\n"
-        "| Cloud Compute | Paid | $3,400.50 |"
+        prose_intro
+        + "| Item | Status | Amount |\n"
+        + "| --- | --- | ---: |\n"
+        + "| Office Supplies | Paid | $1,250.00 |\n"
+        + "| Cloud Compute | Paid | $3,400.50 |"
     )
     base_ids = ftok.encode(base_md, add_special_tokens=False)
     # 300 distinct non-repeating tokens for genuine truncation (tail_rep4 < 0.15)

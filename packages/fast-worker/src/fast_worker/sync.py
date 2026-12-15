@@ -59,10 +59,43 @@ DEFAULT_BUNDLE_EXCLUDE_DIRS: tuple[str, ...] = (
     "dist",
     "build",
     ".fs-wt",
+    ".lake",
+    "target",
+    "hf_scratch_cache",
+    "research",
+    ".tickets",
 )
 
 # Directories that remain excluded even when a broad --bundle-include pattern is passed.
-_HARD_EXCLUDED_DIRS: frozenset[str] = frozenset({".git", ".venv", "venv"})
+_HARD_EXCLUDED_DIRS: frozenset[str] = frozenset({".git", ".venv", "venv", ".lake"})
+
+# Security-sensitive secret patterns that nested .gitignore `!pattern` negations
+# must never re-include into bundles.
+_NEVER_UNIGNORE_SECRET_GLOBS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "id_rsa",
+    "id_rsa.*",
+    "id_ed25519",
+    "id_ed25519.*",
+    "*.credentials",
+    "credentials.json",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+)
+
+# Build artifact globs that nested .gitignore `!pattern` negations must never re-include.
+_NEVER_UNIGNORE_BUILD_GLOBS: tuple[str, ...] = (
+    "*.olean",
+    "*.ilean",
+    "*.trace",
+)
 
 DEFAULT_BUNDLE_EXCLUDE_GLOBS: tuple[str, ...] = (
     "*.safetensors",
@@ -84,6 +117,15 @@ DEFAULT_BUNDLE_EXCLUDE_GLOBS: tuple[str, ...] = (
     "*.so",
     "*.pyc",
     "*.pyo",
+    "*.olean",
+    "*.ilean",
+    "*.trace",
+    "*.pfxd",
+    "*.pfxs",
+    "*.vpack",
+    ".env",
+    ".env.*",
+    "*.pem",
     ".DS_Store",
 )
 
@@ -92,8 +134,9 @@ DEFAULT_BUNDLE_EXCLUDES: tuple[str, ...] = (
     *DEFAULT_BUNDLE_EXCLUDE_GLOBS,
 )
 
-# Inside an explicitly force-included directory (e.g. ``--include scratch/my_probe``),
-# keep VCS/virtualenv/bytecode caches excluded while permitting ``scratch``/``build``/``dist``.
+# Inside an explicitly force-included directory (e.g. ``--include scratch/my_probe``
+# or ``--include research/.../lean_bw16_half2``), keep VCS/virtualenv/bytecode/build
+# caches excluded while permitting ``scratch``/``research``/``dist``.
 _EXTRA_INCLUDE_EXCLUDE_DIRS: tuple[str, ...] = (
     ".git",
     ".venv",
@@ -106,6 +149,10 @@ _EXTRA_INCLUDE_EXCLUDE_DIRS: tuple[str, ...] = (
     ".tox",
     ".eggs",
     ".fs-wt",
+    ".lake",
+    "build",
+    "target",
+    "hf_scratch_cache",
 )
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -323,6 +370,77 @@ def _include_explicitly_targets_excluded(
     return False
 
 
+def _matches_self_pattern(rel_posix: str, name: str, patterns: Sequence[str]) -> bool:
+    """Match a relative POSIX path or its own basename (ignoring ancestor dir names) against patterns."""
+    for raw_pat in patterns:
+        pat = raw_pat.strip().rstrip("/")
+        if not pat:
+            continue
+        if "/" in pat:
+            if fnmatch.fnmatch(rel_posix, pat):
+                return True
+        else:
+            if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_posix, pat):
+                return True
+    return False
+
+
+def _include_explicitly_targets_leaf(
+    rel_posix: str,
+    name: str,
+    includes: Sequence[str],
+    *,
+    is_dir: bool,
+) -> bool:
+    """Return True iff an explicit ``--bundle-include`` pattern names ``rel_posix`` itself.
+
+    Unlike ``_include_explicitly_targets_excluded``, a broad directory wildcard such as
+    ``research/**`` matches ``research`` itself (returning True for ``research``), but does
+    NOT return True for nested excluded subdirs/files like ``research/suite/build`` or
+    ``research/suite/Foo.olean`` unless the pattern explicitly matches that leaf segment.
+    """
+    if not includes:
+        return False
+    rel_parts = [p for p in rel_posix.strip("/").split("/") if p]
+    if not rel_parts:
+        return False
+    for raw_pat in includes:
+        pat = raw_pat.strip()
+        if not pat:
+            continue
+        if pat.startswith("./"):
+            pat = pat[2:]
+        pat_parts = [p for p in pat.strip("/").split("/") if p]
+        if not pat_parts:
+            continue
+        first_pat = pat_parts[0]
+        if first_pat in ("*", "**") or first_pat.startswith("*"):
+            continue
+        # To override an exclusion on this specific leaf, the pattern must match every
+        # segment up to the leaf without terminating early in a broad ``**`` / dir prefix.
+        if len(pat_parts) < len(rel_parts):
+            continue
+        matched_all = True
+        for idx, rpart in enumerate(rel_parts):
+            ppart = pat_parts[idx]
+            if ppart in ("*", "**"):
+                matched_all = False
+                break
+            if idx == len(rel_parts) - 1 and ppart.startswith("*") and len(rel_parts) == 1:
+                matched_all = False
+                break
+            if not fnmatch.fnmatch(rpart, ppart):
+                matched_all = False
+                break
+        if not matched_all:
+            continue
+        if is_dir:
+            return True
+        if len(pat_parts) == len(rel_parts) and _matches_include_patterns(rel_posix, name, (pat,)):
+            return True
+    return False
+
+
 class _GitignoreRule:
     __slots__ = ("pattern", "negated", "dir_only", "anchored")
 
@@ -333,15 +451,20 @@ class _GitignoreRule:
         self.anchored = anchored
 
 
-def _load_gitignore_rules(root: Path) -> tuple[_GitignoreRule, ...]:
-    """Parse workspace root ``.gitignore`` rules using pure stdlib (fs-k3cv)."""
+def _load_gitignore_rules(
+    root: Path,
+    *,
+    workspace_root: Path | None = None,
+) -> tuple[_GitignoreRule, ...]:
+    """Parse ``.gitignore`` rules in ``root`` using pure stdlib (fs-k3cv, fs-lucn)."""
     gi_path = root / ".gitignore"
+    containment_root = workspace_root if workspace_root is not None else root
     try:
         st = os.lstat(gi_path)
     except OSError:
         return ()
     if stat.S_ISLNK(st.st_mode):
-        if not _is_within(os.path.realpath(gi_path), root):
+        if not _is_within(os.path.realpath(gi_path), containment_root):
             return ()
     elif not stat.S_ISREG(st.st_mode):
         return ()
@@ -386,6 +509,17 @@ def _load_gitignore_rules(root: Path) -> tuple[_GitignoreRule, ...]:
     return tuple(rules)
 
 
+def _fnmatch_gitignore(rel_posix: str, pattern: str) -> bool:
+    """fnmatch wrapper that also matches ``/**/`` across zero intermediate directories."""
+    if fnmatch.fnmatch(rel_posix, pattern):
+        return True
+    if "/**/" in pattern and fnmatch.fnmatch(rel_posix, pattern.replace("/**/", "/")):
+        return True
+    if pattern.startswith("**/") and fnmatch.fnmatch(rel_posix, pattern[3:]):
+        return True
+    return False
+
+
 def _gitignore_rule_matches(
     rule: _GitignoreRule,
     rel_posix: str,
@@ -401,22 +535,22 @@ def _gitignore_rule_matches(
         if rule.anchored:
             for idx in range(1, len(parts) + 1):
                 prefix = "/".join(parts[:idx])
-                if fnmatch.fnmatch(prefix, rule.pattern):
+                if _fnmatch_gitignore(prefix, rule.pattern):
                     return True
             return False
         return any(fnmatch.fnmatch(part, rule.pattern) for part in parts)
 
     if rule.anchored:
-        if fnmatch.fnmatch(rel_posix, rule.pattern):
+        if _fnmatch_gitignore(rel_posix, rule.pattern):
             return True
         if not is_dir:
             parts = rel_posix.split("/")
             for idx in range(1, len(parts)):
-                if fnmatch.fnmatch("/".join(parts[:idx]), rule.pattern):
+                if _fnmatch_gitignore("/".join(parts[:idx]), rule.pattern):
                     return True
         return False
 
-    if fnmatch.fnmatch(name, rule.pattern) or fnmatch.fnmatch(rel_posix, rule.pattern):
+    if _fnmatch_gitignore(name, rule.pattern) or _fnmatch_gitignore(rel_posix, rule.pattern):
         return True
     parts = rel_posix.split("/")
     return any(fnmatch.fnmatch(part, rule.pattern) for part in parts)
@@ -434,6 +568,139 @@ def _is_gitignored(
         if _gitignore_rule_matches(rule, rel_posix, name, is_dir=is_dir):
             ignored = not rule.negated
     return ignored
+
+
+def _is_never_unignored(rel_posix: str, name: str, *, is_dir: bool) -> bool:
+    """Return True if a path must never be re-included by a ``.gitignore`` ``!pattern`` rule."""
+    if is_dir and name in _HARD_EXCLUDED_DIRS:
+        return True
+    parts = rel_posix.split("/") if rel_posix else []
+    if any(part in _HARD_EXCLUDED_DIRS for part in parts):
+        return True
+    if _matches_any_pattern(rel_posix, name, _NEVER_UNIGNORE_SECRET_GLOBS):
+        return True
+    if not is_dir and _matches_any_pattern(rel_posix, name, _NEVER_UNIGNORE_BUILD_GLOBS):
+        return True
+    return False
+
+
+class _GitignoreStack:
+    """Lazy nested ``.gitignore`` cache and subtree-scoped evaluator (pure stdlib)."""
+
+    def __init__(self, root: Path, *, enabled: bool = True) -> None:
+        self._root = root
+        self._enabled = enabled
+        self._cache: dict[str, tuple[_GitignoreRule, ...]] = {}
+        if enabled:
+            self._cache[""] = _load_gitignore_rules(root, workspace_root=root)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def rules_for_dir(self, rel_dir_posix: str) -> tuple[_GitignoreRule, ...]:
+        if not self._enabled:
+            return ()
+        key = rel_dir_posix.strip("/")
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        dir_path = self._root if not key else self._root.joinpath(*key.split("/"))
+        rules = _load_gitignore_rules(dir_path, workspace_root=self._root)
+        self._cache[key] = rules
+        return rules
+
+    @staticmethod
+    def _ancestor_prefixes(rel_posix: str) -> list[str]:
+        parts = [p for p in rel_posix.strip("/").split("/") if p]
+        prefixes = [""]
+        for depth in range(1, len(parts)):
+            prefixes.append("/".join(parts[:depth]))
+        return prefixes
+
+    def evaluate(
+        self,
+        rel_posix: str,
+        name: str,
+        *,
+        is_dir: bool,
+    ) -> tuple[bool, bool]:
+        """Return ``(is_ignored, explicitly_unignored)`` across root + nested ``.gitignore``s."""
+        if not self._enabled:
+            return False, False
+        ignored = False
+        explicitly_unignored = False
+        blocked_negation = _is_never_unignored(rel_posix, name, is_dir=is_dir)
+        for pfx in self._ancestor_prefixes(rel_posix):
+            rules = self.rules_for_dir(pfx)
+            if not rules:
+                continue
+            sub_rel = rel_posix if not pfx else rel_posix[len(pfx) + 1 :]
+            for rule in rules:
+                if _gitignore_rule_matches(rule, sub_rel, name, is_dir=is_dir):
+                    if rule.negated:
+                        if not blocked_negation:
+                            ignored = False
+                            explicitly_unignored = True
+                    else:
+                        ignored = True
+                        explicitly_unignored = False
+        return ignored, explicitly_unignored
+
+    def evaluate_under_override(
+        self,
+        rel_posix: str,
+        name: str,
+        *,
+        override_dir: str,
+        is_dir: bool,
+    ) -> tuple[bool, bool]:
+        """Evaluate nested ``.gitignore`` rules for a path inside an explicitly included dir.
+
+        Skips ignore rules that excluded ``override_dir`` itself (or one of its ancestors),
+        while preserving nested file/subdir excludes (e.g. ``*.aux``) and scoped ``!pattern``
+        whitelists (e.g. ``!lean4-companions/lean4_flat_orth/Q[79]_*.npy``).
+        """
+        if not self._enabled:
+            return False, False
+        ovr_parts = [p for p in override_dir.strip("/").split("/") if p]
+        ignored = False
+        explicitly_unignored = False
+        blocked_negation = _is_never_unignored(rel_posix, name, is_dir=is_dir)
+        for pfx in self._ancestor_prefixes(rel_posix):
+            rules = self.rules_for_dir(pfx)
+            if not rules:
+                continue
+            sub_rel = rel_posix if not pfx else rel_posix[len(pfx) + 1 :]
+            pfx_parts = [p for p in pfx.split("/") if p] if pfx else []
+            ovr_sub_rel: str | None = None
+            if len(pfx_parts) < len(ovr_parts) and ovr_parts[: len(pfx_parts)] == pfx_parts:
+                ovr_sub_rel = "/".join(ovr_parts[len(pfx_parts) :])
+            for rule in rules:
+                if not rule.negated and ovr_sub_rel is not None:
+                    if _gitignore_rule_matches(rule, ovr_sub_rel, ovr_parts[-1], is_dir=True):
+                        continue
+                if _gitignore_rule_matches(rule, sub_rel, name, is_dir=is_dir):
+                    if rule.negated:
+                        if not blocked_negation:
+                            ignored = False
+                            explicitly_unignored = True
+                    else:
+                        ignored = True
+                        explicitly_unignored = False
+        return ignored, explicitly_unignored
+
+    def has_negation_under(self, rel_dir_posix: str) -> bool:
+        if not self._enabled:
+            return False
+        for pfx in self._ancestor_prefixes(rel_dir_posix):
+            rules = self.rules_for_dir(pfx)
+            if not rules:
+                continue
+            sub_dir = rel_dir_posix if not pfx else rel_dir_posix[len(pfx) + 1 :]
+            if _gitignore_has_negation_under(sub_dir, rules):
+                return True
+        return False
 
 
 def _gitignore_has_negation_under(
@@ -684,7 +951,7 @@ def pack_bundle(
     default_exc = tuple(default_excludes)
     user_excludes = tuple(exclude_globs)
     includes = tuple(include_globs)
-    gitignore_rules = _load_gitignore_rules(root) if respect_gitignore else ()
+    gi_stack = _GitignoreStack(root, enabled=respect_gitignore)
 
     # Collect entries deterministically before writing archive.
     entries: list[tuple[str, str, Path, int, str]] = []
@@ -693,6 +960,21 @@ def pack_bundle(
     total_uncompressed = 0
     bucket_bytes: dict[str, int] = {}
     first_overflow_rel: str | None = None
+    # Track directories whose default/.gitignore exclusion was explicitly overridden
+    # by ``include_globs`` (e.g. ``--bundle-include 'research/**'`` or ``'artifacts/**'``),
+    # so descendant files are not rejected merely because of that ancestor dir while still
+    # filtering nested excluded dirs (``.lake``, ``build``) and file globs (``*.olean``).
+    overridden_dirs: set[str] = set()
+
+    def _active_override_dir(rel_posix: str) -> str | None:
+        if not overridden_dirs:
+            return None
+        parts = rel_posix.split("/")
+        for depth in range(len(parts) - 1, 0, -1):
+            pfx = "/".join(parts[:depth])
+            if pfx in overridden_dirs:
+                return pfx
+        return None
 
     def _add_entry(
         rel_posix: str,
@@ -730,6 +1012,8 @@ def pack_bundle(
         cur_dir = Path(dirpath)
         rel_dir_path = cur_dir.relative_to(root)
         rel_dir_posix = "" if rel_dir_path == Path(".") else rel_dir_path.as_posix()
+        if gi_stack.enabled and rel_dir_posix:
+            gi_stack.rules_for_dir(rel_dir_posix)
 
         # Sort in-place for deterministic traversal order.
         dirnames.sort()
@@ -743,21 +1027,28 @@ def pack_bundle(
                 continue
             if dname in _HARD_EXCLUDED_DIRS and _matches_any_pattern(rel_d, dname, default_exc):
                 continue
-            default_excluded = _matches_any_pattern(rel_d, dname, default_exc)
-            gi_excluded = bool(gitignore_rules) and _is_gitignored(
-                rel_d, dname, is_dir=True, rules=gitignore_rules
-            )
+            ovr_dir = _active_override_dir(rel_d)
+            if ovr_dir is not None:
+                default_excluded = _matches_self_pattern(rel_d, dname, default_exc)
+                gi_excluded, _ = gi_stack.evaluate_under_override(
+                    rel_d, dname, override_dir=ovr_dir, is_dir=True
+                )
+            else:
+                default_excluded = _matches_any_pattern(rel_d, dname, default_exc)
+                gi_excluded, _ = gi_stack.evaluate(rel_d, dname, is_dir=True)
             if default_excluded or gi_excluded:
-                explicitly_included = _include_explicitly_targets_excluded(
+                explicitly_included = _include_explicitly_targets_leaf(
                     rel_d, dname, includes, is_dir=True
                 )
                 has_gi_negation = (
                     not default_excluded
                     and gi_excluded
-                    and _gitignore_has_negation_under(rel_d, gitignore_rules)
+                    and gi_stack.has_negation_under(rel_d)
                 )
                 if not explicitly_included and not has_gi_negation:
                     continue
+                if explicitly_included:
+                    overridden_dirs.add(rel_d)
             if full_d.is_symlink():
                 # Never descend symlinked directories; include as symlink only if strictly in-tree.
                 ok, target = _is_safe_in_tree_symlink(full_d, rel_dir_posix, root)
@@ -773,12 +1064,23 @@ def pack_bundle(
                 continue
             if not _matches_include_patterns(rel_f, fname, includes):
                 continue
-            default_excluded = _matches_any_pattern(rel_f, fname, default_exc)
-            gi_excluded = bool(gitignore_rules) and _is_gitignored(
-                rel_f, fname, is_dir=False, rules=gitignore_rules
-            )
+            ovr_dir = _active_override_dir(rel_f)
+            if ovr_dir is not None:
+                default_excluded = _matches_self_pattern(rel_f, fname, default_exc)
+                gi_excluded, gi_unignored = gi_stack.evaluate_under_override(
+                    rel_f, fname, override_dir=ovr_dir, is_dir=False
+                )
+            else:
+                default_excluded = _matches_any_pattern(rel_f, fname, default_exc)
+                gi_excluded, gi_unignored = gi_stack.evaluate(rel_f, fname, is_dir=False)
+            # Explicit `.gitignore` `!pattern` whitelists (e.g. `Q[79]_*.npy` or
+            # `tests/fixtures/*.npz`) override file-glob defaults while never overriding
+            # secrets, hard-excluded dirs, or build artifacts (enforced inside gi_stack).
+            if gi_unignored and not gi_excluded and default_excluded:
+                if _matches_self_pattern(rel_f, fname, default_exc):
+                    default_excluded = False
             if default_excluded or gi_excluded:
-                if not _include_explicitly_targets_excluded(
+                if not _include_explicitly_targets_leaf(
                     rel_f, fname, includes, is_dir=False
                 ):
                     continue
@@ -800,7 +1102,7 @@ def pack_bundle(
                 # Skip special files (FIFOs, sockets, block/char devices).
                 continue
 
-    # Additive force-includes (override default_excludes such as ``scratch/``).
+    # Additive force-includes (override default_excludes such as ``scratch/`` or ``research/``).
     extra_dir_excludes = (
         *_EXTRA_INCLUDE_EXCLUDE_DIRS,
         *DEFAULT_BUNDLE_EXCLUDE_GLOBS,
@@ -853,6 +1155,8 @@ def pack_bundle(
                 rel_from_target = cur_dir.relative_to(target_path)
                 rel_sub_dir = "" if rel_from_target == Path(".") else rel_from_target.as_posix()
                 rel_dir_posix = f"{rel_inc}/{rel_sub_dir}" if rel_sub_dir else rel_inc
+                if gi_stack.enabled:
+                    gi_stack.rules_for_dir(rel_dir_posix)
 
                 dirnames.sort()
                 filenames.sort()
@@ -866,6 +1170,11 @@ def pack_bundle(
                         user_excludes and _matches_any_pattern(rel_d, dname, user_excludes)
                     ):
                         continue
+                    gi_excluded, _ = gi_stack.evaluate_under_override(
+                        rel_d, dname, override_dir=rel_inc, is_dir=True
+                    )
+                    if gi_excluded and not gi_stack.has_negation_under(rel_d):
+                        continue
                     if full_d.is_symlink():
                         ok, ltarget = _is_safe_in_tree_symlink(full_d, rel_dir_posix, root)
                         if ok:
@@ -877,10 +1186,27 @@ def pack_bundle(
                 for fname in filenames:
                     rel_sub_f = f"{rel_sub_dir}/{fname}" if rel_sub_dir else fname
                     rel_f = f"{rel_dir_posix}/{fname}"
-                    if _matches_any_pattern(rel_sub_f, fname, extra_dir_excludes) or (
-                        user_excludes and _matches_any_pattern(rel_f, fname, user_excludes)
-                    ):
+                    if user_excludes and _matches_any_pattern(rel_f, fname, user_excludes):
                         continue
+                    gi_excluded, gi_unignored = gi_stack.evaluate_under_override(
+                        rel_f, fname, override_dir=rel_inc, is_dir=False
+                    )
+                    if gi_excluded:
+                        continue
+                    extra_excluded = _matches_any_pattern(rel_sub_f, fname, extra_dir_excludes)
+                    if extra_excluded:
+                        # Allow explicit nested .gitignore `!pattern` whitelists (such as
+                        # `research/.gitignore`'s `!lean4-companions/lean4_flat_orth/Q[79]_*.npy`)
+                        # to override DEFAULT_BUNDLE_EXCLUDE_GLOBS, while still excluding
+                        # secrets, hard dirs, and Lean build artifacts.
+                        if not (
+                            gi_unignored
+                            and not _matches_any_pattern(
+                                rel_sub_f, fname, _EXTRA_INCLUDE_EXCLUDE_DIRS
+                            )
+                            and not _is_never_unignored(rel_f, fname, is_dir=False)
+                        ):
+                            continue
                     full_f = cur_dir / fname
                     try:
                         fst = os.lstat(full_f)
@@ -2456,6 +2782,10 @@ class HttpBundleSyncer:
             max_uncompressed_bytes=self.max_uncompressed_bytes,
             max_members=self.max_members,
         )
+        if not getattr(client, "_upload_bundle_dedups", False):
+            exists_fn = getattr(client, "bundle_exists", None)
+            if callable(exists_fn) and exists_fn(sha256):
+                return sha256
         resp = client.upload_bundle(data, sha256=sha256)
         bundle_id = resp.get("bundle_id") if isinstance(resp, dict) else None
         return str(bundle_id or sha256)

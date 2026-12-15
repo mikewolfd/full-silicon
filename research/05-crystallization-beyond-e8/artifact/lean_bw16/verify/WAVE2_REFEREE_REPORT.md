@@ -1,7 +1,7 @@
 # Wave-2 Fresh-Context Adversarial Blind Referee Report (Layer D)
 
 - **Auditor:** `4D-Ref-W2` (Layer D Comment-Stripped Back-Translation Auditor)
-- **Epistemic Isolation:** Audited strictly from comment-stripped Lean files in `scratch/thm_4d_lean4/verify/stripped_wave2/` against original mathematical source artifacts (`probe_f12.py`, `exact_f12_bfs_farkas.py`, `bw16_f12_farkas_receipt.json`, `bw128_zero_mc_lb.py`). Zero uncommented `.lean` files, planning docs, or prior reports read; zero Lean/Lake invocations.
+- **Epistemic Isolation:** Historical Wave-2 M1 audit covering `BW16FarkasAll1007` and `D4LiuW2M1Proofs` (prior to the subsequent `D4LiuW2M2Proofs` closures; see `../SCOPE.md` for the full current status). Audited strictly from comment-stripped Lean files (generated via `audit_lean_proof.py --strip-comments`) against original mathematical source artifacts (`../../probe_f12.py`, `../../exact_f12_bfs_farkas.py`, `../../receipts/bw16_f12_farkas_receipt.json`, `../../../../06-barnes-wall-tower-and-64d-zador-wall/artifact/bw128_zero_mc_lb.py`, and Tianle Liu `arXiv:2611.00100v2`). Zero uncommented `.lean` files, planning docs, or prior reports read; zero Lean/Lake invocations.
 - **Bound Verdict:** **`ACCEPT_WITH_SCOPE_NOTES`**
   - **P0_CRITICAL findings:** `0`
   - **P1_MAJOR findings:** `0`

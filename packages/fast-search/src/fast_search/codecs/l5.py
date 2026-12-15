@@ -325,6 +325,7 @@ def pack_l5_r4_codes_np(
     subgain_q6: np.ndarray | None = None,
     *,
     compand_mode_bits: np.ndarray | None = None,
+    validate_l5: bool = True,
 ) -> np.ndarray:
     """Pack `L_5` `R=4` codes into zero-cross-word SoA `11 uint32 / 128D` layout (`l5_r4_p128_sub6`).
 
@@ -337,56 +338,102 @@ def pack_l5_r4_codes_np(
                          or `q5 in 0..31` when `compand_mode_bits` is passed)
       compand_mode_bits: optional `[N, B // 2]` in `{0, 1}` packed into `m4w` bits `25` & `31`
                          alongside 5-bit `subgain_q5` in bits `20..24` & `26..30` (`fs-mlla`)
+      validate_l5:       verify exact `L_5` parity before dropping `z_tilde[:, :, 31] & 1`
+                         (default `True`, failing closed with `ValueError` on non-`L_5` inputs)
 
     Returns:
       `codes_u32`: `[N, 11 * (D // 128)]` contiguous uint32.
     """
-    z = np.asarray(z_tilde, dtype=np.uint32)
-    h = np.asarray(half_bit, dtype=np.uint32)
-    m = np.asarray(coset_idx, dtype=np.uint32)
-    a = np.asarray(rm_msg, dtype=np.uint32)
-    if z.ndim != 3 or z.shape[2] != L5_DIM or z.shape[1] % 4 != 0:
-        raise ValueError(f"Expected z_tilde shape [N, B, 32] with B % 4 == 0, got {z.shape}")
-    n_vecs, b = int(z.shape[0]), int(z.shape[1])
+    z_raw = np.asarray(z_tilde)
+    h_raw = np.asarray(half_bit)
+    m_raw = np.asarray(coset_idx)
+    a_raw = np.asarray(rm_msg)
+    if z_raw.ndim != 3 or z_raw.shape[2] != L5_DIM or z_raw.shape[1] % 4 != 0:
+        raise ValueError(f"Expected z_tilde shape [N, B, 32] with B % 4 == 0, got {z_raw.shape}")
+    n_vecs, b = int(z_raw.shape[0]), int(z_raw.shape[1])
     c = b // 4
+    if h_raw.shape != (n_vecs, b) or m_raw.shape != (n_vecs, b) or a_raw.shape != (n_vecs, b):
+        raise ValueError("Mismatched L_5 metadata shapes")
+    mb_raw = np.asarray(compand_mode_bits) if compand_mode_bits is not None else None
+    if mb_raw is not None and mb_raw.shape != (n_vecs, b // 2):
+        raise ValueError(f"Expected compand_mode_bits shape {(n_vecs, b // 2)}, got {mb_raw.shape}")
+    q_raw = np.asarray(subgain_q6) if subgain_q6 is not None else None
+    if q_raw is not None and q_raw.shape != (n_vecs, b // 2):
+        raise ValueError(f"Expected subgain_q6 shape {(n_vecs, b // 2)}, got {q_raw.shape}")
     if n_vecs == 0:
         return np.empty((0, c * L5_R4_WORDS_PER_128D), dtype=np.uint32)
-    if h.shape != (n_vecs, b) or m.shape != (n_vecs, b) or a.shape != (n_vecs, b):
-        raise ValueError("Mismatched L_5 metadata shapes")
+
+    if z_raw.dtype.kind not in ("i", "u"):
+        raise ValueError(f"z_tilde must have integer dtype, got {z_raw.dtype}")
+    if h_raw.dtype.kind not in ("i", "u"):
+        raise ValueError(f"half_bit must have integer dtype, got {h_raw.dtype}")
+    if m_raw.dtype.kind not in ("i", "u"):
+        raise ValueError(f"coset_idx must have integer dtype, got {m_raw.dtype}")
+    if a_raw.dtype.kind not in ("i", "u"):
+        raise ValueError(f"rm_msg must have integer dtype, got {a_raw.dtype}")
+    if (not np.issubdtype(z_raw.dtype, np.unsignedinteger) and bool(np.any(z_raw < 0))) or bool(np.any(z_raw > 3)):
+        raise ValueError("z_tilde values out of range 0..3 for l5_r4")
+    if (not np.issubdtype(h_raw.dtype, np.unsignedinteger) and bool(np.any(h_raw < 0))) or bool(np.any(h_raw > 1)):
+        raise ValueError("half_bit values must be in {0, 1}")
+    if (not np.issubdtype(m_raw.dtype, np.unsignedinteger) and bool(np.any(m_raw < 0))) or bool(np.any(m_raw > 31)):
+        raise ValueError("coset_idx values out of range 0..31")
+    if (not np.issubdtype(a_raw.dtype, np.unsignedinteger) and bool(np.any(a_raw < 0))) or bool(np.any(a_raw > 65535)):
+        raise ValueError("rm_msg values out of range 0..65535")
+
+    z = z_raw.astype(np.uint32, copy=False)
+    h = h_raw.astype(np.uint32, copy=False)
+    m = m_raw.astype(np.uint32, copy=False)
+    a = a_raw.astype(np.uint32, copy=False)
 
     shifts31 = np.arange(31, dtype=np.uint32)
     shifts32 = np.arange(32, dtype=np.uint32)
     z_lsb_31 = np.sum((z[:, :, :31] & np.uint32(1)) << shifts31, axis=-1, dtype=np.uint32)
+    if validate_l5:
+        tables = _l5_vpack_tables()
+        c_mask = tables["rm_lo"][a & np.uint32(0xFF)] ^ tables["rm_hi"][(a >> np.uint32(8)) & np.uint32(0xFF)]
+        u_m = tables["u_tab"][m]
+        p_mask = np.uint32(tables["p_mask"])
+        t_par = ((p_mask >> m) & np.uint32(1)) ^ (_l5_popcount_u32(c_mask & u_m) & np.uint32(1))
+        z31_lsb = z[:, :, 31] & np.uint32(1)
+        cur_par = (_l5_popcount_u32(z_lsb_31) & np.uint32(1)) ^ z31_lsb
+        if not bool(np.all(cur_par == t_par)):
+            raise ValueError("Parity mismatch: non-L_5 vector passed to pack_l5_r4_codes_np")
+
     w0 = z_lsb_31 | ((h & np.uint32(1)) << np.uint32(31))
     w2 = np.sum(((z >> np.uint32(1)) & np.uint32(1)) << shifts32, axis=-1, dtype=np.uint32)
     a16 = a & np.uint32(0xFFFF)
     a_pair = a16[:, 0::2] | (a16[:, 1::2] << np.uint32(16))
 
     m4 = (m & np.uint32(31)).reshape(n_vecs, c, 4)
-    if compand_mode_bits is not None:
-        mb_raw = np.asarray(compand_mode_bits)
-        if mb_raw.shape != (n_vecs, b // 2):
-            raise ValueError(f"Expected compand_mode_bits shape {(n_vecs, b // 2)}, got {mb_raw.shape}")
-        if bool(np.any((mb_raw < 0) | (mb_raw > 1))):
+    if mb_raw is not None:
+        if mb_raw.dtype.kind not in ("i", "u", "b"):
+            raise ValueError(f"compand_mode_bits must have integer/bool dtype, got {mb_raw.dtype}")
+        if (
+            mb_raw.dtype.kind == "i" and bool(np.any(mb_raw < 0))
+        ) or bool(np.any(mb_raw > 1)):
             raise ValueError("compand_mode_bits values must be in {0, 1}")
         mb = mb_raw.astype(np.uint32, copy=False)
-        if subgain_q6 is None:
+        if q_raw is None:
             q5 = np.full((n_vecs, b // 2), 16, dtype=np.uint32)
         else:
-            q_raw = np.asarray(subgain_q6)
-            if q_raw.shape != (n_vecs, b // 2):
-                raise ValueError(f"Expected subgain_q6 shape {(n_vecs, b // 2)}, got {q_raw.shape}")
-            if bool(np.any((q_raw < 0) | (q_raw > 31))):
+            if q_raw.dtype.kind not in ("i", "u"):
+                raise ValueError(f"subgain_q6 must have integer dtype, got {q_raw.dtype}")
+            if (
+                not np.issubdtype(q_raw.dtype, np.unsignedinteger) and bool(np.any(q_raw < 0))
+            ) or bool(np.any(q_raw > 31)):
                 raise ValueError("subgain_q6 values must be in [0, 31] when compand_mode_bits is set")
             q5 = q_raw.astype(np.uint32, copy=False)
         q64 = ((mb << np.uint32(5)) | q5).reshape(n_vecs, c, 2)
-    elif subgain_q6 is None:
+    elif q_raw is None:
         q64 = np.full((n_vecs, c, 2), 32, dtype=np.uint32)
     else:
-        q_arr = np.asarray(subgain_q6, dtype=np.uint32)
-        if q_arr.shape != (n_vecs, b // 2):
-            raise ValueError(f"Expected subgain_q6 shape {(n_vecs, b // 2)}, got {q_arr.shape}")
-        q64 = (q_arr & np.uint32(0x3F)).reshape(n_vecs, c, 2)
+        if q_raw.dtype.kind not in ("i", "u"):
+            raise ValueError(f"subgain_q6 must have integer dtype, got {q_raw.dtype}")
+        if (
+            not np.issubdtype(q_raw.dtype, np.unsignedinteger) and bool(np.any(q_raw < 0))
+        ) or bool(np.any(q_raw > 63)):
+            raise ValueError("subgain_q6 values must be in [0, 63]")
+        q64 = q_raw.astype(np.uint32, copy=False).reshape(n_vecs, c, 2)
 
     m4_sub = (
         m4[:, :, 0]
@@ -1199,9 +1246,9 @@ def _build_l5_r4_pack_finalize_kernel(dim: int) -> Any:
         sum_g2yy += (gf * gf) * yy;
     }}
     float s_opt = (sum_g2yy > 1e-12f) ? (sum_gxy / sum_g2yy) : 0.0f;
-    half s_h = half(s_opt);
+    half s_h = half(clamp(s_opt, -65504.0f, 65504.0f));
     float sf = float(s_h);
-    half b_h = half(-0.5f * sf * sf * sum_g2yy);
+    half b_h = half(clamp(-0.5f * sf * sf * sum_g2yy, -65504.0f, 65504.0f));
 
     device uint* row = codes_out + (size_t)n * {out_words}u;
     #pragma unroll
@@ -1675,9 +1722,9 @@ constant float DUAL_LUT[64] = {{
     }}
 
     float s_opt = (sum_g2yy > 1e-12f) ? (sum_gxy / sum_g2yy) : 0.0f;
-    half s_h = half(s_opt);
+    half s_h = half(clamp(s_opt, -65504.0f, 65504.0f));
     float sf = float(s_h);
-    half b_h = half(-0.5f * sf * sf * sum_g2yy);
+    half b_h = half(clamp(-0.5f * sf * sf * sum_g2yy, -65504.0f, 65504.0f));
     sb_out[(size_t)n * 2u] = s_h;
     sb_out[(size_t)n * 2u + 1u] = b_h;
 """
@@ -1851,9 +1898,9 @@ def _finalize_l5_r4_dual_cpu(
     sum_gxy = np.sum(gf * xy_g, axis=-1)
     sum_g2yy = np.sum((gf * gf) * yy_g, axis=-1)
     s_opt = np.where(sum_g2yy > 1e-12, sum_gxy / np.maximum(sum_g2yy, 1e-12), 0.0)
-    s_f16 = s_opt.astype(np.float16)
+    s_f16 = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
     sf64 = s_f16.astype(np.float64)
-    b_f16 = (-0.5 * (sf64 * sf64) * sum_g2yy).astype(np.float16)
+    b_f16 = np.clip(-0.5 * (sf64 * sf64) * sum_g2yy, -65504.0, 65504.0).astype(np.float16)
 
     pick1_blk = np.repeat(pick1, 2, axis=-1)
     z_win = np.where(pick1_blk[..., None], z1, z0)
@@ -1903,6 +1950,8 @@ def encode_l5_r4(
     n_words = l5_r4_words_per_vec(dim)
     if n_vecs == 0:
         return np.empty((0, n_words), dtype=np.uint32), np.empty((0, 2), dtype=np.float16)
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("d_centered_rot must contain only finite values (found NaN or Inf)")
 
     l1, l2 = (4, 2) if encoder == "B2_4x2" else (1, 1)
     b = dim // L5_DIM
@@ -1994,9 +2043,9 @@ def encode_l5_r4(
         sum_gxy = np.sum(gf * xy_g, axis=-1)
         sum_g2yy = np.sum((gf * gf) * yy_g, axis=-1)
         s_opt = np.where(sum_g2yy > 1e-12, sum_gxy / np.maximum(sum_g2yy, 1e-12), 0.0)
-        s_f16 = s_opt.astype(np.float16)
+        s_f16 = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
         sf64 = s_f16.astype(np.float64)
-        b_f16 = (-0.5 * (sf64 * sf64) * sum_g2yy).astype(np.float16)
+        b_f16 = np.clip(-0.5 * (sf64 * sf64) * sum_g2yy, -65504.0, 65504.0).astype(np.float16)
 
         codes_out = pack_l5_r4_codes_np(z_b, h_b, m_b, a_b, subgain_q6=q_g)
         sb_out = np.ascontiguousarray(np.stack([s_f16, b_f16], axis=-1), dtype=np.float16)

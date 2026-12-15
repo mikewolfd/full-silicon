@@ -842,6 +842,8 @@ def _prep_half(
     np.ndarray | None,
 ]:
     """Exact float64 per-coordinate preparation for half ``h in {0, 1}``."""
+    if not bool(np.all(np.isfinite(y_half))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
     z_coords = _warped_z_coords_f64(z_max, c_z1, c_z2)
     if z_coords is not None:
         assert z_max is not None
@@ -1879,6 +1881,8 @@ def _decode_lk_batch(
 
     if n_vecs == 0:
         return best_d2, best_z, best_h, best_m, np.zeros((0,), dtype=np.uint16)
+    if not bool(np.all(np.isfinite(y))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
 
     m_cnt = 1 << k_level
     if batch_size is None:
@@ -2646,6 +2650,8 @@ def quantize_l5_block(
         raise ValueError(f"K={k_dim} must be divisible by group_size={group_size}")
     if fwht_block > 0 and k_dim % fwht_block != 0:
         raise ValueError(f"K={k_dim} must be divisible by fwht_block={fwht_block}")
+    if not bool(np.all(np.isfinite(w_f64))):
+        raise ValueError("w must contain only finite values (found NaN or Inf)")
 
     if fwht_block == 32:
         w_proc = fwht32_np(w_f64)
@@ -2680,6 +2686,8 @@ def quantize_l5_block(
     else:
         a_scale = None
         eff_grid = alpha_grid
+    if not eff_grid or not all(math.isfinite(float(a)) for a in eff_grid):
+        raise ValueError("alpha_grid must be non-empty and contain only finite values")
 
     best_err = np.full((g_tot,), np.inf, dtype=np.float64)
     best_z = np.zeros((g_tot, vecs_per_group, L5_DIM), dtype=np.uint8)
@@ -2704,7 +2712,7 @@ def quantize_l5_block(
             np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12),
             0.0,
         )
-        s_f16 = s_opt.astype(np.float16)
+        s_f16 = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
         xh = yg * s_f16.astype(np.float64)[:, None, None]
         err = np.sum((wg - xh) ** 2, axis=(1, 2))
         better = err < best_err
@@ -2894,7 +2902,7 @@ def pack_l5_fused_g64(
     h = np.asarray(half_bit, dtype=np.uint32)
     m = np.asarray(coset_idx, dtype=np.uint32)
     a = np.asarray(rm_msg, dtype=np.uint32)
-    sc = np.asarray(scales, dtype=np.float16)
+    sc_raw = np.asarray(scales)
 
     if z.ndim < 2 or z.shape[-1] != L5_DIM:
         raise ValueError(f"Expected z_tilde shape (*prefix, num_vecs, 32), got {z.shape}")
@@ -2905,8 +2913,16 @@ def pack_l5_fused_g64(
     num_groups = num_vecs // 2
     if h.shape != (*prefix, num_vecs) or m.shape != (*prefix, num_vecs) or a.shape != (*prefix, num_vecs):
         raise ValueError("Mismatched vector metadata shapes")
-    if sc.shape != (*prefix, num_groups):
-        raise ValueError(f"Expected scales shape {(*prefix, num_groups)}, got {sc.shape}")
+    if sc_raw.shape != (*prefix, num_groups):
+        raise ValueError(f"Expected scales shape {(*prefix, num_groups)}, got {sc_raw.shape}")
+    if sc_raw.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(f"Expected numeric scales array, got dtype {sc_raw.dtype}")
+    if not bool(np.all(np.isfinite(sc_raw))):
+        raise ValueError("Non-finite scale passed to pack_l5_fused_g64")
+    with np.errstate(over="ignore"):
+        sc = np.asarray(sc_raw, dtype=np.float16)
+    if not bool(np.all(np.isfinite(sc))):
+        raise ValueError("Non-finite scale passed to pack_l5_fused_g64 (overflows FP16 range)")
     if dg:
         if np.any(sc < np.float16(0.0)):
             raise ValueError("Negative scale passed to pack_l5_fused_g64 with dual_grid=True")
@@ -3412,7 +3428,8 @@ def _l5_validate_restore_hessian(
         if bool(np.any(h_arr < 0.0)):
             raise ValueError(f"1D h_diag must be non-negative, got min {float(np.min(h_arr))}")
         if damp_f > 0.0:
-            mean_h = float(np.mean(h_arr))
+            alive = h_arr > 1e-12
+            mean_h = float(np.mean(h_arr[alive])) if bool(np.any(alive)) else 0.0
             if mean_h > 0.0:
                 h_arr = h_arr + damp_f * mean_h
         return np.ascontiguousarray(h_arr, dtype=np.float64)
@@ -3422,7 +3439,9 @@ def _l5_validate_restore_hessian(
                 f"Expected 2D full-rank Hessian of shape ({k_dim}, {k_dim}), got {h_arr.shape}"
             )
         if damp_f > 0.0:
-            mean_d = float(np.mean(np.diag(h_arr)))
+            diag = np.diag(h_arr)
+            alive = diag > 1e-12
+            mean_d = float(np.mean(diag[alive])) if bool(np.any(alive)) else 0.0
             if mean_d > 0.0:
                 h_arr = h_arr + (damp_f * mean_d) * np.eye(k_dim, dtype=np.float64)
         return np.ascontiguousarray(h_arr, dtype=np.float64)
@@ -3893,6 +3912,8 @@ def quantize_l5_fused_g64_np(
         raise ValueError(f"K={k_dim} must be divisible by {L5_GROUP_SIZE}")
     if fwht_block > 0 and k_dim % fwht_block != 0:
         raise ValueError(f"K={k_dim} must be divisible by fwht_block={fwht_block}")
+    if not bool(np.all(np.isfinite(w_f64))):
+        raise ValueError("w must contain only finite values (found NaN or Inf)")
 
     if fwht_block == 32:
         w_proc = fwht32_np(w_f64)
@@ -3914,6 +3935,8 @@ def quantize_l5_fused_g64_np(
             eff_grid = DEFAULT_L5_ALPHA_GRID_R5
     else:
         eff_grid = alpha_grid
+    if not eff_grid or not all(math.isfinite(float(a)) for a in eff_grid):
+        raise ValueError("alpha_grid must be non-empty and contain only finite values")
 
     row_prefix = orig_shape[:-1]
     num_groups = k_dim // L5_GROUP_SIZE

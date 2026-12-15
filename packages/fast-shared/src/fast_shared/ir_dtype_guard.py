@@ -14,6 +14,15 @@ Targets known Apple Silicon M4 (Apple9) / M5+ (Apple10/NAX) silent performance &
      ANE warnings, FP16/ANE subnormal `< 2^-14` `clamp`/`rsqrt`/`layer_norm` eps constants,
      FP16 attention mask constants `< -65504.0` (`-1e9`, `-inf`), and uncast Python float literals
      in FP16 MIL builder ops.
+  7. MSL/PTQ safety rules (`fs-xh68`): lane-divergent `simd_shuffle*` (`METAL_DIVERGENT_SIMD_SHUFFLE`),
+     FP16 horizontal-add overflow before widening (`METAL_HALF_HADD_OVERFLOW`), inactive-lane zero-mask
+     scale multiplies (`METAL_INACTIVE_LANE_ZERO_MUL`), truncated `uint32` RNG in MLX benchmarks
+     (`MLX_BENCH_TRUNCATED_UINT32_RNG`), FP16 Viterbi state-0 anchoring (`METAL_FP16_VITERBI_STATE0_SHIFT`),
+     and curvature-weighted pre-Viterbi scale RMS init (`PTQ_CURVATURE_WEIGHTED_PRE_VITERBI_RMS`).
+  8. Signed 32-bit MSL pointer-offset wrap rule (`fs-ummu`, clean-room port of Blaze `TV-ADDR-WIDTH`):
+     catches unguarded signed `int`/`int32_t` multiplicative pointer indexing (`Buf[r * N + c]`,
+     `auto p = Buf + r * N;`, `int off = r * N + c; Buf[off]`) without 64-bit `size_t`/`ulong`/`uint64_t`
+     widening (`MSL_INT32_INDEX_WRAP`).
 """
 
 from __future__ import annotations
@@ -114,6 +123,1444 @@ _SMALL_ROW_BUF_NAME_RE = re.compile(
     r"(?:^|_)(?:scale_bias|scales|biases|norms|q_const|q_norm|q_delta|q_f16|q_c_rot|q_bits|q_planes|q_pad|params|meta|doc_offsets|cand_idx)(?:_|$)",
     re.IGNORECASE,
 )
+
+# Consolidated MSL / PTQ safety rule patterns (`fs-xh68`)
+_MSL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_MSL_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_MSL_SIMD_SHUFFLE_RE = re.compile(
+    r"\b(?:simd_shuffle(?:_xor|_up|_down|_rotate_up|_rotate_down)?|simd_broadcast)\s*\("
+)
+_MSL_IF_RE = re.compile(r"\bif\s*\(")
+_MSL_FOR_RE = re.compile(r"\bfor\s*\(")
+_MSL_LANE_DIVERGENT_COND_RE = re.compile(
+    r"\b(?:lane(?:_id|_k|_idx)?|simd_lane(?:_id)?|thread_index_in_simdgroup"
+    r"|sub2|sub_k|odd_l|g_valid|gv|col_valid|col_base|lane_valid|k_valid"
+    r"|tid(?:_in_tg)?|thread_position_in_threadgroup)\b"
+)
+_MSL_UNIFORM_SIMD_ID_RE = re.compile(
+    r"\b(?:tid(?:_in_tg)?|thread_position_in_threadgroup(?:\.x)?)\s*(?:>>\s*5u?|/\s*32u?)"
+)
+_MSL_FLOAT_CAST_RE = re.compile(r"(?:\bstatic_cast\s*<\s*float\s*>|\(\s*float\s*\)|\bfloat)\s*\(")
+_MSL_NON_HALF_VEC_TYPE_RE = re.compile(
+    r"\b(?:float|int|uint|short|ushort|char|uchar|long|ulong)[234]\b"
+)
+_MSL_PARAM_TYPE_START_RE = re.compile(
+    r"^(?:const|device|thread|threadgroup|constant|half|bfloat|float|int|uint|short|ushort|char|uchar|long|ulong|bool|size_t)\d*\b"
+)
+_MSL_VEC_LANE_HADD_RE = re.compile(
+    r"\b([A-Za-z_]\w*)(?:\[[^\]]+\])?\.[xyzwrgba]\s*[+-]\s*([A-Za-z_]\w*)(?:\[[^\]]+\])?\.[xyzwrgba]\b"
+)
+_MSL_INACTIVE_MASK_MUL_RE = re.compile(
+    r"(?:[\w)\]]\s*\*=\s*(?:g_valid|gv|col_valid|lane_valid|k_valid|\bg\s*<\s*\w+|\bcol_base\s*<\s*\w+)\s*\?\s*1\.0[fh]?\s*:\s*0\.0[fh]?"
+    r"|[\w)\]]\s*\*=?\s*(?:g_mask|lane_mask|valid_mask|col_mask|k_mask)\b"
+    r"|\b(?:g_mask|lane_mask|valid_mask|col_mask|k_mask)\s*\*\s*[\w(]"
+    r"|[\w)\]]\s*\*=?\s*(?:float|half|static_cast\s*<\s*(?:float|half)\s*>)\s*\(\s*(?:g_valid|gv|col_valid|lane_valid|k_valid)\s*\)"
+    r"|\b(?:float|half|static_cast\s*<\s*(?:float|half)\s*>)\s*\(\s*(?:g_valid|gv|col_valid|lane_valid|k_valid)\s*\)\s*\*\s*[\w(]"
+    r"|[\w)\]]\s*\*=?\s*\(\s*(?:g_valid|gv|col_valid|lane_valid|k_valid|\bg\s*<\s*\w+|\bcol_base\s*<\s*\w+)\s*\?\s*1\.0[fh]?\s*:\s*0\.0[fh]?\s*\)"
+    r"|\(\s*(?:g_valid|gv|col_valid|lane_valid|k_valid|\bg\s*<\s*\w+|\bcol_base\s*<\s*\w+)\s*\?\s*1\.0[fh]?\s*:\s*0\.0[fh]?\s*\)\s*\*\s*[\w(])"
+)
+_MSL_INACTIVE_MASK_VAR_DEF_RE = re.compile(
+    r"\b(?:float|half)\s+([A-Za-z_]\w*)\s*=\s*(?:"
+    r"\(?\s*(?:g_valid|gv|col_valid|lane_valid|k_valid|\bg\s*<\s*\w+|\bcol_base\s*<\s*\w+)\s*\)?\s*\?\s*1\.0[fh]?\s*:\s*0\.0[fh]?"
+    r"|(?:float|half)\s*\(\s*(?:g_valid|gv|col_valid|lane_valid|k_valid)\s*\))"
+)
+_MSL_TG_HALF_BUF_DECL_RE = re.compile(r"\bthreadgroup\s+half\s+([A-Za-z_]\w*)\s*\[")
+_MSL_TG_FLOAT_BUF_DECL_RE = re.compile(r"\bthreadgroup\s+float\s+([A-Za-z_]\w*)\s*\[")
+_MSL_A_BUF_STATE0_SHIFT_FRAG_RE = re.compile(
+    r"(?:\bfloat\s+[A-Za-z_]\w*\s*=\s*(?:static_cast\s*<\s*float\s*>|\(\s*float\s*\)|\bfloat)\s*\(\s*a_buf\s*\[[^\]]+\]\s*\[\s*0u?\s*\]\s*\)"
+    r"|-\s*(?:static_cast\s*<\s*float\s*>|\(\s*float\s*\)|\bfloat)\s*\(\s*a_buf\s*\[[^\]]+\]\s*\[\s*0u?\s*\]\s*\))"
+)
+_MSL_SYNTAX_HINT_RE = re.compile(
+    r"(?:\bsimd_shuffle|\bsimd_broadcast|\bthreadgroup\s+(?:half|float|uint|int|short)\b"
+    r"|\bas_type\s*<|\bfma\s*\(|\bdevice\s+|\bhalf[234]\b|\bfloat[234]\b|\buint[234]\b|;\s*(?://.*)?$)",
+    re.MULTILINE,
+)
+_EMBEDDED_PYTHON_FIXTURE_RE = re.compile(
+    r"(?:^|\n)\s*(?:import\s+\w+|from\s+\w+\s+import\s+|def\s+\w+\s*\(|class\s+\w+|mx\.fast\.metal_kernel\s*\()"
+)
+_CURVATURE_VAR_RE = re.compile(
+    r"^(?:om|om_\w+|omega\w*|h_diag\w*|h_eff\w*|hess\w*|curv\w*)$",
+    re.IGNORECASE,
+)
+_CURVATURE_SUM_VAR_RE = re.compile(
+    r"^(?:om_sum\w*|omega_sum\w*|sum_om\w*|h_sum\w*|curv_sum\w*|hess_sum\w*|om_e_sum\w*)$",
+    re.IGNORECASE,
+)
+_VITERBI_CONTEXT_RE = re.compile(r"(?:viterbi|trellis|xort)", re.IGNORECASE)
+_SKIP_MSL_CALL_CHAINS = frozenset(
+    {
+        "re.compile",
+        "re.search",
+        "re.match",
+        "re.finditer",
+        "re.findall",
+        "re.sub",
+        "re.fullmatch",
+        "self._emit",
+        "self._emit_once",
+        "self._emit_coreml_once",
+        "GuardFinding",
+        "check_mlx_source",
+        "ir_dtype_guard.check_mlx_source",
+        "pytest.raises",
+    }
+)
+
+
+def _strip_msl_comments(text: str) -> str:
+    """Strip C++/MSL `//` and `/* ... */` comments while preserving exact line breaks."""
+    no_block = _MSL_BLOCK_COMMENT_RE.sub(
+        lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)),
+        text,
+    )
+    return _MSL_LINE_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), no_block)
+
+
+def _msl_is_in_ternary_arm(clean_src: str, call_start: int) -> bool:
+    """Return True if a call at `call_start` sits inside the `? ...` or `: ...` arm of a ternary.
+
+    Uses parenthesis-depth-aware backward scanning so C++ scope `::` (e.g. `metal::max(..., simd_shuffle_xor)`)
+    and uniform shuffles whose *arguments* use ternaries (e.g. `simd_shuffle_xor(odd_l ? v0 : v1, 1)`)
+    or closed prior ternaries (`(odd_l ? v1 : v0) + simd_shuffle_xor(...)`) never false-trigger.
+    """
+    i = call_start - 1
+    paren_depth = 0
+    in_prior_arg = False
+    n = len(clean_src)
+    while i >= 0:
+        ch = clean_src[i]
+        if ch in (";", "{", "}"):
+            return False
+        if ch == ")":
+            paren_depth += 1
+        elif ch == "(":
+            if paren_depth > 0:
+                paren_depth -= 1
+            else:
+                # Stepped out of an enclosing call/grouping `( ... )`;
+                # any earlier `,` belonged to a sibling argument inside it.
+                in_prior_arg = False
+        elif paren_depth == 0:
+            if ch == ",":
+                in_prior_arg = True
+            elif not in_prior_arg:
+                if ch == "?":
+                    return True
+                if ch == ":":
+                    prev_is_colon = i > 0 and clean_src[i - 1] == ":"
+                    next_is_colon = i + 1 < n and clean_src[i + 1] == ":"
+                    if prev_is_colon:
+                        i -= 1
+                    elif not next_is_colon:
+                        # Potential false arm of `cond ? a : simd_shuffle(...)`;
+                        # keep scanning left for its matching `?`.
+                        pass
+        i -= 1
+    return False
+
+
+def _find_msl_divergent_simd_shuffles(clean_src: str) -> list[tuple[int, str]]:
+    """Detect `simd_shuffle*` / `simd_broadcast` inside ternary arms or lane-divergent `if` branches."""
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+
+    # 1. Ternary-arm check (`cond ? simd_shuffle*(...) : ...` or `cond ? ... : simd_shuffle*(...)`)
+    for m in _MSL_SIMD_SHUFFLE_RE.finditer(clean_src):
+        if _msl_is_in_ternary_arm(clean_src, m.start()):
+            rel_line = clean_src.count("\n", 0, m.start())
+            if rel_line not in seen_lines:
+                seen_lines.add(rel_line)
+                fn_name = m.group(0).split("(")[0].strip()
+                hits.append(
+                    (
+                        rel_line,
+                        f"`{fn_name}` placed inside one arm of a ternary (`?:`) executes in lane-divergent control flow (UB on Apple GPU); hoist `{fn_name}` into a uniform temporary before the ternary.",
+                    )
+                )
+
+    # 2. Enclosing lane-divergent `if (...)`, `else`, and `for (...)` check
+    stack: list[tuple[str, str]] = []
+    last_popped: tuple[str, str] | None = None
+    pending_else_div: tuple[str, str] | None = None
+    i = 0
+    n = len(clean_src)
+    while i < n:
+        ch = clean_src[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "{":
+            stack.append(("block", ""))
+            last_popped = None
+            pending_else_div = None
+            i += 1
+            continue
+        if ch == "}":
+            last_popped = stack.pop() if stack else None
+            pending_else_div = None
+            i += 1
+            continue
+        is_word_start = i == 0 or not (clean_src[i - 1].isalnum() or clean_src[i - 1] == "_")
+        if (
+            is_word_start
+            and clean_src.startswith("else", i)
+            and (i + 4 == n or not (clean_src[i + 4].isalnum() or clean_src[i + 4] == "_"))
+        ):
+            prev_pop = last_popped
+            last_popped = None
+            pending_else_div = None
+            nxt = i + 4
+            while nxt < n and clean_src[nxt].isspace():
+                nxt += 1
+            is_prev_div_if = prev_pop is not None and prev_pop[0] == "div_if"
+            if (
+                nxt < n
+                and clean_src.startswith("if", nxt)
+                and (nxt + 2 == n or not (clean_src[nxt + 2].isalnum() or clean_src[nxt + 2] == "_"))
+            ):
+                if is_prev_div_if:
+                    pending_else_div = prev_pop
+                i = nxt
+                continue
+            if nxt < n and clean_src[nxt] == "{":
+                if is_prev_div_if and prev_pop is not None:
+                    stack.append(("div_if", f"else` of `{prev_pop[1]}"))
+                else:
+                    stack.append(("block", ""))
+                i = nxt + 1
+                continue
+            if is_prev_div_if and prev_pop is not None:
+                semi = clean_src.find(";", nxt)
+                if semi != -1:
+                    stmt = clean_src[nxt : semi + 1]
+                    m_sh = _MSL_SIMD_SHUFFLE_RE.search(stmt)
+                    if m_sh is not None:
+                        pos = nxt + m_sh.start()
+                        rel_line = clean_src.count("\n", 0, pos)
+                        if rel_line not in seen_lines:
+                            seen_lines.add(rel_line)
+                            fn_name = m_sh.group(0).split("(")[0].strip()
+                            hits.append(
+                                (
+                                    rel_line,
+                                    f"`{fn_name}` inside lane-divergent `else` of `{prev_pop[1]}` violates Metal uniform control-flow requirement; hoist `{fn_name}` before the branch.",
+                                )
+                            )
+            i = nxt
+            continue
+        if is_word_start and clean_src.startswith("if", i):
+            m_if = _MSL_IF_RE.match(clean_src, i)
+            if m_if is not None:
+                inherited_div = pending_else_div
+                last_popped = None
+                pending_else_div = None
+                j = m_if.end() - 1
+                d = 0
+                k = j
+                while k < n:
+                    if clean_src[k] == "(":
+                        d += 1
+                    elif clean_src[k] == ")":
+                        d -= 1
+                        if d == 0:
+                            break
+                    k += 1
+                if k < n and d == 0:
+                    cond = clean_src[j + 1 : k].strip()
+                    cond_norm = _MSL_UNIFORM_SIMD_ID_RE.sub("", cond)
+                    is_div_cond = bool(_MSL_LANE_DIVERGENT_COND_RE.search(cond_norm)) or (inherited_div is not None)
+                    label = f"if ({cond})"
+                    nxt = k + 1
+                    while nxt < n and clean_src[nxt].isspace():
+                        nxt += 1
+                    if nxt < n and clean_src[nxt] == "{":
+                        stack.append(("div_if" if is_div_cond else "if", label))
+                        i = nxt + 1
+                        continue
+                    if is_div_cond:
+                        semi = clean_src.find(";", nxt)
+                        if semi != -1:
+                            stmt = clean_src[nxt : semi + 1]
+                            m_sh = _MSL_SIMD_SHUFFLE_RE.search(stmt)
+                            if m_sh is not None:
+                                pos = nxt + m_sh.start()
+                                rel_line = clean_src.count("\n", 0, pos)
+                                if rel_line not in seen_lines:
+                                    seen_lines.add(rel_line)
+                                    fn_name = m_sh.group(0).split("(")[0].strip()
+                                    hits.append(
+                                        (
+                                            rel_line,
+                                            f"`{fn_name}` inside lane-divergent `{label}` violates Metal uniform control-flow requirement; hoist `{fn_name}` before the branch.",
+                                        )
+                                    )
+                            if "{" not in stmt and "}" not in stmt and not _MSL_IF_RE.search(stmt) and not _MSL_FOR_RE.search(stmt):
+                                last_popped = ("div_if", label)
+                                i = semi + 1
+                                continue
+                    i = nxt
+                    continue
+        if is_word_start and clean_src.startswith("for", i):
+            m_for = _MSL_FOR_RE.match(clean_src, i)
+            if m_for is not None:
+                last_popped = None
+                pending_else_div = None
+                j = m_for.end() - 1
+                d = 0
+                k = j
+                while k < n:
+                    if clean_src[k] == "(":
+                        d += 1
+                    elif clean_src[k] == ")":
+                        d -= 1
+                        if d == 0:
+                            break
+                    k += 1
+                if k < n and d == 0:
+                    hdr = clean_src[j + 1 : k].strip()
+                    hdr_norm = _MSL_UNIFORM_SIMD_ID_RE.sub("", hdr)
+                    is_div_for = bool(_MSL_LANE_DIVERGENT_COND_RE.search(hdr_norm))
+                    label = f"for ({hdr})"
+                    nxt = k + 1
+                    while nxt < n and clean_src[nxt].isspace():
+                        nxt += 1
+                    if nxt < n and clean_src[nxt] == "{":
+                        stack.append(("div_for" if is_div_for else "for", label))
+                        i = nxt + 1
+                        continue
+                    if is_div_for:
+                        semi = clean_src.find(";", nxt)
+                        if semi != -1:
+                            stmt = clean_src[nxt : semi + 1]
+                            m_sh = _MSL_SIMD_SHUFFLE_RE.search(stmt)
+                            if m_sh is not None:
+                                pos = nxt + m_sh.start()
+                                rel_line = clean_src.count("\n", 0, pos)
+                                if rel_line not in seen_lines:
+                                    seen_lines.add(rel_line)
+                                    fn_name = m_sh.group(0).split("(")[0].strip()
+                                    hits.append(
+                                        (
+                                            rel_line,
+                                            f"`{fn_name}` inside lane-divergent `{label}` violates Metal uniform control-flow requirement; hoist `{fn_name}` outside the divergent loop.",
+                                        )
+                                    )
+                    i = nxt
+                    continue
+        last_popped = None
+        pending_else_div = None
+        if is_word_start and clean_src.startswith("simd_", i):
+            m_sh = _MSL_SIMD_SHUFFLE_RE.match(clean_src, i)
+            if m_sh is not None:
+                div_conds = [label for kind, label in stack if kind in ("div_if", "div_for")]
+                if div_conds:
+                    rel_line = clean_src.count("\n", 0, i)
+                    if rel_line not in seen_lines:
+                        seen_lines.add(rel_line)
+                        fn_name = m_sh.group(0).split("(")[0].strip()
+                        hits.append(
+                            (
+                                rel_line,
+                                f"`{fn_name}` inside lane-divergent `{div_conds[-1]}` violates Metal uniform control-flow requirement; hoist `{fn_name}` before the branch.",
+                            )
+                        )
+                i = m_sh.end()
+                continue
+        i += 1
+    return hits
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Given `open_idx` pointing at `(`, return `(inner_text, close_idx)` or None."""
+    n = len(text)
+    if open_idx >= n or text[open_idx] != "(":
+        return None
+    depth = 0
+    for j in range(open_idx, n):
+        c = text[j]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : j], j
+    return None
+
+
+def _strip_inner_float_casts(expr: str) -> str:
+    """Replace nested `float(...)` / `(float)(...)` / `static_cast<float>(...)` subexpressions with `_F_`."""
+    out = expr
+    for _ in range(8):
+        m = _MSL_FLOAT_CAST_RE.search(out)
+        if m is None:
+            break
+        res = _extract_balanced_parens(out, m.end() - 1)
+        if res is None:
+            break
+        _, close_idx = res
+        out = out[: m.start()] + "_F_" + out[close_idx + 1 :]
+    return out
+
+
+def _extract_non_half_vec_vars(clean_src: str) -> set[str]:
+    """Extract variable names declared with non-`half` vector types (`float2..4`, `int2..4`, etc.),
+    including initialized comma-separated declarators such as `int2 iv0 = int2(1,2), iv1 = int2(3,4);`."""
+    out: set[str] = set()
+    n = len(clean_src)
+    for m in _MSL_NON_HALF_VEC_TYPE_RE.finditer(clean_src):
+        pos = m.end()
+        while pos < n and clean_src[pos] in " \t\r\n*&":
+            pos += 1
+        if pos >= n or not (clean_src[pos].isalpha() or clean_src[pos] == "_"):
+            continue
+        # Scan the declarator list up to `;`, `{`, `}`, or unmatched `)`, splitting at depth-0 commas.
+        depth_p = 0
+        depth_b = 0
+        depth_c = 0
+        chunks: list[str] = []
+        chunk_start = pos
+        k = pos
+        while k < n:
+            ch = clean_src[k]
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")":
+                if depth_p == 0:
+                    break
+                depth_p -= 1
+            elif ch == "[":
+                depth_b += 1
+            elif ch == "]":
+                depth_b = max(0, depth_b - 1)
+            elif ch == "{":
+                depth_c += 1
+            elif ch == "}":
+                if depth_c == 0:
+                    break
+                depth_c -= 1
+            elif depth_p == 0 and depth_b == 0 and depth_c == 0:
+                if ch == ";":
+                    break
+                if ch == ",":
+                    chunks.append(clean_src[chunk_start:k])
+                    chunk_start = k + 1
+            k += 1
+        chunks.append(clean_src[chunk_start:k])
+        for idx, chunk in enumerate(chunks):
+            c = chunk.lstrip(" \t\r\n*&")
+            if not c:
+                continue
+            if idx > 0 and _MSL_PARAM_TYPE_START_RE.match(c):
+                # Parameter list moved on to a different typed parameter (e.g. `, half2 hv`).
+                break
+            vm = re.match(r"([A-Za-z_]\w*)", c)
+            if vm is not None:
+                out.add(vm.group(1))
+    return out
+
+
+def _find_msl_half_hadd_overflows(clean_src: str) -> list[tuple[int, str]]:
+    """Detect `float(h.x + h.y)` horizontal sums that add `half` lanes before widening to FP32."""
+    non_half_vars = _extract_non_half_vec_vars(clean_src)
+
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+    for m in _MSL_FLOAT_CAST_RE.finditer(clean_src):
+        res = _extract_balanced_parens(clean_src, m.end() - 1)
+        if res is None:
+            continue
+        inner, _ = res
+        if "." not in inner or ("+" not in inner and "-" not in inner):
+            continue
+        stripped = _strip_inner_float_casts(inner)
+        hm = _MSL_VEC_LANE_HADD_RE.search(stripped)
+        if hm is None:
+            continue
+        v1, v2 = hm.group(1), hm.group(2)
+        if v1 in non_half_vars and v2 in non_half_vars:
+            continue
+        rel_line = clean_src.count("\n", 0, m.start())
+        if rel_line not in seen_lines:
+            seen_lines.add(rel_line)
+            hits.append(
+                (
+                    rel_line,
+                    f"Horizontal vector sum `{hm.group(0)}` is evaluated in `half` before widening to `float` (overflows FP16 at >65504); pre-widen each lane (`float({v1}.x) + float({v2}.y)`).",
+                )
+            )
+    return hits
+
+
+def _find_msl_inactive_lane_zero_mul(clean_src: str) -> list[tuple[int, str]]:
+    """Detect inactive-lane zero-mask multiplies (`* g_mask` / `* float(g_valid)`) causing `Inf * 0 -> NaN`."""
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+
+    for m in _MSL_INACTIVE_MASK_MUL_RE.finditer(clean_src):
+        rel_line = clean_src.count("\n", 0, m.start())
+        if rel_line not in seen_lines:
+            seen_lines.add(rel_line)
+            hits.append(
+                (
+                    rel_line,
+                    f"Inactive-lane zero-mask multiplication `{m.group(0).strip()}` triggers IEEE-754 `Inf * 0.0f -> NaN` on trailing-K / clamped lanes; use unmasked scale loads with an `if (g_valid)` / `if (col_valid)` guard instead.",
+                )
+            )
+
+    mask_vars = {dm.group(1) for dm in _MSL_INACTIVE_MASK_VAR_DEF_RE.finditer(clean_src)}
+    for mv in sorted(mask_vars):
+        esc = re.escape(mv)
+        pat = re.compile(rf"(?:[\w)\]]\s*\*=?\s*\b{esc}\b|\b{esc}\b\s*\*\s*[\w(])")
+        for m in pat.finditer(clean_src):
+            rel_line = clean_src.count("\n", 0, m.start())
+            if rel_line not in seen_lines:
+                seen_lines.add(rel_line)
+                hits.append(
+                    (
+                        rel_line,
+                        f"Inactive-lane float mask `{mv}` multiplied in `{m.group(0).strip()}` triggers `Inf * 0.0f -> NaN` on clamped lanes; guard accumulation with `if (g_valid)` / `if (col_valid)` instead.",
+                    )
+                )
+    return hits
+
+
+def _find_msl_fp16_viterbi_state0_shift(clean_src: str) -> list[tuple[int, str]]:
+    """Detect FP16 Viterbi DP kernels anchoring cost shifts to state 0 (`a_buf[...][0]`) instead of global `simd_min`."""
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+
+    half_bufs = {m.group(1) for m in _MSL_TG_HALF_BUF_DECL_RE.finditer(clean_src)}
+    float_bufs = {m.group(1) for m in _MSL_TG_FLOAT_BUF_DECL_RE.finditer(clean_src)}
+    opt_float_open = r"(?:(?:static_cast\s*<\s*float\s*>|\(\s*float\s*\)|\bfloat)\s*\(\s*)?"
+
+    for buf in sorted(half_bufs):
+        esc = re.escape(buf)
+        sub_re = re.compile(rf"-\s*{opt_float_open}\b{esc}\s*(?:\[[^\]]+\])?\s*\[\s*0u?\s*\]")
+        for m in sub_re.finditer(clean_src):
+            rel_line = clean_src.count("\n", 0, m.start())
+            if rel_line not in seen_lines:
+                seen_lines.add(rel_line)
+                hits.append(
+                    (
+                        rel_line,
+                        f"FP16 Viterbi buffer `{buf}` subtracts state-0 cost `{buf}[...][0]` instead of true global `simd_min` `step_min`, which pushes winning states into coarse FP16 exponents / clipping under outlier curvature.",
+                    )
+                )
+        assign_re = re.compile(
+            rf"\b(?:float|half)\s+([A-Za-z_]\w*)\s*=\s*{opt_float_open}\b{esc}\s*(?:\[[^\]]+\])?\s*\[\s*0u?\s*\]"
+        )
+        for m in assign_re.finditer(clean_src):
+            vname = m.group(1)
+            vlow = vname.lower()
+            used_as_sub = bool(re.search(rf"-\s*\b{re.escape(vname)}\b", clean_src))
+            is_shift_name = any(tok in vlow for tok in ("shift", "base", "anchor", "ref", "off", "min"))
+            if used_as_sub or is_shift_name:
+                rel_line = clean_src.count("\n", 0, m.start())
+                if rel_line not in seen_lines:
+                    seen_lines.add(rel_line)
+                    hits.append(
+                        (
+                            rel_line,
+                            f"FP16 Viterbi buffer `{buf}` anchors `{vname}` to state 0 (`{buf}[...][0]`) instead of global `simd_min` `step_min`; compute per-step global minimum via `simd_min`.",
+                        )
+                    )
+
+    if "a_buf" not in float_bufs:
+        for m in _MSL_A_BUF_STATE0_SHIFT_FRAG_RE.finditer(clean_src):
+            rel_line = clean_src.count("\n", 0, m.start())
+            if rel_line not in seen_lines:
+                seen_lines.add(rel_line)
+                hits.append(
+                    (
+                        rel_line,
+                        "FP16 Viterbi DP anchors shift to `float(a_buf[...][0])` instead of true global `simd_min` `step_min`; replace state-0 subtraction with per-step global `simd_min`.",
+                    )
+                )
+    return hits
+
+
+# Signed 32-bit MSL pointer-offset wrap patterns (`fs-ummu`, Blaze `TV-ADDR-WIDTH`)
+_MSL_CPP_HOST_RE = re.compile(
+    r"(?:\bstd::|#include\s*<(?:vector|cstdio|cmath|cstring|cstdint|algorithm|arm_neon\.h|immintrin\.h)>|\bextern\s+\"C\"|\bint\s+main\s*\()"
+)
+_MSL_INDEX_CTX_RE = re.compile(
+    r"(?:\bthread_position_in_grid|\bthreadgroup_position_in_grid|\bthread_position_in_threadgroup"
+    r"|\bthread_index_in_simdgroup|\bsimdgroup_index_in_threadgroup|\bthread_index_in_threadgroup"
+    r"|\bthreadgroup_barrier|\bthreadgroup\s+|\bdevice\s+|\bconstant\s+|\bsimd_shuffle|\bsimd_sum|\bsimd_max"
+    r"|\bget_multidimensional_index|\bcooperative_tensor|\bmatmul2d|\bdextents\s*<|\bkernel\s+void\b)"
+)
+_MSL_WIDE_TYPE_RE = re.compile(r"\b(?:size_t|ulong|uint64_t|int64_t|long|ptrdiff_t)\b")
+_MSL_SIGNED_INT32_DECL_RE = re.compile(r"\b(?:(?:const|constant)\s+)?(?:int|int32_t)\s+")
+_MSL_CONSTEXPR_INT32_DECL_RE = re.compile(r"\bconstexpr\s+(?:(?:const|constant)\s+)?(?:int|int32_t)\s+")
+_MSL_UINT32_DECL_RE = re.compile(r"\b(?:(?:const|constant)\s+)?(?:uint|uint32_t)\s+")
+_MSL_WIDE_DECL_RE = re.compile(
+    r"\b(?:(?:const|constant)\s+)?(?:size_t|ulong|uint64_t|int64_t|long|ptrdiff_t)\s+"
+)
+_MSL_FLOAT_DECL_RE = re.compile(
+    r"\b(?:(?:const|constant|constexpr)\s+)?(?:float|half|bfloat|bfloat16_t|double)\s+"
+)
+_MSL_BOOL_DECL_RE = re.compile(r"\b(?:(?:const|constant|constexpr)\s+)?bool\s+")
+_MSL_FLOAT_EXPR_RE = re.compile(
+    r"(?:\b(?:float|half|bfloat|bfloat16_t|double)\b|\b\d+\.\d*(?:[eE][+-]?\d+)?[fh]?|\b\d+[eE][+-]?\d+[fh]?)"
+)
+_MSL_LOCAL_ARR_RE = re.compile(
+    r"\b(?:threadgroup|thread)\s+(?:const\s+)?[\w:]+\s*(?:\*\s*)?([A-Za-z_]\w*)\b"
+    r"|\b(?:float|half|bfloat|bfloat16_t|int|uint|short|ushort|char|uchar|bool|int8_t|uint8_t|int16_t|uint16_t|int32_t|uint32_t|uint64_t|int64_t|size_t)\d*\s+([A-Za-z_]\w*)\s*\["
+)
+_MSL_KNOWN_PTR_DECL_RE = re.compile(
+    r"\b(?:device|constant)\s+(?:const\s+)?[\w:]+\s*\*\s*(?:const\s+)?([A-Za-z_]\w*)\b"
+)
+_MSL_PTR_INIT_HEAD_RE = re.compile(
+    r"\b(?:(auto)\s+|(?:const\s+)?(?:device|constant)\s+(?:const\s+)?[\w:]+\s*\*\s*(?:const\s+)?)([A-Za-z_]\w*)\s*="
+)
+_MSL_PTR_ADD_RHS_RE = re.compile(
+    r"^\s*(?:const_cast\s*<[^>]+>\s*\(\s*)?([A-Za-z_]\w*)\s*\+\s*(.+)$",
+    re.DOTALL,
+)
+_MSL_DEREF_PTR_RE = re.compile(
+    r"(?:^|[=(,;{}\?:\+\-!~]|\breturn)\s*\*\s*(?:(?:reinterpret_cast|const_cast)\s*<[^>]+>\s*)?\(?\s*([A-Za-z_]\w*)\b"
+)
+_MSL_DECL_BEFORE_ARR_RE = re.compile(
+    r"(?:\b(?:threadgroup|thread|device|constant|const|constexpr|static|float|half|bfloat|bfloat16_t|int|uint|short|ushort|char|uchar|bool|size_t|ulong|long|int8_t|uint8_t|int16_t|uint16_t|int32_t|uint32_t|int64_t|uint64_t|T|InT|OutT|StT|StInT|StOutT|AccT|WeightT|ScaleT)\d*|>)\s*$"
+)
+_MSL_LANE_INIT_RE = re.compile(
+    r"\b(?:thread_index_in_simdgroup|simdgroup_index_in_threadgroup|thread_position_in_threadgroup)\b"
+    r"|\b(?:lane|tid)\s*&\s*(?:31|15|7|3)u?\b"
+    r"|\b(?:tid)\s*>>\s*5u?\b"
+)
+_MSL_FOR_INT_RE = re.compile(
+    r"\bfor\s*\(\s*(?:int|int32_t)\s+([A-Za-z_]\w*)\s*=\s*([^;]+);\s*\1\s*<=?\s*([A-Za-z_]\w*|\d+)\s*;"
+)
+_MSL_SUBSCRIPT_START_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\[")
+_MSL_SUBSCRIPT_SKIP_KW = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "switch",
+        "return",
+        "sizeof",
+        "alignof",
+        "decltype",
+        "case",
+        "threadgroup",
+        "device",
+        "constant",
+    }
+)
+_MSL_IDENT_RE = re.compile(r"\b[A-Za-z_]\w*\b")
+_MSL_INT_LIT_RE = re.compile(r"^\(?([+-]?(?:0[xX][0-9a-fA-F]+|\d+))[uUlL]*\)?$")
+_MSL_WIDE_CAST_SUFFIX_RE = re.compile(
+    r"\b(?:size_t|ulong|uint64_t|int64_t|long|ptrdiff_t)\s*[)>]\s*$"
+)
+_MSL_CAST_TYPE_KW = frozenset(
+    {
+        "int",
+        "int32_t",
+        "uint",
+        "uint32_t",
+        "short",
+        "ushort",
+        "char",
+        "uchar",
+        "float",
+        "half",
+        "bfloat",
+        "static_cast",
+        "reinterpret_cast",
+        "const_cast",
+        "bool",
+        "true",
+        "false",
+    }
+)
+
+
+def _parse_msl_int_lit(term: str) -> int | None:
+    """Parse an integer literal term (stripping simple enclosing parens and U/L suffixes)."""
+    s = term.strip()
+    while s.startswith("(") and s.endswith(")"):
+        inner = s[1:-1].strip()
+        if "(" in inner or ")" in inner:
+            break
+        s = inner
+    m = _MSL_INT_LIT_RE.match(s)
+    if m is None:
+        return None
+    try:
+        return int(m.group(1), 0)
+    except ValueError:
+        return None
+
+
+def _find_msl_stmt_end(clean_src: str, pos: int) -> int:
+    """Return end index (exclusive) of the MSL statement or brace block starting at `pos`."""
+    n = len(clean_src)
+    while pos < n and clean_src[pos] in " \t\r\n":
+        pos += 1
+    if pos >= n:
+        return n
+    if clean_src[pos] == "{":
+        depth = 0
+        k = pos
+        while k < n:
+            if clean_src[k] == "{":
+                depth += 1
+            elif clean_src[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    return k + 1
+            k += 1
+        return n
+    if clean_src.startswith("#pragma", pos):
+        nl = clean_src.find("\n", pos)
+        if nl != -1:
+            return _find_msl_stmt_end(clean_src, nl + 1)
+    for kw in ("for", "if", "while"):
+        kw_end = pos + len(kw)
+        if clean_src.startswith(kw, pos) and kw_end < n and not (clean_src[kw_end].isalnum() or clean_src[kw_end] == "_"):
+            p = kw_end
+            while p < n and clean_src[p] in " \t\r\n":
+                p += 1
+            if p < n and clean_src[p] == "(":
+                res = _extract_balanced_parens(clean_src, p)
+                if res is not None:
+                    return _find_msl_stmt_end(clean_src, res[1] + 1)
+    semi = clean_src.find(";", pos)
+    return (semi + 1) if semi != -1 else n
+
+
+def _extract_msl_scalar_decls(
+    clean_src: str,
+    type_re: re.Pattern[str],
+    *,
+    exclude_constexpr: bool = False,
+    exclude_int_modifiers: bool = False,
+) -> list[tuple[int, str, str]]:
+    """Return `[(decl_pos, var_name, init_expr), ...]` for MSL scalar declarations matching `type_re`."""
+    out: list[tuple[int, str, str]] = []
+    n = len(clean_src)
+    for m in type_re.finditer(clean_src):
+        pre = clean_src[max(0, m.start() - 16) : m.start()]
+        if exclude_int_modifiers and re.search(r"\b(?:unsigned|signed|long|short)\s+$", pre):
+            continue
+        if exclude_constexpr and re.search(r"\bconstexpr\s+$", pre):
+            continue
+        pre64 = clean_src[max(0, m.start() - 64) : m.start()]
+        if re.search(r"\btemplate\s*<[^>;{}]*$", pre64):
+            continue
+        pos = m.end()
+        while pos < n and clean_src[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n or clean_src[pos] in "*&":
+            continue
+        if not (clean_src[pos].isalpha() or clean_src[pos] == "_"):
+            continue
+        dp = db = dc = 0
+        chunks: list[tuple[int, str]] = []
+        chunk_start = pos
+        k = pos
+        while k < n:
+            ch = clean_src[k]
+            if ch == "(":
+                dp += 1
+            elif ch == ")":
+                if dp == 0:
+                    break
+                dp -= 1
+            elif ch == "[":
+                db += 1
+            elif ch == "]":
+                db = max(0, db - 1)
+            elif ch == "{":
+                dc += 1
+            elif ch == "}":
+                if dc == 0:
+                    break
+                dc -= 1
+            elif dp == 0 and db == 0 and dc == 0:
+                if ch == ";":
+                    break
+                if ch == ",":
+                    chunks.append((chunk_start, clean_src[chunk_start:k]))
+                    chunk_start = k + 1
+            k += 1
+        chunks.append((chunk_start, clean_src[chunk_start:k]))
+        for idx, (cpos, ch_s) in enumerate(chunks):
+            c = ch_s.lstrip(" \t\r\n")
+            if not c or c[0] in "*&":
+                continue
+            if idx > 0 and _MSL_PARAM_TYPE_START_RE.match(c):
+                break
+            vm = re.match(r"([A-Za-z_]\w*)", c)
+            if vm is None:
+                continue
+            vname = vm.group(1)
+            rest = c[vm.end() :].lstrip()
+            if rest.startswith(("(", "[")):
+                continue
+            init_expr = rest[1:].strip() if rest.startswith("=") else ""
+            out.append((cpos, vname, init_expr))
+    return out
+
+
+def _extract_mul_operand_left(expr: str, star_idx: int) -> tuple[str, int]:
+    """Scan backward from `*` at `star_idx` to extract the immediate multiplicative LHS and its start index."""
+    j = star_idx - 1
+    while j >= 0 and expr[j] in " \t\r\n":
+        j -= 1
+    if j < 0:
+        return "", star_idx
+    end = j + 1
+    if expr[j] == ")":
+        depth = 0
+        while j >= 0:
+            if expr[j] == ")":
+                depth += 1
+            elif expr[j] == "(":
+                depth -= 1
+                if depth == 0:
+                    break
+            j -= 1
+        if j < 0:
+            return "", star_idx
+        p = j - 1
+        while p >= 0 and expr[p] in " \t":
+            p -= 1
+        # Include C++ template cast prefix e.g. `static_cast<size_t>(x)`
+        if p >= 0 and expr[p] == ">":
+            ad = 0
+            q = p
+            while q >= 0:
+                if expr[q] == ">":
+                    ad += 1
+                elif expr[q] == "<":
+                    ad -= 1
+                    if ad == 0:
+                        break
+                q -= 1
+            if q >= 0:
+                w = q - 1
+                while w >= 0 and expr[w] in " \t":
+                    w -= 1
+                if w >= 0 and (expr[w].isalnum() or expr[w] == "_"):
+                    while w >= 0 and (expr[w].isalnum() or expr[w] == "_"):
+                        w -= 1
+                    return expr[w + 1 : end], w + 1
+        # Include function-style cast prefix e.g. `size_t(...)`, `int(...)`
+        if p >= 0 and (expr[p].isalnum() or expr[p] == "_"):
+            w = p
+            while w >= 0 and (expr[w].isalnum() or expr[w] == "_"):
+                w -= 1
+            return expr[w + 1 : end], w + 1
+        return expr[j:end], j
+    if expr[j] == "]":
+        depth = 0
+        while j >= 0:
+            if expr[j] == "]":
+                depth += 1
+            elif expr[j] == "[":
+                depth -= 1
+                if depth == 0:
+                    break
+            j -= 1
+        if j < 0:
+            return "", star_idx
+        p = j - 1
+        while p >= 0 and expr[p] in " \t":
+            p -= 1
+        while p >= 0 and (expr[p].isalnum() or expr[p] in "_."):
+            p -= 1
+        return expr[p + 1 : end], p + 1
+    while j >= 0 and (expr[j].isalnum() or expr[j] in "_."):
+        j -= 1
+    return expr[j + 1 : end], j + 1
+
+
+def _extract_mul_operand_right(expr: str, star_idx: int) -> tuple[str, int]:
+    """Scan forward from `*` at `star_idx` to extract the immediate multiplicative RHS and its end index."""
+    n = len(expr)
+    j = star_idx + 1
+    while j < n and expr[j] in " \t\r\n":
+        j += 1
+    if j >= n:
+        return "", star_idx + 1
+    start = j
+    # Optional C-style cast prefix `(size_t)x` / `(int)x`
+    if expr[j] == "(":
+        res = _extract_balanced_parens(expr, j)
+        if res is None:
+            return "", star_idx + 1
+        inner, close_idx = res
+        k = close_idx + 1
+        while k < n and expr[k] in " \t":
+            k += 1
+        if k < n and (expr[k].isalnum() or expr[k] == "_" or expr[k] == "(") and re.fullmatch(
+            r"[A-Za-z_][\w\s:*]*", inner.strip()
+        ):
+            if expr[k] == "(":
+                res2 = _extract_balanced_parens(expr, k)
+                if res2 is not None:
+                    return expr[start : res2[1] + 1], res2[1] + 1
+            else:
+                e = k
+                while e < n and (expr[e].isalnum() or expr[e] in "_."):
+                    e += 1
+                if e < n and expr[e] == "[":
+                    db = 0
+                    while e < n:
+                        if expr[e] == "[":
+                            db += 1
+                        elif expr[e] == "]":
+                            db -= 1
+                            if db == 0:
+                                e += 1
+                                break
+                        e += 1
+                elif e < n and expr[e] == "(":
+                    res2 = _extract_balanced_parens(expr, e)
+                    if res2 is not None:
+                        e = res2[1] + 1
+                return expr[start:e], e
+        return expr[start : close_idx + 1], close_idx + 1
+    e = j
+    while e < n and (expr[e].isalnum() or expr[e] in "_."):
+        e += 1
+    # C++ template cast `static_cast<size_t>(x)`
+    k = e
+    while k < n and expr[k] in " \t":
+        k += 1
+    if k < n and expr[k] == "<":
+        ad = 0
+        q = k
+        while q < n:
+            if expr[q] == "<":
+                ad += 1
+            elif expr[q] == ">":
+                ad -= 1
+                if ad == 0:
+                    break
+            q += 1
+        if q < n and expr[q] == ">":
+            p = q + 1
+            while p < n and expr[p] in " \t":
+                p += 1
+            if p < n and expr[p] == "(":
+                res = _extract_balanced_parens(expr, p)
+                if res is not None:
+                    return expr[start : res[1] + 1], res[1] + 1
+    # Function-style cast or call `size_t(x)` / `int(x)`
+    if e < n and expr[e] == "(":
+        res = _extract_balanced_parens(expr, e)
+        if res is not None:
+            return expr[start : res[1] + 1], res[1] + 1
+    # Subscript operand `B_shape[0]`
+    if e < n and expr[e] == "[":
+        db = 0
+        while e < n:
+            if expr[e] == "[":
+                db += 1
+            elif expr[e] == "]":
+                db -= 1
+                if db == 0:
+                    e += 1
+                    break
+            e += 1
+    return expr[start:e], e
+
+
+def _extract_mul_chain_prefix(expr: str, end_pos: int) -> str:
+    """Scan backward at paren/bracket depth 0 to the start of the enclosing multiplicative term."""
+    dp = db = 0
+    k = end_pos - 1
+    while k >= 0:
+        ch = expr[k]
+        if ch == ")":
+            dp += 1
+        elif ch == "(":
+            if dp == 0:
+                break
+            dp -= 1
+        elif ch == "]":
+            db += 1
+        elif ch == "[":
+            if db == 0:
+                break
+            db -= 1
+        elif dp == 0 and db == 0 and ch in "+-,?:=;":
+            break
+        k -= 1
+    return expr[k + 1 : end_pos]
+
+
+def _iter_balanced_subscripts(clean_src: str) -> Iterable[tuple[int, str, str]]:
+    """Yield `(start_pos, arr_name, inner_expr)` for every non-declaration subscript `arr[inner_expr]`."""
+    n = len(clean_src)
+    for m in _MSL_SUBSCRIPT_START_RE.finditer(clean_src):
+        arr = m.group(1)
+        if arr in _MSL_SUBSCRIPT_SKIP_KW:
+            continue
+        br = m.end() - 1
+        if br + 1 < n and clean_src[br + 1] == "[":
+            continue
+        pre = clean_src[max(0, m.start() - 32) : m.start()]
+        if _MSL_DECL_BEFORE_ARR_RE.search(pre):
+            continue
+        depth = 0
+        k = br
+        closed = -1
+        while k < n:
+            ch = clean_src[k]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    closed = k
+                    break
+            elif ch == ";":
+                break
+            k += 1
+        if closed != -1:
+            yield m.start(), arr, clean_src[br + 1 : closed]
+
+
+def _find_msl_int32_index_wraps(clean_src: str) -> list[tuple[int, str]]:
+    """Detect signed 32-bit `int`/`int32_t` multiplicative pointer offsets without 64-bit widening (`TV-ADDR-WIDTH`)."""
+    if _MSL_CPP_HOST_RE.search(clean_src) or not _MSL_INDEX_CTX_RE.search(clean_src):
+        return []
+    int_decl_list = _extract_msl_scalar_decls(
+        clean_src, _MSL_SIGNED_INT32_DECL_RE, exclude_constexpr=True, exclude_int_modifiers=True
+    )
+    if not int_decl_list:
+        return []
+
+    constexpr_decls = {
+        vn: vi
+        for _, vn, vi in _extract_msl_scalar_decls(
+            clean_src, _MSL_CONSTEXPR_INT32_DECL_RE, exclude_int_modifiers=True
+        )
+    }
+    uint_decl_list = _extract_msl_scalar_decls(clean_src, _MSL_UINT32_DECL_RE)
+    uint_vars = {vn for _, vn, _ in uint_decl_list}
+    wide_vars = {vn for _, vn, _ in _extract_msl_scalar_decls(clean_src, _MSL_WIDE_DECL_RE)}
+    float_vars = {vn for _, vn, _ in _extract_msl_scalar_decls(clean_src, _MSL_FLOAT_DECL_RE)}
+    bool_vars = {vn for _, vn, _ in _extract_msl_scalar_decls(clean_src, _MSL_BOOL_DECL_RE)}
+
+    local_arrays: set[str] = set()
+    for lm in _MSL_LOCAL_ARR_RE.finditer(clean_src):
+        local_arrays.add(lm.group(1) or lm.group(2))
+
+    known_ptrs = set(_MSL_KNOWN_PTR_DECL_RE.findall(clean_src))
+    subscripts = list(_iter_balanced_subscripts(clean_src))
+    subscripted_vars = {arr for _, arr, _ in subscripts}
+    deref_vars = set(_MSL_DEREF_PTR_RE.findall(clean_src))
+    ptr_used_vars = subscripted_vars | deref_vars
+
+    small_consts: set[str] = set()
+    for cn, cinit in constexpr_decls.items():
+        lit = _parse_msl_int_lit(cinit)
+        if lit is not None and 0 <= lit <= 64:
+            small_consts.add(cn)
+        elif re.fullmatch(r"[A-Za-z_]\w*\s*/\s*(?:8|16|32|64)", cinit):
+            small_consts.add(cn)
+    # Recognize compile-time `static_assert` upper bounds (`X <= 64`, `X == 8 || X == 16 || X == 32`).
+    for sam in re.finditer(r"\bstatic_assert\s*\(", clean_src):
+        res = _extract_balanced_parens(clean_src, sam.end() - 1)
+        if res is None:
+            continue
+        cond = res[0].split(",", 1)[0].strip()
+        if "||" in cond and "&&" not in cond:
+            eq_matches = [
+                re.fullmatch(r"\(?\s*([A-Za-z_]\w*)\s*==\s*(\d+)\s*\)?", part.strip())
+                for part in cond.split("||")
+            ]
+            if eq_matches and all(m is not None for m in eq_matches):
+                names = {m.group(1) for m in eq_matches if m is not None}
+                vals = [int(m.group(2)) for m in eq_matches if m is not None]
+                if len(names) == 1 and all(0 <= v <= 64 for v in vals):
+                    small_consts.update(names)
+        else:
+            for part in cond.split("&&"):
+                bm = re.fullmatch(r"\(?\s*([A-Za-z_]\w*)\s*(<=?)\s*(\d+)\s*\)?", part.strip())
+                if bm is not None and int(bm.group(3)) <= 64:
+                    small_consts.add(bm.group(1))
+
+    small_vars: set[str] = {
+        "lane",
+        "lane_id",
+        "lane_in_row",
+        "lane_in_sg",
+        "sg",
+        "sg_id",
+        "simd_id",
+        "sub",
+        "sub2",
+        "tap",
+    }
+    for _, vn, vinit in int_decl_list + uint_decl_list:
+        if _MSL_LANE_INIT_RE.search(vinit):
+            small_vars.add(vn)
+
+    # Span-scoped small `for` loops (bound <= 64, bound in small_consts, or preceded by `#pragma unroll`).
+    # Scoping prevents a small inner loop `for (int r = 0; r < 4; ++r)` from poisoning an outer dynamic `int r`.
+    small_for_spans: list[tuple[int, int, str]] = []
+    small_for_hdr_spans: list[tuple[int, int, str]] = []
+    for fm in _MSL_FOR_INT_RE.finditer(clean_src):
+        v, bound = fm.group(1), fm.group(3)
+        pre_lines = clean_src[max(0, fm.start() - 80) : fm.start()].rstrip()
+        has_unroll = bool(re.search(r"#pragma\s+unroll(?:\s*\(\s*\d+\s*\))?\s*$", pre_lines))
+        is_small_bound = (bound.isdigit() and int(bound) <= 64) or (bound in small_consts) or has_unroll
+        if not is_small_bound:
+            continue
+        lp = clean_src.find("(", fm.start())
+        res = _extract_balanced_parens(clean_src, lp)
+        if res is None:
+            continue
+        hdr_end = res[1] + 1
+        body_end = _find_msl_stmt_end(clean_src, hdr_end)
+        small_for_spans.append((fm.start(), body_end, v))
+        small_for_hdr_spans.append((fm.start(), hdr_end, v))
+
+    def _local_small_at(pos: int) -> set[str]:
+        loc = set(small_vars)
+        for s, e, v in small_for_spans:
+            if s <= pos < e:
+                loc.add(v)
+        return loc
+
+    non_small_int_decls: list[tuple[int, str, str]] = []
+    derived_small_spans: list[tuple[int, int, str]] = []
+    for dpos, vn, vinit in int_decl_list:
+        if any(s <= dpos < e and v == vn for s, e, v in small_for_hdr_spans):
+            continue
+        loc_small = _local_small_at(dpos)
+        if vn in loc_small:
+            continue
+        # Propagate bounded smallness for locals computed purely from small vars/consts & small literals <= 64.
+        if vinit:
+            ids = set(_MSL_IDENT_RE.findall(vinit)) - _MSL_CAST_TYPE_KW
+            nums = [int(x, 0) for x in re.findall(r"\b(?:0[xX][0-9a-fA-F]+|\d+)\b", vinit)]
+            if ids and ids <= (loc_small | small_consts) and all(x <= 64 for x in nums):
+                enclosing = [(s, e) for s, e, _ in small_for_spans if s <= dpos < e]
+                if enclosing:
+                    s, e = min(enclosing, key=lambda se: se[1] - se[0])
+                    derived_small_spans.append((s, e, vn))
+                else:
+                    small_vars.add(vn)
+                continue
+        non_small_int_decls.append((dpos, vn, vinit))
+    small_for_spans.extend(derived_small_spans)
+
+    dynamic_int_vars_all = {vn for _, vn, _ in non_small_int_decls}
+    if not dynamic_int_vars_all:
+        return []
+
+    all_scalar_vars = (
+        {vn for _, vn, _ in int_decl_list}
+        | set(constexpr_decls.keys())
+        | uint_vars
+        | wide_vars
+        | float_vars
+        | bool_vars
+        | small_vars
+    )
+
+    def _has_wide_in_term(term: str) -> bool:
+        if _MSL_WIDE_TYPE_RE.search(term):
+            return True
+        for tok in _MSL_IDENT_RE.findall(term):
+            if tok in wide_vars:
+                return True
+        return False
+
+    def _check_mul_expr(
+        expr: str,
+        pos_in_src: int,
+        *,
+        skip_subtracted: bool = False,
+        min_lit: int = 16,
+    ) -> str | None:
+        if "*" not in expr:
+            return None
+        loc_small = _local_small_at(pos_in_src)
+        loc_dyn = dynamic_int_vars_all - loc_small
+        pos = 0
+        while True:
+            star = expr.find("*", pos)
+            if star == -1:
+                return None
+            pos = star + 1
+            lhs, lhs_start = _extract_mul_operand_left(expr, star)
+            rhs, rhs_end = _extract_mul_operand_right(expr, star)
+            if not lhs or not rhs:
+                continue
+            pre = expr[:lhs_start].rstrip()
+            if skip_subtracted and pre.endswith("-"):
+                # Remainder idiom `idx - q * N` is bounded by `idx`, not an expanding stride offset
+                continue
+            if _MSL_WIDE_CAST_SUFFIX_RE.search(pre):
+                continue
+            if _has_wide_in_term(lhs) or _has_wide_in_term(rhs):
+                continue
+            # Check earlier factor in chained product `(size_t(x) + 1) * y * z` at depth 0
+            if pre.endswith("*"):
+                chain_pre = _extract_mul_chain_prefix(expr, lhs_start)
+                if _has_wide_in_term(chain_pre):
+                    continue
+            # Ignore floating-point multiplications (`i * scale`, `n * 0.5f`)
+            if _MSL_FLOAT_EXPR_RE.search(lhs) or _MSL_FLOAT_EXPR_RE.search(rhs):
+                continue
+            lhs_ids = set(_MSL_IDENT_RE.findall(lhs)) - _MSL_CAST_TYPE_KW
+            rhs_ids = set(_MSL_IDENT_RE.findall(rhs)) - _MSL_CAST_TYPE_KW
+            if (lhs_ids & float_vars) or (rhs_ids & float_vars):
+                continue
+            lhs_lit = _parse_msl_int_lit(lhs) if not lhs_ids else None
+            rhs_lit = _parse_msl_int_lit(rhs) if not rhs_ids else None
+            if not lhs_ids and (lhs_lit is None or abs(lhs_lit) < min_lit):
+                continue
+            if not rhs_ids and (rhs_lit is None or abs(rhs_lit) < min_lit):
+                continue
+            if not lhs_ids and not rhs_ids:
+                continue
+            if lhs_ids and lhs_ids <= (small_consts | loc_small):
+                continue
+            if rhs_ids and rhs_ids <= (small_consts | loc_small):
+                continue
+            if not ((lhs_ids & loc_dyn) or (rhs_ids & loc_dyn)):
+                continue
+            if (lhs_ids & uint_vars) or (rhs_ids & uint_vars):
+                continue
+            return expr[lhs_start:rhs_end].strip()
+
+    # Collect signed int32 offset temporaries `int off = r * N + c;` (excluding subtraction remainders)
+    bad_off_vars: dict[str, str] = {}
+    for dpos, vn, vinit in non_small_int_decls:
+        if not vinit or "*" not in vinit:
+            continue
+        bad = _check_mul_expr(vinit, dpos, skip_subtracted=True, min_lit=16)
+        if bad is not None:
+            bad_off_vars[vn] = bad
+
+    # Linear-time scan of pointer declarations (`auto p = buf + ...;`, `device T *p = buf + ...;`)
+    ptr_add_stmts: list[tuple[int, str, str]] = []
+    for pm in _MSL_PTR_INIT_HEAD_RE.finditer(clean_src):
+        is_auto = pm.group(1) is not None
+        pname = pm.group(2)
+        semi = clean_src.find(";", pm.end())
+        if semi == -1:
+            continue
+        rhs = clean_src[pm.end() : semi]
+        if "+" not in rhs:
+            continue
+        am = _MSL_PTR_ADD_RHS_RE.match(rhs)
+        if am is None:
+            continue
+        base, offset_expr = am.group(1), am.group(2).strip()
+        if is_auto:
+            if base in all_scalar_vars:
+                continue
+            if pname not in ptr_used_vars and base not in known_ptrs and base not in subscripted_vars:
+                continue
+        ptr_add_stmts.append((pm.start(), base, offset_expr))
+
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+
+    # 1. Balanced-bracket scan over array/pointer subscripts `buf[expr]`
+    for spos, arr, expr in subscripts:
+        if arr in local_arrays:
+            continue
+        bad = _check_mul_expr(expr, spos)
+        if bad is not None:
+            rel = clean_src.count("\n", 0, spos)
+            if rel not in seen_lines:
+                seen_lines.add(rel)
+                hits.append(
+                    (
+                        rel,
+                        f"Signed 32-bit pointer offset `{arr}[{expr.strip()}]` computes `{bad}` in `int32` and wraps/UBs above 2^31 elements; widen index arithmetic to `size_t` / `uint64_t` / `ulong`.",
+                    )
+                )
+            continue
+        if bad_off_vars:
+            for tok in _MSL_IDENT_RE.findall(expr):
+                if tok in bad_off_vars:
+                    rel = clean_src.count("\n", 0, spos)
+                    if rel not in seen_lines:
+                        seen_lines.add(rel)
+                        hits.append(
+                            (
+                                rel,
+                                f"Signed 32-bit offset variable `{tok}` (from `{bad_off_vars[tok]}`) indexes `{arr}[{expr.strip()}]` and wraps above 2^31 elements; widen offset computation to `size_t` / `uint64_t` / `ulong`.",
+                            )
+                        )
+                    break
+
+    # 2. Pointer declaration offset `auto p = buf + r * N;` / `device T *p = buf + off;`
+    for pos_start, arr, rhs_expr in ptr_add_stmts:
+        if arr in local_arrays:
+            continue
+        bad = _check_mul_expr(rhs_expr, pos_start)
+        if bad is not None:
+            rel = clean_src.count("\n", 0, pos_start)
+            if rel not in seen_lines:
+                seen_lines.add(rel)
+                hits.append(
+                    (
+                        rel,
+                        f"Signed 32-bit pointer arithmetic `{arr} + {rhs_expr}` computes `{bad}` in `int32` and wraps above 2^31 elements; widen pointer offset to `size_t` / `uint64_t` / `ulong`.",
+                    )
+                )
+            continue
+        if bad_off_vars:
+            for tok in _MSL_IDENT_RE.findall(rhs_expr):
+                if tok in bad_off_vars:
+                    rel = clean_src.count("\n", 0, pos_start)
+                    if rel not in seen_lines:
+                        seen_lines.add(rel)
+                        hits.append(
+                            (
+                                rel,
+                                f"Signed 32-bit offset variable `{tok}` (from `{bad_off_vars[tok]}`) offsets pointer `{arr} + {rhs_expr}` and wraps above 2^31 elements; widen offset computation to `size_t` / `uint64_t` / `ulong`.",
+                            )
+                        )
+                    break
+
+    return hits
+
+
+def _flatten_mult_factors(node: ast.AST) -> list[ast.AST]:
+    """Flatten nested `a * b * c` binary multiplications into a list of multiplicative factors."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        return _flatten_mult_factors(node.left) + _flatten_mult_factors(node.right)
+    return [node]
+
+
+def _strip_reshape_or_subscript(node: ast.AST) -> ast.AST:
+    cur = node
+    while True:
+        if isinstance(cur, ast.Subscript):
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute) and cur.func.attr in ("reshape", "astype", "squeeze"):
+            cur = cur.func.value
+            continue
+        return cur
+
+
+def _is_curvature_var_expr(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    base = _strip_reshape_or_subscript(node)
+    if isinstance(base, ast.Name):
+        return bool(_CURVATURE_VAR_RE.match(base.id))
+    return False
+
+
+def _extract_sum_inner(node: ast.AST | None) -> ast.AST | None:
+    """Return the summed expression if `node` is `mx.sum(x, ...)` / `np.sum(x, ...)` / `x.sum(...)`."""
+    if not isinstance(node, ast.Call):
+        return None
+    chain = _attr_chain(node.func)
+    if chain in ("mx.sum", "np.sum", "torch.sum"):
+        return _kw_arg(node, "a", 0) or _kw_arg(node, "x", 0) or (node.args[0] if node.args else None)
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "sum":
+        return node.func.value
+    return None
+
+
+def _is_residual_expr(node: ast.AST | None) -> bool:
+    """Return True if `node` is a difference/residual expression like `(w - w_hat)` or `abs(w - w_hat)`."""
+    if node is None:
+        return False
+    base = _strip_reshape_or_subscript(node)
+    if isinstance(base, ast.BinOp) and isinstance(base.op, ast.Sub):
+        return True
+    if isinstance(base, ast.Call) and _attr_chain(base.func) in ("mx.abs", "np.abs", "torch.abs", "abs"):
+        return bool(base.args and _is_residual_expr(base.args[0]))
+    return False
+
+
+def _is_curv_weighted_wsq_sum(node: ast.AST | None) -> bool:
+    """Return True if `node` computes `sum(om * w^2)` / `sum(om * w * w)` with curvature weight `om`.
+
+    Rejects difference/residual bases like `(w - w_hat) ** 2` so weighted RMSE evaluation metrics do not false-trigger.
+    """
+    inner = _extract_sum_inner(node)
+    if inner is None:
+        return False
+    factors = _flatten_mult_factors(inner)
+    if len(factors) < 2:
+        return False
+    has_curv = False
+    has_w_sq = False
+    non_curv_dumps: list[str] = []
+    for fac in factors:
+        if _is_curvature_var_expr(fac):
+            has_curv = True
+            continue
+        if isinstance(fac, ast.BinOp) and isinstance(fac.op, ast.Pow):
+            if (
+                isinstance(fac.right, ast.Constant)
+                and fac.right.value in (2, 2.0)
+                and not _is_curvature_var_expr(fac.left)
+                and not _is_residual_expr(fac.left)
+            ):
+                has_w_sq = True
+                continue
+        if isinstance(fac, ast.Call) and _attr_chain(fac.func) in ("mx.square", "np.square", "torch.square"):
+            if fac.args and not _is_curvature_var_expr(fac.args[0]) and not _is_residual_expr(fac.args[0]):
+                has_w_sq = True
+                continue
+        if not _is_residual_expr(fac):
+            non_curv_dumps.append(ast.dump(fac, include_attributes=False))
+    if not has_w_sq and len(non_curv_dumps) >= 2:
+        seen_d: set[str] = set()
+        for d in non_curv_dumps:
+            if d in seen_d:
+                has_w_sq = True
+                break
+            seen_d.add(d)
+    return has_curv and has_w_sq
+
+
+def _is_curv_sum_expr(node: ast.AST | None, curv_sum_vars: set[str]) -> bool:
+    """Return True if `node` represents `sum(om)` (optionally wrapped in `maximum(..., eps)` / `+ eps`)."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Name):
+        return node.id in curv_sum_vars or bool(_CURVATURE_SUM_VAR_RE.match(node.id))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _is_curv_sum_expr(node.left, curv_sum_vars) or _is_curv_sum_expr(node.right, curv_sum_vars)
+    if isinstance(node, ast.Call):
+        inner = _extract_sum_inner(node)
+        if inner is not None and _is_curvature_var_expr(inner):
+            return True
+        chain = _attr_chain(node.func)
+        if chain in ("mx.maximum", "np.maximum", "torch.maximum", "mx.clip", "np.clip", "max"):
+            return any(_is_curv_sum_expr(a, curv_sum_vars) for a in node.args)
+    return False
+
+
+def _unwrap_sqrt_div(node: ast.AST | None) -> tuple[ast.AST, ast.AST] | None:
+    """Extract `(num, den)` from `num / den`, `num / den + eps`, or `maximum(num / den, eps)`."""
+    if node is None:
+        return None
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Div):
+            return node.left, node.right
+        if isinstance(node.op, ast.Add):
+            return _unwrap_sqrt_div(node.left) or _unwrap_sqrt_div(node.right)
+    if isinstance(node, ast.Call):
+        chain = _attr_chain(node.func)
+        if chain in ("mx.maximum", "np.maximum", "torch.maximum", "mx.clip", "np.clip"):
+            for arg in node.args:
+                res = _unwrap_sqrt_div(arg)
+                if res is not None:
+                    return res
+    return None
 
 
 def _metal_const_device_ptr_bind(src_text: str, iname: str) -> tuple[bool, bool]:
@@ -526,6 +1973,11 @@ class _MlxAstChecker(ast.NodeVisitor):
         self.metal_kernel_factories: dict[str, dict[str, Any]] = {}
         self._checked_metal_defs: set[int] = set()
         self._assign_lhs_names: dict[int, list[str]] = {}
+        self._skip_msl_str_ids: set[int] = set()
+        self._test_fixture_vars: set[str] = set()
+        self._curv_wsq_sum_stack: list[set[str]] = [set()]
+        self._curv_sum_stack: list[set[str]] = [set()]
+        self._in_viterbi_fn_stack: list[bool] = [bool(_VITERBI_CONTEXT_RE.search(filename))]
         self.loop_stack: list[ast.AST] = []
         self._loop_iter_src_cache: dict[int, str] = {}
         self._layer_loop_cache: dict[int, bool] = {}
@@ -600,6 +2052,86 @@ class _MlxAstChecker(ast.NodeVisitor):
             return
         self._emitted_keys.add(key)
         self._emit(rule_id, severity, lineno, message)
+
+    def _emit_once(self, rule_id: str, severity: Severity, lineno: int, message: str) -> None:
+        key = (rule_id, lineno)
+        if key in self._emitted_keys:
+            return
+        self._emitted_keys.add(key)
+        self._emit(rule_id, severity, lineno, message)
+
+    @property
+    def _curv_wsq_sum_vars(self) -> set[str]:
+        return self._curv_wsq_sum_stack[-1]
+
+    @property
+    def _curv_sum_vars(self) -> set[str]:
+        return self._curv_sum_stack[-1]
+
+    def _mark_subtree_skip_msl(self, node: ast.AST | None) -> None:
+        if node is None:
+            return
+        for sub in ast.walk(node):
+            if isinstance(sub, (ast.Constant, ast.JoinedStr)):
+                self._skip_msl_str_ids.add(id(sub))
+
+    def _mark_body_docstring(self, body: Sequence[ast.stmt]) -> None:
+        if body and isinstance(body[0], ast.Expr):
+            val = body[0].value
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                self._skip_msl_str_ids.add(id(val))
+
+    def _check_msl_safety_text(self, text: str, base_lineno: int, end_lineno: int | None = None) -> None:
+        """Run consolidated MSL safety rules (`fs-xh68`) on a Metal shader string or fragment."""
+        if not text or _EMBEDDED_PYTHON_FIXTURE_RE.search(text):
+            return
+        if not _MSL_SYNTAX_HINT_RE.search(text):
+            return
+        clean = _strip_msl_comments(text)
+        max_ln = end_lineno if (end_lineno is not None and end_lineno >= base_lineno) else None
+
+        def _eff_line(rel: int) -> int:
+            ln = base_lineno + rel
+            return min(ln, max_ln) if max_ln is not None else ln
+
+        if "simd_shuffle" in clean or "simd_broadcast" in clean:
+            for rel, msg in _find_msl_divergent_simd_shuffles(clean):
+                ln = _eff_line(rel)
+                if not (self._line_has_ignore(ln, "simd-shuffle") or self._line_has_ignore(base_lineno, "simd-shuffle")):
+                    self._emit_once("METAL_DIVERGENT_SIMD_SHUFFLE", "error", ln, msg)
+
+        if "float" in clean and "." in clean and ("+" in clean or "-" in clean):
+            for rel, msg in _find_msl_half_hadd_overflows(clean):
+                ln = _eff_line(rel)
+                if not (self._line_has_ignore(ln, "half-hadd") or self._line_has_ignore(base_lineno, "half-hadd")):
+                    self._emit_once("METAL_HALF_HADD_OVERFLOW", "error", ln, msg)
+
+        if "*" in clean and any(tok in clean for tok in ("mask", "valid", "gv", "1.0")):
+            for rel, msg in _find_msl_inactive_lane_zero_mul(clean):
+                ln = _eff_line(rel)
+                if not (
+                    self._line_has_ignore(ln, "inactive-lane-mul")
+                    or self._line_has_ignore(base_lineno, "inactive-lane-mul")
+                ):
+                    self._emit_once("METAL_INACTIVE_LANE_ZERO_MUL", "error", ln, msg)
+
+        if "a_buf" in clean or ("threadgroup" in clean and "half" in clean):
+            for rel, msg in _find_msl_fp16_viterbi_state0_shift(clean):
+                ln = _eff_line(rel)
+                if not (
+                    self._line_has_ignore(ln, "fp16-viterbi-shift")
+                    or self._line_has_ignore(base_lineno, "fp16-viterbi-shift")
+                ):
+                    self._emit_once("METAL_FP16_VITERBI_STATE0_SHIFT", "error", ln, msg)
+
+        if "*" in clean and ("[" in clean or "+" in clean) and ("int " in clean or "int32_t " in clean):
+            for rel, msg in _find_msl_int32_index_wraps(clean):
+                ln = _eff_line(rel)
+                if not (
+                    self._line_has_ignore(ln, "int32-index")
+                    or self._line_has_ignore(base_lineno, "int32-index")
+                ):
+                    self._emit_once("MSL_INT32_INDEX_WRAP", "error", ln, msg)
 
     @property
     def _mil_vars(self) -> set[str]:
@@ -1579,6 +3111,13 @@ class _MlxAstChecker(ast.NodeVisitor):
         self._mil_add_eps_stack.append(dict(self._mil_add_eps))
         self._mask_overflow_var_stack.append(dict(self._mask_overflow_vars))
         self._shape_stack.append(dict(self._shapes))
+        self._curv_wsq_sum_stack.append(set())
+        self._curv_sum_stack.append(set())
+        fn_src_viterbi = bool(_VITERBI_CONTEXT_RE.search(node.name)) or any(
+            isinstance(sub, ast.Call) and bool(_VITERBI_CONTEXT_RE.search(_attr_chain(sub.func) or ""))
+            for sub in ast.walk(node)
+        )
+        self._in_viterbi_fn_stack.append(self._in_viterbi_fn_stack[-1] or fn_src_viterbi)
 
         all_pos_args = list(node.args.posonlyargs) + list(node.args.args)
         all_args = all_pos_args + list(node.args.kwonlyargs)
@@ -1628,6 +3167,9 @@ class _MlxAstChecker(ast.NodeVisitor):
                 elif rchain == "np.float16":
                     returns_f16_scalar = True
 
+        self._in_viterbi_fn_stack.pop()
+        self._curv_sum_stack.pop()
+        self._curv_wsq_sum_stack.pop()
         self._shape_stack.pop()
         self._mask_overflow_var_stack.pop()
         self._mil_add_eps_stack.pop()
@@ -1668,7 +3210,10 @@ class _MlxAstChecker(ast.NodeVisitor):
             if inner is None:
                 return None
             return inner if isinstance(expr.op, ast.UAdd) else -inner
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv)):
+        if isinstance(expr, ast.BinOp) and isinstance(
+            expr.op,
+            (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.LShift, ast.Pow, ast.BitOr, ast.BitAnd, ast.BitXor),
+        ):
             lv = _MlxAstChecker._eval_const_int(expr.left)
             rv = _MlxAstChecker._eval_const_int(expr.right)
             if lv is None or rv is None:
@@ -1679,9 +3224,18 @@ class _MlxAstChecker(ast.NodeVisitor):
                 return lv - rv
             if isinstance(expr.op, ast.Mult):
                 return lv * rv
-            if rv == 0:
-                return None
-            return lv // rv
+            if isinstance(expr.op, ast.FloorDiv):
+                return None if rv == 0 else lv // rv
+            if isinstance(expr.op, ast.LShift):
+                return (lv << rv) if (0 <= rv <= 64) else None
+            if isinstance(expr.op, ast.Pow):
+                return int(lv**rv) if (0 <= rv <= 64 and abs(lv) <= 65536) else None
+            if isinstance(expr.op, ast.BitOr):
+                return lv | rv
+            if isinstance(expr.op, ast.BitAnd):
+                return lv & rv
+            if isinstance(expr.op, ast.BitXor):
+                return lv ^ rv
         return None
 
     @staticmethod
@@ -1885,22 +3439,35 @@ class _MlxAstChecker(ast.NodeVisitor):
                 )
 
     def visit_Module(self, node: ast.Module) -> None:
+        self._mark_body_docstring(node.body)
+        # Pre-collect string fixture variables passed to `check_mlx_source(...)` (e.g. in guard unit tests)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                ch = _attr_chain(sub.func)
+                if ch in ("check_mlx_source", "ir_dtype_guard.check_mlx_source") and sub.args:
+                    arg0 = sub.args[0]
+                    if isinstance(arg0, ast.Name):
+                        self._test_fixture_vars.add(arg0.id)
+                    self._mark_subtree_skip_msl(arg0)
         self._check_unchained_loop_dce(node.body)
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._mark_body_docstring(node.body)
         self._enter_function_scope(node)
         self._check_unchained_loop_dce(node.body)
         self.generic_visit(node)
         self._exit_function_scope(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._mark_body_docstring(node.body)
         self._enter_function_scope(node)
         self._check_unchained_loop_dce(node.body)
         self.generic_visit(node)
         self._exit_function_scope(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._mark_body_docstring(node.body)
         self.scope_stack.append(node.name)
         cls_attrs: dict[str, str] = {}
         if self.expected_act_dtype is not None:
@@ -1929,6 +3496,48 @@ class _MlxAstChecker(ast.NodeVisitor):
         self.generic_visit(node)
         self.loop_stack.pop()
 
+    def visit_Compare(self, node: ast.Compare) -> None:
+        # String substring comparisons like `assert "* g_mask" not in src` are checks, not Metal shaders.
+        if isinstance(node.left, (ast.Constant, ast.JoinedStr)):
+            self._mark_subtree_skip_msl(node.left)
+        for comp in node.comparators:
+            if isinstance(comp, (ast.Constant, ast.JoinedStr)):
+                self._mark_subtree_skip_msl(comp)
+        self.generic_visit(node)
+
+    def visit_Assert(self, node: ast.Assert) -> None:
+        if node.msg is not None:
+            self._mark_subtree_skip_msl(node.msg)
+        self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str) and id(node) not in self._skip_msl_str_ids:
+            self._check_msl_safety_text(node.value, node.lineno, getattr(node, "end_lineno", None))
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        # Mark raw constant chunks skipped so we inspect the reconstructed f-string once with full context.
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                self._skip_msl_str_ids.add(id(val))
+        if id(node) not in self._skip_msl_str_ids:
+            parts: list[str] = []
+            for val in node.values:
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    parts.append(val.value)
+                elif isinstance(val, ast.FormattedValue):
+                    parts.append("_E")
+            self._check_msl_safety_text("".join(parts), node.lineno, getattr(node, "end_lineno", None))
+        self.generic_visit(node)
+
+    def _record_assign_lhs_call_names(self, value: ast.AST, names: list[str]) -> None:
+        if isinstance(value, ast.Call):
+            self._assign_lhs_names[id(value)] = names
+        elif isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+            if isinstance(value.left, ast.Call):
+                self._assign_lhs_names[id(value.left)] = names
+            if isinstance(value.right, ast.Call):
+                self._assign_lhs_names[id(value.right)] = names
+
     def visit_Assign(self, node: ast.Assign) -> None:
         if len(node.targets) == 1:
             tgt0 = node.targets[0]
@@ -1937,6 +3546,9 @@ class _MlxAstChecker(ast.NodeVisitor):
                     elt.id if isinstance(elt, ast.Name) else "" for elt in tgt0.elts
                 ]
             elif isinstance(tgt0, ast.Name):
+                if tgt0.id in self._test_fixture_vars:
+                    self._mark_subtree_skip_msl(node.value)
+                self._record_assign_lhs_call_names(node.value, [tgt0.id])
                 sl = _extract_str_list(node.value, self._cur_str_consts(), self._list_consts)
                 if sl:
                     self._list_consts[tgt0.id] = sl
@@ -2000,6 +3612,14 @@ class _MlxAstChecker(ast.NodeVisitor):
                 else:
                     self._noncontig.discard(tgt.id)
                 self._record_coreml_assign_target(tgt.id, node.value)
+                if _is_curv_weighted_wsq_sum(node.value):
+                    self._curv_wsq_sum_vars.add(tgt.id)
+                else:
+                    self._curv_wsq_sum_vars.discard(tgt.id)
+                if _is_curv_sum_expr(node.value, self._curv_sum_vars):
+                    self._curv_sum_vars.add(tgt.id)
+                else:
+                    self._curv_sum_vars.discard(tgt.id)
                 if isinstance(node.value, ast.Call):
                     fchain = _attr_chain(node.value.func)
                     if fchain and fchain in self.metal_kernel_factories:
@@ -2012,6 +3632,10 @@ class _MlxAstChecker(ast.NodeVisitor):
                         self.class_attrs_stack[-1][chain] = dt
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None and isinstance(node.target, ast.Name):
+            if node.target.id in self._test_fixture_vars:
+                self._mark_subtree_skip_msl(node.value)
+            self._record_assign_lhs_call_names(node.value, [node.target.id])
         self.generic_visit(node)
         if node.value is not None and isinstance(node.target, ast.Name):
             dt = self._infer_expr_dtype(node.value)
@@ -2024,6 +3648,14 @@ class _MlxAstChecker(ast.NodeVisitor):
             else:
                 self._noncontig.discard(node.target.id)
             self._record_coreml_assign_target(node.target.id, node.value)
+            if _is_curv_weighted_wsq_sum(node.value):
+                self._curv_wsq_sum_vars.add(node.target.id)
+            else:
+                self._curv_wsq_sum_vars.discard(node.target.id)
+            if _is_curv_sum_expr(node.value, self._curv_sum_vars):
+                self._curv_sum_vars.add(node.target.id)
+            else:
+                self._curv_sum_vars.discard(node.target.id)
             if self._is_dyn_small_row_expr(node.value):
                 self._dyn_small_row_stack[-1].add(node.target.id)
             else:
@@ -2133,8 +3765,13 @@ class _MlxAstChecker(ast.NodeVisitor):
         )
 
     def visit_Call(self, node: ast.Call) -> None:
-        self.generic_visit(node)
         chain = _attr_chain(node.func)
+        if chain in _SKIP_MSL_CALL_CHAINS:
+            for arg in node.args:
+                self._mark_subtree_skip_msl(arg)
+            for kw in node.keywords:
+                self._mark_subtree_skip_msl(kw.value)
+        self.generic_visit(node)
 
         # 0. Optional CoreML / ANE Python builder AST checks (`--coreml`)
         if self.check_coreml_ast:
@@ -2355,6 +3992,46 @@ class _MlxAstChecker(ast.NodeVisitor):
                         node.lineno,
                         f"Implicit host-GPU synchronization via `{sync_desc}` on tracked MLX array inside tight loop stalls GPU pipeline.",
                     )
+
+        # 5. Truncated `uint32` RNG in MLX benchmarks (`fs-xh68` / `fs-0bcx`)
+        if chain == "mx.random.randint" and not self._line_has_ignore(node.lineno, "uint32-rng"):
+            dt_node = _kw_arg(node, "dtype", 3)
+            dt = _mx_dtype_from_node(dt_node, self._cur_sym_dtypes())
+            if dt == "uint32":
+                lo_val = self._eval_const_int(_kw_arg(node, "low", 0))
+                hi_val = self._eval_const_int(_kw_arg(node, "high", 1))
+                if lo_val is not None and hi_val is not None and 0 <= lo_val < hi_val < (1 << 32):
+                    self._emit_once(
+                        "MLX_BENCH_TRUNCATED_UINT32_RNG",
+                        "error",
+                        node.lineno,
+                        f"`mx.random.randint({lo_val}, {hi_val}, ..., dtype=mx.uint32)` truncates upper bits (< 2^32) and biases LUT/bitplane benchmarks; use full 32-bit entropy (`mx.random.bits(shape)` or `rng.integers(0, 1 << 32, ..., dtype=np.uint32)`).",
+                    )
+
+        # 6. Curvature-weighted pre-Viterbi scale RMS init (`fs-xh68` / `fs-l50b`)
+        if chain in ("mx.sqrt", "np.sqrt", "torch.sqrt", "math.sqrt") and not self._line_has_ignore(node.lineno, "ptq-rms"):
+            sqrt_arg = node.args[0] if node.args else _kw_arg(node, "x", 0)
+            div_pair = _unwrap_sqrt_div(sqrt_arg)
+            if div_pair is not None:
+                num_node, den_node = div_pair
+                if _is_curv_sum_expr(den_node, self._curv_sum_vars):
+                    inline_bad = _is_curv_weighted_wsq_sum(num_node)
+                    lhs_names = self._assign_lhs_names.get(id(node), [])
+                    lhs_is_viterbi_rms = any(
+                        "om_weighted" in nm.lower() or "viterbi" in nm.lower() for nm in lhs_names
+                    )
+                    split_bad = (
+                        isinstance(num_node, ast.Name)
+                        and num_node.id in self._curv_wsq_sum_vars
+                        and (self._in_viterbi_fn_stack[-1] or lhs_is_viterbi_rms)
+                    )
+                    if inline_bad or split_bad:
+                        self._emit_once(
+                            "PTQ_CURVATURE_WEIGHTED_PRE_VITERBI_RMS",
+                            "error",
+                            node.lineno,
+                            "Curvature-weighted pre-Viterbi scale init `sqrt(sum(om * w^2) / sum(om))` collapses/inflates `sc0` on extreme-curvature columns (+70% OOD uMSE, +14.75 mnat ALL32 KL in fs-l50b); initialize pre-Viterbi `sc0` from unweighted `sqrt(mean(w^2))`.",
+                        )
 
 
 def check_mlx_source(

@@ -632,36 +632,34 @@ def _emit_xort_loop_body(
         f"        auto w_exp = packed + (size_t)cid * ((size_t){n_expr} * n_g128 * 8u);",
         f"        auto meta_exp = meta + (size_t)cid * ((size_t){n_expr} * n_g128);",
         "        auto pal2 = _as_h2(pal_dev);",
-        f"        for (uint g_base = 0u; g_base < n_g128; g_base += {groups_per_step}u) {{",
-        "            uint g = g_base + g_in_step;",
-        "            bool g_valid = (g < n_g128);",
-        "            uint g_clamped = g_valid ? g : 0u;",
-        "            uint col_base = g_clamped * 128u + sub2 * 64u;",
     ]
-    if k_mod64:
-        lines.append("            bool col_valid = g_valid && (col_base < K);")
-        lines.append("            float g_mask = col_valid ? 1.0f : 0.0f;")
-        for t in task_suffixes:
-            lines.append(f"            auto x_lane{t} = x_ptr{t} + (col_valid ? col_base : 0u);")
-    else:
-        lines.append("            float g_mask = g_valid ? 1.0f : 0.0f;")
-        lines.append("            auto x_lane = x_ptr + col_base;")
-        lines.append("            (void)x_lane;")
-
-    for r in range(rn):
-        rv = row_vars[r]
-        lines.append(f"            auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g_clamped) * 8u;")
-        lines.append(f"            uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
-        lines.append(f"            uint w0_{r} = qv_{r}.x, w1_{r} = qv_{r}.y, w2_{r} = qv_{r}.z, w3_{r} = qv_{r}.w;")
-        lines.append(f"            uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g_clamped];")
-        lines.append(f"            uint peer_w0_{r} = simd_shuffle_xor(w0_{r}, 1u);")
-        lines.append(f"            uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
-        lines.append(f"            float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16))) * g_mask;")
-        for t in task_suffixes:
-            lines.append(f"            float4 dot4_{r}{t} = float4(0.0f);")
-
     comps = ("x", "y", "z", "w")
     if k_mod64:
+        if groups_per_step <= 0 or (groups_per_step & (groups_per_step - 1)) != 0:
+            raise ValueError(f"groups_per_step must be a positive power of 2, got {groups_per_step}")
+        # Fast branchless full-step loop: every lane is guaranteed strictly in-bounds
+        # (`g < (K >> 7)` -> all 128 cols < K), eliminating `g_clamped`, `g_mask`, and `if`.
+        lines.extend(
+            [
+                f"        uint full_end = (K >> 7) & ~({groups_per_step}u - 1u);",
+                f"        for (uint g_base = 0u; g_base < full_end; g_base += {groups_per_step}u) {{",
+                "            uint g = g_base + g_in_step;",
+                "            uint col_base = g * 128u + sub2 * 64u;",
+            ]
+        )
+        for t in task_suffixes:
+            lines.append(f"            auto x_lane{t} = x_ptr{t} + col_base;")
+        for r in range(rn):
+            rv = row_vars[r]
+            lines.append(f"            auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g) * 8u;")
+            lines.append(f"            uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
+            lines.append(f"            uint w0_{r} = qv_{r}.x, w1_{r} = qv_{r}.y, w2_{r} = qv_{r}.z, w3_{r} = qv_{r}.w;")
+            lines.append(f"            uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g];")
+            lines.append(f"            uint peer_w0_{r} = simd_shuffle_xor(w0_{r}, 1u);")
+            lines.append(f"            uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
+            lines.append(f"            float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));")
+            for t in task_suffixes:
+                lines.append(f"            float4 dot4_{r}{t} = float4(0.0f);")
         for wi in range(4):
             lines.append(f"            {{ // w{wi}")
             for r in range(rn):
@@ -689,45 +687,138 @@ def _emit_xort_loop_body(
                         )
                 lines.append("                }")
             lines.append("            }")
+        for r in range(rn):
+            for t in task_suffixes:
+                dot = f"dot4_{r}{t}"
+                av = acc_vars[r] + t
+                lines.append(f"            float ds_{r}{t} = ({dot}.x + {dot}.y) + ({dot}.z + {dot}.w);")
+                lines.append(f"            {av} = fma(ds_{r}{t}, sc_{r}, {av});")
+        lines.append("        }")
+
+        # Single guarded trailing step (at most 1 iteration when K is not a multiple of
+        # `groups_per_step * 128`). Uses shift-register `wi` loop + unrolled `ci=0..3`
+        # (matching `xor_trellis_metal.py:1173`) for 0 B stack spill and full speed,
+        # guarded by `if (col_base < K)` to prevent IEEE-754 `Inf * 0.0f -> NaN`.
+        lines.extend(
+            [
+                "        if (full_end < n_g128) {",
+                "            uint g = full_end + g_in_step;",
+                "            uint g_clamped = (g < n_g128) ? g : 0u;",
+            ]
+        )
+        for r in range(rn):
+            rv = row_vars[r]
+            lines.append(
+                f"            uint peer_w0_{r} = simd_shuffle_xor((w_exp + ((size_t){rv} * n_g128 + g_clamped) * 8u)[sub2 * 4u], 1u);"
+            )
+        lines.append("            uint col_base = g * 128u + sub2 * 64u;")
+        lines.append("            if (col_base < K) {")
+        for t in task_suffixes:
+            lines.append(f"                auto x_lane{t} = x_ptr{t} + col_base;")
+        for r in range(rn):
+            rv = row_vars[r]
+            lines.append(f"                auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g) * 8u;")
+            lines.append(f"                uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
+            lines.append(f"                uint cw0_{r} = qv_{r}.x, cw1_{r} = qv_{r}.y, cw2_{r} = qv_{r}.z, cw3_{r} = qv_{r}.w;")
+            lines.append(f"                uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g];")
+            lines.append(f"                uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
+            lines.append(f"                float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));")
+            for t in task_suffixes:
+                lines.append(f"                float4 dot4_{r}{t} = float4(0.0f);")
+        lines.append("                #pragma clang loop unroll(disable)")
+        lines.append("                for (uint wi = 0u; wi < 4u; ++wi) {")
+        lines.append("                    uint w_off = wi << 4;")
+        for r in range(rn):
+            lines.append(f"                    uint P_{r}, Bp_{r}; {wfn}(cw0_{r}, cw1_{r}, P_{r}, Bp_{r});")
+            lines.append(f"                    cw0_{r} = cw1_{r}; cw1_{r} = cw2_{r}; cw2_{r} = cw3_{r}; cw3_{r} = wnext_{r};")
+            lines.append(
+                f"                    uchar4 ie_{r} = as_type<uchar4>((P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u));"
+            )
+            lines.append(
+                f"                    uchar4 io_{r} = as_type<uchar4>(((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u));"
+            )
+        for ci in range(4):
+            cc = comps[ci]
+            lines.append("                    {")
+            for t in task_suffixes:
+                lines.append(f"                        float4 xv{t} = _load_x4(x_lane{t} + w_off + {ci * 4}u);")
+            for r in range(rn):
+                lines.append(f"                        half2 a_{r} = pal2[ie_{r}.{cc}]; half2 b_{r} = pal2[io_{r}.{cc}];")
+                for t in task_suffixes:
+                    lines.append(
+                        f"                        dot4_{r}{t} = fma(float4(float(a_{r}.x), float(a_{r}.y), "
+                        f"float(b_{r}.x), float(b_{r}.y)), xv{t}, dot4_{r}{t});"
+                    )
+            lines.append("                    }")
+        lines.append("                }")
+        for r in range(rn):
+            for t in task_suffixes:
+                dot = f"dot4_{r}{t}"
+                av = acc_vars[r] + t
+                lines.append(f"                float ds_{r}{t} = ({dot}.x + {dot}.y) + ({dot}.z + {dot}.w);")
+                lines.append(f"                {av} = fma(ds_{r}{t}, sc_{r}, {av});")
+        lines.append("            }")
+        lines.append("        }")
     else:
         # Compact non-unrolled loop for arbitrary K % 64 != 0 (0 B register spill)
-        lines.append("            for (uint wi = 0u; wi < 4u; ++wi) {")
-        lines.append("                uint w_col = col_base + wi * 16u;")
+        lines.extend(
+            [
+                f"        for (uint g_base = 0u; g_base < n_g128; g_base += {groups_per_step}u) {{",
+                "            uint g = g_base + g_in_step;",
+                "            uint g_clamped = (g < n_g128) ? g : 0u;",
+            ]
+        )
+        for r in range(rn):
+            rv = row_vars[r]
+            lines.append(
+                f"            uint peer_w0_{r} = simd_shuffle_xor((w_exp + ((size_t){rv} * n_g128 + g_clamped) * 8u)[sub2 * 4u], 1u);"
+            )
+        lines.append("            uint col_base = g * 128u + sub2 * 64u;")
+        lines.append("            if (col_base < K) {")
+        for r in range(rn):
+            rv = row_vars[r]
+            lines.append(f"                auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g) * 8u;")
+            lines.append(f"                uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
+            lines.append(f"                uint w0_{r} = qv_{r}.x, w1_{r} = qv_{r}.y, w2_{r} = qv_{r}.z, w3_{r} = qv_{r}.w;")
+            lines.append(f"                uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g];")
+            lines.append(f"                uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
+            lines.append(f"                float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));")
+            lines.append(f"                float4 dot4_{r} = float4(0.0f);")
+        lines.append("                for (uint wi = 0u; wi < 4u; ++wi) {")
+        lines.append("                    uint w_col = col_base + wi * 16u;")
         for r in range(rn):
             lines.append(
-                f"                uint wlo_{r} = (wi == 0u) ? w0_{r} : ((wi == 1u) ? w1_{r} : ((wi == 2u) ? w2_{r} : w3_{r}));"
+                f"                    uint wlo_{r} = (wi == 0u) ? w0_{r} : ((wi == 1u) ? w1_{r} : ((wi == 2u) ? w2_{r} : w3_{r}));"
             )
             lines.append(
-                f"                uint whi_{r} = (wi == 0u) ? w1_{r} : ((wi == 1u) ? w2_{r} : ((wi == 2u) ? w3_{r} : wnext_{r}));"
+                f"                    uint whi_{r} = (wi == 0u) ? w1_{r} : ((wi == 1u) ? w2_{r} : ((wi == 2u) ? w3_{r} : wnext_{r}));"
             )
-            lines.append(f"                uint P_{r}, Bp_{r}; {wfn}(wlo_{r}, whi_{r}, P_{r}, Bp_{r});")
+            lines.append(f"                    uint P_{r}, Bp_{r}; {wfn}(wlo_{r}, whi_{r}, P_{r}, Bp_{r});")
             lines.append(
-                f"                uint ie_u_{r} = (P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u);"
+                f"                    uint ie_u_{r} = (P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u);"
             )
             lines.append(
-                f"                uint io_u_{r} = ((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u);"
+                f"                    uint io_u_{r} = ((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u);"
             )
-        lines.append("                for (uint ci = 0u; ci < 4u; ++ci) {")
-        lines.append("                    uint sh = ci * 8u;")
-        lines.append("                    float4 xv = _load_x4_masked(x_ptr, w_col + ci * 4u, K);")
+        lines.append("                    for (uint ci = 0u; ci < 4u; ++ci) {")
+        lines.append("                        uint sh = ci * 8u;")
+        lines.append("                        float4 xv = _load_x4_masked(x_ptr, w_col + ci * 4u, K);")
         for r in range(rn):
             lines.append(
-                f"                    half2 a_{r} = pal2[(ie_u_{r} >> sh) & 0xFFu];"
+                f"                        half2 a_{r} = pal2[(ie_u_{r} >> sh) & 0xFFu];"
                 f" half2 b_{r} = pal2[(io_u_{r} >> sh) & 0xFFu];"
             )
             lines.append(
-                f"                    dot4_{r} = fma(float4(float(a_{r}.x), float(a_{r}.y), float(b_{r}.x), float(b_{r}.y)), xv, dot4_{r});"
+                f"                        dot4_{r} = fma(float4(float(a_{r}.x), float(a_{r}.y), float(b_{r}.x), float(b_{r}.y)), xv, dot4_{r});"
             )
+        lines.append("                    }")
         lines.append("                }")
+        for r in range(rn):
+            av = acc_vars[r]
+            lines.append(f"                float ds_{r} = (dot4_{r}.x + dot4_{r}.y) + (dot4_{r}.z + dot4_{r}.w);")
+            lines.append(f"                {av} = fma(ds_{r}, sc_{r}, {av});")
         lines.append("            }")
-
-    for r in range(rn):
-        for t in task_suffixes:
-            dot = f"dot4_{r}{t}"
-            av = acc_vars[r] + t
-            lines.append(f"            float ds_{r}{t} = ({dot}.x + {dot}.y) + ({dot}.z + {dot}.w);")
-            lines.append(f"            {av} = fma(ds_{r}{t}, sc_{r}, {av});")
-    lines.append("        }")
+        lines.append("        }")
     return "\n".join(lines)
 
 

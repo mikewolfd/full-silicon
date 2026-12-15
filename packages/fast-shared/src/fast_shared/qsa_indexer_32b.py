@@ -4356,7 +4356,7 @@ class QSAIndexer32BCache:
             scores = self.score_blocks(iq_4d, comp[0])
         else:
             scores = self.score_slots(iq_4d, comp, slot_ids=slot_ids, out_len=out_len)
-        return hist11_fp16bin_topk_f32_metal(scores, comp, k=block_topk)
+        return hist11_fp16bin_topk_f32_metal(scores, comp, k=block_topk, stable_ties=True)
 
     def score_blocks(self, iq_4d: mx.array, complete_per_t: mx.array) -> mx.array:
         """Score all `[1, T, n_blocks]` blocks of slot 0 (`iq_4d`: `[1, T, 4, 128]`)."""

@@ -141,6 +141,10 @@ name = "BW16InteriorGlue"
 srcDir = "verify/positivity"
 roots = ["BW16InteriorGlue"]
 # Note: verify/positivity/BW16InteriorMaster.lean imports BW16Half2Master, which
-# is distributed with the 67 exterior shard .lean files in the external ~607 MB
-# source bundle BW16-global-positivity-source.tar.gz (SHA-256 archived in
+# is distributed with the 67 exterior shard .lean files in the standalone external
+# ~607 MiB (636,770,302 bytes) source bundle BW16-global-positivity-source.tar.gz
+# (extract into an empty directory and build per its bundled README.md):
+#   https://github.com/mikewolfd/full-silicon/releases/download/paper-5-bw16-positivity-v1/BW16-global-positivity-source.tar.gz
+# (GitHub Release paper-5-bw16-positivity-v1; SHA-256
+# d4e0973fcd2f929546b782304bf6d2715f65da2222f42229ac3f872656a51471, archived in
 # verify/positivity/BW16-global-positivity-source.sha256).

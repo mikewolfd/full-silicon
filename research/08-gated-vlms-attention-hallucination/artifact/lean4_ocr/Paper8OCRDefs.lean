@@ -9,7 +9,7 @@
     - Exact sharp single-subset softmax TV envelope `Φ(α, Δ)` (`phiBranchF`, `phiBranchG`,
       `phiX1Star`, `phiY2Star`, `phiEnvelope`, Theorem 1)
     - Exact Split-Conformal Risk Control (`+B/(n+1)`, left-continuous strict `<` and
-      right-continuous non-strict `≤` negative control, Theorem 2 Part 1)
+      right-continuous non-strict `≤` negative control, Theorem 2)
 
   Companion T2B track definitions (outside Paper #8's published `main.tex`):
     - Tie-adjusted AUROC kernel & score (`aurocKernel`, `aurocScore`)

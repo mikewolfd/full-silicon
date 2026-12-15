@@ -1,0 +1,770 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,columnsep=0.24in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[authoryear,round]{natbib}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage[colorlinks=true,linkcolor=fsBlue,citecolor=fsBlue,urlcolor=fsBlue]{hyperref}
+\expandafter\def\expandafter\UrlBreaks\expandafter{\UrlBreaks\do\_}
+\emergencystretch=1.8em
+\raggedbottom
+\widowpenalty=10000
+\clubpenalty=10000
+
+% --- Okabe-Ito Palette & Semantic Macros (matching fs_macros.tex) -----------
+\definecolor{fsBlue}{HTML}{0072B2}
+\definecolor{fsVermillion}{HTML}{D55E00}
+\definecolor{fsGreen}{HTML}{009E73}
+\definecolor{fsAmber}{HTML}{E69F00}
+\definecolor{fsPurple}{HTML}{CC79A7}
+\definecolor{fsGray}{HTML}{6E6E6E}
+\definecolor{fsComment}{HTML}{1B5E8A}
+
+\newcommand{\textgray}[1]{\textcolor{fsGray}{#1}}
+\newcommand{\ours}[1]{\textcolor{fsBlue}{{\bfseries\mathversion{bold}#1}}}
+\newcommand{\best}[1]{{\bfseries\mathversion{bold}#1}}
+\newcommand{\thbf}[1]{{\bfseries\mathversion{bold}#1}}
+\newcommand{\second}[1]{\underline{#1}}
+\newcommand{\algcomment}[1]{{\unskip\nobreak\hfill\penalty50\hskip0.6em\hbox{}\nobreak\hfill\mbox{\footnotesize\ttfamily\textcolor{fsComment}{// #1}}\parfillskip=0pt}}
+\newcommand{\algkw}[1]{\textbf{#1}}
+
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\dbltopfraction}{0.88}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
+\renewcommand{\dblfloatpagefraction}{0.75}
+\setcounter{dbltopnumber}{2}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\calV}{\mathcal{V}}
+\newcommand{\calS}{\mathcal{S}}
+\DeclareMathOperator{\SO}{SO}
+\DeclareMathOperator{\Aut}{Aut}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\tr}{tr}
+
+\newsavebox{\fitbox}
+\newcommand{\fitwidth}[1]{\sbox{\fitbox}{#1}\ifdim\wd\fitbox>\linewidth\resizebox{\linewidth}{!}{\usebox{\fitbox}}\else\usebox{\fitbox}\fi}
+
+\newenvironment{proofsketch}{%
+  \par\noindent\textit{Proof sketch.}\ \ignorespaces
+}{%
+  \hfill$\square$\par\medskip
+}
+
+\newcounter{fsalg}
+\newenvironment{fsalgorithm}[1]{%
+  \refstepcounter{fsalg}%
+  \begin{figure}[t]%
+  \centering
+  \noindent\rule{\linewidth}{0.9pt}\par\vspace{2pt}%
+  \noindent\textbf{Algorithm~\thefsalg:} #1\par\vspace{2pt}%
+  \noindent\rule{\linewidth}{0.4pt}\par\vspace{3pt}%
+  \begin{minipage}{\linewidth}\raggedright%
+}{%
+  \end{minipage}\par\vspace{3pt}%
+  \noindent\rule{\linewidth}{0.9pt}%
+  \end{figure}%
+}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-2.8ex \@plus -1ex \@minus -.2ex}{1.3ex \@plus .2ex}{\normalfont\large\bfseries\boldmath\raggedright}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-2.2ex \@plus -.8ex \@minus -.2ex}{1.0ex \@plus .2ex}{\normalfont\normalsize\bfseries\boldmath\raggedright}}
+\renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}{2.0ex \@plus .6ex \@minus .2ex}{-1em}{\normalfont\normalsize\bfseries\boldmath}}
+\makeatother
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{corollary}{Corollary}[theorem]
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\sys}{\textsc{SO3-E8-16B}}
+
+\title{\large\bfseries\boldmath Splats Spin, Codebooks Break:\\ $\mathrm{SO}(3)$-Isotropic Lattice Quantization for 3DGS}
+
+\author{
+  Michael Deeb\thanks{\raggedright TealWolf Consulting LLC, Washington, DC. Email: \texttt{Michael.deeb@tealwolf.consulting} \,$\cdot$\, GitHub: \href{https://github.com/mikewolfd}{\texttt{github.com/mikewolfd}} \,$\cdot$\, LinkedIn: \href{https://www.linkedin.com/in/michael-deeb}{\texttt{linkedin.com/in/michael-deeb}}. Code, archived receipts, and companion Lean~4.36 suite: \texttt{research/09-so3-isotropic-lattice-3dgs} and \texttt{research/lean4-companions/lean4\_so3\_3dgs}. Research conducted with AI assistance; see Acknowledgments and AI-Assistance Disclosure.}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Three-dimensional Gaussian Splatting (3DGS) stores $48$ spherical harmonic (SH) coefficients per primitive ($192\,\mathrm{B}$ in FP32, $96\,\mathrm{B}$ in FP16), dominating radiance-field memory and shader bandwidth.
+Per-scene learned codebooks such as $k$-means vector quantization achieve high static compression but break under rigid 3D asset rotations without retraining and force random-access lookup gathers, whereas uniform scalar quantization ($\Z^d$) leaks strong view-angle error anisotropy at fourth and sixth moments.
+We prove a sharp \emph{spherical-$t$-design $\SO(3)$ isotropy hierarchy} connecting lattice quantizers to degree-$\ell \le 3$ SH radiance via the SH addition theorem, establishing exact $L^4$ and $L^6$ rotational invariance for $7$-design lattices ($E_8, BW_{16}$), an unconditional band-splitting obstruction for naive sequential $E_8$ blocking, $O(3)_{\mathrm{color}} \times \SO(3)_{\mathrm{view}}$ commutativity, and a finite-rate even-$M$ central-symmetry impossibility law.
+Guided by these results, we design \sys{}, a training-free, zero-LUT, single-\texttt{uint4} ($16.00\,\mathrm{B}$/splat, $12{\times}$ vs.\ FP32) codec pairing orthogonal opponent/KLT color transforms, irrep-aligned $E_8$ luma coding, and algebraic 240-root $E_8$ first-shell chroma coding.
+Across three real 3DGS scenes, \sys{} improves PSNR by $+1.55$ to $+4.54\,\mathrm{dB}$ over $2$-bit scalar quantization, outperforms rotated $k$-means RVQ by up to $+5.94\,\mathrm{dB}$ ($+4.33\,\mathrm{dB}$ end-to-end rendered PSNR on rotated \texttt{bonsai}), and accelerates 1M-splat Metal SH evaluation by $3.23{\times}$--$3.88{\times}$ over FP32 ($2.14{\times}$--$2.33{\times}$ over FP16) on Apple M4 Pro and M5.
+All $53$ underlying geometric theorems are formally verified in pure-kernel Lean~4.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+% ============================================================================
+
+Three-dimensional Gaussian Splatting (3DGS) achieves real-time novel view synthesis by representing scenes as millions of anisotropic 3D Gaussians equipped with view-dependent color~\citep{kerbl20233dgs}.
+Each splat carries $16$ degree-$\ell \le 3$ real spherical harmonic (SH) coefficients per RGB channel, consuming $48$ scalars ($192\,\mathrm{B}$ in FP32 or $96\,\mathrm{B}$ in FP16)---roughly $75\%$--$80\%$ of total primitive storage.
+At one million splats, raw SH buffers occupy $192\,\mathrm{MB}$ in FP32 ($96\,\mathrm{MB}$ in FP16), saturating unified memory and GPU shader bandwidth on mobile and workstation accelerators.
+
+Existing 3DGS compression pipelines fall into two camps, both mismatched to interactive, dynamically rotatable 3D assets.
+Learned-codebook methods such as LightGaussian, Compact3DGS, Compressed 3DGS, and CompGS~\citep{fan2024lightgaussian,lee2024compact3dgs,niedermayr2024compressed3dgs,navaneet2024compgs} train per-scene $k$-means codebooks or entropy models~\citep{chen2024hac,xie2024mesongs,huang2025entropygs}.
+These codebooks capture canonical-orientation RGB correlation well, yet they require multi-second per-scene clustering, indirect lookup-table (LUT) gathers during shading, and suffer sharp visual collapse whenever an asset rotates rigidly in 3D without re-clustering (losing $-3.23\,\mathrm{dB}$ rendered PSNR on \texttt{bonsai} in Figure~\ref{fig:hero}).
+Conversely, training-free alternatives either apply uniform scalar quantization ($\Z^d$)---which wastes Voronoi shaping gain and introduces severe view-angle error anisotropy along grazing specular highlights---or apply random dense $45\times 45$ orthogonal rotations before scalar Lloyd--Max quantization~\citep{lee20263dturboquant,zandieh2025turboquant}, trading LUT gathers for dense matrix multiplies at decode time.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_hero.pdf}
+  \caption{\thbf{\sys{} packs degree-3 3DGS spherical harmonics into one aligned $16.00\,\mathrm{B}$ \texttt{uint4} with zero training, zero LUT gathers, and near-invariant rigid $\SO(3)$ rotation quality.}
+  \textbf{Left:} Exact 128-bit zero-split-field \texttt{FullDeg3} (\texttt{33\_11\_11}) wire format pairing irrep-aligned $E_8$ 3-bit luma blocks ($Y_{\ell 12}, Y_{\ell 3}$) with 8-bit 240-root $E_8$ first-shell chroma codes ($C_1, C_2$), 10+7+7-bit DC, and 15-bit unsigned FP16 scale plus $3{\times}3$-bit $\SO(3)$-invariant band/chroma ratios ($12.0{\times}$ smaller than FP32).
+  \textbf{Right:} End-to-end Zwicker EWA rendered PSNR on real \texttt{mipnerf360\_bonsai} ($64{,}552$ visible splats, 8-view $360^\circ$ orbit): frozen $k$-means RVQ drops $-3.23\,\mathrm{dB}$ under rigid 3D $\SO(3)$ rotation ($44.68 \to 41.45\,\mathrm{dB}$), whereas \sys{} stays stable at $45.41 \to 45.17\,\mathrm{dB}$ (zero-CVP opponent, $0\,\mathrm{B}$ color header) and $45.98 \to 45.78\,\mathrm{dB}$ (Legal-Voronoi KLT).}
+  \label{fig:hero}
+\end{figure*}
+
+In this paper, we ask a first-principles geometric question: \emph{which zero-training vector quantizers preserve exact $\SO(3)$ rotational symmetry of degree-$\ell \le 3$ spherical harmonics, and how tightly can they pack into a register-only GPU shader?}
+Connecting the classical theory of spherical $t$-designs~\citep{delsarte1977spherical,venkov2001reseaux,conway1982voronoi} to the real SH addition theorem yields a complete algebraic answer.
+Scalar $\Z^d$ cells are only spherical $3$-designs: their $L^2$ error variance is isotropic (an \emph{$L^2$ isotropy trap}), yet their $L^4$ and $L^6$ directional error moments fluctuate theoretically by up to $1.63{\times}$ and $3.60{\times}$ on $S^{15}$ ($1.65{\times}$ and $3.79{\times}$ on $S^{47}$; $1.18$--$1.20{\times}$ and $1.64$--$1.68{\times}$ across synthetic and real SH scenes).
+By contrast, the root lattice $E_8$ and Barnes--Wall lattice $BW_{16}$ are exact spherical $7$-designs, guaranteeing strict $\SO(3)$ invariance of $L^2$, $L^4$, and $L^6$ radiance error---provided the $16$ SH basis functions are partitioned along $\SO(3)$ irreducible representations rather than naive sequential blocks.
+
+\paragraph{Contributions.}
+We deliver a unified theory-to-shader pipeline (Figure~\ref{fig:hero}):
+\begin{enumerate}[leftmargin=*,itemsep=2pt,topsep=2pt]
+  \item \thbf{Spherical-$t$-Design $\SO(3)$ Theory (Section~\ref{sec:theory}):} We prove five structural theorems governing SH lattice quantization: the $\Z^d$/$D_4$/$E_8$/$BW_{16}$ spherical-$t$-design moment hierarchy (Theorem~\ref{thm:hierarchy}), the unconditional band-splitting failure of naive sequential $E_8$ blocking versus irrep-aligned $(\ell{=}0{+}\ell{=}3)\,|\,(\ell{=}1{+}\ell{=}2)$ and $BW_{16}$ blocking (Theorem~\ref{thm:band-split}), and $O(3)_{\mathrm{color}} \times \SO(3)_{\mathrm{view}}$ commutativity with AC covariance invariance (Theorem~\ref{thm:o3-comm}). We further establish exact 240-root $E_8$ first-shell $7$-design isotropy (Theorem~\ref{thm:shell1}) and the finite-rate even-$M$ central-symmetry impossibility law (Theorem~\ref{thm:even-m}), formally verifying all $53$ constituent theorems in pure-kernel Lean~4.36~\citep{moura2021lean4}.
+  \item \textbf{Zero-Training, Zero-LUT Single-\texttt{uint4} Codec (Section~\ref{sec:systems}):} We introduce \sys{}, packing all $48$ degree-3 SH coefficients into $16.00\,\mathrm{B}$ ($12.0{\times}$ vs.\ FP32, $6.0{\times}$ vs.\ FP16, $2.0{\times}$ smaller than 32-byte SH buffers) with zero bitfields crossing 32-bit word boundaries, branchless zero-CVP $E_8$ parity decode, and algebraic 240-root $E_8$ dot products (Algorithm~\ref{alg:decode}).
+  \item \textbf{Real-Scene Rendering \& Cross-Chip Metal Validation (Section~\ref{sec:experiments}):} Across 100K synthetic PBR splats, three real 3DGS scenes (\texttt{bonsai}, \texttt{truck}, \texttt{playroom}), end-to-end Zwicker EWA rendering~\citep{zwicker2001surface}, and paired-ABBA Metal benchmarks on Apple M4 Pro and M5, \sys{} achieves $3.23{\times}$--$3.88{\times}$ speedup over FP32 ($2.98{\times}10^{-7}$ CPU--GPU parity, $0.00\,\mathrm{MiB}$ swap delta) while transparently documenting honest regimes where $BW_{16}$ shaders or low-KLT scenes favor alternatives.
+\end{enumerate}
+
+% ============================================================================
+\section{Background and Failure Diagnosis}
+\label{sec:background}
+% ============================================================================
+
+Table~\ref{tab:notation} summarizes the notation used throughout the paper.
+In standard degree-$\ell \le 3$ 3DGS~\citep{kerbl20233dgs}, each splat stores a coefficient matrix $C \in \R^{3 \times 16}$ (three color channels by $1 + 3 + 5 + 7 = 16$ real orthonormal SH basis functions $y(\omega) \in \R^{16}$).
+Evaluated along a unit viewing ray $\omega \in S^2$, the RGB color is $\mathrm{clamp}(\tfrac{1}{2}\mathbf{1} + C y(\omega), 0, 1)$.
+Under a rigid 3D object rotation $R \in \SO(3)$, the SH basis transforms block-diagonally via real orthogonal Wigner-$D$ matrices $D(R) = \bigoplus_{\ell=0}^3 D^{(\ell)}(R) \in O(16)$, mapping $C \mapsto C D(R)^\top$ so that $(C D(R)^\top) y(R\omega) = C y(\omega)$ identically.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Summary of notation.} Real spherical harmonics follow orthonormal normalization on $S^2$ with Condon--Shortley sign parity verified against official INRIA 3DGS.}
+  \label{tab:notation}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lp{0.64\linewidth}@{}}
+    \toprule
+    \textbf{Symbol} & \textbf{Definition} \\
+    \midrule
+    $\omega \in S^2$ & Unit viewing direction on the 2-sphere. \\
+    $y(\omega) \in \R^{16}$ & Real degree-$\ell \le 3$ SH vector partitioned into bands $\ell \in \{0,1,2,3\}$ of dims $(1,3,5,7)$. \\
+    $C \in \R^{3\times 16}$ & Per-splat RGB SH coefficient matrix ($C_{\mathrm{dc}} \in \R^3$, $C_{\mathrm{ac}} \in \R^{3\times 15}$). \\
+    $D(R) \in O(16)$ & Block-diagonal Wigner-$D$ representation of $R \in \SO(3)$ acting on $y(\omega)$. \\
+    $U \in O(3)$ & Orthonormal color transform ($U_{\mathrm{OPP}}$ or $3{\times}3$ AC KLT) acting on rows of $C$. \\
+    $\Lambda \subset \R^d$ & Full-rank lattice ($\Z^d, D_4, E_8, BW_{16}$) with fundamental Voronoi cell $\calV(\Lambda)$. \\
+    $M_{2m}(u)$ & Directional $2m$-th error moment $\E[\langle \varepsilon, u\rangle^{2m}]$ for quantization error $\varepsilon \sim \mathrm{Unif}(\calV(\Lambda))$. \\
+    $T_{2m}$ & Symmetric $2m$-tensor $\E[\varepsilon^{\otimes 2m}]$ contracting with $u^{\otimes 2m}$ to give $M_{2m}(u)$. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Four concrete failure modes undermine naive SH compression and motivate our theoretical development:
+
+\paragraph{1. The $L^2$ Isotropy Trap of Scalar Quantization.}
+Because the hypercube $\calV(\Z^d) = [-\tfrac{1}{2}, \tfrac{1}{2}]^d$ has white covariance $\E[\varepsilon \varepsilon^\top] = \tfrac{1}{12}I_d$, scalar uniform quantization has perfectly $\SO(3)$-invariant mean-squared error ($M_2(u) = \tfrac{1}{12}\|u\|_2^2$).
+Relying solely on $L^2$ MSE hides severe directional anisotropy in higher moments: along axis-aligned versus diagonal rays on $S^{15}$ ($S^{47}$), $\Z^d$ fourth and sixth error moments fluctuate by up to $1.63{\times}$ and $3.60{\times}$ ($1.65{\times}$ and $3.79{\times}$), yielding $1.18$--$1.20{\times}$ ($L^4$) and $1.64$--$1.68{\times}$ ($L^6$) view-angle spreads across synthetic and real SH scenes and orientation-dependent ringing on grazing metallic highlights.
+
+\paragraph{2. Band-Splitting Leakage Under Naive $E_8$ Blocking.}
+Since $16 = 8 + 8$, the natural engineering instinct is to pack SH indices $[0..7]$ and $[8..15]$ into two $8\mathrm{D}$ $E_8$ blocks.
+However, band $\ell=2$ spans indices $[4..8]$ (dimension $5$): sequential blocking cuts a single irreducible $\SO(3)$ representation in half ($4 + 1$), making the per-block squared norm $\|y_{[0..7]}(\omega)\|_2^2$ vary with $\omega$ and destroying $L^4$ and $L^6$ rotational invariance even though $E_8$ itself is a $7$-design.
+
+\paragraph{3. Unshifted Voronoi Boundary-Tie Leakage.}
+In finite-rate Conway--Sloane Voronoi codes $\Lambda / M\Lambda$ with even modulus $M \in \{4, 8, 16\}$~\citep{conway1983voronoi}, placing the shaping cell symmetrically around the origin forces lattice points onto opposite faces of $M\calV(\Lambda)$.
+Our archived Voronoi boundary-tie audit (15K synthetic PBR splats) shows that unshifted $\mathrm{CVP}(y/4)=0$ admits $129{,}601$ points ($1.98{\times}$ the $65{,}536$ legal cosets) for $E_8 / 4E_8$ ($188{,}577 = 2.88{\times}$ in the closed cell), leaking $40.9\%$ ($E_8$) and $61.8\%$ ($BW_{16}$) of emitted blocks onto boundary ties and inflating apparent clamped PSNR by $+1.34\,\mathrm{dB}$ ($E_8$) and $+1.43\,\mathrm{dB}$ ($BW_{16}$) until strictly legal Besicovitch-shifted coset rounding is enforced.
+
+\paragraph{4. Rigid-Rotation Collapse of Frozen Codebooks.}
+Learned $k$-means RVQ codebooks fit to a scene's canonical orientation exploit cross-band directional clustering.
+When a 3D asset is placed at an arbitrary rigid orientation $R \in \SO(3)$ inside a game engine or robotics simulator, its SH coefficients rotate to $C D(R)^\top$.
+Re-encoding against the frozen canonical codebook (out-of-orientation transfer) without multi-second re-clustering drops rendered PSNR by $-3.23\,\mathrm{dB}$ on \texttt{bonsai} and inflates $L^4$ error spread by $17.3{\times}$ on the 100K synthetic PBR GGX mixture.
+
+% ============================================================================
+\section{Theory and Method: \texorpdfstring{Spherical-$t$-Design}{Spherical-t-Design} SH Quantization}
+\label{sec:theory}
+% ============================================================================
+
+We formalize high-rate and finite-rate SH lattice quantization through symmetric error-moment tensors $T_{2m} := \E[\varepsilon^{\otimes 2m}]$ for $\varepsilon$ uniformly distributed on a unit-covolume Voronoi cell $\calV(\Lambda)$ under subtractive dither~\citep{zamir1996lattice}.
+
+\begin{definition}[Spherical $t$-Design Quantizer Cell]
+  \label{def:tdesign}
+  A centrally symmetric cell $\calV \subset \R^d$ has \emph{degree-$2m$ isotropic moments} if its directional moment $M_{2m}(u) := \E_{\varepsilon \sim \mathrm{Unif}(\calV)}[\langle \varepsilon, u\rangle^{2m}]$ equals $c_{2m} \|u\|_2^{2m}$ for a constant $c_{2m} > 0$ and all $u \in \R^d$.
+  A finite set $X \subset S^{d-1}$ is a \emph{spherical $t$-design} if $\frac{1}{|X|}\sum_{x \in X} p(x) = \int_{S^{d-1}} p\,d\sigma$ for every polynomial $p$ of degree at most $t$~\citep{delsarte1977spherical}.
+\end{definition}
+
+\begin{definition}[Irrep-Aligned SH Blocking]
+  \label{def:aligned}
+  A partition of the $16$ degree-$\ell \le 3$ SH indices into blocks $B_1, \dots, B_K$ is \emph{irrep-aligned} if every $\SO(3)$ band $\ell \in \{0,1,2,3\}$ lies wholly within a single block $B_k$.
+  For $8\mathrm{D}$ lattices, the unique nontrivial irrep-aligned split of $16\mathrm{D}$ SH is $B_A = (\ell{=}0) \cup (\ell{=}3)$ ($1{+}7=8$) and $B_B = (\ell{=}1) \cup (\ell{=}2)$ ($3{+}5=8$); for AC-only $15\mathrm{D}$ SH, $\ell{=}1{+}\ell{=}2$ fills one $8\mathrm{D}$ block exactly and $[0, \ell{=}3]$ fills a second $8\mathrm{D}$ block.
+\end{definition}
+
+\subsection{\texorpdfstring{Spherical-$t$-Design}{Spherical-t-Design} Moment Hierarchy}
+
+Because the automorphism group $\Aut(\Lambda)$ acts orthogonally on $\calV(\Lambda)$, its finite orbits dictate the maximum even degree $2m$ up to which $M_{2m}(u)$ collapses to a pure power of $\|u\|_2^2$~\citep{venkov2001reseaux}.
+Theorem~\ref{thm:hierarchy} establishes the exact separation across $\Z^d$, $D_4$, $E_8$, and $BW_{16}$, closing every $BW_{16}$ group-action obligation constructively from generators while formalizing $D_4$ and $E_8$ generator preservation alongside explicit even-multiplicity (\texttt{EvenMult4}) and coordinate-transitivity hypotheses (with $E_8$ degree-$6$ \texttt{EvenMult6} discharged constructively from pairwise sign flips).
+
+\begin{theorem}[Spherical-$t$-Design Moment Hierarchy for $\Z^d, D_4, E_8, BW_{16}$]
+  \label{thm:hierarchy}
+  For any ordered field $K$ of characteristic zero:
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item \thbf{Scalar $\Z^d$ ($3$-design):} On $S^{d-1}$, $M_2^{\Z^d}(u) \equiv \tfrac{1}{12}$ identically, whereas
+    \begin{align*}
+      \frac{1}{80} &\le M_4^{\Z^d}(u) \le \frac{5d-2}{240d}, \\
+      \frac{1}{448} &\le M_6^{\Z^d}(u) \le \frac{5}{576} - \frac{1}{96d} + \frac{1}{252d^2},
+    \end{align*}
+    yielding sharp directional spreads $A_4(\Z^d) = \tfrac{5d-2}{3d}$ and $A_6(\Z^d) = \tfrac{10}{3}, \tfrac{173}{48}, \tfrac{599}{162}$ for $d = 8, 16, 24$.
+    \item \thbf{$D_4$ ($5$-design):} Every $\Aut(D_4)$-invariant $4$-tensor satisfies $M_4(u) = c_4 \|u\|_2^4$, while the $\Aut(D_4)$-invariant degree-$6$ form $I_6^{F_4}$ achieves distinct normalized values $-1$ and $-\tfrac{3}{2}$ on $e_0$ and $e_0 + e_1$.
+    \item \thbf{$E_8$ and $BW_{16}$ ($7$-designs):} Every symmetric $4$-tensor and $6$-tensor invariant under $\Aut(E_8)$ (generated by coordinate swaps, pairwise sign flips, and the block-Hadamard involution $Q_{E_8}$ acting integrally on $2E_8$) or $\Aut(BW_{16})$ (generated by $\mathrm{RM}(2,4)$ sign flips, $3$-transitive affine permutations $\mathrm{GA}(4,2)$, and the Hadamard involution $H_{16}/4$ acting integrally on $\sqrt{2}BW_{16}$) satisfies $M_4(u) = c_4 \|u\|_2^4$ and $M_6(u) = c_6 \|u\|_2^6$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{proofsketch}
+  Coordinate transitivity and even-multiplicity sign invariance reduce any $4$-tensor to $3B\|u\|_2^4 + (A - 3B)\sum u_i^4$ and any $6$-tensor to a linear combination of $\|u\|_2^6$, $\|u\|_2^2\sum u_i^4$, and $\sum u_i^6$.
+  For $D_4$, evaluating invariance under $H_4/2$ kills $(A - 3B)$ at degree~$4$ but leaves the $F_4$ sextic invariant $I_6^{F_4}$ non-constant.
+  For $E_8$ and $BW_{16}$, the involutions $Q_{E_8}$ (acting integrally on $2E_8$) and $H_{16}/4$ (acting integrally on $\sqrt{2}BW_{16}$) annihilate both non-isotropic invariants; for $BW_{16}$, disjoint $2$-flats in $\mathrm{RM}(2,4)$ force even index multiplicities and constructive $3$-transitivity of $\mathrm{GA}(4,2)$ yields $2$- and $3$-transitivity directly from $\Aut(BW_{16})$.
+  Exact rational moments of $E_8$ ($m_2 = \tfrac{929}{12960}$, $m_4 = \tfrac{110567}{8553600}$, $m_6 = \tfrac{15018865}{4483454976}$) strictly improve on $\Z^8$ worst-case $M_2, M_4, M_6$ with negative excess kurtosis $-\tfrac{4597881}{9493451}$.
+  Full proofs appear in Appendix~\ref{app:proofs}.
+\end{proofsketch}
+
+\subsection{Irrep-Aligned Blocking vs.\ Naive Band Splitting}
+
+By the real SH addition theorem, each band's squared Euclidean norm $\|y^{(\ell)}(\omega)\|_2^2 = \sum_{m=-\ell}^{\ell} Y_{\ell m}(\omega)^2 = \tfrac{2\ell+1}{4\pi}$ is strictly constant over $\omega \in S^2$ (normalized algebraically to $1, 3, 5, 7$ for $\ell = 0,1,2,3$).
+Combining this band-norm constancy with Theorem~\ref{thm:hierarchy} yields exact $\SO(3)$ moment invariance for $BW_{16}$ and irrep-aligned $E_8 \times E_8$, and proves that naive sequential $E_8$ blocking breaks $L^4$ isotropy unconditionally whenever band $\ell = 2$ is active.
+
+\begin{theorem}[$\SO(3)$ Isotropy and Unconditional Band-Splitting Obstruction]
+  \label{thm:band-split}
+  Let $s_0, s_1, s_2, s_3 \in \R$ be band weights scaling $y^{(\ell)}(\omega)$ for $\ell \in \{0,1,2,3\}$, and let $m_2, m_4, m_6$ denote the isotropic directional moments of a $7$-design lattice cell.
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item Both $16\mathrm{D}$ $BW_{16}$ and irrep-aligned $E_8 \times E_8$ partitioning $(\ell{=}0{+}\ell{=}3)\,|\,(\ell{=}1{+}\ell{=}2)$ yield identical $M_2$, $M_4$, and $M_6$ across all $\omega_1, \omega_2 \in S^2$.
+    \item Scalar $\Z^{16}$ violates $\SO(3)$ $L^4$ isotropy strictly: at unit band weights, $M_4^{\Z^{16}}(0,0,1) < M_4^{\Z^{16}}(\tfrac{3}{5},\tfrac{4}{5},0)$ while $M_2$ stays equal.
+    \item Under naive sequential $E_8$ blocking $[0..7]\,|\,[8..15]$ (which splits $\ell{=}2$), for every $s_2 \neq 0$ and every non-Gaussian cell kurtosis $m_4 - 3m_2^2 \neq 0$, there exist unit rays $\omega_1, \omega_2 \in S^2$ with equal $M_2$ but strictly distinct fourth moments $M_4(\omega_1) \neq M_4(\omega_2)$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{proofsketch}
+  In part~(i), the SH addition theorem fixes $r_A(\omega) = s_0^2 + 7s_3^2$ and $r_B(\omega) = 3s_1^2 + 5s_2^2$ independently of $\omega$, so independent two-block moments $m_2(r_A + r_B)$, $m_4(r_A^2 + r_B^2) + 6m_2^2 r_A r_B$, and the cubic $M_6$ polynomial are constant on $S^2$.
+  In part~(iii), splitting $\ell{=}2$ transfers $\tfrac{15}{4}s_2^2(x^2-y^2)^2$ between blocks across pole $(0,0,1)$, equator $(1,0,0)$, and the equatorial rational ray $(\tfrac{3}{5},\tfrac{4}{5},0)$, shifting $r_{\mathrm{lo}} - r_{\mathrm{hi}}$ by $0$, $-\tfrac{15}{2}s_2^2$, and $-\tfrac{147}{250}s_2^2$ so the quadratic variation in $(m_4 - 3m_2^2)(r_{\mathrm{lo}}^2 + r_{\mathrm{hi}}^2)$ cannot vanish across all three rays.
+  See Appendix~\ref{app:proofs}.
+\end{proofsketch}
+
+\subsection{Orthogonal Color Decoupling, \texorpdfstring{$E_8$}{E8} First Shell, and Finite-Rate Symmetry}
+
+Real 3DGS scenes exhibit strong inter-channel RGB correlation ($r_{RG} = 0.77$--$0.88$ in channel-major order; Section~\ref{sec:experiments}).
+Exploiting color redundancy without breaking $\SO(3)$ equivariance requires an orthonormal color transform $U \in O(3)$ acting on the left of $C \in \R^{3\times 16}$.
+
+\begin{theorem}[$O(3)_{\mathrm{color}} \times \SO(3)_{\mathrm{view}}$ Commutativity and Covariance Invariance]
+  \label{thm:o3-comm}
+  For any orthogonal color matrix $U \in O(3)$, any orthogonal Wigner-$D$ block $D \in O(d)$, and any SH matrix $C \in \R^{3\times d}$:
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item Color and view rotations commute identically: $U(C D^\top) = (U C) D^\top$.
+    \item The $3{\times}3$ AC color covariance is strictly $\SO(3)$-invariant: $(C D^\top)(C D^\top)^\top = C C^\top$, so the principal KLT eigenbasis $U_{\mathrm{KLT}}$ is independent of 3D asset orientation.
+    \item Orthogonal color transforms preserve Frobenius error ($\|U C\|_F^2 = \|C\|_F^2$), whereas standard linear \texttt{YCoCg} fails orthogonality ($U_{\mathrm{YCoCg}}^\top U_{\mathrm{YCoCg}} \neq I_3$).
+  \end{enumerate}
+\end{theorem}
+
+\begin{proofsketch}
+  Matrix associativity proves~(i); $D^\top D = I_d$ cancels $D$ in~(ii); $U^\top U = I_3$ preserves row-wise squared norms in~(iii), while direct evaluation of the $(0,0)$ diagonal entry of $U_{\mathrm{YCoCg}}^\top U_{\mathrm{YCoCg}}$ yields $\tfrac{3}{8} \neq 1$.
+  See Appendix~\ref{app:proofs}.
+\end{proofsketch}
+
+After transforming AC coefficients into $(Y, C_1, C_2) = U C_{\mathrm{ac}}$, $74\%$--$91\%$ of AC variance concentrates in luma $Y$ across real scenes ($87\%$--$91\%$ on high-correlation \texttt{truck} and \texttt{bonsai}, dropping to $73.5\%$ on low-correlation \texttt{playroom}), allowing each $8\mathrm{D}$ chroma block to be quantized to just $8$ bits via the union of zero and the $240$ unit roots of the $E_8$ first shell (codes $0..240 \in \texttt{uint8}$).
+Because these $240$ roots form an exact spherical $7$-design, chroma quantization inherits isotropic moments through degree~$6$ without any lookup table.
+
+\begin{theorem}[Exact $240$-Root $E_8$ First-Shell $7$-Design Isotropy]
+  \label{thm:shell1}
+  Let $\Phi_{E_8} \subset \R^8$ denote the $240$ norm-$\sqrt{2}$ roots of $E_8$ ($112$ integer permutations of $(\pm 1, \pm 1, 0^6)$ and $128$ even-parity half-integer vectors $(\pm \tfrac{1}{2})^8$).
+  For every vector $u \in \R^8$,
+  \begin{align*}
+    \sum_{r \in \Phi_{E_8}} \langle r, u\rangle^2 &= 60\|u\|_2^2, &
+    \sum_{r \in \Phi_{E_8}} \langle r, u\rangle^4 &= 36\|u\|_2^4, \\
+    \sum_{r \in \Phi_{E_8}} \langle r, u\rangle^6 &= 30\|u\|_2^6. & &
+  \end{align*}
+\end{theorem}
+
+\begin{proofsketch}
+  Partitioning $\Phi_{E_8}$ into its $112$ Type-A roots and $128$ Type-B roots reduces each power sum to explicit symmetric polynomials in $S_2$, $S_4$, and $S_6$; the non-isotropic coefficients from Type-A and Type-B cancel identically ($16 - 16 = 0$ at degree~$4$, and $(60 - 60) = (-32 + 32) = 0$ at degree~$6$).
+  See Appendix~\ref{app:proofs}.
+\end{proofsketch}
+
+Finally, why did unshifted finite-rate Voronoi codes leak boundary ties at even modulus $M \in \{4, 8, 16\}$?
+A simple parity obstruction explains why exact power-of-two codebook cardinality ($M^d$, even for all $d \ge 1$) cannot simultaneously include the origin and remain centrally symmetric.
+
+\begin{theorem}[Finite-Rate Even-$M$ Central-Symmetry Impossibility]
+  \label{thm:even-m}
+  No injective finite codebook $f : \{0,\dots,2n-1\} \to \Z^d$ of even cardinality (in particular $M^d$ for even $M \ge 2$ and $d \ge 1$) can both contain the zero vector and be centrally symmetric ($x \in \mathrm{im}(f) \Rightarrow -x \in \mathrm{im}(f)$).
+\end{theorem}
+
+\begin{proofsketch}
+  Negation induces an involution $\sigma$ on $\{0,\dots,2n-1\}$ whose unique fixed point is the preimage of $0$, contradicting the involution fixed-point parity identity $|\mathrm{Fix}(\sigma)| \equiv 2n \equiv 0 \pmod 2$.
+  See Appendix~\ref{app:proofs}.
+\end{proofsketch}
+
+Theorem~\ref{thm:even-m} separates two rigorous finite-rate designs: (a) odd-cardinality symmetric shells such as the $241$-point $E_8$ first shell $\{0\} \cup \Phi_{E_8}$ (tie-free, exact $\Aut(E_8)$ symmetry), and (b) strictly legal Besicovitch-shifted Conway--Sloane Voronoi codes or shifted zero-CVP bounded $E_8$ grids for power-of-two $3$-bit/$4$-bit luma blocks (verified at $0$ boundary-tie leaks across all encoded blocks).
+
+% ============================================================================
+\section{Hardware Systems Architecture: \texorpdfstring{\sys{}}{SO3-E8-16B}}
+\label{sec:systems}
+% ============================================================================
+
+To turn Theorems~\ref{thm:hierarchy}--\ref{thm:even-m} into a bandwidth-bound GPU shader, \sys{} aligns every per-splat record to a single $128$-bit \texttt{uint4} load ($16.00\,\mathrm{B}$/splat = $12.0{\times}$ smaller than FP32, $6.0{\times}$ smaller than FP16) with zero bitfields crossing 32-bit word boundaries and zero global codebook gathers.
+
+\paragraph{Two Bit-Exact 128-Bit Profiles.}
+Every splat transforms $C \in \R^{3\times 16}$ via an orthonormal $O(3)$ matrix $U$ (either fixed universal opponent $U_{\mathrm{OPP}}$ requiring $0\,\mathrm{B}$ color metadata or scene-global AC KLT $U_{\mathrm{KLT}}$ requiring $36\,\mathrm{B}$ total per scene).
+DC coefficients $(Y_{\mathrm{dc}}, C_{1,\mathrm{dc}}, C_{2,\mathrm{dc}})$ occupy $10 + 7 + 7 = 24$ bits against scene-global min/step bounds, while positive scale $sc_Y$ reclaims the always-zero FP16 sign bit to pack into $15$ bits alongside three $3$-bit $\SO(3)$-invariant ratio indices $(r_{\ell 3}, r_{c1}, r_{c2})$ on fixed 8-level grids (including exact $0.0$).
+The remaining $80$ bits support two profiles on the same 128-bit wire footprint:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{\texttt{FullDeg3} (\texttt{33\_11\_11}, default for real 3DGS):} Allocates $24\mathrm{b}$ ($E_8$ 3b/dim) to $Y_{\ell 12}$ ($\ell{=}1{+}2$, exact 8D), $24\mathrm{b}$ ($E_8$ 3b/dim) to $Y_{\ell 3}$ ($[0, \ell{=}3]$, 8D), and four $8\mathrm{b}$ $E_8$-Shell1 codes to $(C_{1,\ell 12}, C_{1,\ell 3}, C_{2,\ell 12}, C_{2,\ell 3})$ (Figure~\ref{fig:hero}, Left).
+  \item \textbf{\texttt{43\_11\_10} (luma-heavy profile):} Upgrades $Y_{\ell 12}$ to $32\mathrm{b}$ ($E_8$ 4b/dim) and omits $C_{2,\ell 3}$, tailored to high-luma specular PBR scenes with minimal second-chroma degree-3 energy.
+\end{itemize}
+Both profiles support two bit-exact luma quantizers: \textbf{\texttt{NoCVP}} (branchless zero-CVP bounded $E_8$, encoding $v_0,\dots,v_6 \in [0, 2^b{-}1]$ directly and storing the half-integer coset bit in the parity LSB of $v_7^{\mathrm{raw}}$, recovered via a 6-XOR tree in registers) and \textbf{\texttt{Legal-Vor}} (Besicovitch-shifted Conway--Sloane $E_8 / M E_8$, adding $+0.14$--$+0.35\,\mathrm{dB}$ across Table~\ref{tab:real-ply} and $+0.44\,\mathrm{dB}$ on rendered \texttt{bonsai} when decode CVP is acceptable).
+
+\begin{fsalgorithm}{\sys{} Zero-LUT Metal SH Evaluation (\texttt{FullDeg3})}\label{alg:decode}
+  \noindent\algkw{Require:} Packed \texttt{uint4} $(w_0,w_1,w_2,w_3)$, unit ray $\omega$, $168\,\mathrm{B}$ L1 header \texttt{hdr}.\\
+  \algkw{Ensure:} Shaded RGB triplet $c \in [0,1]^3$ with zero global LUT gathers.
+  \begin{enumerate}[label=\arabic*:,leftmargin=1.6em,itemsep=1pt,topsep=3pt]
+    \item $Y[0..15] \gets \mathrm{eval\_sh16}(\omega)$; scale bands $\ell \in \{1,2,3\}$ by $\texttt{hdr}[15..17]$ \algcomment{Register ALU}
+    \item Unpack $(y_{\mathrm{dc}}, c_{1,\mathrm{dc}}, c_{2,\mathrm{dc}})$ from $w_2[31{:}8]$ \algcomment{10+7+7b}
+    \item $sc_Y \gets \mathrm{as\_half}(w_3[14{:}0])$; scale $(sc_{y3}, sc_{c1}, sc_{c2})$ via $w_3[23{:}15]$ \algcomment{0-branch}
+    \item Unpack $v_0..v_6$ from $w_0[20{:}0]$, $v_7^{\mathrm{raw}} \gets w_0[23{:}21]$; $c_{12} \gets v_7^{\mathrm{raw}} \mathbin{\&} 1$; $p_{12} \gets (\bigoplus_{i=0}^6 v_i) \mathbin{\&} 1$; $v_7 \gets (v_7^{\mathrm{raw}} \mathbin{\&} 6) \mid p_{12}$ \algcomment{Zero-CVP $E_8$}
+    \item $\dot{y}_{12} \gets \sum_{i=0}^7 v_i Y[i{+}1] + (-3.75 + 0.5 c_{12})\sum_{i=1}^8 Y[i]$ \algcomment{Fused dot}
+    \item Repeat steps 4--5 on $w_1[23{:}0]$ over zero-padded $\tilde{Y}_3 = [0, Y[9..15]]$ (keeping $v_0$ in parity $p_3$) to obtain $\dot{y}_3$ \algcomment{Slot 0 zero}
+    \item $\mathrm{val}_Y \gets y_{\mathrm{dc}} Y[0] + sc_Y \dot{y}_{12} + sc_{y3} \dot{y}_3$
+    \item For $k \in \{1,2\}$, $\mathrm{val}_{C_k} \gets c_{k,\mathrm{dc}} Y[0] + sc_{c_k}(\mathrm{dot}_{E_8}(c_{k,12}, Y[1..8]) + \mathrm{dot}_{E_8}(c_{k,3}, \tilde{Y}_3))$ via algebraic $E_8$-Shell1 ($0$: zero; $1..128$: 7b+\texttt{popcount}; $129..240$: pair; $>240$: zero) \algcomment{0 global LUTs}
+    \item \algkw{return} $\mathrm{clamp}(0.5 + U^\top [\mathrm{val}_Y, \mathrm{val}_{C_1}, \mathrm{val}_{C_2}]^\top,\; 0,\; 1)$ \algcomment{$3{\times}3$ FMA}
+  \end{enumerate}
+\end{fsalgorithm}
+
+\paragraph{Why $BW_{16}$ Loses to $E_8$ in Real-Time Shaders.}
+Although $BW_{16}$ is also a $7$-design with slightly lower asymptotic normalized second moment than $E_8$ ($0.0683$ vs.\ $0.0717$~\citep{pookkolb2023voronoi}), nearest-neighbor decoding of $\sqrt{2}BW_{16} = \mathrm{RM}(1,4) + 2 D_{16}$ loops over $32$ cosets per $16\mathrm{D}$ block: our archived analytical ALU roofline model estimates $\sim 15{,}360$ ALU lane-cycles per splat across $3{\times}16\mathrm{D}$ blocks ($3.74{\times}$--$4.03{\times}$ slower than FP32 full preprocessing on Apple M4 Pro and M5).
+By contrast, Algorithm~\ref{alg:decode} executes zero CVP loops and transfers only $40\,\mathrm{B}$ total per splat ($16\,\mathrm{B}$ SH + $12\,\mathrm{B}$ ray read + $12\,\mathrm{B}$ RGB write) versus $216\,\mathrm{B}$ for FP32 ($5.40{\times}$ total kernel traffic cut) and $120\,\mathrm{B}$ for FP16 ($3.00{\times}$ cut), keeping the shader cleanly bandwidth-bound at $1\mathrm{M}$ splats.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_so3_design_hierarchy.pdf}
+  \caption{\thbf{Irrep-aligned $E_8$ eliminates both the scalar $\Z^d$ anisotropy spike and naive $E_8$ band-splitting leakage across synthetic and real 3DGS scenes.}
+  High-rate specular-weighted ($\ell \in \{2,3\}$) directional error max/min ratios across 100K PBR GGX and three real public \texttt{.ply} scenes ($50{,}000$ strided splats per real scene; parenthetical counts show total scene vertices).
+  \thbf{Left ($L^4$):} USQ fluctuates $1.18{\times}$--$1.20{\times}$, while irrep-aligned $E_8$ ($1.02{\times}$--$1.04{\times}$) matches $BW_{16}$.
+  \thbf{Right ($L^6$):} USQ spikes to $1.64{\times}$--$1.68{\times}$ and naive $E_8$ leaks $1.13{\times}$--$1.18{\times}$, whereas irrep-aligned $E_8$ stays within $1.04{\times}$--$1.07{\times}$ of exact $\SO(3)$ isotropy.}
+  \label{fig:design-hierarchy}
+\end{figure*}
+
+% ============================================================================
+\section{Experiments}
+\label{sec:experiments}
+% ============================================================================
+
+We evaluate our theory and \sys{} across four progressive experimental stages, using archived receipts reproduced from clean checkout: (1) high-rate view-angle isotropy on synthetic and real SH distributions, (2) 100K synthetic PBR GGX ablations validating Split-DC and Legal-CS Voronoi shifting (Appendix~\ref{app:ablations}), (3) three public real 3DGS \texttt{.ply} scenes under static canonical views and $64$ random rigid $\SO(3)$ rotations plus end-to-end Zwicker EWA image rendering, and (4) live cross-chip Apple Silicon Metal shader paired-ABBA latency and memory audits.
+
+\subsection{Experimental Setup and Baselines}
+
+\paragraph{Datasets.}
+(i) \emph{Synthetic PBR GGX (100K splats):} Physically based diffuse ($45\%$), glossy dielectric ($35\%$), and specular metallic ($20\%$) splats projected onto $1{,}024$-point Fibonacci quadrature ($l_0 = 82.04\%$ energy; extended ablations in Appendix~\ref{app:ablations}).
+(ii) \emph{Three Real Public 3DGS Scenes:} $50{,}000$ strided splats each from Mip-NeRF~360 \texttt{bonsai} ($1{,}244{,}819$ vertices, $l_0 = 95.92\%$, $r_{RG} = 0.87$, KLT gain $+4.70\,\mathrm{dB}$)~\citep{barron2022mipnerf360}, Tanks \& Temples \texttt{truck} ($2{,}056{,}645$ vertices, $l_0 = 98.00\%$, $r_{RG} = 0.88$, KLT $+3.69\,\mathrm{dB}$)~\citep{knapitsch2017tanks}, and Deep Blending \texttt{playroom} ($1{,}916{,}379$ vertices, $l_0 = 98.32\%$, $r_{RG} = 0.77$, KLT $+1.89\,\mathrm{dB}$)~\citep{hedman2018deepblending}.
+(iii) \emph{End-to-End Zwicker EWA Rendering:} $64{,}552$ visible \texttt{bonsai} splats rendered at $256{\times}256$ over an $8$-view $360^\circ$ camera orbit ($80.24\%$ non-black pixels) using exact INRIA Condon--Shortley signs (verified $\max |Y_{\mathrm{INRIA}}(\omega) - Y_{\mathrm{ours}}(R_z(\pi)\omega)| = 0.00$, Wigner equivariance error $8.88{\times}10^{-16}$, FP32 rigid $\SO(3)$ render invariance $100.36\,\mathrm{dB}$ / SSIM $1.00000$).
+Because external VGG LPIPS weights are not bundled in our offline environment, we report exact rendered RGB PSNR, Wang-2004 SSIM~\citep{wang2004ssim}, 4-scale MS-SSIM~\citep{wang2003msssim}, and $99.9$th-percentile pixel error ($p_{99.9}$).
+
+\paragraph{Baselines and Fair-Comparison Discipline.}
+We compare against Split-DC uniform scalar quantization (\texttt{DC10 + USQ-2b}, $17.00\,\mathrm{B}$), bit-sliced trellis quantization with $\SO(3)$-invariant AC-norm sorting (\texttt{DC10 + XORT-2.25b AC-Sort}, $16.41\,\mathrm{B}$)~\citep{que2026xortrellis}, aligned $E_8$ (\texttt{WC1\_C} and \texttt{Legal-CS}), $3{\times}16\mathrm{D}$ \texttt{BW16-V2b Legal-CS} ($17.75\,\mathrm{B}$), and learned $k$-means residual VQ (\texttt{DC10 + k-means RVQ}, $16.24\,\mathrm{B}$ amortized at $100\mathrm{K}$ splats with $49{,}152\,\mathrm{B}$ FP16 codebook)~\citep{fan2024lightgaussian}.
+We explicitly label fixed-codebook $k$-means rotation tests as \emph{out-of-orientation transfer} (\texttt{[frozen-xfer]}) and separately report per-scene $k$-means refit latency ($4.0$--$5.5\,\mathrm{s}$ per rotation).
+
+\begin{table*}[t]
+  \centering
+  \caption{\thbf{\sys{} outperforms $2$-bit scalar quantization on all three real 3DGS scenes and beats frozen $k$-means RVQ by $+1.25$ to $+5.94\,\mathrm{dB}$ under rigid $\SO(3)$ rotation.}
+  Evaluated on $50{,}000$ strided splats per scene ($1{,}024$-ray Fibonacci quadrature, $64$ random $\SO(3)$ rotations).
+  \best{Bold} marks best per-scene column; \second{underline} marks second-best; \textgray{gray} marks per-scene trained \texttt{k-means RVQ} under out-of-orientation frozen transfer (\texttt{[frozen-xfer]}, $4.0$--$4.4\,\mathrm{s}$ refit if re-clustered).}
+  \label{tab:real-ply}
+  \scriptsize
+  \setlength{\tabcolsep}{2.2pt}
+  \fitwidth{%
+  \begin{tabular}{@{}lcccccccccc@{}}
+    \toprule
+    & & \multicolumn{3}{c}{\thbf{Mip-NeRF 360 Bonsai ($1.24\mathrm{M}$)}} & \multicolumn{3}{c}{\thbf{T\&T Truck ($2.06\mathrm{M}$)}} & \multicolumn{3}{c}{\thbf{DB Playroom ($1.92\mathrm{M}$)}} \\
+    \cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}
+    \thbf{Codec} & \thbf{B/sp} & \thbf{Can.$\uparrow$} & \thbf{Can.\ $p_{99.9}\downarrow$} & \thbf{$\SO(3)$ Mean$\pm$SD$\uparrow$} & \thbf{Can.$\uparrow$} & \thbf{Can.\ $p_{99.9}\downarrow$} & \thbf{$\SO(3)$ Mean$\pm$SD$\uparrow$} & \thbf{Can.$\uparrow$} & \thbf{Can.\ $p_{99.9}\downarrow$} & \thbf{$\SO(3)$ Mean$\pm$SD$\uparrow$} \\
+    \midrule
+    DC10 + USQ-2b (45D) & 17.00 & 33.48 & 0.1676 & $33.90 \pm 0.105$ & 34.54 & 0.1772 & $34.42 \pm 0.105$ & 36.19 & 0.1097 & $36.16 \pm 0.045$ \\
+    DC10 + E8-2b WC1\_C & 17.75 & 35.06 & 0.1308 & $35.17 \pm 0.080$ & 36.01 & 0.1322 & $35.75 \pm 0.076$ & \second{38.06} & \best{0.0821} & \second{$37.94 \pm 0.052$} \\
+    DC10 + BW16-V2b Legal-CS & 17.75 & 35.31 & 0.1282 & $35.33 \pm 0.030$ & 35.84 & 0.1389 & $35.82 \pm 0.032$ & 38.04 & 0.0843 & $37.91 \pm 0.021$ \\
+    DC10 + XORT-2.25b AC-Sort & 16.41 & 35.54 & 0.1284 & $35.91 \pm 0.087$ & 36.24 & 0.1355 & $36.41 \pm 0.077$ & \best{38.59} & \second{0.0832} & \best{$38.55 \pm 0.030$} \\
+    \textgray{DC10 + k-means RVQ [xfer]} & \textgray{16.24} & \textgray{36.05} & \textgray{0.1151} & \textgray{$32.12 \pm 0.554$} & \textgray{37.02} & \textgray{\best{0.1138}} & \textgray{$33.23 \pm 0.242$} & \textgray{38.03} & \textgray{0.0894} & \textgray{$36.34 \pm 0.115$} \\
+    \midrule
+    \sys{} FullDeg3 NoCVP OPP & 16.00 & 37.62 & 0.1067 & $37.75 \pm 0.043$ & 37.31 & 0.1269 & $37.27 \pm 0.060$ & 37.74 & 0.0930 & $37.59 \pm 0.026$ \\
+    \sys{} FullDeg3 NoCVP KLT & 16.00 & \second{37.67} & \second{0.1065} & \second{$37.80 \pm 0.045$} & \second{37.33} & 0.1282 & \second{$37.27 \pm 0.062$} & 37.87 & 0.0974 & $37.72 \pm 0.023$ \\
+    \ours{\sys{} FullDeg3 Legal-Vor KLT} & \ours{16.00} & \ours{38.02} & \ours{0.1039} & \ours{$38.06 \pm 0.033$} & \ours{37.53} & \second{0.1243} & \ours{$37.51 \pm 0.048$} & 38.01 & 0.0956 & $37.86 \pm 0.023$ \\
+    \bottomrule
+  \end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_real_ply_pareto.pdf}
+  \caption{\thbf{Cross-scene real \texttt{.ply} validation exposes both \sys{}'s rotational stability and the low-KLT crossover on \texttt{playroom}.}
+  Canonical (filled circle) vs.\ $64$-rotation $\SO(3)$ mean $\pm$ SD (open diamond with error bar) PSNR across Mip-NeRF~360 \texttt{bonsai}, T\&T \texttt{truck}, and DB \texttt{playroom}.
+  Frozen $k$-means RVQ suffers large rotational drops across all three scenes, \sys{} dominates high-KLT \texttt{bonsai} and \texttt{truck}, and \texttt{XORT-2.25b AC-Sort} wins low-KLT \texttt{playroom} ($+1.89\,\mathrm{dB}$ KLT gain).}
+  \label{fig:real-ply}
+\end{figure*}
+
+\subsection{High-Rate \texorpdfstring{$\SO(3)$}{SO(3)} Isotropy Confirmation}
+
+Figure~\ref{fig:design-hierarchy} confirms Theorems~\ref{thm:hierarchy} and~\ref{thm:band-split} directly on specular-weighted ($\ell \in \{2,3\}$) high-rate quantization across synthetic PBR GGX and all three real scenes.
+Across all four datasets, scalar $\Z^d$ suffers $1.18{\times}$--$1.20{\times}$ $L^4$ and $1.64{\times}$--$1.68{\times}$ $L^6$ directional error spreads.
+Naive sequential $E_8$ blocking $[0..7]\,|\,[8..15]$ leaks $1.05{\times}$--$1.07{\times}$ $L^4$ and $1.13{\times}$--$1.18{\times}$ $L^6$ anisotropy by splitting the $\ell{=}2$ irrep.
+Irrep-aligned $E_8$ $(\ell{=}0{+}\ell{=}3)\,|\,(\ell{=}1{+}\ell{=}2)$ collapses $L^6$ anisotropy down to $1.04{\times}$--$1.07{\times}$ (statistical sampling floor), matching $3{\times}16\mathrm{D}$ $BW_{16}$ ($1.02{\times}$--$1.07{\times}$).
+
+\subsection{Real 3DGS Scenes and End-to-End Rendering}
+
+Table~\ref{tab:real-ply} and Figure~\ref{fig:real-ply} report canonical view-sampled PSNR, canonical $p_{99.9}$ tail error, and $64$-rotation $\SO(3)$ invariance across all three real \texttt{.ply} scenes (bit-exact wire roundtrip verification on $462{,}144 / 462{,}144$ blocks per \texttt{43\_11\_10} variant on the 100K PBR v2 suite---plus separate 100K \texttt{FullDeg3} parity verification in the Metal harness---is detailed in Appendix~\ref{app:wire}).
+Three findings stand out:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Dominance on High-Correlation Real Scenes:} On \texttt{bonsai} and \texttt{truck} (where AC KLT coding gain is $3.69$--$4.70\,\mathrm{dB}$), \sys{} \texttt{FullDeg3} beats \texttt{USQ-2b} by $+2.77$ to $+4.54\,\mathrm{dB}$ at fewer bytes ($16.00\,\mathrm{B}$ vs.\ $17.00\,\mathrm{B}$), beats \texttt{BW16-V2b} by $+1.47$ to $+2.71\,\mathrm{dB}$, and even outperforms trained \texttt{k-means RVQ} on \emph{canonical} static views by $+0.29$ to $+1.97\,\mathrm{dB}$.
+  \item \textbf{Massive Rigid-Rotation Advantage:} Under $64$ random rigid $\SO(3)$ object rotations, frozen \texttt{k-means RVQ} plunges by $-3.93\,\mathrm{dB}$ on \texttt{bonsai} ($\mathrm{std} = 0.554\,\mathrm{dB}$, $L^4$ spread $3.59{\times}$) and $-3.79\,\mathrm{dB}$ on \texttt{truck} ($\mathrm{std} = 0.242\,\mathrm{dB}$).
+  By contrast, zero-training \sys{} stays rock-steady ($\mathrm{std} = 0.023$--$0.062\,\mathrm{dB}$), beating rotated RVQ by $+5.63$ to $+5.94\,\mathrm{dB}$ on \texttt{bonsai} and $+4.04$ to $+4.28\,\mathrm{dB}$ on \texttt{truck}.
+  Furthermore, the zero-header opponent variant (\texttt{NoCVP OPP}, $0\,\mathrm{B}$ color matrix) trails \texttt{NoCVP KLT} by only $0.02$--$0.13\,\mathrm{dB}$ on canonical views ($0.00$--$0.13\,\mathrm{dB}$ under $\SO(3)$ rotation) across Table~\ref{tab:real-ply}.
+  \item \textbf{Honest Low-KLT Crossover on \texttt{playroom}:} On \texttt{db\_playroom}, where cross-channel AC correlation is low ($\mathrm{KLT} = +1.89\,\mathrm{dB}$), \sys{} \texttt{Legal-Vor KLT} ($38.01\,\mathrm{dB}$) ties static \texttt{k-means RVQ} ($38.03\,\mathrm{dB}$) at $5{\times}$ lower $\SO(3)$ standard deviation ($0.023$ vs.\ $0.115\,\mathrm{dB}$), while \texttt{DC10 + XORT-2.25b AC-Sort} ($16.41\,\mathrm{B}$) achieves the highest overall PSNR ($38.59\,\mathrm{dB}$, $+0.58\,\mathrm{dB}$ above \sys{}).
+\end{enumerate}
+
+\begin{table*}[t]
+  \centering
+  \caption{\thbf{End-to-end Zwicker EWA rendered 3DGS image quality on real \texttt{mipnerf360\_bonsai} confirms a $+3.72$ to $+4.33\,\mathrm{dB}$ gain over rotated $k$-means RVQ.}
+  $64{,}552$ visible splats, $256{\times}256$, $8$-view $360^\circ$ orbit ($80.24\%$ non-black pixels); exact INRIA Condon--Shortley parity ($0.00$), FP32 rigid $\SO(3)$ render invariance $100.36\,\mathrm{dB}$ / SSIM $1.00000$.
+  \best{Bold} denotes best; \second{underline} denotes second-best.}
+  \label{tab:rendered}
+  \footnotesize
+  \setlength{\tabcolsep}{3.0pt}
+  \fitwidth{%
+  \begin{tabular}{@{}lccccccccc@{}}
+    \toprule
+    & & \multicolumn{4}{c}{\thbf{Canonical 8-View Orbit}} & \multicolumn{4}{c}{\thbf{Rigid 3D $\SO(3)$-Rotated Orbit}} \\
+    \cmidrule(lr){3-6}\cmidrule(lr){7-10}
+    \thbf{Codec} & \thbf{B/sp} & \thbf{PSNR$\uparrow$} & \thbf{SSIM$\uparrow$} & \thbf{MS-SSIM$\uparrow$} & \thbf{$p_{99.9}\downarrow$} & \thbf{PSNR$\uparrow$} & \thbf{SSIM$\uparrow$} & \thbf{$\Delta$PSNR} & \thbf{$p_{99.9}\downarrow$} \\
+    \midrule
+    DC10 + USQ-2b & 17.00 & 41.87 & 0.99595 & 0.99828 & 0.0602 & 42.16 & 0.99643 & $+0.29$ & 0.0573 \\
+    DC10 + BW16-V2b Legal-CS & 17.75 & 43.69 & 0.99754 & 0.99884 & 0.0488 & 43.75 & 0.99754 & $+0.06$ & 0.0540 \\
+    DC10 + XORT-2.25b AC-Sort & 16.41 & 44.01 & 0.99771 & 0.99898 & 0.0480 & 44.03 & 0.99777 & $+0.02$ & 0.0493 \\
+    \textgray{DC10 + k-means RVQ [xfer]} & \textgray{16.24} & \textgray{44.68} & \textgray{0.99781} & \textgray{0.99907} & \textgray{\second{0.0384}} & \textgray{41.45} & \textgray{0.99609} & \textgray{$-3.23$} & \textgray{0.0675} \\
+    \midrule
+    \sys{} FullDeg3 NoCVP OPP & 16.00 & 45.41 & 0.99807 & 0.99920 & 0.0416 & 45.17 & 0.99801 & $-0.24$ & 0.0436 \\
+    \sys{} FullDeg3 NoCVP KLT & 16.00 & \second{45.54} & \second{0.99809} & \second{0.99923} & 0.0398 & \second{45.37} & \second{0.99802} & $-0.17$ & \second{0.0415} \\
+    \ours{\sys{} FullDeg3 Legal-Vor KLT} & \ours{16.00} & \ours{45.98} & \ours{0.99821} & \ours{0.99928} & \ours{0.0381} & \ours{45.78} & \ours{0.99814} & $-0.20$ & \ours{0.0401} \\
+    \bottomrule
+  \end{tabular}}
+\end{table*}
+
+Table~\ref{tab:rendered} validates that these coefficient-level gains translate directly to end-to-end alpha-blended image quality via Zwicker EWA splatting on real \texttt{bonsai} geometry.
+On canonical views, \sys{} \texttt{FullDeg3 Legal-Vor KLT} attains $45.98\,\mathrm{dB}$ PSNR, $0.99821$ SSIM, and $0.99928$ MS-SSIM ($+4.11\,\mathrm{dB}$ over \texttt{USQ-2b} and $+1.30\,\mathrm{dB}$ over \texttt{k-means RVQ}), while zero-CVP \texttt{NoCVP OPP} reaches $45.41\,\mathrm{dB}$ ($0.99807$ SSIM).
+Under rigid 3D $\SO(3)$ scene rotation, \texttt{k-means RVQ} plunges $-3.23\,\mathrm{dB}$ ($44.68 \to 41.45\,\mathrm{dB}$, $p_{99.9}$ pixel error jumping $0.0384 \to 0.0675$), whereas \sys{} retains $45.17$--$45.78\,\mathrm{dB}$ ($+3.72$ to $+4.33\,\mathrm{dB}$ above rotated RVQ, $p_{99.9} = 0.0401$--$0.0436$).
+
+\begin{table*}[t]
+  \centering
+  \caption{\thbf{Cross-chip paired-ABBA Apple Silicon Metal benchmarks deliver $3.23{\times}$--$3.88{\times}$ SH evaluation speedup at $1\mathrm{M}$ splats with $12.0{\times}$ VRAM reduction and zero swap delta.}
+  Paired ABBA order (\texttt{FP32} $\to$ \texttt{FP16} $\to$ \texttt{16B} $\to$ \texttt{16B} $\to$ \texttt{FP16} $\to$ \texttt{FP32}, $8$ warmup + $2{\times}25$ timed iterations, median ms).
+  CPU--Metal parity: $2.980{\times}10^{-7}$ on both chips. Peak benchmark Metal footprint at $1\mathrm{M}$: $372.88\,\mathrm{MB}$; swap delta: $0.00\,\mathrm{MiB}$.}
+  \label{tab:metal}
+  \footnotesize
+  \setlength{\tabcolsep}{3.4pt}
+  \fitwidth{%
+  \begin{tabular}{@{}llcccccc@{}}
+    \toprule
+    \thbf{Chip (Arch)} & \thbf{$N$} & \thbf{FP32 (192\,B)} & \thbf{FP16 (96\,B)} & \thbf{\sys{} (16\,B)} & \thbf{vs.\ FP32$\uparrow$} & \thbf{vs.\ FP16$\uparrow$} & \thbf{Eff.\ BW (GB/s)} \\
+    \midrule
+    Apple M4 Pro (Apple9) & $100\mathrm{K}$ & $0.248\,\mathrm{ms}$ & $0.253\,\mathrm{ms}$ & $0.279\,\mathrm{ms}$ & $0.89{\times}$ & $0.91{\times}$ & $14.4$ \\
+    \ours{Apple M4 Pro (Apple9)} & \ours{$1\mathrm{M}$} & $1.099\,\mathrm{ms}$ & $0.729\,\mathrm{ms}$ & \ours{$0.341\,\mathrm{ms}$} & \ours{$3.23{\times}$} & \ours{$2.14{\times}$} & \ours{$117.4$} \\
+    \midrule
+    Apple M5 (Apple10) & $100\mathrm{K}$ & $0.366\,\mathrm{ms}$ & $0.280\,\mathrm{ms}$ & $0.215\,\mathrm{ms}$ & $1.70{\times}$ & $1.30{\times}$ & $18.6$ \\
+    \ours{Apple M5 (Apple10)} & \ours{$1\mathrm{M}$} & $1.980\,\mathrm{ms}$ & $1.191\,\mathrm{ms}$ & \ours{$0.510\,\mathrm{ms}$} & \ours{$3.88{\times}$} & \ours{$2.33{\times}$} & \ours{$78.4$} \\
+    \bottomrule
+  \end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_metal_roofline.pdf}
+  \caption{\thbf{\sys{} reaches $3.23{\times}$--$3.88{\times}$ speedup at $1\mathrm{M}$ splats while cutting SH VRAM $12{\times}$.}
+  \textbf{Left:} Paired-ABBA Metal SH evaluation latency on Apple M4 Pro and Base M5 (dispatch-floor bound at $100\mathrm{K}$ on M4 Pro; DRAM-bound at $1\mathrm{M}$ on both chips).
+  \textbf{Right:} 1M-splat SH footprint across FP32 ($192\,\mathrm{MB}$), FP16 ($96\,\mathrm{MB}$), 32-byte reference ($32\,\mathrm{MB}$), and \sys{} ($16\,\mathrm{MB}$).}
+  \label{fig:metal}
+\end{figure*}
+
+\subsection{Cross-Chip Apple Silicon Metal Shader Performance}
+
+Table~\ref{tab:metal} and Figure~\ref{fig:metal} report live paired-ABBA Metal SH evaluation benchmarks (\texttt{FullDeg3} zero-CVP zero-LUT kernel, Algorithm~\ref{alg:decode}) on both Apple M4 Pro (Apple9, $51.54\,\mathrm{GB}$ UMA) and Base M5 (Apple10, $25.77\,\mathrm{GB}$ UMA), tiled from real \texttt{bonsai} splats.
+CPU--Metal numerical parity on $100{,}000$ splats is identical on both chips: $\max|\Delta\mathrm{RGB}| = 2.980{\times}10^{-7}$ for both \texttt{33\_11\_11} and \texttt{43\_11\_10} (mean $2.782{\times}10^{-8}$ logged on \texttt{33\_11\_11}), $335{\times}$ tighter than a $10^{-4}$ shader gate, with fail-closed out-of-bounds code guards ($> 240$).
+At $N = 1\mathrm{M}$ splats, \sys{} reduces SH VRAM $12.0{\times}$ vs.\ FP32 ($192.0 \to 16.0\,\mathrm{MB}$) and $6.0{\times}$ vs.\ FP16 ($96.0 \to 16.0\,\mathrm{MB}$), running $3.23{\times}$ faster than FP32 ($2.14{\times}$ vs.\ FP16) on M4 Pro and $3.88{\times}$ faster than FP32 ($2.33{\times}$ vs.\ FP16) on M5, with $372.88\,\mathrm{MB}$ total benchmark peak Metal memory, $0.00\,\mathrm{MiB}$ swap delta, and $100\%$ fit across $8, 16, 24, 36,$ and $48\,\mathrm{GB}$ decimal memory buckets under a $78\%$ UMA cap.
+At small $N = 100\mathrm{K}$ splats on M4 Pro, Metal kernel dispatch floor caps \sys{} at $0.279\,\mathrm{ms}$ ($0.89{\times}$ vs.\ FP32), whereas lower-bandwidth M5 already sees $1.70{\times}$ speedup at $100\mathrm{K}$ splats.
+
+% ============================================================================
+\section{Verification, Related Work, Boundaries, and Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+
+\paragraph{Three-Tier Verification Hierarchy.}
+Table~\ref{tab:verify} cleanly separates machine-checked pure-kernel proofs from exact rational / bit-exact empirical checks and hardware measurements.
+All $53$ exported theorems backing Theorems~\ref{thm:hierarchy}--\ref{thm:even-m} compile across the three-module standalone pure-\texttt{Init} Lean~4.36 suite (shared definitions, frozen specification, and proof modules; zero Mathlib, zero \texttt{sorry}, zero \texttt{native\_decide}, axioms strictly within \texttt{[propext, Classical.choice, Quot.sound]}), passing full 53/53 \texttt{lake build}, \texttt{leanchecker}, frozen spec-signature, and 53/53 opaque-conclusion vacuity audits alongside a pure-stdlib zero-float exact-$\Q$ Voronoi/SH replay verifier (all archived in our SHA-256-pinned verification receipt; enumerated in Appendix~\ref{app:lean}).
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Three-tier verification hierarchy.} Pure-kernel proofs are strictly isolated from exact-$\Q$/roundtrip checks and empirical GPU measurements.}
+  \label{tab:verify}
+  \scriptsize
+  \setlength{\tabcolsep}{2.2pt}
+  \fitwidth{%
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    \textbf{Claim Scope} & \textbf{Tier} & \textbf{Verifier} & \textbf{Artifact} \\
+    \midrule
+    \ours{Thms.~\ref{thm:hierarchy}--\ref{thm:even-m}} & \ours{Tier~1} & \ours{Lean~4.36 (53/53 vac.)} & \texttt{lean4\_so3\_3dgs/} \\
+    Exact-$\Q$ \& RT & Tier~2 & 0-float $\Q$ + $462\mathrm{K}$ RT & \texttt{artifact/*.json} \\
+    \textgray{Scenes, EWA, GPU} & \textgray{Tier~3} & \textgray{3 PLY + M4P/M5} & \textgray{\texttt{artifact/*.json}} \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{Related Work.}
+Most 3DGS compression frameworks learn scene-specific codebooks, neural fields, or spatial entropy models~\citep{fan2024lightgaussian,lee2024compact3dgs,niedermayr2024compressed3dgs,navaneet2024compgs,chen2024hac,girish2024eagles,xie2024mesongs,huang2025entropygs}.
+Recently, GPU-friendly graphics texture coding~\citep{said2026texture3dgs} maps color-sorted SH into BC1/BC7 blocks, while \texttt{3DTurboQuant}~\citep{lee20263dturboquant} introduces training-free random orthogonal rotation plus scalar Lloyd--Max quantization ($3.5{\times}$ total 3DGS compression, requiring dense $45{\times}45$ matmuls at decode).
+Hierarchical rasterizers such as \texttt{HiGS}~\citep{pajak2026higs} accelerate tiling orthogonally to SH storage.
+On the mathematical side, our moment hierarchy builds directly on spherical $t$-designs~\citep{delsarte1977spherical,venkov2001reseaux} and Voronoi lattice quantizers~\citep{conway1982voronoi,conway1983voronoi,conway1999splag,zamir1996lattice,agrell2023best,pookkolb2023voronoi}, extending them for the first time to $\SO(3)$-equivariant SH radiance fields and register-only GPU decode.
+
+\paragraph{Honest Negative Boundaries.}
+Four concrete boundaries delimit \sys{}'s scope:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Static scenes with offline re-clustering budget:} When assets never rotate and $4$--$6\,\mathrm{s}$ per-scene clustering plus LUT memory are acceptable, multi-stage trained VQ or entropy coding can match or beat universal lattices at lower disk bitrates; \sys{} targets streaming, dynamically rotatable assets and zero-LUT GPU shaders.
+  \item \textbf{Low color-correlation scenes (\texttt{db\_playroom}):} When AC KLT gain drops below $\sim 2\,\mathrm{dB}$ ($+1.89\,\mathrm{dB}$ on \texttt{playroom}), \texttt{XORT-2.25b AC-Sort} ($16.41\,\mathrm{B}$) beats \sys{} by $+0.58\,\mathrm{dB}$ ($38.59$ vs.\ $38.01\,\mathrm{dB}$), confirming that luma-asymmetric bit allocation requires nontrivial RGB correlation.
+  \item \thbf{Finite-rate even-$M$ vs.\ high-rate isotropy:} Exact $7$-design $L^4/L^6$ invariance holds at high rate and on the $241$-point $E_8$ first shell; at finite even $M \in \{4, 8, 16\}$, Theorem~\ref{thm:even-m} prohibits simultaneous zero-inclusion and central symmetry, leaving residual $0.02$--$0.06\,\mathrm{dB}$ rotational standard deviation.
+  \item \thbf{Shader regimes ($BW_{16}$ ALU wall \& small $N$):} Analytical ALU roofline modeling estimates inline $BW_{16}$ Voronoi decoding at $\sim 15{,}360$ lc/splat ($3.74{\times}$--$4.03{\times}$ slower than FP32 on Apple Silicon), and small $N = 100\mathrm{K}$ scenes on high-bandwidth M4 Pro hit kernel launch floors ($0.89{\times}$ vs.\ FP32) before bandwidth savings dominate at $N \ge 1\mathrm{M}$.
+\end{enumerate}
+
+\paragraph{Conclusion.}
+Aligning degree-$\ell \le 3$ spherical harmonic quantization with the representation theory of $\SO(3)$ and spherical $7$-design lattices replaces fragile learned codebooks with an exact, zero-training $16$-byte register format.
+\sys{} cuts SH VRAM $12{\times}$, accelerates 1M-splat Metal shading by up to $3.88{\times}$, and keeps dynamically rotating 3DGS assets visually stable without retraining.
+
+\section*{Acknowledgments and AI-Assistance Disclosure}
+Portions of theorem exploration, Lean~4 proof engineering, empirical benchmarking, and manuscript drafting were conducted with AI research assistance (Gemini Neon xHigh and Fable 5.2 Max).
+All $53$ formal theorems were independently verified by the Lean~4.36 kernel, \texttt{leanchecker}, and full 53/53 spec/axiom/vacuity audits (plus \texttt{rat\_nonvacuity\_witness} and zero-float exact-$\Q$ Voronoi/SH replay, archived in \texttt{artifact/\allowbreak lean4\_so3\_\allowbreak 3dgs\_receipt.json}); all empirical metrics, analytical shader rooflines, and live Metal shader numbers were reproduced deterministically from archived receipts.
+
+\setlength{\bibsep}{2pt}
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+% ============================================================================
+\clearpage
+\appendix
+
+\section{Complete Self-Contained Proofs}
+\label{app:proofs}
+
+\begin{proof}[Proof of Theorem~\ref{thm:hierarchy}]
+  \textbf{Symmetric reduction.} Let $T_{2m}$ be a symmetric $2m$-tensor invariant under coordinate sign flips enforcing even index multiplicities and $k$-transitivity of distinct coordinate indices ($k=1,2,3$ for $2m=2,4,6$).
+  Collecting index patterns yields the exact normal forms
+  \begin{align*}
+    M_2(u) &= T_{00}\|u\|_2^2,\\
+    M_4(u) &= 3B\|u\|_2^4 + (A - 3B)S_4(u),\\
+    M_6(u) &= 15C\|u\|_2^6 + (15B - 45C)\|u\|_2^2 S_4(u) \\
+           &\quad + (A - 15B + 30C)S_6(u),
+  \end{align*}
+  where $S_{2r}(u) := \sum_{i=1}^d u_i^{2r}$ and $(A,B,C)$ denote the distinct-index tensor values $T_{0000}, T_{0011}$ (for $2m=4$) and $T_{000000}, T_{000011}, T_{001122}$ (for $2m=6$).
+
+  \thbf{Part~(i) ($\Z^d$).} For $\varepsilon \sim \mathrm{Unif}([-\tfrac{1}{2},\tfrac{1}{2}]^d)$, coordinate independence gives $\E[\varepsilon_i^2] = \tfrac{1}{12}$, $\E[\varepsilon_i^4] = \tfrac{1}{80}$, $\E[\varepsilon_i^6] = \tfrac{1}{448}$.
+  Substituting into the normal forms on $\|u\|_2^2 = 1$ gives $M_2^{\Z^d}(u) = \tfrac{1}{12}$, $M_4^{\Z^d}(u) = \tfrac{1}{48} - \tfrac{1}{120}S_4(u)$, and $M_6^{\Z^d}(u) = \tfrac{5}{576} - \tfrac{1}{96}S_4(u) + \tfrac{1}{252}S_6(u)$.
+  By Cauchy--Schwarz and $u_i^2 \le 1$, $\tfrac{1}{d} \le S_4(u) \le 1$, yielding the sharp $M_4^{\Z^d}$ bounds $[\tfrac{1}{80}, \tfrac{5d-2}{240d}]$.
+  For $M_6^{\Z^d}$, setting $t_i = u_i^2 \in [0,1]$ with $\sum t_i = 1$, exact polynomial factoring yields both bounds directly:
+  \begin{align*}
+    2016\bigl(M_6^{\Z^d}(u) - \tfrac{1}{448}\bigr) &= \sum_{i=1}^d t_i(1-t_i)(13 - 8t_i) \ge 0, \\
+    2016\bigl(U_6(d) - M_6^{\Z^d}(u)\bigr) &= \sum_{i=1}^d \!\bigl(t_i{-}\tfrac{1}{d}\bigr)^{\!2}\!\bigl(21{-}8t_i{-}\tfrac{16}{d}\bigr) \ge 0,
+  \end{align*}
+  where $U_6(d) := \tfrac{5}{576} - \tfrac{1}{96d} + \tfrac{1}{252d^2}$ and the upper factor satisfies $21 - 8t_i - \tfrac{16}{d} \ge 5 > 0$ for all $d \ge 2$ (with exact equality at $d = 1$), certified in Lean via \texttt{usq\_m6\_exact\_bounds}.
+  Equality holds at coordinate axes $t = e_0$ ($M_6 = \tfrac{1}{448}$) and the uniform diagonal $t_i = \tfrac{1}{d}$ ($M_6 = U_6(d)$, realized by $u = \tfrac{1}{\sqrt{d}}\mathbf{1}$ over $\R$).
+
+  \thbf{Part~(ii) ($D_4$).} The Hadamard involution $H_4/2$ preserves $2D_4$ and maps $e_0 \mapsto \tfrac{1}{2}(1,1,1,1)$, changing $S_4$ from $1$ to $\tfrac{1}{4}$.
+  Invariance $M_4((H_4/2) u) = M_4(u)$ forces $A - 3B = 0$, proving degree-$4$ isotropy.
+  At degree~$6$, the polynomial $I_6^{F_4}(u) := 4 S_6(u) - 5 \|u\|_2^2 S_4(u)$ is invariant under $H_4/2$, coordinate swaps, and sign flips, yet $I_6^{F_4}(e_0)/\|e_0\|_2^6 = -1 \neq -\tfrac{3}{2} = I_6^{F_4}(e_0+e_1)/\|e_0+e_1\|_2^6$.
+
+  \thbf{Part~(iii) ($E_8$ and $BW_{16}$).} For $E_8$, the block-Hadamard involution $Q_{E_8} = \mathrm{diag}(H_4/2, H_4/2)$ preserves $2E_8$; testing $M_4$ on $e_0$ vs.\ $Q_{E_8}e_0$ forces $A - 3B = 0$, and testing $M_6$ on $e_0$ and $e_0 + e_4$ forces both non-isotropic coefficients $15B - 45C = 0$ and $A - 15B + 30C = 0$.
+  For $BW_{16}$ (scaled as $\sqrt{2}BW_{16}$), every $2$-flat indicator in $\mathrm{RM}(2,4)$ yields a lattice-preserving sign flip.
+  Given any distinguished index $a \in \F_2^4$ and up to five other indices $j_1,\dots,j_5 \neq a$, there exists a $2$-flat containing $a$ and avoiding all $j_r$ (since $2$-flats cover $\F_2^4 \setminus \{a\}$ sparsely), forcing every odd-multiplicity entry of $T_4$ and $T_6$ to vanish.
+  Translations $x \mapsto x \oplus t$ and elementary transvections $x_p \mapsto x_p \oplus x_q$ generate $\mathrm{GA}(4,2)$, preserve $\sqrt{2}BW_{16}$, and act $3$-transitively on $\F_2^4$, implying $2$- and $3$-transitivity on index tuples.
+  Evaluating $H_{16}/4$ invariance on $e_0$ and $e_0 + e_1$ eliminates both non-isotropic terms, proving $M_4(u) = c_4\|u\|_2^4$ and $M_6(u) = c_6\|u\|_2^6$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:band-split}]
+  Direct polynomial expansion of the degree-$\ell \le 3$ real SH basis under $x^2 + y^2 + z^2 = 1$ yields $\|y^{(0)}\|_2^2 = 1$, $\|y^{(1)}\|_2^2 = 3$, $\|y^{(2)}\|_2^2 = 5$, and $\|y^{(3)}\|_2^2 = 7$ (the real SH addition theorem).
+  For part~(i), the weighted squared norms of $16\mathrm{D}$ $BW_{16}$ ($s_0^2 + 3s_1^2 + 5s_2^2 + 7s_3^2$) and of the irrep-aligned $8\mathrm{D}$ blocks ($r_A = s_0^2 + 7s_3^2$, $r_B = 3s_1^2 + 5s_2^2$) are independent of $\omega \in S^2$, so all $L^2, L^4, L^6$ moments under $7$-design cells are constant on $S^2$.
+  For part~(ii), evaluating $M_4^{\Z^{16}}$ on unit band weights at $\omega_1 = (0,0,1)$ and $\omega_2 = (\tfrac{3}{5},\tfrac{4}{5},0)$ gives equal $r^2 = 16$ but strictly larger $S_4$ at the pole, hence $M_4^{\Z^{16}}(\omega_1) < M_4^{\Z^{16}}(\omega_2)$.
+  For part~(iii), under naive $[0..7]\,|\,[8..15]$ blocking, index $8$ ($Y_{2,2} \propto x^2 - y^2$) moves from the low block to the high block.
+  Let $\Delta(\omega) := r_{\mathrm{lo}}(\omega) - r_{\mathrm{hi}}(\omega)$.
+  Since $r_{\mathrm{lo}} + r_{\mathrm{hi}} = R^2$ is constant on $S^2$, we have $M_4(\omega) - M_4(\omega') = \tfrac{1}{2}(m_4 - 3m_2^2)(\Delta(\omega)^2 - \Delta(\omega')^2)$.
+  At $(0,0,1)$, $(1,0,0)$, and $(\tfrac{3}{5},\tfrac{4}{5},0)$, $\Delta$ takes three values shifted by $0$, $-\tfrac{15}{2}s_2^2$, and $-\tfrac{147}{250}s_2^2$; because $s_2 \neq 0$, these three shifts are pairwise distinct, so at most two can share the same square $\Delta^2$.
+  Hence $M_4$ takes at least two distinct values on $S^2$ unconditionally whenever $s_2 \neq 0$ and $m_4 - 3m_2^2 \neq 0$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:o3-comm}]
+  By finite-sum associativity and $D^\top D = I_d$, parts~(i) and~(ii) follow directly:
+  \begin{align*}
+    (U(CD^\top))_{cj} &= \sum_{a,k} U_{ca} C_{ak} D_{jk} = ((UC)D^\top)_{cj}, \\
+    ((CD^\top)(CD^\top)^\top)_{c_1 c_2} &= \sum_{j,l} C_{c_1 j} C_{c_2 l} (D^\top D)_{jl} \\
+    &= (CC^\top)_{c_1 c_2}.
+  \end{align*}
+  For~(iii), $U^\top U = I_3$ gives $\|UC\|_F^2 = \tr(UCC^\top U^\top) = \tr(CC^\top) = \|C\|_F^2$.
+  For standard \texttt{YCoCg} with rows $(\tfrac{1}{4},\tfrac{1}{2},\tfrac{1}{4})$, $(\tfrac{1}{2},0,-\tfrac{1}{2})$, and $(-\tfrac{1}{4},\tfrac{1}{2},-\tfrac{1}{4})$, row norms squared are $(\tfrac{3}{8}, \tfrac{1}{2}, \tfrac{3}{8}) \neq (1,1,1)$, so $U_{\mathrm{YCoCg}} \notin O(3)$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:shell1}]
+  Sum $\langle r, u\rangle^{2m}$ over the $112$ Type-A roots ($\pm e_i \pm e_j$, $i < j$) and the $128$ Type-B roots ($(\pm\tfrac{1}{2})^8$ with even minus count), writing $S_{2r} := \sum_{i=1}^8 u_i^{2r}$.
+  For Type-A, each pair $(i,j)$ contributes $4(u_i^2 + u_j^2)$, $4(u_i^4 + 6u_i^2 u_j^2 + u_j^4)$, and $4(u_i^6 + 15u_i^4 u_j^2 + 15u_i^2 u_j^4 + u_j^6)$; summing over all $\binom{8}{2}$ pairs (each coordinate appearing in $7$ pairs) yields $28 S_2$ at degree~$2$, $28 S_4 + 12(S_2^2 - S_4) = 12 S_2^2 + 16 S_4$ at degree~$4$, and $28 S_6 + 60(S_2 S_4 - S_6) = 60 S_2 S_4 - 32 S_6$ at degree~$6$.
+  For Type-B, all monomials with an odd coordinate exponent cancel because $2m \le 6 < 8$ leaves at least one unused coordinate $k$ to pair-flip with any odd-exponent coordinate $i$ while preserving even parity; weighting the $128$ sign patterns by $2^{-2m}$ yields $32 S_2$ at degree~$2$, $24 S_2^2 - 16 S_4$ at degree~$4$, and $30 S_2^3 - 60 S_2 S_4 + 32 S_6$ at degree~$6$.
+  Adding Type-A and Type-B cancels $S_4$, $S_2 S_4$, and $S_6$ identically, leaving $60 S_2$, $36 S_2^2$, and $30 S_2^3$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:even-m}]
+  Because $f : \{0,\dots,2n-1\} \to \Z^d$ is injective and centrally symmetric, each index $i$ has a unique partner $\sigma(i)$ satisfying $f(\sigma(i)) = -f(i)$, defining an involution $\sigma^2 = \mathrm{id}$.
+  Non-fixed points pair into $2$-cycles, so $|\{i : \sigma(i) = i\}| \equiv 2n \equiv 0 \pmod 2$.
+  However, $f(\sigma(i)) = f(i) \iff 2f(i) = 0 \iff f(i) = 0$; by injectivity and existence of $i_0$ with $f(i_0) = 0$, $\sigma$ has exactly one fixed point, contradicting $1 \equiv 0 \pmod 2$.
+\end{proof}
+
+% ============================================================================
+\section{Bit-Exact Wire Layouts and Algebraic Codec Specification}
+\label{app:wire}
+
+Table~\ref{tab:wire} lists the exact 128-bit zero-split-field layouts for both \sys{} profiles.
+Every field resides inside a single 32-bit lane of one coalesced \texttt{uint4} load.
+For $E_8$-Shell1 chroma codes $c \in \{0,\dots,240\}$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item $c = 0$ (or fail-closed $c > 240$) decodes to $0 \in \R^8$.
+  \item $c \in \{1,\dots,128\}$ sets $\mathrm{idx} = c - 1$: bits $0..6$ specify signs of coordinates $0..6$, bit $7$ is $\mathrm{popcount}(\mathrm{idx}) \bmod 2$ (guaranteeing even parity), and the vector is scaled by $1/\sqrt{8}$.
+  \item $c \in \{129,\dots,240\}$ sets $k = c - 129$, pair index $\mathrm{pid} = k \gg 2 \in \{0..27\}$ indexing $(i,j)$ with $0 \le i < j < 8$, signs from bits $0$ and $1$, scaled by $1/\sqrt{2}$.
+\end{itemize}
+On the 100K synthetic PBR v2 suite (\path{artifact/so3_e8_16b_v2_results.json}), all $462{,}144 / 462{,}144$ encoded blocks per \texttt{43\_11\_10} variant across \texttt{NoCVP} and \texttt{Legal-Vor} pass bit-exact roundtrip verification ($0$ failures; \texttt{FullDeg3} parity/roundtrip is verified separately on $100{,}000$ splats in the Metal harness), illegal code $241$ triggers fail-closed rejection, and empirical $3{\times}3$ AC KLT covariance exhibits relative $\SO(3)$ drift $3.88{\times}10^{-16}$.
+
+\begin{table*}[t]
+  \centering
+  \caption{\thbf{Exact 128-bit zero-split-field wire layouts for both \sys{} profiles ($16.00\,\mathrm{B}$/splat).} No bitfield crosses a 32-bit word boundary.}
+  \label{tab:wire}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Word} & \textbf{\texttt{FullDeg3} (\texttt{33\_11\_11})} & \textbf{\texttt{43\_11\_10} (Luma-Heavy)} \\
+    \midrule
+    \texttt{w0} & $[23{:}0]\; Y_{\ell 12}$ (3b $E_8$) $|$ $[31{:}24]\; C_{1,\ell 12}$ & $[31{:}0]\; Y_{\ell 12}$ (4b $E_8$) \\
+    \texttt{w1} & $[23{:}0]\; Y_{\ell 3}$ (3b $E_8$) $|$ $[31{:}24]\; C_{1,\ell 3}$ & $[23{:}0]\; Y_{\ell 3}$ (3b $E_8$) $|$ $[31{:}24]\; C_{1,\ell 12}$ \\
+    \texttt{w2} & $[7{:}0]\; C_{2,\ell 12}$ $|$ $[31{:}8]\; \mathrm{DC}\;(10{+}7{+}7\mathrm{b})$ & $[7{:}0]\; C_{1,\ell 3}$ $|$ $[31{:}8]\; \mathrm{DC}\;(10{+}7{+}7\mathrm{b})$ \\
+    \texttt{w3} & $[14{:}0]\; sc_Y$ $|$ $[23{:}15]\; 3{\times}3\mathrm{b}$ $|$ $[31{:}24]\; C_{2,\ell 3}$ & $[14{:}0]\; sc_Y$ $|$ $[23{:}15]\; 3{\times}3\mathrm{b}$ $|$ $[31{:}24]\; C_{2,\ell 12}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+% ============================================================================
+\section{Extended Synthetic PBR GGX and Split-DC Ablations}
+\label{app:ablations}
+
+Table~\ref{tab:pbr-ablation} summarizes the 100K synthetic PBR GGX ablations archived under \texttt{artifact/} (coupled balanced/whitened, Split-DC, v2 $O(3)$ color, Voronoi boundary-tie, and analytical shader-roofline receipts).
+Notice three design lessons verified directly by this ablation:
+(1) Full $\beta{=}1$ whitening across coupled DC+AC blocks degrades grazing specular tails ($0.60$--$0.66$ vs.\ $0.32$ under $\beta{=}0.5$) due to cross-band DC energy leakage, motivating Split-DC separation.
+(2) Under strictly legal Besicovitch-shifted Conway--Sloane Voronoi codes (zero tie leaks), \texttt{BW16-V2b} improves over \texttt{E8-V2b} by only $+0.26\,\mathrm{dB}$ ($26.50$ vs.\ $26.24\,\mathrm{dB}$ at $14.0\,\mathrm{B}$ balanced), far too small to justify $BW_{16}$'s analytically estimated $3.74{\times}$--$4.03{\times}$ GPU shader slowdown.
+(3) Combining Split-DC with orthogonal $O(3)$ color decoupling and $E_8$-Shell1 chroma in \sys{} lifts synthetic PBR PSNR to $37.34$--$37.62\,\mathrm{dB}$ ($+2.26$ to $+2.54\,\mathrm{dB}$ above static \texttt{k-means RVQ} and $+5.10$ to $+5.41\,\mathrm{dB}$ above rotated RVQ) while cutting grazing $p_{99.9}$ error to $0.142$--$0.147$.
+
+\begin{table*}[tp]
+  \centering
+  \caption{\thbf{100K synthetic PBR GGX ablations confirm the necessity of Split-DC, legal Voronoi shifting, and $O(3)$ color decoupling.}
+  Canon.\ reports 100K-splat clamped RGB PSNR; $\SO(3)$ Mean$\pm$SD reports $64$-rotation linear unclamped RGB PSNR over a strided $2{,}048$-splat subset.
+  \best{Bold} marks best per regime (at matched $14\,\mathrm{B}$ for Coupled 48D; $20\,\mathrm{B}$ 3-bit row shown for reference); \textgray{gray} marks the non-matched $20\,\mathrm{B}$ 3-bit reference and frozen-transfer \texttt{k-means RVQ}.}
+  \label{tab:pbr-ablation}
+  \footnotesize
+  \setlength{\tabcolsep}{6pt}
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    \thbf{Regime / Codec} & \thbf{B/sp} & \thbf{Canon.$\uparrow$} & \thbf{$\SO(3)$ Mean$\pm$SD$\uparrow$} & \thbf{Grazing $p_{99.9}\downarrow$} \\
+    \midrule
+    \multicolumn{5}{@{}l}{\textit{Coupled 48D Balanced ($\beta=0.5$):}} \\
+    USQ-2b ($\Z^{48}$) & 14.00 & 18.81 & $18.70 \pm 0.021$ & 0.4006 \\
+    E8-2b WC1\_C aligned & 14.00 & 24.20 & $23.97 \pm 0.033$ & \best{0.3030} \\
+    E8-V2b Legal-CS aligned & 14.00 & 26.24 & $25.85 \pm 0.068$ & 0.3250 \\
+    BW16-V2b Legal-CS & 14.00 & \best{26.50} & \best{$26.17 \pm 0.153$} & 0.3231 \\
+    \textgray{E8-V3b Legal-CS aligned (3b ref)} & \textgray{20.00} & \textgray{32.41} & \textgray{$32.09 \pm 0.046$} & \textgray{0.1726} \\
+    \midrule
+    \multicolumn{5}{@{}l}{\textit{Split-DC Raw AC ($\beta=0$):}} \\
+    DC10 + USQ-2b (45D) & 17.00 & 28.82 & $28.45 \pm 0.083$ & 0.3133 \\
+    DC10 + E8-2b WC1\_C & 17.75 & 30.83 & $30.41 \pm 0.069$ & 0.2644 \\
+    DC10 + BW16-V2b Legal-CS & 17.75 & 31.27 & $30.72 \pm 0.050$ & 0.2604 \\
+    \textgray{DC10 + k-means RVQ [xfer]} & \textgray{16.24} & \textgray{\best{35.08}} & \textgray{\best{$31.89 \pm 0.678$}} & \textgray{\best{0.1539}} \\
+    \midrule
+    \multicolumn{5}{@{}l}{\textit{Split-DC + $O(3)$ Color} (\sys{} v2, \texttt{43\_11\_10}):} \\
+    \sys{} NoCVP (OPP, 0B) & 16.00 & 37.34 & $36.99 \pm 0.053$ & 0.1468 \\
+    \sys{} NoCVP (KLT, 36B) & 16.00 & 37.41 & $37.11 \pm 0.061$ & 0.1440 \\
+    \ours{\sys{} Legal-Vor (KLT)} & \ours{16.00} & \ours{37.62} & \ours{$37.30 \pm 0.049$} & \ours{0.1419} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+% ============================================================================
+\section{Pure-Kernel Lean~4.36 Formalization Ledger}
+\label{app:lean}
+
+All $53$ exported theorems backing this paper reside in the standalone pure-\texttt{Init} Lean~4.36 suite \texttt{lean4\_so3\_3dgs/} under \texttt{../lean4-\allowbreak companions/} (modules \texttt{SO3DesignQuantDefs}, \texttt{SO3DesignQuantSpec}, and \texttt{SO3DesignQuantProofs}; zero Mathlib, zero \texttt{sorry}, zero \texttt{native\_decide}, and axioms strictly within \texttt{propext}, \texttt{Classical.choice}, and \texttt{Quot.sound}), pinned by SHA-256 in \texttt{artifact/\allowbreak lean4\_so3\_\allowbreak 3dgs\_receipt.json}.
+Table~\ref{tab:lean-ledger} maps every manuscript theorem to its exact frozen Lean declarations.
+
+\paragraph{One-Command Replay.}
+From the repository root (with Lean~\texttt{v4.36.0} on \texttt{PATH}):
+{\scriptsize
+\begin{verbatim}
+python3 research/lean4-companions/verify_all_lean.py \
+  --suite so3_3dgs --vacuity
+python3 -S -B \
+  research/lean4-companions/lean4_so3_3dgs/verify_so3_exact_q.py
+\end{verbatim}
+}
+
+\paragraph{Explicit Scope Boundaries Outside Pure-\texttt{Init} Lean.}
+The five externally integrated Voronoi simplex moment literals ($\tfrac{929}{12960}$, $\tfrac{110567}{8553600}$, $\tfrac{15018865}{4483454976}$ for $E_8$ and $\tfrac{251}{26880}$, $\tfrac{173}{20160}$ for $D_4$) are independently replayed in pure-stdlib exact $\Q$ (zero floats) by \texttt{verify\_so3\_\allowbreak exact\_q.py} alongside harmonic/orthonormal SH checks and $3$ negative controls; the Lebesgue measure bridge connecting $\calV(\Lambda)$ integrals to $\Aut(\Lambda)$-invariant moment tensors and subtractive-dither independence sit outside pure-\texttt{Init} Lean and follow classical results~\citep{conway1982voronoi,zamir1996lattice}.
+
+\begin{table*}[tp]
+  \centering
+  \caption{\thbf{Exact mapping between Paper~9 theorems and the $53$ frozen Lean~4.36 theorems in \texttt{lean4\_so3\_3dgs/}.} All $53$ theorems pass \texttt{lake build}, \texttt{leanchecker}, and \texttt{audit\_lean\_proof.py} (frozen spec signatures, axiom allowlist, and $53/53$ opaque-conclusion vacuity probes, archived in \texttt{artifact/\allowbreak lean4\_so3\_\allowbreak 3dgs\_receipt.json}), complemented by \texttt{rat\_nonvacuity\_witness} and exact-$\Q$ replay in \texttt{verify\_so3\_\allowbreak exact\_q.py}.}
+  \label{tab:lean-ledger}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.68\textwidth}c@{}}
+    \toprule
+    \textbf{Paper Claim} & \textbf{Key Lean~4.36 Theorem Names (\texttt{SO3DesignQuantSpec.lean})} & \textbf{Count} \\
+    \midrule
+    Thm.~\ref{thm:hierarchy} (Normal forms) & \texttt{moment\{2,4,6\}\_of\_even\_trans} & 3 \\
+    Thm.~\ref{thm:hierarchy} ($D_4$ 5-design) & \texttt{H4\_orth}, \texttt{H4Int\_preserves\_D4}, \texttt{d4\_spherical\_5\_design\_isotropy}, \texttt{d4\_deg6\_anisotropy\_witness} (+4~aux) & 8 \\
+    Thm.~\ref{thm:hierarchy} ($E_8$ 7-design) & \texttt{QE8\_orth}, \texttt{QE8Int\_preserves\_E8}, \texttt{e8\_spherical\_7\_design\_isotropy\_deg\{4,6\}} (+3~aux) & 7 \\
+    Thm.~\ref{thm:hierarchy} ($BW_{16}$ 7-design) & \texttt{H16\_orth}, \texttt{H16Int\_preserves\_BW16}, \texttt{rm2\_sign\_flips\_kill\_odd\_mult\{4,6\}\_bw16}, \texttt{ga42\_is\_3\_transitive}, \texttt{bw16\_spherical\_7\_design\_isotropy\_deg\{4,6\}\_from\_aut} (+12~aux) & 19 \\
+    Thm.~\ref{thm:hierarchy} ($\Z^d$ \& certs) & \texttt{usq\_m2\_isotropic\_trap}, \texttt{usq\_m\{4,6\}\_exact\_bounds}, \texttt{e8\_vs\_usq\_exact\_moment\_certificates} & 4 \\
+    Thm.~\ref{thm:band-split} (SH / Split) & \texttt{sh\_addition\_theorem\_l0\_to\_3}, \texttt{so3\_view\_angle\_isotropy\_bw16\_and\_aligned\_e8}, \texttt{usq\_breaks\_so3\_sh\_l4\_isotropy}, \texttt{naive\_e8\_blocking\_breaks\_so3\_l4\_isotropy\_unconditional} (+1~aux) & 5 \\
+    Thm.~\ref{thm:o3-comm} ($O(3)$ color) & \texttt{o3\_color\_so3\_view\_commutativity\_and\_cov\_invariance}, \texttt{ycocg\_not\_orthogonal} & 2 \\
+    Thm.~\ref{thm:shell1} (240 roots) & \texttt{e8\_first\_shell\_240\_spherical\_7\_design} & 1 \\
+    Thm.~\ref{thm:even-m} (Even-$M$) & \texttt{involution\_fixed\_point\_parity}, \texttt{even\_pow\_is\_even}, \texttt{even\_cardinality\_centrally\_symmetric\_with\_zero\_impossible} & 3 \\
+    Non-vacuity & \texttt{rat\_nonvacuity\_witness} & 1 \\
+    \midrule
+    \textbf{Total} & \textbf{All frozen exported theorems in \texttt{SO3DesignQuantSpec.lean}} & \textbf{53} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\end{document}

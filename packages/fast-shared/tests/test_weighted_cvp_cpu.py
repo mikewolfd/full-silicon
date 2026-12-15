@@ -85,7 +85,9 @@ def test_weighted_cvp_zero_mlx_import_isolation() -> None:
 
 def test_validate_h_diag_valid_floor_and_fail_closed() -> None:
     h_raw = np.array([0.0, 1e-20, 1.5, 42.25], dtype=np.float64)
-    h_out = validate_h_diag(h_raw, 4)
+    # Explicit dead_floor_frac=0.0 tests the raw eps floor; default dead_floor_frac=0.20 (fs-ficg)
+    # floors dead channels to 0.20 * mean_alive and is tested below & in test_ficg_dead_channels_cpu.py.
+    h_out = validate_h_diag(h_raw, 4, dead_floor_frac=0.0)
     assert h_out.dtype == np.float32
     assert h_out.flags["C_CONTIGUOUS"]
     assert h_out.shape == (4,)
@@ -99,8 +101,11 @@ def test_validate_h_diag_valid_floor_and_fail_closed() -> None:
     assert np.all(h_zero == np.float32(DEFAULT_H_DIAG_EPS))
 
     h_base = np.array([10.0, 0.0, 2.0, 4.0], dtype=np.float64)
-    h_damped = validate_h_diag(h_base, 4, damp_ratio=DEFAULT_H_DIAG_DAMP_RATIO)
-    expected = (h_base + DEFAULT_H_DIAG_DAMP_RATIO * float(np.mean(h_base))).astype(np.float32)
+    h_damped = validate_h_diag(
+        h_base, 4, damp_ratio=DEFAULT_H_DIAG_DAMP_RATIO, dead_floor_frac=0.0
+    )
+    mean_alive = float(np.mean(h_base[h_base > 1e-12]))
+    expected = (h_base + DEFAULT_H_DIAG_DAMP_RATIO * mean_alive).astype(np.float32)
     assert np.allclose(h_damped, expected, rtol=1e-6, atol=1e-7)
 
     with pytest.raises(ValueError, match="positive integer"):

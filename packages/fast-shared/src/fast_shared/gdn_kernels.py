@@ -2,9 +2,11 @@
 
 `int8_ef4` is the `auto` quantized default for `B >= 8` (`B >= 4` on `<= 28 GB` hosts): block-32 `INT8` codes and
 `BF16` scales identical to `int8_blk32`, plus the quantization residual of each element stored as a signed 4-bit nibble
-in units of `scale / 14` (4 nibbles per `uint16`, `0.5 B/elem`, no extra scale arrays). The residual is added back
-(times `GDN_EF4_DECAY`) when the state is loaded, so the recurrence sees roughly 12-bit state. Layer 0 stays `fp32`
-(`gdn_layer_state_mode`), avoiding the `-21 dB` `int8_blk32` precision cliff; plain `int8_blk32` remains opt-in only.
+on the centered odd 15-level grid in units of `scale / 15` (`[-7, +7]` around `8`, `nib == 0` reserved as zero-init
+sentinel; 4 nibbles per `uint16`, `0.5 B/elem`, no extra scale arrays). In Model-I pre-transition restoration, the
+residual is added back (times `GDN_EF4_DECAY = 1.0`) when the state is loaded, bounding 1-step residual error by
+`scale / 30` (1-step MSE `1/2700`, `alpha_ef = 224/225`). Layer 0 stays `fp32` (`gdn_layer_state_mode`), avoiding the
+`-21 dB` `int8_blk32` precision cliff; plain `int8_blk32` remains opt-in only.
 """
 
 from __future__ import annotations
@@ -36,9 +38,10 @@ _STATE_MODE_ALIASES: dict[str, str] = {
     "i8_ef4": "int8_ef4",
 }
 
-GDN_EF4_DECAY = 0.95
+GDN_EF4_DECAY = 1.0
+_EF4_DENOM = 15.0
 # fp32 value of one residual nibble step times the decay; the Metal kernels embed this exact constant.
-_EF4_STEP = float(np.float32(GDN_EF4_DECAY) / np.float32(14.0))
+_EF4_STEP = float(np.float32(GDN_EF4_DECAY) / np.float32(_EF4_DENOM))
 
 
 @partial(mx.compile, shapeless=True)
@@ -115,11 +118,20 @@ def normalize_gdn_qk(
     *,
     bf16_exact: bool = False,
 ) -> tuple[mx.array, mx.array]:
-    """Use Qwen3 FP32 RMS normalization or Qwen4 BF16 L2 normalization."""
+    """Use Qwen3 FP32 RMS normalization or Qwen4 BF16 L2 normalization.
+
+    When `bf16_exact=True` receives `mx.float16` inputs, upcasts safely to FP32 before squaring
+    so `|x| > sqrt(65504)` cannot overflow `mx.square(x)` to `+inf` and zero-wipe via `rsqrt(+inf)`.
+    """
     if bf16_exact:
-        q = q * mx.rsqrt(mx.sum(mx.square(q), axis=-1, keepdims=True) + 1e-6)
-        k = k * mx.rsqrt(mx.sum(mx.square(k), axis=-1, keepdims=True) + 1e-6)
-        return q * inv_scale, k
+        q_is_f16 = q.dtype == mx.float16
+        k_is_f16 = k.dtype == mx.float16
+        qf = q.astype(mx.float32) if q_is_f16 else q
+        kf = k.astype(mx.float32) if k_is_f16 else k
+        qn = qf * mx.rsqrt(mx.sum(mx.square(qf), axis=-1, keepdims=True) + 1e-6)
+        kn = kf * mx.rsqrt(mx.sum(mx.square(kf), axis=-1, keepdims=True) + 1e-6)
+        qn = qn * inv_scale
+        return (qn.astype(q.dtype) if q_is_f16 else qn), (kn.astype(k.dtype) if k_is_f16 else kn)
     qf = mx.fast.rms_norm(q.astype(mx.float32), None, rms_eps) * (inv_scale * inv_scale)
     kf = mx.fast.rms_norm(k.astype(mx.float32), None, rms_eps) * inv_scale
     return qf.astype(q.dtype), kf.astype(k.dtype)
@@ -308,8 +320,9 @@ def _quantize_blk32(state: mx.array, *, ef4: bool) -> tuple[mx.array, ...]:
     codes = q.astype(mx.int8).reshape(b_sz, hv, dv, dk)
     if not ef4:
         return codes, scales
-    # Residual in units of scale/14 lies in [-7, 7] (|scaled - q| <= 0.5); nibble 0 is reserved for "no residual".
-    nib = mx.where(ok, mx.clip(mx.round((scaled - q) * 14.0), -7.0, 7.0) + 8.0, 0.0).astype(mx.uint32)
+    # Centered odd 15-level residual in units of scale/15 lies in [-7, 7] (|scaled - q| <= 0.5, max err scale/30);
+    # nibble 0 is reserved as the "no residual" zero-init sentinel.
+    nib = mx.where(ok, mx.clip(mx.round((scaled - q) * _EF4_DENOM), -7.0, 7.0) + 8.0, 0.0).astype(mx.uint32)
     quads = nib.reshape(b_sz, hv, dv, dk // 4, 4)
     packed = quads[..., 0] | (quads[..., 1] << 4) | (quads[..., 2] << 8) | (quads[..., 3] << 12)
     return codes, scales, packed.astype(mx.uint16)
@@ -334,7 +347,7 @@ def dequantize_gdn_state_ef4(
     *,
     dtype: mx.Dtype = mx.float32,
 ) -> mx.array:
-    """Restore `[B, Hv, Dv, Dk]` state as `(code + nibble * GDN_EF4_DECAY / 14) * scale`, matching the kernels."""
+    """Restore `[B, Hv, Dv, Dk]` state as `(code + nibble * GDN_EF4_DECAY / 15) * scale`, matching the kernels."""
     b_sz, hv, dv, dk = (int(d) for d in codes.shape)
     u = ef.astype(mx.uint32)
     nib = mx.stack([u & 0xF, (u >> 4) & 0xF, (u >> 8) & 0xF, (u >> 12) & 0xF], axis=-1).astype(mx.int32)
@@ -533,7 +546,7 @@ _I8_CODES_FROM_ST = """
               wc[d0 + 2] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.z, sc_f)), -127.0f, 127.0f));
               wc[d0 + 3] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.w, sc_f)), -127.0f, 127.0f));"""
 
-_EF4_CODES_FROM_ST = """
+_EF4_CODES_FROM_ST = f"""
               float s0 = precise::divide(v4.x, sc_f);
               float s1 = precise::divide(v4.y, sc_f);
               float s2 = precise::divide(v4.z, sc_f);
@@ -546,10 +559,10 @@ _EF4_CODES_FROM_ST = """
               wc[d0 + 1] = static_cast<int8_t>(q1);
               wc[d0 + 2] = static_cast<int8_t>(q2);
               wc[d0 + 3] = static_cast<int8_t>(q3);
-              int n0 = int(clamp(precise::rint((s0 - q0) * 14.0f), -7.0f, 7.0f)) + 8;
-              int n1 = int(clamp(precise::rint((s1 - q1) * 14.0f), -7.0f, 7.0f)) + 8;
-              int n2 = int(clamp(precise::rint((s2 - q2) * 14.0f), -7.0f, 7.0f)) + 8;
-              int n3 = int(clamp(precise::rint((s3 - q3) * 14.0f), -7.0f, 7.0f)) + 8;
+              int n0 = int(clamp(precise::rint((s0 - q0) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
+              int n1 = int(clamp(precise::rint((s1 - q1) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
+              int n2 = int(clamp(precise::rint((s2 - q2) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
+              int n3 = int(clamp(precise::rint((s3 - q3) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
               we[pb * 8 + int(lane_in_row)] = ushort(n0 | (n1 << 4) | (n2 << 8) | (n3 << 12));"""
 
 
@@ -719,7 +732,7 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
           for (int idx4 = int(tid); idx4 < total_qk4; idx4 += kThreads) {{
             int r = idx4 / kQkVecs;
             int d = (idx4 - r * kQkVecs) * 4;
-            int src_off = (t_base + r) * total_qk_stride + d;
+            size_t src_off = size_t(t_base + r) * size_t(total_qk_stride) + size_t(d);
             int dst_off = r * Dk + d;
             sh_q[dst_off + 0] = q_base[src_off + 0];
             sh_q[dst_off + 1] = q_base[src_off + 1];
@@ -737,7 +750,7 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
             int grdv = dv_tile_base + dv_off;
             int dst_off = r * TG_DV + dv_off;
             if (grdv + 3 < Dv) {{
-              int src_off = (t_base + r) * total_vy_stride + grdv;
+              size_t src_off = size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv);
               sh_v[dst_off + 0] = v_base[src_off + 0];
               sh_v[dst_off + 1] = v_base[src_off + 1];
               sh_v[dst_off + 2] = v_base[src_off + 2];
@@ -746,20 +759,20 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
               #pragma unroll
               for (int j = 0; j < 4; ++j) {{
                 sh_v[dst_off + j] = (grdv + j < Dv)
-                    ? v_base[(t_base + r) * total_vy_stride + grdv + j]
+                    ? v_base[size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv + j)]
                     : static_cast<InT>(0);
               }}
             }}
           }}
           if (int(tid) < tile_rows) {{
-            sh_g[tid] = g_base[(t_base + int(tid)) * Hv];
-            sh_b[tid] = static_cast<float>(b_base[(t_base + int(tid)) * Hv]);
+            sh_g[tid] = g_base[size_t(t_base + int(tid)) * size_t(Hv)];
+            sh_b[tid] = static_cast<float>(b_base[size_t(t_base + int(tid)) * size_t(Hv)]);
           }}
           {seg_load}
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
           for (int r = 0; r < tile_rows; ++r) {{
-            auto y_row = y_base + (t_base + r) * total_vy_stride;
+            auto y_row = y_base + size_t(t_base + r) * size_t(total_vy_stride);
             {seg_open}
             float gt = sh_g[r];
             float bt = sh_b[r];
@@ -1177,7 +1190,7 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
           for (int idx4 = int(tid); idx4 < total_qk4; idx4 += kThreads) {{
             int r = idx4 / kQkVecs;
             int d = (idx4 - r * kQkVecs) * 4;
-            int src_off = (t_base + r) * total_qk_stride + d;
+            size_t src_off = size_t(t_base + r) * size_t(total_qk_stride) + size_t(d);
             int dst_off = r * Dk + d;
             sh_q[dst_off + 0] = q_base[src_off + 0];
             sh_q[dst_off + 1] = q_base[src_off + 1];
@@ -1195,7 +1208,7 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
             int grdv = dv_tile_base + dv_off;
             int dst_off = r * TG_DV + dv_off;
             if (grdv + 3 < Dv) {{
-              int src_off = (t_base + r) * total_vy_stride + grdv;
+              size_t src_off = size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv);
               sh_v[dst_off + 0] = v_base[src_off + 0];
               sh_v[dst_off + 1] = v_base[src_off + 1];
               sh_v[dst_off + 2] = v_base[src_off + 2];
@@ -1204,19 +1217,19 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
               #pragma unroll
               for (int j = 0; j < 4; ++j) {{
                 sh_v[dst_off + j] = (grdv + j < Dv)
-                    ? v_base[(t_base + r) * total_vy_stride + grdv + j]
+                    ? v_base[size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv + j)]
                     : static_cast<InT>(0);
               }}
             }}
           }}
           if (int(tid) < tile_rows) {{
-            sh_g[tid] = g_base[(t_base + int(tid)) * Hv];
-            sh_b[tid] = static_cast<float>(b_base[(t_base + int(tid)) * Hv]);
+            sh_g[tid] = g_base[size_t(t_base + int(tid)) * size_t(Hv)];
+            sh_b[tid] = static_cast<float>(b_base[size_t(t_base + int(tid)) * size_t(Hv)]);
           }}
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
           for (int r = 0; r < tile_rows; ++r) {{
-            auto y_row = y_base + (t_base + r) * total_vy_stride;
+            auto y_row = y_base + size_t(t_base + r) * size_t(total_vy_stride);
             {row_skip}
             float gt = sh_g[r];
             float bt = sh_b[r];
@@ -1335,11 +1348,13 @@ def _get_fused_gdn_pre_kernel() -> Any:
               acc += x_val * w_val;
             }
             float acc_bf = float(T(acc));
-            float sig = 1.0f / (1.0f + metal::exp(-acc_bf));
+            float sig;
             if (BF16_EXACT) {
               T den = T(1.0f + float(T(metal::precise::exp(metal::abs(acc_bf)))));
               T inv = T(1.0f / float(den));
               sig = acc_bf < 0.0f ? float(inv) : float(T(1.0f - float(inv)));
+            } else {
+              sig = 1.0f / (1.0f + metal::exp(-acc_bf));
             }
             vals[e] = float(T(acc_bf * sig));
           }
@@ -1426,8 +1441,13 @@ def _get_fused_gdn_pre_kernel() -> Any:
             if (t_valid) {
               if (BF16_EXACT) {
                 float a_v = float(T(float(a_gate[g_off]) + float(T(dt_bias[h_idx]))));
-                T e = T(metal::exp(-metal::abs(a_v)));
-                T sp = T(metal::max(a_v, 0.0f) + float(log1p(e)));
+                T e = T(metal::precise::exp(-metal::abs(a_v)));
+                float ef = float(e);
+                float u = 1.0f + ef;
+                float l1p = (u == 1.0f)
+                    ? ef
+                    : (metal::precise::log(u) * metal::precise::divide(ef, u - 1.0f));
+                T sp = T(metal::max(a_v, 0.0f) + float(T(l1p)));
                 g_out[g_off] = metal::precise::exp(
                     -metal::precise::exp(float(A_log[h_idx])) * float(sp));
                 float b_v = float(b_gate[g_off]);
@@ -3494,6 +3514,7 @@ def _get_gdn_replay_flush_kernel(*, state: str, has_state: bool):
         zero_len_copy_block = ""
 
     source = f"""
+        #pragma clang fp reassociate(off)
         constexpr int kThreads = 128;
         constexpr int kLanesPerRow = 8;
         constexpr int kSgs = kThreads / 32;
@@ -3553,7 +3574,7 @@ def _get_gdn_replay_flush_kernel(*, state: str, has_state: bool):
             if (tid == 0) {{
               float acc_l = sh_suffix_acc;
               for (int r = r_end - 1; r >= r_start; --r) {{
-                sh_g2e[r - r_start] = metal::exp(acc_l);
+                sh_g2e[r - r_start] = metal::precise::exp(acc_l);
                 acc_l += lg_base[size_t(r) * Hv];
               }}
               sh_suffix_acc = acc_l;
@@ -3595,7 +3616,7 @@ def _get_gdn_replay_flush_kernel(*, state: str, has_state: bool):
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
           }}
-          float root_decay = metal::exp(sh_suffix_acc);
+          float root_decay = metal::precise::exp(sh_suffix_acc);
           #pragma unroll
           for (int pb = 0; pb < kQuads; ++pb) {{
             st[pb] = metal::fma(st[pb], float4(root_decay), upd[pb]);

@@ -100,7 +100,7 @@ BINARY_SUFFIXES = {
     ".vpack",
 }
 
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache"}
+SKIP_DIRS = {".git", ".lake", "__pycache__", ".pytest_cache", ".mypy_cache"}
 
 
 def _build_leak_patterns() -> list[tuple[str, re.Pattern[str]]]:

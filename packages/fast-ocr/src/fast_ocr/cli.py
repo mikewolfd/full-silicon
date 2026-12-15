@@ -273,7 +273,7 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         "--gdn-state-mode",
         choices=("auto", "fp32", "bf16", "int8_blk32", "int8_ef4"),
         default=None,
-        help="GDN recurrent state mode ('auto' [default: fp32 at B<8 (<4 on <=28GB) else int8_blk32], 'fp32', 'bf16', 'int8_blk32', 'int8_ef4' [opt-in: int8 + 4-bit error feedback, layer 0 fp32])",
+        help="GDN recurrent state mode ('auto' [default: fp32 at B<8 (<4 on <=28GB) else int8_ef4 with layer 0 fp32], 'fp32', 'bf16', 'int8_blk32', 'int8_ef4' [int8 + 4-bit error feedback, layer 0 fp32])",
     )
     p.add_argument(
         "--drop-white-patches",

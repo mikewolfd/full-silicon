@@ -1633,13 +1633,21 @@ def encode_contextual_subchunks(
     dimensions: int | None = None,
     encode_mode: str | None = None,
     batch_size: int = 4,
+    vector_space: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Encode sub-chunks (`sub_chunk_chars=256`) returning `(vecs [W, D], parent_offsets [N+1])` (`fs-pr2h`)."""
+    """Encode sub-chunks (`sub_chunk_chars=256`) returning `(vecs [W, D], parent_offsets [N+1])` (`fs-pr2h`, `fs-1esg`)."""
+    if vector_space is not None:
+        if (
+            isinstance(vector_space, (bool, np.bool_))
+            or not isinstance(vector_space, str)
+            or not vector_space.strip()
+            or vector_space != vector_space.strip()
+        ):
+            raise ValueError(f"vector_space must be a non-empty string or None, got {vector_space!r}")
+    eff_vs = "mrl" if vector_space is None else vector_space
+
     n_docs = len(doc_texts)
     sub_texts, parent_offsets = split_subchunk_spans(doc_texts, sub_chunk_chars=sub_chunk_chars)
-    if n_docs == 0:
-        dim = int(dimensions if dimensions is not None else getattr(encoder, "dim", getattr(encoder, "max_dim", 1)))
-        return np.empty((0, dim), dtype=np.float32), parent_offsets
 
     tok = getattr(encoder, "tokenizer", None)
     has_contextual = (
@@ -1647,6 +1655,39 @@ def encode_contextual_subchunks(
         and callable(getattr(tok, "_pack_context_windows", None))
         and callable(getattr(encoder, "encode_contextual_chunks", None))
     )
+    if has_contextual:
+        ctx_enc_fn = encoder.encode_contextual_chunks
+        ctx_accepts_vs = _fn_accepts_kwarg(ctx_enc_fn, "vector_space")
+        if eff_vs != "mrl" and not ctx_accepts_vs:
+            raise ValueError(
+                f"Encoder {type(encoder).__name__!r}.encode_contextual_chunks does not support "
+                f"explicit vector_space={eff_vs!r}"
+            )
+    else:
+        if callable(getattr(encoder, "encode_documents", None)):
+            fallback_enc_fn = encoder.encode_documents
+        elif callable(getattr(encoder, "encode_corpus", None)):
+            fallback_enc_fn = encoder.encode_corpus
+        elif callable(getattr(encoder, "encode_texts", None)):
+            fallback_enc_fn = encoder.encode_texts
+        else:
+            fallback_enc_fn = None
+            if n_docs > 0:
+                raise TypeError(
+                    f"Encoder {type(encoder).__name__!r} must implement encode_documents, encode_corpus, or encode_texts"
+                )
+        fallback_accepts_vs = (
+            _fn_accepts_kwarg(fallback_enc_fn, "vector_space") if fallback_enc_fn is not None else False
+        )
+        if eff_vs != "mrl" and not fallback_accepts_vs:
+            raise ValueError(
+                f"Encoder {type(encoder).__name__!r} does not support explicit vector_space={eff_vs!r}"
+            )
+
+    if n_docs == 0:
+        dim = int(dimensions if dimensions is not None else getattr(encoder, "dim", getattr(encoder, "max_dim", 1)))
+        return np.empty((0, dim), dtype=np.float32), parent_offsets
+
     if has_contextual:
         str_titles = ["" if t is None else str(t) for t in doc_titles] if doc_titles is not None else None
         groups = _group_doc_indices_for_contextual(n_docs, str_titles, doc_ids)
@@ -1685,7 +1726,9 @@ def encode_contextual_subchunks(
             ctx_kw["dimensions"] = int(dimensions)
         if encode_mode is not None:
             ctx_kw["mode"] = encode_mode
-        mats = encoder.encode_contextual_chunks(win_chunks, **ctx_kw)
+        if ctx_accepts_vs:
+            ctx_kw["vector_space"] = eff_vs
+        mats = ctx_enc_fn(win_chunks, **ctx_kw)
         parts: list[np.ndarray] = []
         for mat, (emit_start, n_body) in zip(mats, win_meta, strict=True):
             arr = np.asarray(mat, dtype=np.float32)
@@ -1694,22 +1737,21 @@ def encode_contextual_subchunks(
             parts.append(arr[emit_start : emit_start + n_body])
         vecs = np.vstack(parts)
     else:
+        assert fallback_enc_fn is not None
         kw: dict[str, Any] = {}
         if encode_mode is not None:
             kw["mode"] = encode_mode
         if dimensions is not None and getattr(encoder, "is_mrl_trained", False):
             kw["dimensions"] = int(dimensions)
-        if callable(getattr(encoder, "encode_documents", None)):
-            vecs = encoder.encode_documents(sub_texts, **kw)
-        elif callable(getattr(encoder, "encode_corpus", None)):
-            vecs = encoder.encode_corpus(sub_texts, **kw)
-        elif callable(getattr(encoder, "encode_texts", None)):
-            vecs = encoder.encode_texts(sub_texts, **kw)
-        else:
-            raise TypeError(
-                f"Encoder {type(encoder).__name__!r} must implement encode_documents, encode_corpus, or encode_texts"
-            )
+        if fallback_accepts_vs:
+            kw["vector_space"] = eff_vs
+        vecs = fallback_enc_fn(sub_texts, **kw)
         if dimensions is not None and vecs.shape[1] != int(dimensions):
+            if eff_vs != "mrl":
+                raise ValueError(
+                    f"Cannot truncate vector_space={eff_vs!r} vectors from dim {vecs.shape[1]} to "
+                    f"{int(dimensions)} (MRL prefix truncation is disallowed for non-MRL subspaces)"
+                )
             vecs = truncate_and_normalize(vecs.astype(np.float32, copy=False), int(dimensions))
     return np.ascontiguousarray(vecs, dtype=np.float32), parent_offsets
 
@@ -1734,8 +1776,18 @@ def build_contextual_subchunk_index(
     encode_mode: str | None = None,
     batch_size: int = 4,
     include_rerank_fp16: bool = False,
+    vector_space: str | None = None,
 ) -> CompactRetrievalIndex:
     """Encode sub-chunks (`sub_chunk_chars=256`) into a multi-vector ``CompactRetrievalIndex``."""
+    if vector_space in (None, "mrl"):
+        enc_vs = "mrl"
+        abi_vs: str | None = None
+    else:
+        abi_vs = validate_vector_space(vector_space)
+        if mrl_dim is not None:
+            validate_vector_space(abi_vs, dim=int(mrl_dim))
+        enc_vs = abi_vs
+
     vecs, parent_offsets = encode_contextual_subchunks(
         encoder,
         doc_texts,
@@ -1747,6 +1799,7 @@ def build_contextual_subchunk_index(
         dimensions=None,
         encode_mode=encode_mode,
         batch_size=batch_size,
+        vector_space=enc_vs,
     )
 
     return CompactRetrievalIndex(
@@ -1761,6 +1814,7 @@ def build_contextual_subchunk_index(
         use_neon=use_neon,
         cpu_backend=cpu_backend,
         max_threads=max_threads,
+        vector_space=abi_vs,
         include_rerank_fp16=include_rerank_fp16,
     )
 

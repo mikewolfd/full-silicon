@@ -4524,8 +4524,8 @@ def test_bundle_oversize_reports_top3_offenders_and_exclude_hint_fs_k3cv(
     # Compressed cap exceeded with incompressible payloads across 4 buckets.
     src_comp = tmp_path / "oversize_comp"
     src_comp.mkdir()
-    (src_comp / "research").mkdir()
-    (src_comp / "research" / "blob1.dat").write_bytes(os.urandom(12_000))
+    (src_comp / "experiments").mkdir()
+    (src_comp / "experiments" / "blob1.dat").write_bytes(os.urandom(12_000))
     (src_comp / "datasets").mkdir()
     (src_comp / "datasets" / "blob2.dat").write_bytes(os.urandom(8_000))
     (src_comp / "weights.dat").write_bytes(os.urandom(4_000))
@@ -4536,11 +4536,11 @@ def test_bundle_oversize_reports_top3_offenders_and_exclude_hint_fs_k3cv(
         pack_bundle(src_comp, max_compressed_bytes=10_000)
     msg_c = str(exc_comp.value)
     assert "top offenders:" in msg_c
-    assert "research/" in msg_c and "12000 B" in msg_c
+    assert "experiments/" in msg_c and "12000 B" in msg_c
     assert "datasets/" in msg_c and "8000 B" in msg_c
     assert "weights.dat" in msg_c and "4000 B" in msg_c
     assert "small_dir/" not in msg_c
-    assert "--bundle-exclude 'research/'" in msg_c
+    assert "--bundle-exclude 'experiments/'" in msg_c
 
 
 def test_cli_run_and_wait_fail_loud_diagnostics_fs_sm9y(
@@ -4922,6 +4922,164 @@ def test_headroom_bench_external_agx_conditional_eta_and_recovery_fs_5f9q(tmp_pa
         assert "start~?" not in rendered_managed
     finally:
         store.close()
+
+
+def test_fs_lucn_default_excludes_lean_lake_nested_gitignore_and_live_repo(
+    tmp_path: Path,
+) -> None:
+    """fs-lucn: default excludes, Lean --include .lake/build filtering, nested .gitignore & secrets."""
+    for expected in (
+        ".lake",
+        "target",
+        "hf_scratch_cache",
+        "research",
+        ".tickets",
+        "*.olean",
+        "*.ilean",
+        "*.trace",
+        "*.pfxd",
+        "*.pfxs",
+        "*.vpack",
+        ".env",
+        "*.pem",
+    ):
+        assert expected in DEFAULT_BUNDLE_EXCLUDES
+
+    src = tmp_path / "monorepo"
+    (src / "pkg").mkdir(parents=True)
+    (src / "pkg" / "core.py").write_text("X = 1\n", encoding="utf-8")
+    (src / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (src / ".gitignore").write_text("*.npy\n*.npz\n.env\n*.pem\n", encoding="utf-8")
+
+    # Default-excluded directories & binary/cache artifacts.
+    for dname, fname in (
+        (".lake/build/lib", "Big.olean"),
+        ("target/release", "bin.o"),
+        ("hf_scratch_cache/hub", "blob.dat"),
+        (".tickets", "fs-lucn.md"),
+    ):
+        d = src / dname
+        d.mkdir(parents=True)
+        (d / fname).write_bytes(b"X" * 2048)
+    for fname in ("a.olean", "b.ilean", "c.trace", "d.pfxd", "e.pfxs", "f.vpack", ".env", "cert.pem"):
+        (src / fname).write_bytes(b"SECRET_OR_ARTIFACT")
+
+    # Lean suite under research/ with nested research/.gitignore (including Q[79]_*.npy whitelist
+    # and adversarial secret/olean negation attempts that MUST be refused).
+    (src / "research").mkdir()
+    (src / "research" / ".gitignore").write_text(
+        "*.aux\n"
+        ".lake/\n"
+        "!lean4-companions/lean4_flat_orth/Q[79]_*.npy\n"
+        "lean4-companions/**/tmp*.lean\n"
+        "!.env\n"
+        "!secret.pem\n"
+        "!*.olean\n",
+        encoding="utf-8",
+    )
+    bw16 = src / "research" / "05-paper" / "lean_bw16_half2"
+    (bw16 / ".lake" / "build" / "lib").mkdir(parents=True)
+    (bw16 / ".lake" / "build" / "lib" / "Huge.olean").write_bytes(b"O" * 100_000)
+    (bw16 / "build").mkdir(parents=True)
+    (bw16 / "build" / "out.o").write_bytes(b"B" * 4096)
+    (bw16 / "Proof.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+    (bw16 / "paper.aux").write_text("aux\n", encoding="utf-8")
+
+    fo = src / "research" / "lean4-companions" / "lean4_flat_orth"
+    (fo / ".lake" / "build").mkdir(parents=True)
+    (fo / ".lake" / "build" / "Flat.olean").write_bytes(b"O" * 4096)
+    (fo / "Flat.lean").write_text("theorem flat : True := trivial\n", encoding="utf-8")
+    (fo / "tmp_check.lean").write_text("-- transient\n", encoding="utf-8")
+    (fo / "paper.aux").write_text("latex junk\n", encoding="utf-8")
+    (fo / "other.npy").write_bytes(b"NOPE")
+    (fo / "leaked.olean").write_bytes(b"NOPE")
+    (fo / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (fo / "secret.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+    for wname in ("Q7_dr.npy", "Q7_exact.npy", "Q9_dr.npy", "Q9_exact.npy"):
+        (fo / wname).write_bytes(b"WITNESS:" + wname.encode("ascii"))
+
+    # Subtree-scoping check: sub_a/.gitignore `!allowed.npy` must NOT un-ignore sub_b/allowed.npy.
+    (src / "sub_a").mkdir()
+    (src / "sub_a" / ".gitignore").write_text("!allowed.npy\n", encoding="utf-8")
+    (src / "sub_a" / "allowed.npy").write_bytes(b"A")
+    (src / "sub_b").mkdir()
+    (src / "sub_b" / "allowed.npy").write_bytes(b"B")
+
+    # 1. Default bundle excludes research/, .tickets/, .lake/, target/, hf_scratch_cache/,
+    #    build artifacts, secrets, and respects subtree-scoped nested .gitignore.
+    data_def, _ = pack_bundle(src)
+    out_def = tmp_path / "out_def"
+    unpack_bundle(data_def, out_def)
+    assert (out_def / "pkg" / "core.py").exists()
+    assert (out_def / "sub_a" / "allowed.npy").read_bytes() == b"A"
+    assert not (out_def / "sub_b" / "allowed.npy").exists()
+    for excluded in (
+        "research",
+        ".tickets",
+        ".lake",
+        "target",
+        "hf_scratch_cache",
+        "a.olean",
+        "b.ilean",
+        "c.trace",
+        "d.pfxd",
+        "e.pfxs",
+        "f.vpack",
+        ".env",
+        "cert.pem",
+    ):
+        assert not (out_def / excluded).exists(), f"{excluded} must be excluded by default"
+
+    # 2. --include on Lean suite excludes .lake/, build/, *.olean, *.aux cleanly.
+    data_bw, _ = pack_bundle(
+        src,
+        include_globs=("pyproject.toml",),
+        extra_includes=("research/05-paper/lean_bw16_half2",),
+    )
+    out_bw = tmp_path / "out_bw"
+    unpack_bundle(data_bw, out_bw)
+    assert (out_bw / "pyproject.toml").exists()
+    assert (out_bw / "research" / "05-paper" / "lean_bw16_half2" / "Proof.lean").exists()
+    assert not (out_bw / "research" / "05-paper" / "lean_bw16_half2" / ".lake").exists()
+    assert not (out_bw / "research" / "05-paper" / "lean_bw16_half2" / "build").exists()
+    assert not (out_bw / "research" / "05-paper" / "lean_bw16_half2" / "paper.aux").exists()
+
+    # 3. Both --include and --bundle-include on lean4_flat_orth preserve all 4 Q[79]_*.npy
+    #    witnesses while excluding .lake/, *.olean, *.aux, tmp*.lean, other.npy, and secrets.
+    for mode_idx, kwargs in enumerate(
+        (
+            {
+                "include_globs": ("pyproject.toml",),
+                "extra_includes": ("research/lean4-companions/lean4_flat_orth",),
+            },
+            {
+                "include_globs": ("research/lean4-companions/lean4_flat_orth/**",),
+            },
+        )
+    ):
+        data_fo, _ = pack_bundle(src, **kwargs)
+        out_fo = tmp_path / f"out_fo_{mode_idx}"
+        unpack_bundle(data_fo, out_fo)
+        fo_out = out_fo / "research" / "lean4-companions" / "lean4_flat_orth"
+        assert (fo_out / "Flat.lean").exists()
+        for wname in ("Q7_dr.npy", "Q7_exact.npy", "Q9_dr.npy", "Q9_exact.npy"):
+            assert (fo_out / wname).read_bytes() == b"WITNESS:" + wname.encode("ascii")
+        for bad in (".lake", "other.npy", "leaked.olean", "paper.aux", "tmp_check.lean", ".env", "secret.pem"):
+            assert not (fo_out / bad).exists(), f"{bad} leaked in mode {mode_idx}"
+
+    # 4. Live monorepo smoke check: pack_bundle(REPO) succeeds well under 20 MiB compressed
+    #    with zero .lake/ or *.olean members.
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "pyproject.toml").is_file() and (repo_root / "packages" / "fast-worker").is_dir():
+        live_data, _ = pack_bundle(repo_root)
+        assert len(live_data) < 18 * 1024 * 1024, f"live bundle too large: {len(live_data)} B"
+        with tarfile.open(fileobj=io.BytesIO(live_data), mode="r:gz") as tf:
+            names = tf.getnames()
+        assert not any(
+            ".lake/" in n or n.endswith(".olean") or n.startswith("research/") or n.startswith(".tickets/")
+            for n in names
+        )
+
 
 
 

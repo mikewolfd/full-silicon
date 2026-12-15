@@ -6,10 +6,11 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import gc
 import json
+import math
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 import warnings
 
 import mlx.core as mx
@@ -42,7 +43,15 @@ from .ane_pipeline import (
     is_w8_bundle_calibrated,
 )
 from .grammar import DEFAULT_MAX_WHITESPACE_RUN, GrammarHelper
-from .model import FastGemma4Model, _next_pow2
+from .model import (
+    EarlyExitSpec,
+    FastGemma4Model,
+    UnsupportedEarlyExitArchitectureError,
+    _next_pow2,
+    compute_safe_early_exit_swa_cap,
+    inspect_kv_shared_early_exit,
+    validate_early_exit_swa_cap,
+)
 from .mtp_drafter import (
     DEFAULT_MTP_DRAFTER_REPO,
     DEFAULT_MTP_TOP_K,
@@ -111,6 +120,38 @@ def _resolve_auto_answer_reserve(
         return None
     reserve = min(_AUTO_ANSWER_RESERVE_MAX_TOKENS, eff_max // 4)
     return eff_max - reserve, reserve
+
+
+def _logsumexp_group_probs_1d(
+    logits_1d: Sequence[float] | np.ndarray,
+    local_groups: Sequence[Sequence[int]],
+) -> list[float]:
+    """NaN-safe FP64 softmax over token-ID option groups matching ``fast_decision_models.genrm.logsumexp_group_probs``."""
+    n_groups = len(local_groups)
+    if n_groups == 0:
+        return []
+    arr = np.asarray(logits_1d, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0:
+        return [1.0 / float(n_groups)] * n_groups
+    group_lse: list[float] = []
+    for tids in local_groups:
+        valid = [int(t) for t in tids if 0 <= int(t) < arr.size and math.isfinite(float(arr[int(t)]))]
+        if not valid:
+            group_lse.append(float("-inf"))
+            continue
+        vals = arr[valid]
+        m = float(np.max(vals))
+        s = float(np.sum(np.exp(vals - m)))
+        group_lse.append(float("-inf") if (not math.isfinite(s) or s <= 0.0) else (m + math.log(s)))
+    finite_vals = [v for v in group_lse if math.isfinite(v)]
+    if not finite_vals:
+        return [1.0 / float(n_groups)] * n_groups
+    max_g = max(finite_vals)
+    exps = [math.exp(v - max_g) if math.isfinite(v) else 0.0 for v in group_lse]
+    z = sum(exps)
+    if not math.isfinite(z) or z <= 0.0:
+        return [1.0 / float(n_groups)] * n_groups
+    return [float(v / z) for v in exps]
 
 
 def _compute_lcp_and_suffixes(seqs: Sequence[Sequence[int]]) -> tuple[list[int], list[list[int]]]:
@@ -1099,7 +1140,14 @@ class FastGemma4Engine:
     _B1_SLOT_CACHE_CAP_QUANTUM: int = 256
     _B1_SLOT_CACHE_MAX_FULL_CAP: int = 2048
     _B1_SLOT_CACHE_MAX_FULL_CAP_LOW_RAM: int = 1536
-    _B1_SLOT_CACHE_MAX_SWA_CAP: int = 1024
+    _B1_SLOT_CACHE_MAX_SWA_CAP: int = 2048
+
+    def _max_b1_slot_cache_swa_cap(self) -> int:
+        win_sz = int(getattr(getattr(self, "model", None), "window_size", 512) or 512)
+        return max(
+            int(self._B1_SLOT_CACHE_MAX_SWA_CAP),
+            compute_safe_spec_swa_ring_cap(win_sz, max_l_q=8),
+        )
 
     def _b1_gc_watermark_bytes(self) -> int:
         """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
@@ -1175,7 +1223,7 @@ class FastGemma4Engine:
         if (
             reuse_enabled
             and kv_sketch_k is None
-            and req_swa_cap <= self._B1_SLOT_CACHE_MAX_SWA_CAP
+            and req_swa_cap <= self._max_b1_slot_cache_swa_cap()
             and req_full_cap <= max_full
         ):
             q = self._B1_SLOT_CACHE_CAP_QUANTUM
@@ -1214,7 +1262,7 @@ class FastGemma4Engine:
         if (
             int(cache.get("batch_size", 0)) == 1
             and cache.get("kv_sketch_k") is None
-            and int(cache.get("swa_cap", 0)) <= self._B1_SLOT_CACHE_MAX_SWA_CAP
+            and int(cache.get("swa_cap", 0)) <= self._max_b1_slot_cache_swa_cap()
             and 0 < int(cache.get("full_cap", 0)) <= max_full
             and bool(cache.get("layers"))
         ):
@@ -2099,9 +2147,14 @@ class FastGemma4Engine:
                 prefill_ids = prompt_ids
                 prefill_embeds = inputs_embeds
 
-            min_swa = _next_pow2(max(512, int(getattr(self.model, "window_size", 512))))
+            win_mm1 = int(getattr(self.model, "window_size", 512))
+            min_swa = _next_pow2(max(512, win_mm1))
             cap_full = max(len(prefill_ids) + int(max_tokens) + 64, 128)
-            swa_cap = max(min_swa, 512 if cap_full <= int(getattr(self.model, "window_size", 512)) else 1024)
+            swa_cap = (
+                min_swa
+                if cap_full <= win_mm1
+                else max(min_swa, compute_safe_spec_swa_ring_cap(win_mm1, max_l_q=8))
+            )
             pkv = self.model.prefill_prefix([])
             cache = self.model.make_batch_cache(pkv, batch_size=1, doc_cap_full=cap_full, swa_ring_cap=swa_cap)
             try:
@@ -2541,7 +2594,11 @@ class FastGemma4Engine:
 
             total_max_len = lcp + max_suf_len
             eff_kv_i8 = bool(kv_i8) if kv_i8 is not None else (total_max_len > 1024)
-            swa_cap_req = 1 << max(10, (total_max_len + 32 - 1).bit_length())
+            win_mmr = int(getattr(self.model, "window_size", 512))
+            swa_cap_req = max(
+                compute_safe_spec_swa_ring_cap(win_mmr, max_l_q=16),
+                1 << max(10, (total_max_len + 32 - 1).bit_length()),
+            )
             doc_cap_req = total_max_len + int(max_tokens) + 64
 
             orig_prefill = self.model.prefill_slots_lazy_lg
@@ -3001,6 +3058,402 @@ class FastGemma4Engine:
         if candidate_ids is not None:
             res["candidate_ids"] = [int(c) for c in candidate_ids]
         return res
+
+    @property
+    def early_exit_spec(self) -> EarlyExitSpec:
+        """Return KV-shared EarlyExit spec for this engine's loaded model (`EarlyExit14` E2B, `Early23` E4B)."""
+        return inspect_kv_shared_early_exit(self.model)
+
+    def score_single_pass_readout(
+        self,
+        prompt_ids_or_text: Sequence[int] | str | Sequence[dict[str, Any]],
+        *,
+        system_prompt: str | None = None,
+        candidate_ids: Sequence[int] | None = None,
+        use_chat_template: bool = True,
+        apply_softcap: bool = True,
+        precision: str = "native",
+        use_early_exit: Literal["auto", "require", "off"] = "auto",
+        return_logits: bool = True,
+        return_hidden: bool = False,
+        chunk_sz: int | None = 512,
+    ) -> mx.array | tuple[mx.array, mx.array]:
+        """Single-pass ``Q=1 keep_from_col=L-1`` readout cutting full-prompt prefill on KV-shared Gemma-4.
+
+        Unlocks zero-shared-prefix ``1.75x-3.71x`` prefill cuts for 1-pass ``A..H``/``P(None)`` GenRM,
+        ``LocalLLMClassifier``, suffix-trie ``K>26`` readout, and prefill difficulty routing.
+        """
+        if isinstance(prompt_ids_or_text, str):
+            tok_ids = self.encode_prompts(
+                [prompt_ids_or_text],
+                system_prompt=system_prompt,
+                use_chat_template=use_chat_template,
+                enable_thinking=False,
+            )[0]
+        elif (
+            isinstance(prompt_ids_or_text, Sequence)
+            and prompt_ids_or_text
+            and isinstance(prompt_ids_or_text[0], dict)
+        ):
+            tok_ids = self.encode_prompts(
+                [prompt_ids_or_text],  # type: ignore[list-item]
+                system_prompt=system_prompt,
+                use_chat_template=True,
+                enable_thinking=False,
+            )[0]
+        else:
+            tok_ids = [int(t) for t in prompt_ids_or_text]  # type: ignore[arg-type]
+
+        if not tok_ids:
+            fallback_tok = int(getattr(self.tokenizer, "bos_token_id", None) or 2)
+            tok_ids = [fallback_tok]
+
+        def _run() -> mx.array | tuple[mx.array, mx.array]:
+            return self.model.forward_single_pass_readout(
+                tok_ids,
+                candidate_ids=candidate_ids,
+                apply_softcap=apply_softcap,
+                precision=precision,
+                use_early_exit=use_early_exit,
+                return_logits=return_logits,
+                return_hidden=return_hidden,
+                chunk_sz=chunk_sz,
+            )
+
+        lock = getattr(self, "_gpu_lock", None)
+        if lock is not None:
+            with lock:
+                return _run()
+        return _run()
+
+    def score_next_token_logprobs(
+        self,
+        full_seqs: Sequence[Sequence[int]],
+        cand_groups: Sequence[Sequence[int]],
+        *,
+        batch_size: int = 8,
+        shared_prefix_len: int | None = None,
+        use_early_exit: Literal["auto", "require", "off"] = "auto",
+        fp32_candidate_head: bool = False,
+        chunk_sz: int = 256,
+    ) -> list[list[float]]:
+        """Score next-token option probabilities for ``GenRMScorer`` using KV-shared EarlyExit (E2B/E4B).
+
+        - Strictly gates KV-shared EarlyExit on ``num_kv_shared_layers > 0`` (E2B ``EarlyExit14``,
+          E4B ``Early23``); fences out non-KV-shared architectures (26B/31B) cleanly.
+        - Uses ``Q=1 keep_from_col=L-1`` single-pass readout for singletons and shared-prefix
+          ``EarlyExit14``/``Early23`` with ``swa_cap >= l_sys + 16`` for multi-prompt waves.
+        - Projects only the ``O(K)`` unique candidate token rows (zero ``262,144``-row vocab matmul).
+        """
+        if use_early_exit not in ("auto", "require", "off"):
+            raise ValueError(f"Unsupported use_early_exit={use_early_exit!r}; expected 'auto', 'require', or 'off'.")
+        spec = self.early_exit_spec
+        if use_early_exit == "require" and not spec.eligible:
+            raise UnsupportedEarlyExitArchitectureError(
+                spec.reason,
+                model_name=type(self.model).__name__,
+                reason=spec.reason,
+                num_layers=spec.num_layers,
+                num_kv_shared=spec.num_kv_shared,
+                incompatible_layers=spec.incompatible_layers,
+            )
+
+        n = len(full_seqs)
+        if n == 0:
+            return []
+        n_groups = len(cand_groups)
+        if n_groups == 0:
+            return [[] for _ in range(n)]
+
+        flat_cands: list[int] = []
+        for grp in cand_groups:
+            for tid in grp:
+                t_i = int(tid)
+                if t_i >= 0:
+                    flat_cands.append(t_i)
+        uniq_cands = sorted(set(flat_cands))
+        if not uniq_cands:
+            return [[1.0 / float(n_groups)] * n_groups for _ in range(n)]
+
+        cand_pos = {cid: idx for idx, cid in enumerate(uniq_cands)}
+        local_groups = [[cand_pos[int(tid)] for tid in grp if int(tid) in cand_pos] for grp in cand_groups]
+
+        fallback_tok = int(getattr(self.tokenizer, "bos_token_id", None) or 2)
+        norm_seqs = [[int(t) for t in s] if s else [fallback_tok] for s in full_seqs]
+        eff_bs = max(1, int(batch_size))
+        precision = "fp32" if fp32_candidate_head else "native"
+        results: list[list[float]] = [[1.0 / float(n_groups)] * n_groups for _ in range(n)]
+
+        # Resolve cross-wave shared prefix when scoring multiple waves (`n > eff_bs`).
+        global_prefix: list[int] = []
+        if n > 1:
+            if shared_prefix_len is not None:
+                min_all = min(len(s) for s in norm_seqs)
+                req_pre = max(0, min(int(shared_prefix_len), min_all - 1))
+                if req_pre > 0 and all(s[:req_pre] == norm_seqs[0][:req_pre] for s in norm_seqs[1:]):
+                    global_prefix = list(norm_seqs[0][:req_pre])
+            elif n > eff_bs:
+                g_pre, _ = _compute_lcp_and_suffixes(norm_seqs)
+                global_prefix = g_pre
+
+        def _run_waves() -> None:
+            cached_prefix_key: tuple[int, ...] | None = None
+            cached_pkv: dict[str, Any] | None = None
+            try:
+                for start in range(0, n, eff_bs):
+                    end = min(n, start + eff_bs)
+                    wave = norm_seqs[start:end]
+
+                    # 1. Reuse cached_pkv whenever cached_prefix_key is a strict prefix of EVERY item in this wave
+                    #    (including trailing singleton waves where len(wave) == 1).
+                    reuse_pkv: dict[str, Any] | None = None
+                    prefix_ids: list[int] = []
+                    suf_list: list[list[int]] = []
+                    if cached_pkv is not None and cached_prefix_key:
+                        c_len = len(cached_prefix_key)
+                        if all(len(s) > c_len and tuple(s[:c_len]) == cached_prefix_key for s in wave):
+                            reuse_pkv = cached_pkv
+                            prefix_ids = list(cached_prefix_key)
+                            suf_list = [s[c_len:] for s in wave]
+
+                    if reuse_pkv is not None:
+                        cand_lg = self.model.score_shared_prefix_early_exit(
+                            prefix_ids,
+                            suf_list,
+                            candidate_ids=uniq_cands,
+                            apply_softcap=True,
+                            precision=precision,
+                            group_size=eff_bs,
+                            prefix_kv=reuse_pkv,
+                            use_early_exit=use_early_exit,
+                            return_hidden=False,
+                            return_prefix_kv=False,
+                            chunk_sz=chunk_sz,
+                        )
+                    elif len(wave) == 1 and not (
+                        global_prefix
+                        and end < n
+                        and len(wave[0]) > len(global_prefix)
+                        and wave[0][: len(global_prefix)] == global_prefix
+                        and (shared_prefix_len is not None or len(global_prefix) >= 16)
+                    ):
+                        cand_lg = self.model.forward_single_pass_readout(
+                            wave[0],
+                            candidate_ids=uniq_cands,
+                            apply_softcap=True,
+                            precision=precision,
+                            use_early_exit=use_early_exit,
+                            return_logits=True,
+                            return_hidden=False,
+                            chunk_sz=chunk_sz,
+                        )
+                    else:
+                        use_global = False
+                        if global_prefix and all(
+                            len(s) > len(global_prefix) and s[: len(global_prefix)] == global_prefix
+                            for s in wave
+                        ):
+                            if shared_prefix_len is not None or len(wave) == 1:
+                                use_global = True
+                            else:
+                                wave_lcp, _ = _compute_lcp_and_suffixes(wave)
+                                # Use cross-wave LCP when this wave shares the same document prefix (avoid
+                                # dropping large within-wave doc reuse on mixed-document batches).
+                                if len(wave_lcp) == 0 or (len(wave_lcp) - len(global_prefix)) <= 32 or len(global_prefix) * 5 >= len(wave_lcp) * 4:
+                                    use_global = True
+
+                        if use_global:
+                            prefix_ids = list(global_prefix)
+                            suf_list = [s[len(global_prefix) :] for s in wave]
+                        elif shared_prefix_len is not None:
+                            min_l = min(len(s) for s in wave)
+                            eff_pre = max(0, min(int(shared_prefix_len), min_l - 1))
+                            first_p = wave[0][:eff_pre]
+                            if eff_pre > 0 and all(s[:eff_pre] == first_p for s in wave[1:]):
+                                prefix_ids = list(first_p)
+                                suf_list = [s[eff_pre:] for s in wave]
+                            else:
+                                prefix_ids, suf_list = _compute_lcp_and_suffixes(wave)
+                        else:
+                            prefix_ids, suf_list = _compute_lcp_and_suffixes(wave)
+
+                        pkey = tuple(prefix_ids) if prefix_ids else None
+                        want_pkv = pkey is not None and end < n
+                        out = self.model.score_shared_prefix_early_exit(
+                            prefix_ids,
+                            suf_list,
+                            candidate_ids=uniq_cands,
+                            apply_softcap=True,
+                            precision=precision,
+                            group_size=eff_bs,
+                            prefix_kv=None,
+                            use_early_exit=use_early_exit,
+                            return_hidden=False,
+                            return_prefix_kv=want_pkv,
+                            chunk_sz=chunk_sz,
+                        )
+                        if want_pkv:
+                            cand_lg, new_pkv = out  # type: ignore[misc]
+                            cached_prefix_key = pkey
+                            cached_pkv = new_pkv
+                        else:
+                            cand_lg = out  # type: ignore[assignment]
+
+                    assert isinstance(cand_lg, mx.array)
+                    lg_f32 = cand_lg.astype(mx.float32)  # guard: allow-fp32
+                    mx.eval(lg_f32)  # guard: allow-eval
+                    lg_np = np.asarray(lg_f32, dtype=np.float64)
+                    for r in range(len(wave)):
+                        results[start + r] = _logsumexp_group_probs_1d(lg_np[r], local_groups)
+
+                    if end < n and callable(getattr(mx, "clear_cache", None)):
+                        mx.clear_cache()
+            finally:
+                cached_pkv = None
+                if callable(getattr(mx, "clear_cache", None)):
+                    mx.clear_cache()
+
+        lock = getattr(self, "_gpu_lock", None)
+        if lock is not None:
+            with lock:
+                _run_waves()
+        else:
+            _run_waves()
+        return results
+
+    def score_shared_prefix_questions(
+        self,
+        prefix_text_or_ids: str | Sequence[int],
+        suffix_list: Sequence[str | Sequence[int]],
+        *,
+        option_token_groups: Sequence[Sequence[int]] | None = None,
+        candidate_ids: Sequence[int] | None = None,
+        batch_size: int = 16,
+        use_early_exit: Literal["auto", "require", "off"] = "auto",
+        fp32_candidate_head: bool = False,
+        chunk_sz: int = 256,
+    ) -> dict[str, Any]:
+        """Explicit shared-prefix multi-question GenRM scoring (``EarlyExit14`` E2B / ``Early23`` E4B)."""
+        if use_early_exit not in ("auto", "require", "off"):
+            raise ValueError(f"Unsupported use_early_exit={use_early_exit!r}; expected 'auto', 'require', or 'off'.")
+        spec = self.early_exit_spec
+        if use_early_exit == "require" and not spec.eligible:
+            raise UnsupportedEarlyExitArchitectureError(
+                spec.reason,
+                model_name=type(self.model).__name__,
+                reason=spec.reason,
+                num_layers=spec.num_layers,
+                num_kv_shared=spec.num_kv_shared,
+                incompatible_layers=spec.incompatible_layers,
+            )
+
+        prefix_ids = (
+            self.tokenizer.encode(prefix_text_or_ids, add_special_tokens=False)
+            if isinstance(prefix_text_or_ids, str)
+            else [int(t) for t in prefix_text_or_ids]
+        )
+        suf_ids = [
+            self.tokenizer.encode(s, add_special_tokens=False) if isinstance(s, str) else [int(t) for t in s]
+            for s in suffix_list
+        ]
+        win = int(getattr(self.model, "window_size", 512))
+        if not suf_ids:
+            p_cap = compute_safe_early_exit_swa_cap(win, l_sys=len(prefix_ids), suffix_len=0)
+            s_cap = compute_safe_early_exit_swa_cap(win, l_sys=0, suffix_len=0)
+            return {
+                "early_exit": spec,
+                "prefix_len": len(prefix_ids),
+                "suffix_lens": [],
+                "swa_cap": p_cap,
+                "prefix_swa_cap": p_cap,
+                "suffix_swa_cap": s_cap,
+                "logits": np.empty((0, 0), dtype=np.float32),
+                "probs": [] if option_token_groups is not None else None,
+            }
+
+        # Normalize empty suffixes ONCE across all waves BEFORE computing `max_s`, SWA caps, and shared_pkv.
+        if any(len(s) == 0 for s in suf_ids):
+            if not prefix_ids:
+                raise ValueError("Each suffix must contain at least 1 token when prefix_ids is empty.")
+            boundary_tok = prefix_ids.pop()
+            suf_ids = [[boundary_tok, *s] for s in suf_ids]
+
+        eff_cands: list[int] | None = None
+        local_groups: list[list[int]] | None = None
+        if option_token_groups is not None:
+            uniq = sorted({int(t) for g in option_token_groups for t in g if int(t) >= 0})
+            eff_cands = uniq
+            cpos = {cid: idx for idx, cid in enumerate(uniq)}
+            local_groups = [[cpos[int(t)] for t in g if int(t) in cpos] for g in option_token_groups]
+        elif candidate_ids is not None:
+            eff_cands = [int(t) for t in candidate_ids]
+
+        max_s = max(len(s) for s in suf_ids)
+        prefix_swa_cap = compute_safe_early_exit_swa_cap(win, l_sys=len(prefix_ids), suffix_len=0)
+        validate_early_exit_swa_cap(prefix_swa_cap, window_size=win, l_sys=len(prefix_ids), suffix_len=0)
+        suffix_swa_cap = compute_safe_early_exit_swa_cap(win, l_sys=0, suffix_len=max_s)
+        validate_early_exit_swa_cap(suffix_swa_cap, window_size=win, l_sys=0, suffix_len=max_s)
+        eff_bs = max(1, int(batch_size))
+        precision = "fp32" if fp32_candidate_head else "native"
+
+        all_rows: list[np.ndarray] = []
+
+        def _run_all() -> None:
+            shared_pkv: dict[str, Any] | None = None
+            try:
+                for start in range(0, len(suf_ids), eff_bs):
+                    end = min(len(suf_ids), start + eff_bs)
+                    wave_suf = suf_ids[start:end]
+                    want_pkv = shared_pkv is None and end < len(suf_ids) and len(prefix_ids) > 0
+                    out = self.model.score_shared_prefix_early_exit(
+                        prefix_ids,
+                        wave_suf,
+                        candidate_ids=eff_cands,
+                        apply_softcap=True,
+                        precision=precision,
+                        group_size=eff_bs,
+                        prefix_kv=shared_pkv,
+                        use_early_exit=use_early_exit,
+                        return_hidden=False,
+                        return_prefix_kv=want_pkv,
+                        chunk_sz=chunk_sz,
+                    )
+                    if want_pkv:
+                        lg_mx, shared_pkv = out  # type: ignore[misc]
+                    else:
+                        lg_mx = out  # type: ignore[assignment]
+                    assert isinstance(lg_mx, mx.array)
+                    lg_f32 = lg_mx.astype(mx.float32)  # guard: allow-fp32
+                    mx.eval(lg_f32)  # guard: allow-eval
+                    all_rows.append(np.asarray(lg_f32, dtype=np.float32))
+            finally:
+                shared_pkv = None
+                if callable(getattr(mx, "clear_cache", None)):
+                    mx.clear_cache()
+
+        lock = getattr(self, "_gpu_lock", None)
+        if lock is not None:
+            with lock:
+                _run_all()
+        else:
+            _run_all()
+
+        logits_np = np.concatenate(all_rows, axis=0) if all_rows else np.empty((0, 0), dtype=np.float32)
+        probs = (
+            [_logsumexp_group_probs_1d(logits_np[i], local_groups) for i in range(logits_np.shape[0])]
+            if local_groups is not None
+            else None
+        )
+        return {
+            "early_exit": spec,
+            "prefix_len": len(prefix_ids),
+            "suffix_lens": [len(s) for s in suf_ids],
+            "swa_cap": prefix_swa_cap,
+            "prefix_swa_cap": prefix_swa_cap,
+            "suffix_swa_cap": suffix_swa_cap,
+            "logits": logits_np,
+            "probs": probs,
+        }
 
     def _enter_batch_adapters(
         self,
@@ -3932,9 +4385,13 @@ class FastGemma4Engine:
                     Bw = len(w_docs)
                     sufs_w = [suf_all[i] for i in w_docs]
                     cap_full = max(max(len(s) for s in sufs_w) + max_tokens + 64, 128)
-                    wave_swa_cap = max(
-                        min_swa,
-                        512 if (eff_spec is False or cap_full <= self.model.window_size) else 1024,
+                    wave_swa_cap = (
+                        min_swa
+                        if (eff_spec is False or cap_full <= self.model.window_size)
+                        else max(
+                            min_swa,
+                            compute_safe_spec_swa_ring_cap(int(self.model.window_size), max_l_q=8),
+                        )
                     )
                     cache = self.model.make_batch_cache(
                         pkv, batch_size=Bw, doc_cap_full=cap_full, swa_ring_cap=wave_swa_cap
@@ -4081,7 +4538,17 @@ class FastGemma4Engine:
                     elif mtp_drafter_w is not None and can_slot_mtp:
                         any_spec_used = True
                         actual_kv_i8_used = eff_kv_i8
-                        mtp_swa_cap = max(min_swa, 1024 if cap_full > self.model.window_size else min_swa)
+                        mtp_max_lq = max(8, int(getattr(self, "mtp_draft_k", None) or 7) + 1)
+                        mtp_swa_cap = (
+                            max(
+                                min_swa,
+                                compute_safe_spec_swa_ring_cap(
+                                    int(self.model.window_size), max_l_q=mtp_max_lq
+                                ),
+                            )
+                            if cap_full > self.model.window_size
+                            else min_swa
+                        )
                         if Bw == 1:
                             cache = self._acquire_b1_slot_cache(
                                 pkv,
@@ -4192,8 +4659,13 @@ class FastGemma4Engine:
                         )
                     else:
                         self._b1_slot_cache_buf = None
-                        wave_swa_cap = max(
-                            min_swa, 512 if cap_full <= self.model.window_size else 1024
+                        wave_swa_cap = (
+                            min_swa
+                            if cap_full <= self.model.window_size
+                            else max(
+                                min_swa,
+                                compute_safe_spec_swa_ring_cap(int(self.model.window_size), max_l_q=8),
+                            )
                         )
                         cache = self.model.make_batch_cache(
                             pkv, batch_size=Bw, doc_cap_full=cap_full, swa_ring_cap=wave_swa_cap
@@ -4324,15 +4796,17 @@ class FastGemma4Engine:
                 rolling_used = True
                 actual_kv_i8_used = eff_kv_i8
                 roll_slots = max(1, wave_bs)
-                roll_swa_cap = max(
-                    min_swa,
-                    1024
+                roll_swa_cap = (
+                    max(
+                        min_swa,
+                        compute_safe_spec_swa_ring_cap(int(self.model.window_size), max_l_q=16),
+                    )
                     if (
                         enable_ff_jump
                         and n_docs <= 4
                         and (max_suf + max_tokens + 64) > self.model.window_size
                     )
-                    else 512,
+                    else min_swa
                 )
                 roll_extra_kw: dict[str, Any] = {}
                 if collect_telemetry or collect_valid_lse:

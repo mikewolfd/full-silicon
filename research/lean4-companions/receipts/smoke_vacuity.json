@@ -1,0 +1,692 @@
+{
+ "tool": "research/lean4-companions/verify_all_lean.py",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+ "host": {
+  "machine": "arm64",
+  "system": "Darwin",
+  "release": "25.6.0"
+ },
+ "options": {
+  "tier": "standard",
+  "suites": [
+   "leaky_ef",
+   "cone_deflation",
+   "kv_memory",
+   "kv_bellows",
+   "flat_orth",
+   "nested_lattice",
+   "weyl_bise",
+   "ldlq_rotations",
+   "quant_geometry",
+   "xor_trellis",
+   "so3_3dgs",
+   "entropy_bf16",
+   "bm25_ntq",
+   "sparsity_bpe",
+   "exact_prelude",
+   "numeric_kernels",
+   "runtime_guardrails",
+   "serving_control",
+   "hetero_compiler",
+   "apple_hijack"
+  ],
+  "stages": [
+   "audit"
+  ],
+  "vacuity": true,
+  "vacuity_sample": 1,
+  "paranoid": false,
+  "jobs": 3
+ },
+ "started_unix": 1797273193,
+ "wall_sec": 119.9,
+ "swap_used_mib_before": 9295.94,
+ "swap_used_mib_after": 9295.94,
+ "summary": {
+  "suites": 20,
+  "passed": 20,
+  "failed": 0
+ },
+ "results": [
+  {
+   "id": "leaky_ef",
+   "path": "research/lean4-companions/lean4_leaky_ef",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py LeakyEFProofs.lean --run-lean --lake-dir . --vacuity-check --theorem rabs_nonneg",
+       "rc": 0,
+       "sec": 6.7,
+       "peak_rss_gib": 0.515,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "LeakyEFProofs.lean vs -",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 6.7
+  },
+  {
+   "id": "cone_deflation",
+   "path": "research/lean4-companions/lean4_cone_deflation",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ConeDeflationProofs.lean --run-lean --lake-dir . --spec ConeDeflationSpec.lean --vacuity-check --theorem bivector_orthogonal_splitting",
+       "rc": 0,
+       "sec": 2.7,
+       "peak_rss_gib": 0.489,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ConeDeflationProofs.lean vs ConeDeflationSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 2.7
+  },
+  {
+   "id": "kv_memory",
+   "path": "research/lean4-companions/lean4_kv_memory",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py KVMemoryProofs.lean --run-lean --lake-dir . --spec KVMemorySpec.lean --vacuity-check --theorem thm_4b_half_bit_variance_impossibility",
+       "rc": 0,
+       "sec": 22.2,
+       "peak_rss_gib": 2.761,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "KVMemoryProofs.lean vs KVMemorySpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 22.2
+  },
+  {
+   "id": "kv_bellows",
+   "path": "research/lean4-companions/lean4_kv_bellows",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py CarrierKVOpusProofs.lean --run-lean --lake-dir . --spec CarrierKVOpusSpec.lean --vacuity-check --theorem partial_rope_carrier_decomp",
+       "rc": 0,
+       "sec": 2.0,
+       "peak_rss_gib": 0.453,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "CarrierKVOpusProofs.lean vs CarrierKVOpusSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py BellowsKVProofs.lean --run-lean --lake-dir . --spec BellowsKVSpec.lean --vacuity-check --theorem bellows_capacity_ratio_exact",
+       "rc": 0,
+       "sec": 3.3,
+       "peak_rss_gib": 0.452,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "BellowsKVProofs.lean vs BellowsKVSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 2
+    }
+   },
+   "ok": true,
+   "sec": 5.3
+  },
+  {
+   "id": "flat_orth",
+   "path": "research/lean4-companions/lean4_flat_orth",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py FlatOrthO3Proofs.lean --run-lean --lake-dir . --spec FlatOrthO3Spec.lean --vacuity-check --theorem Q3_orthogonal",
+       "rc": 0,
+       "sec": 34.5,
+       "peak_rss_gib": 2.101,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "FlatOrthO3Proofs.lean vs FlatOrthO3Spec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py FlatOrthOddRProofs.lean --run-lean --lake-dir . --spec FlatOrthOddRSpec.lean --vacuity-check --theorem minimax_two_orthonormal_odd_sq",
+       "rc": 0,
+       "sec": 20.7,
+       "peak_rss_gib": 2.239,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "FlatOrthOddRProofs.lean vs FlatOrthOddRSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 2
+    }
+   },
+   "ok": true,
+   "sec": 55.2
+  },
+  {
+   "id": "nested_lattice",
+   "path": "research/lean4-companions/lean4_nested_lattice",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NestedLatticeProofs.lean --run-lean --lake-dir . --vacuity-check --theorem tuple4_0",
+       "rc": 0,
+       "sec": 23.2,
+       "peak_rss_gib": 1.634,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NestedLatticeProofs.lean vs -",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 23.3
+  },
+  {
+   "id": "weyl_bise",
+   "path": "research/lean4-companions/lean4_weyl_bise",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py WeylBISEProofs.lean --run-lean --lake-dir . --spec WeylBISESpec.lean --vacuity-check --theorem fdVar_paraboloid_identity",
+       "rc": 0,
+       "sec": 35.1,
+       "peak_rss_gib": 3.842,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "WeylBISEProofs.lean vs WeylBISESpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 35.1
+  },
+  {
+   "id": "ldlq_rotations",
+   "path": "research/lean4-companions/lean4_ldlq_rotations",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py LDLQRotProofs.lean --run-lean --lake-dir . --spec LDLQRotSpec.lean --vacuity-check --theorem thm_2a_two_block_swap_identity",
+       "rc": 0,
+       "sec": 18.4,
+       "peak_rss_gib": 3.259,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "LDLQRotProofs.lean vs LDLQRotSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 18.4
+  },
+  {
+   "id": "quant_geometry",
+   "path": "research/lean4-companions/lean4_quant_geometry",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py QuantGeometryCoreProofs.lean --run-lean --lake-dir . --spec QuantGeometryCoreSpec.lean --vacuity-check --theorem thm_u1_2_bw16_finite_box_and_truncation",
+       "rc": 0,
+       "sec": 30.9,
+       "peak_rss_gib": 1.433,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "QuantGeometryCoreProofs.lean vs QuantGeometryCoreSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py QuantGeometryMatrixProofs.lean --run-lean --lake-dir . --spec QuantGeometryMatrixSpec.lean --vacuity-check --theorem thm_u2_2_reverse_cholesky_block_schur",
+       "rc": 0,
+       "sec": 10.4,
+       "peak_rss_gib": 2.784,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "QuantGeometryMatrixProofs.lean vs QuantGeometryMatrixSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py QuantGeometryConvexProofs.lean --run-lean --lake-dir . --spec QuantGeometryConvexSpec.lean --vacuity-check --theorem thm_u1_2_uniform_half_bit_vs_two_tier_crossover",
+       "rc": 0,
+       "sec": 8.5,
+       "peak_rss_gib": 2.27,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "QuantGeometryConvexProofs.lean vs QuantGeometryConvexSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    }
+   },
+   "ok": true,
+   "sec": 49.8
+  },
+  {
+   "id": "xor_trellis",
+   "path": "research/lean4-companions/lean4_xor_trellis",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py XORTrellisProofs.lean --run-lean --lake-dir . --spec XORTrellisSpec.lean --vacuity-check --theorem causal_rate11_filter_bijection_F2N",
+       "rc": 0,
+       "sec": 2.3,
+       "peak_rss_gib": 0.518,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "XORTrellisProofs.lean vs XORTrellisSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 2.3
+  },
+  {
+   "id": "so3_3dgs",
+   "path": "research/lean4-companions/lean4_so3_3dgs",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py SO3DesignQuantProofs.lean --run-lean --lake-dir . --spec SO3DesignQuantSpec.lean --vacuity-check --theorem moment2_of_even_trans",
+       "rc": 0,
+       "sec": 24.2,
+       "peak_rss_gib": 1.773,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "SO3DesignQuantProofs.lean vs SO3DesignQuantSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 24.2
+  },
+  {
+   "id": "entropy_bf16",
+   "path": "research/lean4-companions/lean4_entropy_bf16",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ECE8Proofs.lean --run-lean --lake-dir . --spec ECE8Spec.lean --vacuity-check --theorem active_card_le_samples",
+       "rc": 0,
+       "sec": 6.0,
+       "peak_rss_gib": 0.538,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ECE8Proofs.lean vs ECE8Spec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py BF16RooflineProofs.lean --run-lean --lake-dir . --spec BF16RooflineSpec.lean --vacuity-check --theorem gaac_ratio_ge_1p30_iff",
+       "rc": 0,
+       "sec": 1.9,
+       "peak_rss_gib": 0.453,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "BF16RooflineProofs.lean vs BF16RooflineSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 2
+    }
+   },
+   "ok": true,
+   "sec": 7.9
+  },
+  {
+   "id": "bm25_ntq",
+   "path": "research/lean4-companions/lean4_bm25_ntq",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py BM25DominanceProofs.lean --run-lean --lake-dir . --spec BM25DominanceSpec.lean --vacuity-check --theorem perlist_pad_waste_exact",
+       "rc": 0,
+       "sec": 1.2,
+       "peak_rss_gib": 0.433,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "BM25DominanceProofs.lean vs BM25DominanceSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NTQConeLUTProofs.lean --run-lean --lake-dir . --spec NTQConeLUTSpec.lean --vacuity-check --theorem centered_cone_alpha_identity",
+       "rc": 0,
+       "sec": 1.2,
+       "peak_rss_gib": 0.445,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NTQConeLUTProofs.lean vs NTQConeLUTSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 2
+    }
+   },
+   "ok": true,
+   "sec": 2.3
+  },
+  {
+   "id": "sparsity_bpe",
+   "path": "research/lean4-companions/lean4_sparsity_bpe",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py SparsityBPEProofs.lean --run-lean --lake-dir . --spec SparsityBPESpec.lean --vacuity-check --theorem thm_6a_amdahl_requirement",
+       "rc": 0,
+       "sec": 16.2,
+       "peak_rss_gib": 2.438,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "SparsityBPEProofs.lean vs SparsityBPESpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 16.2
+  },
+  {
+   "id": "exact_prelude",
+   "path": "research/lean4-companions/lean4_exact_prelude",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "numeric_kernels",
+   "path": "research/lean4-companions/lean4_numeric_kernels",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NumericKernelsProofs.lean --run-lean --lake-dir . --spec NumericKernelsSpec.lean --vacuity-check --theorem thm_u8_1_ceil_f16_soundness_and_rtn_counterexample",
+       "rc": 0,
+       "sec": 12.6,
+       "peak_rss_gib": 0.866,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NumericKernelsProofs.lean vs NumericKernelsSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NumericKernelsExpProofs.lean --run-lean --lake-dir . --spec NumericKernelsExpSpec.lean --vacuity-check --theorem thm_u8_2_lse_expm1_upper_bound",
+       "rc": 0,
+       "sec": 5.1,
+       "peak_rss_gib": 2.259,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NumericKernelsExpProofs.lean vs NumericKernelsExpSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 2
+    }
+   },
+   "ok": true,
+   "sec": 17.7
+  },
+  {
+   "id": "runtime_guardrails",
+   "path": "research/lean4-companions/lean4_runtime_guardrails",
+   "tier": "fast",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py RuntimeGuardrailsProofs.lean --run-lean --lake-dir . --spec RuntimeGuardrailsSpec.lean --vacuity-check --theorem thm_u1_1_rate11_bijection_zero_gain_and_state_shrink",
+       "rc": 0,
+       "sec": 4.6,
+       "peak_rss_gib": 0.601,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "RuntimeGuardrailsProofs.lean vs RuntimeGuardrailsSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 1
+    }
+   },
+   "ok": true,
+   "sec": 4.6
+  },
+  {
+   "id": "serving_control",
+   "path": "research/lean4-companions/lean4_serving_control",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ServingControlCoreProofs.lean --run-lean --lake-dir . --spec ServingControlCoreSpec.lean --vacuity-check --theorem u5_1_supermartingale_expect_le",
+       "rc": 0,
+       "sec": 6.3,
+       "peak_rss_gib": 0.659,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ServingControlCoreProofs.lean vs ServingControlCoreSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ServingControlAnalyticProofs.lean --run-lean --lake-dir . --spec ServingControlAnalyticSpec.lean --vacuity-check --theorem u5_2_fst_split_crossover_iff",
+       "rc": 0,
+       "sec": 7.2,
+       "peak_rss_gib": 2.441,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ServingControlAnalyticProofs.lean vs ServingControlAnalyticSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 2
+    }
+   },
+   "ok": true,
+   "sec": 13.5
+  },
+  {
+   "id": "hetero_compiler",
+   "path": "research/lean4-companions/lean4_hetero_compiler",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py HeteroCascadeProofs.lean --run-lean --lake-dir . --spec HeteroCascadeSpec.lean --vacuity-check --theorem cascaded_hessian_mse_exact_identity_and_envelope",
+       "rc": 0,
+       "sec": 2.5,
+       "peak_rss_gib": 0.659,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "HeteroCascadeProofs.lean vs HeteroCascadeSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py HeteroMoESLCProofs.lean --run-lean --lake-dir . --spec HeteroMoESLCSpec.lean --vacuity-check --theorem fs_b06y_dense_collinearity_corollary",
+       "rc": 0,
+       "sec": 5.8,
+       "peak_rss_gib": 2.876,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "HeteroMoESLCProofs.lean vs HeteroMoESLCSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py HeteroSafetyProofs.lean --run-lean --lake-dir . --spec HeteroSafetySpec.lean --vacuity-check --theorem slq_ear_tv_pinsker_fisher_rao_rtaq_chain",
+       "rc": 0,
+       "sec": 8.0,
+       "peak_rss_gib": 2.976,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "HeteroSafetyProofs.lean vs HeteroSafetySpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    }
+   },
+   "ok": true,
+   "sec": 16.2
+  },
+  {
+   "id": "apple_hijack",
+   "path": "research/lean4-companions/lean4_apple_hijack",
+   "tier": "standard",
+   "stages": {
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py AppleHijackProofs.lean --run-lean --lake-dir . --spec AppleHijackSpec.lean --vacuity-check --theorem thm_A1_box_center_radius_identity",
+       "rc": 0,
+       "sec": 7.0,
+       "peak_rss_gib": 2.467,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "AppleHijackProofs.lean vs AppleHijackSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py AppleHijackExtProofs.lean --run-lean --lake-dir . --spec AppleHijackExtSpec.lean --vacuity-check --theorem thm_E1_rt_inflated_straddle_sound_and_exact",
+       "rc": 0,
+       "sec": 7.8,
+       "peak_rss_gib": 2.687,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "AppleHijackExtProofs.lean vs AppleHijackExtSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py AppleHijackGroupIProofs.lean --run-lean --lake-dir . --spec AppleHijackGroupISpec.lean --vacuity-check --theorem thm_I1_bm25_fp32_filter_zero_fn_soundness",
+       "rc": 0,
+       "sec": 6.5,
+       "peak_rss_gib": 2.867,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "AppleHijackGroupIProofs.lean vs AppleHijackGroupISpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    }
+   },
+   "ok": true,
+   "sec": 21.3
+  }
+ ]
+}

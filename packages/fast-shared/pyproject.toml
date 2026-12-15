@@ -32,6 +32,10 @@ llm = [
 vision = [
     "pillow>=10.0.0",
 ]
+# Cold-cache build headers for Metal 4 placement-sparse KV (`sparse_kv.py`), matching MLX 0.32.x ABI v22.
+sparse = [
+    "nanobind>=3.1.0,<3.2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 
 [project.scripts]
 full-silicon = "fast_shared.gateway:main"

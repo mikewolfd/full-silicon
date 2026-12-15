@@ -264,15 +264,19 @@ class WhitespaceGuard:
         for tid in token_ids:
             self.accept(int(tid))
 
-    def rollback(self, count: int) -> None:
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        return n <= 0 or n <= len(self._history)
+
+    def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
-            return
-        if n <= len(self._history):
-            self.in_string, self.escaped, self.run = self._history[-n]
-            del self._history[-n:]
-        else:
-            self.reset()
+            return True
+        if n > len(self._history):
+            return False
+        self.in_string, self.escaped, self.run = self._history[-n]
+        del self._history[-n:]
+        return True
 
     def would_exceed(self, token_id: int) -> bool:
         if self.in_string:
@@ -334,6 +338,9 @@ class WhitespaceGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return True
+        vsz = self._guard.profile.vocab_size
+        if any(t < 0 or t >= vsz for t in toks):
+            return False
         if self._guard.would_exceed_sequence(toks):
             return False
         raw = self._inner.validate_tokens(toks)
@@ -345,9 +352,10 @@ class WhitespaceGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return 0
+        vsz = self._guard.profile.vocab_size
         if len(toks) == 1:
             t0 = toks[0]
-            if self._guard.would_exceed(t0):
+            if t0 < 0 or t0 >= vsz or self._guard.would_exceed(t0):
                 return 0
             n = int(self._inner.try_consume_tokens(toks))
             if n == 1:
@@ -359,13 +367,14 @@ class WhitespaceGuardedMatcher:
         in_str, esc, run = guard.in_string, guard.escaped, guard.run
         lim = guard.limit
         lead = guard.profile.leading_ws
-        vsz = guard.profile.vocab_size
         tok_bytes = guard.profile.token_bytes
         adv = guard._advance_bytes
         states: list[tuple[bool, bool, int]] = [(in_str, esc, run)]
         allowed_len = 0
         for tid in toks:
-            if not in_str and 0 <= tid < vsz and int(lead[tid]) > max(0, lim - run):
+            if tid < 0 or tid >= vsz:
+                break
+            if not in_str and int(lead[tid]) > max(0, lim - run):
                 break
             in_str, esc, run = adv(tok_bytes(tid), in_str, esc, run)
             states.append((in_str, esc, run))
@@ -383,26 +392,55 @@ class WhitespaceGuardedMatcher:
         return n
 
     def consume_token(self, tok_id: int) -> bool:
-        ok = bool(self._inner.consume_token(int(tok_id)))
+        tid = int(tok_id)
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            [tid],
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
-            self._guard.accept(int(tok_id))
+            self._guard.accept(tid)
         return ok
 
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
         toks = [int(t) for t in tokens]
-        ok = bool(self._inner.consume_tokens(toks))
+        if not toks:
+            return True
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            toks,
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
             self._guard.accept_many(toks)
         return ok
+
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        guard_can = getattr(self._guard, "can_rollback", None)
+        if callable(guard_can):
+            if not guard_can(n):
+                return False
+        elif n > len(self._guard._history):
+            return False
+        inner_can = getattr(self._inner, "can_rollback", None)
+        if callable(inner_can) and not inner_can(n):
+            return False
+        return True
 
     def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
             return True
+        if not self.can_rollback(n):
+            return False
         if self._inner.rollback(n) is False:
             return False
-        self._guard.rollback(n)
-        return True
+        return self._guard.rollback(n) is not False
 
     def compute_ff_tokens(self) -> list[int]:
         return list(self._inner.compute_ff_tokens())
@@ -798,7 +836,9 @@ def gather_topk_stats_mlx(
 
         use_hist11 = should_use_hist11_topk_metal(n_rows, v_dim, k_eff)
     if use_hist11:
-        top_idx_mx = hist11_fp16bin_topk_f32_metal(sl_f32, k=k_eff)
+        # Enforce deterministic highest-index tie-breaking (`stable_ties=True`, `fs-yzsa` / Dead-End #269)
+        # so quantized/clamped logit plateaus never depend on relaxed atomic claim order.
+        top_idx_mx = hist11_fp16bin_topk_f32_metal(sl_f32, k=k_eff, stable_ties=True)
     else:
         top_idx_mx = mx.argpartition(sl_f32, kth=-k_eff, axis=-1)[:, -k_eff:]
     top_vals_mx = mx.take_along_axis(sl_f32, top_idx_mx, axis=-1)
@@ -944,7 +984,9 @@ class GrammarHelper:
         if self._ws_profile is not None and self.max_whitespace_run > 0:
             m = WhitespaceGuardedMatcher(m, WhitespaceGuard(self.max_whitespace_run, self._ws_profile))
         if consume_upfront and self.upfront_ff:
-            m.consume_tokens(self.upfront_ff)
+            consume_tokens_non_poisoning(
+                m, self.upfront_ff, allow_guard_fail_open=True, vocab_size=int(self.ltok.vocab_size)
+            )
         return m
 
     def active_valid_mask(self, matcher: Any) -> np.ndarray:
@@ -1177,18 +1219,21 @@ class GrammarHelper:
     def validate_token_sequence(self, full_ids: Sequence[int]) -> bool:
         """Verify that `full_ids` is strictly accepted from initial state and stops in an accepting state."""
         m = self._llguidance.LLMatcher(self.ltok, self.gram)
+        vsz = int(self.ltok.vocab_size)
         idx = 0
         n = len(full_ids)
         while idx < n:
             ff = m.compute_ff_tokens()
             if ff and list(full_ids[idx : idx + len(ff)]) == ff:
-                m.consume_tokens(ff)
+                if not consume_tokens_non_poisoning(m, ff, allow_guard_fail_open=True, vocab_size=vsz):
+                    return False
                 idx += len(ff)
                 continue
             tid = int(full_ids[idx])
-            if not m.validate_tokens([tid]):
+            if tid < 0 or tid >= vsz or not m.validate_tokens([tid]):
                 return False
-            m.consume_token(tid)
+            if not consume_tokens_non_poisoning(m, [tid], allow_guard_fail_open=True, vocab_size=vsz):
+                return False
             idx += 1
         return bool(m.is_stopped() and m.is_accepting())
 
@@ -1452,14 +1497,16 @@ class MatcherRoundTx:
         "_zc_consumed",
         "_staged_tokens",
         "_guard_snaps",
+        "_vocab_limit",
     )
 
-    def __init__(self, matcher: Any | None) -> None:
+    def __init__(self, matcher: Any | None, *, vocab_size: int | None = None) -> None:
         self._orig = matcher
         self._zc_consumed = 0
         self._staged_tokens: list[int] = []
         self._guard_snaps: list[tuple[Any, tuple[Any, Any, Any], list[Any]]] = []
         self._has_zc = False
+        self._vocab_limit: int | None = _resolve_vocab_limit(matcher, vocab_size)
         if matcher is None:
             self.work = None
             self._using_live = False
@@ -1500,8 +1547,13 @@ class MatcherRoundTx:
         self._using_live = False
         clone = self._orig.deep_copy()
         if self._staged_tokens:
-            ok = clone.consume_tokens(self._staged_tokens)
-            if ok is False:
+            ok = consume_tokens_non_poisoning(
+                clone,
+                self._staged_tokens,
+                allow_guard_fail_open=True,
+                vocab_size=self._vocab_limit,
+            )
+            if not ok:
                 raise RuntimeError("Cloned grammar matcher failed to replay staged tokens")
         self.work = clone
 
@@ -1524,19 +1576,39 @@ class MatcherRoundTx:
         return cur
 
     @classmethod
-    def _base_matcher_accepts_token(cls, work: Any, tok_id: int) -> bool:
+    def _base_matcher_accepts_token(
+        cls,
+        work: Any,
+        tok_id: int,
+        *,
+        vocab_size: int | None = None,
+    ) -> bool:
         """Non-destructively verify whether the unguarded base matcher accepts `tok_id`."""
+        tid = int(tok_id)
+        if tid < 0:
+            return False
+        eff_vlim = _resolve_vocab_limit(work, vocab_size)
+        if eff_vlim is not None and tid >= eff_vlim:
+            return False
         base = cls._unwrap_base_matcher(work)
         if base is None or base is work:
             return False
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(base)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                if tid >= n_bits:
+                    return False
+                if tid >= max(0, n_bits - 32) and not _bitmask_token_allowed(bm, tid):
+                    return False
         val_fn = getattr(base, "validate_tokens", None)
         if callable(val_fn):
-            raw = val_fn([int(tok_id)])
+            raw = val_fn([tid])
             return raw if isinstance(raw, bool) else (int(raw) == 1)
         try_fn = getattr(base, "try_consume_tokens", None)
         rb_fn = getattr(base, "rollback", None)
         if callable(try_fn) and callable(rb_fn):
-            n_probe = int(try_fn([int(tok_id)]))
+            n_probe = int(try_fn([tid]))
             if n_probe == 1:
                 rollback_matcher_exact(base, 1)
                 return True
@@ -1545,10 +1617,43 @@ class MatcherRoundTx:
 
     def _consume_live_zc_span(self, toks: list[int]) -> None:
         """Consume `toks` via non-poisoning `try_consume_tokens`, permitting guard-only fail-open / forced FF commits."""
+        eff_vlim = _resolve_vocab_limit(self.work, self._vocab_limit)
+        for tid in toks:
+            if tid < 0 or (eff_vlim is not None and tid >= eff_vlim):
+                raise RuntimeError(
+                    f"Grammar matcher rejected out-of-range token {tid} (vocab_limit={eff_vlim})"
+                )
+        tail_check_below: int | None = None
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(self.work)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                for tid in toks:
+                    if tid >= n_bits:
+                        raise RuntimeError(
+                            f"Grammar matcher rejected out-of-range token {tid} (bitmask_bits={n_bits})"
+                        )
+                safe_below = max(0, n_bits - 32)
+                if any(tid >= safe_below for tid in toks):
+                    tail_check_below = safe_below
         pos = 0
         total = len(toks)
         while pos < total:
-            rem = toks[pos:]
+            if tail_check_below is not None:
+                if toks[pos] >= tail_check_below:
+                    cur_bm = _raw_bitmask_bytes(self.work)
+                    if cur_bm is not None and not _bitmask_token_allowed(cur_bm, toks[pos]):
+                        raise RuntimeError(
+                            f"Grammar matcher failed to consume token {toks[pos]} (consumed {pos}/{total})"
+                        )
+                    rem = [toks[pos]]
+                else:
+                    end = pos + 1
+                    while end < total and toks[end] < tail_check_below:
+                        end += 1
+                    rem = toks[pos:end]
+            else:
+                rem = toks[pos:]
             n_ok = int(self.work.try_consume_tokens(rem))
             if n_ok > 0:
                 self._zc_consumed += n_ok
@@ -1556,8 +1661,10 @@ class MatcherRoundTx:
                 pos += n_ok
                 if pos >= total:
                     return
+                if n_ok == len(rem):
+                    continue
             rem_tok = toks[pos]
-            if self._base_matcher_accepts_token(self.work, rem_tok):
+            if self._base_matcher_accepts_token(self.work, rem_tok, vocab_size=eff_vlim):
                 ok = self.work.consume_token(rem_tok)
                 if ok is False:
                     raise RuntimeError(
@@ -1579,8 +1686,13 @@ class MatcherRoundTx:
         if self._using_live and self._has_zc:
             self._consume_live_zc_span([tid])
         else:
-            ok = self.work.consume_token(tid)
-            if ok is False:
+            ok = consume_tokens_non_poisoning(
+                self.work,
+                [tid],
+                allow_guard_fail_open=True,
+                vocab_size=self._vocab_limit,
+            )
+            if not ok:
                 raise RuntimeError(f"Grammar matcher failed to consume token {tid}")
             self._staged_tokens.append(tid)
 
@@ -1592,8 +1704,13 @@ class MatcherRoundTx:
         if self._using_live and self._has_zc:
             self._consume_live_zc_span(toks)
         else:
-            ok = self.work.consume_tokens(toks)
-            if ok is False:
+            ok = consume_tokens_non_poisoning(
+                self.work,
+                toks,
+                allow_guard_fail_open=True,
+                vocab_size=self._vocab_limit,
+            )
+            if not ok:
                 raise RuntimeError(f"Grammar matcher failed to consume token span of length {len(toks)}")
             self._staged_tokens.extend(toks)
 
@@ -1979,47 +2096,101 @@ class SyncMatcher:
 
     def try_consume_tokens(self, tokens: Sequence[int]) -> int:
         toks = [int(t) for t in tokens]
-        n = int(self.kind_m.try_consume_tokens(toks))
+        if not toks:
+            return 0
+        eff_vlim = _resolve_vocab_limit(self.kind_m)
+        allowed_len = 0
+        for tid in toks:
+            if tid < 0 or (eff_vlim is not None and tid >= eff_vlim):
+                break
+            allowed_len += 1
+        if allowed_len == 0:
+            return 0
+        sub = toks[:allowed_len]
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(self.kind_m)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                safe_below = max(0, n_bits - 32)
+                trim = 0
+                for tid in sub:
+                    if tid >= n_bits:
+                        break
+                    trim += 1
+                sub = sub[:trim]
+                if not sub:
+                    return 0
+                if any(tid >= safe_below for tid in sub):
+                    consumed = 0
+                    for tid in sub:
+                        if tid >= safe_below:
+                            cur_bm = _raw_bitmask_bytes(self.kind_m)
+                            if cur_bm is not None and not _bitmask_token_allowed(cur_bm, tid):
+                                break
+                        if int(self.kind_m.try_consume_tokens([tid])) != 1:
+                            break
+                        consumed += 1
+                    if consumed > 0:
+                        self._record_consumed(sub[:consumed])
+                    return consumed
+        n = int(self.kind_m.try_consume_tokens(sub))
         if n <= 0:
             return 0
-        self._record_consumed(toks[:n])
+        self._record_consumed(sub[:n])
         return n
 
     def consume_token(self, tok_id: int) -> bool:
         tid = int(tok_id)
-        ok = bool(self.kind_m.consume_token(tid))
+        ok = consume_tokens_non_poisoning(self.kind_m, [tid], allow_guard_fail_open=True)
         if ok:
             self._record_consumed([tid])
         return ok
 
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
         toks = [int(t) for t in tokens]
-        ok = bool(self.kind_m.consume_tokens(toks))
+        if not toks:
+            return True
+        ok = consume_tokens_non_poisoning(self.kind_m, toks, allow_guard_fail_open=True)
         if ok:
             self._record_consumed(toks)
         return ok
+
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        if n > len(self._sync_history):
+            return False
+        kind_can = getattr(self.kind_m, "can_rollback", None)
+        if callable(kind_can) and not kind_can(n):
+            return False
+        popped = self._sync_history[-n:]
+        std_rb = sum(1 for _, did_std in popped if did_std)
+        if std_rb > 0 and self.std_m is not None:
+            std_can = getattr(self.std_m, "can_rollback", None)
+            if callable(std_can) and not std_can(std_rb):
+                return False
+        return True
 
     def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
             return True
+        if not self.can_rollback(n):
+            return False
+        popped = self._sync_history[-n:]
+        std_rb = sum(1 for _, did_std in popped if did_std)
         if self.kind_m.rollback(n) is False:
             return False
-        if n <= len(self._sync_history):
-            popped = self._sync_history[-n:]
-            std_rb = sum(1 for _, did_std in popped if did_std)
-            if std_rb > 0 and self.std_m is not None:
-                if self.std_m.rollback(std_rb) is False:
-                    return False
-            del self._sync_history[-n:]
-            self._synced = popped[0][0]
-        else:
-            all_std_rb = sum(1 for _, did_std in self._sync_history if did_std)
-            if all_std_rb > 0 and self.std_m is not None:
-                if self.std_m.rollback(all_std_rb) is False:
-                    return False
-            self._sync_history.clear()
-            self._synced = self.std_m is not None
+        if std_rb > 0 and self.std_m is not None:
+            if self.std_m.rollback(std_rb) is False:
+                # `kind_m` already rolled back `n` tokens; truncate history and mark desynced
+                # so `std_m` is never treated as aligned with `kind_m`.
+                del self._sync_history[-n:]
+                self._synced = False
+                return False
+        del self._sync_history[-n:]
+        self._synced = popped[0][0]
         return True
 
     def compute_ff_tokens(self) -> list[int]:
@@ -2038,6 +2209,17 @@ class SyncMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return True
+        eff_vlim = _resolve_vocab_limit(self.kind_m)
+        if any(t < 0 or (eff_vlim is not None and t >= eff_vlim) for t in toks):
+            return False
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(self.kind_m)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                if any(t >= n_bits for t in toks):
+                    return False
+                if len(toks) == 1 and toks[0] >= max(0, n_bits - 32) and not _bitmask_token_allowed(bm, toks[0]):
+                    return False
         raw = self.kind_m.validate_tokens(toks)
         if isinstance(raw, bool):
             return raw
@@ -2414,7 +2596,9 @@ class PerDocGrammarHelper:
                     m = WhitespaceGuardedMatcher(m, WhitespaceGuard(self._max_whitespace_run, self._ws_profile))
                 if key in self._use_standard_upfront:
                     if consume_upfront and self.upfront_ff:
-                        m.consume_tokens(self.upfront_ff)
+                        consume_tokens_non_poisoning(
+                            m, self.upfront_ff, allow_guard_fail_open=True, vocab_size=int(self.ltok.vocab_size)
+                        )
                     std_m = (
                         self._gh_std.new_matcher()
                         if consume_upfront
@@ -2422,7 +2606,9 @@ class PerDocGrammarHelper:
                     )
                     return SyncMatcher(m, std_m)
                 if consume_upfront and up_ff:
-                    m.consume_tokens(up_ff)
+                    consume_tokens_non_poisoning(
+                        m, up_ff, allow_guard_fail_open=True, vocab_size=int(self.ltok.vocab_size)
+                    )
                 return m
             return (
                 self._gh_std.new_matcher()
@@ -2439,7 +2625,12 @@ class PerDocGrammarHelper:
             std_m = self.std_helper.new_matcher(consume_upfront=False)
             sm = SyncMatcher(kind_m, std_m)
             if consume_upfront and self.std_helper.upfront_ff:
-                sm.consume_tokens(self.std_helper.upfront_ff)
+                consume_tokens_non_poisoning(
+                    sm,
+                    self.std_helper.upfront_ff,
+                    allow_guard_fail_open=True,
+                    vocab_size=int(self.std_helper.ltok.vocab_size),
+                )
             return sm
         return h.new_matcher(consume_upfront=consume_upfront)
 
@@ -2567,6 +2758,236 @@ def rollback_matcher_exact(matcher: Any, count: int) -> None:
     res = matcher.rollback(n)
     if res is False:
         raise RuntimeError(f"Grammar matcher rollback({n}) returned False.")
+
+
+def _has_guard_wrapper(matcher: Any) -> bool:
+    for node in _iter_wrapped_matchers(matcher):
+        if (
+            getattr(node, "_guard", None) is not None
+            or getattr(node, "whitespace_guard", None) is not None
+            or getattr(node, "canon_guard", None) is not None
+        ):
+            return True
+    return False
+
+
+def _guarded_vocab_limit(matcher: Any) -> int | None:
+    lim: int | None = None
+    for node in _iter_wrapped_matchers(matcher):
+        for v_attr in ("_vocab_size", "vocab_size"):
+            vsz = getattr(node, v_attr, None)
+            if isinstance(vsz, int) and not isinstance(vsz, bool) and vsz > 0:
+                lim = vsz if lim is None else min(lim, vsz)
+        for g_attr in ("_guard", "whitespace_guard", "canon_guard"):
+            guard = getattr(node, g_attr, None)
+            prof = getattr(guard, "profile", None) if guard is not None else None
+            vsz = getattr(prof, "vocab_size", None) if prof is not None else None
+            if isinstance(vsz, int) and not isinstance(vsz, bool) and vsz > 0:
+                lim = vsz if lim is None else min(lim, vsz)
+    return lim
+
+
+def _resolve_vocab_limit(matcher: Any, vocab_size: int | None = None) -> int | None:
+    lim = _guarded_vocab_limit(matcher)
+    if vocab_size is not None and not isinstance(vocab_size, bool):
+        v = int(vocab_size)
+        if v > 0:
+            lim = v if lim is None else min(lim, v)
+    return lim
+
+
+def _raw_bitmask_bytes(matcher: Any) -> bytes | None:
+    """Return raw `LLMatcher.compute_bitmask()` bytes for bare matchers lacking an explicit vocab limit."""
+    base = MatcherRoundTx._unwrap_base_matcher(matcher)
+    if base is None:
+        return None
+    fn = getattr(base, "compute_bitmask", None)
+    if not callable(fn):
+        return None
+    bm = fn()
+    if isinstance(bm, (bytes, bytearray, memoryview)):
+        return bytes(bm)
+    return None
+
+
+def _bitmask_token_allowed(bm: bytes, tid: int) -> bool:
+    if tid < 0 or tid >= (len(bm) * 8):
+        return False
+    return bool((bm[tid >> 3] >> (tid & 7)) & 1)
+
+
+def validate_token_non_poisoning(
+    matcher: Any,
+    tok_id: int,
+    *,
+    vocab_size: int | None = None,
+) -> bool:
+    """Non-destructively validate a single token without throwing `OverflowError` or poisoning `LLMatcher`."""
+    tid = int(tok_id)
+    if tid < 0:
+        return False
+    eff_vlim = _resolve_vocab_limit(matcher, vocab_size)
+    if eff_vlim is not None:
+        if tid >= eff_vlim:
+            return False
+    else:
+        bm = _raw_bitmask_bytes(matcher)
+        if bm is not None:
+            n_bits = len(bm) * 8
+            if tid >= n_bits:
+                return False
+            if tid >= max(0, n_bits - 32) and not _bitmask_token_allowed(bm, tid):
+                return False
+    val_fn = getattr(matcher, "validate_tokens", None)
+    if callable(val_fn):
+        raw = val_fn([tid])
+        return raw if isinstance(raw, bool) else (int(raw) == 1)
+    if supports_zero_clone_rollback(matcher, 1):
+        with preserve_whitespace_guards(matcher):
+            n = int(matcher.try_consume_tokens([tid]))
+            if n == 1:
+                rollback_matcher_exact(matcher, 1)
+                return True
+        return False
+    return False
+
+
+def consume_tokens_non_poisoning(
+    matcher: Any,
+    tokens: Sequence[int],
+    *,
+    allow_guard_fail_open: bool = True,
+    vocab_size: int | None = None,
+) -> bool:
+    """Atomically consume all `tokens` via non-poisoning `try_consume_tokens`, rolling back partial hits.
+
+    Never invokes raw `LLMatcher.consume_token(s)` on grammar-invalid tokens or forwards out-of-range
+    (`t < 0` or `t >= eff_vlim`) tokens into `llguidance` (which permanently sets `is_error() == True`
+    / `stop_reason() == "InternalError"`, even after `rollback()`). When `allow_guard_fail_open=True`
+    and `matcher` wraps a guard (`WhitespaceGuardedMatcher` / `CanonBPEGuardedMatcher`), permits
+    committing tokens that the unguarded base matcher explicitly validates (e.g., forced Lark FF runs
+    or deadlock-avoidance fail-open picks) while failing closed without poisoning on invalid tokens.
+    """
+    toks = [int(t) for t in tokens]
+    total = len(toks)
+    if total == 0:
+        return True
+    eff_vlim = _resolve_vocab_limit(matcher, vocab_size)
+    if any(t < 0 or (eff_vlim is not None and t >= eff_vlim) for t in toks):
+        return False
+    if eff_vlim is None:
+        bm = _raw_bitmask_bytes(matcher)
+        if bm is not None:
+            n_bits = len(bm) * 8
+            if any(t >= n_bits for t in toks):
+                return False
+            safe_below = max(0, n_bits - 32)
+            if any(t >= safe_below for t in toks):
+                if total == 1:
+                    if not _bitmask_token_allowed(bm, toks[0]):
+                        return False
+                else:
+                    # Step around final-word padding indices `[vocab_size, n_bits)` so an OOV
+                    # token can never reach raw `LLMatcher.try_consume_tokens`.
+                    consumed = 0
+                    try:
+                        for tid in toks:
+                            if tid >= safe_below:
+                                cur_bm = _raw_bitmask_bytes(matcher)
+                                if cur_bm is not None and not _bitmask_token_allowed(cur_bm, tid):
+                                    break
+                            if not consume_tokens_non_poisoning(
+                                matcher,
+                                [tid],
+                                allow_guard_fail_open=allow_guard_fail_open,
+                                vocab_size=None,
+                            ):
+                                break
+                            consumed += 1
+                    except BaseException:
+                        if consumed > 0:
+                            rollback_matcher_exact(matcher, consumed)
+                        raise
+                    if consumed == total:
+                        return True
+                    if consumed > 0:
+                        rollback_matcher_exact(matcher, consumed)
+                    return False
+
+    try_fn = getattr(matcher, "try_consume_tokens", None)
+    if not callable(try_fn):
+        if total == 1:
+            return bool(matcher.consume_token(toks[0]))
+        return bool(matcher.consume_tokens(toks))
+
+    has_direct_try = any("try_consume_tokens" in cls.__dict__ for cls in type(matcher).__mro__)
+    has_direct_consume = any(
+        ("consume_token" in cls.__dict__ or "consume_tokens" in cls.__dict__)
+        for cls in type(matcher).__mro__
+    )
+    if has_direct_consume and not has_direct_try:
+        # Proxy overrides `consume_token(s)` without defining `try_consume_tokens` (delegated via
+        # `__getattr__`): pre-validate each token without poisoning `LLMatcher` while honoring
+        # `allow_guard_fail_open` and still invoking the proxy's `consume_token(s)` hook on valid tokens.
+        has_guard = _has_guard_wrapper(matcher)
+        pos = 0
+        try:
+            for tok in toks:
+                if has_guard and not allow_guard_fail_open:
+                    val_fn = getattr(matcher, "validate_tokens", None)
+                    if callable(val_fn):
+                        raw_ok = val_fn([tok])
+                        if not (raw_ok if isinstance(raw_ok, bool) else int(raw_ok) == 1):
+                            break
+                    else:
+                        if int(try_fn([tok])) != 1:
+                            break
+                        rollback_matcher_exact(matcher, 1)
+                elif not MatcherRoundTx._base_matcher_accepts_token(matcher, tok, vocab_size=eff_vlim):
+                    break
+                if not bool(matcher.consume_token(tok)):
+                    break
+                pos += 1
+        except BaseException:
+            if pos > 0:
+                rollback_matcher_exact(matcher, pos)
+            raise
+        if pos == total:
+            return True
+        if pos > 0:
+            rollback_matcher_exact(matcher, pos)
+        return False
+
+    n_ok = int(try_fn(toks))
+    if n_ok == total:
+        return True
+
+    pos = max(0, min(n_ok, total))
+    try:
+        if allow_guard_fail_open and _has_guard_wrapper(matcher):
+            while pos < total:
+                if pos > n_ok:
+                    step_ok = int(try_fn(toks[pos:]))
+                    if step_ok > 0:
+                        pos += min(step_ok, total - pos)
+                        if pos >= total:
+                            return True
+                rem_tok = toks[pos]
+                if not MatcherRoundTx._base_matcher_accepts_token(matcher, rem_tok, vocab_size=eff_vlim):
+                    break
+                if not bool(matcher.consume_token(rem_tok)):
+                    break
+                pos += 1
+            if pos >= total:
+                return True
+    except BaseException:
+        if pos > 0:
+            rollback_matcher_exact(matcher, pos)
+        raise
+
+    if pos > 0:
+        rollback_matcher_exact(matcher, pos)
+    return False
 
 
 def _has_active_dynamic_guard(matcher: Any) -> bool:
@@ -2902,8 +3323,13 @@ class CanonBPEStaticGuard:
     def accept_many(self, token_ids: Sequence[int]) -> None:
         _ = token_ids
 
-    def rollback(self, count: int) -> None:
+    def can_rollback(self, count: int) -> bool:
         _ = count
+        return True
+
+    def rollback(self, count: int) -> bool:
+        _ = count
+        return True
 
     def is_static_blocked(self, token_id: int) -> bool:
         tid = int(token_id)
@@ -2941,6 +3367,7 @@ class CanonBPEGuard:
         "eos_token_id",
         "_buf_limit",
         "_tokens",
+        "_evicted",
         "_cached_anchor_len",
         "_cached_anchor_bytes",
         "_cached_anchor_re",
@@ -2968,6 +3395,7 @@ class CanonBPEGuard:
         # Retain `HISTORY_LIMIT + max_window_tokens` so `rollback(256)` still leaves >= `max_window_tokens`.
         self._buf_limit = self._HISTORY_LIMIT + self.max_window_tokens
         self._tokens: list[int] = []
+        self._evicted: bool = False
         self._cached_anchor_len: int = -1
         self._cached_anchor_bytes: bytes = b""
         self._cached_anchor_re: list[int] = []
@@ -2987,6 +3415,7 @@ class CanonBPEGuard:
 
     def reset(self) -> None:
         self._tokens.clear()
+        self._evicted = False
         self._invalidate_cache()
 
     def deep_copy(self) -> CanonBPEGuard:
@@ -2997,12 +3426,14 @@ class CanonBPEGuard:
             eos_token_id=self.eos_token_id,
         )
         cloned._tokens = list(self._tokens)
+        cloned._evicted = self._evicted
         return cloned
 
     def accept(self, token_id: int) -> None:
         self._tokens.append(int(token_id))
         if len(self._tokens) > self._buf_limit:
             del self._tokens[: len(self._tokens) - self._buf_limit]
+            self._evicted = True
         self._invalidate_cache()
 
     def accept_many(self, token_ids: Sequence[int]) -> None:
@@ -3011,17 +3442,28 @@ class CanonBPEGuard:
         self._tokens.extend(int(t) for t in token_ids)
         if len(self._tokens) > self._buf_limit:
             del self._tokens[: len(self._tokens) - self._buf_limit]
+            self._evicted = True
         self._invalidate_cache()
 
-    def rollback(self, count: int) -> None:
+    def can_rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
-            return
-        if n <= len(self._tokens):
-            del self._tokens[-n:]
-        else:
-            self._tokens.clear()
+            return True
+        if n > len(self._tokens):
+            return False
+        if self._evicted and (len(self._tokens) - n) < self.max_window_tokens:
+            return False
+        return True
+
+    def rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        if not self.can_rollback(n):
+            return False
+        del self._tokens[-n:]
         self._invalidate_cache()
+        return True
 
     def is_static_blocked(self, token_id: int) -> bool:
         tid = int(token_id)
@@ -3203,6 +3645,9 @@ class CanonBPEGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return True
+        vsz = self._guard.profile.vocab_size
+        if any(t < 0 or t >= vsz for t in toks):
+            return False
         if self._enforce_dynamic:
             if not self._guard.is_canonical_sequence(toks):
                 return False
@@ -3218,8 +3663,11 @@ class CanonBPEGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return 0
+        vsz = self._guard.profile.vocab_size
         if len(toks) == 1:
             t0 = toks[0]
+            if t0 < 0 or t0 >= vsz:
+                return 0
             if self._enforce_dynamic:
                 if not self._guard.is_canonical_next(t0):
                     return 0
@@ -3235,7 +3683,7 @@ class CanonBPEGuardedMatcher:
             if len(self._guard._tokens) + len(toks) <= self._guard._buf_limit:
                 try:
                     for tid in toks:
-                        if not self._guard.is_canonical_next(tid):
+                        if tid < 0 or tid >= vsz or not self._guard.is_canonical_next(tid):
                             break
                         self._guard.accept(tid)
                         allowed_len += 1
@@ -3251,13 +3699,13 @@ class CanonBPEGuardedMatcher:
                 )
                 probe._tokens = list(self._guard._tokens[-self._guard.max_window_tokens :])
                 for tid in toks:
-                    if not probe.is_canonical_next(tid):
+                    if tid < 0 or tid >= vsz or not probe.is_canonical_next(tid):
                         break
                     probe.accept(tid)
                     allowed_len += 1
         else:
             for tid in toks:
-                if self._guard.is_static_blocked(tid):
+                if tid < 0 or tid >= vsz or self._guard.is_static_blocked(tid):
                     break
                 allowed_len += 1
         if allowed_len == 0:
@@ -3268,29 +3716,57 @@ class CanonBPEGuardedMatcher:
         return n
 
     def consume_token(self, tok_id: int) -> bool:
-        """Delegate unconditionally like `WhitespaceGuardedMatcher.consume_token` so fail-open picks commit."""
+        """Delegate through non-poisoning commit so fail-open picks commit without poisoning."""
         tid = int(tok_id)
-        ok = bool(self._inner.consume_token(tid))
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            [tid],
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
             self._guard.accept(tid)
         return ok
 
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
-        """Delegate unconditionally like `WhitespaceGuardedMatcher.consume_tokens` so forced FF commits."""
+        """Delegate through non-poisoning commit so forced FF commits atomically without poisoning."""
         toks = [int(t) for t in tokens]
-        ok = bool(self._inner.consume_tokens(toks))
+        if not toks:
+            return True
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            toks,
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
             self._guard.accept_many(toks)
         return ok
+
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        guard_can = getattr(self._guard, "can_rollback", None)
+        if callable(guard_can):
+            if not guard_can(n):
+                return False
+        elif hasattr(self._guard, "_tokens") and n > len(self._guard._tokens):
+            return False
+        inner_can = getattr(self._inner, "can_rollback", None)
+        if callable(inner_can) and not inner_can(n):
+            return False
+        return True
 
     def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
             return True
+        if not self.can_rollback(n):
+            return False
         if self._inner.rollback(n) is False:
             return False
-        self._guard.rollback(n)
-        return True
+        return self._guard.rollback(n) is not False
 
     def compute_ff_tokens(self) -> list[int]:
         return list(self._inner.compute_ff_tokens())
@@ -3383,7 +3859,16 @@ class ZeroCloneGaaDSpeculativeVerifier:
         if int(max_rollback_depth) < 1:
             raise ValueError(f"max_rollback_depth must be >= 1, got {max_rollback_depth}")
         self.stop_token_ids = frozenset(int(t) for t in stop_token_ids)
-        self.vocab_size = None if vocab_size is None else int(vocab_size)
+        if vocab_size is not None:
+            self.vocab_size: int | None = int(vocab_size)
+        else:
+            ltok = getattr(json_gram, "ltok", None) if json_gram is not None else None
+            inferred_vsz = getattr(ltok, "vocab_size", None) if ltok is not None else None
+            self.vocab_size = (
+                int(inferred_vsz)
+                if isinstance(inferred_vsz, int) and not isinstance(inferred_vsz, bool) and inferred_vsz > 0
+                else None
+            )
         self.new_to_old = new_to_old
         self.old_to_new = old_to_new
         self.json_gram = json_gram
@@ -3451,7 +3936,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
                 safe.append(dt)
         finally:
             if consumed > 0:
-                matcher.rollback(consumed)
+                rollback_matcher_exact(matcher, consumed)
         return safe
 
     def build_gaad_draft_plan(
@@ -3492,7 +3977,9 @@ class ZeroCloneGaaDSpeculativeVerifier:
                         clean_take.append(t)
                     if not clean_take:
                         break
-                    if not matcher.consume_tokens(clean_take):
+                    if not consume_tokens_non_poisoning(
+                        matcher, clean_take, allow_guard_fail_open=True, vocab_size=self.vocab_size
+                    ):
                         break
                     consumed += len(clean_take)
                     for t in clean_take:
@@ -3532,7 +4019,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
                     break
         finally:
             if consumed > 0:
-                matcher.rollback(consumed)
+                rollback_matcher_exact(matcher, consumed)
             _restore_pld_state(pld_drafter, pld_snap)
         return plan
 
@@ -3553,7 +4040,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
           - `pick_token_fn(slot_idx, matcher, emitted_history)` MUST return either a token in
             `stop_token_ids` or a grammar-valid token for the current `matcher` state (e.g. via
             `GrammarHelper.pick_valid_token`); returning a grammar-invalid token raises
-            `RuntimeError` and may leave raw `LLMatcher` in an error state.
+            `RuntimeError` and atomically rolls back without poisoning `LLMatcher`.
         """
         m_pend = len(pending_tokens)
         if m_pend < 1:
@@ -3589,7 +4076,9 @@ class ZeroCloneGaaDSpeculativeVerifier:
             nonlocal matcher_consumed
             if not ff_slice:
                 return 0
-            if not matcher.consume_tokens(ff_slice):
+            if not consume_tokens_non_poisoning(
+                matcher, ff_slice, allow_guard_fail_open=True, vocab_size=self.vocab_size
+            ):
                 raise RuntimeError(f"Deterministic FF consume failed on {len(ff_slice)} tokens")
             matcher_consumed += len(ff_slice)
             return len(ff_slice)
@@ -3638,7 +4127,13 @@ class ZeroCloneGaaDSpeculativeVerifier:
                 if target_tok in self.stop_token_ids:
                     stopped = True
                     break
-                if not matcher.consume_token(target_tok):
+                if (
+                    target_tok < 0
+                    or (self.vocab_size is not None and target_tok >= self.vocab_size)
+                    or not consume_tokens_non_poisoning(
+                        matcher, [target_tok], allow_guard_fail_open=True, vocab_size=self.vocab_size
+                    )
+                ):
                     raise RuntimeError(f"pick_token_fn returned grammar-invalid token {target_tok}")
                 matcher_consumed += 1
                 emitted.append(target_tok)
@@ -3687,7 +4182,13 @@ class ZeroCloneGaaDSpeculativeVerifier:
                         if bonus_tok in self.stop_token_ids:
                             stopped = True
                         else:
-                            if not matcher.consume_token(bonus_tok):
+                            if (
+                                bonus_tok < 0
+                                or (self.vocab_size is not None and bonus_tok >= self.vocab_size)
+                                or not consume_tokens_non_poisoning(
+                                    matcher, [bonus_tok], allow_guard_fail_open=True, vocab_size=self.vocab_size
+                                )
+                            ):
                                 raise RuntimeError(f"bonus pick_token_fn returned grammar-invalid token {bonus_tok}")
                             matcher_consumed += 1
                             emitted.append(bonus_tok)
@@ -3709,7 +4210,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
                                     next_pending = []
         except BaseException:
             if matcher_consumed > 0:
-                matcher.rollback(matcher_consumed)
+                rollback_matcher_exact(matcher, matcher_consumed)
             raise
 
         kv_keep_inputs = m_pend + accepted_drafts
@@ -3750,6 +4251,7 @@ __all__ = [
     "apply_loop_breaker_penalties_1d",
     "compute_loop_breaker_penalties",
     "compute_rolling_doc_order",
+    "consume_tokens_non_poisoning",
     "detect_catastrophic_token_loop",
     "find_whitespace_guards",
     "gather_topk_stats_mlx",
@@ -3768,4 +4270,5 @@ __all__ = [
     "take_ff_prefix",
     "try_sample_topk_row",
     "validate_json_against_schema",
+    "validate_token_non_poisoning",
 ]

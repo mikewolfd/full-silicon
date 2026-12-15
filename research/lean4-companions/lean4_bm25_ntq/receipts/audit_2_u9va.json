@@ -1,0 +1,133 @@
+{
+  "reorder_sec_local": {
+    "bp_rgb": 2.522,
+    "rgp_ginger": 0.872,
+    "ratio": 2.89
+  },
+  "per_list_accounting": {
+    "original": {
+      "n_terms": 78280,
+      "n_postings": 4849319,
+      "df_stats": {
+        "pct_terms_df1": 50.39,
+        "pct_terms_lt4": 67.8,
+        "pct_terms_lt16": 84.79,
+        "pct_terms_lt128": 95.48,
+        "pct_postings_in_df_lt16": 3.52,
+        "pct_postings_first_gap": 1.61
+      },
+      "bits_per_id_payload_only": {
+        "flat_svb_probe": 11.066,
+        "flat_ag_probe": 7.542,
+        "perlist_bp128": 7.546,
+        "perlist_svb_pad4": 11.432,
+        "perlist_svb_tight": 11.14,
+        "perlist_ag_naive_pad16": 10.74,
+        "perlist_ag_trunc16": 7.618,
+        "perlist_ag_hybrid_vbyte_lt16": 7.608,
+        "perlist_ag_hybrid_svb_lt16": 7.681
+      },
+      "bits_per_id_plus_4B_extra_term_dir": {
+        "perlist_bp128": 8.062,
+        "perlist_svb_tight": 11.656,
+        "perlist_ag_naive_pad16": 11.257,
+        "perlist_ag_trunc16": 8.134,
+        "perlist_ag_hybrid_vbyte_lt16": 8.125
+      },
+      "term_dir_overhead_b_per_id": {
+        "4B_per_term": 0.517,
+        "8B_per_term": 1.033
+      }
+    },
+    "bp_rgb": {
+      "n_terms": 78280,
+      "n_postings": 4849319,
+      "df_stats": {
+        "pct_terms_df1": 50.39,
+        "pct_terms_lt4": 67.8,
+        "pct_terms_lt16": 84.79,
+        "pct_terms_lt128": 95.48,
+        "pct_postings_in_df_lt16": 3.52,
+        "pct_postings_first_gap": 1.61
+      },
+      "bits_per_id_payload_only": {
+        "flat_svb_probe": 10.813,
+        "flat_ag_probe": 7.278,
+        "perlist_bp128": 7.766,
+        "perlist_svb_pad4": 11.179,
+        "perlist_svb_tight": 10.886,
+        "perlist_ag_naive_pad16": 10.484,
+        "perlist_ag_trunc16": 7.341,
+        "perlist_ag_hybrid_vbyte_lt16": 7.25,
+        "perlist_ag_hybrid_svb_lt16": 7.336
+      },
+      "bits_per_id_plus_4B_extra_term_dir": {
+        "perlist_bp128": 8.283,
+        "perlist_svb_tight": 11.403,
+        "perlist_ag_naive_pad16": 11.001,
+        "perlist_ag_trunc16": 7.857,
+        "perlist_ag_hybrid_vbyte_lt16": 7.767
+      },
+      "term_dir_overhead_b_per_id": {
+        "4B_per_term": 0.517,
+        "8B_per_term": 1.033
+      }
+    },
+    "rgp_ginger": {
+      "n_terms": 78280,
+      "n_postings": 4849319,
+      "df_stats": {
+        "pct_terms_df1": 50.39,
+        "pct_terms_lt4": 67.8,
+        "pct_terms_lt16": 84.79,
+        "pct_terms_lt128": 95.48,
+        "pct_postings_in_df_lt16": 3.52,
+        "pct_postings_first_gap": 1.61
+      },
+      "bits_per_id_payload_only": {
+        "flat_svb_probe": 10.878,
+        "flat_ag_probe": 7.384,
+        "perlist_bp128": 7.761,
+        "perlist_svb_pad4": 11.244,
+        "perlist_svb_tight": 10.951,
+        "perlist_ag_naive_pad16": 10.629,
+        "perlist_ag_trunc16": 7.47,
+        "perlist_ag_hybrid_vbyte_lt16": 7.397,
+        "perlist_ag_hybrid_svb_lt16": 7.479
+      },
+      "bits_per_id_plus_4B_extra_term_dir": {
+        "perlist_bp128": 8.278,
+        "perlist_svb_tight": 11.468,
+        "perlist_ag_naive_pad16": 11.145,
+        "perlist_ag_trunc16": 7.986,
+        "perlist_ag_hybrid_vbyte_lt16": 7.913
+      },
+      "term_dir_overhead_b_per_id": {
+        "4B_per_term": 0.517,
+        "8B_per_term": 1.033
+      }
+    }
+  },
+  "text_compression_check": {
+    "original": {
+      "slice_12800_raw_utf8_bytes": 9901197,
+      "full_57638_raw_utf8_bytes": 44333217,
+      "full_57638_zstd19_64doc_bytes": 17401313,
+      "full_ratio": 2.5477
+    },
+    "bp_rgb": {
+      "slice_12800_raw_utf8_bytes": 21025299,
+      "full_57638_raw_utf8_bytes": 44333217,
+      "full_57638_zstd19_64doc_bytes": 16114291,
+      "full_ratio": 2.7512,
+      "full_delta_pct_vs_orig": -7.4
+    },
+    "rgp_ginger": {
+      "slice_12800_raw_utf8_bytes": 9044715,
+      "full_57638_raw_utf8_bytes": 44333217,
+      "full_57638_zstd19_64doc_bytes": 16314642,
+      "full_ratio": 2.7174,
+      "full_delta_pct_vs_orig": -6.24
+    }
+  }
+}

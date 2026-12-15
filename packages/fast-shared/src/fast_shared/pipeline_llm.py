@@ -38,6 +38,7 @@ from .runtime_lessons import (
     LiveMemoryGovernor,
     nocache_open,
 )
+from .suffix_drafter import compute_safe_spec_swa_ring_cap
 
 DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
 DEFAULT_PIPELINE_MAX_IMAGE_BYTES = 32 * 1024 * 1024  # 32 MiB encoded image cap
@@ -749,9 +750,9 @@ def _execute_rolling_batch(
         and eff_roll_slots <= 8
         and (max_suf + max_tokens + 64) > win_sz
     ):
-        roll_swa = max(1024, win_sz)
+        roll_swa = max(win_sz, compute_safe_spec_swa_ring_cap(win_sz, max_l_q=16))
     else:
-        roll_swa = max(512, win_sz)
+        roll_swa = max(512, compute_safe_spec_swa_ring_cap(win_sz, max_l_q=1))
 
     roll_kw: dict[str, Any] = {
         "sys_ids": sys_ids,

@@ -23,6 +23,7 @@ from .preprocess import (
     crop_to_ink,
     deskew_archival_scan_image,
     detect_ink_bbox,
+    detect_ink_bbox_rgb,
     load_image,
     rotate_box_normalized,
     rotate_image_cw,
@@ -232,6 +233,7 @@ class _NativeVisionRunner:
         self._level_val = 1 if level == "fast" else 0
         self._languages = tuple(languages)
         self._language_correction = bool(language_correction)
+        self._use_cvpb = True
         self._tls = threading.local()
         self._bind_lock = threading.Lock()
         self._bind_objc_symbols()
@@ -411,6 +413,19 @@ class _NativeVisionRunner:
         height: int,
     ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[float, float]]]:
         """Thread-safe recognition returning `(detections, vectors)` with zero shared mutable state."""
+        if getattr(self, "_use_cvpb", False):
+            from fast_shared._vimage_preprocess import vimage_vision_recognize_rgb_cvpb
+
+            cv_res = vimage_vision_recognize_rgb_cvpb(
+                rgb_bytes,
+                width,
+                height,
+                level_fast=(self._level_val == 1),
+                use_language_correction=self._language_correction,
+                languages=self._languages,
+            )
+            if cv_res is not None:
+                return cv_res[0], cv_res[1]
         self._ensure_objc_symbols()
         with self._autorelease_pool():
             return self._run_once(rgb_bytes, width, height)
@@ -1005,6 +1020,7 @@ def analyze_page_from_lines(
     raw_detections: Sequence[tuple[str, float, list[float]]] = (),
     vectors: Sequence[tuple[float, float]] | None = None,
     native_text: bool = False,
+    rgb_buf: bytes | bytearray | memoryview | np.ndarray | None = None,
 ) -> PageAnalysis:
     """Compute layout complexity, ink crop bbox, orientation, and VLM escalation heuristics from Vision lines.
 
@@ -1123,7 +1139,12 @@ def analyze_page_from_lines(
             _accumulate_band((ln,))
         table_score = 0.0
 
-    crop_box = detect_ink_bbox(image) if image is not None else None
+    if rgb_buf is not None and width > 0 and height > 0:
+        crop_box = detect_ink_bbox_rgb(rgb_buf, int(width), int(height))
+    elif image is not None:
+        crop_box = detect_ink_bbox(image)
+    else:
+        crop_box = None
     if crop_box is not None and width > 0 and height > 0:
         ink_area = ((crop_box[2] - crop_box[0]) * (crop_box[3] - crop_box[1])) / float(width * height)
     else:
@@ -1293,6 +1314,12 @@ class AppleVisionOCR:
             return img, 1.0
         nw = max(1, int(round(w * scale)))
         nh = max(1, int(round(h * scale)))
+        if img.mode == "RGB":
+            from fast_shared._vimage_preprocess import vimage_resize_rgb_to_u8
+
+            up_arr = vimage_resize_rgb_to_u8(img.tobytes(), w, h, nw, nh, mode="keys_bicubic")
+            if up_arr is not None:
+                return Image.fromarray(up_arr, mode="RGB"), round(scale, 3)
         return img.resize((nw, nh), resample=Image.Resampling.BICUBIC), round(scale, 3)
 
     def _get_engine(self) -> Callable[[bytes, int, int], list[tuple[str, float, list[float]]]]:
@@ -1442,7 +1469,15 @@ class AppleVisionOCR:
 
             t_post0 = time.perf_counter()
             raw_text = "\n".join(ln.text for ln in lines)
-            analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
+            analysis = analyze_page_from_lines(
+                lines,
+                img,
+                w,
+                h,
+                raw_detections=raw_dets,
+                vectors=raw_vecs,
+                rgb_buf=(last_rgb_buf if (vw == w and vh == h) else None),
+            )
             empty_status = _empty_scan_status(img) if not raw_text.strip() else None
         finally:
             del last_rgb_buf

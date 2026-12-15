@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
+import threading
+import time
 from typing import TYPE_CHECKING, Any, Literal, Sequence
 import unicodedata
 
@@ -16,6 +19,7 @@ from fast_shared.vision_preprocess import (
     build_qwen_vision_inputs,
     crop_to_ink,
     detect_ink_bbox,
+    detect_ink_bbox_rgb,
     ensure_rgb_white_background,
     load_image,
     rotate_image_cw,
@@ -1440,31 +1444,41 @@ def normalize_faded_scan_image(
         return passthrough_img, None
 
     reason = "dark_paper" if is_dark_paper else ("aged_faded" if is_aged_faded else "faint_pencil")
-    arr_f = raw.astype(np.float32)
+    do_illum_eq = bool(is_dark_paper or p50 < 238.0 or (p99 - p50) >= 20.0)
 
-    # Local paper illumination equalization when background is dark or unevenly shaded.
-    if is_dark_paper or p50 < 238.0 or (p99 - p50) >= 20.0:
-        bg_long = 256
-        scale = float(bg_long) / float(max(w, h))
-        bg_w = max(32, int(round(w * scale)))
-        bg_h = max(32, int(round(h * scale)))
-        gray_small = img.convert("L").resize((bg_w, bg_h), _PILImage.Resampling.BILINEAR)
-        # MaxFilter traces local bright paper level over thick ink strokes; GaussianBlur smooths tile edges.
-        env_small = gray_small.filter(_PILImageFilter.MaxFilter(size=15)).filter(_PILImageFilter.GaussianBlur(radius=8))
-        env_full = env_small.resize((w, h), _PILImage.Resampling.BICUBIC)
-        bg = np.maximum(np.asarray(env_full, dtype=np.float32), 105.0)
-        gain = np.clip(float(white_target) / bg, 0.85, 2.20)[:, :, None]
-        arr_f = np.clip(arr_f * gain, 0.0, 255.0)
+    from fast_shared._vimage_preprocess import vimage_normalize_faded_rgb
 
-    y_eq = 0.299 * arr_f[::step, ::step, 0] + 0.587 * arr_f[::step, ::step, 1] + 0.114 * arr_f[::step, ::step, 2]
-    lo = float(np.percentile(y_eq, 0.3))
-    hi = float(np.percentile(y_eq, 96.0))
-    hi_eff = max(210.0, hi)
-    lo_eff = max(12.0, min(lo, hi_eff - 32.0))
-    inv_span = 1.0 / max(1.0, hi_eff - lo_eff)
-    norm01 = np.clip((arr_f - lo_eff) * inv_span, 0.0, 1.0)
-    # Mild gamma > 1 deepens faint ink strokes slightly while keeping bright paper clean.
-    stretched = np.clip(np.power(norm01, 1.12) * 255.0, 0.0, 255.0).astype(np.uint8)
+    stretched = vimage_normalize_faded_rgb(
+        raw,
+        white_target=float(white_target),
+        do_illum_eq=do_illum_eq,
+    )
+    if stretched is None:
+        arr_f = raw.astype(np.float32)
+
+        # Local paper illumination equalization when background is dark or unevenly shaded.
+        if do_illum_eq:
+            bg_long = 256
+            scale = float(bg_long) / float(max(w, h))
+            bg_w = max(32, int(round(w * scale)))
+            bg_h = max(32, int(round(h * scale)))
+            gray_small = img.convert("L").resize((bg_w, bg_h), _PILImage.Resampling.BILINEAR)
+            # MaxFilter traces local bright paper level over thick ink strokes; GaussianBlur smooths tile edges.
+            env_small = gray_small.filter(_PILImageFilter.MaxFilter(size=15)).filter(_PILImageFilter.GaussianBlur(radius=8))
+            env_full = env_small.resize((w, h), _PILImage.Resampling.BICUBIC)
+            bg = np.maximum(np.asarray(env_full, dtype=np.float32), 105.0)
+            gain = np.clip(float(white_target) / bg, 0.85, 2.20)[:, :, None]
+            arr_f = np.clip(arr_f * gain, 0.0, 255.0)
+
+        y_eq = 0.299 * arr_f[::step, ::step, 0] + 0.587 * arr_f[::step, ::step, 1] + 0.114 * arr_f[::step, ::step, 2]
+        lo = float(np.percentile(y_eq, 0.3))
+        hi = float(np.percentile(y_eq, 96.0))
+        hi_eff = max(210.0, hi)
+        lo_eff = max(12.0, min(lo, hi_eff - 32.0))
+        inv_span = 1.0 / max(1.0, hi_eff - lo_eff)
+        norm01 = np.clip((arr_f - lo_eff) * inv_span, 0.0, 1.0)
+        # Mild gamma > 1 deepens faint ink strokes slightly while keeping bright paper clean.
+        stretched = np.clip(np.power(norm01, 1.12) * 255.0, 0.0, 255.0).astype(np.uint8)
     out_img = _PILImage.fromarray(stretched, mode="RGB")
     meta = {
         "applied": True,
@@ -1527,12 +1541,20 @@ def estimate_scan_skew_angle(
                 "reason": "high_chroma",
             }
 
-    gray = img.convert("L")
     sc = min(1.0, float(max_dim) / float(max(w0, h0)))
     sw = max(64, int(round(w0 * sc)))
     sh = max(64, int(round(h0 * sc)))
-    small = gray.resize((sw, sh), _PILImage.Resampling.BILINEAR) if sc < 1.0 else gray
-    arr = np.asarray(small, dtype=np.float32)
+    small_u8: np.ndarray | None = None
+    if raw.ndim == 3 and raw.shape[2] == 3 and raw.dtype == np.uint8:
+        from fast_shared._vimage_preprocess import vimage_rgb_to_small_gray
+
+        small_u8 = vimage_rgb_to_small_gray(raw, w0, h0, sw, sh)
+    if small_u8 is not None:
+        arr = small_u8.astype(np.float32)
+    else:
+        gray = img.convert("L")
+        small = gray.resize((sw, sh), _PILImage.Resampling.BILINEAR) if sc < 1.0 else gray
+        arr = np.asarray(small, dtype=np.float32)
 
     bg = float(np.percentile(arr, 85))
     lo = float(np.percentile(arr, 2))
@@ -1740,12 +1762,19 @@ def deskew_archival_scan_image(
     step = max(1, max(img.size) // 256)
     sub = arr_rgb[::step, ::step, :3]
     fill_rgb = tuple(int(round(float(np.percentile(sub[:, :, c], 85)))) for c in range(3))
-    rotated = img.rotate(
-        angle,
-        resample=_PILImage.Resampling.BICUBIC,
-        expand=bool(expand),
-        fillcolor=fill_rgb,
-    )
+
+    from fast_shared._vimage_preprocess import vimage_rotate_rgb
+
+    rot_arr = vimage_rotate_rgb(arr_rgb, angle, expand=bool(expand), fill_rgb=fill_rgb)
+    if rot_arr is not None:
+        rotated = _PILImage.fromarray(rot_arr, mode="RGB")
+    else:
+        rotated = img.rotate(
+            angle,
+            resample=_PILImage.Resampling.BICUBIC,
+            expand=bool(expand),
+            fillcolor=fill_rgb,
+        )
     return rotated, {
         "applied": True,
         "method": "subdegree_projection",
@@ -2404,3 +2433,156 @@ def render_pdf_pages(
                     doc.formenv.close()
         finally:
             doc.close()
+
+
+class PDFiumRenderOwner:
+    """Single-owner thread-serialized `pypdfium2` document renderer (`fs-hrag`).
+
+    PDFium (`FPDF_DOCUMENT` / `FPDF_FORMHANDLE`) is NOT thread-safe. This owner pins document open,
+    `init_forms()`, all page rasterizations (initial waves, adaptive high-DPI upscales, triage
+    hi-DPI re-renders, and escalation re-renders), and teardown to ONE dedicated worker thread.
+    """
+
+    def __init__(self, pdf_path: str | Path) -> None:
+        self.pdf_path = str(Path(pdf_path).expanduser())
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="pdfium-owner",
+        )
+        self._doc: Any = None
+        self._n_pages: int = 0
+        self._owner_tid: int = 0
+        self._closed: bool = False
+        try:
+            self._n_pages, self._owner_tid = self._executor.submit(self._open_on_owner).result()
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def owner_thread_id(self) -> int:
+        return self._owner_tid
+
+    def page_count(self) -> int:
+        return self._n_pages
+
+    def _open_on_owner(self) -> tuple[int, int]:
+        import pypdfium2 as pdfium
+
+        doc = pdfium.PdfDocument(self.pdf_path)
+        try:
+            doc.init_forms()
+            n_pages = len(doc)
+        except BaseException:
+            self._close_doc_handle(doc)
+            raise
+        self._doc = doc
+        return n_pages, threading.get_ident()
+
+    @staticmethod
+    def _close_doc_handle(doc: Any) -> None:
+        if doc is None:
+            return
+        try:
+            if getattr(doc, "formenv", None) is not None:
+                if hasattr(doc, "close_forms"):
+                    doc.close_forms()
+                else:
+                    doc.formenv.close()
+        finally:
+            doc.close()
+
+    def _render_on_owner(
+        self,
+        page_indices: Sequence[int],
+        dpi: int,
+        max_pixels: int | None,
+    ) -> tuple[list[Image.Image], list[int], float]:
+        if self._doc is None:
+            raise RuntimeError("PDFiumRenderOwner is closed")
+        t0 = time.perf_counter()
+        imgs: list[Image.Image] = []
+        idxs: list[int] = []
+        n_pages = self._n_pages
+        for raw_idx in page_indices:
+            idx = int(raw_idx)
+            if idx < 0 or idx >= n_pages:
+                for im in imgs:
+                    im.close()
+                raise IndexError(f"Page index {idx} out of range for {self.pdf_path} ({n_pages} pages)")
+            page = self._doc[idx]
+            try:
+                w_pt, h_pt = page.get_size()
+                eff_dpi = compute_adaptive_render_dpi(
+                    float(w_pt),
+                    float(h_pt),
+                    dpi=int(dpi),
+                    max_pixels=max_pixels,
+                )
+                bmp = page.render(scale=float(eff_dpi) / 72.0, rotation=0, may_draw_forms=True)
+                try:
+                    raw_pil = bmp.to_pil()
+                    try:
+                        pil_img = ensure_rgb_white_background(raw_pil)
+                        if pil_img is raw_pil:
+                            pil_img = raw_pil.copy()
+                    finally:
+                        raw_pil.close()
+                finally:
+                    bmp.close()
+                imgs.append(pil_img)
+                idxs.append(idx)
+            except BaseException:
+                for im in imgs:
+                    im.close()
+                raise
+            finally:
+                page.close()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return imgs, idxs, elapsed_ms
+
+    def render_pages(
+        self,
+        page_indices: Sequence[int],
+        *,
+        dpi: int = 300,
+        max_pixels: int | None = DEFAULT_MAX_PDF_PIXELS,
+    ) -> tuple[list[Image.Image], list[int], float]:
+        """Render `page_indices` on the single PDFium owner thread, returning `(images, indices, total_ms)`."""
+        with self._lock:
+            if self._closed or self._executor is None:
+                raise RuntimeError("PDFiumRenderOwner is closed")
+            if not page_indices:
+                return [], [], 0.0
+            fut = self._executor.submit(
+                self._render_on_owner,
+                [int(i) for i in page_indices],
+                int(dpi),
+                max_pixels,
+            )
+        return fut.result()
+
+    def _close_on_owner(self) -> None:
+        doc = self._doc
+        self._doc = None
+        self._close_doc_handle(doc)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            try:
+                ex.submit(self._close_on_owner).result()
+            finally:
+                ex.shutdown(wait=True)
+
+    def __enter__(self) -> PDFiumRenderOwner:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
