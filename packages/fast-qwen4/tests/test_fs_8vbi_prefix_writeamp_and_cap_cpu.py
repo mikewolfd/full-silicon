@@ -61,6 +61,7 @@ def _make_qwen4_10l_mock_engine(
     n_qsa_layers: int = 10,
     n_gdn_layers: int = 0,
     transient_bf16_prefill: bool = True,
+    mrope: bool = False,
 ) -> tuple[SimpleNamespace, Qwen4Cache, list[tuple[int, ...]]]:
     """Build a minimal 10L Qwen4-geometry engine + lazy `BatchQSAKVCache` (0 B materialized)."""
     recorded_waves: list[tuple[int, ...]] = []
@@ -105,6 +106,7 @@ def _make_qwen4_10l_mock_engine(
                 indexer_mode=indexer_mode,
                 layer_idx=li,
                 transient_bf16_prefill=transient_bf16_prefill,
+                mrope=mrope,
             )
         )
 
@@ -327,7 +329,7 @@ def test_estimate_prefix_snapshot_bytes_matches_real_snapshot_cpu(
 def test_estimate_10l_q4_quarot_and_bf16_512k_1m_zero_copy_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify exact 6,520 B/tok (10L q4_quarot) and 21,240 B/tok (10L bf16) projected payloads at 512K/1M."""
+    """Verify exact 10L q4_quarot (6,440 1D / 6,520 3D B/tok) & bf16 (21,160 1D B/tok) payloads at 512K/1M."""
     monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda: 48.0)
     eng_q4, cache_q4, _ = _make_qwen4_10l_mock_engine(
         cap=1 << 20, kv_mode="q4_quarot", indexer_mode="bf16", n_qsa_layers=10
@@ -347,12 +349,25 @@ def test_estimate_10l_q4_quarot_and_bf16_512k_1m_zero_copy_cpu(
     _, _, qd_512_auto, _ = sched_q4._estimate_prefix_snapshot_bytes(
         cache_q4, 0, prefix_len=524288, disk_store=ds_auto, assume_at_target=True
     )
-    assert q_512 == 524288 * 6520 == 3_418_357_760
-    assert qd_512_none == 3_418_357_760
-    assert q_1m == 1048576 * 6520 == 6_836_715_520
-    # Even under worst-case 0.5x LoomKV on BF16 scales/biases/pooled_keys, packed uint32 + pos stay >= 3.08 GB > 2 GiB.
-    assert qd_512_auto >= 524288 * 5880
+    # Default text-only `mrope=False` uses 2D `(b_slots, cap)` int32 `_positions` (40 B/tok across 10L).
+    assert q_512 == 524288 * 6440 == 3_376_414_720
+    assert qd_512_none == 3_376_414_720
+    assert q_1m == 1048576 * 6440 == 6_752_829_440
+    # Even under worst-case 0.5x LoomKV on BF16 scales/biases/pooled_keys, packed uint32 + pos stay >= 3.04 GB > 2 GiB.
+    assert qd_512_auto >= 524288 * 5800
     assert qd_512_auto > (2 << 30)
+
+    # 3D M-RoPE (`mrope=True`) uses `(b_slots, cap, 3)` int32 `_positions` (+80 B/tok = 6,520 B/tok across 10L).
+    eng_q4_3d, cache_q4_3d, _ = _make_qwen4_10l_mock_engine(
+        cap=1 << 20, kv_mode="q4_quarot", indexer_mode="bf16", n_qsa_layers=10, mrope=True
+    )
+    sched_q4_3d = FastQwen4RollingEngine(
+        eng_q4_3d, b_slots=1, prefix_budget_bytes=512 << 20, ple_cache_bytes=0  # type: ignore[arg-type]
+    )
+    q_512_3d, _, _, _ = sched_q4_3d._estimate_prefix_snapshot_bytes(
+        cache_q4_3d, 0, prefix_len=524288, disk_store=ds_none, assume_at_target=True
+    )
+    assert q_512_3d == 524288 * 6520 == 3_418_357_760
 
     eng_bf, cache_bf, _ = _make_qwen4_10l_mock_engine(
         cap=1 << 20, kv_mode="bf16", indexer_mode="bf16", n_qsa_layers=10
@@ -363,7 +378,7 @@ def test_estimate_10l_q4_quarot_and_bf16_512k_1m_zero_copy_cpu(
     q_bf_512, _, _, _ = sched_bf._estimate_prefix_snapshot_bytes(
         cache_bf, 0, prefix_len=524288, disk_store=ds_none, assume_at_target=True
     )
-    assert q_bf_512 == 524288 * 21240
+    assert q_bf_512 == 524288 * 21160
 
 
 # ---------------------------------------------------------------------------
@@ -1259,16 +1274,19 @@ def test_composed_jensen_32b_3d_mrope_lower_bound_and_2d_positions_cpu(
         assert est_cap[0] == actual_qsa
 
     # Lane W 2D `(b_slots, cap)` `_positions` check: 4 B/tok vs 12 B/tok for 3D `(b_slots, cap, 3)`.
+    eng_3d, cache_3d, _ = _make_qwen4_10l_mock_engine(
+        cap=512, kv_mode="q4_quarot", indexer_mode="bf16", n_qsa_layers=1, mrope=True
+    )
+    sched_3d = FastQwen4RollingEngine(
+        eng_3d, b_slots=1, prefix_budget_bytes=16 << 20, ple_cache_bytes=0  # type: ignore[arg-type]
+    )
     eng_2d, cache_2d, _ = _make_qwen4_10l_mock_engine(
-        cap=512, kv_mode="q4_quarot", indexer_mode="bf16", n_qsa_layers=1
+        cap=512, kv_mode="q4_quarot", indexer_mode="bf16", n_qsa_layers=1, mrope=False
     )
     sched_2d = FastQwen4RollingEngine(
         eng_2d, b_slots=1, prefix_budget_bytes=16 << 20, ple_cache_bytes=0  # type: ignore[arg-type]
     )
-    qsa_2d = cache_2d.layers[0]
-    assert isinstance(qsa_2d, BatchQSAKVCache)
-    est_3d = sched_2d._estimate_prefix_snapshot_bytes(cache_2d, 0, prefix_len=256, assume_at_target=True)
-    qsa_2d._positions = mx.zeros((1, 512), dtype=mx.int32)
+    est_3d = sched_3d._estimate_prefix_snapshot_bytes(cache_3d, 0, prefix_len=256, assume_at_target=True)
     est_2d = sched_2d._estimate_prefix_snapshot_bytes(cache_2d, 0, prefix_len=256, assume_at_target=True)
     assert est_3d[0] - est_2d[0] == 256 * 8  # 12 B/tok -> 4 B/tok = -8 B/tok
 
