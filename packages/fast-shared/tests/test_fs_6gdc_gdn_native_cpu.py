@@ -14,6 +14,8 @@ from fast_shared.gdn_cache import RollingDeltaSlotCache
 import fast_shared.gdn_kernels as gk
 from fast_shared.gdn_kernels import (
     GDN_NATIVE_ANY_B_ENV,
+    GDN_NATIVE_ANY_B_HEAD_DIM,
+    GDN_NATIVE_ANY_B_HEAD_PAIRS,
     GDN_NATIVE_ANY_B_MIN_T,
     GDN_NATIVE_PROTECTED_LAYERS,
     gated_delta_update_fallback,
@@ -71,6 +73,7 @@ def _install_mock_gpu(monkeypatch: pytest.MonkeyPatch, *, run_real_native: bool 
                 "v_dtype": v.dtype,
                 "g_shape": tuple(int(d) for d in g.shape),
                 "g_dtype": g.dtype,
+                "beta_shape": tuple(int(d) for d in beta.shape),
                 "beta_dtype": beta.dtype,
                 "init_state": init_state,
                 "mask": mask,
@@ -118,23 +121,34 @@ def _make_inputs(
     b_sz: int,
     t_len: int,
     *,
-    hk: int = 2,
-    hv: int = 4,
-    dk: int = 32,
-    dv: int = 32,
+    hk: int = 16,
+    hv: int = 32,
+    dk: int = 128,
+    dv: int = 128,
     dtype: mx.Dtype = mx.bfloat16,
     seed: int = 0,
     g_4d_tail: int | None = None,
+    beta_4d_tail: int | None = None,
     beta_dtype: mx.Dtype | None = None,
+    zeros: bool = False,
 ):
+    g_shape = (b_sz, t_len, hv) if g_4d_tail is None else (b_sz, t_len, hv, g_4d_tail)
+    b_shape = (b_sz, t_len, hv) if beta_4d_tail is None else (b_sz, t_len, hv, beta_4d_tail)
+    b_dt = dtype if beta_dtype is None else beta_dtype
+    if zeros:
+        return (
+            mx.zeros((b_sz, t_len, hk, dk), dtype=dtype),
+            mx.zeros((b_sz, t_len, hk, dk), dtype=dtype),
+            mx.zeros((b_sz, t_len, hv, dv), dtype=dtype),
+            mx.ones(g_shape, dtype=mx.float32),  # guard: allow-fp32
+            mx.zeros(b_shape, dtype=b_dt),
+        )
     rng = np.random.default_rng(seed)
     q = mx.array(rng.normal(0.0, 0.15, (b_sz, t_len, hk, dk)).astype(np.float32), dtype=dtype)
     k = mx.array(rng.normal(0.0, 0.15, (b_sz, t_len, hk, dk)).astype(np.float32), dtype=dtype)
     v = mx.array(rng.normal(0.0, 0.15, (b_sz, t_len, hv, dv)).astype(np.float32), dtype=dtype)
-    g_shape = (b_sz, t_len, hv) if g_4d_tail is None else (b_sz, t_len, hv, g_4d_tail)
     g = mx.array(rng.uniform(0.8, 0.98, g_shape).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
-    b_dt = dtype if beta_dtype is None else beta_dtype
-    beta = mx.array(rng.uniform(0.05, 0.25, (b_sz, t_len, hv)).astype(np.float32), dtype=b_dt)
+    beta = mx.array(rng.uniform(0.05, 0.25, b_shape).astype(np.float32), dtype=b_dt)
     return q, k, v, g, beta
 
 
@@ -158,17 +172,18 @@ def _call_dispatcher(
     b_sz, t_len = int(q.shape[0]), int(q.shape[1])
     hv, dv, dk = int(v.shape[2]), int(v.shape[3]), int(q.shape[3])
     if kind == "slot":
-        pool = mx.zeros((max(b_sz, 1), hv, dv, dk), dtype=mx.bfloat16 if state_mode == "bf16" else mx.float32)  # guard: allow-fp32
         slot_ids = mx.arange(b_sz, dtype=mx.int32)
         v_lens = [max(0, t_len - 1)] * b_sz if masked else None
         extra: dict[str, Any] = {}
+        n_slots = max(b_sz, 1)
         if state_mode in ("int8_blk32", "int8_ef4"):
-            extra["codes_pool"] = mx.zeros((max(b_sz, 1), hv, dv, dk), dtype=mx.int8)
-            extra["scales_pool"] = mx.zeros((max(b_sz, 1), hv, dv, dk // 32), dtype=mx.bfloat16)
+            extra["codes_pool"] = mx.zeros((n_slots, hv, dv, dk), dtype=mx.int8)
+            extra["scales_pool"] = mx.zeros((n_slots, hv, dv, dk // 32), dtype=mx.bfloat16)
             if state_mode == "int8_ef4":
-                extra["ef_pool"] = mx.zeros((max(b_sz, 1), hv, dv, dk // 4), dtype=mx.uint16)
+                extra["ef_pool"] = mx.zeros((n_slots, hv, dv, dk // 4), dtype=mx.uint16)
         else:
-            extra["state_pool"] = pool
+            st_dt = mx.bfloat16 if state_mode == "bf16" else mx.float32
+            extra["state_pool"] = mx.zeros((n_slots, hv, dv, dk), dtype=st_dt)  # guard: allow-fp32
         return gdn_delta_update_slot_indexed(
             q,
             k,
@@ -212,15 +227,19 @@ def _assert_arrays_close(actual: mx.array, expected: mx.array, *, atol: float = 
 def test_constants_defaults() -> None:
     assert GDN_NATIVE_ANY_B_ENV == "FAST_SILICON_GDN_NATIVE_ANY_B"
     assert GDN_NATIVE_ANY_B_MIN_T == 64
+    assert GDN_NATIVE_ANY_B_HEAD_DIM == 128
+    assert GDN_NATIVE_ANY_B_HEAD_PAIRS == frozenset(
+        {(16, 16), (16, 32), (16, 48), (16, 64), (24, 24), (32, 32)}
+    )
     assert GDN_NATIVE_PROTECTED_LAYERS == (0, 1)
 
 
 @pytest.mark.parametrize("kind", ("slot", "dense"))
 def test_default_off_and_env_override_precedence(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     spies = _install_mock_gpu(monkeypatch, run_real_native=False)
-    q, k, v, g, beta = _make_inputs(4, 128)
+    q, k, v, g, beta = _make_inputs(4, 128, zeros=True)
 
-    # Default OFF even on Apple10 GPU with B=4, T=128, layer_idx=2
+    # Default OFF even on Apple10 GPU with compiled (16, 32, 128, 128), B=4, T=128, layer_idx=2
     _call_dispatcher(kind, q, k, v, g, beta, apple10_nax=True, layer_idx=2)
     assert len(spies.native_calls) == 0
     assert len(spies.metal_calls) == 1
@@ -255,7 +274,7 @@ def test_default_off_and_env_override_precedence(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.parametrize("kind", ("slot", "dense"))
 def test_layer_protection_and_unknown_layer_policy(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     spies = _install_mock_gpu(monkeypatch, run_real_native=False)
-    q, k, v, g, beta = _make_inputs(2, 64)
+    q, k, v, g, beta = _make_inputs(2, 64, zeros=True)
 
     # L0 and L1 always excluded under default protected layers, even with native_allow_unknown_layer=True
     for bad_layer in (0, 1, np.int32(0), np.int64(1)):
@@ -310,7 +329,7 @@ def test_layer_protection_and_unknown_layer_policy(monkeypatch: pytest.MonkeyPat
         _call_dispatcher(kind, q, k, v, g, beta, apple10_nax=True, native_any_b=True, layer_idx=good_layer)
     assert len(spies.native_calls) == 3
 
-    # Custom protected set blocks extra high-pole layers; empty tuple permits L0 explicitly
+    # Custom protected set (including 1-d np.ndarray) blocks specified layers; empty tuple permits L0
     spies.native_calls.clear()
     _call_dispatcher(
         kind,
@@ -324,7 +343,31 @@ def test_layer_protection_and_unknown_layer_policy(monkeypatch: pytest.MonkeyPat
         layer_idx=34,
         native_protected_layers={0, 1, 34, 37, 38},
     )
+    _call_dispatcher(
+        kind,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        apple10_nax=True,
+        native_any_b=True,
+        layer_idx=1,
+        native_protected_layers=np.array([0, 1], dtype=np.int64),
+    )
     assert len(spies.native_calls) == 0
+    _call_dispatcher(
+        kind,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        apple10_nax=True,
+        native_any_b=True,
+        layer_idx=2,
+        native_protected_layers=np.array([0, 1], dtype=np.int64),
+    )
     _call_dispatcher(
         kind,
         q,
@@ -337,6 +380,99 @@ def test_layer_protection_and_unknown_layer_policy(monkeypatch: pytest.MonkeyPat
         layer_idx=0,
         native_protected_layers=(),
     )
+    assert len(spies.native_calls) == 2
+
+
+@pytest.mark.parametrize("kind", ("slot", "dense"))
+def test_compiled_shapes_head_pairs_and_fs_qwk2_guard(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    spies = _install_mock_gpu(monkeypatch, run_real_native=False)
+
+    # All 6 compiled MLX 0.32.4 head pairs with dk=dv=128 are eligible
+    for hk, hv in sorted(GDN_NATIVE_ANY_B_HEAD_PAIRS):
+        spies.native_calls.clear()
+        _call_dispatcher(
+            kind,
+            *_make_inputs(2, 64, hk=hk, hv=hv, dk=128, dv=128, zeros=True),
+            apple10_nax=True,
+            native_any_b=True,
+            layer_idx=2,
+        )
+        assert len(spies.native_calls) == 1, f"expected {(hk, hv)} to use native"
+
+    # Uncompiled head pairs and non-128 dk/dv (keeping N = B * Hv <= 32 where Metal-incapable) stay off native
+    for hk, hv, dk, dv in (
+        (8, 16, 128, 128),
+        (2, 4, 128, 128),
+        (3, 4, 128, 128),
+        (16, 16, 0, 128),
+        (16, 16, 16, 128),
+        (16, 16, 64, 128),
+        (16, 16, 128, 0),
+        (16, 16, 128, 16),
+        (16, 16, 128, 64),
+        (16, 32, 64, 128),
+        (16, 32, 128, 64),
+    ):
+        spies.native_calls.clear()
+        _call_dispatcher(
+            kind,
+            *_make_inputs(2, 64, hk=hk, hv=hv, dk=dk, dv=dv, zeros=True),
+            apple10_nax=True,
+            native_any_b=True,
+            layer_idx=2,
+        )
+        assert len(spies.native_calls) == 0, f"expected {(hk, hv, dk, dv)} to stay off native"
+
+    # fs-qwk2 guard: N = B * Hv = 64 > 32 with Metal-incapable dk (0 or 16) MUST still raise RuntimeError
+    for dk, dv in ((16, 16), (16, 128), (0, 0), (0, 128)):
+        spies.native_calls.clear()
+        with pytest.raises(RuntimeError, match="Apple10 GPU pure-MLX GDN fallback is blocked"):
+            _call_dispatcher(
+                kind,
+                *_make_inputs(2, 64, hk=16, hv=32, dk=dk, dv=dv, zeros=True),
+                apple10_nax=True,
+                native_any_b=True,
+                layer_idx=2,
+            )
+        assert len(spies.native_calls) == 0
+
+
+def test_missing_pools_not_suppressed_by_native_any_b(monkeypatch: pytest.MonkeyPatch) -> None:
+    spies = _install_mock_gpu(monkeypatch, run_real_native=False)
+    b_act, t_len, hk, hv, dk, dv = 2, 64, 16, 32, 128, 128
+    q, k, v, g, beta = _make_inputs(b_act, t_len, hk=hk, hv=hv, dk=dk, dv=dv, zeros=True)
+    slot_ids = mx.arange(b_act, dtype=mx.int32)
+    codes = mx.zeros((b_act, hv, dv, dk), dtype=mx.int8)
+    scales = mx.zeros((b_act, hv, dv, dk // 32), dtype=mx.bfloat16)
+
+    for state_mode, pool_kw in (
+        ("fp32", {}),
+        ("bf16", {}),
+        ("int8_blk32", {"codes_pool": codes}),
+        ("int8_blk32", {"scales_pool": scales}),
+        ("int8_ef4", {"codes_pool": codes, "scales_pool": scales}),
+    ):
+        with pytest.raises(ValueError, match="required"):
+            gdn_delta_update_slot_indexed(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                slot_ids,
+                state_mode=state_mode,
+                apple10_nax=True,
+                native_any_b=True,
+                layer_idx=2,
+                **pool_kw,
+            )
+    assert len(spies.native_calls) == 0
+
+    # B=1 native_b1_tgt1 remains unchanged even without state_pool
+    q1, k1, v1, g1, b1 = _make_inputs(1, 4, hk=hk, hv=hv, dk=dk, dv=dv, zeros=True)
+    gdn_delta_update_slot_indexed(
+        q1, k1, v1, g1, b1, mx.array([0], dtype=mx.int32), state_mode="fp32", apple10_nax=True
+    )
     assert len(spies.native_calls) == 1
 
 
@@ -345,34 +481,50 @@ def test_boundaries_and_safety_exclusions(monkeypatch: pytest.MonkeyPatch, kind:
     spies = _install_mock_gpu(monkeypatch, run_real_native=False)
 
     # t_len=63 blocked, t_len=64 allowed
-    _call_dispatcher(kind, *_make_inputs(2, 63), apple10_nax=True, native_any_b=True, layer_idx=2)
+    _call_dispatcher(kind, *_make_inputs(2, 63, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2)
     assert len(spies.native_calls) == 0
-    _call_dispatcher(kind, *_make_inputs(2, 64), apple10_nax=True, native_any_b=True, layer_idx=2)
+    _call_dispatcher(kind, *_make_inputs(2, 64, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2)
     assert len(spies.native_calls) == 1
 
     # Custom native_min_t works for T >= 2, but T == 1 is ALWAYS blocked (Row 218)
     spies.native_calls.clear()
-    _call_dispatcher(kind, *_make_inputs(2, 1), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=1)
-    _call_dispatcher(kind, *_make_inputs(2, 15), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=16)
+    _call_dispatcher(
+        kind, *_make_inputs(2, 1, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=1
+    )
+    _call_dispatcher(
+        kind, *_make_inputs(2, 15, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=16
+    )
     assert len(spies.native_calls) == 0
-    _call_dispatcher(kind, *_make_inputs(2, 16), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=16)
+    _call_dispatcher(
+        kind, *_make_inputs(2, 16, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=16
+    )
     assert len(spies.native_calls) == 1
 
-    # exact_order=True, masked, Apple9 (is_nax=False), 4D per-channel g, hv % hk != 0, use_kernel=False all blocked
-    q, k, v, g, beta = _make_inputs(2, 64)
+    # exact_order=True, masked, Apple9, 4D per-channel g, 4D beta (tail-2), float64, use_kernel=False all blocked
+    # Use (16, 16, 128, 128) at B=2 (N=32 <= 32) so Metal-incapable checks cleanly reach fallback without fs-qwk2 error.
+    q, k, v, g, beta = _make_inputs(2, 64, hk=16, hv=16, zeros=True)
     spies.native_calls.clear()
     spies.fallback_calls.clear()
     _call_dispatcher(kind, q, k, v, g, beta, apple10_nax=True, native_any_b=True, layer_idx=2, exact_order=True)
     _call_dispatcher(kind, q, k, v, g, beta, apple10_nax=True, native_any_b=True, layer_idx=2, masked=True)
     _call_dispatcher(kind, q, k, v, g, beta, apple10_nax=False, native_any_b=True, layer_idx=2)
-    _call_dispatcher(kind, *_make_inputs(2, 64, g_4d_tail=32), apple10_nax=True, native_any_b=True, layer_idx=2)
-    _call_dispatcher(kind, *_make_inputs(2, 64, hk=3, hv=4), apple10_nax=True, native_any_b=True, layer_idx=2)
+    _call_dispatcher(
+        kind, *_make_inputs(2, 64, hk=16, hv=16, g_4d_tail=32, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2
+    )
+    _call_dispatcher(
+        kind, *_make_inputs(2, 64, hk=16, hv=16, beta_4d_tail=2, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2
+    )
+    _call_dispatcher(
+        kind, *_make_inputs(2, 64, hk=16, hv=16, dtype=mx.float64, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2
+    )
     _call_dispatcher(kind, q, k, v, g, beta, apple10_nax=True, native_any_b=True, layer_idx=2, use_kernel=False)
     assert len(spies.native_calls) == 0
-    assert len(spies.fallback_calls) == 3
+    assert len(spies.fallback_calls) == 2
 
-    # Trailing-1 4D g squeezes to 3D and IS eligible
-    _call_dispatcher(kind, *_make_inputs(2, 64, g_4d_tail=1), apple10_nax=True, native_any_b=True, layer_idx=2)
+    # Trailing-1 4D g and trailing-1 4D beta squeeze to 3D and ARE eligible
+    _call_dispatcher(
+        kind, *_make_inputs(2, 64, g_4d_tail=1, beta_4d_tail=1, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2
+    )
     assert len(spies.native_calls) == 1
 
     # chunkwise_wy="on" takes priority over native_any_b at T=128; at T=64 (< WY min_t=128) native_any_b runs
@@ -380,7 +532,7 @@ def test_boundaries_and_safety_exclusions(monkeypatch: pytest.MonkeyPatch, kind:
     spies.wy_calls.clear()
     _call_dispatcher(
         kind,
-        *_make_inputs(2, 128),
+        *_make_inputs(2, 128, zeros=True),
         apple10_nax=True,
         native_any_b=True,
         layer_idx=2,
@@ -390,7 +542,7 @@ def test_boundaries_and_safety_exclusions(monkeypatch: pytest.MonkeyPatch, kind:
     assert len(spies.native_calls) == 0
     _call_dispatcher(
         kind,
-        *_make_inputs(2, 64),
+        *_make_inputs(2, 64, zeros=True),
         apple10_nax=True,
         native_any_b=True,
         layer_idx=2,
@@ -414,7 +566,7 @@ def test_non_gpu_cpu_never_calls_native(monkeypatch: pytest.MonkeyPatch) -> None
         raise AssertionError("mx.fast.gated_delta_update must not run on CPU default device")
 
     monkeypatch.setattr(mx.fast, "gated_delta_update", _forbid)
-    q, k, v, g, beta = _make_inputs(2, 4, dtype=mx.float32)
+    q, k, v, g, beta = _make_inputs(2, 4, hk=16, hv=16, dk=128, dv=128, dtype=mx.float32, zeros=True)
     gdn_delta_update(q, k, v, g, beta, None, apple10_nax=True, native_any_b=True, native_min_t=2, layer_idx=2)
     gdn_delta_update_slot_indexed(
         q,
@@ -434,12 +586,17 @@ def test_non_gpu_cpu_never_calls_native(monkeypatch: pytest.MonkeyPatch) -> None
 def test_b1_behavior_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     spies = _install_mock_gpu(monkeypatch, run_real_native=False)
 
-    # slot_indexed preserves existing Apple10 native_b1_tgt1 for B=1, T>1 (including T=4, L0, native_any_b=False)
-    for t_len, native_flag, layer_idx in ((4, None, None), (4, False, 0), (128, False, 0)):
+    # slot_indexed preserves existing Apple10 native_b1_tgt1 for B=1, T>1 (including T=4, L0, native_any_b=False,
+    # and uncompiled shapes like (2, 4, 32, 32) — untouched for B == 1 invariance)
+    for t_len, native_flag, layer_idx, shape_kw in (
+        (4, None, None, {}),
+        (4, False, 0, {"hk": 2, "hv": 4, "dk": 32, "dv": 32}),
+        (128, False, 0, {}),
+    ):
         spies.native_calls.clear()
         _call_dispatcher(
             "slot",
-            *_make_inputs(1, t_len),
+            *_make_inputs(1, t_len, zeros=True, **shape_kw),
             apple10_nax=True,
             native_any_b=native_flag,
             layer_idx=layer_idx,
@@ -448,15 +605,21 @@ def test_b1_behavior_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # slot_indexed B=1, T=1 and B=1, T=4 exact_order=True stay off
     spies.native_calls.clear()
-    _call_dispatcher("slot", *_make_inputs(1, 1), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=1)
-    _call_dispatcher("slot", *_make_inputs(1, 4), apple10_nax=True, exact_order=True, native_any_b=True, layer_idx=2)
+    _call_dispatcher(
+        "slot", *_make_inputs(1, 1, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=1
+    )
+    _call_dispatcher(
+        "slot", *_make_inputs(1, 4, zeros=True), apple10_nax=True, exact_order=True, native_any_b=True, layer_idx=2
+    )
     assert len(spies.native_calls) == 0
 
     # gdn_delta_update keeps B=1 unchanged (stays on Metal kernel even with native_any_b=True)
     spies.native_calls.clear()
     spies.metal_calls.clear()
-    _call_dispatcher("dense", *_make_inputs(1, 4), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=2)
-    _call_dispatcher("dense", *_make_inputs(1, 128), apple10_nax=True, native_any_b=True, layer_idx=2)
+    _call_dispatcher(
+        "dense", *_make_inputs(1, 4, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2, native_min_t=2
+    )
+    _call_dispatcher("dense", *_make_inputs(1, 128, zeros=True), apple10_nax=True, native_any_b=True, layer_idx=2)
     assert len(spies.native_calls) == 0
     assert len(spies.metal_calls) == 2
 
@@ -464,7 +627,7 @@ def test_b1_behavior_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     with monkeypatch.context() as mp:
         mp.setattr(gk.mx, "fast", SimpleNamespace())
         spies.metal_calls.clear()
-        _call_dispatcher("slot", *_make_inputs(1, 4), apple10_nax=True)
+        _call_dispatcher("slot", *_make_inputs(1, 4, zeros=True), apple10_nax=True)
         assert len(spies.metal_calls) == 1
 
 
@@ -476,7 +639,7 @@ def test_state_modes_dtypes_and_scattered_slots(
     state_mode: str,
 ) -> None:
     spies = _install_mock_gpu(monkeypatch, run_real_native=True)
-    b_slots, hk, hv, dk, dv, t_len = 6, 2, 4, 32, 32, 64
+    b_slots, hk, hv, dk, dv, t_len = 6, 16, 16, 128, 128, 4
     order = [4, 1, 5]
     b_act = len(order)
     slot_idx = mx.array(order, dtype=mx.int32)
@@ -539,6 +702,7 @@ def test_state_modes_dtypes_and_scattered_slots(
         state_mode=state_mode,
         apple10_nax=True,
         native_any_b=True,
+        native_min_t=t_len,
         layer_idx=2,
         **pool_kw,
     )
@@ -552,6 +716,7 @@ def test_state_modes_dtypes_and_scattered_slots(
         state_mode=state_mode,
         apple10_nax=True,
         native_any_b=True,
+        native_min_t=t_len,
         layer_idx=2,
     )
     assert len(spies.native_calls) == 2
@@ -571,7 +736,6 @@ def test_state_modes_dtypes_and_scattered_slots(
         assert st_slot.dtype == exp_dt
         assert tuple(int(d) for d in st_slot.shape) == (b_act, hv, dv, dk)
         _assert_arrays_close(st_slot, st_dense, atol=0.0)
-        # Pool must NOT be mutated in place prior to write_slots
         assert cache.rec_state is not None
         cur_raw = np.asarray(cache.rec_state.view(mx.uint16) if state_mode == "bf16" else cache.rec_state)
         np.testing.assert_array_equal(cur_raw, orig_snapshot[0])
@@ -592,14 +756,12 @@ def test_state_modes_dtypes_and_scattered_slots(
             cur_p = np.asarray(pool_arr.view(mx.uint16) if pool_arr.dtype == mx.bfloat16 else pool_arr)
             np.testing.assert_array_equal(cur_p, orig_snapshot[p_idx])
 
-    # Exact FP32 numeric parity against pure-MLX fallback when inputs and state are FP32
     if in_dtype == mx.float32 and state_mode == "fp32":
         y_ref, st_ref = gated_delta_update_fallback(q, k, v, g, beta, gathered_in, state_mode="fp32")
         assert isinstance(st_ref, mx.array) and isinstance(st_dense, mx.array)
         _assert_arrays_close(y_dense, y_ref, atol=0.0)
         _assert_arrays_close(st_dense, st_ref, atol=0.0)
 
-    # Caller write_slots scatters active rows [4, 1, 5] and preserves untouched slots [0, 2, 3]
     cache.write_slots(slot_idx, st_slot)
     untouched = [0, 2, 3]
     if state_mode in ("fp32", "bf16"):
@@ -623,10 +785,86 @@ def test_state_modes_dtypes_and_scattered_slots(
                 _assert_arrays_close(pool_arr[s_id], part_out[row_i], atol=0.0)
 
 
+def test_real_native_state_none_and_nonsquare_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. state=None through gdn_delta_update with compiled GQA shape (16, 32, 128, 128) at T=4
+    q, k, v, g, beta = _make_inputs(2, 4, hk=16, hv=32, dk=128, dv=128, dtype=mx.float32, seed=31)
+    with monkeypatch.context() as mp:
+        spies = _install_mock_gpu(mp, run_real_native=True)
+        y_nat, st_nat = gdn_delta_update(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            None,
+            state_mode="fp32",
+            apple10_nax=True,
+            native_any_b=True,
+            native_min_t=4,
+            layer_idx=2,
+        )
+        assert len(spies.native_calls) == 1
+    y_ref, st_ref = gated_delta_update_fallback(q, k, v, g, beta, None, state_mode="fp32")
+    assert isinstance(st_nat, mx.array) and isinstance(st_ref, mx.array)
+    _assert_arrays_close(y_nat, y_ref, atol=0.0)
+    _assert_arrays_close(st_nat, st_ref, atol=0.0)
+
+    # 2. Direct _run_gdn_native_update FP32 parity on non-square dk != dv (32, 64) and (64, 32)
+    for dk, dv in ((32, 64), (64, 32)):
+        q_ns, k_ns, v_ns, g_ns, b_ns = _make_inputs(
+            2, 6, hk=2, hv=4, dk=dk, dv=dv, dtype=mx.float32, seed=dk
+        )
+        for st_in in (None, _make_dense_state(2, 4, dv, dk, seed=dv)):
+            y_u, st_u = gk._run_gdn_native_update(
+                q_ns,
+                k_ns,
+                v_ns,
+                g_ns,
+                b_ns,
+                st_in,
+                b_sz=2,
+                hv=4,
+                dv=dv,
+                dk=dk,
+                in_dtype=mx.float32,
+                mode="fp32",
+            )
+            y_r, st_r = gated_delta_update_fallback(q_ns, k_ns, v_ns, g_ns, b_ns, st_in, state_mode="fp32")
+            assert isinstance(st_u, mx.array) and isinstance(st_r, mx.array)
+            _assert_arrays_close(y_u, y_r, atol=0.0)
+            _assert_arrays_close(st_u, st_r, atol=0.0)
+
+
+def test_slot_ids_rank_and_length_validation() -> None:
+    q, k, v, g, beta = _make_inputs(2, 4, zeros=True)
+    pool = mx.zeros((4, 32, 128, 128), dtype=mx.float32)  # guard: allow-fp32
+    for bad_slots in (
+        mx.array([0], dtype=mx.int32),
+        mx.array([0, 1, 2], dtype=mx.int32),
+        mx.array([[0], [1]], dtype=mx.int32),
+        mx.array(0, dtype=mx.int32),
+    ):
+        with pytest.raises(ValueError, match="slot_ids must have shape"):
+            gdn_delta_update_slot_indexed(q, k, v, g, beta, bad_slots, state_pool=pool, state_mode="fp32")
+
+    # b_act == 0: mismatched slot_ids rejected; empty (0,) slot_ids succeeds
+    q0, k0, v0, g0, b0 = _make_inputs(0, 4, zeros=True)
+    with pytest.raises(ValueError, match="slot_ids must have shape"):
+        gdn_delta_update_slot_indexed(
+            q0, k0, v0, g0, b0, mx.array([0], dtype=mx.int32), state_pool=pool, state_mode="fp32"
+        )
+    y0, s0 = gdn_delta_update_slot_indexed(
+        q0, k0, v0, g0, b0, mx.zeros((0,), dtype=mx.int32), state_pool=pool, state_mode="fp32"
+    )
+    assert isinstance(s0, mx.array)
+    assert tuple(int(d) for d in y0.shape) == (0, 4, 32, 128)
+    assert tuple(int(d) for d in s0.shape) == (0, 32, 128, 128)
+
+
 @pytest.mark.parametrize("kind", ("slot", "dense"))
-@pytest.mark.parametrize("t_len", (0, 64))
-def test_strict_argument_validation(kind: str, t_len: int) -> None:
-    q, k, v, g, beta = _make_inputs(2, t_len)
+@pytest.mark.parametrize("b_sz,t_len", ((0, 64), (2, 0), (2, 4)))
+def test_strict_argument_validation(kind: str, b_sz: int, t_len: int) -> None:
+    q, k, v, g, beta = _make_inputs(b_sz, t_len, zeros=True)
 
     for bad_bool in (1, 0, "1", "true", 1.0):
         with pytest.raises(TypeError, match="native_any_b"):
@@ -642,61 +880,68 @@ def test_strict_argument_validation(kind: str, t_len: int) -> None:
         with pytest.raises(ValueError, match="native_min_t"):
             _call_dispatcher(kind, q, k, v, g, beta, native_min_t=bad_min_t)
 
-    for bad_prot_type in (None, "01", b"01", {0: True}, 0, (i for i in (0, 1))):
+    for bad_prot_type in (
+        None,
+        "01",
+        b"01",
+        {0: True},
+        0,
+        (i for i in (0, 1)),
+        np.array(0, dtype=np.int64),
+        np.array([[0, 1]], dtype=np.int64),
+        mx.array([0, 1], dtype=mx.int32),
+    ):
         with pytest.raises(TypeError, match="native_protected_layers"):
             _call_dispatcher(kind, q, k, v, g, beta, native_protected_layers=bad_prot_type)
 
-    for bad_prot_val in ((0, True), (0, -1), (0, "1")):
+    for bad_prot_val in (
+        (0, True),
+        (0, -1),
+        (0, "1"),
+        np.array([0, -1], dtype=np.int64),
+        np.array([True, False], dtype=np.bool_),
+    ):
         with pytest.raises(ValueError, match="layer_idx"):
             _call_dispatcher(kind, q, k, v, g, beta, native_protected_layers=bad_prot_val)
 
 
-def test_resolve_helper_direct_and_host_probe_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Direct helper checks numpy integer/bool support and in_dtype guard
-    assert resolve_gdn_native_any_b(
-        batch_size=2,
-        t_len=64,
-        exact_order=False,
-        has_mask=False,
-        is_nax=True,
-        on_gpu=True,
-        g_ndim=3,
-        layer_idx=np.int64(2),
-        native_any_b=np.bool_(True),
-        hk=2,
-        hv=4,
-        in_dtype=mx.bfloat16,
-    ) is True
-    assert resolve_gdn_native_any_b(
-        batch_size=2,
-        t_len=64,
-        exact_order=False,
-        has_mask=False,
-        is_nax=True,
-        on_gpu=True,
-        g_ndim=3,
-        layer_idx=2,
-        native_any_b=True,
-        hk=2,
-        hv=4,
-        in_dtype=mx.int32,
-    ) is False
-    assert resolve_gdn_native_any_b(
-        batch_size=2,
-        t_len=64,
-        exact_order=False,
-        has_mask=False,
-        is_nax=True,
-        on_gpu=True,
-        g_ndim=3,
-        beta_ndim=4,
-        layer_idx=2,
-        native_any_b=True,
-    ) is False
+def test_resolve_helper_direct_validation_and_host_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    base: dict[str, Any] = {
+        "batch_size": 2,
+        "t_len": 64,
+        "exact_order": False,
+        "has_mask": False,
+        "is_nax": True,
+        "on_gpu": True,
+        "g_ndim": 3,
+        "hk": 16,
+        "hv": 32,
+        "dk": 128,
+        "dv": 128,
+        "layer_idx": np.int64(2),
+        "native_any_b": np.bool_(True),
+        "in_dtype": mx.bfloat16,
+    }
+    assert resolve_gdn_native_any_b(**base) is True
+    assert resolve_gdn_native_any_b(**{**base, "in_dtype": mx.int32}) is False
+    assert resolve_gdn_native_any_b(**{**base, "in_dtype": mx.float64}) is False
+    assert resolve_gdn_native_any_b(**{**base, "beta_ndim": 4}) is False
+    assert resolve_gdn_native_any_b(**{**base, "dk": 64}) is False
+    assert resolve_gdn_native_any_b(**{**base, "dv": 0}) is False
+    assert resolve_gdn_native_any_b(**{**base, "hk": 8, "hv": 16}) is False
 
-    # apple10_nax=None consults _host_is_apple10_nax() only when opted in on GPU
+    # dk/dv/hk/hv are required and strictly validated as non-negative ints (even when native_any_b=False)
+    for req in ("hk", "hv", "dk", "dv"):
+        missing = {k: val for k, val in base.items() if k != req}
+        with pytest.raises(TypeError, match=req):
+            resolve_gdn_native_any_b(**missing)
+        for bad in (True, False, np.bool_(True), -1, 1.5, "128"):
+            with pytest.raises(ValueError, match=req):
+                resolve_gdn_native_any_b(**{**base, "native_any_b": False, req: bad})
+
+    # apple10_nax=None consults _host_is_apple10_nax() when opted in on GPU
     spies = _install_mock_gpu(monkeypatch, run_real_native=False)
     monkeypatch.setattr(gk, "_host_is_apple10_nax", lambda: True)
-    q, k, v, g, beta = _make_inputs(2, 64)
+    q, k, v, g, beta = _make_inputs(2, 64, zeros=True)
     gdn_delta_update(q, k, v, g, beta, None, apple10_nax=None, native_any_b=True, layer_idx=2)
     assert len(spies.native_calls) == 1
