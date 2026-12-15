@@ -29,6 +29,25 @@ from .batch_templates import DEFAULT_TEMPLATE, WorkerTemplate, resolve_template,
 
 _ROOT = ".batch-prefix"
 _HASH = re.compile("[0-9a-f]{64}")
+# BatchCache backs a prompt-prefix KV store (`PrefixDiskStore`), never a
+# completion cache. Decode-only controls do not change prompt tokenization,
+# template rendering, adapter state, or cached prefix KV tensors, whereas
+# changing `namespace` discards the entire single-namespace disk store.
+_PREFIX_CACHE_IGNORED_GEN_KWARGS: frozenset[str] = frozenset({"max_tokens", "seed"})
+
+
+def _prefix_gen_kwargs(gen_kwargs):
+    """Drop decode-only `max_tokens`/`seed` while preserving key and tool order."""
+    if not isinstance(gen_kwargs, dict):
+        return gen_kwargs
+    out = {}
+    for key, value in gen_kwargs.items():
+        if key in _PREFIX_CACHE_IGNORED_GEN_KWARGS:
+            continue
+        if key == "_requested_options" and isinstance(value, list):
+            value = [opt for opt in value if opt not in _PREFIX_CACHE_IGNORED_GEN_KWARGS]
+        out[key] = value
+    return out
 
 
 def read_scope(path: Path) -> str:
@@ -215,7 +234,8 @@ def _begin(root, payload, runtime):
     # every effective token and its position, allowing suffix edits to share.
     namespace = digest([state["generation"], runtime, payload["_model_sha256"],
                         payload.get("model_name"), payload["factory"], payload["kind"],
-                        payload.get("factory_kwargs"), json.dumps(payload.get("gen_kwargs"))])
+                        payload.get("factory_kwargs"),
+                        json.dumps(_prefix_gen_kwargs(payload.get("gen_kwargs")))])
     directory = root / namespace
     keep = state["namespace"] == namespace and directory.exists() and _files(directory) == state["files"]
     _discard(root, namespace if keep else None)
