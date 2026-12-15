@@ -452,7 +452,7 @@ def test_rolling_b1_b4_token_parity_and_refill(tmp_path, toy_dir, gdn_mode):  # 
 @pytest.mark.parametrize(
     "layer_types",
     [
-        ["linear_attention", "linear_attention"],
+        ["linear_attention", "linear_attention", "linear_attention"],
         ["linear_attention", "full_attention"],
     ],
 )
@@ -463,10 +463,11 @@ def test_frozen_slots_and_ragged_qsa(tmp_path, toy_dir, gdn_mode, layer_types): 
     )
     try:
         cache = model.make_rolling_cache(32, b_slots=4, gdn_state_mode=gdn_mode)
-        # Verify layer 0 stays FP32 while layer 1 (when linear) honors gdn_mode.
+        # Verify layers 0 and 1 stay FP32 (`fs-bt2u`) while layer 2 (when linear) honors gdn_mode.
         assert cache.layers[0].state_mode == "fp32"
         if layer_types[1] == "linear_attention":
-            assert cache.layers[1].state_mode == gdn_mode
+            assert cache.layers[1].state_mode == "fp32"
+            assert cache.layers[2].state_mode == gdn_mode
 
         # Seed ALL 4 slots with nonzero state via an initial wave.
         seed_toks = np.array(

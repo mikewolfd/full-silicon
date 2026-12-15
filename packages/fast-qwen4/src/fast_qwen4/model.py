@@ -1,5 +1,6 @@
 """Qwen4-Exp text model, hybrid caches, and optional multi-token prediction."""
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, fields, replace
 import json
 import math
@@ -273,6 +274,49 @@ def _is_linear_chain_parents(parent_ids, seq_len: int) -> bool:
 _AUTO_RESTING_GDN_CODEC: str = _gdn_cache._AUTO_RESTING_GDN_CODEC
 _gdn_cache._register_auto_resting_gdn_codec_hook(lambda: _AUTO_RESTING_GDN_CODEC)
 
+DEFAULT_GDN_FP32_PROTECTED_LAYERS: tuple[int, ...] = (0, 1)
+
+
+def _normalize_gdn_protected_layers(
+    protected_layers: Sequence[int] | AbstractSet[int] | None,
+) -> tuple[int, ...]:
+    if protected_layers is None:
+        return DEFAULT_GDN_FP32_PROTECTED_LAYERS
+    if isinstance(protected_layers, (str, bytes)):
+        raise TypeError(
+            "protected_layers must be a sequence or set of non-negative layer indices"
+        )
+    return tuple(sorted({_validate_layer_idx(i) for i in protected_layers}))
+
+
+def resolve_qwen4_gdn_layer_state_mode(
+    layer_idx: int,
+    gdn_state_mode: str,
+    *,
+    protected_layers: Sequence[int] | AbstractSet[int] | None = None,
+) -> str:
+    """Resolve effective Qwen4 GDN recurrent-state storage mode for `layer_idx` (`fs-bt2u`).
+
+    Keeps both `L0` and `L1` in `"fp32"` by default when `gdn_state_mode` is
+    quantized or reduced-precision (e.g. `int8_ef4`, `int8_blk32`, `bf16`),
+    because Qwen4 L1 reaches `max_g0 = 0.999989 > int8_ef4 c15 g_crit = 0.9997385`
+    (`+1.28 MB` at `B=1`, `+5.1 MB` at `B=4`). Pass `protected_layers` explicitly
+    to override the exact FP32-protected layer set (e.g. `(0,)` for legacy
+    L0-only, `()` for none, or `(0, 1, 34, 37, 38)` for extra high-pole layers).
+
+    Note: per-head FP32 for all 61 non-L0 pole heads (`+2.44 MB` at `B=1` across
+    24 layers) requires mixed-precision per-head GDN kernels and remains a
+    separate follow-up.
+    """
+    idx = _validate_layer_idx(layer_idx)
+    norm = normalize_gdn_state_mode(gdn_state_mode)
+    eff_protected = _normalize_gdn_protected_layers(protected_layers)
+    if idx in eff_protected:
+        return "fp32"
+    if protected_layers is None:
+        return gdn_layer_state_mode(norm, idx)
+    return norm
+
 
 def _validate_qsa_attach_shared_prefix(entry: BatchQSAKVCache, snapshot: Any) -> None:
     """Non-mutating Phase-1 validator mirroring `BatchQSAKVCache.attach_shared_prefix`."""
@@ -450,9 +494,20 @@ def _validate_ple_restore(
 
 
 class Qwen4GatedDeltaNet(nn.Module):
-    def __init__(self, config: Qwen4Config, layer_idx: int = 0):
+    def __init__(
+        self,
+        config: Qwen4Config,
+        layer_idx: int = 0,
+        *,
+        protected_layers: Sequence[int] | AbstractSet[int] | None = None,
+    ):
         super().__init__()
         self.layer_idx = layer_idx
+        self._gdn_protected_layers: tuple[int, ...] | None = (
+            None
+            if protected_layers is None
+            else _normalize_gdn_protected_layers(protected_layers)
+        )
         self.hk = config.linear_num_key_heads
         self.hv = config.linear_num_value_heads
         self.dk = config.linear_key_head_dim
@@ -525,9 +580,26 @@ class Qwen4GatedDeltaNet(nn.Module):
         )
         return self
 
-    def state_mode(self, mode):
-        mode = gdn_layer_state_mode(normalize_gdn_state_mode(mode), self.layer_idx)
-        return "fp32" if self.layer_idx == 0 else mode
+    def state_mode(
+        self,
+        mode,
+        *,
+        protected_layers: Sequence[int] | AbstractSet[int] | None = None,
+    ):
+        eff_protected = (
+            getattr(self, "_gdn_protected_layers", None)
+            if protected_layers is None
+            else protected_layers
+        )
+        return resolve_qwen4_gdn_layer_state_mode(
+            self.layer_idx, mode, protected_layers=eff_protected
+        )
+
+    def _effective_state_mode(self, cache) -> str:
+        if cache is None:
+            return "fp32"
+        override = getattr(cache, "_gdn_protected_layers", None)
+        return self.state_mode(cache.state_mode, protected_layers=override)
 
     def __call__(
         self,
@@ -583,7 +655,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 if orig_conv is None
                 else orig_conv
             )
-            eff_mode = "fp32" if cache is None else self.state_mode(cache.state_mode)
+            eff_mode = self._effective_state_mode(cache)
             if cache is not None:
                 cache._eff_state_mode = eff_mode
             conv_window = mx.concatenate([conv_cur, p["qkv"]], axis=1)
@@ -760,7 +832,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             return self.out_proj(normed.reshape(b, t, -1))
         if exact_verify:
             if isinstance(cache, DeltaSlotCache) and cache.replay_ring is not None and cache.replay_ring.has_pending:
-                cache.flush_replay_ring(eff_mode=self.state_mode(cache.state_mode))
+                cache.flush_replay_ring(eff_mode=self._effective_state_mode(cache))
             if b != 1 or not (1 <= t <= 5):
                 raise ValueError(
                     f"GDN exact_verify requires B == 1 and 1 <= T <= 5; got {(b, t)}"
@@ -776,7 +848,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 else orig_conv
             )
             rec_cur = orig_rec
-            eff_mode = "fp32" if cache is None else self.state_mode(cache.state_mode)
+            eff_mode = self._effective_state_mode(cache)
             if t > 1 and eff_mode == "fp32" and self.dk == self.dv == 128:
                 # Single-scan exact FP32 GDN: 0.0 ULP identical to T sequential T=1 scans
                 # (no inter-step state requantization in fp32), cutting state DRAM traffic
@@ -889,7 +961,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             return _exact_linear(self.out_proj, normed.reshape(1, t, -1))
         if isinstance(cache, RollingDeltaSlotCache):
             if cache.replay_ring is not None and cache.replay_ring.has_pending:
-                cache.flush_replay_ring(eff_mode=self.state_mode(cache.state_mode))
+                cache.flush_replay_ring(eff_mode=self._effective_state_mode(cache))
             slots = _slot_ids(slot_ids, b, cache.b_slots)
             eff_lengths = _valid_lengths(valid_lengths, b, t, active_mask)
             active = [i for i, val in enumerate(eff_lengths) if val > 0]
@@ -986,7 +1058,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             return out
 
         if cache is not None and cache.replay_ring is not None and cache.replay_ring.has_pending:
-            cache.flush_replay_ring(eff_mode=self.state_mode(cache.state_mode))
+            cache.flush_replay_ring(eff_mode=self._effective_state_mode(cache))
         p = _project(x, self._projections(), self._packed)
         previous = cache.conv_state if cache is not None else None
         if previous is None:
@@ -1034,7 +1106,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             g,
             beta,
             state,
-            state_mode="fp32" if cache is None else self.state_mode(cache.state_mode),
+            state_mode=self._effective_state_mode(cache),
             exact_order=False if use_wy else (exact is not False),
             chunkwise_wy=True if use_wy else "off",
         )
@@ -2438,6 +2510,7 @@ class _MtpTargetTransaction:
 class Qwen4Cache:
     layers: list
     ple_states: dict[int, PLEState]
+    gdn_protected_layers: tuple[int, ...] | None = None
 
     def release_prefill_pooled_bf16(self) -> int:
         """Free transient BF16 `pooled_keys` across all QSA layers after prefill completes."""
@@ -2447,19 +2520,26 @@ class Qwen4Cache:
                 freed += entry.release_prefill_pooled_bf16()
         return freed
 
-    def flush_replay_rings(self) -> None:
+    def flush_replay_rings(
+        self,
+        *,
+        protected_layers: Sequence[int] | AbstractSet[int] | None = None,
+    ) -> None:
         """Flush any deferred ReplaySSM rings across all `DeltaSlotCache` layers."""
+        eff_protected = (
+            self.gdn_protected_layers
+            if protected_layers is None
+            else _normalize_gdn_protected_layers(protected_layers)
+        )
         for layer_idx, entry in enumerate(self.layers):
             if isinstance(entry, DeltaSlotCache):
                 eff_mode = (
                     entry._eff_state_mode
                     if entry._eff_state_mode is not None
-                    else (
-                        "fp32"
-                        if layer_idx == 0
-                        else gdn_layer_state_mode(
-                            normalize_gdn_state_mode(entry.state_mode), layer_idx
-                        )
+                    else resolve_qwen4_gdn_layer_state_mode(
+                        layer_idx,
+                        entry.state_mode,
+                        protected_layers=eff_protected,
                     )
                 )
                 entry.flush_replay_ring(eff_mode=eff_mode)
@@ -3091,6 +3171,7 @@ class Qwen4LanguageModel(nn.Module):
         batch_size=1,
         *,
         gdn_state_mode="fp32",
+        gdn_protected_layers: Sequence[int] | AbstractSet[int] | None = None,
         kv_mode="bf16",
         indexer_mode="bf16",
         indexer_jensen_beta=None,
@@ -3099,24 +3180,46 @@ class Qwen4LanguageModel(nn.Module):
     ):
         c = self.config
         dtype = self._activation_dtype()
-        return Qwen4Cache(
-            [
-                DeltaSlotCache(layer.linear_attn.state_mode(gdn_state_mode), layer_idx=i)
-                if layer.is_linear
-                else _qsa_cache(
-                    c,
-                    batch_size,
-                    capacity,
-                    dtype,
-                    kv_mode,
-                    indexer_mode=indexer_mode,
-                    indexer_jensen_beta=indexer_jensen_beta,
-                    layer_idx=i,
-                    indexer_seed=indexer_seed,
-                    transient_bf16_prefill=indexer_transient_bf16_prefill,
+        eff_protected = (
+            None
+            if gdn_protected_layers is None
+            else _normalize_gdn_protected_layers(gdn_protected_layers)
+        )
+        layer_caches = []
+        for i, layer in enumerate(self.layers):
+            if layer.is_linear:
+                eff_mode = (
+                    layer.linear_attn.state_mode(gdn_state_mode)
+                    if eff_protected is None
+                    else layer.linear_attn.state_mode(
+                        gdn_state_mode, protected_layers=eff_protected
+                    )
                 )
-                for i, layer in enumerate(self.layers)
-            ],
+                entry = DeltaSlotCache(
+                    eff_mode,
+                    layer_idx=i,
+                    eff_state_mode=eff_mode if eff_protected is not None else None,
+                )
+                if eff_protected is not None:
+                    entry._gdn_protected_layers = eff_protected
+                layer_caches.append(entry)
+            else:
+                layer_caches.append(
+                    _qsa_cache(
+                        c,
+                        batch_size,
+                        capacity,
+                        dtype,
+                        kv_mode,
+                        indexer_mode=indexer_mode,
+                        indexer_jensen_beta=indexer_jensen_beta,
+                        layer_idx=i,
+                        indexer_seed=indexer_seed,
+                        transient_bf16_prefill=indexer_transient_bf16_prefill,
+                    )
+                )
+        return Qwen4Cache(
+            layer_caches,
             {
                 i: PLEState(
                     batch_size,
@@ -3129,6 +3232,7 @@ class Qwen4LanguageModel(nn.Module):
                 for i, layer in enumerate(self.layers)
                 if layer.ple is not None
             },
+            gdn_protected_layers=eff_protected,
         )
 
     def make_rolling_cache(
@@ -3137,6 +3241,7 @@ class Qwen4LanguageModel(nn.Module):
         b_slots,
         *,
         gdn_state_mode="int8_ef4",
+        gdn_protected_layers: Sequence[int] | AbstractSet[int] | None = None,
         kv_mode="bf16",
         indexer_mode="bf16",
         indexer_jensen_beta=None,
@@ -3148,40 +3253,58 @@ class Qwen4LanguageModel(nn.Module):
         c = self.config
         dtype = self._activation_dtype()
         resolve_resting_gdn_codec(resting_snapshot_codec)
+        eff_protected = (
+            None
+            if gdn_protected_layers is None
+            else _normalize_gdn_protected_layers(gdn_protected_layers)
+        )
         eff_indexer = (
             "bf16"
             if (indexer_mode == "composed_jensen_32b" and b_slots != 1)
             else indexer_mode
         )
-        return Qwen4Cache(
-            [
-                RollingDeltaSlotCache(
+        layer_caches = []
+        for i, layer in enumerate(self.layers):
+            if layer.is_linear:
+                eff_mode = (
+                    layer.linear_attn.state_mode(gdn_state_mode)
+                    if eff_protected is None
+                    else layer.linear_attn.state_mode(
+                        gdn_state_mode, protected_layers=eff_protected
+                    )
+                )
+                entry = RollingDeltaSlotCache(
                     b_slots,
                     layer.linear_attn.kernel_size - 1,
                     layer.linear_attn.channels,
                     layer.linear_attn.hv,
                     layer.linear_attn.dv,
                     layer.linear_attn.dk,
-                    state_mode=layer.linear_attn.state_mode(gdn_state_mode),
+                    state_mode=eff_mode,
                     conv_dtype=dtype,
                     layer_idx=i,
                     resting_snapshot_codec=resting_snapshot_codec,
                 )
-                if layer.is_linear
-                else _qsa_cache(
-                    c,
-                    b_slots,
-                    capacity,
-                    dtype,
-                    kv_mode,
-                    indexer_mode=eff_indexer,
-                    indexer_jensen_beta=indexer_jensen_beta if eff_indexer != "bf16" else None,
-                    layer_idx=i,
-                    indexer_seed=indexer_seed if eff_indexer != "bf16" else None,
-                    transient_bf16_prefill=indexer_transient_bf16_prefill,
+                if eff_protected is not None:
+                    entry._gdn_protected_layers = eff_protected
+                layer_caches.append(entry)
+            else:
+                layer_caches.append(
+                    _qsa_cache(
+                        c,
+                        b_slots,
+                        capacity,
+                        dtype,
+                        kv_mode,
+                        indexer_mode=eff_indexer,
+                        indexer_jensen_beta=indexer_jensen_beta if eff_indexer != "bf16" else None,
+                        layer_idx=i,
+                        indexer_seed=indexer_seed if eff_indexer != "bf16" else None,
+                        transient_bf16_prefill=indexer_transient_bf16_prefill,
+                    )
                 )
-                for i, layer in enumerate(self.layers)
-            ],
+        return Qwen4Cache(
+            layer_caches,
             {
                 i: PLEState(
                     b_slots,
@@ -3194,6 +3317,7 @@ class Qwen4LanguageModel(nn.Module):
                 for i, layer in enumerate(self.layers)
                 if layer.ple is not None
             },
+            gdn_protected_layers=eff_protected,
         )
 
     def pack(self, *, release_sources=False):
@@ -3621,7 +3745,14 @@ class Qwen4LanguageModel(nn.Module):
                     raise ValueError(
                         "forward_verify_mtp requires DeltaSlotCache for linear layers"
                     )
-                eff_layer_mode = layer.linear_attn.state_mode(entry.state_mode)
+                entry_override = getattr(entry, "_gdn_protected_layers", None)
+                eff_layer_mode = (
+                    layer.linear_attn.state_mode(entry.state_mode)
+                    if entry_override is None
+                    else layer.linear_attn.state_mode(
+                        entry.state_mode, protected_layers=entry_override
+                    )
+                )
                 entry._eff_state_mode = eff_layer_mode
                 if exact_order:
                     if entry.replay_ring is not None and entry.replay_ring.has_pending:
@@ -3846,6 +3977,7 @@ def load_qwen4_model(model_dir, **kwargs):
 __all__ = [
     "ColdLMHead",
     "ColdLMHeadWrapper",
+    "DEFAULT_GDN_FP32_PROTECTED_LAYERS",
     "DeltaSlotCache",
     "DeltaSlotSnapshot",
     "Qwen4Cache",
@@ -3858,6 +3990,7 @@ __all__ = [
     "RESTING_GDN_CODEC_RHT128",
     "RollingDeltaSlotCache",
     "load_qwen4_model",
+    "resolve_qwen4_gdn_layer_state_mode",
     "resolve_resting_gdn_codec",
     "restore_cache_prefix",
     "snapshot_cache_prefix",
