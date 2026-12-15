@@ -814,15 +814,16 @@ class _FastWeightedScoreWindow:
             self._on_stored_sum = sum(w for _, w in self._on_sorted)
             self._on_scale = 1.0
 
-        # Equal weight per item summing to `(1 - rho^B) / (1 - rho)`, matching B sequential steps.
+        # If batch itself exceeds window_size, keep the last `window_size` items first
+        # so effective recency mass matches the surviving `eff_n` entries without weight loss.
+        eff_scores = scores[-self.window_size :] if b_sz > self.window_size else scores
+        eff_n = len(eff_scores)
+        eff_decay = batch_decay if eff_n == b_sz else (self.rho ** eff_n)
         if self.rho < 1.0:
-            w_each = (1.0 - batch_decay) / (float(b_sz) * (1.0 - self.rho))
+            w_each = (1.0 - eff_decay) / (float(eff_n) * (1.0 - self.rho))
         else:
             w_each = 1.0
         new_sw = w_each / self._on_scale
-
-        # If batch itself exceeds window_size, keep the last `window_size` items.
-        eff_scores = scores[-self.window_size :] if b_sz > self.window_size else scores
         for s in eff_scores:
             sf = float(s)
             if len(self._fifo) >= self.window_size:
@@ -1318,7 +1319,7 @@ class OnlineConformalController:
                 a_k = self._dtaci_alphas[k]
                 err_k = 1.0 if a_k > beta_t + 1e-12 else 0.0
                 a_new = a_k + gamma_k * (cfg.alpha - err_k)
-                self._dtaci_alphas[k] = 0.0 if a_new < 0.0 else (1.0 if a_new > 1.0 else a_new)
+                self._dtaci_alphas[k] = -1.0 if a_new < -1.0 else (1.0 if a_new > 1.0 else a_new)
             self._window.push(s_t)
 
         self._compute_current_threshold()
@@ -1528,6 +1529,8 @@ def solve_pinball_regression_mm(
     tau: float,
     *,
     l2_reg: float = 0.07,
+    reg_scaling: Literal["sqrt_nj", "linear_n"] = "sqrt_nj",
+    reg_n_ref: float = 200.0,
     eps_schedule: Sequence[float] = (5e-2, 1e-2, 2e-3, 4e-4),
     iters_per_stage: int = 18,
     tol: float = 1e-6,
@@ -1535,7 +1538,10 @@ def solve_pinball_regression_mm(
     """Solve scale-normalized L2-regularized `tau`-pinball quantile regression via Hunter-Lange MM.
 
     Pure NumPy (zero `scipy` imports). Column 0 of `phi` is treated as the unpenalized intercept
-    to preserve the marginal KKT coverage condition.
+    to preserve the marginal KKT coverage condition. Uses capped sublinear column regularization
+    `l2_reg * min(n, sqrt(reg_n_ref * n_j))` by default so subgroup coverage bias vanishes as
+    `n -> inf` while preventing small-`n` null-signal overfitting, and guards against score-scale
+    collapse on high-accuracy `aps_det`/`raps_det` where `q95 - q05 == 0`.
     """
     x = np.asarray(phi, dtype=np.float64)
     y_raw = np.asarray(scores, dtype=np.float64).reshape(-1)
@@ -1548,6 +1554,10 @@ def solve_pinball_regression_mm(
         raise ValueError(f"tau must lie strictly in (0, 1), got {tau!r}.")
     if isinstance(l2_reg, bool) or not math.isfinite(float(l2_reg)) or float(l2_reg) < 0.0:
         raise ValueError(f"l2_reg must be finite and >= 0, got {l2_reg!r}.")
+    if reg_scaling not in ("sqrt_nj", "linear_n"):
+        raise ValueError(f"Unsupported reg_scaling={reg_scaling!r}; choose 'sqrt_nj' or 'linear_n'.")
+    if isinstance(reg_n_ref, bool) or not math.isfinite(float(reg_n_ref)) or float(reg_n_ref) <= 0.0:
+        raise ValueError(f"reg_n_ref must be finite and > 0, got {reg_n_ref!r}.")
     if isinstance(iters_per_stage, bool) or int(iters_per_stage) < 1:
         raise ValueError(f"iters_per_stage must be >= 1, got {iters_per_stage!r}.")
     if isinstance(tol, bool) or not math.isfinite(float(tol)) or float(tol) <= 0.0:
@@ -1555,14 +1565,22 @@ def solve_pinball_regression_mm(
     if not bool(np.all(np.isfinite(x))) or not bool(np.all(np.isfinite(y_raw))):
         raise ValueError("phi and scores must all be finite.")
 
-    q05, q95 = np.quantile(y_raw, [0.05, 0.95])
-    scale = max(1e-3, float(q95 - q05))
+    q01, q05, q95, q99 = np.quantile(y_raw, [0.01, 0.05, 0.95, 0.99])
+    spread = float(q95 - q05)
+    q99_span = float(q99 - q01)
+    if spread <= max(1e-3, 0.05 * q99_span):
+        spread = max(spread, q99_span, 0.25 * float(np.max(y_raw) - np.min(y_raw)))
+    scale = max(1e-3, spread)
     y = y_raw / scale
 
     theta = np.zeros(d, dtype=np.float64)
     theta[0] = float(np.quantile(y, float(tau)))
 
-    reg_diag = np.full(d, float(l2_reg) * float(n), dtype=np.float64)
+    if reg_scaling == "sqrt_nj":
+        nj = np.maximum(np.sum(x * x, axis=0), 1.0)
+        reg_diag = float(l2_reg) * np.minimum(float(n), np.sqrt(float(reg_n_ref) * nj))
+    else:
+        reg_diag = np.full(d, float(l2_reg) * float(n), dtype=np.float64)
     reg_diag[0] = 1e-8
     reg_mat = np.diag(reg_diag)
 
@@ -1987,7 +2005,7 @@ class BatchGroupConformalRouter:
                     err_g = target - cov_g
                     if err_g > best_err:
                         res_g = y_cal_s[mask] - q_work[mask]
-                        q_del = float(np.quantile(res_g, q_level_target))
+                        q_del = float(np.quantile(res_g, q_level_target, method="higher"))
                         eff_damp = max(self.mvp_step_damp, 0.70) if err_g > 0.10 else self.mvp_step_damp
                         step = eff_damp * max(0.0, q_del)
                         if step > 1e-6:
@@ -2008,7 +2026,7 @@ class BatchGroupConformalRouter:
                         err_b = target - cov_b
                         if err_b > best_err + 0.01:
                             res_b = y_cal_s[mask] - q_work[mask]
-                            q_del = float(np.quantile(res_b, q_level_target))
+                            q_del = float(np.quantile(res_b, q_level_target, method="higher"))
                             step = self.mvp_step_damp * max(0.0, q_del)
                             if step > 1e-6:
                                 q_cand = np.clip(np.where(mask, q_work + step, q_work), s_lo, s_hi)
@@ -2030,11 +2048,11 @@ class BatchGroupConformalRouter:
             # do not inflate marginal set sizes and under-covered fits re-center onto tau_fs.
             cal_cov = float(np.mean(y_cal_s <= q_work + 1e-12))
             if cal_cov > tau_fs + 0.008:
-                q_res = float(np.quantile(y_cal_s - q_work, tau_fs))
+                q_res = float(np.quantile(y_cal_s - q_work, tau_fs, method="higher"))
                 if q_res < 0.0:
                     self.marginal_shift_ = 0.65 * q_res
             elif cal_cov < tau_fs - 0.005:
-                q_res = float(np.quantile(y_cal_s - q_work, tau_fs))
+                q_res = float(np.quantile(y_cal_s - q_work, tau_fs, method="higher"))
                 if q_res > 0.0:
                     self.marginal_shift_ = 0.65 * q_res
 
