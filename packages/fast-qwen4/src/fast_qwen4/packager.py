@@ -885,6 +885,7 @@ def calibrate_qwen4_mixed_bit(
     rtaq_reserve_frac: float = DEFAULT_RTAQ_RESERVE_FRAC,
     ple_mmap: str = "auto",
     device: str = "cpu",
+    fp32_router: bool = True,
     lock_path: str | Path | None = None,
     min_free_mem_gib: float | None = None,
     free_mem_reader: Callable[[], float | None] | None = None,
@@ -911,6 +912,7 @@ def calibrate_qwen4_mixed_bit(
             rtaq_reserve_frac=rtaq_reserve_frac,
             ple_mmap=ple_mmap,
             device=device,
+            fp32_router=fp32_router,
         )
 
 
@@ -923,9 +925,11 @@ def _calibrate_qwen4_mixed_bit_guarded(
     rtaq_reserve_frac: float = DEFAULT_RTAQ_RESERVE_FRAC,
     ple_mmap: str = "auto",
     device: str = "cpu",
+    fp32_router: bool = True,
 ) -> MixedBitCalibration:
     import mlx.core as mx
 
+    from . import _decode_kernels as decode_kernels
     from ._checkpoint import load_qwen4_model
     from .chat import THINK_C
     from .model import Qwen4Config
@@ -946,6 +950,9 @@ def _calibrate_qwen4_mixed_bit_guarded(
     try:
         if token_sequences is not None:
             encoded_seqs = [list(seq)[: int(max_seq_len)] for seq in token_sequences if len(seq) > 0]
+            if (sdir / "tiktoken.model").is_file() and (sdir / "tokenizer_config.json").is_file():
+                tok = Qwen4Tokenizer(sdir)
+                think_close_ids = set(tok.encode(THINK_C, allow_special=True))
         else:
             tok = Qwen4Tokenizer(sdir)
             think_close_ids = set(tok.encode(THINK_C, allow_special=True))
@@ -962,54 +969,122 @@ def _calibrate_qwen4_mixed_bit_guarded(
             ple_mmap=ple_mmap,
             cold_head=False,
             cold_expert_offload_ratio=0.0,
+            fp32_router=bool(fp32_router),
         )
         try:
-            captured_indices: list[Any] = [None] * l_cnt
-            orig_routes: list[Any] = []
-            for li, layer in enumerate(model.layers):
-                orig_fn = layer.mlp.route
-                orig_routes.append(orig_fn)
+            captured_indices: list[list[Any]] = [[] for _ in range(l_cnt)]
+            active_layer: list[int] = [-1]
+            in_route_hook: list[bool] = [False]
+            patched_attrs: list[tuple[Any, str, bool, Any]] = []
 
-                def _make_hook(layer_i: int, fn):
-                    def _hooked_route(x, *, exact=False):
+            def _patch_attr(obj: Any, attr: str, value: Any) -> None:
+                obj_dict = getattr(obj, "__dict__", None)
+                if obj_dict is not None:
+                    had = attr in obj_dict
+                    prev = obj_dict[attr] if had else None
+                else:
+                    had = hasattr(obj, attr)
+                    prev = getattr(obj, attr) if had else None
+                object.__setattr__(obj, attr, value)
+                patched_attrs.append((obj, attr, had, prev))
+
+            def _make_route_hook(layer_i: int, fn: Any) -> Any:
+                def _hooked_route(x: Any, *, exact: bool = False) -> Any:
+                    prev_l = active_layer[0]
+                    prev_in = in_route_hook[0]
+                    active_layer[0] = layer_i
+                    in_route_hook[0] = True
+                    try:
                         indices, scores = fn(x, exact=exact)
-                        captured_indices[layer_i] = indices.astype(mx.int32)
-                        return indices, scores
+                    finally:
+                        in_route_hook[0] = prev_in
+                        active_layer[0] = prev_l
+                    captured_indices[layer_i].append(indices.astype(mx.int32))
+                    return indices, scores
 
-                    return _hooked_route
+                return _hooked_route
 
-                layer.mlp.route = _make_hook(li, orig_fn)
+            def _make_layer_scope(layer_i: int, fn: Any) -> Any:
+                def _scoped(*args: Any, **kwargs: Any) -> Any:
+                    prev_l = active_layer[0]
+                    active_layer[0] = layer_i
+                    try:
+                        return fn(*args, **kwargs)
+                    finally:
+                        active_layer[0] = prev_l
 
-            for seq in encoded_seqs:
-                think_pos: list[int] = []
-                if think_close_ids:
-                    for pos, tid in enumerate(seq):
-                        if tid in think_close_ids:
-                            # Mark </think> token and immediate neighbor tokens (RTAQ termination window)
-                            for off in (-1, 0, 1):
-                                if 0 <= pos + off < len(seq):
-                                    think_pos.append(pos + off)
-                captured_indices[:] = [None] * l_cnt
-                tok_mx = mx.array(np.asarray([seq], dtype=np.int32), dtype=mx.int32)
-                h = model.forward_hidden(tok_mx)
-                eval_targets = [h, *(arr for arr in captured_indices if arr is not None)]
-                mx.eval(*eval_targets)  # guard: allow-eval
-                for li, arr in enumerate(captured_indices):
-                    if arr is None:
-                        continue
-                    idx_np = np.asarray(arr)  # guard: allow-sync
-                    np.add.at(traffic[li], idx_np.reshape(-1), 1.0)
-                    if think_pos:
-                        rows = idx_np.reshape(-1, idx_np.shape[-1])
-                        for pos in think_pos:
-                            if 0 <= pos < rows.shape[0]:
-                                np.add.at(think_end_counts[li], rows[pos], 1.0)
-                captured_indices[:] = [None] * l_cnt
-                del h
-                mx.clear_cache()
+                return _scoped
 
-            for layer, orig_fn in zip(model.layers, orig_routes):
-                layer.mlp.route = orig_fn
+            def _make_kernel_hook(fn: Any) -> Any:
+                def _hooked_kernel(*args: Any, **kwargs: Any) -> Any:
+                    out = fn(*args, **kwargs)
+                    if not in_route_hook[0]:
+                        target_l = active_layer[0]
+                        if not (0 <= target_l < l_cnt):
+                            target_l = next(
+                                (i for i, chunks in enumerate(captured_indices) if not chunks),
+                                -1,
+                            )
+                        if 0 <= target_l < l_cnt:
+                            captured_indices[target_l].append(out[0].astype(mx.int32))
+                    return out
+
+                return _hooked_kernel
+
+            try:
+                for li, layer in enumerate(model.layers):
+                    mlp = layer.mlp
+                    # Bypass `mlx.nn.Module.__setattr__` (dict subclass) via `object.__setattr__`
+                    # so `self.route(...)` resolves the hook, and scope `components*` so fused
+                    # `_decode_kernels.moe_route_{fp32,b1}` calls attribute to the active layer.
+                    _patch_attr(mlp, "route", _make_route_hook(li, mlp.route))
+                    for scope_name in ("components", "components_sorted"):
+                        if hasattr(mlp, scope_name):
+                            _patch_attr(mlp, scope_name, _make_layer_scope(li, getattr(mlp, scope_name)))
+                for kname in ("moe_route_fp32", "moe_route_b1"):
+                    if hasattr(decode_kernels, kname):
+                        _patch_attr(decode_kernels, kname, _make_kernel_hook(getattr(decode_kernels, kname)))
+
+                for seq in encoded_seqs:
+                    think_pos: list[int] = []
+                    if think_close_ids:
+                        for pos, tid in enumerate(seq):
+                            if tid in think_close_ids:
+                                # Mark </think> token and immediate neighbor tokens (RTAQ termination window)
+                                for off in (-1, 0, 1):
+                                    if 0 <= pos + off < len(seq):
+                                        think_pos.append(pos + off)
+                    for chunks in captured_indices:
+                        chunks.clear()
+                    tok_mx = mx.array(np.asarray([seq], dtype=np.int32), dtype=mx.int32)
+                    h = model.forward_hidden(tok_mx)
+                    eval_targets = [h, *(arr for chunks in captured_indices for arr in chunks)]
+                    mx.eval(*eval_targets)  # guard: allow-eval
+                    for li, chunks in enumerate(captured_indices):
+                        if not chunks:
+                            continue
+                        if len(chunks) == 1:
+                            idx_np = np.asarray(chunks[0])  # guard: allow-sync
+                            rows = idx_np.reshape(-1, idx_np.shape[-1])
+                        else:
+                            rows = np.concatenate(
+                                [np.asarray(arr).reshape(-1, arr.shape[-1]) for arr in chunks],  # guard: allow-sync
+                                axis=0,
+                            )
+                        np.add.at(traffic[li], rows.reshape(-1), 1.0)
+                        if think_pos:
+                            for pos in think_pos:
+                                if 0 <= pos < rows.shape[0]:
+                                    np.add.at(think_end_counts[li], rows[pos], 1.0)
+                        chunks.clear()
+                    del h
+                    mx.clear_cache()
+            finally:
+                for obj, attr, had, prev in reversed(patched_attrs):
+                    if had:
+                        object.__setattr__(obj, attr, prev)
+                    else:
+                        object.__delattr__(obj, attr)
         finally:
             model.close()
             del model
@@ -1039,6 +1114,7 @@ def _calibrate_qwen4_mixed_bit_guarded(
             "max_seq_len": int(max_seq_len),
             "rtaq_reserve_frac": float(rtaq_reserve_frac),
             "rtaq_pinned": int(np.sum(rtaq_mask)),
+            "fp32_router": bool(fp32_router),
         },
     )
 
@@ -2119,6 +2195,7 @@ def _encode_omx_proj_from_reader(
                 hp[s0:s1] = np.asarray(p_mx, dtype=np.dtype("<u4"))
                 hm[s0:s1] = np.asarray(m_mx, dtype=np.dtype("<u4"))
                 del w_c, p_mx, m_mx
+                mx.clear_cache()
             wire[f"{proj_prefix}.hot_weight"] = ("U32", tuple(int(d) for d in hp.shape), hp.tobytes(order="C"))
             wire[f"{proj_prefix}.hot_scales"] = ("U32", tuple(int(d) for d in hm.shape), hm.tobytes(order="C"))
             del hp, hm
@@ -2166,6 +2243,7 @@ def _encode_omx_proj_from_reader(
             cp[s0:s1] = np.asarray(p_mx, dtype=np.dtype("<u4"))
             cm[s0:s1] = np.asarray(m_mx, dtype=np.dtype("<u4"))
             del w_c, p_mx, m_mx
+            mx.clear_cache()
         wire[f"{proj_prefix}.xort_packed"] = ("U32", tuple(int(d) for d in cp.shape), cp.tobytes(order="C"))
         wire[f"{proj_prefix}.xort_meta"] = ("U32", tuple(int(d) for d in cm.shape), cm.tobytes(order="C"))
         del cp, cm
@@ -2660,6 +2738,17 @@ def _plan_protected_trunk_compression(
     allow_lossy_cold_repack: bool,
     scale_dtype: str,
     kl_frozen_layer: np.ndarray | None,
+    trunk_lambda_base: Mapping[str, float] | None = None,
+    trunk_distortions: Mapping[str, Mapping[float, float]] | None = None,
+    budget_regime: str = "storage",
+    trunk_solver: str = "rushton",
+    pi_counts_or_probs: np.ndarray | None = None,
+    expert_distortion: np.ndarray | None = None,
+    top_k: int | None = None,
+    expert_params: int = 0,
+    expert_hot_bpw: float = 3.25,
+    expert_cold_bpw: float = 2.25,
+    joint_uma_budget_bytes: int | None = None,
 ) -> tuple[
     dict[str, tuple[int, int]],
     dict[str, dict[str, Any]],
@@ -2671,6 +2760,55 @@ def _plan_protected_trunk_compression(
         allocate_joint_trunk_moe_rushton,
         classify_protected_trunk_tensor,
     )
+
+    if not isinstance(trunk_solver, str) or trunk_solver not in ("rushton", "rco"):
+        raise ValueError(f"trunk_solver must be 'rushton' or 'rco', got {trunk_solver!r}")
+    if not isinstance(budget_regime, str) or budget_regime not in ("storage", "decode_read"):
+        raise ValueError(f"budget_regime must be 'storage' or 'decode_read', got {budget_regime!r}")
+
+    norm_lambda_base: dict[str, float] = {}
+    if trunk_lambda_base is not None:
+        if not isinstance(trunk_lambda_base, Mapping):
+            raise ValueError("trunk_lambda_base must be a mapping of stem -> non-negative float")
+        for raw_k, raw_v in trunk_lambda_base.items():
+            if not isinstance(raw_k, str) or not raw_k.strip():
+                raise ValueError(f"trunk_lambda_base keys must be non-empty str, got {raw_k!r}")
+            if isinstance(raw_v, (bool, np.bool_)) or not isinstance(raw_v, (int, float, np.number)):
+                raise ValueError(f"trunk_lambda_base[{raw_k!r}] must be finite numeric, got {raw_v!r}")
+            fv = float(raw_v)
+            if not math.isfinite(fv) or fv < 0.0:
+                raise ValueError(f"trunk_lambda_base[{raw_k!r}] must be finite and >= 0, got {raw_v!r}")
+            ck_lam = _canonical_omx_key(raw_k.strip())
+            if ck_lam in norm_lambda_base and not math.isclose(norm_lambda_base[ck_lam], fv, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(f"Conflicting trunk_lambda_base entries for canonical stem {ck_lam!r}")
+            norm_lambda_base[ck_lam] = fv
+
+    norm_trunk_dist: dict[str, dict[float, float]] = {}
+    if trunk_distortions is not None:
+        if not isinstance(trunk_distortions, Mapping):
+            raise ValueError("trunk_distortions must be a mapping of stem -> {bpw: distortion}")
+        for raw_k, raw_map in trunk_distortions.items():
+            if not isinstance(raw_k, str) or not raw_k.strip():
+                raise ValueError(f"trunk_distortions keys must be non-empty str, got {raw_k!r}")
+            if not isinstance(raw_map, Mapping):
+                raise ValueError(f"trunk_distortions[{raw_k!r}] must be a mapping")
+            ck_d = _canonical_omx_key(raw_k.strip())
+            parsed_d: dict[float, float] = {}
+            for dk, dv in raw_map.items():
+                if isinstance(dk, (bool, np.bool_)) or not isinstance(dk, (int, float, np.number)):
+                    raise ValueError(f"trunk_distortions[{raw_k!r}] key must be positive finite numeric, got {dk!r}")
+                fk = float(dk)
+                if not math.isfinite(fk) or fk <= 0.0:
+                    raise ValueError(f"trunk_distortions[{raw_k!r}] key must be positive finite numeric, got {dk!r}")
+                if isinstance(dv, (bool, np.bool_)) or not isinstance(dv, (int, float, np.number)):
+                    raise ValueError(f"trunk_distortions[{raw_k!r}][{dk!r}] must be non-negative finite numeric, got {dv!r}")
+                fdv = float(dv)
+                if not math.isfinite(fdv) or fdv < 0.0:
+                    raise ValueError(f"trunk_distortions[{raw_k!r}][{dk!r}] must be non-negative finite numeric, got {dv!r}")
+                parsed_d[fk] = fdv
+            if ck_d in norm_trunk_dist and norm_trunk_dist[ck_d] != parsed_d:
+                raise ValueError(f"Conflicting trunk_distortions entries for canonical stem {ck_d!r}")
+            norm_trunk_dist[ck_d] = parsed_d
 
     dt_norm = str(scale_dtype).strip().lower()
     target_scale_itemsize = 4 if dt_norm in ("float32", "f32", "fp32") else 2
@@ -2832,13 +2970,14 @@ def _plan_protected_trunk_compression(
             src_bpw = float(src_info["bpw"])
             src_nb = int(rec["src_nbytes"])
             exp_spec = rec["explicit_spec"]
+            lam_base = norm_lambda_base.get(rec["canon_stem"], 1.0)
             if rec["is_pinned"] or src_info["mode"] == "fp8":
                 trunk_blocks.append(
                     {
                         "name": rec["canon_stem"],
                         "layer": rec["layer"],
                         "n_params": n_out * k_in,
-                        "lambda_base": 1.0,
+                        "lambda_base": lam_base,
                         "current_bpw": src_bpw,
                         "shape": (n_out, k_in),
                         "pinned": True,
@@ -2865,7 +3004,7 @@ def _plan_protected_trunk_compression(
                         "name": rec["canon_stem"],
                         "layer": rec["layer"],
                         "n_params": n_out * k_in,
-                        "lambda_base": 1.0,
+                        "lambda_base": lam_base,
                         "current_bpw": eb,
                         "shape": (n_out, k_in),
                         "pinned": True,
@@ -2887,7 +3026,7 @@ def _plan_protected_trunk_compression(
                         "name": rec["canon_stem"],
                         "layer": rec["layer"],
                         "n_params": n_out * k_in,
-                        "lambda_base": 1.0,
+                        "lambda_base": lam_base,
                         "current_bpw": src_bpw,
                         "shape": (n_out, k_in),
                         "pinned": True,
@@ -2910,19 +3049,55 @@ def _plan_protected_trunk_compression(
                 "name": rec["canon_stem"],
                 "layer": rec["layer"],
                 "n_params": n_out * k_in,
-                "lambda_base": 1.0,
+                "lambda_base": lam_base,
                 "current_bpw": src_bpw,
                 "shape": (n_out, k_in),
                 "pinned": False,
                 "bytes_by_bpw": bytes_map,
             }
-            if len(valid_bpws) != len(norm_trunk_opts):
+            stem_dist = norm_trunk_dist.get(rec["canon_stem"])
+            if stem_dist is not None:
+                matched_dist: dict[float, float] = {}
+                for b in valid_bpws:
+                    for dk, dv in stem_dist.items():
+                        if math.isclose(dk, b, rel_tol=0.0, abs_tol=1e-9):
+                            matched_dist[b] = dv
+                            break
+                blk["distortions"] = matched_dist
+            elif len(valid_bpws) != len(norm_trunk_opts):
                 blk["distortions"] = {b: float(2.0 ** (-2.0 * b)) for b in valid_bpws}
             trunk_blocks.append(blk)
             free_recs.append((rec, valid_bpws, bytes_map))
 
         if free_recs:
-            if trunk_budget_bytes is not None:
+            has_joint_moe = pi_counts_or_probs is not None
+            if joint_uma_budget_bytes is not None and not has_joint_moe:
+                raise ValueError("joint_uma_budget_bytes requires pi_counts_or_probs")
+            if has_joint_moe and joint_uma_budget_bytes is not None:
+                if trunk_budget_bytes is not None or trunk_target_bpw is not None:
+                    raise ValueError(
+                        "Specify either joint_uma_budget_bytes or trunk_budget_bytes/trunk_target_bpw, not both"
+                    )
+                if (
+                    isinstance(joint_uma_budget_bytes, (bool, np.bool_))
+                    or not isinstance(joint_uma_budget_bytes, (int, np.integer))
+                    or int(joint_uma_budget_bytes) < 0
+                ):
+                    raise ValueError(
+                        f"joint_uma_budget_bytes must be a non-negative int, got {joint_uma_budget_bytes!r}"
+                    )
+                if int(joint_uma_budget_bytes) < int(non2d_trunk_bytes):
+                    raise ValueError(
+                        f"Infeasible joint_uma_budget_bytes={int(joint_uma_budget_bytes)}: "
+                        f"below fixed non-2D trunk floor ({int(non2d_trunk_bytes)} B)."
+                    )
+                eff_budget: int | None = int(joint_uma_budget_bytes) - int(non2d_trunk_bytes)
+            elif trunk_budget_bytes is not None:
+                if has_joint_moe and int(expert_params) > 0:
+                    raise ValueError(
+                        "Pass joint_uma_budget_bytes (not trunk-only trunk_budget_bytes) when "
+                        "supplying pi_counts_or_probs with expert_params > 0"
+                    )
                 if int(trunk_budget_bytes) < int(non2d_trunk_bytes):
                     raise ValueError(
                         f"Infeasible trunk_budget_bytes={int(trunk_budget_bytes)}: "
@@ -2930,7 +3105,7 @@ def _plan_protected_trunk_compression(
                         f"by {int(non2d_trunk_bytes) - int(trunk_budget_bytes)} B."
                     )
                 min_free_2d = sum(min(int(bmap[b]) for b in vbpws) for _rec, vbpws, bmap in free_recs)
-                eff_budget: int | None = int(trunk_budget_bytes) - int(non2d_trunk_bytes)
+                eff_budget = int(trunk_budget_bytes) - int(non2d_trunk_bytes)
                 if eff_budget < int(pinned_bytes_est) + int(min_free_2d):
                     min_tot = int(non2d_trunk_bytes) + int(pinned_bytes_est) + int(min_free_2d)
                     raise ValueError(
@@ -2940,6 +3115,11 @@ def _plan_protected_trunk_compression(
                         f"exceeds budget by {min_tot - int(trunk_budget_bytes)} B."
                     )
             elif trunk_target_bpw is not None:
+                if has_joint_moe and int(expert_params) > 0:
+                    raise ValueError(
+                        "Pass joint_uma_budget_bytes (not trunk-only trunk_target_bpw) when "
+                        "supplying pi_counts_or_probs with expert_params > 0"
+                    )
                 tb_canon = _canonical_bpw(trunk_target_bpw)
                 free_target = 0
                 for _rec, vbpws, bmap in free_recs:
@@ -2956,18 +3136,46 @@ def _plan_protected_trunk_compression(
                 )
             else:
                 coupling[:num_layers] = 1.0
-            # Trunk-only solve (`pi_counts_or_probs=None` -> `has_moe=False`); Wave 0B lossy
-            # MoE expert repacks are already gated upstream by `_check_omx_lossy_fences`.
             src_fmt = (
                 "bf16"
                 if (has_bf16_source or not base_is_quantized)
                 else ("oQ4e" if base_is_bit_exact_q4_g64 else None)
             )
+            moe_kwargs: dict[str, Any] = {}
+            if has_joint_moe:
+                pi_arr = np.asarray(pi_counts_or_probs, dtype=np.float64)
+                n_moe_l = int(pi_arr.shape[0]) if pi_arr.ndim >= 1 else 0
+                if kl_frozen_layer is not None and kl_frozen_layer.size >= n_moe_l:
+                    kl_moe = np.maximum(np.asarray(kl_frozen_layer[:n_moe_l], dtype=np.float64), 0.0)
+                else:
+                    kl_moe = np.ones((n_moe_l,), dtype=np.float64)
+                    copy_n = min(n_moe_l, coupling.shape[0])
+                    if copy_n > 0:
+                        kl_moe[:copy_n] = coupling[:copy_n]
+                eff_top_k = (
+                    top_k
+                    if top_k is not None
+                    else int(getattr(config, "num_experts_per_tok", 1) or 1)
+                )
+                moe_kwargs = {
+                    "pi_counts_or_probs": pi_counts_or_probs,
+                    "kl_frozen_moe": kl_moe,
+                    "expert_distortion": expert_distortion,
+                    "top_k": eff_top_k,
+                    "expert_params": int(expert_params),
+                    "expert_hot_bpw": float(expert_hot_bpw),
+                    "expert_cold_bpw": float(expert_cold_bpw),
+                }
+            # When `pi_counts_or_probs is None`, this is a trunk-only solve (MoE `n_hot` is solved
+            # separately in `pack_omx_xort_checkpoint` under its own budget, and Wave 0B lossy MoE
+            # repacks are already gated upstream by `_check_omx_lossy_fences`).
             rushton_res = allocate_joint_trunk_moe_rushton(
                 trunk_blocks,
                 moe_coupling=coupling,
                 router_aware=True,
                 uma_budget_bytes=eff_budget,
+                budget_regime=budget_regime,
+                solver=trunk_solver,
                 trunk_options_bpw=tuple(float(b) for b in norm_trunk_opts),
                 r_min_trunk=min(4.0, float(min(norm_trunk_opts))),
                 r_max_trunk=max(8.5, float(max(norm_trunk_opts))),
@@ -2975,6 +3183,7 @@ def _plan_protected_trunk_compression(
                 expert_source_format=src_fmt,
                 allow_lossy_cold_repack=allow_lossy_cold_repack,
                 mhc_pin=not allow_low_bit_mhc,
+                **moe_kwargs,
             )
             solved_bpw = rushton_res["trunk_bpw"]
             for rec, _vbpws, _bmap in free_recs:
@@ -3161,6 +3370,9 @@ def pack_omx_xort_checkpoint(
     extra_pinned_trunk: Sequence[str] = _DEFAULT_EXTRA_PINNED_TRUNK,
     allow_lossy_trunk_repack: bool = False,
     allow_low_bit_mhc: bool = False,
+    trunk_solver: str = "rushton",
+    trunk_lambda_base: Mapping[str, float] | None = None,
+    trunk_distortions: Mapping[str, Mapping[float, float]] | None = None,
 ) -> PackOmxReport:
     """Stream-pack a Qwen4 checkpoint into `omx_xort_v1` (`oMX-Q4X2`, `oMX-XORT32`, or uniform `xort`).
 
@@ -3205,6 +3417,8 @@ def pack_omx_xort_checkpoint(
     ):
         if not isinstance(bval, bool):
             raise ValueError(f"{bname} must be a bool, got {type(bval).__name__}")
+    if not isinstance(trunk_solver, str) or trunk_solver not in ("rushton", "rco"):
+        raise ValueError(f"trunk_solver must be 'rushton' or 'rco', got {trunk_solver!r}")
     if isinstance(bitwoven_chunk_rows, bool) or int(bitwoven_chunk_rows) < 1:
         raise ValueError(f"bitwoven_chunk_rows must be a positive int, got {bitwoven_chunk_rows!r}")
     norm_trunk_target_bpw: float | None = None
@@ -3317,6 +3531,9 @@ def pack_omx_xort_checkpoint(
             extra_pinned_canon=extra_pinned_canon,
             allow_lossy_trunk_repack=bool(allow_lossy_trunk_repack),
             allow_low_bit_mhc=bool(allow_low_bit_mhc),
+            trunk_solver=trunk_solver,
+            trunk_lambda_base=trunk_lambda_base,
+            trunk_distortions=trunk_distortions,
         )
 
 
@@ -3373,6 +3590,9 @@ def _pack_omx_xort_checkpoint_guarded(
     extra_pinned_canon: frozenset[str],
     allow_lossy_trunk_repack: bool,
     allow_low_bit_mhc: bool,
+    trunk_solver: str = "rushton",
+    trunk_lambda_base: Mapping[str, float] | None = None,
+    trunk_distortions: Mapping[str, Mapping[float, float]] | None = None,
 ) -> PackOmxReport:
     import mlx.core as mx
     from .model import Qwen4Config
@@ -3763,6 +3983,10 @@ def _pack_omx_xort_checkpoint_guarded(
                 allow_lossy_cold_repack=allow_lossy_cold_repack,
                 scale_dtype=scale_dtype,
                 kl_frozen_layer=cal_kl_frozen,
+                trunk_lambda_base=trunk_lambda_base,
+                trunk_distortions=trunk_distortions,
+                budget_regime=budget_regime,
+                trunk_solver=trunk_solver,
             )
         )
 
@@ -3808,6 +4032,10 @@ def _pack_omx_xort_checkpoint_guarded(
         "allow_lossy_trunk_repack": bool(allow_lossy_trunk_repack),
         "allow_low_bit_mhc": bool(allow_low_bit_mhc),
     }
+    if trunk_solver != "rushton":
+        pack_options["trunk_solver"] = trunk_solver
+    if use_rushton_trunk and budget_regime != "storage":
+        pack_options["trunk_budget_regime"] = budget_regime
 
     plan_targets_json, plan_targets_sha = _compute_trunk_plan_digest(trunk_targets)
     if resume:
