@@ -150,6 +150,44 @@ def _cached_u32_1(val: int) -> mx.array:
     return mx.array([int(val)], dtype=mx.uint32)
 
 
+_TWO_PI_OVER_2P64: float = (2.0 * math.pi) / float(1 << 64)
+
+
+def _rope_phase_inc_tables(dims: int, theta: float) -> tuple[mx.array, mx.array, mx.array]:
+    """Compute FP32 `inv_freq` and FP64-derived Q0.64 phase increments (`uint64` + packed `uint32` lo/hi)."""
+    if not dims:
+        return (
+            mx.zeros((0,), dtype=mx.float32),
+            mx.zeros((0,), dtype=mx.uint64),
+            mx.zeros((0,), dtype=mx.uint32),
+        )
+    half = dims // 2
+    theta_f = float(theta)
+    dims_f = float(dims)
+    two_pi = 2.0 * math.pi
+    scale_u64 = float(1 << 64)
+    mask64 = (1 << 64) - 1
+    inv_f64 = [1.0 / (theta_f ** ((2.0 * i) / dims_f)) for i in range(half)]
+    w_u64 = [int(round(((f / two_pi) % 1.0) * scale_u64)) & mask64 for f in inv_f64]
+    w_u32: list[int] = []
+    for w in w_u64:
+        w_u32.append(w & 0xFFFFFFFF)
+        w_u32.append((w >> 32) & 0xFFFFFFFF)
+    return (
+        mx.array(inv_f64, dtype=mx.float32),
+        mx.array(w_u64, dtype=mx.uint64),
+        mx.array(w_u32, dtype=mx.uint32),
+    )
+
+
+@mx.compile
+def _modular_phase_rad(positions, phase_inc_u64):
+    # Exact two's-complement mod-2^64 phase accumulation (mirrors `qsa_indexer_32b` Q0.64 turns)
+    # before scaling the signed fractional turn in [-0.5, 0.5) to FP32 radians in [-pi, pi].
+    prod = positions.astype(mx.int64).astype(mx.uint64) * phase_inc_u64
+    return prod.astype(mx.int64).astype(mx.float32) * _TWO_PI_OVER_2P64
+
+
 @mx.compile
 def _rotate(x, angles):
     half = angles.shape[-1]
@@ -164,8 +202,9 @@ def _rotate(x, angles):
 def _rotary_kernel():
     return mx.fast.metal_kernel(
         name="qwen4_mrope",
-        input_names=["x", "positions", "freq", "selector"],
+        input_names=["x", "positions", "w_u32", "selector"],
         output_names=["y"],
+        header=f"constant constexpr float TWO_PI_OVER_2P64 = {_TWO_PI_OVER_2P64:.12e}f;\n",
         source="""
             uint i = thread_position_in_grid.x;
             uint width = x_shape[3];
@@ -183,9 +222,12 @@ def _rotary_kernel():
             }
             uint b = row / (heads * time);
             uint axis = MULTI ? uint(selector[f]) : 0;
-            float angle = float(positions[(axis * batches + b) * time + row % time]) * freq[f];
-            float c = metal::cos(angle);
-            float s = metal::sin(angle);
+            ulong w = ulong(w_u32[2u * f]) | (ulong(w_u32[2u * f + 1u]) << 32);
+            ulong pos_u = ulong(long(positions[(axis * batches + b) * time + row % time]));
+            long ph_s = as_type<long>(pos_u * w);
+            float angle = float(ph_s) * TWO_PI_OVER_2P64;
+            float c;
+            float s = metal::sincos(angle, c);
             float a = float(x[base + f]);
             float z = float(x[base + f + HALF]);
             y[base + f] = static_cast<ACT>(a * c - z * s);
@@ -209,10 +251,9 @@ class Qwen4RotaryEmbedding:
         if dims < 0 or dims % 2 or len(section) != 3:
             raise ValueError("rotary dims must be even and MRoPE needs three sections")
         self.dims = dims
-        self.inv_freq = (
-            1.0 / (theta ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims))
-            if dims
-            else mx.zeros((0,), dtype=mx.float32)
+        self.theta = float(theta)
+        self.inv_freq, self._phase_inc_u64, self._phase_inc_u32 = _rope_phase_inc_tables(
+            dims, self.theta
         )
         axes = [0] * (dims // 2)
         for axis in (1, 2):
@@ -227,10 +268,12 @@ class Qwen4RotaryEmbedding:
         if self.dims > d:
             raise ValueError("rotary width exceeds head width")
         positions = _position_ids(position_ids, b, t)
+        if b == 0 or h == 0 or t == 0:
+            return x
         if mx.default_device() == mx.gpu and mx.metal.is_available():
             work = b * h * t * (d - self.dims // 2)
             return _rotary_kernel()(
-                inputs=[x, positions, self.inv_freq, self.selector],
+                inputs=[x, positions, self._phase_inc_u32, self.selector],
                 template=[
                     ("ACT", x.dtype),
                     ("HALF", self.dims // 2),
@@ -245,7 +288,7 @@ class Qwen4RotaryEmbedding:
             positions = mx.take(positions, self.selector, axis=0).transpose(1, 2, 0)
         else:
             positions = positions[..., None]
-        return _rotate(x, positions.astype(mx.float32) * self.inv_freq)
+        return _rotate(x, _modular_phase_rad(positions, self._phase_inc_u64))
 
 
 def _steps(length):
