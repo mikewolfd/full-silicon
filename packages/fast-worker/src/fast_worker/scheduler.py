@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import math
+import time
 from typing import Any, Protocol, runtime_checkable
 
 from .models import (
@@ -102,6 +103,15 @@ def _match_chip_or_list(actual: str, expected: Any) -> bool:
     if isinstance(expected, (list, tuple, set)):
         return any(_normalize_chip_token(str(v)) == norm_actual for v in expected)
     return _normalize_chip_token(str(expected)) == norm_actual
+
+
+def _is_paused_gpu_job(job: JobRecord) -> bool:
+    """Return True iff ``job`` is a cooperatively paused ``gpu_pausable`` GPU job."""
+    return bool(
+        job.workload_class in GPU_WORKLOAD_CLASSES
+        and job.gpu_pausable
+        and job.paused
+    )
 
 
 @dataclass(frozen=True)
@@ -485,8 +495,18 @@ class BoPFAgedSJFPolicy:
         # 4. Per-node queue concurrency cap.
         # For strict jobs, do not let an active managed job ON THIS NODE short-circuit
         # before strict-drain evaluation (prevents gpu_decode/ane_light livelock).
-        node_q_active = sum(1 for j in active_jobs if j.queue == queue.name)
-        q_active = queue_active_count if queue_active_count is not None else node_q_active
+        # Cooperatively paused gpu_pausable jobs release their GPU concurrency slot.
+        node_q_paused_gpu = sum(
+            1 for j in active_jobs if j.queue == queue.name and _is_paused_gpu_job(j)
+        )
+        node_q_active = sum(
+            1 for j in active_jobs if j.queue == queue.name and not _is_paused_gpu_job(j)
+        )
+        q_active = (
+            max(0, queue_active_count - node_q_paused_gpu)
+            if queue_active_count is not None
+            else node_q_active
+        )
         other_q_active = max(0, q_active - node_q_active)
         if not is_strict:
             if q_active >= queue.max_concurrent:
@@ -549,14 +569,18 @@ class BoPFAgedSJFPolicy:
                 is_strict
                 and is_cltm_only
                 and not bool(tel.external_flock_held)
-                and (bool(active_jobs) or node.reserved_strict_job_id == job.job_id)
+                and (
+                    any(not _is_paused_gpu_job(j) for j in active_jobs)
+                    or node.reserved_strict_job_id == job.job_id
+                )
             ):
                 # fs-zk8k: Do not let non-critical GPU CLTM clamping caused by an active
                 # managed job (or decaying right after drain while reserved) short-circuit
                 # strict-drain reservation; otherwise new gpu_decode jobs continuously cut
                 # ahead and re-heat the GPU indefinitely.
                 has_other_p, other_p_reason = self._has_non_cltm_pressure(
-                    node, has_active_managed=bool(active_jobs)
+                    node,
+                    has_active_managed=any(not _is_paused_gpu_job(j) for j in active_jobs),
                 )
                 if has_other_p:
                     return AdmissionDecision(
@@ -584,7 +608,20 @@ class BoPFAgedSJFPolicy:
 
         # The agent synchronously retires or reuses its one idle process
         # before any new GPU job. CPU/ANE jobs may overlap it.
-        active_mem_gb = sum(j.mem_gb for j in active_jobs)
+        paused_gpu_uma_gb = (
+            sum(
+                max(0.0, float(j.paused_gpu_uma_mib))
+                for j in active_jobs
+                if _is_paused_gpu_job(j)
+            )
+            / 1024.0
+        )
+        active_mem_gb = sum(
+            (max(0.0, float(j.paused_gpu_uma_mib)) / 1024.0)
+            if _is_paused_gpu_job(j)
+            else j.mem_gb
+            for j in active_jobs
+        )
         # A claim snapshot can precede the GPU job's completion by a few
         # milliseconds. Its process can still be resident after the store
         # removes the job from active_jobs.
@@ -601,6 +638,23 @@ class BoPFAgedSJFPolicy:
                 False,
                 f"uma_budget_exceeded({active_mem_gb + job.mem_gb:.1f}>{max_uma_gb:.1f})",
             )
+
+        # Strict and paired zero-swap Row-61 benchmarks must reserve headroom for paused GPU
+        # jobs' residual UMA (which may sit in Inactive/reclaimable pages after madvise) so
+        # allocating benchmark tensors never swaps a paused GPU job.
+        if (is_strict or job.quiesce == QuiesceMode.PAIRED) and paused_gpu_uma_gb > 0.0:
+            required_min_free_gb = max(float(job.min_free_mem_gb), float(job.mem_gb))
+            if tel.free_uma_gb is None:
+                return AdmissionDecision(
+                    False,
+                    f"paused_gpu_uma_risk(free_uma_unknown,paused={paused_gpu_uma_gb:.1f})",
+                )
+            base_free_uma = float(tel.free_uma_gb)
+            if (base_free_uma - paused_gpu_uma_gb) + 1e-9 < required_min_free_gb:
+                return AdmissionDecision(
+                    False,
+                    f"paused_gpu_uma_risk({base_free_uma:.1f}-{paused_gpu_uma_gb:.1f}<{required_min_free_gb:.1f})",
+                )
 
         effective_free_uma = (
             tel.free_uma_gb
@@ -635,21 +689,29 @@ class BoPFAgedSJFPolicy:
         ]
         if active_bench:
             return AdmissionDecision(False, "active_exclusive_bench")
-        active_paired = [j for j in active_jobs if j.quiesce == QuiesceMode.PAIRED]
+        active_paired = [
+            j
+            for j in active_jobs
+            if j.quiesce == QuiesceMode.PAIRED and not _is_paused_gpu_job(j)
+        ]
         if active_paired:
             return AdmissionDecision(False, "active_paired_bench")
 
-        active_gpu = [j for j in active_jobs if j.workload_class in GPU_WORKLOAD_CLASSES]
-        active_gpu_decode_or_train = [
+        active_gpu = [
             j
             for j in active_jobs
+            if j.workload_class in GPU_WORKLOAD_CLASSES and not _is_paused_gpu_job(j)
+        ]
+        active_gpu_decode_or_train = [
+            j
+            for j in active_gpu
             if j.workload_class in (WorkloadClass.GPU_DECODE, WorkloadClass.GPU_TRAIN)
         ]
         active_headroom_gpu = [
             j for j in active_gpu_decode_or_train if j.quiesce == QuiesceMode.HEADROOM
         ]
         active_gpu_prefill = [
-            j for j in active_jobs if j.workload_class == WorkloadClass.GPU_PREFILL
+            j for j in active_gpu if j.workload_class == WorkloadClass.GPU_PREFILL
         ]
         active_ane = [j for j in active_jobs if j.workload_class in ANE_WORKLOAD_CLASSES]
         active_ane_heavy = [
@@ -657,7 +719,9 @@ class BoPFAgedSJFPolicy:
         ]
         active_cpu = [j for j in active_jobs if j.workload_class in CPU_WORKLOAD_CLASSES]
         active_mem = [j for j in active_jobs if j.workload_class in MEM_WORKLOAD_CLASSES]
-        active_cpu_cores = sum(j.cpu_cores for j in active_jobs)
+        active_cpu_cores = sum(
+            j.cpu_cores for j in active_jobs if not _is_paused_gpu_job(j)
+        )
 
         ext_contenders = int(tel.external_contenders) if tel.external_contenders is not None else 0
         agx_util = float(tel.agx_util_pct) if tel.agx_util_pct is not None else 0.0
@@ -668,8 +732,10 @@ class BoPFAgedSJFPolicy:
                 return AdmissionDecision(False, "cpu_headroom_unknown")
             # A claim made since the sample may consume cores that still appear idle.
             new_claim_cores = sum(
-                j.cpu_cores for j in active_jobs
-                if j.started_at is None or j.started_at >= tel.sampled_at
+                j.cpu_cores
+                for j in active_jobs
+                if not _is_paused_gpu_job(j)
+                and (j.started_at is None or j.started_at >= tel.sampled_at)
             )
             # Node and coordinator clocks may differ. Also cover unsampled reservations
             # using the agent's own count from the same heartbeat.
@@ -694,7 +760,7 @@ class BoPFAgedSJFPolicy:
                     return AdmissionDecision(
                         False, f"paired_swap_delta({swap_delta:.1f}MiB)"
                     )
-                if active_jobs:
+                if any(not _is_paused_gpu_job(j) for j in active_jobs):
                     return AdmissionDecision(False, "paired_active_managed_jobs")
 
         if is_strict:
@@ -849,7 +915,8 @@ class BoPFAgedSJFPolicy:
                 new_claim_cores = sum(
                     j.cpu_cores
                     for j in active_jobs
-                    if j.started_at is None or j.started_at >= tel.sampled_at
+                    if not _is_paused_gpu_job(j)
+                    and (j.started_at is None or j.started_at >= tel.sampled_at)
                 )
                 new_claim_cores = max(new_claim_cores, active_cpu_cores - tel.active_cpu_cores)
                 live_idle = max(0.0, float(tel.idle_cpu_cores) - new_claim_cores)
@@ -864,7 +931,8 @@ class BoPFAgedSJFPolicy:
                 active_sme2 = sum(
                     1
                     for j in active_jobs
-                    if j.require.get("uses_sme2") or j.prefer.get("uses_sme2")
+                    if not _is_paused_gpu_job(j)
+                    and (j.require.get("uses_sme2") or j.prefer.get("uses_sme2"))
                 )
                 if active_sme2 >= sme2_cap:
                     return AdmissionDecision(
@@ -936,7 +1004,8 @@ class BoPFAgedSJFPolicy:
                 new_claim_cores = sum(
                     j.cpu_cores
                     for j in active_jobs
-                    if j.started_at is None or j.started_at >= tel.sampled_at
+                    if not _is_paused_gpu_job(j)
+                    and (j.started_at is None or j.started_at >= tel.sampled_at)
                 )
                 new_claim_cores = max(new_claim_cores, active_cpu_cores - tel.active_cpu_cores)
                 live_idle = max(0.0, float(tel.idle_cpu_cores) - new_claim_cores)
@@ -1060,7 +1129,12 @@ class BoPFAgedSJFPolicy:
         breakdown["coolness"] = round(coolness, 4)
 
         # 2. DRFH fractional UMA & CPU headroom after placing job.
-        active_mem = sum(j.mem_gb for j in active_jobs)
+        active_mem = sum(
+            (max(0.0, float(j.paused_gpu_uma_mib)) / 1024.0)
+            if _is_paused_gpu_job(j)
+            else j.mem_gb
+            for j in active_jobs
+        )
         max_uma = max(1e-6, caps.mem_gb * cfg.max_uma_fraction)
         projected_uma_headroom = max(0.0, (max_uma - (active_mem + job.mem_gb)) / max_uma)
         if tel.free_uma_gb is not None and caps.mem_gb > 0:
@@ -1069,7 +1143,9 @@ class BoPFAgedSJFPolicy:
         else:
             uma_headroom_frac = projected_uma_headroom
 
-        active_cores = sum(j.cpu_cores for j in active_jobs)
+        active_cores = sum(
+            j.cpu_cores for j in active_jobs if not _is_paused_gpu_job(j)
+        )
         total_cores = max(1, caps.cpu_cores)
         cpu_headroom_frac = max(0.0, (total_cores - (active_cores + job.cpu_cores)) / total_cores)
 
@@ -1077,7 +1153,9 @@ class BoPFAgedSJFPolicy:
             drfh_headroom = 10.0 * uma_headroom_frac + 10.0 * cpu_headroom_frac
         else:
             drfh_headroom = 20.0 * uma_headroom_frac + 5.0 * cpu_headroom_frac
-            if tel.burden_state == BurdenState.IDLE and not active_jobs:
+            if tel.burden_state == BurdenState.IDLE and not any(
+                not _is_paused_gpu_job(j) for j in active_jobs
+            ):
                 drfh_headroom += 5.0
         breakdown["drfh_headroom"] = round(drfh_headroom, 4)
 
@@ -1143,12 +1221,19 @@ class BoPFAgedSJFPolicy:
             if uma_headroom_frac >= 0.25:
                 fit_ratio = min(1.0, max(0.0, job.mem_gb / max(1.0, caps.mem_gb)))
                 fit_bonus += 8.0 * fit_ratio
-            if active_jobs and uma_headroom_frac >= 0.30 and cpu_headroom_frac >= 0.25:
+            if (
+                any(not _is_paused_gpu_job(j) for j in active_jobs)
+                and uma_headroom_frac >= 0.30
+                and cpu_headroom_frac >= 0.25
+            ):
                 fit_bonus += 4.0
         elif job.workload_class in MEM_WORKLOAD_CLASSES and job.quiesce != QuiesceMode.STRICT:
             if caps.gpu_cores == 0 and uma_headroom_frac >= 0.25:
                 fit_bonus += 10.0
-            if any(j.workload_class in GPU_WORKLOAD_CLASSES for j in active_jobs):
+            if any(
+                j.workload_class in GPU_WORKLOAD_CLASSES and not _is_paused_gpu_job(j)
+                for j in active_jobs
+            ):
                 fit_bonus -= 15.0
         breakdown["fit"] = round(fit_bonus, 4)
 
@@ -1170,7 +1255,12 @@ class BoPFAgedSJFPolicy:
     ) -> bool:
         """True if a strictly higher-urgency non-strict job can run on ``node`` once active jobs finish."""
         tel = node.telemetry
-        active_mem = sum(j.mem_gb for j in active_jobs_on_node)
+        active_mem = sum(
+            (max(0.0, float(j.paused_gpu_uma_mib)) / 1024.0)
+            if _is_paused_gpu_job(j)
+            else j.mem_gb
+            for j in active_jobs_on_node
+        )
         idle_free_uma = (
             min(node.caps.mem_gb, tel.free_uma_gb + active_mem)
             if (tel.free_uma_gb is not None and active_mem > 0.0)
@@ -1245,6 +1335,8 @@ class BoPFAgedSJFPolicy:
             and v.preemptible
             and not v.preempt_requested
             and not v.cancel_requested
+            and not v.paused
+            and not _is_paused_gpu_job(v)
             and v.workload_class != WorkloadClass.EXCLUSIVE_BENCH
             and v.quiesce != QuiesceMode.STRICT
         ]
@@ -1296,9 +1388,13 @@ class BoPFAgedSJFPolicy:
                     if tel.free_uma_gb is not None
                     else None
                 )
+                sim_unpaused_remaining = [a for a in remaining_active if not _is_paused_gpu_job(a)]
                 sim_burden = (
                     BurdenState.IDLE
-                    if (not remaining_active and tel.burden_state in (BurdenState.BUSY_MANAGED, BurdenState.RESERVING_STRICT))
+                    if (
+                        not sim_unpaused_remaining
+                        and tel.burden_state in (BurdenState.BUSY_MANAGED, BurdenState.RESERVING_STRICT)
+                    )
                     else tel.burden_state
                 )
                 sim_node = replace(
@@ -1308,14 +1404,23 @@ class BoPFAgedSJFPolicy:
                         tel,
                         burden_state=sim_burden,
                         free_uma_gb=sim_free_uma,
-                        active_jobs=len(remaining_active),
-                        active_mem_gb=sum(a.mem_gb for a in remaining_active),
-                        active_cpu_cores=sum(a.cpu_cores for a in remaining_active),
+                        active_jobs=len(sim_unpaused_remaining),
+                        active_mem_gb=sum(
+                            (max(0.0, float(a.paused_gpu_uma_mib)) / 1024.0)
+                            if _is_paused_gpu_job(a)
+                            else a.mem_gb
+                            for a in remaining_active
+                        ),
+                        active_cpu_cores=sum(a.cpu_cores for a in sim_unpaused_remaining),
                         active_gpu_slots=sum(
-                            1 for a in remaining_active if a.workload_class in GPU_WORKLOAD_CLASSES
+                            1
+                            for a in sim_unpaused_remaining
+                            if a.workload_class in GPU_WORKLOAD_CLASSES
                         ),
                         active_ane_slots=sum(
-                            1 for a in remaining_active if a.workload_class in ANE_WORKLOAD_CLASSES
+                            1
+                            for a in sim_unpaused_remaining
+                            if a.workload_class in ANE_WORKLOAD_CLASSES
                         ),
                     ),
                 )
@@ -1350,6 +1455,7 @@ class BoPFAgedSJFPolicy:
         admissible: list[tuple[JobScore, JobRecord]] = []
         strict_drain: list[tuple[JobScore, JobRecord, str]] = []
         strict_settling: list[tuple[JobScore, JobRecord, str]] = []
+        unpaused_active_on_node = [j for j in active_jobs_on_node if not _is_paused_gpu_job(j)]
         swap_delta_now = (
             float(node.telemetry.swap_delta_10s_mib)
             if node.telemetry.swap_delta_10s_mib is not None
@@ -1393,7 +1499,7 @@ class BoPFAgedSJFPolicy:
                     )
                 )
             elif (
-                not active_jobs_on_node
+                not unpaused_active_on_node
                 and (
                     job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
                     or job.quiesce == QuiesceMode.STRICT
@@ -1432,7 +1538,7 @@ class BoPFAgedSJFPolicy:
         if strict_drain:
             top_strict_score, top_strict_job, top_strict_reason = strict_drain[0]
             already_drained_for_reserved = (
-                not active_jobs_on_node
+                not unpaused_active_on_node
                 and node.reserved_strict_job_id == top_strict_job.job_id
             )
             if (
@@ -1563,7 +1669,9 @@ class BoPFAgedSJFPolicy:
             if node.reserved_strict_job_id is None:
                 continue
             node_active = active_by_node.get(node.node_id, [])
-            active_cpu_cores = sum(j.cpu_cores for j in node_active)
+            active_cpu_cores = sum(
+                j.cpu_cores for j in node_active if not _is_paused_gpu_job(j)
+            )
             res_age_sec = (
                 round(max(0.0, float(now) - float(node.reserved_strict_since)), 1)
                 if node.reserved_strict_since is not None
@@ -1581,7 +1689,7 @@ class BoPFAgedSJFPolicy:
             node_res_info[node.node_id] = {
                 "job_id": node.reserved_strict_job_id,
                 "age_sec": res_age_sec,
-                "idle": len(node_active) == 0,
+                "idle": not any(not _is_paused_gpu_job(j) for j in node_active),
                 "external_blocker": res_ext_blocker,
             }
 
@@ -1630,7 +1738,9 @@ class BoPFAgedSJFPolicy:
                             elig_item["reason"] = decision.reason
                         eligible_nodes.append(elig_item)
                     else:
-                        active_cpu_cores = sum(j.cpu_cores for j in node_active)
+                        active_cpu_cores = sum(
+                            j.cpu_cores for j in node_active if not _is_paused_gpu_job(j)
+                        )
                         blocked_item: dict[str, Any] = {
                             "node_id": node.node_id,
                             "reason": decision.reason,
@@ -1922,7 +2032,9 @@ def _external_wait_gate_for_job(
     res_ages: list[float] = []
     for node in capable_nodes:
         node_active = active_by_node.get(node.node_id, ())
-        active_cpu_cores = sum(j.cpu_cores for j in node_active)
+        active_cpu_cores = sum(
+            j.cpu_cores for j in node_active if not _is_paused_gpu_job(j)
+        )
         dec = sched.can_node_admit(node, queue, job, node_active, now=now)
         if dec.admitted:
             return None
@@ -2090,14 +2202,15 @@ def estimate_queue_etas(
                 else float(rjob.enqueued_at)
             )
             live_paused = max(0.0, float(getattr(rjob, "paused_sec", 0.0) or 0.0))
-            if getattr(rjob, "phase", None) == "paused":
+            if getattr(rjob, "phase", None) == "paused" or getattr(rjob, "paused", False):
                 p_since = getattr(rjob, "paused_since", None)
                 if p_since is not None:
                     live_paused = max(live_paused, max(0.0, now_ts - float(p_since)))
             elapsed = max(0.0, now_ts - start_ts - live_paused)
             overrun = max(0.0, elapsed - est)
             rem = max(0.0, est - elapsed)
-            running_rems.append(rem)
+            if not _is_paused_gpu_job(rjob):
+                running_rems.append(rem)
             etas[rjob.job_id] = {
                 "start_eta_sec": 0.0,
                 "done_eta_sec": round(rem, 3),
@@ -2174,3 +2287,125 @@ def estimate_queue_etas(
             etas[qjob.job_id] = eta_entry
 
     return etas
+
+
+def _is_express_gpu_job(job: JobRecord) -> bool:
+    """True when ``job`` matches an express/short GPU probe profile (<=60s cap, <=30s est)."""
+    return (
+        job.workload_class in GPU_WORKLOAD_CLASSES
+        and job.timeout_sec is not None
+        and float(job.timeout_sec) <= 60.0
+        and float(job.est_sec) <= 30.0
+    )
+
+
+def _queued_job_allows_node_id(job: JobRecord, node_id: str) -> bool:
+    """Return False if ``job.require`` explicitly pins to a different node_id/node."""
+    req = job.require
+    if "node_id" in req and req["node_id"] is not None:
+        if not _match_str_or_list(node_id, req["node_id"], case_insensitive=False):
+            return False
+    if "node" in req and req["node"] is not None:
+        if not _match_str_or_list(node_id, req["node"], case_insensitive=False):
+            return False
+    return True
+
+
+def find_gpu_pause_preemption_candidates(
+    node_running_jobs: Sequence[JobRecord],
+    queued_jobs: Sequence[JobRecord],
+    *,
+    node_id: str,
+    node: NodeRecord | None = None,
+    now: float | None = None,
+    queues: Mapping[str, QueueConfig] | None = None,
+) -> list[JobRecord]:
+    """Identify running, non-paused ``gpu_pausable`` jobs on ``node_id`` to cooperatively pause.
+
+    Uses ``fast-worker``'s standard Unix priority ordering (lower integer ``priority`` = higher
+    urgency). A running, unpaused ``gpu_pausable=True`` GPU job on ``node_id`` is selected when
+    a queued GPU job eligible for ``node_id`` satisfies any of:
+    1. Strictly higher urgency (``queued.priority < running.priority``).
+    2. Timed benchmark (``quiesce`` in ``HEADROOM``/``PAIRED``/``STRICT`` or ``EXCLUSIVE_BENCH``)
+       with equal or higher urgency (``queued.priority <= running.priority``) while the running
+       job is untimed (``quiesce`` in ``NONE``/``SOFT``).
+    3. Express short GPU probe (``timeout_sec <= 60`` and ``est_sec <= 30``) with equal or
+       higher urgency (``queued.priority <= running.priority``) while the running job is longer
+       (``est_sec > 60`` or ``unbounded``) and untimed.
+    """
+    check_now = float(now) if now is not None else time.time()
+    cap_policy = BoPFAgedSJFPolicy() if node is not None else None
+    waiting_gpu: list[JobRecord] = []
+    for q in queued_jobs:
+        if q.state != JobState.QUEUED:
+            continue
+        if q.workload_class not in GPU_WORKLOAD_CLASSES:
+            continue
+        if q.not_before is not None and float(q.not_before) > check_now:
+            continue
+        if queues is not None:
+            q_cfg = queues.get(q.queue)
+            if q_cfg is not None and q_cfg.paused:
+                continue
+        if q.spec.protected_node_id is not None and q.spec.protected_node_id != node_id:
+            continue
+        if not _queued_job_allows_node_id(q, node_id):
+            continue
+        if cap_policy is not None and node is not None:
+            if not cap_policy.matches_capabilities(node, q)[0]:
+                continue
+        waiting_gpu.append(q)
+    if not waiting_gpu:
+        return []
+
+    candidates: list[JobRecord] = []
+    for running in node_running_jobs:
+        if running.state != JobState.RUNNING:
+            continue
+        if running.node_id != node_id:
+            continue
+        if running.workload_class not in GPU_WORKLOAD_CLASSES:
+            continue
+        if running.workload_class == WorkloadClass.EXCLUSIVE_BENCH:
+            continue
+        if running.quiesce in (QuiesceMode.STRICT, QuiesceMode.HEADROOM, QuiesceMode.PAIRED):
+            continue
+        if not running.gpu_pausable:
+            continue
+        if (
+            running.paused
+            or running.pause_requested
+            or running.cancel_requested
+            or running.preempt_requested
+        ):
+            continue
+
+        running_untimed = running.quiesce in (QuiesceMode.NONE, QuiesceMode.SOFT)
+        running_long = running.unbounded or float(running.est_sec) > 60.0
+        should_pause = False
+        for waiter in waiting_gpu:
+            if int(waiter.priority) < int(running.priority):
+                should_pause = True
+                break
+            if int(waiter.priority) <= int(running.priority) and running_untimed:
+                waiter_timed = (
+                    waiter.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED, QuiesceMode.STRICT)
+                    or waiter.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                )
+                if waiter_timed:
+                    should_pause = True
+                    break
+                if running_long and _is_express_gpu_job(waiter):
+                    should_pause = True
+                    break
+        if should_pause:
+            candidates.append(running)
+
+    candidates.sort(
+        key=lambda j: (
+            -int(j.priority),
+            -float(j.started_at if j.started_at is not None else 0.0),
+            j.job_id,
+        )
+    )
+    return candidates

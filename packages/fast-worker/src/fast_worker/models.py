@@ -545,6 +545,7 @@ class JobSpec:
     quiesce: QuiesceMode | str | None = None
     demotable: bool | None = None
     pausable: bool = False
+    gpu_pausable: bool = False
     preemptible: bool = False
     dvfs_prewarm_hint: bool = False
     require: dict[str, Any] = field(default_factory=dict)
@@ -789,6 +790,8 @@ class JobSpec:
             _raise_validation("demotable must be a boolean")
         if not isinstance(self.pausable, bool):
             _raise_validation("pausable must be a boolean")
+        if not isinstance(self.gpu_pausable, bool):
+            _raise_validation("gpu_pausable must be a boolean")
         if not isinstance(self.preemptible, bool):
             _raise_validation("preemptible must be a boolean")
         if (
@@ -816,6 +819,31 @@ class JobSpec:
                 f"pausable=True is forbidden for workload_class={self.workload_class.value!r}; "
                 "only cpu_compute and cpu_io workloads may opt into SIGSTOP pausing"
             )
+
+        # Cooperative MLX GPU pausing (SIGUSR1/SIGUSR2 + cache drain + flock release):
+        # strictly scoped to untimed (none/soft), non-bench, non-protected GPU workloads.
+        if self.gpu_pausable:
+            if self.pausable:
+                _raise_validation(
+                    "gpu_pausable=True cannot be combined with pausable=True"
+                )
+            if (
+                self.workload_class not in GPU_WORKLOAD_CLASSES
+                or self.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+            ):
+                _raise_validation(
+                    f"gpu_pausable=True is only allowed for non-bench GPU workloads "
+                    f"(gpu_decode, gpu_prefill, gpu_train); got workload_class={self.workload_class.value!r}"
+                )
+            if self.quiesce in (QuiesceMode.STRICT, QuiesceMode.HEADROOM, QuiesceMode.PAIRED):
+                _raise_validation(
+                    f"gpu_pausable=True is forbidden for timed {self.quiesce.value!r} quiesce workloads "
+                    "(only quiesce='none' and quiesce='soft' are allowed)"
+                )
+            if self.protected_node_id is not None or self.protected_command:
+                _raise_validation(
+                    "gpu_pausable=True is forbidden for protected placement workloads"
+                )
 
         _validate_selector_dict("require", self.require)
         _validate_selector_dict("prefer", self.prefer)
@@ -988,6 +1016,7 @@ class JobSpec:
             "quiesce": str(self.quiesce),
             "demotable": self.demotable,
             "pausable": self.pausable,
+            "gpu_pausable": bool(self.gpu_pausable),
             "preemptible": bool(self.preemptible),
             "dvfs_prewarm_hint": self.dvfs_prewarm_hint,
             "require": dict(self.require),
@@ -1075,6 +1104,7 @@ class JobSpec:
             quiesce=data.get("quiesce"),
             demotable=data.get("demotable"),
             pausable=data.get("pausable", False),
+            gpu_pausable=data.get("gpu_pausable", False),
             preemptible=data.get("preemptible", False),
             dvfs_prewarm_hint=data.get("dvfs_prewarm_hint", False),
             require=(
@@ -1143,6 +1173,9 @@ class JobRecord:
     prior_receipts: list[dict[str, Any]] = field(default_factory=list)
     preempt_requested: bool = False
     preempted_by: str | None = None
+    pause_requested: bool = False
+    paused: bool = False
+    paused_gpu_uma_mib: float = 0.0
 
     def __post_init__(self) -> None:
         self.state = _coerce_enum_soft(JobState, self.state)
@@ -1257,6 +1290,10 @@ class JobRecord:
     @property
     def pausable(self) -> bool:
         return bool(self.spec.pausable)
+
+    @property
+    def gpu_pausable(self) -> bool:
+        return bool(self.spec.gpu_pausable)
 
     @property
     def preemptible(self) -> bool:
@@ -1389,6 +1426,9 @@ class JobRecord:
             "prior_receipts": [dict(r) for r in self.prior_receipts],
             "preempt_requested": bool(self.preempt_requested),
             "preempted_by": self.preempted_by,
+            "pause_requested": bool(self.pause_requested),
+            "paused": bool(self.paused),
+            "paused_gpu_uma_mib": float(self.paused_gpu_uma_mib),
         }
 
     @classmethod
@@ -1464,6 +1504,16 @@ class JobRecord:
             data.get("preempt_requested", False), "preempt_requested"
         )
         raw_preempted_by = _parse_optional_str(data.get("preempted_by"), "preempted_by")
+        pause_requested = _parse_strict_bool(
+            data.get("pause_requested", False), "pause_requested"
+        )
+        paused = _parse_strict_bool(data.get("paused", False), "paused")
+        paused_gpu_uma_mib = _parse_float(
+            data.get("paused_gpu_uma_mib", 0.0),
+            "paused_gpu_uma_mib",
+            none_default=0.0,
+        )
+        assert paused_gpu_uma_mib is not None
 
         return cls(
             job_id=str(data["job_id"]),
@@ -1507,6 +1557,9 @@ class JobRecord:
             prior_receipts=prior_receipts,
             preempt_requested=preempt_requested,
             preempted_by=raw_preempted_by,
+            pause_requested=pause_requested,
+            paused=paused,
+            paused_gpu_uma_mib=max(0.0, float(paused_gpu_uma_mib)),
         )
 
 

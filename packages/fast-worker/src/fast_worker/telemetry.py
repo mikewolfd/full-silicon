@@ -21,6 +21,7 @@ import dataclasses
 import os
 import platform
 import re
+import select
 import shutil
 import socket
 import struct
@@ -65,6 +66,13 @@ _DARWIN_VM_PRESSURE_MAP: dict[int, str] = {
     4: "critical",
 }
 _DARWIN_VM_SWAP_DISK_RESERVE_MIB = 4096.0
+
+# Darwin kqueue EVFILT_MEMORYSTATUS & notifyd constants (<sys/event.h>, <notify.h>)
+_EVFILT_MEMORYSTATUS: int = -14
+_NOTE_MEMORYSTATUS_PRESSURE_NORMAL: int = 0x1
+_NOTE_MEMORYSTATUS_PRESSURE_WARN: int = 0x2
+_NOTE_MEMORYSTATUS_PRESSURE_CRITICAL: int = 0x4
+_DARWIN_THERMAL_NOTIFY_NAME: bytes = b"com.apple.system.thermalpressurelevel"
 
 # Darwin NSProcessInfoThermalState codes
 _DARWIN_THERMAL_STATE_MAP: dict[int, str] = {
@@ -2230,6 +2238,452 @@ class DarwinTelemetryProbe:
             return parse_ps_axo_lines(out)
         except Exception:
             return []
+
+
+class DarwinKernelEventMonitor:
+    """Zero-polling Darwin kernel event monitor for VM memory pressure and thermal state.
+
+    Multiplexes three sources on a single ``select.kqueue()``:
+    1. ``EVFILT_MEMORYSTATUS`` (``-14``) for ``NOTE_MEMORYSTATUS_PRESSURE_{NORMAL,WARN,CRITICAL}``
+    2. ``notify_register_file_descriptor("com.apple.system.thermalpressurelevel", ...)``
+       monitored via ``KQ_FILTER_READ`` (draining 4-byte token packets and refreshing
+       state via ``notify_get_state``)
+    3. A non-blocking self-pipe (``os.pipe()``) so ``close()`` wakes any blocked ``wait()``
+       call instantaneously without waiting for the timeout.
+
+    Gracefully degrades on non-Darwin platforms (``is_supported == False``, ``wait()`` -> ``[]``).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._in_wait = 0
+        self._closed = False
+        self._close_waiting = False
+        self._kq: Any = None
+        self._wake_r: int = -1
+        self._wake_w: int = -1
+        self._notify_fd: int = -1
+        self._notify_token: int | None = None
+        self._libsystem: Any = None
+        self._memorystatus_registered: bool = False
+        self._thermal_registered: bool = False
+        self._last_thermal_state: int | None = None
+
+        if sys.platform == "darwin" and hasattr(select, "kqueue"):
+            self._init_darwin()
+
+    @staticmethod
+    def _load_libsystem() -> Any:
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            lib.notify_register_file_descriptor.argtypes = [
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.notify_register_file_descriptor.restype = ctypes.c_uint32
+            lib.notify_get_state.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+            lib.notify_get_state.restype = ctypes.c_uint32
+            lib.notify_cancel.argtypes = [ctypes.c_int]
+            lib.notify_cancel.restype = ctypes.c_uint32
+            return lib
+        except (OSError, AttributeError):
+            return None
+
+    def _init_darwin(self) -> None:
+        kq: Any = None
+        wake_r = -1
+        wake_w = -1
+        notify_fd = -1
+        notify_token: int | None = None
+        lib: Any = None
+        mem_ok = False
+        thermal_ok = False
+
+        try:
+            kq = select.kqueue()
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+            kq.control(
+                [
+                    select.kevent(
+                        wake_r,
+                        filter=select.KQ_FILTER_READ,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                    )
+                ],
+                0,
+                0,
+            )
+
+            # 1. EVFILT_MEMORYSTATUS (-14)
+            try:
+                mem_kev = select.kevent(
+                    0,
+                    filter=_EVFILT_MEMORYSTATUS,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
+                    fflags=(
+                        _NOTE_MEMORYSTATUS_PRESSURE_NORMAL
+                        | _NOTE_MEMORYSTATUS_PRESSURE_WARN
+                        | _NOTE_MEMORYSTATUS_PRESSURE_CRITICAL
+                    ),
+                )
+                kq.control([mem_kev], 0, 0)
+                mem_ok = True
+            except OSError:
+                mem_ok = False
+
+            # 2. Thermal pressure notifyd FD
+            lib = self._load_libsystem()
+            if lib is not None:
+                try:
+                    c_fd = ctypes.c_int(-1)
+                    c_tok = ctypes.c_int(0)
+                    status = int(
+                        lib.notify_register_file_descriptor(
+                            _DARWIN_THERMAL_NOTIFY_NAME,
+                            ctypes.byref(c_fd),
+                            0,
+                            ctypes.byref(c_tok),
+                        )
+                    )
+                    if status == 0 and c_fd.value >= 0:
+                        notify_fd = int(c_fd.value)
+                        notify_token = int(c_tok.value)
+                        os.set_blocking(notify_fd, False)
+                        kq.control(
+                            [
+                                select.kevent(
+                                    notify_fd,
+                                    filter=select.KQ_FILTER_READ,
+                                    flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                                )
+                            ],
+                            0,
+                            0,
+                        )
+                        c_state = ctypes.c_uint64(0)
+                        if int(lib.notify_get_state(notify_token, ctypes.byref(c_state))) == 0:
+                            self._last_thermal_state = int(c_state.value)
+                        thermal_ok = True
+                except Exception:
+                    if notify_token is not None:
+                        try:
+                            lib.notify_cancel(ctypes.c_int(notify_token))
+                        except Exception:
+                            pass
+                        notify_token = None
+                        notify_fd = -1
+                    thermal_ok = False
+
+            if not (mem_ok or thermal_ok):
+                raise RuntimeError("No Darwin kernel event sources registered")
+
+            self._kq = kq
+            self._wake_r = wake_r
+            self._wake_w = wake_w
+            self._notify_fd = notify_fd
+            self._notify_token = notify_token
+            self._libsystem = lib
+            self._memorystatus_registered = mem_ok
+            self._thermal_registered = thermal_ok
+        except Exception:
+            if kq is not None:
+                try:
+                    kq.close()
+                except OSError:
+                    pass
+            if wake_r >= 0:
+                try:
+                    os.close(wake_r)
+                except OSError:
+                    pass
+            if wake_w >= 0:
+                try:
+                    os.close(wake_w)
+                except OSError:
+                    pass
+            if notify_token is not None and lib is not None:
+                try:
+                    lib.notify_cancel(ctypes.c_int(notify_token))
+                except Exception:
+                    pass
+            self._kq = None
+            self._wake_r = -1
+            self._wake_w = -1
+            self._notify_fd = -1
+            self._notify_token = None
+            self._libsystem = None
+            self._memorystatus_registered = False
+            self._thermal_registered = False
+
+    @property
+    def is_supported(self) -> bool:
+        """True when kqueue and at least one Darwin kernel event source are active."""
+        with self._lock:
+            return (
+                not self._closed
+                and self._kq is not None
+                and (self._memorystatus_registered or self._thermal_registered)
+            )
+
+    @property
+    def last_thermal_state(self) -> int | None:
+        """Most recent ``notify_get_state`` thermal pressure integer (if available)."""
+        with self._lock:
+            return self._last_thermal_state
+
+    def _has_resources_locked(self) -> bool:
+        return (
+            self._kq is not None
+            or self._wake_r >= 0
+            or self._wake_w >= 0
+            or self._notify_token is not None
+        )
+
+    def _detach_resources_locked(self) -> tuple[Any, int, int, int | None, Any]:
+        kq = self._kq
+        wake_r = self._wake_r
+        wake_w = self._wake_w
+        notify_token = self._notify_token
+        lib = self._libsystem
+
+        self._kq = None
+        self._wake_r = -1
+        self._wake_w = -1
+        self._notify_fd = -1
+        self._notify_token = None
+        self._libsystem = None
+        self._memorystatus_registered = False
+        self._thermal_registered = False
+        return kq, wake_r, wake_w, notify_token, lib
+
+    @staticmethod
+    def _release_resources(
+        kq: Any,
+        wake_r: int,
+        wake_w: int,
+        notify_token: int | None,
+        lib: Any,
+    ) -> None:
+        if kq is not None:
+            try:
+                kq.close()
+            except OSError:
+                pass
+        if wake_r >= 0:
+            try:
+                os.close(wake_r)
+            except OSError:
+                pass
+        if wake_w >= 0:
+            try:
+                os.close(wake_w)
+            except OSError:
+                pass
+        # notify_cancel() closes the file descriptor owned by notify_register_file_descriptor().
+        if notify_token is not None and lib is not None:
+            try:
+                lib.notify_cancel(ctypes.c_int(notify_token))
+            except Exception:
+                pass
+
+    def wait(self, timeout_sec: float) -> list[str]:
+        """Block up to ``timeout_sec`` seconds for kernel memory/thermal events.
+
+        Returns a list of event names from:
+        ``"memory_pressure_warn"``, ``"memory_pressure_critical"``,
+        ``"memory_pressure_normal"``, ``"thermal_pressure_changed"``.
+        Returns ``[]`` cleanly on timeout, close, interrupt, or off-Darwin hosts.
+        """
+        with self._cond:
+            if self._closed or self._kq is None:
+                return []
+            kq = self._kq
+            wake_r = self._wake_r
+            notify_fd = self._notify_fd
+            notify_token = self._notify_token
+            lib = self._libsystem
+            self._in_wait += 1
+
+        try:
+            wait_sec = max(0.0, float(timeout_sec))
+            deadline = time.monotonic() + wait_sec
+            raw_events: list[Any] = []
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    raw_events = kq.control(None, 16, remaining)
+                    break
+                except InterruptedError:
+                    if self._closed or remaining <= 0.0:
+                        return []
+                    continue
+                except (OSError, ValueError):
+                    return []
+
+            if self._closed or not raw_events:
+                return []
+
+            results: list[str] = []
+            seen: set[str] = set()
+
+            def _add(name: str) -> None:
+                if name not in seen:
+                    seen.add(name)
+                    results.append(name)
+
+            kq_filter_read = getattr(select, "KQ_FILTER_READ", -1)
+            kq_ev_error = getattr(select, "KQ_EV_ERROR", 0x4000)
+            kq_ev_eof = getattr(select, "KQ_EV_EOF", 0x8000)
+            kq_ev_delete = getattr(select, "KQ_EV_DELETE", 0x0002)
+            for ev in raw_events:
+                ev_flags = int(getattr(ev, "flags", 0))
+                if ev_flags & kq_ev_error:
+                    continue
+                ev_filter = int(ev.filter)
+                ev_ident = int(ev.ident)
+
+                if ev_filter == kq_filter_read and wake_r >= 0 and ev_ident == wake_r:
+                    if self._closed:
+                        return []
+                    while True:
+                        try:
+                            chunk = os.read(wake_r, 64)
+                            if not chunk:
+                                break
+                        except InterruptedError:
+                            continue
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                    continue
+
+                if ev_filter == _EVFILT_MEMORYSTATUS:
+                    fflags = int(ev.fflags)
+                    if fflags & _NOTE_MEMORYSTATUS_PRESSURE_WARN:
+                        _add("memory_pressure_warn")
+                    if fflags & _NOTE_MEMORYSTATUS_PRESSURE_CRITICAL:
+                        _add("memory_pressure_critical")
+                    if fflags & _NOTE_MEMORYSTATUS_PRESSURE_NORMAL:
+                        _add("memory_pressure_normal")
+                    continue
+
+                if ev_filter == kq_filter_read and notify_fd >= 0 and ev_ident == notify_fd:
+                    notify_eof = bool(ev_flags & kq_ev_eof)
+                    if not notify_eof:
+                        # Drain all queued 4-byte token packets until EAGAIN so
+                        # level-triggered KQ_FILTER_READ never busy-loops.
+                        while True:
+                            try:
+                                data = os.read(notify_fd, 64)
+                                if not data:
+                                    notify_eof = True
+                                    break
+                            except InterruptedError:
+                                continue
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                notify_eof = True
+                                break
+                    if notify_eof:
+                        try:
+                            kq.control(
+                                [
+                                    select.kevent(
+                                        notify_fd,
+                                        filter=kq_filter_read,
+                                        flags=kq_ev_delete,
+                                    )
+                                ],
+                                0,
+                                0,
+                            )
+                        except (OSError, ValueError, AttributeError):
+                            pass
+                        with self._cond:
+                            self._thermal_registered = False
+                        continue
+                    if notify_token is not None and lib is not None:
+                        try:
+                            c_state = ctypes.c_uint64(0)
+                            if int(lib.notify_get_state(notify_token, ctypes.byref(c_state))) == 0:
+                                with self._cond:
+                                    self._last_thermal_state = int(c_state.value)
+                        except Exception:
+                            pass
+                    _add("thermal_pressure_changed")
+
+            return results
+        except Exception:
+            return []
+        finally:
+            deferred_resources: tuple[Any, int, int, int | None, Any] | None = None
+            with self._cond:
+                self._in_wait = max(0, self._in_wait - 1)
+                if self._in_wait == 0:
+                    if (
+                        self._closed
+                        and not self._close_waiting
+                        and self._has_resources_locked()
+                    ):
+                        deferred_resources = self._detach_resources_locked()
+                    self._cond.notify_all()
+            if deferred_resources is not None:
+                self._release_resources(*deferred_resources)
+
+    def close(self) -> None:
+        """Idempotently wake any blocked ``wait()`` and release all FDs / notify tokens."""
+        resources: tuple[Any, int, int, int | None, Any] | None = None
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            if self._in_wait == 0:
+                if self._has_resources_locked():
+                    resources = self._detach_resources_locked()
+            else:
+                # wake_w is non-blocking; write under _cond so an exiting wait()
+                # cannot close or recycle wake_w before this write completes.
+                if self._wake_w >= 0:
+                    try:
+                        os.write(self._wake_w, b"\x01")
+                    except OSError:
+                        pass
+                self._close_waiting = True
+                try:
+                    deadline = time.monotonic() + 0.5
+                    while self._in_wait > 0:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        self._cond.wait(timeout=rem)
+                finally:
+                    self._close_waiting = False
+                # Only close FDs here when all waiters have exited; otherwise the
+                # last exiting wait() performs deferred cleanup once _in_wait == 0.
+                if self._in_wait == 0 and self._has_resources_locked():
+                    resources = self._detach_resources_locked()
+
+        if resources is not None:
+            self._release_resources(*resources)
+
+    def __enter__(self) -> DarwinKernelEventMonitor:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

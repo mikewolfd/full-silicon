@@ -198,7 +198,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     owner TEXT NOT NULL DEFAULT '',
     preemptible INTEGER NOT NULL DEFAULT 0,
     preempt_requested INTEGER NOT NULL DEFAULT 0,
-    preempted_by TEXT
+    preempted_by TEXT,
+    pause_requested INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    paused_gpu_uma_mib REAL NOT NULL DEFAULT 0.0
 );
 
 CREATE TABLE IF NOT EXISTS job_deps (
@@ -457,6 +460,9 @@ class StateStore:
                     ("preemptible", "INTEGER NOT NULL DEFAULT 0"),
                     ("preempt_requested", "INTEGER NOT NULL DEFAULT 0"),
                     ("preempted_by", "TEXT"),
+                    ("pause_requested", "INTEGER NOT NULL DEFAULT 0"),
+                    ("paused", "INTEGER NOT NULL DEFAULT 0"),
+                    ("paused_gpu_uma_mib", "REAL NOT NULL DEFAULT 0.0"),
                 ):
                     if col_name not in existing_cols:
                         try:
@@ -688,6 +694,21 @@ class StateStore:
             else False
         )
         raw_preempted_by = row["preempted_by"] if "preempted_by" in row_keys else None
+        raw_pause_req = (
+            bool(row["pause_requested"])
+            if "pause_requested" in row_keys and row["pause_requested"] is not None
+            else False
+        )
+        raw_paused = (
+            bool(row["paused"])
+            if "paused" in row_keys and row["paused"] is not None
+            else False
+        )
+        raw_paused_gpu_uma = (
+            row["paused_gpu_uma_mib"]
+            if "paused_gpu_uma_mib" in row_keys and row["paused_gpu_uma_mib"] is not None
+            else 0.0
+        )
         return JobRecord(
             job_id=str(row["job_id"]),
             spec=spec,
@@ -726,6 +747,9 @@ class StateStore:
             prior_receipts=prior_receipts,
             preempt_requested=raw_preempt_req,
             preempted_by=str(raw_preempted_by) if raw_preempted_by is not None else None,
+            pause_requested=raw_pause_req,
+            paused=raw_paused,
+            paused_gpu_uma_mib=max(0.0, float(raw_paused_gpu_uma)),
         )
 
     # ------------------------------------------------------------------
@@ -1335,7 +1359,8 @@ class StateStore:
                     cancel_requested, attempts, jumps_suffered, exit_code,
                     failure_reason, receipt_json, artifact_ids_json,
                     dedupe_key, tags_json, last_output_at, last_log_line,
-                    owner, preemptible
+                    owner, preemptible,
+                    pause_requested, paused, paused_gpu_uma_mib
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, NULL,
@@ -1343,7 +1368,8 @@ class StateStore:
                     0, 0, 0, NULL,
                     ?, NULL, '[]',
                     ?, ?, NULL, NULL,
-                    ?, ?
+                    ?, ?,
+                    0, 0, 0.0
                 )
                 """,
                 (
@@ -1538,7 +1564,7 @@ class StateStore:
                     tx.execute(
                         """
                         UPDATE jobs
-                        SET preempt_requested = 1, preempted_by = ?
+                        SET preempt_requested = 1, pause_requested = 0, preempted_by = ?
                         WHERE job_id = ? AND state = ? AND preempt_requested = 0
                         """,
                         (contender.job_id, victim.job_id, str(JobState.RUNNING)),
@@ -1598,7 +1624,10 @@ class StateStore:
                     paused_sec = 0.0,
                     paused_count = 0,
                     contended_midrun = 0,
-                    preempt_requested = 0
+                    preempt_requested = 0,
+                    pause_requested = 0,
+                    paused = 0,
+                    paused_gpu_uma_mib = 0.0
                 WHERE job_id = ? AND state = ?
                 """,
                 (
@@ -1739,6 +1768,8 @@ class StateStore:
         paused_since: float | None = None,
         paused_sec: float | None = None,
         paused_count: int | None = None,
+        paused: bool | None = None,
+        paused_gpu_uma_mib: float | None = None,
     ) -> dict[str, Any]:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         parsed_out = _validate_optional_finite_float(last_output_at, "last_output_at")
@@ -1753,6 +1784,13 @@ class StateStore:
             if paused_count < 0:
                 raise ValidationError("paused_count must be >= 0")
             parsed_paused_count = int(paused_count)
+        if paused is not None and not isinstance(paused, bool):
+            raise ValidationError("paused must be a boolean or None")
+        parsed_paused_gpu_uma = _validate_optional_finite_float(
+            paused_gpu_uma_mib, "paused_gpu_uma_mib"
+        )
+        if parsed_paused_gpu_uma is not None and parsed_paused_gpu_uma < 0.0:
+            raise ValidationError("paused_gpu_uma_mib must be >= 0")
         if last_log_line is not None and not isinstance(last_log_line, str):
             raise ValidationError("last_log_line must be a string or None")
         if phase is not None and not isinstance(phase, str):
@@ -1784,7 +1822,19 @@ class StateStore:
                 if contended_midrun is True
                 else (False if contended_midrun is False else bool(job.contended_midrun))
             )
-            if next_phase == "paused":
+            next_paused = bool(paused) if paused is not None else bool(job.paused)
+            if not next_paused:
+                next_paused_gpu_uma = 0.0
+            elif parsed_paused_gpu_uma is not None:
+                next_paused_gpu_uma = float(parsed_paused_gpu_uma)
+            else:
+                next_paused_gpu_uma = float(job.paused_gpu_uma_mib)
+            if paused is False and cleaned_phase is None and job.phase == "paused":
+                next_phase = "running"
+            is_currently_paused = (
+                next_paused if paused is not None else (next_phase == "paused" or next_paused)
+            )
+            if is_currently_paused:
                 next_paused_since = (
                     parsed_paused_since
                     if parsed_paused_since is not None
@@ -1803,7 +1853,8 @@ class StateStore:
                 UPDATE jobs
                 SET lease_expires_at = ?, last_output_at = ?, last_log_line = ?,
                     phase = ?, paused_since = ?, paused_sec = ?, paused_count = ?,
-                    started_at = ?, contended_midrun = ?
+                    started_at = ?, contended_midrun = ?,
+                    paused = ?, paused_gpu_uma_mib = ?
                 WHERE job_id = ?
                 """,
                 (
@@ -1816,6 +1867,8 @@ class StateStore:
                     next_paused_count,
                     next_started_at,
                     int(next_contended),
+                    int(next_paused),
+                    next_paused_gpu_uma,
                     job_id,
                 ),
             )
@@ -1826,6 +1879,7 @@ class StateStore:
             if (
                 not preempt_req
                 and not job.cancel_requested
+                and not next_paused
                 and job.preemptible
                 and job.workload_class != WorkloadClass.EXCLUSIVE_BENCH
                 and job.quiesce != QuiesceMode.STRICT
@@ -1863,7 +1917,7 @@ class StateStore:
                         preempt_req = True
                         preempted_by = pair[1].job_id
                         tx.execute(
-                            "UPDATE jobs SET preempt_requested = 1, preempted_by = ? WHERE job_id = ?",
+                            "UPDATE jobs SET preempt_requested = 1, pause_requested = 0, preempted_by = ? WHERE job_id = ?",
                             (preempted_by, job_id),
                         )
             result_hb: dict[str, Any] = {
@@ -1874,7 +1928,88 @@ class StateStore:
             if preempt_req:
                 result_hb["preempt_requested"] = True
                 result_hb["preempted_by"] = preempted_by
+            if (
+                job.pause_requested
+                or job.pausable
+                or job.gpu_pausable
+                or paused is not None
+                or paused_gpu_uma_mib is not None
+            ):
+                result_hb["pause_requested"] = bool(job.pause_requested)
             return result_hb
+
+    def heartbeat_job(
+        self,
+        job_id: str,
+        node_id: str,
+        fencing_token: int,
+        now: float | None = None,
+        lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        *,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
+        phase: str | None = None,
+        contended_midrun: bool | None = None,
+        paused_since: float | None = None,
+        paused_sec: float | None = None,
+        paused_count: int | None = None,
+        paused: bool | None = None,
+        paused_gpu_uma_mib: float | None = None,
+    ) -> dict[str, Any]:
+        """Renew an active job lease and report live pause/liveness state (always includes ``pause_requested``)."""
+        res = self.renew_lease(
+            job_id,
+            node_id,
+            fencing_token,
+            now=now,
+            lease_ttl_sec=lease_ttl_sec,
+            last_output_at=last_output_at,
+            last_log_line=last_log_line,
+            phase=phase,
+            contended_midrun=contended_midrun,
+            paused_since=paused_since,
+            paused_sec=paused_sec,
+            paused_count=paused_count,
+            paused=paused,
+            paused_gpu_uma_mib=paused_gpu_uma_mib,
+        )
+        res.setdefault("pause_requested", False)
+        return res
+
+    def request_pause_job(
+        self,
+        job_id: str,
+        *,
+        paused: bool,
+    ) -> JobRecord:
+        """Request cooperative pause or resume for a running pausable or gpu_pausable job."""
+        if not isinstance(paused, bool):
+            raise ValidationError("paused must be a boolean")
+        with self._write_tx() as tx:
+            row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"job {job_id!r} not found")
+            job = self._row_to_job(row)
+            if job.state != JobState.RUNNING:
+                raise ConflictError(
+                    f"cannot pause/resume job {job_id!r} in state {job.state.value!r}; job must be running"
+                )
+            if not (job.pausable or job.gpu_pausable):
+                raise ValidationError(
+                    f"job {job_id!r} is neither pausable nor gpu_pausable"
+                )
+            if paused and (job.cancel_requested or job.preempt_requested):
+                reason = "cancelling" if job.cancel_requested else "preempting"
+                raise ConflictError(
+                    f"cannot pause job {job_id!r} while {reason}"
+                )
+            tx.execute(
+                "UPDATE jobs SET pause_requested = ? WHERE job_id = ?",
+                (1 if paused else 0, job_id),
+            )
+            updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_job(updated)
 
     def release_claim(
         self,
@@ -1912,7 +2047,10 @@ class StateStore:
                         finished_at = ?,
                         lease_expires_at = NULL,
                         fencing_token = ?,
-                        failure_reason = ?
+                        failure_reason = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -1952,7 +2090,10 @@ class StateStore:
                         last_probe_at = ?,
                         contended_midrun = 0,
                         preempt_requested = 0,
-                        preempted_by = ?
+                        preempted_by = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -2205,7 +2346,10 @@ class StateStore:
                         paused_count = 0,
                         last_probe_at = ?,
                         contended_midrun = 0,
-                        prior_receipts_json = ?
+                        prior_receipts_json = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -2253,7 +2397,10 @@ class StateStore:
                         paused_since = NULL,
                         paused_sec = 0.0,
                         paused_count = 0,
-                        contended_midrun = 0
+                        contended_midrun = 0,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -2308,7 +2455,10 @@ class StateStore:
                         paused_sec = ?,
                         paused_count = ?,
                         contended_midrun = ?,
-                        prior_receipts_json = ?
+                        prior_receipts_json = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -2372,7 +2522,10 @@ class StateStore:
                             phase = NULL,
                             paused_since = NULL,
                             paused_sec = 0.0,
-                            paused_count = 0
+                            paused_count = 0,
+                            pause_requested = 0,
+                            paused = 0,
+                            paused_gpu_uma_mib = 0.0
                         WHERE job_id = ?
                         """,
                         (str(JobState.QUEUED), next_token, ts, not_before, job.job_id),
@@ -2387,7 +2540,10 @@ class StateStore:
                             fencing_token = ?,
                             failure_reason = 'lease_expired',
                             phase = NULL,
-                            paused_since = NULL
+                            paused_since = NULL,
+                            pause_requested = 0,
+                            paused = 0,
+                            paused_gpu_uma_mib = 0.0
                         WHERE job_id = ?
                         """,
                         (str(JobState.LEASE_LOST), ts, next_token, job.job_id),
@@ -2549,6 +2705,7 @@ class StateStore:
                 """
                 UPDATE jobs
                 SET preempt_requested = 1,
+                    pause_requested = 0,
                     preempted_by = ?,
                     failure_reason = ?
                 WHERE job_id = ?
@@ -2580,6 +2737,7 @@ class StateStore:
                     SET state = ?,
                         finished_at = ?,
                         cancel_requested = 1,
+                        pause_requested = 0,
                         failure_reason = ?
                     WHERE job_id = ?
                     """,
@@ -2595,6 +2753,7 @@ class StateStore:
                     """
                     UPDATE jobs
                     SET cancel_requested = 1,
+                        pause_requested = 0,
                         failure_reason = COALESCE(?, failure_reason, 'cancel_requested')
                     WHERE job_id = ?
                     """,

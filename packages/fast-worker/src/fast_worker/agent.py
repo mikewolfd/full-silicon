@@ -84,6 +84,7 @@ from .models import (
     NodeConfig,
     NodeRecord,
     NodeTelemetry,
+    QueueConfig,
     QuiesceMode,
     WorkloadClass,
     assess_launch_and_timing,
@@ -118,6 +119,7 @@ from .quiescence import (
     scan_quiescence,
 )
 from .telemetry import (
+    DarwinKernelEventMonitor,
     HostBurdenSample,
     HostHardwareProfile,
     TelemetryProbe,
@@ -618,6 +620,11 @@ class AgentConfig:
     log_flush_interval_sec: float = 0.25
     max_log_bytes: int = 50 * 1024 * 1024
     resident_idle_sec: float = field(default_factory=lambda: float(os.getenv("FAST_WORKER_LOCAL_RESIDENT_SEC", "0")))
+    enable_kernel_events: bool = True
+    coordinator_url: str | None = None
+    bonjour_fallback: bool = False
+    bonjour_timeout_sec: float = 2.0
+    bonjour_failover_threshold: int = 3
 
     def __post_init__(self) -> None:
         _validate_nonneg_finite(self.resident_idle_sec, "resident_idle_sec")
@@ -700,6 +707,34 @@ class AgentConfig:
             raise ValidationError(
                 f"max_log_bytes must be an integer >= 0, got {self.max_log_bytes!r}"
             )
+        if not isinstance(self.enable_kernel_events, bool):
+            raise ValidationError(
+                f"enable_kernel_events must be a boolean, got {self.enable_kernel_events!r}"
+            )
+        if self.coordinator_url is not None:
+            if not isinstance(self.coordinator_url, str):
+                raise ValidationError(
+                    f"coordinator_url must be a string or None, got {self.coordinator_url!r}"
+                )
+            cleaned_url = self.coordinator_url.strip()
+            object.__setattr__(self, "coordinator_url", cleaned_url or None)
+        if not isinstance(self.bonjour_fallback, bool):
+            raise ValidationError(
+                f"bonjour_fallback must be a boolean, got {self.bonjour_fallback!r}"
+            )
+        object.__setattr__(
+            self,
+            "bonjour_timeout_sec",
+            _validate_positive_finite(self.bonjour_timeout_sec, "bonjour_timeout_sec"),
+        )
+        if (
+            isinstance(self.bonjour_failover_threshold, bool)
+            or not isinstance(self.bonjour_failover_threshold, int)
+            or self.bonjour_failover_threshold < 1
+        ):
+            raise ValidationError(
+                f"bonjour_failover_threshold must be an integer >= 1, got {self.bonjour_failover_threshold!r}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -737,6 +772,72 @@ def _job_requires_soft_demotion(job: JobRecord) -> bool:
     return (
         job.quiesce == QuiesceMode.SOFT
         or job.workload_class in GPU_WORKLOAD_CLASSES
+    )
+
+
+def _is_bonjour_url(url: str | None) -> bool:
+    if not isinstance(url, str):
+        return False
+    low = url.strip().lower()
+    return low == "bonjour" or low.startswith("bonjour://")
+
+
+def _extract_bonjour_node_id(url: str | None) -> str | None:
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned.lower().startswith("bonjour://"):
+        return None
+    suffix = cleaned[len("bonjour://") :].strip().strip("/")
+    return suffix or None
+
+
+def _is_remote_lan_url(url: str | None) -> bool:
+    """Return True iff ``url`` targets an RFC-1918, link-local, ULA, or ``.local`` mDNS host."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url.strip())
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost":
+        return False
+    if host.endswith(".local") and len(host) > len(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        rfc1918_or_ll = (
+            ipaddress.IPv4Network("10.0.0.0/8"),
+            ipaddress.IPv4Network("172.16.0.0/12"),
+            ipaddress.IPv4Network("192.168.0.0/16"),
+            ipaddress.IPv4Network("169.254.0.0/16"),
+        )
+        return any(ip in net for net in rfc1918_or_ll)
+    # Strip any IPv6 %scope_id before subnet membership checks.
+    unscoped = ipaddress.IPv6Address(int(ip))
+    return (
+        unscoped in ipaddress.IPv6Network("fe80::/10")
+        or unscoped in ipaddress.IPv6Network("fc00::/7")
+    )
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    if isinstance(exc, (AuthError, ValidationError, NotFoundError, FencingAbortError)):
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    return any(
+        cls.__name__ == "CoordinatorUnreachableError" for cls in type(exc).__mro__
     )
 
 
@@ -1071,6 +1172,16 @@ class _ActiveJob:
     max_during_contender_count: int = 0
     during_external_agx_ticks: int = 0
     during_cltm_clamped_ticks: int = 0
+    pause_lock: threading.Lock = field(default_factory=threading.Lock)
+    user_paused: bool = False
+    preempt_paused: bool = False
+    pressure_paused: bool = False
+    strict_paused: bool = False
+    resume_pending: bool = False
+    preempt_unclaimed_ticks: int = 0
+    preempt_cooldown_until: float = 0.0
+    preempt_backoff_strikes: int = 0
+    preempt_last_waiter_sig: tuple[str, ...] = ()
 
     def child_env(self, node_id: str) -> dict[str, str]:
         """The current claim supplies worker identity even if the caller sets these keys."""
@@ -1217,6 +1328,7 @@ class WorkerAgent:
         syncer: Any | None = None,
         evictor: Any | None = None,
         quiescence_checker: Any | None = None,
+        kernel_event_monitor: Any | None = None,
     ) -> None:
         self._client: CoordinatorClient = client
         self._config: AgentConfig = config
@@ -1249,6 +1361,9 @@ class WorkerAgent:
         self._syncer: Any | None = syncer
         self._evictor: Any = evictor if evictor is not None else IdleEvictHttpHook()
         self._quiescence_checker: Any | None = quiescence_checker
+        self._injected_kernel_monitor: Any | None = kernel_event_monitor
+        self._kernel_monitor: Any | None = None
+        self._owns_kernel_monitor: bool = False
 
         self._hw: HostHardwareProfile = self._probe.probe_hardware()
         self._node_id: str = derive_node_id(
@@ -1327,9 +1442,23 @@ class WorkerAgent:
         self._drain_event = threading.Event()
         self._run_wakeup_event = threading.Event()
         self._force_cancel_event = threading.Event()
+        self._burden_cv = threading.Condition()
+        self._burden_wake_requested: bool = False
+        self._kernel_memory_pressured: bool = False
+        self._kernel_memory_critical: bool = False
+        self._gpu_resuming_job_ids: set[str] = set()
+        self._gpu_claim_in_flight: bool = False
+        initial_coord_nid = _extract_bonjour_node_id(config.coordinator_url)
+        if initial_coord_nid is None:
+            raw_client_nid = getattr(client, "_initial_coordinator_node_id", None)
+            if isinstance(raw_client_nid, str) and raw_client_nid.strip():
+                initial_coord_nid = raw_client_nid.strip()
+        self._known_coordinator_node_id: str | None = initial_coord_nid
+        self._last_bonjour_attempt_mono: float = 0.0
 
         self._burden_thread: threading.Thread | None = None
         self._claim_thread: threading.Thread | None = None
+        self._kernel_event_thread: threading.Thread | None = None
 
     @property
     def node_id(self) -> str:
@@ -1355,16 +1484,69 @@ class WorkerAgent:
         self._work_root.mkdir(parents=True, exist_ok=True)
         self._agent_logs_dir.mkdir(parents=True, exist_ok=True)
 
+        already_resolved = bool(
+            getattr(self._client, "_initial_health_verified", False)
+            and getattr(self._client, "_resolved_from_url", None) == self._config.coordinator_url
+        )
+        if _is_bonjour_url(self._config.coordinator_url) and not already_resolved:
+            self._try_bonjour_rebind(reason="startup", force=True)
+
         self._register_with_backoff()
-        if self._resident:
+        if (
+            self._stop_event.is_set()
+            or self._shutdown_requested
+            or self._drain_event.is_set()
+        ):
+            return
+        health_info: dict[str, Any] | None = None
+        if self._resident or (
+            self._known_coordinator_node_id is None
+            and (
+                _is_bonjour_url(self._config.coordinator_url)
+                or (
+                    self._config.bonjour_fallback
+                    and _is_remote_lan_url(
+                        getattr(self._client, "base_url", None) or self._config.coordinator_url
+                    )
+                )
+            )
+        ):
             try:
-                health = self._client.health()
-                compatible = health.get("authenticated") and health.get("code_fingerprint") == self._code_fingerprint
+                health_info = self._client.health()
             except Exception:
-                compatible = False
+                health_info = None
+        if isinstance(health_info, Mapping):
+            raw_coord_nid = health_info.get("node_id")
+            if isinstance(raw_coord_nid, str) and raw_coord_nid.strip():
+                self._known_coordinator_node_id = raw_coord_nid.strip()
+        if self._resident:
+            compatible = bool(
+                isinstance(health_info, Mapping)
+                and health_info.get("authenticated")
+                and health_info.get("code_fingerprint") == self._code_fingerprint
+            )
             if not compatible:
                 # Older schedulers cannot account for idle memory.
                 self._resident = None
+
+        kernel_monitor: Any | None = None
+        owns_kernel_monitor = False
+        if self._injected_kernel_monitor is not None:
+            kernel_monitor = self._injected_kernel_monitor
+        elif self._config.enable_kernel_events and sys.platform == "darwin":
+            try:
+                kernel_monitor = DarwinKernelEventMonitor()
+                owns_kernel_monitor = True
+            except Exception:
+                kernel_monitor = None
+        if kernel_monitor is not None and not bool(getattr(kernel_monitor, "is_supported", False)):
+            if owns_kernel_monitor:
+                try:
+                    kernel_monitor.close()
+                except Exception:
+                    pass
+            kernel_monitor = None
+            owns_kernel_monitor = False
 
         with self._state_lock:
             if (
@@ -1372,6 +1554,11 @@ class WorkerAgent:
                 or self._shutdown_requested
                 or self._drain_event.is_set()
             ):
+                if owns_kernel_monitor and kernel_monitor is not None:
+                    try:
+                        kernel_monitor.close()
+                    except Exception:
+                        pass
                 return
             self._burden_thread = threading.Thread(
                 target=self._burden_loop,
@@ -1383,9 +1570,20 @@ class WorkerAgent:
                 name=f"fw-agent-claim-{self._node_id}",
                 daemon=True,
             )
+            self._kernel_monitor = kernel_monitor
+            self._owns_kernel_monitor = owns_kernel_monitor
+            if kernel_monitor is not None:
+                self._kernel_event_thread = threading.Thread(
+                    target=self._kernel_event_loop,
+                    args=(kernel_monitor,),
+                    name=f"fw-agent-kevents-{self._node_id}",
+                    daemon=True,
+                )
             self._started = True
             self._burden_thread.start()
             self._claim_thread.start()
+            if self._kernel_event_thread is not None:
+                self._kernel_event_thread.start()
 
     def run_forever(self) -> None:
         """Start the agent, handle SIGTERM/SIGINT cleanly, and block until shutdown."""
@@ -1522,14 +1720,31 @@ class WorkerAgent:
             # Second cancel + join pass in case _claim_thread spawned a job right before exit.
             self._cancel_and_join_job_threads()
 
-            # Stop and join _burden_thread strictly before closing the telemetry probe.
+            # Stop and join _burden_thread & _kernel_event_thread strictly before closing the probe.
             with self._state_lock:
                 self._stop_event.set()
                 self._state_cv.notify_all()
                 burden_thr = self._burden_thread
                 self._burden_thread = None
+                kernel_thr = self._kernel_event_thread
+                self._kernel_event_thread = None
+                kernel_mon = self._kernel_monitor
+                self._kernel_monitor = None
+                self._owns_kernel_monitor = False
                 self._started = False
                 self._stopped = True
+
+            self._wake_burden_loop()
+            if kernel_mon is not None:
+                close_mon = getattr(kernel_mon, "close", None)
+                if callable(close_mon):
+                    try:
+                        close_mon()
+                    except Exception:
+                        pass
+
+            if kernel_thr is not None and kernel_thr is not threading.current_thread():
+                kernel_thr.join(timeout=5.0)
 
             if burden_thr is not None and burden_thr is not threading.current_thread():
                 burden_thr.join(timeout=5.0)
@@ -1542,6 +1757,118 @@ class WorkerAgent:
                         close_fn()
                     except Exception:
                         pass
+
+    def stop(self, *, grace_sec: float | None = None) -> None:
+        """Alias for ``shutdown(grace_sec=...)``."""
+        self.shutdown(grace_sec=grace_sec)
+
+    def _wake_burden_loop(self) -> None:
+        with self._burden_cv:
+            self._burden_wake_requested = True
+            self._burden_cv.notify_all()
+
+    def _try_bonjour_rebind(self, *, reason: str, force: bool = False) -> bool:
+        """Resolve ``bonjour://`` or opt-in pinned LAN DHCP-failover coordinator address and re-bind client."""
+        set_url_fn = getattr(self._client, "set_base_url", None)
+        if not callable(set_url_fn):
+            return False
+
+        now_mono = time.monotonic()
+        min_interval = max(1.0, float(self._config.bonjour_timeout_sec))
+        if not force and (now_mono - self._last_bonjour_attempt_mono) < min_interval:
+            return False
+        self._last_bonjour_attempt_mono = now_mono
+
+        cfg_url = self._config.coordinator_url
+        cur_url = getattr(self._client, "base_url", None)
+        is_explicit_bonjour = _is_bonjour_url(cfg_url)
+
+        if is_explicit_bonjour:
+            pinned_node_id = _extract_bonjour_node_id(cfg_url) or self._known_coordinator_node_id
+        elif (
+            self._config.bonjour_fallback
+            and sys.platform == "darwin"
+            and _is_remote_lan_url(cur_url or cfg_url)
+        ):
+            pinned_node_id = self._known_coordinator_node_id
+            if not pinned_node_id:
+                # Fail closed on static URLs unless coordinator node_id was verified & pinned.
+                return False
+        else:
+            return False
+
+        try:
+            from .discovery import discover_coordinators
+
+            found = discover_coordinators(
+                timeout_sec=self._config.bonjour_timeout_sec,
+                node_id=pinned_node_id,
+            )
+        except Exception:
+            logger.debug(
+                "WorkerAgent(%s) Bonjour re-discovery (%s) failed",
+                self._node_id,
+                reason,
+                exc_info=True,
+            )
+            return False
+
+        # Fail closed unless exactly 1 matching coordinator responded (reject 0 or ambiguous/spoofed >=2).
+        if len(found) != 1:
+            if len(found) > 1:
+                logger.warning(
+                    "WorkerAgent(%s) Bonjour re-discovery (%s) rejected %d ambiguous responder(s) for node_id=%r",
+                    self._node_id,
+                    reason,
+                    len(found),
+                    pinned_node_id,
+                )
+            return False
+
+        candidate = found[0]
+        if pinned_node_id is not None and candidate.node_id != pinned_node_id:
+            return False
+
+        new_url = candidate.url
+        if not new_url:
+            return False
+
+        # Refuse https:// -> http:// scheme downgrade (fail closed even on custom/mock clients).
+        from urllib.parse import urlsplit
+
+        for ref_url in (cur_url, cfg_url):
+            if isinstance(ref_url, str) and ref_url.strip().lower().startswith("https://"):
+                if urlsplit(new_url).scheme.lower() != "https":
+                    logger.warning(
+                        "WorkerAgent(%s) Bonjour re-discovery (%s) refused scheme downgrade %s -> %s",
+                        self._node_id,
+                        reason,
+                        ref_url,
+                        new_url,
+                    )
+                    return False
+
+        old_url = str(cur_url or "")
+        try:
+            bound_url = str(set_url_fn(new_url) or new_url)
+        except Exception:
+            return False
+
+        if self._known_coordinator_node_id is None and candidate.node_id:
+            self._known_coordinator_node_id = candidate.node_id
+
+        if bound_url != old_url:
+            msg = (
+                f"[fast-worker] node {self._node_id}: Bonjour re-bound coordinator "
+                f"{old_url or '(unset)'} -> {bound_url} ({reason})\n"
+            )
+            logger.warning(msg.strip())
+            try:
+                sys.stderr.write(msg)
+                sys.stderr.flush()
+            except OSError:
+                pass
+        return True
 
     # -----------------------------------------------------------------------
     # Registration & Burden Assessment
@@ -1572,6 +1899,8 @@ class WorkerAgent:
             except Exception as exc:
                 if self._stop_event.is_set() or self._drain_event.is_set():
                     return
+                if _is_transport_error(exc):
+                    self._try_bonjour_rebind(reason="register_retry")
                 logger.warning(
                     "WorkerAgent(%s) register failed (%s); retrying in %.2fs",
                     self._node_id,
@@ -1636,6 +1965,7 @@ class WorkerAgent:
                 for jid, e in self._active_jobs.items()
                 if jid != exclude_job_id
             ]
+            resuming_ids = set(self._gpu_resuming_job_ids)
             lock_path = self._node_config.legacy_gpu_lock_path
             draining = self._draining or self._shutdown_requested or self._drain_event.is_set()
             reserving_strict = self._reserving_strict_job_id is not None
@@ -1660,14 +1990,27 @@ class WorkerAgent:
                 managed_pgids.add(pid)
                 self_holds_lock = True
         for entry, handle, uses_legacy_lock, acquiring_legacy_lock in entry_snaps:
-            if uses_legacy_lock and acquiring_legacy_lock:
+            is_resuming_gpu = entry.job.job_id in resuming_ids
+            is_paused_gpu = bool(
+                not is_resuming_gpu
+                and entry.job.workload_class in GPU_WORKLOAD_CLASSES
+                and entry.job.gpu_pausable
+                and handle is not None
+                and bool(getattr(handle, "is_paused", False))
+            )
+            if uses_legacy_lock and (acquiring_legacy_lock or is_resuming_gpu):
                 self_holds_lock = True
             if handle is not None and handle.is_running:
                 managed_pgids.add(handle.pgid)
                 managed_pids.add(handle.pid)
-                if uses_legacy_lock:
+                if uses_legacy_lock and not is_paused_gpu:
                     self_holds_lock = True
-            if exclude_paused_from_counts and handle is not None and handle.is_paused:
+            if (
+                (exclude_paused_from_counts and handle is not None and bool(getattr(handle, "is_paused", False)) and not is_resuming_gpu)
+                or is_paused_gpu
+            ):
+                if is_paused_gpu and not exclude_paused_from_counts:
+                    active_mem_gb += max(0.0, float(getattr(handle, "paused_gpu_uma_mib", 0.0) or 0.0)) / 1024.0
                 continue
             counted_jobs += 1
             active_mem_gb += float(entry.job.mem_gb)
@@ -2158,12 +2501,16 @@ class WorkerAgent:
 
     def _needs_soft_demotion_locked(self) -> bool:
         return any(
-            entry.phase != "finishing" and _job_requires_soft_demotion(entry.job)
+            entry.phase != "finishing"
+            and _job_requires_soft_demotion(entry.job)
+            and not (entry.handle is not None and bool(getattr(entry.handle, "is_paused", False)))
             for entry in self._active_jobs.values()
         )
 
     def _needs_external_cpu_demotion_locked(self) -> bool:
-        """True when active external contenders leave < 25% (min 2 cores on >=8C) CPU idle."""
+        """True when kernel memory pressure is active or external contenders leave low CPU idle."""
+        if self._kernel_memory_pressured:
+            return True
         tel = self._latest_telemetry
         if tel is None or int(tel.external_contenders or 0) <= 0:
             return False
@@ -2191,7 +2538,7 @@ class WorkerAgent:
                         or not entry.job.demotable
                         or _job_requires_soft_demotion(entry.job)
                         or not handle.is_running
-                        or handle.is_paused
+                        or bool(getattr(handle, "is_paused", False))
                     ):
                         continue
                     # Never demote timed benchmarks (headroom / paired / strict) on external load.
@@ -2321,11 +2668,465 @@ class WorkerAgent:
         )
         self._legacy_ticket_handoff_until = now_mono + 2.0
 
+    # -----------------------------------------------------------------------
+    # Instant Kernel Event Loop (Darwin EVFILT_MEMORYSTATUS + Thermal notifyd)
+    # -----------------------------------------------------------------------
+
+    def _kernel_event_loop(self, monitor: Any) -> None:
+        while not self._stop_event.is_set():
+            try:
+                events = monitor.wait(1.0)
+            except Exception:
+                if self._stop_event.is_set():
+                    break
+                self._stop_event.wait(timeout=0.25)
+                continue
+            if self._stop_event.is_set():
+                break
+            if not events:
+                continue
+            try:
+                self._handle_kernel_events(events)
+            except Exception:
+                logger.debug(
+                    "WorkerAgent(%s) kernel event handler failed",
+                    self._node_id,
+                    exc_info=True,
+                )
+
+    def _handle_kernel_events(self, events: Sequence[str]) -> None:
+        ev_set = {str(e) for e in events}
+        mem_warn = "memory_pressure_warn" in ev_set
+        mem_crit = "memory_pressure_critical" in ev_set
+        mem_norm = "memory_pressure_normal" in ev_set
+        thermal_chg = "thermal_pressure_changed" in ev_set
+
+        if mem_warn or mem_crit or mem_norm:
+            with self._state_lock:
+                active_entries = list(self._active_jobs.values())
+
+            if mem_warn or mem_crit:
+                # 1. Immediately wake memory watchdogs on all active job handles.
+                for entry in active_entries:
+                    handle = entry.handle
+                    if handle is not None and handle.is_running:
+                        trig = getattr(handle, "trigger_watchdog_now", None)
+                        if callable(trig):
+                            try:
+                                trig()
+                            except Exception:
+                                pass
+
+            # 2. Sample fresh burden telemetry to disambiguate coalesced kqueue pressure edges.
+            live_vm_pressure: str | None = None
+            if mem_warn or mem_crit:
+                try:
+                    _, telemetry = self._sample_and_assess_burden(
+                        force_quiescence_scan=False,
+                        allow_flock_holder_probe=False,
+                    )
+                    live_vm_pressure = _normalize_vm_pressure(telemetry.vm_pressure)
+                except Exception:
+                    live_vm_pressure = None
+
+            resolved_normal = mem_norm and (
+                (not mem_warn and not mem_crit) or live_vm_pressure == "normal"
+            )
+            if resolved_normal:
+                with self._state_lock:
+                    self._kernel_memory_pressured = False
+                    self._kernel_memory_critical = False
+                    self._state_cv.notify_all()
+                    pressure_entries = [
+                        e for e in self._active_jobs.values() if e.pressure_paused
+                    ]
+                    pending_cpu_entries = [
+                        e
+                        for e in self._active_jobs.values()
+                        if e.resume_pending
+                        and not e.pressure_paused
+                        and e.job.workload_class not in GPU_WORKLOAD_CLASSES
+                    ]
+                self._sync_soft_demotion()
+                for entry in pressure_entries:
+                    self._resume_entry_if_eligible(entry, clear_pressure=True)
+                for entry in pending_cpu_entries:
+                    self._resume_entry_if_eligible(entry)
+                self._wake_burden_loop()
+            else:
+                effective_crit = bool(
+                    (mem_crit and not (mem_norm and live_vm_pressure == "warn"))
+                    or live_vm_pressure == "critical"
+                )
+                with self._state_lock:
+                    self._kernel_memory_pressured = True
+                    self._kernel_memory_critical = effective_crit
+                    self._state_cv.notify_all()
+                    active_entries = list(self._active_jobs.values())
+                # 3. Demote demotable untimed background jobs immediately.
+                self._sync_soft_demotion(reapply_for_stragglers=True)
+                # 4. On critical memory pressure, cooperatively pause untimed pausable CPU / gpu_pausable jobs.
+                if effective_crit:
+                    if self._resident:
+                        try:
+                            self._resident.retire(force=True)
+                        except Exception:
+                            pass
+                    for entry in active_entries:
+                        if entry.phase == "finishing":
+                            continue
+                        if entry.job.quiesce not in (QuiesceMode.NONE, QuiesceMode.SOFT):
+                            continue
+                        if entry.job.workload_class == WorkloadClass.EXCLUSIVE_BENCH:
+                            continue
+                        is_pausable_cpu = (
+                            entry.job.pausable
+                            and entry.job.workload_class in CPU_WORKLOAD_CLASSES
+                            and not entry.uses_legacy_lock
+                        )
+                        is_pausable_gpu = (
+                            entry.job.gpu_pausable
+                            and entry.job.workload_class in GPU_WORKLOAD_CLASSES
+                        )
+                        if is_pausable_cpu or is_pausable_gpu:
+                            self._pause_entry(entry, reason="pressure")
+                self._wake_burden_loop()
+
+        if thermal_chg:
+            try:
+                self._sample_and_assess_burden(
+                    force_quiescence_scan=False,
+                    allow_flock_holder_probe=False,
+                )
+            except Exception:
+                pass
+            self._wake_burden_loop()
+
+    # -----------------------------------------------------------------------
+    # Cooperative Job Pause / Resume & Automatic GPU Preemption
+    # -----------------------------------------------------------------------
+
+    def _has_other_active_gpu_job_locked(
+        self,
+        exclude_job_id: str,
+        *,
+        ignore_strict_reservation: bool = False,
+    ) -> bool:
+        if (
+            not ignore_strict_reservation
+            and self._reserving_strict_job_id is not None
+            and self._reserving_strict_job_id != exclude_job_id
+        ):
+            return True
+        for jid, other in self._active_jobs.items():
+            if jid == exclude_job_id or other.phase == "finishing":
+                continue
+            if other.job.workload_class not in GPU_WORKLOAD_CLASSES:
+                continue
+            other_handle = other.handle
+            if other_handle is not None and bool(getattr(other_handle, "is_paused", False)):
+                continue
+            return True
+        return False
+
+    def _pause_entry(
+        self,
+        entry: _ActiveJob,
+        *,
+        reason: Literal["user", "preempt", "pressure", "strict"],
+        ack_timeout_sec: float | None = None,
+    ) -> bool:
+        with entry.pause_lock:
+            with self._state_lock:
+                handle = entry.handle
+                if (
+                    handle is None
+                    or not handle.is_running
+                    or entry.phase == "finishing"
+                    or entry.cancel_requested
+                    or entry.preempt_requested
+                    or entry.fencing_aborted
+                ):
+                    return False
+                if not (entry.job.pausable or entry.job.gpu_pausable):
+                    return False
+                if bool(getattr(handle, "is_paused", False)):
+                    if reason == "user":
+                        entry.user_paused = True
+                        entry.resume_pending = False
+                    elif reason == "preempt":
+                        entry.preempt_paused = True
+                        entry.preempt_unclaimed_ticks = 0
+                    elif reason == "pressure":
+                        entry.pressure_paused = True
+                    elif reason == "strict":
+                        entry.strict_paused = True
+                    return True
+            try:
+                if ack_timeout_sec is not None:
+                    try:
+                        paused_ok = bool(handle.pause(ack_timeout_sec=float(ack_timeout_sec)))
+                    except TypeError:
+                        paused_ok = bool(handle.pause())
+                else:
+                    paused_ok = bool(handle.pause())
+            except Exception:
+                return False
+            if not paused_ok:
+                return False
+            with self._state_lock:
+                if reason == "user":
+                    entry.user_paused = True
+                    entry.resume_pending = False
+                elif reason == "preempt":
+                    entry.preempt_paused = True
+                    entry.preempt_unclaimed_ticks = 0
+                elif reason == "pressure":
+                    entry.pressure_paused = True
+                elif reason == "strict":
+                    entry.strict_paused = True
+                self._state_cv.notify_all()
+            self._push_job_liveness_heartbeat(entry)
+            self._sync_soft_demotion()
+            return True
+
+    def _resume_entry_if_eligible(
+        self,
+        entry: _ActiveJob,
+        *,
+        clear_user: bool = False,
+        clear_preempt: bool = False,
+        clear_pressure: bool = False,
+        clear_strict: bool = False,
+        ack_timeout_sec: float | None = None,
+    ) -> bool:
+        with entry.pause_lock:
+            reserving_gpu_resume = False
+            with self._state_lock:
+                prev_preempt = bool(entry.preempt_paused)
+                prev_resume_pending = bool(entry.resume_pending)
+                cleared_permanent = bool(clear_user or clear_pressure or clear_strict)
+                if clear_user:
+                    entry.user_paused = False
+                if clear_preempt:
+                    entry.preempt_paused = False
+                    entry.preempt_unclaimed_ticks = 0
+                if clear_pressure:
+                    entry.pressure_paused = False
+                if clear_strict:
+                    entry.strict_paused = False
+
+                handle = entry.handle
+                if handle is None or not handle.is_running or entry.phase == "finishing":
+                    entry.resume_pending = False
+                    return False
+                if not bool(getattr(handle, "is_paused", False)):
+                    entry.resume_pending = False
+                    return True
+                if (
+                    entry.user_paused
+                    or entry.preempt_paused
+                    or entry.pressure_paused
+                    or entry.strict_paused
+                ):
+                    return False
+                if entry.cancel_requested or entry.preempt_requested or entry.fencing_aborted:
+                    entry.resume_pending = False
+                    return False
+
+                is_gpu = entry.job.workload_class in GPU_WORKLOAD_CLASSES
+                if is_gpu:
+                    if (
+                        self._has_other_active_gpu_job_locked(entry.job.job_id)
+                        or self._gpu_resuming_job_ids
+                        or self._gpu_claim_in_flight
+                    ):
+                        if cleared_permanent or prev_resume_pending:
+                            entry.resume_pending = True
+                        if clear_preempt and prev_preempt:
+                            entry.preempt_paused = True
+                        return False
+                    self._gpu_resuming_job_ids.add(entry.job.job_id)
+                    reserving_gpu_resume = True
+
+            try:
+                try:
+                    if ack_timeout_sec is not None:
+                        try:
+                            resumed_ok = bool(handle.resume(ack_timeout_sec=float(ack_timeout_sec)))
+                        except TypeError:
+                            resumed_ok = bool(handle.resume())
+                    else:
+                        resumed_ok = bool(handle.resume())
+                except Exception:
+                    resumed_ok = False
+                if not resumed_ok:
+                    with self._state_lock:
+                        if cleared_permanent or prev_resume_pending:
+                            entry.resume_pending = True
+                        if clear_preempt and prev_preempt:
+                            entry.preempt_paused = True
+                    return False
+                with self._state_lock:
+                    entry.resume_pending = False
+                self._push_job_liveness_heartbeat(entry)
+                self._sync_soft_demotion()
+                return True
+            finally:
+                if reserving_gpu_resume:
+                    with self._state_lock:
+                        self._gpu_resuming_job_ids.discard(entry.job.job_id)
+                        self._state_cv.notify_all()
+
+    def _sync_gpu_pause_preemption(self) -> None:
+        """Cooperatively pause lower-priority ``gpu_pausable`` jobs for urgent GPU waiters, and auto-resume once clear."""
+        now_mono = time.monotonic()
+        with self._state_lock:
+            all_unpaused_gpu_pausable: list[_ActiveJob] = []
+            paused_gpu_resumable: list[_ActiveJob] = []
+            for entry in self._active_jobs.values():
+                if not entry.job.gpu_pausable or entry.job.workload_class not in GPU_WORKLOAD_CLASSES:
+                    continue
+                if entry.phase == "finishing":
+                    continue
+                if entry.cancel_requested or entry.preempt_requested or entry.fencing_aborted:
+                    continue
+                handle = entry.handle
+                if handle is None or not handle.is_running:
+                    continue
+                if not bool(getattr(handle, "is_paused", False)):
+                    all_unpaused_gpu_pausable.append(entry)
+                elif (
+                    not entry.user_paused
+                    and not entry.pressure_paused
+                    and not entry.strict_paused
+                    and (entry.preempt_paused or entry.resume_pending)
+                ):
+                    paused_gpu_resumable.append(entry)
+
+        if not all_unpaused_gpu_pausable and not paused_gpu_resumable:
+            return
+
+        from .scheduler import find_gpu_pause_preemption_candidates
+
+        list_jobs_fn = getattr(self._client, "list_jobs", None)
+        queued_jobs: list[JobRecord] = []
+        if callable(list_jobs_fn):
+            try:
+                queued_jobs = list(
+                    list_jobs_fn(
+                        state=str(JobState.QUEUED),
+                        include_terminal=False,
+                        limit=100,
+                    )
+                )
+            except Exception:
+                return
+
+        queues_map: dict[str, QueueConfig] | None = None
+        list_queues_fn = getattr(self._client, "list_queues", None)
+        if callable(list_queues_fn):
+            try:
+                queues_map = {q.name: q for q in list_queues_fn()}
+            except Exception:
+                queues_map = None
+
+        now_ts = time.time()
+        with self._state_lock:
+            local_node = NodeRecord(
+                node_id=self._node_id,
+                caps=self._caps,
+                config=self._node_config,
+                status="online",
+            )
+            waiter_sig = tuple(
+                sorted(
+                    q.job_id
+                    for q in queued_jobs
+                    if q.state == JobState.QUEUED
+                    and q.workload_class in GPU_WORKLOAD_CLASSES
+                    and (q.not_before is None or float(q.not_before) <= now_ts)
+                )
+            )
+            unpaused_gpu_pausable: list[_ActiveJob] = []
+            for entry in all_unpaused_gpu_pausable:
+                if entry.preempt_backoff_strikes > 0 and waiter_sig != entry.preempt_last_waiter_sig:
+                    entry.preempt_backoff_strikes = 0
+                    entry.preempt_cooldown_until = 0.0
+                if now_mono >= entry.preempt_cooldown_until:
+                    unpaused_gpu_pausable.append(entry)
+
+        # Step A: cooperatively pause running gpu_pausable jobs if higher-priority/urgent GPU work waits.
+        if unpaused_gpu_pausable and queued_jobs:
+            entry_by_id: dict[str, _ActiveJob] = {}
+            running_snaps: list[JobRecord] = []
+            for entry in unpaused_gpu_pausable:
+                entry_by_id[entry.job.job_id] = entry
+                running_snaps.append(
+                    dataclasses.replace(
+                        entry.job,
+                        state=JobState.RUNNING,
+                        node_id=self._node_id,
+                        paused=False,
+                        pause_requested=bool(entry.user_paused),
+                        cancel_requested=bool(entry.cancel_requested),
+                    )
+                )
+            candidates = find_gpu_pause_preemption_candidates(
+                running_snaps,
+                queued_jobs,
+                node_id=self._node_id,
+                node=local_node,
+                now=now_ts,
+                queues=queues_map,
+            )
+            for cand in candidates:
+                target_entry = entry_by_id.get(cand.job_id)
+                if target_entry is not None:
+                    if self._pause_entry(target_entry, reason="preempt"):
+                        with self._state_lock:
+                            target_entry.preempt_last_waiter_sig = waiter_sig
+
+        # Step B: auto-resume preempt-paused or resume-pending GPU jobs once the GPU is clear
+        # and no higher-priority eligible waiter is ready to claim this node.
+        if paused_gpu_resumable:
+            for entry in paused_gpu_resumable:
+                with self._state_lock:
+                    if (
+                        self._kernel_memory_pressured
+                        or self._kernel_memory_critical
+                        or self._has_other_active_gpu_job_locked(entry.job.job_id)
+                    ):
+                        continue
+                if queued_jobs:
+                    unpaused_snap = dataclasses.replace(
+                        entry.job,
+                        state=JobState.RUNNING,
+                        node_id=self._node_id,
+                        paused=False,
+                        pause_requested=False,
+                        cancel_requested=False,
+                    )
+                    if find_gpu_pause_preemption_candidates(
+                        [unpaused_snap],
+                        queued_jobs,
+                        node_id=self._node_id,
+                        node=local_node,
+                        now=now_ts,
+                        queues=queues_map,
+                    ):
+                        continue
+                self._resume_entry_if_eligible(entry, clear_preempt=True)
+
     def _burden_loop(self) -> None:
         consecutive_failures = 0
         last_warn_mono: float | None = None
         warn_interval_sec = 60.0
-        while not self._stop_event.wait(timeout=self._config.burden_interval_sec):
+        while not self._stop_event.is_set():
+            with self._burden_cv:
+                if not self._burden_wake_requested and not self._stop_event.is_set():
+                    self._burden_cv.wait(timeout=self._config.burden_interval_sec)
+                self._burden_wake_requested = False
             if self._stop_event.is_set():
                 break
             try:
@@ -2442,6 +3243,24 @@ class WorkerAgent:
                 )
                 # PGID fork-straggler guard: re-apply demotion to newly forked grandchildren.
                 self._sync_soft_demotion(reapply_for_stragglers=True)
+                # Periodically retry CPU jobs whose resume was deferred (e.g. post-pressure).
+                with self._state_lock:
+                    pending_cpu_resumes = (
+                        [
+                            e
+                            for e in self._active_jobs.values()
+                            if e.resume_pending
+                            and e.job.workload_class not in GPU_WORKLOAD_CLASSES
+                            and not e.user_paused
+                            and not e.strict_paused
+                            and not e.preempt_paused
+                            and not e.pressure_paused
+                        ]
+                        if (not self._kernel_memory_pressured and not self._kernel_memory_critical)
+                        else []
+                    )
+                for p_entry in pending_cpu_resumes:
+                    self._resume_entry_if_eligible(p_entry)
                 rec: NodeRecord | None = None
                 stale_tick = False
                 with self._heartbeat_send_lock:
@@ -2473,6 +3292,15 @@ class WorkerAgent:
             except Exception as exc:
                 consecutive_failures += 1
                 logger.debug("WorkerAgent(%s) burden heartbeat tick failed", self._node_id, exc_info=True)
+                if (
+                    consecutive_failures >= self._config.bonjour_failover_threshold
+                    and _is_transport_error(exc)
+                    and not self._stop_event.is_set()
+                ):
+                    if self._try_bonjour_rebind(
+                        reason=f"heartbeat_fail_{consecutive_failures}x"
+                    ):
+                        self._wake_burden_loop()
                 now_mono = time.monotonic()
                 should_warn = consecutive_failures == 3 or (
                     consecutive_failures > 3
@@ -2538,9 +3366,20 @@ class WorkerAgent:
                     self._draining
                     or self._drain_event.is_set()
                     or self._reserving_strict_job_id is not None
+                    or bool(self._gpu_resuming_job_ids)
+                    or self._kernel_memory_critical
                 ):
                     self._state_cv.wait(timeout=min(self._config.claim_poll_sec, 0.25))
                     continue
+
+            try:
+                self._sync_gpu_pause_preemption()
+            except Exception:
+                logger.debug(
+                    "WorkerAgent(%s) gpu pause preemption check failed",
+                    self._node_id,
+                    exc_info=True,
+                )
 
             try:
                 assessment, telemetry = self._sample_and_assess_burden(
@@ -2562,47 +3401,103 @@ class WorkerAgent:
             # authority (which decouples non-strict/non-HEADROOM CPU/mem_heavy from GPU-only
             # CLTM clamping, allows urgent priority<0 non-strict GPU/ANE overrides, and blocks
             # priority>=0 GPU/ANE, HEADROOM, and strict jobs consistent with `status --why`).
+            with self._state_lock:
+                kernel_mem_crit = self._kernel_memory_critical
             is_critical_pressure = (
-                (telemetry.vm_pressure or "").lower() == "critical"
+                kernel_mem_crit
+                or (telemetry.vm_pressure or "").lower() == "critical"
                 or (telemetry.thermal_state or "").lower() == "critical"
             )
-            if assessment.burden_state == "draining" or (
-                assessment.burden_state == "pressured" and is_critical_pressure
-            ):
-                self._wait_poll(self._config.claim_poll_sec)
-                continue
-
             if (
-                self._stop_event.is_set()
-                or self._shutdown_requested
-                or self._drain_event.is_set()
-                or self._draining
+                assessment.burden_state == "draining"
+                or kernel_mem_crit
+                or (assessment.burden_state == "pressured" and is_critical_pressure)
             ):
-                continue
-
-            try:
-                claim_started = time.monotonic()
-                claim: ClaimResult = self._client.claim_job(
-                    self._node_id,
-                    lease_ttl_sec=self._config.lease_ttl_sec,
-                    telemetry=telemetry,
-                    **({"protected_fingerprint": self._code_fingerprint} if self._caps.protected_placement else {}),
-                )
-                transient_backoff = self._config.claim_poll_sec
-            except NotFoundError:
-                if not self._shutdown_requested and not self._stop_event.is_set():
-                    try:
-                        self._register_once(telemetry=telemetry)
-                    except Exception:
-                        pass
                 self._wait_poll(self._config.claim_poll_sec)
                 continue
-            except Exception:
-                logger.debug("WorkerAgent(%s) claim_job failed", self._node_id, exc_info=True)
+
+            with self._state_lock:
+                if (
+                    self._stop_event.is_set()
+                    or self._shutdown_requested
+                    or self._drain_event.is_set()
+                    or self._draining
+                    or self._reserving_strict_job_id is not None
+                    or bool(self._gpu_resuming_job_ids)
+                    or self._kernel_memory_critical
+                ):
+                    continue
+                self._gpu_claim_in_flight = True
+
+            claim: ClaimResult | None = None
+            claim_action = "none"
+            try:
+                try:
+                    claim_started = time.monotonic()
+                    claim = self._client.claim_job(
+                        self._node_id,
+                        lease_ttl_sec=self._config.lease_ttl_sec,
+                        telemetry=telemetry,
+                        **({"protected_fingerprint": self._code_fingerprint} if self._caps.protected_placement else {}),
+                    )
+                    transient_backoff = self._config.claim_poll_sec
+                except NotFoundError:
+                    if not self._shutdown_requested and not self._stop_event.is_set():
+                        try:
+                            self._register_once(telemetry=telemetry)
+                        except Exception:
+                            pass
+                    claim_action = "retry_notfound"
+                except Exception:
+                    logger.debug("WorkerAgent(%s) claim_job failed", self._node_id, exc_info=True)
+                    claim_action = "retry_transient"
+
+                if claim is not None and claim.job is not None:
+                    if (
+                        self._shutdown_requested
+                        or self._drain_event.is_set()
+                        or self._stop_event.is_set()
+                    ):
+                        self._release_unspawned_job(claim.job, reason="agent_shutdown")
+                        claim_action = "break"
+                    else:
+                        try:
+                            self._spawn_job(
+                                claim.job,
+                                skip_strict_precheck=False,
+                                claim_started=claim_started,
+                            )
+                            claim_action = "spawned"
+                        except Exception:
+                            logger.debug(
+                                "WorkerAgent(%s) spawn_job(%s) failed",
+                                self._node_id,
+                                claim.job.job_id,
+                                exc_info=True,
+                            )
+                            self._release_unspawned_job(claim.job, reason="spawn_error")
+                            claim_action = "retry_spawn"
+            finally:
+                with self._state_lock:
+                    self._gpu_claim_in_flight = False
+                    self._state_cv.notify_all()
+
+            if claim_action == "break":
+                break
+            if claim_action == "retry_notfound":
+                self._wait_poll(self._config.claim_poll_sec)
+                continue
+            if claim_action == "retry_transient":
                 self._wait_poll(transient_backoff)
                 transient_backoff = min(2.0, max(self._config.claim_poll_sec, transient_backoff * 1.5))
                 continue
+            if claim_action == "retry_spawn":
+                self._wait_poll(transient_backoff)
+                continue
+            if claim_action == "spawned":
+                continue
 
+            assert claim is not None
             if claim.needs_strict_drain and claim.reserved_job_id:
                 if (
                     self._shutdown_requested
@@ -2613,26 +3508,33 @@ class WorkerAgent:
                 self._execute_strict_reservation(claim.reserved_job_id)
                 continue
 
-            if claim.job is not None:
-                if (
-                    self._shutdown_requested
-                    or self._drain_event.is_set()
-                    or self._stop_event.is_set()
-                ):
-                    self._release_unspawned_job(claim.job, reason="agent_shutdown")
-                    break
-                try:
-                    self._spawn_job(claim.job, skip_strict_precheck=False, claim_started=claim_started)
-                except Exception:
-                    logger.debug(
-                        "WorkerAgent(%s) spawn_job(%s) failed",
-                        self._node_id,
-                        claim.job.job_id,
-                        exc_info=True,
-                    )
-                    self._release_unspawned_job(claim.job, reason="spawn_error")
-                    self._wait_poll(transient_backoff)
-                continue
+            # If a gpu_pausable job was paused for a waiter that the coordinator
+            # cannot actually claim on this node (e.g. strict UMA risk),
+            # release it back to running after 2 unclaimed polls with exponential backoff.
+            unclaimed_to_resume: list[_ActiveJob] = []
+            with self._state_lock:
+                if not self._kernel_memory_pressured and not self._kernel_memory_critical:
+                    for entry in self._active_jobs.values():
+                        if (
+                            (entry.preempt_paused or entry.resume_pending)
+                            and not entry.user_paused
+                            and not entry.pressure_paused
+                            and not entry.strict_paused
+                            and entry.job.workload_class in GPU_WORKLOAD_CLASSES
+                            and entry.handle is not None
+                            and entry.handle.is_running
+                            and bool(getattr(entry.handle, "is_paused", False))
+                            and not self._has_other_active_gpu_job_locked(entry.job.job_id)
+                        ):
+                            entry.preempt_unclaimed_ticks += 1
+                            if entry.preempt_unclaimed_ticks >= 2:
+                                strikes = entry.preempt_backoff_strikes
+                                backoff_sec = 2.0 * (2 ** min(strikes, 4))
+                                entry.preempt_backoff_strikes = min(strikes + 1, 5)
+                                entry.preempt_cooldown_until = time.monotonic() + backoff_sec
+                                unclaimed_to_resume.append(entry)
+            for entry in unclaimed_to_resume:
+                self._resume_entry_if_eligible(entry, clear_preempt=True)
 
             sleep_sec = min(self._config.claim_poll_sec, max(0.02, float(claim.retry_after_sec)))
             self._wait_poll(sleep_sec)
@@ -3019,23 +3921,16 @@ class WorkerAgent:
             pass
 
     def _resume_handles(self, handles: Sequence[RunningProcessHandle]) -> None:
-        resumed_job_ids: list[str] = []
         for handle in handles:
-            if handle.is_running and handle.is_paused:
+            with self._state_lock:
+                entry = self._active_jobs.get(handle.job_id)
+            if entry is not None:
+                self._resume_entry_if_eligible(entry, clear_strict=True)
+            elif handle.is_running and bool(getattr(handle, "is_paused", False)):
                 try:
                     handle.resume()
-                    resumed_job_ids.append(handle.job_id)
                 except Exception:
                     pass
-        if resumed_job_ids:
-            with self._state_lock:
-                entries = [
-                    self._active_jobs[jid]
-                    for jid in resumed_job_ids
-                    if jid in self._active_jobs
-                ]
-            for entry in entries:
-                self._push_job_liveness_heartbeat(entry)
 
     def _pause_eligible_cpu_jobs(
         self,
@@ -3051,25 +3946,17 @@ class WorkerAgent:
             if (
                 handle is not None
                 and handle.is_running
-                and not handle.is_paused
+                and not entry.strict_paused
                 and entry.job.pausable
                 and entry.job.workload_class in CPU_WORKLOAD_CLASSES
                 and not entry.uses_legacy_lock
             ):
                 to_pause.append((entry, handle))
 
-        newly_paused_entries: list[_ActiveJob] = []
         for entry, handle in to_pause:
-            try:
-                if handle.pause():
-                    if handle not in paused_handles:
-                        paused_handles.append(handle)
-                    newly_paused_entries.append(entry)
-            except (RuntimeError, OSError):
-                pass
-
-        for entry in newly_paused_entries:
-            self._push_job_liveness_heartbeat(entry)
+            if self._pause_entry(entry, reason="strict"):
+                if handle not in paused_handles:
+                    paused_handles.append(handle)
 
         # Prune handles that exited concurrently.
         paused_handles[:] = [h for h in paused_handles if h.is_running]
@@ -3078,7 +3965,7 @@ class WorkerAgent:
             return [
                 e
                 for e in self._active_jobs.values()
-                if not (e.handle is not None and e.handle.is_paused)
+                if not (e.handle is not None and bool(getattr(e.handle, "is_paused", False)))
             ]
 
     def _is_reserved_strict_job_invalid(self, job: JobRecord | None) -> bool:
@@ -3548,6 +4435,8 @@ class WorkerAgent:
         supports_paused_since = has_var_kw or "paused_since" in params
         supports_paused_sec = has_var_kw or "paused_sec" in params
         supports_paused_count = has_var_kw or "paused_count" in params
+        supports_paused = has_var_kw or "paused" in params
+        supports_paused_gpu_uma = has_var_kw or "paused_gpu_uma_mib" in params
         if (
             not supports_out
             and not supports_line
@@ -3556,6 +4445,8 @@ class WorkerAgent:
             and not supports_paused_since
             and not supports_paused_sec
             and not supports_paused_count
+            and not supports_paused
+            and not supports_paused_gpu_uma
         ):
             return {}
 
@@ -3570,6 +4461,7 @@ class WorkerAgent:
         paused_since_val: float | None = None
         paused_sec_val: float | None = None
         paused_count_val: int | None = None
+        paused_gpu_uma_val: float = 0.0
         if handle is not None:
             handle_newer_or_equal = True
             h_out = getattr(handle, "last_output_at", None)
@@ -3597,6 +4489,14 @@ class WorkerAgent:
                         val_ps = float(raw_ps)
                         if math.isfinite(val_ps):
                             paused_since_val = val_ps
+                    except (TypeError, ValueError):
+                        pass
+                raw_uma = getattr(handle, "paused_gpu_uma_mib", 0.0)
+                if raw_uma is not None and not isinstance(raw_uma, bool):
+                    try:
+                        val_uma = float(raw_uma)
+                        if math.isfinite(val_uma) and val_uma >= 0.0:
+                            paused_gpu_uma_val = val_uma
                     except (TypeError, ValueError):
                         pass
             raw_psec = getattr(handle, "paused_sec", None)
@@ -3632,6 +4532,10 @@ class WorkerAgent:
             extra_kw["paused_sec"] = paused_sec_val
         if supports_paused_count and paused_count_val is not None and (is_handle_paused or paused_count_val > 0):
             extra_kw["paused_count"] = paused_count_val
+        if supports_paused and handle is not None:
+            extra_kw["paused"] = bool(is_handle_paused)
+        if supports_paused_gpu_uma and handle is not None:
+            extra_kw["paused_gpu_uma_mib"] = float(paused_gpu_uma_val if is_handle_paused else 0.0)
         return extra_kw
 
     def _trigger_job_abort(self, entry: _ActiveJob, *, fencing: bool) -> None:
@@ -3708,6 +4612,30 @@ class WorkerAgent:
                     entry,
                     preempted_by=getattr(res, "preempted_by", None),
                 )
+            else:
+                hb_ack_timeout = min(2.0, max(0.5, float(self._config.lease_ttl_sec) / 4.0))
+                pause_req = bool(getattr(res, "pause_requested", False))
+                if pause_req and (entry.job.pausable or entry.job.gpu_pausable):
+                    self._pause_entry(entry, reason="user", ack_timeout_sec=hb_ack_timeout)
+                elif not pause_req:
+                    with self._state_lock:
+                        is_gpu_entry = entry.job.workload_class in GPU_WORKLOAD_CLASSES
+                        should_clear_user = bool(entry.user_paused)
+                        should_retry_cpu_pending = bool(
+                            not is_gpu_entry
+                            and entry.resume_pending
+                            and not self._kernel_memory_pressured
+                            and not self._kernel_memory_critical
+                            and not entry.strict_paused
+                            and not entry.preempt_paused
+                            and not entry.pressure_paused
+                        )
+                    if should_clear_user or should_retry_cpu_pending:
+                        self._resume_entry_if_eligible(
+                            entry,
+                            clear_user=should_clear_user,
+                            ack_timeout_sec=hb_ack_timeout,
+                        )
 
     def _spawn_job(
         self,
@@ -3754,19 +4682,36 @@ class WorkerAgent:
             daemon=True,
         )
         entry.thread = thread
-        aborted_before_start = False
+        aborted_reason: str | None = None
         with self._state_lock:
             if (
                 self._shutdown_requested
                 or self._drain_event.is_set()
                 or self._stop_event.is_set()
             ):
-                aborted_before_start = True
-            else:
+                aborted_reason = "agent_shutdown"
+            elif job.workload_class in GPU_WORKLOAD_CLASSES:
+                gpu_concurrency = (
+                    1 if self._config.gpu_slots is None else int(self._config.gpu_slots)
+                )
+                if bool(self._gpu_resuming_job_ids) or (
+                    gpu_concurrency <= 1
+                    and self._has_other_active_gpu_job_locked(
+                        job.job_id,
+                        ignore_strict_reservation=skip_strict_precheck,
+                    )
+                ):
+                    aborted_reason = "gpu_slot_resumed"
+            if aborted_reason is None:
                 prev_reserving = self._reserving_strict_job_id
                 self._active_jobs[job.job_id] = entry
                 if _is_strict_job(job):
                     self._reserving_strict_job_id = job.job_id
+                if job.workload_class in GPU_WORKLOAD_CLASSES:
+                    for other_id, other_entry in self._active_jobs.items():
+                        if other_id != job.job_id and other_entry.job.gpu_pausable:
+                            other_entry.preempt_backoff_strikes = 0
+                            other_entry.preempt_unclaimed_ticks = 0
                 self._job_threads.add(thread)
                 try:
                     thread.start()
@@ -3777,8 +4722,8 @@ class WorkerAgent:
                     self._state_cv.notify_all()
                     raise
                 self._state_cv.notify_all()
-        if aborted_before_start:
-            self._release_unspawned_job(job, reason="agent_shutdown")
+        if aborted_reason is not None:
+            self._release_unspawned_job(job, reason=aborted_reason)
             return None
         return entry
 
@@ -4178,7 +5123,12 @@ class WorkerAgent:
             if self._resident and (job.workload_class in GPU_WORKLOAD_CLASSES or _is_strict_job(job)):
                 from .resident import eligible
 
-                use_resident = not protected and eligible(job, self._node_id) and not _is_strict_job(job)
+                use_resident = (
+                    not protected
+                    and eligible(job, self._node_id)
+                    and not _is_strict_job(job)
+                    and not job.gpu_pausable
+                )
                 if not use_resident:
                     # Materialization and preflight can consume the job's memory budget.
                     self._resident.retire()
@@ -4706,6 +5656,8 @@ class WorkerAgent:
                 "pausable": bool(job.pausable),
                 "demotable": bool(job.demotable),
             }
+            if "gpu_pausable" in exec_spec_fields:
+                exec_spec_kwargs["gpu_pausable"] = bool(job.gpu_pausable)
             if "sync_mode" in exec_spec_fields:
                 exec_spec_kwargs["sync_mode"] = job.sync_mode
             if "python_mode" in exec_spec_fields:

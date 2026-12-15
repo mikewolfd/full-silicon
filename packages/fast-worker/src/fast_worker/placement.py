@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field
+import errno
 import math
 import os
 from pathlib import Path
@@ -64,6 +65,22 @@ _WIRED_SAFE_LOW_RAM_GB = 24.0
 _WIRED_SAFE_HIGH_RAM_GB = 48.0
 _WIRED_SAFE_LOW_FRAC = 0.72
 _WIRED_SAFE_HIGH_FRAC = 0.75
+
+# Darwin setpriority / setiopolicy_np constants (<sys/resource.h>)
+PRIO_DARWIN_PROCESS: int = 4
+PRIO_DARWIN_BG: int = 0x1000
+_MAX_DARWIN_PID: int = 0x7FFFFFFF
+IOPOL_TYPE_DISK: int = 0
+IOPOL_SCOPE_PROCESS: int = 0
+IOPOL_DEFAULT: int = 0
+IOPOL_THROTTLE: int = 3
+IOPOL_UTILITY: int = 4
+
+_DARWIN_IO_POLICY_MAP: dict[str, int] = {
+    "idle": IOPOL_THROTTLE,
+    "utility": IOPOL_UTILITY,
+    "normal": IOPOL_DEFAULT,
+}
 
 
 class _RusageInfoV4(ctypes.Structure):
@@ -186,7 +203,7 @@ def _get_libsystem() -> ctypes.CDLL | None:
     with _DARWIN_LIBS_LOCK:
         if not _LIBSYSTEM_LOADED:
             try:
-                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
                 lib.sysctlbyname.argtypes = [
                     ctypes.c_char_p,
                     ctypes.c_void_p,
@@ -195,11 +212,77 @@ def _get_libsystem() -> ctypes.CDLL | None:
                     ctypes.c_size_t,
                 ]
                 lib.sysctlbyname.restype = ctypes.c_int
+                if hasattr(lib, "setpriority"):
+                    lib.setpriority.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_int]
+                    lib.setpriority.restype = ctypes.c_int
+                if hasattr(lib, "setiopolicy_np"):
+                    lib.setiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+                    lib.setiopolicy_np.restype = ctypes.c_int
+                if hasattr(lib, "getiopolicy_np"):
+                    lib.getiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int]
+                    lib.getiopolicy_np.restype = ctypes.c_int
                 _LIBSYSTEM = lib
             except OSError:
                 _LIBSYSTEM = None
             _LIBSYSTEM_LOADED = True
     return _LIBSYSTEM
+
+
+def _set_darwin_pid_bg_errno(pid: int, enabled: bool) -> tuple[bool, int]:
+    """Toggle Darwin ``PRIO_DARWIN_BG`` on ``pid`` via ``setpriority(2)``, returning ``(ok, errno)``."""
+    if sys.platform != "darwin":
+        return False, 0
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0 or pid > _MAX_DARWIN_PID:
+        return False, errno.EINVAL
+    lib = _get_libsystem()
+    if lib is None or not hasattr(lib, "setpriority"):
+        return False, 0
+    try:
+        prio = PRIO_DARWIN_BG if enabled else 0
+        ctypes.set_errno(0)
+        rc = int(lib.setpriority(PRIO_DARWIN_PROCESS, ctypes.c_uint(pid), prio))
+        if rc == 0:
+            return True, 0
+        return False, int(ctypes.get_errno())
+    except Exception:
+        return False, 0
+
+
+def set_darwin_pid_bg(pid: int, enabled: bool) -> bool:
+    """Toggle Darwin background QoS (``PRIO_DARWIN_BG``) on ``pid`` via direct ``setpriority(2)``.
+
+    Zero subprocess overhead; accepts ``pid == 0`` for the current process or any
+    positive 32-bit PID (``<= 0x7FFFFFFF``). Returns ``False`` cleanly off-Darwin or on
+    syscall error (e.g. ``EPERM`` / ``ESRCH``).
+    """
+    ok, _err = _set_darwin_pid_bg_errno(pid, enabled)
+    return ok
+
+
+_ORIG_SET_DARWIN_PID_BG = set_darwin_pid_bg
+
+
+def apply_darwin_io_policy(io_class: str) -> bool:
+    """Apply process-scoped Darwin disk I/O policy via ``setiopolicy_np(3)``.
+
+    Maps ``"idle"`` -> ``IOPOL_THROTTLE``, ``"utility"`` -> ``IOPOL_UTILITY``,
+    ``"normal"`` -> ``IOPOL_DEFAULT``. Returns ``False`` cleanly off-Darwin, on
+    unrecognized ``io_class``, or on syscall error.
+    """
+    if sys.platform != "darwin":
+        return False
+    if not isinstance(io_class, str):
+        return False
+    policy = _DARWIN_IO_POLICY_MAP.get(io_class.strip().lower())
+    if policy is None:
+        return False
+    lib = _get_libsystem()
+    if lib is None or not hasattr(lib, "setiopolicy_np"):
+        return False
+    try:
+        return int(lib.setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, policy)) == 0
+    except Exception:
+        return False
 
 
 def _darwin_sysctl_int(name: str) -> int | None:
@@ -1244,8 +1327,9 @@ def read_pgid_footprint_mib(pgid: int) -> float:
 def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
     """Live-demote EVERY live PID in process group ``pgid``.
 
-    On Darwin: runs ``taskpolicy -b -p <pid>`` on every PID returned by
-    ``list_pgid_pids(pgid)`` (never ``-c ... -p`` which is a silent no-op).
+    On Darwin: tries direct ``setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)``
+    first (zero subprocesses), falling back to ``taskpolicy -b -p <pid>`` if the
+    syscall is unavailable or rejected (never ``-c ... -p`` which is a silent no-op).
     Re-scans once to cover processes forked during the first pass.
     On Linux / POSIX: sets ``os.setpriority(os.PRIO_PROCESS, pid, nice_level)``.
     """
@@ -1253,14 +1337,27 @@ def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
         return []
     demoted: set[int] = set()
     if sys.platform == "darwin":
-        tp = shutil.which("taskpolicy")
-        if not tp:
-            return []
+        tp: str | None = None
+        tp_checked = False
         for _pass in range(2):
             pids = [p for p in list_pgid_pids(pgid) if p not in demoted]
             if not pids:
                 break
             for pid in pids:
+                if set_darwin_pid_bg is _ORIG_SET_DARWIN_PID_BG:
+                    ok, err_no = _set_darwin_pid_bg_errno(pid, True)
+                else:
+                    ok, err_no = bool(set_darwin_pid_bg(pid, True)), 0
+                if ok:
+                    demoted.add(pid)
+                    continue
+                if err_no == errno.ESRCH:
+                    continue
+                if not tp_checked:
+                    tp = shutil.which("taskpolicy")
+                    tp_checked = True
+                if not tp:
+                    continue
                 try:
                     res = subprocess.run(
                         [tp, "-b", "-p", str(pid)],
@@ -1289,21 +1386,36 @@ def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
 def promote_process_group(pgid: int, *, nice_level: int = 0) -> list[int]:
     """Live-promote EVERY live PID in process group ``pgid`` back out of background mode.
 
-    On Darwin: runs ``taskpolicy -B -p <pid>`` on every PID in ``pgid``.
+    On Darwin: tries direct ``setpriority(PRIO_DARWIN_PROCESS, pid, 0)`` first
+    (zero subprocesses), falling back to ``taskpolicy -B -p <pid>`` if the syscall
+    is unavailable or rejected.
     On Linux / POSIX: attempts ``os.setpriority(os.PRIO_PROCESS, pid, nice_level)``.
     """
     if pgid <= 0:
         return []
     promoted: set[int] = set()
     if sys.platform == "darwin":
-        tp = shutil.which("taskpolicy")
-        if not tp:
-            return []
+        tp: str | None = None
+        tp_checked = False
         for _pass in range(2):
             pids = [p for p in list_pgid_pids(pgid) if p not in promoted]
             if not pids:
                 break
             for pid in pids:
+                if set_darwin_pid_bg is _ORIG_SET_DARWIN_PID_BG:
+                    ok, err_no = _set_darwin_pid_bg_errno(pid, False)
+                else:
+                    ok, err_no = bool(set_darwin_pid_bg(pid, False)), 0
+                if ok:
+                    promoted.add(pid)
+                    continue
+                if err_no == errno.ESRCH:
+                    continue
+                if not tp_checked:
+                    tp = shutil.which("taskpolicy")
+                    tp_checked = True
+                if not tp:
+                    continue
                 try:
                     res = subprocess.run(
                         [tp, "-B", "-p", str(pid)],
@@ -1454,7 +1566,9 @@ class DarwinTaskpolicyPlacement:
             if self._caps.has_taskpolicy:
                 tp_flags.extend(["-d", "throttle"])
             else:
-                warnings.append("taskpolicy unavailable; cannot apply io_class='idle' disk throttling")
+                warnings.append(
+                    "taskpolicy unavailable; io_class='idle' disk throttling falls back to direct setiopolicy_np in executor preexec"
+                )
 
         if req.mem_limit_gb is not None and self._enable_mem_limit_hint and self._caps.has_taskpolicy:
             limit_mib = max(1, int(math.ceil(req.mem_limit_gb * 1024.0)))
@@ -1715,8 +1829,15 @@ __all__ = [
     "DVFS_PREWARM_ENV",
     "DarwinTaskpolicyPlacement",
     "HostPlacementCaps",
+    "IOPOL_DEFAULT",
+    "IOPOL_SCOPE_PROCESS",
+    "IOPOL_THROTTLE",
+    "IOPOL_TYPE_DISK",
+    "IOPOL_UTILITY",
     "LinuxAffinityPlacement",
     "NoopPlacement",
+    "PRIO_DARWIN_BG",
+    "PRIO_DARWIN_PROCESS",
     "PlacementBackend",
     "PlacementDecision",
     "PlacementPlan",
@@ -1726,6 +1847,7 @@ __all__ = [
     "TOKENIZERS_PARALLELISM_ENV",
     "VALID_CORE_TIERS",
     "VALID_IO_CLASSES",
+    "apply_darwin_io_policy",
     "build_child_env",
     "build_placement_env",
     "compute_safe_wired_limit_bytes",
@@ -1740,4 +1862,5 @@ __all__ = [
     "read_pid_footprint_mib",
     "read_pid_lifetime_max_footprint_mib",
     "resume_process_group",
+    "set_darwin_pid_bg",
 ]
