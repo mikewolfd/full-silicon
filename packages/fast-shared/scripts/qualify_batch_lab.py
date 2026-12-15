@@ -109,7 +109,7 @@ def _local_get(connection, route):
 def _local_client(timeout=15):
     """Prove the peer before sending a credential and the instance before use."""
     from fast_worker.client import HttpCoordinatorClient, load_token, read_daemon_info, resolve_state_dir
-    from fast_worker.protocol import ROUTE_HEALTHZ
+    from fast_worker.protocol import ROUTE_HEALTHZ, bundle_path
 
     state = resolve_state_dir()
     for path, kind in ((state, stat.S_ISDIR), (state / "daemon.json", stat.S_ISREG)):
@@ -149,18 +149,53 @@ def _local_client(timeout=15):
         token, _ = load_token(token_file=info["token_path"])
         verify(token, "local token unavailable")
 
+        class _DisabledOpener:
+            def open(self, *args, **kwargs):
+                raise RuntimeError("unguarded local coordinator request refused")
+
         class LocalClient(HttpCoordinatorClient):
-            # Keep the worker's request encoding and record parsing.
-            def _request_raw(self, method, path, *, query=None, body=None, headers=None, timeout_sec=None):
+            @staticmethod
+            def _build_opener(is_loopback):
+                return _DisabledOpener()
+
+            def _send_raw(self, method, path, *, query=None, body=None, headers=None, timeout_sec=None):
                 verify(trusted(), "unverified local coordinator peer")
                 connection.sock.settimeout(timeout_sec or timeout)
                 if query:
                     path += "?" + urlencode(query)
                 headers = {**(headers or {}), "Authorization": f"Bearer {self._token}"}
-                connection.request(method, path, body=body, headers=headers)
-                with connection.getresponse() as response:
-                    verify(200 <= response.status < 300, "local coordinator request refused")
-                    return response.status, response.read()
+                try:
+                    connection.request(method, path, body=body, headers=headers)
+                    with connection.getresponse() as response:
+                        return response.status, response.headers, response.read()
+                except BaseException:
+                    connection.close()
+                    raise
+
+            # Keep the worker's request encoding and record parsing.
+            def _request_raw(self, method, path, *, query=None, body=None, headers=None, timeout_sec=None):
+                status, _, payload = self._send_raw(
+                    method, path, query=query, body=body, headers=headers, timeout_sec=timeout_sec
+                )
+                verify(200 <= status < 300, "local coordinator request refused")
+                return status, payload
+
+            def _head_bundle(self, bundle_id):
+                status, resp_headers, _ = self._send_raw("HEAD", bundle_path(bundle_id))
+                if status in (404, 405, 501):
+                    return None
+                verify(200 <= status < 300, "local coordinator request refused")
+                if status != 200:
+                    return None
+                raw_cl = resp_headers.get("Content-Length")
+                if raw_cl is not None:
+                    try:
+                        val = int(str(raw_cl).strip(), 10)
+                        if val >= 0:
+                            return val
+                    except ValueError:
+                        pass
+                return -1
 
         client = LocalClient(info["url"], token, timeout_sec=timeout)
         authenticated = client.health()

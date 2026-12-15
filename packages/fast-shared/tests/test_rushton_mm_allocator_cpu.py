@@ -152,12 +152,13 @@ def test_constants_and_qwen4_ref_table_cpu() -> None:
     assert DEFAULT_TINY_N_THRESHOLD == 64
     assert DEFAULT_ALPHAQ_REF == 2.0
     assert DEFAULT_ALPHAQ_BETA == 0.5
-    assert PROTECTED_TRUNK_CATEGORIES == ("router", "shared_expert", "qsa", "ple_proj", "tiny_n", "l0_gdn")
+    assert PROTECTED_TRUNK_CATEGORIES == ("router", "shared_expert", "qsa", "ple_proj", "tiny_n", "l0_gdn", "mhc")
     assert set(QWEN4_PROTECTED_FLOOR_BYTES_REF.keys()) == set(PROTECTED_TRUNK_CATEGORIES)
     assert all(type(v) is int and v > 0 for v in QWEN4_PROTECTED_FLOOR_BYTES_REF.values())
+    assert QWEN4_PROTECTED_FLOOR_BYTES_REF["mhc"] == 356_515_840
     ref_total = sum(QWEN4_PROTECTED_FLOOR_BYTES_REF.values())
-    assert ref_total == 540_464_512
-    assert abs(ref_total - 540_700_000) < 300_000  # within 6-row 0.0001 GB table rounding
+    assert ref_total == 896_980_352  # 540,464,512 B legacy 6-cat + 356,515,840 B (160 per-layer mHC, fs-sv1g)
+    assert abs((ref_total - QWEN4_PROTECTED_FLOOR_BYTES_REF["mhc"]) - 540_700_000) < 300_000
 
 
 def test_classify_protected_trunk_tensor_categories_and_skips_cpu() -> None:
@@ -229,7 +230,7 @@ def test_classify_protected_trunk_tensor_categories_and_skips_cpu() -> None:
 
 
 def test_qwen4_synthetic_header_floor_and_protected_4p5b_trunk_cpu() -> None:
-    """Synthetic Qwen4-35B-A3B header test: ~0.541 GB floor and ~1.281 GB (not 1.038 GB) at 4.5 bpw."""
+    """Synthetic Qwen4-35B-A3B header test: ~0.897 GB floor (incl. 160 mHC) and ~1.450 GB at 4.5 bpw."""
     spec = _build_synthetic_qwen4_header_spec()
     names = [row[0] for row in spec]
     shapes = [row[1] for row in spec]
@@ -241,11 +242,12 @@ def test_qwen4_synthetic_header_floor_and_protected_4p5b_trunk_cpu() -> None:
         by_name = {row[0]: row[3] for row in spec}
         cat_bytes[cat] = sum(by_name[nm] for nm in nm_list)
 
-    # Exact match to QWEN4_PROTECTED_FLOOR_BYTES_REF and ~0.5407 GB header table
+    # Exact match to QWEN4_PROTECTED_FLOOR_BYTES_REF (incl. 160 per-layer mHC stems, fs-sv1g Part A)
     assert cat_bytes == QWEN4_PROTECTED_FLOOR_BYTES_REF
     pinned_total = sum(cat_bytes.values())
-    assert pinned_total == 540_464_512
-    assert 0.540e9 <= pinned_total <= 0.541e9
+    assert pinned_total == 896_980_352
+    assert 0.896e9 <= pinned_total <= 0.898e9
+    assert len(cats["mhc"]) == 160
     assert all("mtp." not in nm for nm_list in cats.values() for nm in nm_list)
 
     # Build allocator trunk_blocks for all non-skipped text trunk tensors (excluding embed/head/experts/mtp/ple_emb)
@@ -301,7 +303,7 @@ def test_qwen4_synthetic_header_floor_and_protected_4p5b_trunk_cpu() -> None:
             }
         )
 
-    assert unpinned_q8_bytes == 1_394_868_224
+    assert unpinned_q8_bytes == 1_038_352_384  # 29 GDN layers + 2 final hyper_connection_mixer stems
     assert unpinned_bf16_bytes == 3_254_144
 
     # Tightest feasible budget forcing every unpinned 2D block down to 4.5 bpw
@@ -315,19 +317,35 @@ def test_qwen4_synthetic_header_floor_and_protected_4p5b_trunk_cpu() -> None:
         r_max_trunk=8.5,
         dense_collinearity_warn=False,
     )
-    assert res["total_bytes"] == tight_budget == 1_282_178_304
-    assert 1.278e9 <= res["total_bytes"] <= 1.285e9  # ~1.281 GB, NOT ~1.038-1.050 GB unprotected
-    assert res["total_bytes"] - unprotected_4p5_total > 230_000_000
+    assert res["total_bytes"] == tight_budget == 1_449_950_464  # +167,772,160 B vs mhc_pin=False (1,282,178,304 B)
+    assert 1.448e9 <= res["total_bytes"] <= 1.453e9
+    assert res["total_bytes"] - unprotected_4p5_total > 395_000_000
 
-    # Verify shared_expert and QSA q/k/v/o/index_qk_proj and routers are NEVER downgraded
+    # Verify shared_expert, QSA q/k/v/o/index_qk_proj, routers, and 160 per-layer mHC are NEVER downgraded
     for nm in res["pinned_categories"]["shared_expert"]:
         assert res["trunk_bpw"][nm] == 8.25
     for nm in res["pinned_categories"]["qsa"]:
         assert res["trunk_bpw"][nm] == 8.5
     for nm in res["pinned_categories"]["router"]:
         assert res["trunk_bpw"][nm] == 16.0
+    for nm in res["pinned_categories"]["mhc"]:
+        assert res["trunk_bpw"][nm] == 8.5
     assert len(res["pinned_categories"]["shared_expert"]) == 40 * 3
     assert len(res["pinned_categories"]["qsa"]) == 10 * 5
+    assert len(res["pinned_categories"]["mhc"]) == 40 * 4
+
+    # Explicit opt-out (mhc_pin=False) recovers the legacy 6-category 1,282,178,304 B floor
+    res_legacy = allocate_joint_trunk_moe_rushton(
+        trunk_blocks,
+        uma_budget_bytes=1_282_178_304,
+        trunk_options_bpw=(4.5, 8.5),
+        r_min_trunk=4.5,
+        r_max_trunk=8.5,
+        dense_collinearity_warn=False,
+        mhc_pin=False,
+    )
+    assert res_legacy["total_bytes"] == 1_282_178_304
+    assert res_legacy["pinned_categories"]["mhc"] == []
 
     # One byte below the floor must fail closed
     with pytest.raises(ValueError, match="Infeasible uma_budget_bytes"):

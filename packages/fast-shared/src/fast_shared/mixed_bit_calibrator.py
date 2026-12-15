@@ -1716,13 +1716,17 @@ PROTECTED_TRUNK_CATEGORIES: tuple[str, ...] = (
     "ple_proj",
     "tiny_n",
     "l0_gdn",
+    "mhc",
 )
 
 # Informational reference matching Qwen4-35B-A3B oQ4e-mtp safetensors headers under the
-# disjoint rule-1..6 precedence of `classify_protected_trunk_tensor` (total 540,464,512 B,
-# ~0.5405 GB; within 0.044% of the 4-decimal rounded 0.5407 GB table
-# QSA 0.3036 + shared_expert 0.1298 + routers 0.0419 + L0_gdn 0.0359 + ple_proj 0.0224
-# + tiny_n 0.0071, where L0 `in_proj_{a,b}` = 139,264 B is assigned once to `tiny_n`).
+# disjoint rule-1..7 precedence of `classify_protected_trunk_tensor` (total 896,980,352 B,
+# including 160 per-layer mHC `input_mix_weight_{down,up}` Q8_g64 stems = 356,515,840 B
+# added by `fs-sv1g` Part A on top of the legacy 6-category 540,464,512 B floor, where L0
+# `in_proj_{a,b}` = 139,264 B is assigned once to `tiny_n`). Together with the 2 final-readout
+# `hyper_connection_mixer.input_mix_weight_{down,up}` stems (4,456,448 B, pinned by default
+# in `fast_qwen4.packager._DEFAULT_EXTRA_PINNED_TRUNK`), the protected floor is 901,436,800 B
+# (~901.44 MB; + 547,356,672 B Q4_g64 GDN = 1,448,793,472 B ~1.449 GB 2D-only).
 QWEN4_PROTECTED_FLOOR_BYTES_REF: dict[str, int] = {
     "qsa": 303_595_520,
     "shared_expert": 129_761_280,
@@ -1730,6 +1734,7 @@ QWEN4_PROTECTED_FLOOR_BYTES_REF: dict[str, int] = {
     "l0_gdn": 35_717_504,
     "ple_proj": 22_396_928,
     "tiny_n": 7_050_240,
+    "mhc": 356_515_840,
 }
 
 _RUSHTON_CANON_PREFIXES: tuple[str, ...] = (
@@ -1744,6 +1749,9 @@ _RUSHTON_QSA_PROJ_RE = re.compile(r"(?:^|\.)(?:q_proj|k_proj|v_proj|o_proj|index
 _RUSHTON_CONV_ND_RE = re.compile(r"conv\dd")
 _RUSHTON_TINY_N_RE = re.compile(
     r"(?:^|\.)(?:block_inject_weight|in_proj_a|in_proj_b|shared_expert_gate)(?:\.|$)"
+)
+_RUSHTON_MHC_RE = re.compile(
+    r"(?:^|\.)(?:attn|mlp)_hyper_connection\.input_mix_weight_(?:down|up)(?:\.|$)"
 )
 _RUSHTON_REPORT_BATCH_SIZES: tuple[int, ...] = (1, 2, 4, 8, 16)
 _RUSHTON_MEMORY_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
@@ -1896,8 +1904,9 @@ def classify_protected_trunk_tensor(
     shape: Sequence[int] | None = None,
     tiny_n_threshold: int = DEFAULT_TINY_N_THRESHOLD,
     l0_gdn_pin: bool = True,
+    mhc_pin: bool = True,
 ) -> str | None:
-    """Classify whether a dense-trunk tensor belongs to one of the 6 protected floor categories (`fs-b06y`).
+    """Classify whether a dense-trunk tensor belongs to one of the 7 protected floor categories (`fs-b06y`, `fs-sv1g`).
 
     Canonicalizes leading ``language_model.model.`` / ``model.language_model.`` / ``model.`` /
     ``language_model.`` prefixes and returns ``None`` for ``ple_embedding`` mmap tables,
@@ -1914,11 +1923,15 @@ def classify_protected_trunk_tensor(
       5. ``"tiny_n"``: ``block_inject_weight``, ``in_proj_a``, ``in_proj_b``, ``shared_expert_gate``,
          or non-conv shape with ``len(shape) >= 2`` and ``int(shape[-2]) <= tiny_n_threshold``.
       6. ``"l0_gdn"``: when ``l0_gdn_pin`` is True, ``layers.0.`` containing ``linear_attn.`` or ``gdn.``.
+      7. ``"mhc"``: when ``mhc_pin`` is True, per-layer
+         ``{attn,mlp}_hyper_connection.input_mix_weight_{down,up}`` stems (``fs-sv1g`` Part A).
     """
     if not isinstance(name, str):
         raise TypeError(f"name must be a str, got {type(name).__name__}")
     if not isinstance(l0_gdn_pin, bool):
         raise TypeError(f"l0_gdn_pin must be a bool, got {type(l0_gdn_pin).__name__}")
+    if not isinstance(mhc_pin, bool):
+        raise TypeError(f"mhc_pin must be a bool, got {type(mhc_pin).__name__}")
     thresh = _require_nonneg_int(tiny_n_threshold, name="tiny_n_threshold")
 
     norm_shape: tuple[int, ...] | None = None
@@ -1984,6 +1997,10 @@ def classify_protected_trunk_tensor(
     if l0_gdn_pin and canon.startswith("layers.0.") and ("linear_attn." in canon or "gdn." in canon):
         return "l0_gdn"
 
+    # 7. Per-layer mHC (gated residual) input_mix_weight_{down,up} stems (fs-sv1g Part A)
+    if mhc_pin and _RUSHTON_MHC_RE.search(canon) is not None:
+        return "mhc"
+
     return None
 
 
@@ -1994,6 +2011,7 @@ def build_protected_trunk_mask(
     extra_pinned: Sequence[str] = (),
     tiny_n_threshold: int = DEFAULT_TINY_N_THRESHOLD,
     l0_gdn_pin: bool = True,
+    mhc_pin: bool = True,
 ) -> tuple[np.ndarray, dict[str, list[str]]]:
     """Build a boolean protection mask and per-category name listing for trunk tensors (`fs-b06y`)."""
     name_seq = _require_sequence_not_bytes(names, name="names")
@@ -2019,6 +2037,7 @@ def build_protected_trunk_mask(
             shape=shp,
             tiny_n_threshold=tiny_n_threshold,
             l0_gdn_pin=l0_gdn_pin,
+            mhc_pin=mhc_pin,
         )
         if cat is not None:
             mask[idx] = True
@@ -2801,6 +2820,7 @@ def allocate_joint_trunk_moe_rushton(
     dense_collinearity_warn: bool = True,
     expert_source_format: str | None = None,
     allow_lossy_cold_repack: bool = False,
+    mhc_pin: bool = True,
     solver: str = "rushton",
     latency_budgets_ms: Mapping[int, float] | None = None,
     h12_edges: Sequence[tuple[int, int, np.ndarray]] | None = None,
@@ -2851,6 +2871,8 @@ def allocate_joint_trunk_moe_rushton(
         raise TypeError(f"dense_collinearity_warn must be a bool, got {type(dense_collinearity_warn).__name__}")
     if not isinstance(allow_lossy_cold_repack, bool):
         raise TypeError(f"allow_lossy_cold_repack must be a bool, got {type(allow_lossy_cold_repack).__name__}")
+    if not isinstance(mhc_pin, bool):
+        raise TypeError(f"mhc_pin must be a bool, got {type(mhc_pin).__name__}")
 
     eta_f = _require_finite_float(eta, name="eta", min_val=0.0)
     f_val = _require_finite_float(concavity_f, name="concavity_f", min_val=0.0, min_exclusive=True, max_val=1.0)
@@ -2950,7 +2972,7 @@ def allocate_joint_trunk_moe_rushton(
                 kb = _require_finite_float(bk, name=f"trunk_blocks[{idx}]['bytes_by_bpw'] key", min_val=0.0, min_exclusive=True)
                 bytes_map[kb] = _require_nonneg_int(bv, name=f"trunk_blocks[{idx}]['bytes_by_bpw'][{bk!r}]")
 
-        cat = classify_protected_trunk_tensor(nm, shape=shp)
+        cat = classify_protected_trunk_tensor(nm, shape=shp, mhc_pin=mhc_pin)
         is_pinned = bool(explicit_pin) or (cat is not None)
         max_trunk_layer = max(max_trunk_layer, layer_id)
 

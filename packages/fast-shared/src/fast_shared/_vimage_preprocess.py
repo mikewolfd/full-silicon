@@ -28,11 +28,6 @@ import threading
 import uuid
 from typing import Any, Sequence
 
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    _fcntl = None
-
 import numpy as np
 
 _VIMAGE_OBJCPP_SRC = r"""
@@ -1348,11 +1343,11 @@ def _get_lib() -> ctypes.CDLL | None:
             cdir.mkdir(parents=True, exist_ok=True)
             final_dylib = cdir / f"libfs_vimage_preprocess_{arch}_mac{mac_major}_{src_hash}.dylib"
             if not final_dylib.is_file():
+                from .gpu_queue import acquire_exclusive_fd
+
                 lock_path = cdir / f"libfs_vimage_preprocess_{arch}_mac{mac_major}_{src_hash}.lock"
-                lock_fh = open(lock_path, "w", encoding="utf-8")
-                try:
-                    if _fcntl is not None:
-                        _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+                with open(lock_path, "a", encoding="utf-8") as lock_fh:
+                    acquire_exclusive_fd(lock_fh.fileno(), blocking=True)
                     if not final_dylib.is_file():
                         uid = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
                         tmp_mm = cdir / f"fs_vimage_preprocess_{uid}.mm"
@@ -1375,13 +1370,6 @@ def _get_lib() -> ctypes.CDLL | None:
                         finally:
                             tmp_mm.unlink(missing_ok=True)
                             tmp_dylib.unlink(missing_ok=True)
-                finally:
-                    if _fcntl is not None:
-                        try:
-                            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                    lock_fh.close()
             _LIB_HANDLE = _bind_signatures(ctypes.CDLL(str(final_dylib)))
         except Exception:
             _LIB_HANDLE = None

@@ -137,6 +137,15 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def do_HEAD(self):
+            ports.add(self.client_address[1])
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response(404)
+            if drift in ("closed", "changed_peer"):
+                self.send_header("Connection", "close")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self):
             assert self.rfile.read(int(self.headers["Content-Length"])) == bundle
             self.do_GET()
@@ -229,6 +238,7 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
             if drift not in ("auth_instance", "changed_peer"):
                 expected.append(("/v1/nodes", "Bearer private-value"))
             if synthetic and drift in (None, "closed"):
+                expected.append((f"/v1/bundles/{digest}", "Bearer private-value"))
                 expected.append(("/v1/bundles", "Bearer private-value"))
         else:
             load.assert_not_called()
@@ -387,3 +397,92 @@ def test_bundle_must_match_committed_sources_before_upload(monkeypatch, tmp_path
         lab._qualify(client, tmp_path / "report.json", ["A", "B"])
     client.upload_bundle.assert_not_called()
     client.submit_job.assert_not_called()
+
+
+@pytest.mark.parametrize("status,content_length,expected", [
+    (200, "42", 42),
+    (200, None, -1),
+    (404, "0", None),
+    (405, "0", None),
+    (501, "0", None),
+    (302, "0", RuntimeError),
+    (401, "0", RuntimeError),
+])
+def test_head_bundle_uses_verified_connection_and_disables_opener(
+    monkeypatch, tmp_path, status, content_length, expected
+):
+    ports = set()
+    head_requests = []
+    allow_peer = [True]
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            ports.add(self.client_address[1])
+            if self.path == "/healthz":
+                data = dict(ok=True, service="fast-worker", instance_id="owner")
+            elif self.path == "/v1/health":
+                data = dict(authenticated=True, pid=os.getpid(), instance_id="owner")
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            if self.path == "/v1/health" and status == 401:
+                self.send_header("Connection", "close")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_HEAD(self):
+            ports.add(self.client_address[1])
+            head_requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/redirected")
+            if content_length is not None:
+                self.send_header("Content-Length", content_length)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        port = server.server_port
+        state = tmp_path / "state"
+        state.mkdir(mode=0o700)
+        daemon = state / "daemon.json"
+        daemon.write_text(json.dumps(dict(
+            port=port, pid=os.getpid(), instance_id="owner", node_id="local",
+            token_path="tok", url=f"http://127.0.0.1:{port}",
+        )))
+        daemon.chmod(0o600)
+        monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(state))
+        monkeypatch.setattr(lab, "_owns_peer", lambda sock, pid: allow_peer[0])
+        monkeypatch.setattr("fast_worker.client.load_token", lambda token_file=None: ("secret", None))
+        thread = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
+        thread.start()
+        try:
+            with lab._local_client(timeout=1.0) as (client, _, _):
+                assert client is not None
+                with pytest.raises(RuntimeError, match="unguarded"):
+                    client._opener.open(f"http://127.0.0.1:{port}/healthz")
+                bid = "a" * 64
+                if expected is RuntimeError:
+                    with pytest.raises(RuntimeError, match="refused"):
+                        client._head_bundle(bid)
+                else:
+                    assert client._head_bundle(bid) == expected
+                    assert client.bundle_exists(bid) is (expected is not None)
+                assert head_requests[0] == (f"/v1/bundles/{bid}", "Bearer secret")
+                if status != 401:
+                    assert len(ports) == 1
+                # Peer loss must abort before sending HEAD on the verified client.
+                prior = len(head_requests)
+                allow_peer[0] = False
+                with pytest.raises(RuntimeError, match="unverified local coordinator peer"):
+                    client._head_bundle(bid)
+                assert len(head_requests) == prior
+        finally:
+            server.shutdown()
+            thread.join(timeout=1)
