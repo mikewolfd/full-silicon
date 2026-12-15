@@ -978,6 +978,61 @@ def _cmd_pack_mixed(
     return 0
 
 
+def _cmd_pack_omx(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> int:
+    try:
+        n_hot_arg: int | list[int] | None = None
+        if args.n_hot is not None:
+            raw_nh = str(args.n_hot).strip()
+            if "," in raw_nh:
+                n_hot_arg = [int(tok.strip()) for tok in raw_nh.split(",") if tok.strip()]
+            else:
+                n_hot_arg = int(raw_nh)
+        base_str = str(args.base_model)
+        if (Path(base_str).expanduser() / "config.json").is_file():
+            source_dir = Path(base_str).expanduser().resolve()
+        else:
+            paths = resolve_paths()
+            source_dir = paths.resolve_model_dir(base_str, local_files_only=True)
+    except (FileNotFoundError, ValueError) as exc:
+        parser.error(str(exc))
+
+    from fast_shared.bench import InsufficientUmaHeadroomError
+    from .packager import pack_omx_xort_checkpoint
+
+    try:
+        report = pack_omx_xort_checkpoint(
+            source_dir,
+            args.output,
+            hot_format=str(args.hot_format),
+            xort_L=int(args.xort_L),
+            n_hot=n_hot_arg,
+            bf16_expert_source=args.bf16_expert_source,
+            stream_hf_shards=bool(args.stream_hf_shards),
+            bf16_revision=str(args.bf16_revision),
+            temp_parent=args.temp_parent,
+            hot_from_base=args.hot_from_base,
+            stream_bf16_lm_head=bool(args.stream_bf16_lm_head),
+            resume=bool(args.resume),
+            calibration_path=args.calibration,
+            expert_chunk=int(args.expert_chunk),
+            allow_lossy_hot_repack=bool(args.allow_lossy_hot_repack),
+            allow_lossy_cold_repack=bool(args.allow_lossy_cold_repack),
+            strip_vision=bool(args.strip_vision),
+            strip_mtp=bool(args.strip_mtp),
+            strip_ple=bool(args.strip_ple),
+            device=str(args.device),
+            lock_path=args.lock_path,
+            min_free_mem_gib=args.min_free_mem_gib,
+        )
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report.to_dict(), indent=2))
+    return 0
+
+
 def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     import numpy as np
     from fast_shared.bench import (
@@ -1319,6 +1374,80 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional pre-load minimum available host UMA memory in GiB required before loading weights (0 disables)",
     )
     p_pm.set_defaults(func=_cmd_pack_mixed)
+
+    p_po = sub.add_parser(
+        "pack-omx",
+        help="Stream-pack a Qwen4 oMX-Q4X2 / oMX-XORT32 / uniform-xort checkpoint with optional BF16 expert streaming",
+    )
+    p_po.add_argument(
+        "--base-model",
+        "--source",
+        dest="base_model",
+        required=True,
+        help="Base checkpoint directory or preset (e.g. oQ4e-mtp) supplying non-expert trunk/PLE/embed/lm_head/routers",
+    )
+    p_po.add_argument("--output", required=True, help="Output directory for the packed oMX checkpoint")
+    p_po.add_argument(
+        "--bf16-expert-source",
+        default=None,
+        help="Local dense BF16 directory or HF repo ID supplying BF16 expert shards (and optional lm_head)",
+    )
+    p_po.add_argument(
+        "--stream-hf-shards",
+        action="store_true",
+        help="Stream BF16 expert shards directly via DirectHttpShardStreamer (one shard at a time, 0 B $HF_HOME leak)",
+    )
+    p_po.add_argument("--bf16-revision", default="main", help="HF revision for --bf16-expert-source (default: main)")
+    p_po.add_argument(
+        "--hot-format",
+        choices=("none", "affine_q4_g64", "xort3_g128"),
+        default="affine_q4_g64",
+        help="Hot-expert codec (default: affine_q4_g64)",
+    )
+    p_po.add_argument(
+        "--xort-L",
+        type=int,
+        choices=(12, 14, 16),
+        default=12,
+        help="Cold xort_g128 trellis constraint length (default: 12)",
+    )
+    p_po.add_argument(
+        "--n-hot",
+        default=None,
+        help="Hot expert count per layer (single int or comma-separated list of length num_hidden_layers)",
+    )
+    p_po.add_argument(
+        "--hot-from-base",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Slice hot experts verbatim from --base-model (default: True for bit-exact Q4_g64, False for xort3_g128)",
+    )
+    p_po.add_argument(
+        "--stream-bf16-lm-head",
+        action="store_true",
+        help="Also fetch dense BF16 lm_head.weight from --bf16-expert-source instead of copying base lm_head",
+    )
+    p_po.add_argument("--calibration", default=None, help="Optional calibration JSON path")
+    p_po.add_argument("--resume", action="store_true", help="Resume an interrupted pack_manifest.json run (fail-closed)")
+    p_po.add_argument(
+        "--allow-lossy-hot-repack",
+        action="store_true",
+        help="Explicitly allow lossy hot-expert repack from a quantized base checkpoint",
+    )
+    p_po.add_argument(
+        "--allow-lossy-cold-repack",
+        action="store_true",
+        help="Explicitly allow lossy quantized -> xort2 cold-expert repack without BF16 source (Wave 0B override)",
+    )
+    p_po.add_argument("--strip-vision", action="store_true", help="Drop visual/vision_tower/vision_model tensors")
+    p_po.add_argument("--strip-mtp", action="store_true", help="Drop mtp.* tensors")
+    p_po.add_argument("--strip-ple", action="store_true", help="Drop .ple.ple_embedding.* tensors (reuse via --ple-path)")
+    p_po.add_argument("--expert-chunk", type=_min_int(1), default=8, help="Experts encoded per bounded-RAM chunk (default: 8)")
+    p_po.add_argument("--device", choices=("cpu", "gpu"), default="cpu", help="Device for offline encoding (default: cpu)")
+    p_po.add_argument("--lock-path", default=None, help="Optional exclusive flock path")
+    p_po.add_argument("--min-free-mem-gib", type=_parse_nonneg_float, default=None, help="Optional minimum free UMA GiB")
+    p_po.add_argument("--temp-parent", default=None, help="Optional parent directory for ephemeral streamed shards")
+    p_po.set_defaults(func=_cmd_pack_omx)
 
     p_pl = sub.add_parser(
         "pack-lattice",

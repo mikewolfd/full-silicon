@@ -189,6 +189,7 @@ class Qwen4Config:
     quantization: dict = field(default_factory=dict)
     quantization_config: dict = field(default_factory=dict)
     mixed_bit_experts: dict = field(default_factory=dict)
+    omx_xort: dict = field(default_factory=dict)
     mtp: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -199,6 +200,7 @@ class Qwen4Config:
         self.quantization = self.quantization or {}
         self.quantization_config = self.quantization_config or {}
         self.mixed_bit_experts = self.mixed_bit_experts or {}
+        self.omx_xort = self.omx_xort or {}
         self.mtp = self.mtp or {}
         if self.layer_types is None:
             self.layer_types = [
@@ -1265,6 +1267,7 @@ class _SwitchGLU(nn.Module):
                 n_dim=2 * self._interm_size,
                 m_tasks=m_tasks,
                 dtype=x.dtype,
+                num_experts=self._num_experts,
             )
             and supports_moe_qmv_metal(
                 bits=bits,
@@ -1273,6 +1276,7 @@ class _SwitchGLU(nn.Module):
                 n_dim=self._hidden_size,
                 m_tasks=m_tasks,
                 dtype=x.dtype,
+                num_experts=self._num_experts,
             )
         ):
             return None
@@ -1301,6 +1305,7 @@ class _SwitchGLU(nn.Module):
                     n_dim=2 * self._interm_size,
                     m_tasks=m_tasks,
                     dtype=x.dtype,
+                    num_experts=self._num_experts,
                 )
                 and supports_moe_qmv_metal(
                     bits=(4, 3),
@@ -1309,6 +1314,7 @@ class _SwitchGLU(nn.Module):
                     n_dim=self._hidden_size,
                     m_tasks=m_tasks,
                     dtype=x.dtype,
+                    num_experts=self._num_experts,
                 )
             ):
                 out = moe_qmv_mixed_switch_glu(

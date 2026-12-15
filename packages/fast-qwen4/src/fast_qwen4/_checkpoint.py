@@ -67,6 +67,137 @@ _MIXED_EXPERT_FIELDS = frozenset(
 )
 
 
+_OMX_EXPERT_SUFFIXES = frozenset(
+    {"hot_weight", "hot_scales", "hot_biases", "xort_packed", "xort_meta"}
+)
+
+
+def _is_omx_switch_glu_field(field: str) -> bool:
+    for prefix in ("mlp.switch_mlp.", "mlp.experts."):
+        if field.startswith(prefix):
+            rest = field[len(prefix) :]
+            parts = rest.split(".")
+            if (
+                len(parts) == 2
+                and parts[0] in ("gate_up_proj", "down_proj")
+                and parts[1] in _OMX_EXPERT_SUFFIXES
+            ):
+                return True
+    return False
+
+
+def _bind_omx_switch_glu(
+    config: Qwen4Config,
+    module,
+    layer_idx: int,
+    omx_values: dict[str, mx.array],
+    omx_meta: dict,
+) -> None:
+    """Validate and bind an `OmxXortSwitchGLUAdapter` on `module.mlp.switch_mlp`."""
+    from fast_shared.moe_xort_mixed_metal import _validate_hot_tensors
+    from fast_shared.xor_trellis_metal import validate_xort_g128_tensors
+    from fast_shared.xort_io import OmxXortSwitchGLUAdapter
+
+    prefix = "mlp.switch_mlp."
+    n_hot = int(omx_meta["n_hot_per_layer"][layer_idx])
+    hot_format = str(omx_meta["hot_format"])
+    xort_l = int(omx_meta["xort_L"])
+    gu_layout = str(omx_meta["gu_layout"])
+    act = str(omx_meta["act"])
+    e_tot = int(config.num_experts)
+    e_cold = e_tot - n_hot
+    h_dim = int(config.hidden_size)
+    i_dim = int(config.moe_intermediate_size)
+
+    expected_keys: set[str] = set()
+    if n_hot > 0:
+        for proj in ("gate_up_proj", "down_proj"):
+            expected_keys.add(f"{prefix}{proj}.hot_weight")
+            expected_keys.add(f"{prefix}{proj}.hot_scales")
+            if hot_format == "affine_q4_g64":
+                expected_keys.add(f"{prefix}{proj}.hot_biases")
+    if e_cold > 0:
+        for proj in ("gate_up_proj", "down_proj"):
+            expected_keys.add(f"{prefix}{proj}.xort_packed")
+            expected_keys.add(f"{prefix}{proj}.xort_meta")
+
+    got_keys = set(omx_values.keys())
+    if got_keys != expected_keys:
+        missing = sorted(expected_keys - got_keys)
+        extra = sorted(got_keys - expected_keys)
+        raise ValueError(
+            f"Layer {layer_idx}: oMX-XORT tensor key mismatch "
+            f"(missing={missing}, unexpected={extra})"
+        )
+
+    gu_wh = omx_values.get(f"{prefix}gate_up_proj.hot_weight")
+    gu_sh = omx_values.get(f"{prefix}gate_up_proj.hot_scales")
+    gu_bh = omx_values.get(f"{prefix}gate_up_proj.hot_biases")
+    dn_wh = omx_values.get(f"{prefix}down_proj.hot_weight")
+    dn_sh = omx_values.get(f"{prefix}down_proj.hot_scales")
+    dn_bh = omx_values.get(f"{prefix}down_proj.hot_biases")
+    gu_xp = omx_values.get(f"{prefix}gate_up_proj.xort_packed")
+    gu_xm = omx_values.get(f"{prefix}gate_up_proj.xort_meta")
+    dn_xp = omx_values.get(f"{prefix}down_proj.xort_packed")
+    dn_xm = omx_values.get(f"{prefix}down_proj.xort_meta")
+
+    if n_hot > 0:
+        assert gu_wh is not None and dn_wh is not None
+        if int(gu_wh.shape[0]) != n_hot or int(dn_wh.shape[0]) != n_hot:
+            raise ValueError(
+                f"Layer {layer_idx}: oMX hot expert count mismatch "
+                f"(expected {n_hot}, got gu={gu_wh.shape[0]}, dn={dn_wh.shape[0]})"
+            )
+        gu_wh, gu_sh, gu_bh = _validate_hot_tensors(
+            mx, hot_format, n_hot, 2 * i_dim, h_dim, gu_wh, gu_sh, gu_bh
+        )
+        dn_wh, dn_sh, dn_bh = _validate_hot_tensors(
+            mx, hot_format, n_hot, h_dim, i_dim, dn_wh, dn_sh, dn_bh
+        )
+        if hot_format == "affine_q4_g64":
+            # Guard BF16 activations x FP16 scales against silent FP32 upcast in mx.gather_qmm.
+            if gu_sh is not None and gu_sh.dtype == mx.float16:
+                gu_sh = gu_sh.astype(mx.bfloat16)
+            if gu_bh is not None and gu_bh.dtype == mx.float16:
+                gu_bh = gu_bh.astype(mx.bfloat16)
+            if dn_sh is not None and dn_sh.dtype == mx.float16:
+                dn_sh = dn_sh.astype(mx.bfloat16)
+            if dn_bh is not None and dn_bh.dtype == mx.float16:
+                dn_bh = dn_bh.astype(mx.bfloat16)
+
+    if e_cold > 0:
+        assert gu_xp is not None and gu_xm is not None
+        assert dn_xp is not None and dn_xm is not None
+        ge, gn, _, g2d = validate_xort_g128_tensors(gu_xp, gu_xm, K=h_dim, L=xort_l)
+        de, dn_n, _, d2d = validate_xort_g128_tensors(dn_xp, dn_xm, K=i_dim, L=xort_l)
+        if g2d or d2d or ge != e_cold or de != e_cold or gn != 2 * i_dim or dn_n != h_dim:
+            raise ValueError(
+                f"Layer {layer_idx}: oMX cold XORT shape mismatch "
+                f"(expected e_cold={e_cold}, H={h_dim}, I={i_dim})"
+            )
+
+    module.mlp.switch_mlp = OmxXortSwitchGLUAdapter(
+        k_dim=h_dim,
+        interm_dim=i_dim,
+        num_experts=e_tot,
+        n_hot=n_hot,
+        hot_format=hot_format,
+        L=xort_l,
+        act=act,
+        gu_layout=gu_layout,
+        gu_w_hot=gu_wh,
+        gu_s_hot=gu_sh,
+        gu_b_hot=gu_bh,
+        gu_xort_packed=gu_xp,
+        gu_xort_meta=gu_xm,
+        dn_w_hot=dn_wh,
+        dn_s_hot=dn_sh,
+        dn_b_hot=dn_bh,
+        dn_xort_packed=dn_xp,
+        dn_xort_meta=dn_xm,
+    )
+
+
 def _is_mixed_switch_glu_field(field: str) -> bool:
     for prefix in ("mlp.switch_mlp.", "mlp.experts."):
         if field.startswith(prefix):
@@ -800,6 +931,8 @@ def _complete(
     l5_layer_set=None,
     l5_backend="auto",
     l5_fused_swiglu_min_rows=128,
+    omx_meta=None,
+    omx_layer_set=None,
 ):
     c = model.config
     if component == "embed_tokens":
@@ -832,7 +965,30 @@ def _complete(
                 and l5_layer_set is not None
                 and int(leaf) in l5_layer_set
             )
-            is_custom_adapter_layer = is_e8_layer or is_l5_layer
+            is_omx_layer = (
+                parts == ["layers", leaf]
+                and omx_meta is not None
+                and omx_layer_set is not None
+                and int(leaf) in omx_layer_set
+            )
+            is_custom_adapter_layer = is_e8_layer or is_l5_layer or is_omx_layer
+            omx_values: dict[str, mx.array] = {}
+            if is_omx_layer:
+                for k in list(values):
+                    if _is_omx_switch_glu_field(k):
+                        dest = (
+                            k.replace("mlp.experts.", "mlp.switch_mlp.", 1)
+                            if k.startswith("mlp.experts.")
+                            else k
+                        )
+                        if dest in omx_values:
+                            raise ValueError(f"Conflicting oMX-XORT expert tensor {k}")
+                        omx_values[dest] = values.pop(k)
+                        names.pop(k, None)
+                    elif k.startswith(("mlp.switch_mlp.", "mlp.experts.")):
+                        raise ValueError(
+                            f"Layer {leaf}: conflicting non-oMX SwitchGLU tensor {k} in oMX-XORT layer"
+                        )
             if (
                 not is_custom_adapter_layer
                 and parts == ["layers", leaf]
@@ -892,6 +1048,8 @@ def _complete(
                     fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
                     backend=l5_backend,
                 )
+            elif is_omx_layer:
+                _bind_omx_switch_glu(c, module, int(leaf), omx_values, omx_meta)
     _materialize(module)
 
 
@@ -1107,18 +1265,55 @@ def load_qwen4_model(
                 f"Conflicting e8_dir and l5_dir both cover layer indices: {overlap}"
             )
 
+    omx_meta = None
+    if config.omx_xort:
+        from fast_shared.moe_xort_mixed_metal import validate_omx_xort_metadata
+
+        omx_meta = validate_omx_xort_metadata(
+            {"omx_xort": config.omx_xort},
+            num_layers=config.num_hidden_layers,
+            num_experts=config.num_experts,
+            default_act="swiglu",
+        )
+        if config.mixed_bit_experts:
+            raise ValueError(
+                "Conflicting config.json metadata: both 'omx_xort' and 'mixed_bit_experts' are present"
+            )
+
     mixed_layer_set: set[int] = set()
+    omx_layer_set: set[int] = set()
     for original in index:
         key = _canonical(original)
         if m_lay := _LAYER.match(key):
             comp = m_lay[0][:-1]
             fld = key[m_lay.end() :]
-            if comp.startswith("layers.") and _is_mixed_switch_glu_field(fld):
-                mixed_layer_set.add(int(comp.split(".", 1)[1]))
+            if comp.startswith("layers."):
+                if _is_mixed_switch_glu_field(fld):
+                    mixed_layer_set.add(int(comp.split(".", 1)[1]))
+                if _is_omx_switch_glu_field(fld):
+                    omx_layer_set.add(int(comp.split(".", 1)[1]))
+
+    if omx_layer_set and omx_meta is None:
+        raise ValueError(
+            f"Layers {sorted(omx_layer_set)} contain oMX-XORT expert tensors without "
+            "config.json['omx_xort'] metadata"
+        )
+    if omx_layer_set and (e8_layer_set or l5_layer_set):
+        overlap = sorted(omx_layer_set & (e8_layer_set | l5_layer_set))
+        if overlap:
+            raise ValueError(
+                f"Conflicting oMX-XORT and e8_dir/l5_dir both cover layer indices: {overlap}"
+            )
+    if omx_layer_set and mixed_layer_set:
+        overlap = sorted(omx_layer_set & mixed_layer_set)
+        if overlap:
+            raise ValueError(
+                f"Conflicting oMX-XORT and mixed-bit SwitchGLU tensors cover layer indices: {overlap}"
+            )
 
     custom_adapter_layers = e8_layer_set | l5_layer_set
     all_layers_resident_custom = (
-        len(custom_adapter_layers | mixed_layer_set) == config.num_hidden_layers
+        len(custom_adapter_layers | mixed_layer_set | omx_layer_set) == config.num_hidden_layers
     )
     if (
         all_layers_resident_custom
@@ -1144,6 +1339,14 @@ def load_qwen4_model(
             "Cold-expert LRU offload is not supported on mixed-bit SwitchGLU layers; "
             "pass cold_expert_offload_ratio=0.0."
         )
+    if omx_layer_set and (
+        (cold_expert_offload_ratio != "auto" and eff_offload_ratio > 0.0)
+        or (hot_ids_map is not None and any(li in omx_layer_set for li in hot_ids_map))
+    ):
+        raise ValueError(
+            "Cold-expert LRU offload is not supported on oMX-XORT SwitchGLU layers; "
+            "pass cold_expert_offload_ratio=0.0."
+        )
     eff_fp32_router = bool(fp32_router)
     model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=eff_fp32_router)
     model._model_dir = directory
@@ -1166,8 +1369,8 @@ def load_qwen4_model(
     model._l5_dir = None
     model._l5_backend = None
     model._l5_load_stats = None
-    # Release placeholder lazy `_SwitchGLU` tensors on E8/L5-replaced layers BEFORE any shard eval.
-    for li in custom_adapter_layers:
+    # Release placeholder lazy `_SwitchGLU` tensors on E8/L5/oMX layers BEFORE any shard eval.
+    for li in custom_adapter_layers | omx_layer_set:
         model.layers[li].mlp.switch_mlp = None
     for li in mixed_layer_set - custom_adapter_layers:
         model.layers[li].mlp.switch_mlp.pop("gate_up_proj", None)
@@ -1202,7 +1405,7 @@ def load_qwen4_model(
         offload_layer_sources: dict[int, dict[str, tuple[Path, str]]] = defaultdict(dict)
         if offload_pool is not None:
             for li in range(config.num_hidden_layers):
-                if li in custom_adapter_layers or li in mixed_layer_set:
+                if li in custom_adapter_layers or li in mixed_layer_set or li in omx_layer_set:
                     continue
                 if hot_ids_map is not None and li in hot_ids_map:
                     prewarm = select_hot_expert_ids(
@@ -1348,6 +1551,8 @@ def load_qwen4_model(
                         l5_layer_set=l5_layer_set,
                         l5_backend=l5_backend,
                         l5_fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
+                        omx_meta=omx_meta,
+                        omx_layer_set=omx_layer_set,
                     )
                 else:
                     raise ValueError(
