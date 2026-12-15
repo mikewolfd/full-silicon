@@ -11,6 +11,7 @@ residual is added back (times `GDN_EF4_DECAY = 1.0`) when the state is loaded, b
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache, partial
 import math
 import os
@@ -1688,6 +1689,219 @@ def _resolve_gdn_use_metal_kernel(
     return bool(use_kernel and metal_capable)
 
 
+GDN_NATIVE_ANY_B_ENV: str = "FAST_SILICON_GDN_NATIVE_ANY_B"
+GDN_NATIVE_ANY_B_MIN_T: int = 64
+GDN_NATIVE_ANY_B_HEAD_DIM: int = 128
+# Compiled Metal `gated_delta_fused_nax_*` / `gated_delta_fused_chunk_*` head pairs in
+# MLX 0.32.4 `GatedDeltaUpdate::use_fallback` (all other shapes silently fall back to an
+# unrolled O(T) pure-op GPU loop, which would bypass the Apple10 N > 32 `fs-qwk2` guard).
+# Includes production Qwen3/Qwen4 `(16, 32, 128, 128)` and fast-pplx/Kev `(16, 16, 128, 128)`.
+GDN_NATIVE_ANY_B_HEAD_PAIRS: frozenset[tuple[int, int]] = frozenset(
+    {(16, 16), (16, 32), (16, 48), (16, 64), (24, 24), (32, 32)}
+)
+GDN_NATIVE_PROTECTED_LAYERS: tuple[int, ...] = (0, 1)
+_GDN_NATIVE_IN_DTYPES: tuple[mx.Dtype, ...] = (mx.bfloat16, mx.float16, mx.float32)
+_GDN_NATIVE_ENV_TRUE: tuple[str, ...] = ("1", "true", "on", "yes")
+
+
+def _validate_gdn_strict_bool(value: Any, *, name: str) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    raise TypeError(f"{name} must be a bool, got {type(value).__name__} ({value!r})")
+
+
+def _validate_gdn_nonneg_int(value: Any, *, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    val = int(value)
+    if val < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return val
+
+
+def _validate_gdn_layer_idx(layer_idx: Any) -> int:
+    return _validate_gdn_nonneg_int(layer_idx, name="layer_idx")
+
+
+def _validate_gdn_native_min_t(min_t: Any) -> int:
+    if isinstance(min_t, (bool, np.bool_)) or not isinstance(min_t, (int, np.integer)):
+        raise ValueError(f"native_min_t must be an integer >= 1, got {min_t!r}")
+    val = int(min_t)
+    if val < 1:
+        raise ValueError(f"native_min_t must be >= 1, got {min_t!r}")
+    return val
+
+
+def _validate_gdn_native_protected_layers(
+    protected_layers: Collection[int],
+) -> tuple[int, ...] | frozenset[int]:
+    if protected_layers is GDN_NATIVE_PROTECTED_LAYERS:
+        return GDN_NATIVE_PROTECTED_LAYERS
+    if (
+        isinstance(protected_layers, (str, bytes, bytearray, memoryview, Mapping))
+        or (isinstance(protected_layers, np.ndarray) and protected_layers.ndim != 1)
+        or not isinstance(protected_layers, Collection)
+    ):
+        raise TypeError(
+            "native_protected_layers must be a collection of non-negative layer indices"
+        )
+    return frozenset(_validate_gdn_layer_idx(i) for i in protected_layers)
+
+
+def _validate_gdn_native_any_b_options(
+    *,
+    layer_idx: int | None,
+    native_any_b: bool | None,
+    native_min_t: int,
+    native_protected_layers: Collection[int],
+    native_allow_unknown_layer: bool,
+) -> tuple[bool, int, int | None, tuple[int, ...] | frozenset[int], bool]:
+    if native_any_b is not None:
+        enabled = _validate_gdn_strict_bool(native_any_b, name="native_any_b")
+    else:
+        enabled = os.environ.get(GDN_NATIVE_ANY_B_ENV, "").strip().lower() in _GDN_NATIVE_ENV_TRUE
+    min_t = _validate_gdn_native_min_t(native_min_t)
+    allow_unknown = _validate_gdn_strict_bool(
+        native_allow_unknown_layer, name="native_allow_unknown_layer"
+    )
+    eff_layer = None if layer_idx is None else _validate_gdn_layer_idx(layer_idx)
+    protected = _validate_gdn_native_protected_layers(native_protected_layers)
+    return enabled, min_t, eff_layer, protected, allow_unknown
+
+
+def _check_gdn_native_any_b(
+    *,
+    opts: tuple[bool, int, int | None, tuple[int, ...] | frozenset[int], bool],
+    batch_size: int,
+    t_len: int,
+    exact_order: bool,
+    has_mask: bool,
+    is_nax: bool,
+    on_gpu: bool,
+    g_ndim: int,
+    beta_ndim: int,
+    hk: int,
+    hv: int,
+    dk: int,
+    dv: int,
+    in_dtype: mx.Dtype | None,
+    use_kernel: bool,
+) -> bool:
+    enabled, min_t, eff_layer, protected, allow_unknown = opts
+    if not enabled or not use_kernel or not on_gpu or not is_nax:
+        return False
+    if exact_order or has_mask:
+        return False
+    b_i = int(batch_size)
+    t_i = int(t_len)
+    if b_i < 2 or t_i <= 1 or t_i < min_t:
+        return False
+    if int(g_ndim) != 3 or int(beta_ndim) != 3:
+        return False
+    if int(dk) != GDN_NATIVE_ANY_B_HEAD_DIM or int(dv) != GDN_NATIVE_ANY_B_HEAD_DIM:
+        return False
+    if (int(hk), int(hv)) not in GDN_NATIVE_ANY_B_HEAD_PAIRS:
+        return False
+    if in_dtype is not None and in_dtype not in _GDN_NATIVE_IN_DTYPES:
+        return False
+    if eff_layer is None:
+        if protected and not allow_unknown:
+            return False
+    elif eff_layer in protected:
+        return False
+    return hasattr(mx.fast, "gated_delta_update")
+
+
+def resolve_gdn_native_any_b(
+    *,
+    batch_size: int,
+    t_len: int,
+    exact_order: bool,
+    has_mask: bool,
+    is_nax: bool,
+    on_gpu: bool,
+    g_ndim: int,
+    hk: int,
+    hv: int,
+    dk: int,
+    dv: int,
+    layer_idx: int | None = None,
+    native_any_b: bool | None = None,
+    native_min_t: int = GDN_NATIVE_ANY_B_MIN_T,
+    native_protected_layers: Collection[int] = GDN_NATIVE_PROTECTED_LAYERS,
+    native_allow_unknown_layer: bool = False,
+    beta_ndim: int = 3,
+    in_dtype: mx.Dtype | None = None,
+    use_kernel: bool = True,
+) -> bool:
+    """Resolve opt-in Apple10+ NAX `mx.fast.gated_delta_update` for `B >= 2` unmasked prefill (`fs-6gdc`).
+
+    Defaults to `False` unless opted in via `native_any_b=True` or `FAST_SILICON_GDN_NATIVE_ANY_B=1`
+    (explicit `native_any_b=False` overrides the env var; unrecognized env values fail closed).
+    Applies strictly to `batch_size >= 2` so `B == 1` behavior stays unchanged in both dispatchers.
+    Always blocks `t_len == 1` (Row 218), `t_len < native_min_t` (default `64`), `exact_order=True`,
+    masked/ragged inputs, `g_ndim != 3`, `beta_ndim != 3`, `dk != 128` or `dv != 128`, head pairs
+    outside `GDN_NATIVE_ANY_B_HEAD_PAIRS` (MLX `0.32.4` `GatedDeltaUpdate::use_fallback` compiled
+    Metal kernels, avoiding silent fallback to an unrolled pure-op GPU loop ahead of the Apple10
+    `N > 32` `fs-qwk2` guard), unsupported input dtypes, `use_kernel=False`, non-NAX hosts (Apple9),
+    non-GPU execution, missing `mx.fast.gated_delta_update`, and any `layer_idx` in
+    `native_protected_layers` (default `(0, 1)` per `fs-bt2u`). When `layer_idx is None` and
+    `native_protected_layers` is non-empty, fails closed unless `native_allow_unknown_layer=True`
+    so callers that do not forward `layer_idx` cannot silently route `L0`/`L1` into reduced-precision
+    NAX prefill.
+    """
+    opts = _validate_gdn_native_any_b_options(
+        layer_idx=layer_idx,
+        native_any_b=native_any_b,
+        native_min_t=native_min_t,
+        native_protected_layers=native_protected_layers,
+        native_allow_unknown_layer=native_allow_unknown_layer,
+    )
+    hk_i = _validate_gdn_nonneg_int(hk, name="hk")
+    hv_i = _validate_gdn_nonneg_int(hv, name="hv")
+    dk_i = _validate_gdn_nonneg_int(dk, name="dk")
+    dv_i = _validate_gdn_nonneg_int(dv, name="dv")
+    return _check_gdn_native_any_b(
+        opts=opts,
+        batch_size=batch_size,
+        t_len=t_len,
+        exact_order=exact_order,
+        has_mask=has_mask,
+        is_nax=is_nax,
+        on_gpu=on_gpu,
+        g_ndim=g_ndim,
+        beta_ndim=beta_ndim,
+        hk=hk_i,
+        hv=hv_i,
+        dk=dk_i,
+        dv=dv_i,
+        in_dtype=in_dtype,
+        use_kernel=use_kernel,
+    )
+
+
+def _run_gdn_native_update(
+    q: mx.array,
+    k_in: mx.array,
+    v_in: mx.array,
+    g_f32: mx.array,
+    beta: mx.array,
+    init_state: mx.array | tuple[mx.array, ...] | None,
+    *,
+    b_sz: int,
+    hv: int,
+    dv: int,
+    dk: int,
+    in_dtype: mx.Dtype,
+    mode: str,
+) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
+    st_f32 = _state_for_mode(b_sz, hv, dv, dk, init_state, "fp32")
+    beta_in = beta if beta.dtype == in_dtype else beta.astype(in_dtype)
+    y_nat, st_nat = mx.fast.gated_delta_update(q, k_in, v_in, g_f32, beta_in, st_f32)
+    y_out = y_nat if y_nat.dtype == in_dtype else y_nat.astype(in_dtype)
+    return y_out, _state_for_mode(b_sz, hv, dv, dk, st_nat, mode)
+
+
 def gdn_delta_update_slot_indexed(
     q: mx.array,
     k: mx.array,
@@ -1706,9 +1920,31 @@ def gdn_delta_update_slot_indexed(
     valid_lengths: mx.array | Sequence[int] | None = None,
     exact_order: bool = False,
     chunkwise_wy: bool | str = "auto",
+    layer_idx: int | None = None,
+    native_any_b: bool | None = None,
+    native_min_t: int = GDN_NATIVE_ANY_B_MIN_T,
+    native_protected_layers: Collection[int] = GDN_NATIVE_PROTECTED_LAYERS,
+    native_allow_unknown_layer: bool = False,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
-    """Zero-copy slot-indexed `GdnDecodeShared` reading `[slot_ids]` with Apple10 `B=1,T>1` native crossover."""
+    """Zero-copy slot-indexed `GdnDecodeShared` reading `[slot_ids]` with Apple10 native crossover.
+
+    Returns `(y, state)` for the `b_act` active rows in `slot_ids` order without mutating pool
+    buffers in place (callers scatter `state` back via `write_slots`). Preserves the existing
+    Apple10 `b_act == 1, t_len > 1` native crossover and adds an opt-in `b_act >= 2` unmasked
+    `t_len >= native_min_t` (default `64`) Apple10 NAX `mx.fast.gated_delta_update` path gated by
+    `resolve_gdn_native_any_b` (`FAST_SILICON_GDN_NATIVE_ANY_B=1` or `native_any_b=True`).
+    The `native_any_b` path also requires matching slot pools (`pools_ready`) so enabling it never
+    suppresses missing-pool `ValueError` checks on GPU. Explicit `chunkwise_wy="on"` /
+    `FAST_SILICON_GDN_CHUNKWISE_WY=1` runs before either native path.
+    """
     mode = normalize_gdn_state_mode(state_mode)
+    native_opts = _validate_gdn_native_any_b_options(
+        layer_idx=layer_idx,
+        native_any_b=native_any_b,
+        native_min_t=native_min_t,
+        native_protected_layers=native_protected_layers,
+        native_allow_unknown_layer=native_allow_unknown_layer,
+    )
     if g.ndim == 4 and int(g.shape[-1]) == 1:
         g = mx.squeeze(g, axis=-1)
     if beta.ndim == 4 and int(beta.shape[-1]) == 1:
@@ -1721,6 +1957,8 @@ def gdn_delta_update_slot_indexed(
     v_in = v if v.dtype == in_dtype else v.astype(in_dtype)
     g_f32 = g if g.dtype == mx.float32 else g.astype(mx.float32)  # guard: allow-fp32
     slot_idx = slot_ids.astype(mx.int32) if slot_ids.dtype != mx.int32 else slot_ids
+    if slot_idx.ndim != 1 or int(slot_idx.shape[0]) != b_act:
+        raise ValueError(f"slot_ids must have shape ({b_act},), got {slot_idx.shape}")
     blk32 = mode in GDN_BLK32_STATE_MODES
     ef4 = mode == "int8_ef4"
 
@@ -1745,11 +1983,11 @@ def gdn_delta_update_slot_indexed(
             return mx.take(state_pool, slot_idx, axis=0)
         return None
 
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
     is_nax = _host_is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
     if (
         use_kernel
-        and mx.metal.is_available()
-        and mx.default_device().type == mx.DeviceType.gpu
+        and on_gpu
         and g_f32.ndim == 3
         and (hv % hk) == 0
         and resolve_gdn_chunkwise_wy(
@@ -1780,29 +2018,58 @@ def gdn_delta_update_slot_indexed(
         and v_lens is None
         and not exact_order
         and is_nax
-        and mx.metal.is_available()
-        and mx.default_device().type == mx.DeviceType.gpu
+        and on_gpu
         and g_f32.ndim == 3
-    )
-    if native_b1_tgt1:
-        st_sub_f32 = _state_for_mode(b_act, hv, dv, dk, _slot_state(), "fp32")
-        y_nat, st_nat = mx.fast.gated_delta_update(
-            q, k_in, v_in, g_f32, beta.astype(in_dtype), st_sub_f32
-        )
-        return y_nat.astype(in_dtype), _state_for_mode(b_act, hv, dv, dk, st_nat, mode)
-
-    shape_metal_capable = (
-        mx.metal.is_available()
-        and mx.default_device().type == mx.DeviceType.gpu
-        and dk >= 32
-        and (dk % 32) == 0
-        and (hv % hk) == 0
-        and g_f32.ndim == 3
+        and hasattr(mx.fast, "gated_delta_update")
     )
     pools_ready = (
         (codes_pool is not None and scales_pool is not None and (not ef4 or ef_pool is not None))
         if blk32
         else (state_pool is not None)
+    )
+    use_native_any_b = (
+        (not native_b1_tgt1)
+        and pools_ready
+        and _check_gdn_native_any_b(
+            opts=native_opts,
+            batch_size=b_act,
+            t_len=t_len,
+            exact_order=exact_order,
+            has_mask=(v_lens is not None),
+            is_nax=is_nax,
+            on_gpu=on_gpu,
+            g_ndim=g_f32.ndim,
+            beta_ndim=beta.ndim,
+            hk=hk,
+            hv=hv,
+            dk=dk,
+            dv=dv,
+            in_dtype=in_dtype,
+            use_kernel=use_kernel,
+        )
+    )
+    if native_b1_tgt1 or use_native_any_b:
+        return _run_gdn_native_update(
+            q,
+            k_in,
+            v_in,
+            g_f32,
+            beta,
+            _slot_state(),
+            b_sz=b_act,
+            hv=hv,
+            dv=dv,
+            dk=dk,
+            in_dtype=in_dtype,
+            mode=mode,
+        )
+
+    shape_metal_capable = (
+        on_gpu
+        and dk >= 32
+        and (dk % 32) == 0
+        and (hv % hk) == 0
+        and g_f32.ndim == 3
     )
     if use_kernel and shape_metal_capable:
         metal_ok = True
@@ -1909,9 +2176,26 @@ def gdn_delta_update(
     exact_order: bool = False,
     apple10_nax: bool | None = None,
     chunkwise_wy: bool | str = "auto",
+    layer_idx: int | None = None,
+    native_any_b: bool | None = None,
+    native_min_t: int = GDN_NATIVE_ANY_B_MIN_T,
+    native_protected_layers: Collection[int] = GDN_NATIVE_PROTECTED_LAYERS,
+    native_allow_unknown_layer: bool = False,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
-    """Run GatedDeltaNet recurrence via `GdnDecodeShared` (`FP32` `g`; `FP32`/`BF16`/block-32 state) or fallback."""
+    """Run GatedDeltaNet recurrence via `GdnDecodeShared` (`FP32` `g`; `FP32`/`BF16`/block-32 state) or fallback.
+
+    Supports the opt-in Apple10+ NAX `mx.fast.gated_delta_update` path for `b_sz >= 2` unmasked
+    `t_len >= native_min_t` (default `64`) prefill via `resolve_gdn_native_any_b` (leaving `b_sz == 1`
+    unchanged and giving explicit `chunkwise_wy="on"` / `FAST_SILICON_GDN_CHUNKWISE_WY=1` priority).
+    """
     mode = normalize_gdn_state_mode(state_mode)
+    native_opts = _validate_gdn_native_any_b_options(
+        layer_idx=layer_idx,
+        native_any_b=native_any_b,
+        native_min_t=native_min_t,
+        native_protected_layers=native_protected_layers,
+        native_allow_unknown_layer=native_allow_unknown_layer,
+    )
     if g.ndim == 4 and int(g.shape[-1]) == 1:
         g = mx.squeeze(g, axis=-1)
     if beta.ndim == 4 and int(beta.shape[-1]) == 1:
@@ -1959,6 +2243,39 @@ def gdn_delta_update(
             state_mode=mode,
             use_kernel=True,
         )
+    if native_opts[0] and on_gpu:
+        is_nax = _host_is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
+        if _check_gdn_native_any_b(
+            opts=native_opts,
+            batch_size=b_sz,
+            t_len=t_len,
+            exact_order=exact_order,
+            has_mask=is_seg,
+            is_nax=is_nax,
+            on_gpu=on_gpu,
+            g_ndim=g_f32.ndim,
+            beta_ndim=beta.ndim,
+            hk=hk,
+            hv=hv,
+            dk=dk,
+            dv=dv,
+            in_dtype=in_dtype,
+            use_kernel=use_kernel,
+        ):
+            return _run_gdn_native_update(
+                q,
+                k_in,
+                v_in,
+                g_f32,
+                beta,
+                state,
+                b_sz=b_sz,
+                hv=hv,
+                dv=dv,
+                dk=dk,
+                in_dtype=in_dtype,
+                mode=mode,
+            )
     if on_gpu:
         if mode in GDN_BLK32_STATE_MODES:
             kern = _GDN_DECODE_SHARED[(is_seg, "i8_ef4" if ef4 else "i8")]
@@ -2063,8 +2380,6 @@ def gdn_delta_update(
     )
     return y_out, state_out
 
-
-from collections.abc import Sequence
 
 _TREE_WY_MAX_N: int = 32
 _TREE_WY_MAX_RING: int = 64
@@ -5741,6 +6056,11 @@ __all__ = [
     "GDN_BLK32_STATE_MODES",
     "GDN_CHUNKWISE_WY_MIN_T",
     "GDN_EF4_DECAY",
+    "GDN_NATIVE_ANY_B_ENV",
+    "GDN_NATIVE_ANY_B_HEAD_DIM",
+    "GDN_NATIVE_ANY_B_HEAD_PAIRS",
+    "GDN_NATIVE_ANY_B_MIN_T",
+    "GDN_NATIVE_PROTECTED_LAYERS",
     "RMSNormGated",
     "ReplaySsmRingBuffer",
     "VALID_GDN_STATE_MODES",
@@ -5770,6 +6090,7 @@ __all__ = [
     "quantize_gdn_state_ef4",
     "quantize_gdn_state_int8",
     "resolve_gdn_chunkwise_wy",
+    "resolve_gdn_native_any_b",
     "resolve_gdn_state_mode",
     "split_linear_q_proj_to_q_gate",
 ]
