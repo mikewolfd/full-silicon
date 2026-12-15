@@ -270,14 +270,19 @@ def test_rb2_112_32b_batched_gating_composed_block_and_shared_qsa_snaps_interact
     assert resolve_qsa_indexer_mode("composed_jensen_32b", capacity=8192, b_slots=1, mrope=False) == "composed_jensen_32b"
     assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=0, allow_batched_rb2=True) == "bf16"
 
+    # NumPy np.bool_ values work cleanly under NumPy 1 & 2.
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4, allow_batched_rb2=np.bool_(True)) == "rb2_112_32b"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4, allow_batched_rb2=np.bool_(False)) == "bf16"
+
     for bad_flag in ("1", "yes", 1, 0):
         with pytest.raises(ValueError, match="allow_batched_rb2"):
             resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4, allow_batched_rb2=bad_flag)  # type: ignore[arg-type]
 
-    # Env var FAST_SILICON_QWEN4_BATCHED_RB2=1 unlocks b_slots >= 2; explicit False overrides it.
+    # Env var FAST_SILICON_QWEN4_BATCHED_RB2=1 unlocks b_slots >= 2; explicit False / np.bool_(False) overrides it.
     monkeypatch.setenv("FAST_SILICON_QWEN4_BATCHED_RB2", "1")
     assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4) == "rb2_112_32b"
     assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4, allow_batched_rb2=False) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4, allow_batched_rb2=np.bool_(False)) == "bf16"
     assert resolve_qsa_indexer_mode("composed_jensen_32b", capacity=8192, b_slots=4) == "bf16"
 
     # Model make_cache & make_rolling_cache also keep composed_jensen_32b blocked on B != 1 or mrope=True.
@@ -873,6 +878,85 @@ def test_shared_1d_positions_parity_snapshots_prefix_and_mtp_tx_rollback() -> No
     assert vlm_sh_buf.write_count == 1
 
 
+def test_shared_positions_exception_safety_on_append_and_append_b1() -> None:
+    """Failed `append` (ring & non-ring) or `append_b1` must not advance `slot_valid_end`, so retries overwrite positions cleanly."""
+
+    class _FlakyIndexer:
+        def __init__(self, *, fail_rotate: bool = False, fail_pool: bool = False) -> None:
+            self.fail_rotate = fail_rotate
+            self.fail_pool = fail_pool
+
+        def rotate_pooled(self, mean: mx.array, position_ids: mx.array) -> mx.array:
+            if self.fail_rotate:
+                self.fail_rotate = False
+                raise RuntimeError("injected rotate_pooled failure")
+            return mean
+
+        def pool(self, raw_keys: mx.array, position_ids: mx.array) -> mx.array:
+            if self.fail_pool:
+                self.fail_pool = False
+                raise RuntimeError("injected pool failure")
+            return mx.mean(raw_keys.astype(mx.float32), axis=1, keepdims=True).astype(raw_keys.dtype)
+
+    # 1. `append` (both ring and non-ring) across a shared 2-layer buffer.
+    for ring in (32, None):
+        buf = SharedPositionsBuffer(2, 64, mrope=False)
+        c0 = BatchQSAKVCache(2, 64, 1, 32, 16, compress_ratio=4, dtype=mx.bfloat16, index_tail_ring=ring, shared_positions=buf)
+        c1 = BatchQSAKVCache(2, 64, 1, 32, 16, compress_ratio=4, dtype=mx.bfloat16, index_tail_ring=ring, shared_positions=buf)
+        idx = _FlakyIndexer(fail_rotate=True)
+        k4 = mx.zeros((1, 4, 1, 32), dtype=mx.bfloat16)
+        ik4 = mx.zeros((1, 4, 16), dtype=mx.bfloat16)
+
+        with pytest.raises(RuntimeError, match="injected rotate_pooled failure"):
+            c0.append(k4, k4, ik4, position_ids=mx.array([[10, 11, 12, 13]], dtype=mx.int32), indexer=idx, slot_ids=(0,))
+        # Neither offsets nor slot_valid_end/write_count may advance on failure.
+        assert c0.offsets == [0, 0]
+        assert buf.slot_valid_end == [0, 0]
+        assert buf.write_count == 0
+
+        # Retry with DIFFERENT positions must overwrite stale coordinates cleanly on c0, then skip on c1.
+        pos_retry = mx.array([[90, 91, 92, 93]], dtype=mx.int32)
+        c0.append(k4, k4, ik4, position_ids=pos_retry, indexer=idx, slot_ids=(0,))
+        c1.append(k4, k4, ik4, position_ids=pos_retry, indexer=idx, slot_ids=(0,))
+        assert c0.offsets == [4, 0]
+        assert c1.offsets == [4, 0]
+        assert buf.slot_valid_end == [4, 0]
+        assert buf.write_count == 1
+        assert buf.data[0, :4].tolist() == [90, 91, 92, 93]
+
+    # 2. `append_b1` crossing a mod-4 block boundary when `indexer.pool` raises.
+    buf_b1 = SharedPositionsBuffer(1, 32, mrope=False)
+    b0 = BatchQSAKVCache(1, 32, 1, 32, 16, compress_ratio=4, dtype=mx.bfloat16, shared_positions=buf_b1)
+    b1 = BatchQSAKVCache(1, 32, 1, 32, 16, compress_ratio=4, dtype=mx.bfloat16, shared_positions=buf_b1)
+    idx_b1 = _FlakyIndexer(fail_pool=False)
+    k1 = mx.zeros((1, 1, 1, 32), dtype=mx.bfloat16)
+    ik1 = mx.zeros((1, 1, 16), dtype=mx.bfloat16)
+    for _ in range(3):
+        b0.append_b1(k1, k1, ik1, idx_b1)
+        b1.append_b1(k1, k1, ik1, idx_b1)
+    assert buf_b1.slot_valid_end == [3]
+    assert buf_b1.write_count == 3
+
+    idx_b1.fail_pool = True
+    b0.rope_offset_delta = 100
+    with pytest.raises(RuntimeError, match="injected pool failure"):
+        b0.append_b1(k1, k1, ik1, idx_b1)
+    assert b0.offsets == [3]
+    assert buf_b1.slot_valid_end == [3]
+    assert buf_b1.write_count == 3
+
+    # Retry with a DIFFERENT rope_offset_delta must overwrite slot 0 col 3 cleanly (no stale 103!).
+    b0.rope_offset_delta = 200
+    b1.rope_offset_delta = 200
+    b0.append_b1(k1, k1, ik1, idx_b1)
+    b1.append_b1(k1, k1, ik1, idx_b1)
+    assert b0.offsets == [4]
+    assert b1.offsets == [4]
+    assert buf_b1.slot_valid_end == [4]
+    assert buf_b1.write_count == 4
+    assert buf_b1.data[0, :4].tolist() == [0, 1, 2, 203]
+
+
 def test_flush_utf8_delta_incremental_parity_and_linear_cost(
     toy_dir: Path,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
@@ -965,3 +1049,17 @@ def test_flush_utf8_delta_incremental_parity_and_linear_cost(
     st_fb = _Utf8DeltaState()
     assert _flush_utf8_delta(tok, [byte_to_id[ord("x")]], 0, final=False, state=st_fb) == ("custom:1", 8)
     assert calls == 1
+
+    # Class-level monkeypatched `Qwen4Tokenizer.decode` also safely falls back to stateless `decode`.
+    tok_cls = Qwen4Tokenizer(toy_dir)
+    cls_calls = 0
+
+    def _cls_patched_decode(self, ids, skip_special_tokens=True):
+        nonlocal cls_calls
+        cls_calls += 1
+        return f"cls:{len(ids)}"
+
+    monkeypatch.setattr(Qwen4Tokenizer, "decode", _cls_patched_decode)
+    st_cls = _Utf8DeltaState()
+    assert _flush_utf8_delta(tok_cls, [byte_to_id[ord("x")]], 0, final=False, state=st_cls) == ("cls:1", 5)
+    assert cls_calls == 1

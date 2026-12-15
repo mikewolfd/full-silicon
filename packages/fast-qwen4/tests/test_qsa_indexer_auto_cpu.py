@@ -125,7 +125,10 @@ def test_resolve_qsa_indexer_mode_explicit_and_validation() -> None:
         ("auto", 16384, 4, "q4_quarot"),
     ],
 )
-def test_resolve_qsa_kv_mode_policy(kv_mode: str, cap: int, b_slots: int, expected: str) -> None:
+def test_resolve_qsa_kv_mode_policy(
+    monkeypatch: pytest.MonkeyPatch, kv_mode: str, cap: int, b_slots: int, expected: str
+) -> None:
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     assert resolve_qsa_kv_mode(kv_mode, capacity=cap, b_slots=b_slots, head_dim=256) == expected
     # Non-multiple-of-64 head_dim stays bf16 under auto.
     assert resolve_qsa_kv_mode("auto", capacity=16384, b_slots=4, head_dim=32) == "bf16"
@@ -133,7 +136,10 @@ def test_resolve_qsa_kv_mode_policy(kv_mode: str, cap: int, b_slots: int, expect
         resolve_qsa_kv_mode("invalid_kv", capacity=cap, b_slots=b_slots, head_dim=256)
 
 
-def test_engine_default_auto_indexer_and_kv_mode_cache_allocation() -> None:
+def test_engine_default_auto_indexer_and_kv_mode_cache_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     model, tok = _tiny_qwen4_model(indexer_head_dim=128, head_dim=64)
     model_hd64, _ = _tiny_qwen4_model(indexer_head_dim=64, head_dim=64)
     with pytest.raises(ValueError, match="kv_mode must be"):

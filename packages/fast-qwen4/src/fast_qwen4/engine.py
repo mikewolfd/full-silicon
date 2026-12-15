@@ -67,7 +67,6 @@ from .model import load_qwen4_model
 from .paths import (
     _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB,
     _DEFAULT_PREFIX_DISK_BUDGET_MB,
-    _is_bool_like,
     _normalize_prefix_disk_budget_policy,
     resolve_paths,
     resolve_prefix_disk_budget_mb,
@@ -514,6 +513,11 @@ def _prepare_messages_with_system(
     return out
 
 
+_ORIGINAL_QWEN4_DECODE = Qwen4Tokenizer.decode
+_ORIGINAL_QWEN4_DECODE_BYTES = Qwen4Tokenizer.decode_bytes
+_ORIGINAL_QWEN4_TOKEN_BYTES = Qwen4Tokenizer.token_bytes
+
+
 class _Utf8DeltaState:
     """Amortized `O(T)` incremental UTF-8 decoder state for `_flush_utf8_delta` (`fs-ww6l`)."""
 
@@ -529,6 +533,12 @@ class _Utf8DeltaState:
 
 def _can_use_incremental_utf8(tokenizer: Any) -> bool:
     if type(tokenizer) is not Qwen4Tokenizer:
+        return False
+    if (
+        Qwen4Tokenizer.decode is not _ORIGINAL_QWEN4_DECODE
+        or Qwen4Tokenizer.decode_bytes is not _ORIGINAL_QWEN4_DECODE_BYTES
+        or Qwen4Tokenizer.token_bytes is not _ORIGINAL_QWEN4_TOKEN_BYTES
+    ):
         return False
     inst = tokenizer.__dict__
     return (
@@ -553,6 +563,11 @@ def _flush_utf8_delta(
     appended tokens `token_ids[state.token_cursor:]` are decoded through CPython's
     incremental UTF-8 decoder (`O(T)` total instead of `O(T^2)`), matching the full
     re-decode step-for-step including held-back trailing `\\ufffd` counts.
+
+    `final=True` terminates and resets the incremental UTF-8 byte boundary (flushing
+    any incomplete trailing multi-byte sequence as `\\ufffd`); callers must not mix
+    stateful (`state=...`) and stateless (`state=None`) calls on the same `token_ids`
+    after a mid-stream `final=True`.
     """
     n_total = len(token_ids)
     if (
@@ -703,7 +718,7 @@ def resolve_qsa_indexer_mode(
         raise ValueError(
             f"indexer_mode must be 'auto', 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
         )
-    if allow_batched_rb2 is not None and not _is_bool_like(allow_batched_rb2):
+    if allow_batched_rb2 is not None and not isinstance(allow_batched_rb2, (bool, np.bool_)):
         raise ValueError(f"allow_batched_rb2 must be None or a bool; got {allow_batched_rb2!r}")
     if mode == "auto":
         eff_batched_rb2 = (
@@ -749,7 +764,7 @@ def resolve_qsa_kv_mode(
             f"kv_mode must be 'bf16', 'q8', 'q4_quarot', or 'auto'; got {kv_mode!r}"
         )
     if host_bytes is not None:
-        if _is_bool_like(host_bytes):
+        if isinstance(host_bytes, (bool, np.bool_)):
             raise ValueError(f"host_bytes must be >= 0; got {host_bytes!r}")
         try:
             eff_host: int | None = int(operator.index(host_bytes))

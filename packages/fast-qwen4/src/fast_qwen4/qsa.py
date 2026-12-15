@@ -409,6 +409,12 @@ class SharedPositionsBuffer:
     Holds the single strong reference to `data` so MLX's in-place scatter optimization
     remains eligible while multiple `BatchQSAKVCache` QSA layers share one allocation
     (saving `29/30` of `_positions` bytes across 10 text-only QSA layers).
+
+    Lockstep contract: layers sharing one `SharedPositionsBuffer` belong to the same
+    `Qwen4Cache` and advance, reset, trim, and restore each slot in lockstep with
+    identical per-slot sequence positions. Write/restore deduplication skips redundant
+    scatters for non-owner layers only after the owner has committed the matching
+    slot span with no intervening `append`, `trim`, or `reset_slots`.
     """
 
     __slots__ = (
@@ -697,17 +703,29 @@ class BatchQSAKVCache:
             return raw.transpose(1, 0)[..., None]
         return raw[..., None]
 
-    def _write_restored_positions(self, s: int, start: int, end: int, snap_pos: mx.array) -> None:
-        """Write restored `(n,)` or `(n, 3)` positions once per shared-buffer restore across QSA layers."""
+    def _write_restored_positions(
+        self, s: int, start: int, end: int, snap_pos: mx.array
+    ) -> bool:
+        """Stage restored `(n,)` or `(n, 3)` positions into `buf.data`, returning True if written.
+
+        Follows `SharedPositionsBuffer`'s lockstep restore contract: during a multi-layer
+        `restore_slot` on the same slot, the owner layer writes `buf.data` once and
+        non-owner layers with matching `(start, end)` skip redundant scatters (while
+        standalone non-owner restores still write when `slot_restore_span[s]` does not
+        match or after the non-owner has already observed the current `slot_restore_gen[s]`).
+        Metadata (`slot_valid_end`, `slot_restore_gen`, `slot_restore_span`, `write_count`)
+        is committed via `_commit_restored_positions` only after `restore_slot` succeeds.
+        """
         buf = self._pos_buf
         snap_is_3d = int(snap_pos.ndim) == 2
         need_promote = snap_is_3d and not buf.mrope
-        if (
+        wrote = bool(
             self._owns_positions
             or need_promote
             or buf.slot_restore_span[s] != (start, end)
             or self._pos_restore_gen[s] == buf.slot_restore_gen[s]
-        ):
+        )
+        if wrote:
             if need_promote:
                 buf.promote_to_mrope()
             src = (
@@ -716,6 +734,14 @@ class BatchQSAKVCache:
                 else snap_pos
             )
             buf.data[s, slice(start, end)] = src
+        return wrote
+
+    def _commit_restored_positions(
+        self, s: int, start: int, end: int, *, wrote: bool
+    ) -> None:
+        """Commit shared-buffer restore metadata after `restore_slot` completes without error."""
+        buf = self._pos_buf
+        if wrote:
             buf.slot_valid_end[s] = end
             buf.slot_restore_gen[s] += 1
             buf.slot_restore_span[s] = (start, end)
@@ -1378,12 +1404,7 @@ class BatchQSAKVCache:
                     self.index_keys[s, sl] = index_keys[r, :val].astype(self.dtype)
                 if pos_to_write is not None and (need_pos_promote or end > pos_buf.slot_valid_end[s]):
                     pos_buf.data[s, sl] = pos_to_write[r, :val]
-        if pos_to_write is not None:
-            for s, end in zip(slots, ends):
-                if end > pos_buf.slot_valid_end[s]:
-                    pos_buf.slot_valid_end[s] = end
-                pos_buf.slot_restore_span[s] = None
-            pos_buf.write_count += 1
+        wrote_pos = pos_to_write is not None
         if self.has_bf16_window:
             self._write_bf16_window(slots, starts, eff_lengths, k_in, v_in, already_rotated=already_rot)
 
@@ -1446,8 +1467,6 @@ class BatchQSAKVCache:
                     self._tail_floor[s] = max(p, z - ring)
                 else:
                     self._tail_floor[s] = max(self._tail_floor[s], p, z - ring)
-                self.offsets[s] = z
-                self._hot_sealed_end[s] = z
             if batch_32b and self._indexer_32b is not None:
                 self._indexer_32b.append_slots_blocks(batch_32b)
         else:
@@ -1487,9 +1506,15 @@ class BatchQSAKVCache:
                             self._indexer_32b_slot_pos_ok[s] = False
                     if batch_32b_nr:
                         self._indexer_32b.append_slots_blocks(batch_32b_nr)
+        for s, end in zip(slots, ends):
+            self.offsets[s] = end
+            self._hot_sealed_end[s] = end
+        if wrote_pos:
             for s, end in zip(slots, ends):
-                self.offsets[s] = end
-                self._hot_sealed_end[s] = end
+                if end > pos_buf.slot_valid_end[s]:
+                    pos_buf.slot_valid_end[s] = end
+                pos_buf.slot_restore_span[s] = None
+            pos_buf.write_count += 1
 
     def reset(self, *, left_padding=None) -> None:
         """Reset all slots and re-arm transient BF16 prefill state for the next request."""
@@ -1760,6 +1785,7 @@ class BatchQSAKVCache:
             ):
                 raise ValueError("the same indexer must be used for a live cache")
             self._indexer = indexer
+        wrote_restored_pos = False
         if n > 0:
             sl = slice(pad, pad + n)
             if self.kv_mode != "bf16":
@@ -1783,7 +1809,7 @@ class BatchQSAKVCache:
                 if k_tail > 0:
                     self.index_keys[s, pad + n - k_tail : pad + n] = snapshot.index_keys[0]
                 self._tail_floor[s] = pad + n - k_tail
-            self._write_restored_positions(s, pad, pad + n, snapshot.positions[0])
+            wrote_restored_pos = self._write_restored_positions(s, pad, pad + n, snapshot.positions[0])
             if complete > 0 and (self.pooled_keys.shape[1] > 0 or self._transient_bf16_prefill):
                 if snapshot.pooled_keys.shape[1] == complete:
                     self._ensure_transient_pooled_bf16_allocated()
@@ -1881,6 +1907,8 @@ class BatchQSAKVCache:
                         else self._ensure_pooled_bf16(self._indexer)[s, :complete]
                     )
                     self._indexer_32b.append_slots_blocks(((s, pool_src),))
+        if n > 0:
+            self._commit_restored_positions(s, pad, pad + n, wrote=wrote_restored_pos)
 
     def extract_b1_cache(self, slot_id, capacity, *, indexer=None) -> "QSAKVCache":
         """Copy one slot's valid QSA history (+ shared prefix if attached) into an unpadded `B=1` `QSAKVCache`."""
@@ -1957,11 +1985,9 @@ class BatchQSAKVCache:
             self.index_keys[0, pos : pos + 1] = index_keys[0].astype(self.dtype)
         end = pos + 1
         pos_buf = self._pos_buf
-        if end > pos_buf.slot_valid_end[0]:
+        wrote_pos = end > pos_buf.slot_valid_end[0]
+        if wrote_pos:
             pos_buf.data[0, pos:end] = rot_pos
-            pos_buf.slot_valid_end[0] = end
-            pos_buf.slot_restore_span[0] = None
-            pos_buf.write_count += 1
         ratio = self.compress_ratio
         if end % ratio == 0:
             start = end - ratio
@@ -1994,6 +2020,11 @@ class BatchQSAKVCache:
                 self._tail_floor[0], self.left_padding[0], end - self.index_tail_ring
             )
         self.offsets[0] = end
+        if wrote_pos:
+            if end > pos_buf.slot_valid_end[0]:
+                pos_buf.slot_valid_end[0] = end
+            pos_buf.slot_restore_span[0] = None
+            pos_buf.write_count += 1
 
     def trim(self, n, *, slot_ids=None):
         """Roll back up to n physical columns per chosen slot, without copying banks."""
