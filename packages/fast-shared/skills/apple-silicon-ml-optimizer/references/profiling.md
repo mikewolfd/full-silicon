@@ -20,7 +20,7 @@ Use this procedure for every ML idea, design review, optimization and validation
 
 ## Apply five memory buckets to each configuration
 
-Use the largest observed whole-job peak in **bytes**, including loading, warmup, prompt processing, generation and release. Include weights, mapped memory, caches, recurrent state, temporary buffers and co-resident application data. Avoid double counting overlapping measurements. Separate estimates from observed peaks.
+Use the largest observed whole-job peak in **bytes**, including loading, warmup, prompt processing, generation and release. Include weights, mapped memory, caches, recurrent state, temporary buffers and co-resident application data. Avoid double counting overlapping measurements. Separate estimates from observed peaks. For multi-process harnesses, report `max(worker_pgrp_peak, child_lifetime_max_phys_footprint)`, because parent coordinators and periodic worker samplers can both miss a child process group's true peak. Conversely, measure model residency in a standalone process rather than a full-vocab KL harness (which adds logit buffers), and run heavy calibration phases in separate subprocesses to avoid spurious swap.
 
 | Bucket in decimal GB | 80% budget in GB | 78% budget in GB |
 |---:|---:|---:|
