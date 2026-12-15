@@ -559,6 +559,8 @@ def _argpartition_topk_fallback(
     scores: mx.array,
     complete: mx.array,
     k: int,
+    *,
+    stable_ties: bool = False,
 ) -> mx.array:
     n = int(scores.shape[-1])
     eff_comp = mx.clip(complete.astype(mx.int32), 0, n)
@@ -567,13 +569,25 @@ def _argpartition_topk_fallback(
     # Assign 0u (< -inf == 0x007FFFFF) to masked/padded slots so valid -inf scores
     # strictly outrank masked positions when k < eff_comp < n.
     sc = mx.where(steps < eff_comp[..., None], ord_sc, mx.array(0, dtype=mx.uint32))
-    if n < k:
-        sc = mx.pad(
-            sc,
-            [(0, 0)] * (sc.ndim - 1) + [(0, k - n)],
-            constant_values=0,
-        )
-    blocks = mx.argpartition(sc, kth=-k, axis=-1)[..., -k:].astype(mx.int32)
+    if stable_ties:
+        # Pack exact `(ord32, col_index)` into strictly distinct `uint64` keys so highest-index
+        # tie-breaking matches Metal `stable_ties=True` unconditionally across MLX backends.
+        key = (sc.astype(mx.uint64) << mx.array(32, dtype=mx.uint64)) | steps.astype(mx.uint64)
+        if n < k:
+            key = mx.pad(
+                key,
+                [(0, 0)] * (key.ndim - 1) + [(0, k - n)],
+                constant_values=0,
+            )
+        blocks = mx.argpartition(key, kth=-k, axis=-1)[..., -k:].astype(mx.int32)
+    else:
+        if n < k:
+            sc = mx.pad(
+                sc,
+                [(0, 0)] * (sc.ndim - 1) + [(0, k - n)],
+                constant_values=0,
+            )
+        blocks = mx.argpartition(sc, kth=-k, axis=-1)[..., -k:].astype(mx.int32)
     blocks = mx.where(blocks < eff_comp[..., None], blocks, -1)
     k_steps = mx.arange(k, dtype=mx.int32)
     short_blocks = mx.where(k_steps < eff_comp[..., None], k_steps, -1)
@@ -592,8 +606,11 @@ def hist11_fp16bin_topk_f32_metal(
 
     Valid indices are restricted to `[0, min(N, complete))` per row; positions beyond `complete`
     are filled with `-1`. Falls back seamlessly to `mx.argpartition` on CPU or when `N <= k`.
-    On Metal, `stable_ties` selects the highest indices at an equal-score cutoff,
-    matching the last k positions of a stable ascending sort. Output order is unspecified.
+    With `stable_ties=True`, both Metal and `_argpartition_topk_fallback` select the highest
+    indices at an equal-score cutoff, matching the last k positions of a stable ascending sort.
+    Default stays `False` to preserve API signature/microbenchmark headroom for callers that
+    explicitly opt out; all retrieval, QSA, grammar, and distillation callers pass `stable_ties=True`.
+    Output order is unspecified.
     """
     if scores.ndim < 1:
         raise ValueError(f"scores must have at least 1 dimension, got shape {scores.shape}")
@@ -623,7 +640,7 @@ def hist11_fp16bin_topk_f32_metal(
         else should_use_hist11_topk_metal(n_rows, n, kk)
     )
     if not use_metal:
-        return _argpartition_topk_fallback(scores, comp_arr, kk)
+        return _argpartition_topk_fallback(scores, comp_arr, kk, stable_ties=stable_ties)
 
     sc_2d = mx.contiguous(scores.reshape(n_rows, n).astype(mx.float32))  # guard: allow-fp32
     comp_1d = mx.contiguous(comp_arr.reshape(n_rows))

@@ -365,7 +365,7 @@ def _select_topk_from_scores(
     n_rows = int(scores.shape[0]) * int(scores.shape[1])
     n_cols = int(scores.shape[2])
     if should_use_hist11_topk_metal(n_rows, n_cols, k):
-        return hist11_fp16bin_topk_f32_metal(scores, complete, k=k)
+        return hist11_fp16bin_topk_f32_metal(scores, complete, k=k, stable_ties=True)
     if n_cols < k:
         scores = mx.pad(
             scores,

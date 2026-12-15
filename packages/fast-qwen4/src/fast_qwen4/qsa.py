@@ -2053,7 +2053,9 @@ class Qwen4QSAIndexer(nn.Module):
                     n_r = int(sc_c.shape[0]) * int(sc_c.shape[1])
                     n_c = int(sc_c.shape[2])
                     if should_use_hist11_topk_metal(n_r, n_c, self.block_topk):
-                        blk_c = hist11_fp16bin_topk_f32_metal(sc_c, c_chunk, k=self.block_topk)
+                        blk_c = hist11_fp16bin_topk_f32_metal(
+                            sc_c, c_chunk, k=self.block_topk, stable_ties=True
+                        )
                     else:
                         if n_c < self.block_topk:
                             sc_c = mx.pad(
@@ -2084,7 +2086,7 @@ class Qwen4QSAIndexer(nn.Module):
         n_cols = int(scores.shape[2])
         if should_use_hist11_topk_metal(n_rows, n_cols, self.block_topk):
             blocks = hist11_fp16bin_topk_f32_metal(
-                scores, complete, k=self.block_topk
+                scores, complete, k=self.block_topk, stable_ties=True
             )
         else:
             if n_cols < self.block_topk:
