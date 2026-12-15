@@ -142,7 +142,7 @@ Avoid fixed-step budgets that burn tokens on dead breakdowns:
 2. **Reusable Project Lemma Wiki (`HOA` [2610.13632 §3.3](https://arxiv.org/abs/2610.13632); `ProofLoom` `SOptLib` [2609.34960 §4](https://arxiv.org/abs/2609.34960)):**
    - After closing a hard theorem, extract reusable intermediate lemmas with `(declaration name, exact Lean signature, required imports, 1-line mathematical meaning)` into a project wiki for future proofs.
 3. **Domain-Specific Symbolic Sidecars (when Lean tactics hit a wall):**
-   - **Euclidean Geometry:** Pure Lean synthetic geometry is verbose. Use dedicated neuro-symbolic forward-chaining engines (AlphaGeometry / [Seed-Geometry](https://arxiv.org/abs/2507.23726 §2.1) with composite actions like isogonal conjugate & similitude centers, or `GeoIR` → Mathlib via [MechGeo](https://arxiv.org/abs/2608.02295)), or coordinate/complex-number bash verified in Lean.
+   - **Euclidean Geometry:** Pure Lean synthetic geometry is verbose. Use dedicated neuro-symbolic forward-chaining engines (AlphaGeometry / [Seed-Geometry](https://arxiv.org/abs/2507.23726) (§2.1) with composite actions like isogonal conjugate & similitude centers, or `GeoIR` → Mathlib via [MechGeo](https://arxiv.org/abs/2608.02295)), or coordinate/complex-number bash verified in Lean.
    - **Finite/Decidable/SMT Obligations:** Use an executable SMT-LIB + Z3 scratchpad to test satisfiability, find counterexamples, or check linear/bitvector/algebraic invariants ([Sequent-Prover](https://arxiv.org/abs/2610.15258)), then translate verified witnesses/certificates back into Lean (`omega`, `linarith`, `bv_decide`, `decide`).
    - **High-Throughput Verification Infrastructure:** For large-scale search or RL, isolate Lean execution behind pooled persistent workers with timeouts & memory caps ([Kimina Lean Server](https://arxiv.org/abs/2504.21230); [EasyProver InfiniLean](https://arxiv.org/abs/2610.38174); [Isabelle Pool Server](https://arxiv.org/abs/2611.24788)).
 4. **Pure-Kernel Certificate Discharge & 3-Module Spec-Preserving Split:**
@@ -183,6 +183,7 @@ Reach for these structural shifts whenever `whnf` stalls, RSS spikes, or Lean's 
 
 ### Memory Hygiene & 2-Turn Cliff Escape (`proof-scaling` Steps 1 & 5)
 - Prefer interactive Lean 4 LSP queries (`lake serve`) for single-tactic checks over repeated cold `lake env lean` loops, and pass `lean -M <MB>` (or `fast-worker --profile mem-heavy --mem-gb <N>`) to enforce hard memory bounds (`0` swaps).
+- **Lean 4.36 macOS `arm64` `leanchecker` & certificate scaling (`#64`):** Invoke `lake --offline env leanchecker <Mod>` **one module per process** (multi-module Mathlib CLI hits deterministic `SIGSEGV` exit 139; enforced in `research/lean4-companions/verify_all_lean.py`). Prefer zero-square-root pure-$\mathbb{Q}$ SOS + pigeonhole/EKR proofs over interval B&B where algebraically sharp (`FlatOrthGlobalProofs.lean`), and shard large pure-`Init` certificates (`Base + Box{0,1,2}`) to keep peak RSS `<= 2.7 GiB`.
 - **Tabu cliff rule:** If a proof stays stuck on the same goal across **2 focused turns** without shrinking the remaining goal (or crosses `> 15:1` proof-to-spec/code LOC), stop adding ad-hoc `simp` rules, roll back exploratory edits, isolate the smallest failing sub-lemma, and switch to a cleaner representation shift above.
 
 ### Companion Skill Routing (`google/anneal`)
