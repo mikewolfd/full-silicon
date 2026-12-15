@@ -140,15 +140,20 @@ def test_check_zoom_append_guard_cases() -> None:
 def test_zoom_recover_blocks_duplicate_html_and_gfm_tables_and_records_metadata() -> None:
     img = Image.new("RGB", (800, 1000), "white")
     vis = _sample_vision_table()
+    prose_intro = (
+        "Quarterly department expense reconciliation summary prepared by finance operations "
+        "covering operating expenses across regional offices during the reporting period.\n\n"
+    )
 
     base_html = (
-        "<table>\n"
-        "<thead><tr><th>Item</th><th>Status</th><th>Amount</th></tr></thead>\n"
-        "<tbody>\n"
-        "<tr><td>Office Supplies</td><td>Paid</td><td>$1,250.00</td></tr>\n"
-        "<tr><td>Cloud Compute</td><td>Paid</td><td>$3,400.50</td></tr>\n"
-        "</tbody>\n"
-        "</table>"
+        prose_intro
+        + "<table>\n"
+        + "<thead><tr><th>Item</th><th>Status</th><th>Amount</th></tr></thead>\n"
+        + "<tbody>\n"
+        + "<tr><td>Office Supplies</td><td>Paid</td><td>$1,250.00</td></tr>\n"
+        + "<tr><td>Cloud Compute</td><td>Paid</td><td>$3,400.50</td></tr>\n"
+        + "</tbody>\n"
+        + "</table>"
     )
     dup_html_crop = (
         "<table>\n"
@@ -192,12 +197,13 @@ def test_zoom_recover_blocks_duplicate_html_and_gfm_tables_and_records_metadata(
     assert meta["crops"][0]["recovered_numbers"] == ["780.25"]
     assert meta["crops"][0]["text"] == dup_html_crop
 
-    # GFM duplicate table is also blocked.
+    # GFM duplicate table is also blocked on mixed prose+table pages.
     base_gfm = (
-        "| Item | Status | Amount |\n"
-        "| --- | --- | ---: |\n"
-        "| Office Supplies | Paid | $1,250.00 |\n"
-        "| Cloud Compute | Paid | $3,400.50 |"
+        prose_intro
+        + "| Item | Status | Amount |\n"
+        + "| --- | --- | ---: |\n"
+        + "| Office Supplies | Paid | $1,250.00 |\n"
+        + "| Cloud Compute | Paid | $3,400.50 |"
     )
     dup_gfm_crop = (
         "| Item | Status | Amount |\n"
@@ -244,10 +250,15 @@ def test_zoom_recover_blocks_detached_numeric_dump_below_table(
 ) -> None:
     img = Image.new("RGB", (800, 1000), "white")
     vis = _sample_vision_table()
+    prose_intro = (
+        "Quarterly department expense reconciliation summary prepared by finance operations "
+        "covering operating expenses across regional offices during the reporting period.\n\n"
+    )
     base_html = (
-        "<table><tr><th>Item</th><th>Amount</th></tr>"
-        "<tr><td>Office Supplies</td><td>$1,250.00</td></tr>"
-        "<tr><td>Cloud Compute</td><td>$3,400.50</td></tr></table>"
+        prose_intro
+        + "<table><tr><th>Item</th><th>Amount</th></tr>"
+        + "<tr><td>Office Supplies</td><td>$1,250.00</td></tr>"
+        + "<tr><td>Cloud Compute</td><td>$3,400.50</td></tr></table>"
     )
     eng, _ = _make_stub_ovis([crop_dump])
     out_md, out_raw, z_res, meta = eng._run_zoom_recovery(
@@ -343,7 +354,14 @@ def test_zoom_recover_append_allows_legitimate_non_overlapping_missing_number() 
             OCRLine("Travel Expense Pending $780.25", 0.97, OCRBox(0.08, 0.34, 0.88, 0.38)),
         ),
     )
-    base_gfm = "| Line Item | Status | Amount |\n| --- | --- | ---: |\n| Office Supplies | Paid | $1,250.00 |"
+    prose_intro = (
+        "Quarterly department expense reconciliation summary prepared by finance operations "
+        "covering operating expenses across regional offices during the reporting period.\n\n"
+    )
+    base_gfm = (
+        prose_intro
+        + "| Line Item | Status | Amount |\n| --- | --- | ---: |\n| Office Supplies | Paid | $1,250.00 |"
+    )
     eng, _ = _make_stub_ovis(["Travel Expense Pending $780.25"])
     out_md, out_raw, z_res, meta = eng._run_zoom_recovery(
         img,

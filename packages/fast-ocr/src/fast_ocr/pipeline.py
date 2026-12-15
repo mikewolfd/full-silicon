@@ -9,14 +9,17 @@ from dataclasses import replace
 import inspect
 import io
 import math
+import multiprocessing
 from multiprocessing import shared_memory
+import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import sys
 import threading
 import time
-from typing import Any, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -52,6 +55,7 @@ from .markdown_struct import (
 from .packet_boundaries import detect_pdf_packet_boundaries
 from .preprocess import (
     DEFAULT_MAX_PDF_PIXELS,
+    PDFiumRenderOwner,
     RenderedPDFPage,
     _is_standalone_page_number_line,
     check_text_hygiene,
@@ -66,6 +70,8 @@ from .preprocess import (
     strip_multipage_headers_footers,
     strip_running_headers_footers,
 )
+
+_DEFAULT_RENDER_PDF_PAGES = render_pdf_pages
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
     PageSegment,
@@ -127,6 +133,7 @@ from fast_shared.vlm_escalation import (
     compute_ocr_word_disagreement as _compute_vision_ovis_word_disagreement,
     escalate_flagged_vlm_pages,
     execute_vlm_escalation_wave,
+    should_escalate_ocr_result,
 )
 
 
@@ -253,6 +260,13 @@ def _shutdown_vision_pool() -> None:
 atexit.register(_shutdown_vision_pool)
 
 
+def _spawn_process_pool(pool_cls: Any, max_workers: int) -> Any:
+    """Create a fork-safe `spawn` `ProcessPoolExecutor` for stdlib pools (`AGENTS.md` Invariant #3)."""
+    if pool_cls is _STDLIB_PROCESS_POOL_EXECUTOR:
+        return pool_cls(max_workers=max_workers, mp_context=multiprocessing.get_context("spawn"))
+    return pool_cls(max_workers=max_workers)
+
+
 def _get_or_create_vision_pool(max_workers: int) -> ProcessPoolExecutor:
     global _VISION_POOL, _VISION_POOL_WORKERS
     req = max(1, int(max_workers))
@@ -270,7 +284,7 @@ def _get_or_create_vision_pool(max_workers: int) -> ProcessPoolExecutor:
                 pool.shutdown(wait=False, cancel_futures=True)
             except Exception:
                 pass
-        pool = _DEFAULT_PROCESS_POOL_EXECUTOR(max_workers=req)
+        pool = _spawn_process_pool(_DEFAULT_PROCESS_POOL_EXECUTOR, req)
         _VISION_POOL = pool
         _VISION_POOL_WORKERS = req
         return pool
@@ -736,7 +750,7 @@ def run_vision_batch_parallel(
     ]
     try:
         if ProcessPoolExecutor is not _DEFAULT_PROCESS_POOL_EXECUTOR:
-            with ProcessPoolExecutor(max_workers=len(tasks)) as pool:
+            with _spawn_process_pool(ProcessPoolExecutor, len(tasks)) as pool:
                 chunk_results = list(pool.map(_recognize_vision_worker_chunk, tasks))
         else:
             pool = _get_or_create_vision_pool(len(tasks))
@@ -1212,6 +1226,7 @@ class AutoOCRPipeline:
         self.prompt_first: bool = bool(prompt_first)
         self.last_qwen4_escalation_summary: dict[str, Any] | None = None
         self.last_conformal_escalation_summary: dict[str, Any] | None = None
+        self.last_pdf_stream_stats: dict[str, Any] | None = None
 
         self._vision: Any | None = vision_ocr
         self._ovis: Any | None = ovis_engine
@@ -1493,9 +1508,12 @@ class AutoOCRPipeline:
         page_index: int,
         output_format: OutputFormat,
         apply_deskew: bool = True,
+        apply_faded_norm: bool = True,
     ) -> OCRResult:
         eff_src, deskew_info = self._maybe_deskew_source(source) if apply_deskew else (source, None)
-        eff_src, norm_info = self._maybe_normalize_faded_source(eff_src)
+        eff_src, norm_info = (
+            self._maybe_normalize_faded_source(eff_src) if apply_faded_norm else (eff_src, None)
+        )
         vision = self._get_vision_ocr()
         fn = getattr(vision, "recognize_image", None)
         if fn is None:
@@ -1580,46 +1598,82 @@ class AutoOCRPipeline:
         *,
         output_format: OutputFormat,
         apply_deskew: bool = True,
+        apply_faded_norm: bool = True,
     ) -> list[OCRResult]:
         eff_sources: Sequence[Any] = sources
         deskew_metas: list[dict[str, Any] | None] | None = None
-        if apply_deskew and self.deskew != "off":
-            eff_list: list[Any] = []
-            meta_list: list[dict[str, Any] | None] = []
-            for src in sources:
-                ds, dinfo = self._maybe_deskew_source(src)
-                eff_list.append(ds)
-                meta_list.append(dinfo)
-            eff_sources = eff_list
-            if any(m is not None for m in meta_list):
-                deskew_metas = meta_list
-        par = run_vision_batch_parallel(
-            self._get_vision_ocr(),
-            eff_sources,
-            page_indices,
-            output_format=output_format,
-            workers=4,
-        )
-        if par is not None:
-            if deskew_metas is None:
-                return par
-            out_par: list[OCRResult] = []
-            for r, dm in zip(par, deskew_metas):
-                if dm is not None:
+        norm_metas: list[dict[str, Any] | None] | None = None
+        owned_temps: list[Image.Image] = []
+        try:
+            if apply_deskew and self.deskew != "off":
+                eff_list: list[Any] = []
+                meta_list: list[dict[str, Any] | None] = []
+                for src in eff_sources:
+                    ds, dinfo = self._maybe_deskew_source(src)
+                    if ds is not src and isinstance(ds, Image.Image):
+                        owned_temps.append(ds)
+                    eff_list.append(ds)
+                    meta_list.append(dinfo)
+                eff_sources = eff_list
+                if any(m is not None for m in meta_list):
+                    deskew_metas = meta_list
+            if apply_faded_norm and self.normalize_faded_scans:
+                eff_list2: list[Any] = []
+                nmeta_list: list[dict[str, Any] | None] = []
+                for src in eff_sources:
+                    ns, ninfo = self._maybe_normalize_faded_source(src)
+                    if ns is not src and isinstance(ns, Image.Image):
+                        owned_temps.append(ns)
+                    eff_list2.append(ns)
+                    nmeta_list.append(ninfo)
+                eff_sources = eff_list2
+                if any(m is not None for m in nmeta_list):
+                    norm_metas = nmeta_list
+            par = run_vision_batch_parallel(
+                self._get_vision_ocr(),
+                eff_sources,
+                page_indices,
+                output_format=output_format,
+                workers=4,
+            )
+            if par is not None:
+                if deskew_metas is None and norm_metas is None:
+                    return par
+                out_par: list[OCRResult] = []
+                for pos, r in enumerate(par):
+                    dm = deskew_metas[pos] if deskew_metas is not None else None
+                    nm = norm_metas[pos] if norm_metas is not None else None
+                    if dm is not None or nm is not None:
+                        meta = dict(r.metadata)
+                        if dm is not None:
+                            meta["deskew"] = dm
+                        if nm is not None:
+                            meta["faded_scan_normalized"] = nm
+                        r = replace(r, metadata=meta)
+                    out_par.append(r)
+                return out_par
+            out_seq: list[OCRResult] = []
+            for pos, (src, idx) in enumerate(zip(eff_sources, page_indices)):
+                r = self._run_vision_image(
+                    src,
+                    page_index=int(idx),
+                    output_format=output_format,
+                    apply_deskew=False,
+                    apply_faded_norm=False,
+                )
+                dm = deskew_metas[pos] if deskew_metas is not None else None
+                nm = norm_metas[pos] if norm_metas is not None else None
+                if dm is not None or nm is not None:
                     meta = dict(r.metadata)
-                    meta["deskew"] = dm
+                    if dm is not None:
+                        meta["deskew"] = dm
+                    if nm is not None:
+                        meta["faded_scan_normalized"] = nm
                     r = replace(r, metadata=meta)
-                out_par.append(r)
-            return out_par
-        out_seq: list[OCRResult] = []
-        for pos, (src, idx) in enumerate(zip(eff_sources, page_indices)):
-            r = self._run_vision_image(src, page_index=int(idx), output_format=output_format, apply_deskew=False)
-            if deskew_metas is not None and deskew_metas[pos] is not None:
-                meta = dict(r.metadata)
-                meta["deskew"] = deskew_metas[pos]
-                r = replace(r, metadata=meta)
-            out_seq.append(r)
-        return out_seq
+                out_seq.append(r)
+            return out_seq
+        finally:
+            self._close_images_safe(owned_temps)
 
     def _run_ovis_batch(
         self,
@@ -2483,6 +2537,7 @@ class AutoOCRPipeline:
         max_pixels: int | None,
         native_pdf_texts: Mapping[int, str] | None = None,
         vision_texts: Mapping[int, str] | None = None,
+        pdf_owner: PDFiumRenderOwner | None = None,
     ) -> list[OCRResult]:
         """Opt-in (`confidence_escalate_dpi` set): re-render flagged low-confidence VLM pages at higher DPI.
 
@@ -2581,23 +2636,34 @@ class AutoOCRPipeline:
         if not flagged_pos:
             return list(results)
 
-        hi_imgs, hi_idxs, per_page_hi = self._render_pdf_subset(
-            pdf_path,
-            dpi=int(esc_dpi),
-            page_indices=flagged_idxs,
-            max_pixels=max_pixels,
-        )
-        nat_seq = [native_pdf_texts.get(idx) for idx in hi_idxs] if native_pdf_texts is not None else None
-        retried = self._run_ovis_batch(
-            hi_imgs,
-            page_indices=hi_idxs,
-            output_format=output_format,
-            table_mode=table_mode,
-            native_pdf_texts=nat_seq,
-            batch_size=max(1, int(batch_size)),
-            crop_margins_override=False,
-            adaptive_resolution_override=False,
-        )
+        if pdf_owner is not None:
+            hi_imgs, hi_idxs, total_hi_ms = pdf_owner.render_pages(
+                flagged_idxs,
+                dpi=int(esc_dpi),
+                max_pixels=max_pixels,
+            )
+            per_page_hi = total_hi_ms / max(1, len(hi_imgs))
+        else:
+            hi_imgs, hi_idxs, per_page_hi = self._render_pdf_subset(
+                pdf_path,
+                dpi=int(esc_dpi),
+                page_indices=flagged_idxs,
+                max_pixels=max_pixels,
+            )
+        try:
+            nat_seq = [native_pdf_texts.get(idx) for idx in hi_idxs] if native_pdf_texts is not None else None
+            retried = self._run_ovis_batch(
+                hi_imgs,
+                page_indices=hi_idxs,
+                output_format=output_format,
+                table_mode=table_mode,
+                native_pdf_texts=nat_seq,
+                batch_size=max(1, int(batch_size)),
+                crop_margins_override=False,
+                adaptive_resolution_override=False,
+            )
+        finally:
+            self._close_images_safe(hi_imgs)
         out = list(results)
         retry_by_idx = {int(r.page_index): r for r in retried}
         for pos, idx in zip(flagged_pos, flagged_idxs):
@@ -2664,6 +2730,7 @@ class AutoOCRPipeline:
         output_format: OutputFormat,
         max_pixels: int | None,
         apply_pre_filters: bool,
+        pdf_owner: PDFiumRenderOwner | None = None,
     ) -> tuple[list[Any], list[OCRResult], dict[int, int], dict[int, float]]:
         """Re-render only escalated tiny-print dense PDF pages at adaptive high DPI and refresh Vision."""
         out_imgs = list(imgs)
@@ -2688,30 +2755,1403 @@ class AutoOCRPipeline:
             )
             if up_dpi is None:
                 continue
-            hi_im_list, _hi_idxs, up_ren_ms = self._render_pdf_subset(
-                pdf_path,
-                dpi=int(up_dpi),
-                page_indices=[int(idx)],
-                max_pixels=max_pixels,
-            )
+            if pdf_owner is not None:
+                hi_im_list, _hi_idxs, up_ren_ms = pdf_owner.render_pages(
+                    [int(idx)],
+                    dpi=int(up_dpi),
+                    max_pixels=max_pixels,
+                )
+            else:
+                hi_im_list, _hi_idxs, up_ren_ms = self._render_pdf_subset(
+                    pdf_path,
+                    dpi=int(up_dpi),
+                    page_indices=[int(idx)],
+                    max_pixels=max_pixels,
+                )
             if not hi_im_list:
                 continue
             hi_im = hi_im_list[0]
             if apply_pre_filters:
                 hi_list, _ = self._prepare_auto_images([hi_im])
+                if hi_list[0] is not hi_im and isinstance(hi_im, Image.Image):
+                    hi_im.close()
                 hi_im = hi_list[0]
             refreshed = self._run_vision_batch(
                 [hi_im],
                 [int(idx)],
                 output_format=output_format,
                 apply_deskew=False if apply_pre_filters else True,
+                apply_faded_norm=False if apply_pre_filters else True,
             )
+            old_im = out_imgs[pos]
+            if pdf_owner is not None and old_im is not hi_im and isinstance(old_im, Image.Image):
+                old_im.close()
             out_imgs[pos] = hi_im
             if refreshed:
                 out_vis[pos] = v_res.replaced_by(refreshed[0], "adaptive_upscale")
             upscale_dpis[int(idx)] = int(up_dpi)
             extra_ms_by_idx[int(idx)] = float(up_ren_ms)
         return out_imgs, out_vis, upscale_dpis, extra_ms_by_idx
+
+    def _should_stream_raster_pdf(
+        self,
+        pdf_path: str | Path,
+        *,
+        stream_pdf: bool,
+        page_indices: Sequence[int] | None,
+        eff_triage: int | None,
+        batch_size: int,
+    ) -> bool:
+        """Gate bounded 3-stage PDF streaming (`fs-hrag`), preserving test monkeypatches and single-wave bypass."""
+        if not stream_pdf:
+            return False
+        # Gate low-DPI triage off streaming: serial low-DPI triage is already ~9x smaller in RAM and
+        # avoids cross-wave adaptive-resolution batch regrouping / E2E overhead.
+        if eff_triage is not None:
+            return False
+        env_flag = os.environ.get("FAST_OCR_STREAM_PDF", "").strip().lower()
+        if env_flag in ("0", "false", "no", "off"):
+            return False
+        if "_render_pdf_subset" in self.__dict__:
+            return False
+        if type(self)._render_pdf_subset is not AutoOCRPipeline._render_pdf_subset:
+            return False
+        if render_pdf_pages is not _DEFAULT_RENDER_PDF_PAGES:
+            return False
+        if not Path(pdf_path).expanduser().is_file():
+            return False
+        if page_indices is not None:
+            n_req = len(page_indices)
+            if n_req <= 1:
+                return False
+            if n_req <= max(1, min(int(batch_size), 4)):
+                return False
+        return True
+
+    @staticmethod
+    def _attach_page_text_hygiene(res: OCRResult) -> OCRResult:
+        if "text_hygiene" in res.metadata:
+            return res
+        meta = dict(res.metadata)
+        meta["text_hygiene"] = check_text_hygiene(res.text, min_alpha_chars=1).to_dict()
+        return replace(res, metadata=meta)
+
+    def _has_deferred_pdf_escalation(self, base_dpi: int) -> bool:
+        esc_dpi = getattr(self, "confidence_escalate_dpi", None)
+        has_conf_esc = esc_dpi is not None and int(esc_dpi) > int(base_dpi)
+        return bool(has_conf_esc or self.escalate_qwen4 or self.conformal_escalation_rule is not None)
+
+    @staticmethod
+    def _close_images_safe(imgs: Sequence[Any]) -> None:
+        for im in imgs:
+            if isinstance(im, Image.Image):
+                try:
+                    im.close()
+                except Exception:
+                    pass
+
+    def _finalize_stream_qwen4(
+        self,
+        owner: PDFiumRenderOwner,
+        results: list[OCRResult],
+        *,
+        dpi: int,
+        max_pixels: int | None,
+        upscale_dpis: Mapping[int, int],
+        apply_pre_filters: bool,
+        vision_texts: Sequence[str | None] | None,
+        batch_size: int = 8,
+    ) -> list[OCRResult]:
+        """Run optional conformal annotation or bounded `O(B)` on-demand Qwen4 re-render without holding full-doc images."""
+        if not results or self.backend == "apple-vision":
+            return results
+        if not self.escalate_qwen4:
+            if self.conformal_escalation_rule is None:
+                return results
+            return self._maybe_escalate_qwen4_pages(results, [], vision_texts=vision_texts)
+
+        flagged_positions: list[int] = []
+        if self.conformal_escalation_rule is not None:
+            for pos, res in enumerate(results):
+                if self.conformal_escalation_rule.evaluate_result(res).should_escalate:
+                    flagged_positions.append(pos)
+        else:
+            for pos, res in enumerate(results):
+                v_txt = vision_texts[pos] if (vision_texts is not None and pos < len(vision_texts)) else None
+                do_esc, _reason = should_escalate_ocr_result(
+                    res,
+                    low_conf_threshold=self.qwen4_low_conf_threshold,
+                    mean_margin_threshold=self.qwen4_mean_margin_threshold,
+                    min_window_margin_threshold=self.qwen4_min_window_margin_threshold,
+                    vision_text=v_txt,
+                    word_disagree_threshold=self.qwen4_word_disagree_threshold,
+                )
+                if do_esc:
+                    flagged_positions.append(pos)
+
+        if not flagged_positions:
+            return self._maybe_escalate_qwen4_pages(
+                results,
+                [None] * len(results),  # type: ignore[arg-type]
+                vision_texts=vision_texts,
+            )
+
+        wave_cap = max(1, int(batch_size))
+        if len(flagged_positions) <= wave_cap:
+            re_sources: list[Any] = [None] * len(results)
+            opened: list[Image.Image] = []
+            try:
+                for pos in flagged_positions:
+                    pg_idx = int(results[pos].page_index)
+                    pg_dpi = int(upscale_dpis.get(pg_idx, dpi))
+                    imgs_i, _idxs_i, _ms_i = owner.render_pages([pg_idx], dpi=pg_dpi, max_pixels=max_pixels)
+                    if imgs_i:
+                        im = imgs_i[0]
+                        if apply_pre_filters:
+                            prep_i, _ = self._prepare_auto_images([im])
+                            if prep_i[0] is not im and isinstance(im, Image.Image):
+                                im.close()
+                            im = prep_i[0]
+                        if isinstance(im, Image.Image):
+                            opened.append(im)
+                        re_sources[pos] = im
+                return self._maybe_escalate_qwen4_pages(results, re_sources, vision_texts=vision_texts)
+            finally:
+                self._close_images_safe(opened)
+
+        # Bounded O(B) chunked re-render when > batch_size pages are flagged.
+        out = list(results)
+        # First annotate unflagged pages if conformal rule is active.
+        unflagged = [p for p in range(len(out)) if p not in set(flagged_positions)]
+        if unflagged and self.conformal_escalation_rule is not None:
+            un_res = [out[p] for p in unflagged]
+            un_vis = [vision_texts[p] for p in unflagged] if vision_texts is not None else None
+            ann_un = self._maybe_escalate_qwen4_pages(un_res, [None] * len(un_res), vision_texts=un_vis)  # type: ignore[arg-type]
+            for p, r in zip(unflagged, ann_un):
+                out[p] = r
+        for start in range(0, len(flagged_positions), wave_cap):
+            chunk_pos = flagged_positions[start : start + wave_cap]
+            chunk_res = [out[p] for p in chunk_pos]
+            chunk_vis = [vision_texts[p] for p in chunk_pos] if vision_texts is not None else None
+            chunk_srcs: list[Any] = []
+            opened = []
+            try:
+                for p in chunk_pos:
+                    pg_idx = int(out[p].page_index)
+                    pg_dpi = int(upscale_dpis.get(pg_idx, dpi))
+                    imgs_i, _idxs_i, _ms_i = owner.render_pages([pg_idx], dpi=pg_dpi, max_pixels=max_pixels)
+                    im: Any = imgs_i[0] if imgs_i else None
+                    if im is not None and apply_pre_filters:
+                        prep_i, _ = self._prepare_auto_images([im])
+                        if prep_i[0] is not im and isinstance(im, Image.Image):
+                            im.close()
+                        im = prep_i[0]
+                    if isinstance(im, Image.Image):
+                        opened.append(im)
+                    chunk_srcs.append(im)
+                upd = self._maybe_escalate_qwen4_pages(chunk_res, chunk_srcs, vision_texts=chunk_vis)
+                for p, r in zip(chunk_pos, upd):
+                    out[p] = r
+            finally:
+                self._close_images_safe(opened)
+        return out
+
+    def _run_raster_pdf_streaming(
+        self,
+        pdf_path: str | Path,
+        *,
+        dpi: int,
+        page_indices: Sequence[int] | None,
+        output_format: OutputFormat,
+        table_mode: MarkdownTableMode,
+        batch_size: int,
+        max_pixels: int | None,
+        native_pdf_texts: Mapping[int, str] | None,
+        on_page_done: Callable[[OCRResult], None] | None,
+    ) -> list[OCRResult]:
+        """Bounded 3-stage token-capped streaming PDF pipeline (`eff_triage is None`, `fs-hrag`).
+
+        Stage-0 (single-owner PDFium + concurrent vImage prep) ->
+        Stage-1 (ANE Vision ProcessPool micro-waves, immediately freeing non-escalated images) ->
+        Stage-2 (GPU VLM in exact sequential `batch_size` waves preserving `SessionSuffixTree` parity).
+        """
+        t_start = time.perf_counter()
+        bs = max(1, int(batch_size))
+
+        with PDFiumRenderOwner(pdf_path) as owner:
+            n_doc = owner.page_count()
+            indices = list(range(n_doc)) if page_indices is None else [int(i) for i in page_indices]
+            n_total = len(indices)
+            if n_total == 0:
+                self.last_pdf_stream_stats = {
+                    "streamed": False,
+                    "reason": "empty",
+                    "triage_dpi": None,
+                    "n_pages": 0,
+                    "batch_size": bs,
+                    "token_cap": 0,
+                    "peak_live_images": 0,
+                    "owner_thread_id": owner.owner_thread_id,
+                    "first_page_ready_ms": 0.0,
+                    "escalated_pages": 0,
+                }
+                return []
+
+            # Single small-wave bypass: zero thread/queue overhead on single-page or <= min(bs, 4) PDFs.
+            if n_total <= max(1, min(bs, 4)):
+                imgs, img_idxs, total_ren_ms = owner.render_pages(indices, dpi=int(dpi), max_pixels=max_pixels)
+                per_page_ren = total_ren_ms / max(1, len(imgs))
+                peak_live = len(imgs)
+                upscale_dpis: dict[int, int] = {}
+                extra_ms: dict[int, float] = {}
+                vis_texts: list[str | None] | None = None
+                try:
+                    if self.backend == "apple-vision":
+                        ocr_outs = self._run_vision_batch(imgs, img_idxs, output_format=output_format)
+                    elif self.backend == "ovis":
+                        nat_seq = [native_pdf_texts.get(int(idx)) for idx in img_idxs] if native_pdf_texts else None
+                        ocr_outs = self._run_ovis_batch(
+                            imgs,
+                            page_indices=img_idxs,
+                            output_format=output_format,
+                            table_mode=table_mode,
+                            native_pdf_texts=nat_seq,
+                            batch_size=bs,
+                        )
+                    else:
+                        eff_imgs, deskew_active = self._prepare_auto_images(imgs)
+                        for raw_im, eff_im in zip(imgs, eff_imgs):
+                            if eff_im is not raw_im and isinstance(raw_im, Image.Image):
+                                raw_im.close()
+                        imgs = eff_imgs
+                        vis_results = self._run_vision_batch(
+                            imgs, img_idxs, output_format=output_format, apply_deskew=False, apply_faded_norm=False,
+                        )
+                        if self.adaptive_resolution:
+                            imgs, vis_results, upscale_dpis, extra_ms = self._apply_adaptive_pdf_upscale(
+                                pdf_path, imgs, img_idxs, vis_results,
+                                base_dpi=int(dpi), output_format=output_format,
+                                max_pixels=max_pixels, apply_pre_filters=True, pdf_owner=owner,
+                            )
+                        vis_texts = [getattr(v, "text", None) for v in vis_results]
+                        ocr_outs = self._resolve_auto_batch(
+                            imgs, img_idxs, vis_results,
+                            output_format=output_format, table_mode=table_mode,
+                            batch_size=bs, native_pdf_texts=native_pdf_texts,
+                            deskew_already_applied=deskew_active,
+                        )
+                        ocr_outs = self._attach_upscale_metadata(ocr_outs, base_dpi=int(dpi), upscale_dpis=upscale_dpis)
+                finally:
+                    self._close_images_safe(imgs)
+
+                ocr_outs = self._maybe_escalate_low_confidence_pdf_pages(
+                    pdf_path, ocr_outs, base_dpi=int(dpi), output_format=output_format,
+                    table_mode=table_mode, batch_size=bs, max_pixels=max_pixels,
+                    native_pdf_texts=native_pdf_texts, pdf_owner=owner,
+                )
+                ocr_outs = self._finalize_stream_qwen4(
+                    owner, ocr_outs, dpi=int(dpi), max_pixels=max_pixels,
+                    upscale_dpis=upscale_dpis, apply_pre_filters=(self.backend == "auto"),
+                    vision_texts=vis_texts, batch_size=bs,
+                )
+                folded = [
+                    self._fold_pdf_overhead(r, preprocess_extra_ms=per_page_ren + extra_ms.get(int(r.page_index), 0.0))
+                    for r in ocr_outs
+                ]
+                first_ms = (time.perf_counter() - t_start) * 1000.0
+                if on_page_done is not None:
+                    for r in folded:
+                        on_page_done(self._attach_page_text_hygiene(r))
+                self.last_pdf_stream_stats = {
+                    "streamed": False,
+                    "reason": "single_wave_bypass",
+                    "triage_dpi": None,
+                    "n_pages": n_total,
+                    "batch_size": bs,
+                    "token_cap": peak_live,
+                    "peak_live_images": peak_live,
+                    "owner_thread_id": owner.owner_thread_id,
+                    "first_page_ready_ms": round(first_ms, 3),
+                    "escalated_pages": sum(1 for r in folded if str(r.backend_used).startswith("ovis:")),
+                }
+                return folded
+
+            # Determine whether Stage-1 can use barrier-free continuous `FIRST_COMPLETED` SharedMemory ANE streaming.
+            use_vision_stage = self.backend in ("auto", "apple-vision")
+            deskew_active = self.deskew != "off"
+            use_continuous_shm = False
+            n_vis_workers = 1
+            if use_vision_stage and n_total >= 4:
+                vis_inst = self._get_vision_ocr()
+                inj_eng = getattr(vis_inst, "_engine", None)
+                if (
+                    isinstance(vis_inst, AppleVisionOCR)
+                    and (inj_eng is None or isinstance(inj_eng, _NativeVisionRunner))
+                    and ProcessPoolExecutor is _STDLIB_PROCESS_POOL_EXECUTOR
+                    and _DEFAULT_PROCESS_POOL_EXECUTOR is _STDLIB_PROCESS_POOL_EXECUTOR
+                ):
+                    n_vis_workers = max(1, min(_default_vision_workers(), n_total))
+                    use_continuous_shm = n_vis_workers >= 2
+
+            # Partition indices into Vision-friendly micro-waves (`<= 4` pages) for fallback / `ovis` mode.
+            micro_waves: list[list[int]] = []
+            if bs >= 4:
+                for start in range(0, n_total, bs):
+                    wave_idxs = indices[start : start + bs]
+                    for mw_start in range(0, len(wave_idxs), 4):
+                        micro_waves.append(wave_idxs[mw_start : mw_start + 4])
+            else:
+                mw_size = 4 if (4 % bs == 0) else bs
+                for mw_start in range(0, n_total, mw_size):
+                    micro_waves.append(indices[mw_start : mw_start + mw_size])
+
+            # Deadlock-free bounded image token cap:
+            # - `apple-vision` closes every image inside Stage-1 -> Stage-2 holds 0 images (`token_cap = 6` or `8`).
+            # - `auto` / `ovis` keeps `token_cap = max(bs, 4) + 4` so Stage-0 can assemble one full `bs`-wave
+            #   AND keep all 4 ANE workers saturated concurrently with zero deadlock even at 100% escalation.
+            if self.backend == "apple-vision":
+                token_cap = (n_vis_workers + 2) if use_continuous_shm else 8
+            elif use_continuous_shm:
+                token_cap = max(bs, n_vis_workers) + max(2, n_vis_workers)
+            else:
+                token_cap = max(bs, 4) + 4
+            sem = threading.Semaphore(token_cap)
+            live_lock = threading.Lock()
+            live_count = 0
+            peak_live = 0
+            abort = threading.Event()
+            err_lock = threading.Lock()
+            err_box: list[BaseException] = []
+
+            def _record_error(exc: BaseException) -> None:
+                with err_lock:
+                    if not err_box:
+                        err_box.append(exc)
+                abort.set()
+
+            def _acquire_tokens(count: int) -> bool:
+                nonlocal live_count, peak_live
+                got = 0
+                while got < count:
+                    if abort.is_set():
+                        for _ in range(got):
+                            sem.release()
+                        return False
+                    if sem.acquire(timeout=0.05):
+                        got += 1
+                with live_lock:
+                    live_count += count
+                    if live_count > peak_live:
+                        peak_live = live_count
+                return True
+
+            def _release_tokens(count: int) -> None:
+                nonlocal live_count
+                if count <= 0:
+                    return
+                with live_lock:
+                    live_count = max(0, live_count - count)
+                for _ in range(count):
+                    sem.release()
+
+            def _put_bounded(q: queue.Queue[Any], item: Any) -> bool:
+                while not abort.is_set():
+                    try:
+                        q.put(item, timeout=0.05)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            def _get_bounded(q: queue.Queue[Any]) -> tuple[bool, Any]:
+                while not abort.is_set():
+                    try:
+                        return True, q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                return False, None
+
+            q_s0_s1: queue.Queue[Any] = queue.Queue(maxsize=(n_vis_workers if use_continuous_shm else 1))
+            q_s1_s2: queue.Queue[Any] = queue.Queue(maxsize=max(bs + 4, 16))
+
+            def _stage0_worker() -> None:
+                try:
+                    if use_continuous_shm:
+                        for seq_pos, pg_idx in enumerate(indices):
+                            if abort.is_set():
+                                return
+                            if not _acquire_tokens(1):
+                                return
+                            raw_imgs: list[Image.Image] = []
+                            prep_im: Any = None
+                            deskew_meta: dict[str, Any] | None = None
+                            norm_meta: dict[str, Any] | None = None
+                            try:
+                                raw_imgs, got_idxs, ren_ms = owner.render_pages(
+                                    [pg_idx], dpi=int(dpi), max_pixels=max_pixels,
+                                )
+                                raw_im = raw_imgs[0]
+                                if self.backend == "auto":
+                                    prep_list, _ = self._prepare_auto_images([raw_im])
+                                    prep_im = prep_list[0]
+                                    if prep_im is not raw_im and isinstance(raw_im, Image.Image):
+                                        raw_im.close()
+                                else:
+                                    cur_im: Any = raw_im
+                                    if deskew_active:
+                                        ds_im, deskew_meta = self._maybe_deskew_source(cur_im)
+                                        if ds_im is not cur_im and isinstance(cur_im, Image.Image):
+                                            cur_im.close()
+                                        cur_im = ds_im
+                                    if self.normalize_faded_scans:
+                                        ns_im, norm_meta = self._maybe_normalize_faded_source(cur_im)
+                                        if ns_im is not cur_im and isinstance(cur_im, Image.Image):
+                                            cur_im.close()
+                                        cur_im = ns_im
+                                    prep_im = cur_im
+                            except BaseException as exc:
+                                self._close_images_safe([prep_im] if prep_im is not None else raw_imgs)
+                                _release_tokens(1)
+                                _record_error(exc)
+                                return
+
+                            if not _put_bounded(q_s0_s1, (seq_pos, got_idxs[0], prep_im, ren_ms, deskew_meta, norm_meta)):
+                                self._close_images_safe([prep_im])
+                                _release_tokens(1)
+                                return
+                        _put_bounded(q_s0_s1, None)
+                        return
+
+                    for mw_idxs in micro_waves:
+                        if abort.is_set():
+                            return
+                        if not _acquire_tokens(len(mw_idxs)):
+                            return
+                        raw_imgs = []
+                        prep_imgs: list[Any] = []
+                        try:
+                            raw_imgs, got_idxs, ren_ms = owner.render_pages(
+                                mw_idxs, dpi=int(dpi), max_pixels=max_pixels,
+                            )
+                            per_pg_ms = ren_ms / max(1, len(got_idxs))
+                            if self.backend == "auto":
+                                prep_imgs, _ = self._prepare_auto_images(raw_imgs)
+                                for r_im, p_im in zip(raw_imgs, prep_imgs):
+                                    if p_im is not r_im and isinstance(r_im, Image.Image):
+                                        r_im.close()
+                            else:
+                                prep_imgs = list(raw_imgs)
+                        except BaseException as exc:
+                            self._close_images_safe(prep_imgs or raw_imgs)
+                            _release_tokens(len(mw_idxs))
+                            _record_error(exc)
+                            return
+
+                        target_q = q_s0_s1 if use_vision_stage else q_s1_s2
+                        if not _put_bounded(target_q, (got_idxs, prep_imgs, per_pg_ms)):
+                            self._close_images_safe(prep_imgs)
+                            _release_tokens(len(got_idxs))
+                            return
+                    _put_bounded(q_s0_s1 if use_vision_stage else q_s1_s2, None)
+                except BaseException as exc:
+                    _record_error(exc)
+
+            def _stage1_vision_worker() -> None:
+                global _VISION_POOL, _VISION_POOL_WORKERS, _VISION_SHM_SLOTS_IN_USE
+                try:
+                    if use_continuous_shm:
+                        vision = self._get_vision_ocr()
+                        pool = _get_or_create_vision_pool(n_vis_workers)
+                        use_global_slots = False
+                        with _VISION_POOL_LOCK:
+                            if not _VISION_SHM_SLOTS_IN_USE:
+                                _VISION_SHM_SLOTS_IN_USE = True
+                                use_global_slots = True
+                                while len(_VISION_SHM_SLOTS) < n_vis_workers:
+                                    _VISION_SHM_SLOTS.append(None)
+                                slots = _VISION_SHM_SLOTS
+                                stale_names = _VISION_SHM_STALE_NAMES
+                            else:
+                                slots = [None] * n_vis_workers
+                                stale_names = {}
+
+                        cfg = (
+                            str(vision.level),
+                            int(vision.bands),
+                            bool(vision.language_correction),
+                            tuple(vision.languages),
+                            bool(vision.auto_orient),
+                            int(vision.min_long_edge),
+                            output_format,
+                        )
+                        free_slots = list(range(n_vis_workers))
+                        # fut -> (seq_pos, page_idx, prep_im, ren_ms, deskew_meta, norm_meta, bound_slot)
+                        in_flight: dict[
+                            Future[OCRResult],
+                            tuple[int, int, Any, float, dict[str, Any] | None, dict[str, Any] | None, int | None],
+                        ] = {}
+                        ready: dict[int, tuple[int, Any, OCRResult, float, dict[int, int], dict[int, float]]] = {}
+                        next_seq = 0
+                        eof = False
+                        had_exc = False
+
+                        def _drain_ready_prefix() -> bool:
+                            nonlocal next_seq
+                            while next_seq in ready:
+                                pg_i, kept_im, v_r, r_ms, up_d, up_m = ready.pop(next_seq)
+                                next_seq += 1
+                                pkt = ([pg_i], [kept_im], [v_r], r_ms, up_d, up_m)
+                                if not _put_bounded(q_s1_s2, pkt):
+                                    if kept_im is not None:
+                                        self._close_images_safe([kept_im])
+                                        _release_tokens(1)
+                                    return False
+                            return True
+
+                        try:
+                            while (not eof or in_flight) and not abort.is_set():
+                                # Continuously keep all ANE worker slots saturated (zero micro-wave barriers!)
+                                while not eof and len(in_flight) < n_vis_workers and not abort.is_set():
+                                    try:
+                                        item = q_s0_s1.get_nowait() if in_flight else q_s0_s1.get(timeout=0.05)
+                                    except queue.Empty:
+                                        break
+                                    if item is None:
+                                        eof = True
+                                        break
+                                    seq_pos, pg_idx, prep_im, ren_ms, d_meta, n_meta = item
+                                    slot_idx = free_slots.pop(0)
+                                    try:
+                                        item_desc, used_slot = _write_source_to_shm_slot(
+                                            prep_im, slots, slot_idx, stale_names, n_vis_workers,
+                                        )
+                                    except BaseException:
+                                        free_slots.append(slot_idx)
+                                        self._close_images_safe([prep_im])
+                                        _release_tokens(1)
+                                        raise
+                                    if not used_slot:
+                                        free_slots.append(slot_idx)
+                                        bound_slot: int | None = None
+                                    else:
+                                        bound_slot = slot_idx
+                                    stale_tuple: tuple[str, ...] = ()
+                                    if stale_names:
+                                        stale_tuple = tuple(stale_names.keys())
+                                        for sname in stale_tuple:
+                                            rem = stale_names[sname] - 1
+                                            if rem <= 0:
+                                                stale_names.pop(sname, None)
+                                            else:
+                                                stale_names[sname] = rem
+                                    task = (*cfg, int(pg_idx), item_desc, stale_tuple)
+                                    try:
+                                        fut = pool.submit(_recognize_vision_shm_item, task)
+                                    except BaseException:
+                                        if bound_slot is not None:
+                                            free_slots.append(bound_slot)
+                                        self._close_images_safe([prep_im])
+                                        _release_tokens(1)
+                                        raise
+                                    in_flight[fut] = (seq_pos, pg_idx, prep_im, ren_ms, d_meta, n_meta, bound_slot)
+
+                                if not in_flight:
+                                    continue
+                                done, _ = wait(in_flight.keys(), timeout=0.05, return_when=FIRST_COMPLETED)
+                                for fut in done:
+                                    seq_pos, pg_idx, prep_im, ren_ms, d_meta, n_meta, bound_slot = in_flight.pop(fut)
+                                    if bound_slot is not None:
+                                        free_slots.append(bound_slot)
+                                    try:
+                                        v_res = fut.result()
+                                        if d_meta is not None or n_meta is not None:
+                                            meta = dict(v_res.metadata)
+                                            if d_meta is not None:
+                                                meta["deskew"] = d_meta
+                                            if n_meta is not None:
+                                                meta["faded_scan_normalized"] = n_meta
+                                            v_res = replace(v_res, metadata=meta)
+
+                                        up_dpis: dict[int, int] = {}
+                                        up_extra_ms: dict[int, float] = {}
+                                        if self.backend == "auto" and self.adaptive_resolution:
+                                            u_imgs, u_vis, up_dpis, up_extra_ms = self._apply_adaptive_pdf_upscale(
+                                                pdf_path,
+                                                [prep_im],
+                                                [pg_idx],
+                                                [v_res],
+                                                base_dpi=int(dpi),
+                                                output_format=output_format,
+                                                max_pixels=max_pixels,
+                                                apply_pre_filters=True,
+                                                pdf_owner=owner,
+                                            )
+                                            prep_im = u_imgs[0]
+                                            v_res = u_vis[0]
+                                    except BaseException:
+                                        self._close_images_safe([prep_im])
+                                        _release_tokens(1)
+                                        raise
+
+                                    needs_vlm = (
+                                        self.backend == "auto"
+                                        and v_res.analysis is not None
+                                        and v_res.analysis.needs_vlm
+                                    )
+                                    if needs_vlm:
+                                        kept_im = prep_im
+                                    else:
+                                        self._close_images_safe([prep_im])
+                                        kept_im = None
+                                        _release_tokens(1)
+
+                                    ready[seq_pos] = (pg_idx, kept_im, v_res, ren_ms, up_dpis, up_extra_ms)
+                                    if not _drain_ready_prefix():
+                                        return
+
+                            if not abort.is_set():
+                                _drain_ready_prefix()
+                                _put_bounded(q_s1_s2, None)
+                        except BaseException as exc:
+                            had_exc = True
+                            _record_error(exc)
+                        finally:
+                            # Unified teardown covering BOTH `abort.is_set()` AND exceptions:
+                            # Wait for every in-flight worker future BEFORE freeing or releasing
+                            # any SharedMemory slot so no Vision worker ever reads freed SHM!
+                            stuck_not_done: set[Future[OCRResult]] = set()
+                            if in_flight:
+                                for fut in in_flight:
+                                    fut.cancel()
+                                _done_td, stuck_not_done = wait(in_flight.keys(), timeout=5.0)
+                                for _sp, _pi, p_im, _rm, _dm, _nm, _bs in in_flight.values():
+                                    self._close_images_safe([p_im])
+                                    _release_tokens(1)
+                                in_flight.clear()
+                            if ready:
+                                for _pi, k_im, _vr, _rm, _ud, _um in ready.values():
+                                    if k_im is not None:
+                                        self._close_images_safe([k_im])
+                                        _release_tokens(1)
+                                ready.clear()
+
+                            if stuck_not_done:
+                                # At least one child worker still holds a reference to an active SHM
+                                # slot after 5s. Detach the broken pool & slots cleanly rather than
+                                # handing live SHM slots to the next caller or unlinking under a worker.
+                                if use_global_slots:
+                                    with _VISION_POOL_LOCK:
+                                        if _VISION_POOL is pool:
+                                            _VISION_POOL = None
+                                            _VISION_POOL_WORKERS = 0
+                                        _VISION_SHM_SLOTS.clear()
+                                        _VISION_SHM_STALE_NAMES.clear()
+                                        _VISION_SHM_SLOTS_IN_USE = False
+                                try:
+                                    pool.shutdown(wait=False, cancel_futures=True)
+                                except Exception:
+                                    pass
+                            else:
+                                if had_exc:
+                                    _destroy_shm_slots(slots)
+                                    if use_global_slots:
+                                        with _VISION_POOL_LOCK:
+                                            _VISION_SHM_SLOTS.clear()
+                                            _VISION_SHM_STALE_NAMES.clear()
+                                if use_global_slots:
+                                    with _VISION_POOL_LOCK:
+                                        _VISION_SHM_SLOTS_IN_USE = False
+                                else:
+                                    _destroy_shm_slots(slots)
+                        return
+
+                    while True:
+                        ok, item = _get_bounded(q_s0_s1)
+                        if not ok:
+                            return
+                        if item is None:
+                            _put_bounded(q_s1_s2, None)
+                            return
+                        mw_idxs, prep_imgs, per_pg_ms = item
+                        try:
+                            vis_results = self._run_vision_batch(
+                                prep_imgs,
+                                mw_idxs,
+                                output_format=output_format,
+                                apply_deskew=(self.backend != "auto"),
+                                apply_faded_norm=(self.backend != "auto"),
+                            )
+                            up_dpis = {}
+                            up_extra_ms = {}
+                            if self.backend == "auto" and self.adaptive_resolution:
+                                prep_imgs, vis_results, up_dpis, up_extra_ms = self._apply_adaptive_pdf_upscale(
+                                    pdf_path,
+                                    prep_imgs,
+                                    mw_idxs,
+                                    vis_results,
+                                    base_dpi=int(dpi),
+                                    output_format=output_format,
+                                    max_pixels=max_pixels,
+                                    apply_pre_filters=True,
+                                    pdf_owner=owner,
+                                )
+                            # Immediately close & release tokens for every non-escalated image!
+                            kept_imgs: list[Any] = []
+                            freed = 0
+                            for im, v_res in zip(prep_imgs, vis_results):
+                                needs_vlm = (
+                                    self.backend == "auto"
+                                    and v_res.analysis is not None
+                                    and v_res.analysis.needs_vlm
+                                )
+                                if needs_vlm:
+                                    kept_imgs.append(im)
+                                else:
+                                    if isinstance(im, Image.Image):
+                                        im.close()
+                                    kept_imgs.append(None)
+                                    freed += 1
+                            if freed > 0:
+                                _release_tokens(freed)
+                        except BaseException as exc:
+                            self._close_images_safe(prep_imgs)
+                            _release_tokens(len(mw_idxs))
+                            _record_error(exc)
+                            return
+
+                        if not _put_bounded(q_s1_s2, (mw_idxs, kept_imgs, vis_results, per_pg_ms, up_dpis, up_extra_ms)):
+                            n_held = sum(1 for im in kept_imgs if im is not None)
+                            self._close_images_safe(kept_imgs)
+                            _release_tokens(n_held)
+                            return
+                except BaseException as exc:
+                    _record_error(exc)
+
+            t0 = threading.Thread(target=_stage0_worker, name="ocr-pdf-stage0", daemon=True)
+            t1 = (
+                threading.Thread(target=_stage1_vision_worker, name="ocr-pdf-stage1", daemon=True)
+                if use_vision_stage
+                else None
+            )
+            t0.start()
+            if t1 is not None:
+                t1.start()
+
+            all_results: list[OCRResult] = []
+            all_vis_texts: list[str | None] = []
+            all_upscale_dpis: dict[int, int] = {}
+            first_page_ready_ms: float | None = None
+            escalated_count = 0
+
+            # Pending sequential buffers for Stage-2 exact `bs`-wave assembly.
+            pend_idxs: list[int] = []
+            pend_imgs: list[Any] = []
+            pend_vis: list[OCRResult] = []
+            pend_ren_ms: list[float] = []
+            pend_up_dpis: dict[int, int] = {}
+            pend_up_ms: dict[int, float] = {}
+
+            defer_on_page_done = self._has_deferred_pdf_escalation(int(dpi))
+
+            def _flush_stage2_wave(count: int) -> None:
+                nonlocal first_page_ready_ms, escalated_count
+                w_idxs = pend_idxs[:count]
+                w_imgs = pend_imgs[:count]
+                w_ren = pend_ren_ms[:count]
+                del pend_idxs[:count], pend_imgs[:count], pend_ren_ms[:count]
+
+                w_vis: list[OCRResult] = []
+                if use_vision_stage:
+                    w_vis = pend_vis[:count]
+                    del pend_vis[:count]
+
+                n_held = sum(1 for im in w_imgs if im is not None)
+                pre_emitted = 0
+                if self.backend == "auto":
+                    # Leading non-escalated pages are already final after Stage-1; emit them in strict
+                    # sequential order before Stage-2 GPU VLM runs on later escalated pages in this wave.
+                    for pos_p, v_p in enumerate(w_vis):
+                        if v_p.analysis is not None and v_p.analysis.needs_vlm:
+                            break
+                        pg_p = int(v_p.page_index)
+                        up_d = pend_up_dpis.pop(pg_p, None)
+                        if up_d is not None:
+                            all_upscale_dpis[pg_p] = up_d
+                            v_p = self._attach_upscale_metadata([v_p], base_dpi=int(dpi), upscale_dpis={pg_p: up_d})[0]
+                        extra_up = pend_up_ms.pop(pg_p, 0.0)
+                        folded_p = self._fold_pdf_overhead(v_p, preprocess_extra_ms=w_ren[pos_p] + extra_up)
+                        all_results.append(folded_p)
+                        if first_page_ready_ms is None:
+                            first_page_ready_ms = (time.perf_counter() - t_start) * 1000.0
+                        if on_page_done is not None and not defer_on_page_done:
+                            on_page_done(self._attach_page_text_hygiene(folded_p))
+                        pre_emitted = pos_p + 1
+                try:
+                    if self.backend == "apple-vision":
+                        wave_outs = w_vis
+                    elif self.backend == "ovis":
+                        nat_seq = [native_pdf_texts.get(int(idx)) for idx in w_idxs] if native_pdf_texts else None
+                        wave_outs = self._run_ovis_batch(
+                            w_imgs,
+                            page_indices=w_idxs,
+                            output_format=output_format,
+                            table_mode=table_mode,
+                            native_pdf_texts=nat_seq,
+                            batch_size=bs,
+                        )
+                    else:
+                        all_vis_texts.extend(getattr(v, "text", None) for v in w_vis)
+                        escalated_count += sum(
+                            1 for v in w_vis if v.analysis is not None and v.analysis.needs_vlm
+                        )
+                        if pre_emitted < len(w_idxs):
+                            wave_outs = self._resolve_auto_batch(
+                                w_imgs[pre_emitted:],
+                                w_idxs[pre_emitted:],
+                                w_vis[pre_emitted:],
+                                output_format=output_format,
+                                table_mode=table_mode,
+                                batch_size=bs,
+                                native_pdf_texts=native_pdf_texts,
+                                deskew_already_applied=deskew_active,
+                            )
+                        else:
+                            wave_outs = []
+                finally:
+                    self._close_images_safe(w_imgs)
+                    if n_held > 0:
+                        _release_tokens(n_held)
+
+                rem_idxs = w_idxs[pre_emitted:]
+                rem_ren = w_ren[pre_emitted:]
+                wave_up = {idx: pend_up_dpis.pop(idx) for idx in rem_idxs if idx in pend_up_dpis}
+                if wave_up:
+                    all_upscale_dpis.update(wave_up)
+                    wave_outs = self._attach_upscale_metadata(wave_outs, base_dpi=int(dpi), upscale_dpis=wave_up)
+
+                for r, r_ms in zip(wave_outs, rem_ren):
+                    extra_up = pend_up_ms.pop(int(r.page_index), 0.0)
+                    folded_r = self._fold_pdf_overhead(r, preprocess_extra_ms=r_ms + extra_up)
+                    all_results.append(folded_r)
+                    if first_page_ready_ms is None:
+                        first_page_ready_ms = (time.perf_counter() - t_start) * 1000.0
+                    if on_page_done is not None and not defer_on_page_done:
+                        on_page_done(self._attach_page_text_hygiene(folded_r))
+
+            try:
+                while True:
+                    ok, pkt = _get_bounded(q_s1_s2)
+                    if not ok:
+                        break
+                    if pkt is None:
+                        while pend_idxs:
+                            _flush_stage2_wave(min(bs, len(pend_idxs)))
+                        break
+                    if use_vision_stage:
+                        mw_idxs, kept_imgs, vis_results, per_pg_ms, up_dpis, up_extra_ms = pkt
+                        pend_idxs.extend(mw_idxs)
+                        pend_imgs.extend(kept_imgs)
+                        pend_vis.extend(vis_results)
+                        pend_ren_ms.extend([per_pg_ms] * len(mw_idxs))
+                        pend_up_dpis.update(up_dpis)
+                        pend_up_ms.update(up_extra_ms)
+                    else:
+                        mw_idxs, prep_imgs, per_pg_ms = pkt
+                        pend_idxs.extend(mw_idxs)
+                        pend_imgs.extend(prep_imgs)
+                        pend_ren_ms.extend([per_pg_ms] * len(mw_idxs))
+
+                    emit_chunk = 1 if self.backend == "apple-vision" else bs
+                    while len(pend_idxs) >= emit_chunk:
+                        _flush_stage2_wave(emit_chunk)
+            except BaseException as exc:
+                _record_error(exc)
+            finally:
+                if pend_imgs:
+                    n_pend = sum(1 for im in pend_imgs if im is not None)
+                    self._close_images_safe(pend_imgs)
+                    pend_imgs.clear()
+                    _release_tokens(n_pend)
+                # Always join producer/Stage-1 threads BEFORE draining queues so no thread can
+                # push an unclosed image into a queue after draining finishes.
+                t0.join(timeout=30.0)
+                if t1 is not None:
+                    t1.join(timeout=30.0)
+                for q_drain in (q_s0_s1, q_s1_s2):
+                    while True:
+                        try:
+                            d_item = q_drain.get_nowait()
+                        except queue.Empty:
+                            break
+                        if d_item is None:
+                            continue
+                        if q_drain is q_s0_s1 and use_continuous_shm:
+                            d_imgs = [d_item[2]]
+                        else:
+                            d_imgs = d_item[1]
+                        n_d = sum(1 for im in d_imgs if im is not None)
+                        self._close_images_safe(d_imgs)
+                        _release_tokens(n_d)
+
+            if err_box:
+                raise err_box[0]
+
+            all_results = self._maybe_escalate_low_confidence_pdf_pages(
+                pdf_path,
+                all_results,
+                base_dpi=int(dpi),
+                output_format=output_format,
+                table_mode=table_mode,
+                batch_size=bs,
+                max_pixels=max_pixels,
+                native_pdf_texts=native_pdf_texts,
+                pdf_owner=owner,
+            )
+            all_results = self._finalize_stream_qwen4(
+                owner,
+                all_results,
+                dpi=int(dpi),
+                max_pixels=max_pixels,
+                upscale_dpis=all_upscale_dpis,
+                apply_pre_filters=(self.backend == "auto"),
+                vision_texts=all_vis_texts if self.backend == "auto" else None,
+                batch_size=bs,
+            )
+            if on_page_done is not None and defer_on_page_done:
+                for r_fin in all_results:
+                    on_page_done(self._attach_page_text_hygiene(r_fin))
+
+            self.last_pdf_stream_stats = {
+                "streamed": True,
+                "triage_dpi": None,
+                "n_pages": n_total,
+                "batch_size": bs,
+                "token_cap": token_cap,
+                "peak_live_images": peak_live,
+                "owner_thread_id": owner.owner_thread_id,
+                "first_page_ready_ms": round(first_page_ready_ms or ((time.perf_counter() - t_start) * 1000.0), 3),
+                "escalated_pages": (
+                    escalated_count
+                    if self.backend == "auto"
+                    else (n_total if self.backend == "ovis" else 0)
+                ),
+            }
+            return all_results
+
+    def _run_raster_pdf_triage_streaming(
+        self,
+        pdf_path: str | Path,
+        *,
+        dpi: int,
+        eff_triage: int,
+        page_indices: Sequence[int] | None,
+        output_format: OutputFormat,
+        table_mode: MarkdownTableMode,
+        batch_size: int,
+        max_pixels: int | None,
+        native_pdf_texts: Mapping[int, str] | None,
+        on_page_done: Callable[[OCRResult], None] | None,
+    ) -> list[OCRResult]:
+        """Bounded 3-stage streaming PDF pipeline with low-DPI ANE triage and bounded `batch_size` hi-DPI flushes (`fs-hrag`)."""
+        t_start = time.perf_counter()
+        bs = max(1, int(batch_size))
+
+        with PDFiumRenderOwner(pdf_path) as owner:
+            n_doc = owner.page_count()
+            indices = list(range(n_doc)) if page_indices is None else [int(i) for i in page_indices]
+            n_total = len(indices)
+            if n_total == 0:
+                self.last_pdf_stream_stats = {
+                    "streamed": False,
+                    "reason": "empty",
+                    "triage_dpi": int(eff_triage),
+                    "n_pages": 0,
+                    "batch_size": bs,
+                    "token_cap": 0,
+                    "peak_live_images": 0,
+                    "owner_thread_id": owner.owner_thread_id,
+                    "first_page_ready_ms": 0.0,
+                    "escalated_pages": 0,
+                }
+                return []
+            if n_total <= 1:
+                low_imgs, low_idxs, total_low_ms = owner.render_pages(indices, dpi=int(eff_triage), max_pixels=max_pixels)
+                per_page_low = total_low_ms / max(1, len(low_imgs))
+                try:
+                    low_vis = self._run_vision_batch(low_imgs, low_idxs, output_format=output_format)
+                    low_sz = low_imgs[0].size
+                finally:
+                    self._close_images_safe(low_imgs)
+                v_res = low_vis[0]
+                if v_res.analysis is not None and v_res.analysis.needs_vlm:
+                    hi_imgs, hi_idxs, total_hi_ms = owner.render_pages(indices, dpi=int(dpi), max_pixels=max_pixels)
+                    per_page_hi = total_hi_ms / max(1, len(hi_imgs))
+                    up_dpis_1: dict[int, int] = {}
+                    extra_hi_1: dict[int, float] = {}
+                    try:
+                        if self.adaptive_resolution:
+                            hi_imgs, esc_v_list, up_dpis_1, extra_hi_1 = self._apply_adaptive_pdf_upscale(
+                                pdf_path, hi_imgs, hi_idxs, [v_res],
+                                base_dpi=int(dpi), output_format=output_format,
+                                max_pixels=max_pixels, apply_pre_filters=False, pdf_owner=owner,
+                            )
+                            v_res = esc_v_list[0]
+                        nat_seq = [native_pdf_texts.get(int(hi_idxs[0]))] if native_pdf_texts else None
+                        out_1 = self._run_ovis_batch(
+                            hi_imgs, page_indices=hi_idxs, output_format=output_format,
+                            table_mode=table_mode, pre_analyses=[v_res], native_pdf_texts=nat_seq, batch_size=bs,
+                        )
+                    finally:
+                        self._close_images_safe(hi_imgs)
+                    out_1 = self._attach_upscale_metadata(out_1, base_dpi=int(dpi), upscale_dpis=up_dpis_1)
+                    out_1 = self._maybe_escalate_low_confidence_pdf_pages(
+                        pdf_path, out_1, base_dpi=int(dpi), output_format=output_format,
+                        table_mode=table_mode, batch_size=bs, max_pixels=max_pixels,
+                        native_pdf_texts=native_pdf_texts, pdf_owner=owner,
+                    )
+                    out_1 = self._finalize_stream_qwen4(
+                        owner, out_1, dpi=int(dpi), max_pixels=max_pixels,
+                        upscale_dpis=up_dpis_1, apply_pre_filters=False,
+                        vision_texts=[getattr(v_res, "text", None)], batch_size=bs,
+                    )
+                    folded_1 = [
+                        self._fold_pdf_overhead(
+                            out_1[0],
+                            preprocess_extra_ms=per_page_low + per_page_hi + extra_hi_1.get(int(indices[0]), 0.0),
+                            triage_dpi=eff_triage,
+                        )
+                    ]
+                    esc_cnt_1 = 1
+                else:
+                    folded_1 = [self._fold_pdf_overhead(v_res, preprocess_extra_ms=per_page_low, triage_dpi=eff_triage)]
+                    esc_cnt_1 = 0
+                first_ms = (time.perf_counter() - t_start) * 1000.0
+                if on_page_done is not None:
+                    on_page_done(self._attach_page_text_hygiene(folded_1[0]))
+                self.last_pdf_stream_stats = {
+                    "streamed": False,
+                    "reason": "single_page_bypass",
+                    "triage_dpi": int(eff_triage),
+                    "n_pages": 1,
+                    "batch_size": bs,
+                    "token_cap": 1,
+                    "peak_live_images": 1,
+                    "owner_thread_id": owner.owner_thread_id,
+                    "first_page_ready_ms": round(first_ms, 3),
+                    "escalated_pages": esc_cnt_1,
+                }
+                return folded_1
+
+            triage_wave = max(4, min(bs, 8))
+            low_waves = [indices[i : i + triage_wave] for i in range(0, n_total, triage_wave)]
+
+            # Separate low-DPI image cap (`2 * triage_wave`) and exact live image counter across low + hi-DPI.
+            low_cap = 2 * triage_wave
+            low_sem = threading.Semaphore(low_cap)
+            live_lock = threading.Lock()
+            live_count = 0
+            peak_live = 0
+            abort = threading.Event()
+            err_lock = threading.Lock()
+            err_box: list[BaseException] = []
+
+            def _record_error(exc: BaseException) -> None:
+                with err_lock:
+                    if not err_box:
+                        err_box.append(exc)
+                abort.set()
+
+            def _inc_live(n: int) -> None:
+                nonlocal live_count, peak_live
+                with live_lock:
+                    live_count += n
+                    if live_count > peak_live:
+                        peak_live = live_count
+
+            def _dec_live(n: int) -> None:
+                nonlocal live_count
+                with live_lock:
+                    live_count = max(0, live_count - n)
+
+            def _acquire_low(n: int) -> bool:
+                got = 0
+                while got < n:
+                    if abort.is_set():
+                        for _ in range(got):
+                            low_sem.release()
+                        return False
+                    if low_sem.acquire(timeout=0.05):
+                        got += 1
+                _inc_live(n)
+                return True
+
+            def _release_low(n: int) -> None:
+                if n <= 0:
+                    return
+                _dec_live(n)
+                for _ in range(n):
+                    low_sem.release()
+
+            def _put_q(q: queue.Queue[Any], item: Any) -> bool:
+                while not abort.is_set():
+                    try:
+                        q.put(item, timeout=0.05)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            def _get_q(q: queue.Queue[Any]) -> tuple[bool, Any]:
+                while not abort.is_set():
+                    try:
+                        return True, q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                return False, None
+
+            q_low_ren: queue.Queue[Any] = queue.Queue(maxsize=2)
+            q_low_vis: queue.Queue[Any] = queue.Queue(maxsize=4)
+
+            def _low_render_worker() -> None:
+                try:
+                    for lw_idxs in low_waves:
+                        if abort.is_set():
+                            return
+                        if not _acquire_low(len(lw_idxs)):
+                            return
+                        try:
+                            l_imgs, got_idxs, ren_ms = owner.render_pages(
+                                lw_idxs, dpi=int(eff_triage), max_pixels=max_pixels,
+                            )
+                        except BaseException as exc:
+                            _release_low(len(lw_idxs))
+                            _record_error(exc)
+                            return
+                        per_pg_low = ren_ms / max(1, len(got_idxs))
+                        if not _put_q(q_low_ren, (got_idxs, l_imgs, per_pg_low)):
+                            self._close_images_safe(l_imgs)
+                            _release_low(len(got_idxs))
+                            return
+                    _put_q(q_low_ren, None)
+                except BaseException as exc:
+                    _record_error(exc)
+
+            def _low_vision_worker() -> None:
+                try:
+                    while True:
+                        ok, item = _get_q(q_low_ren)
+                        if not ok:
+                            return
+                        if item is None:
+                            _put_q(q_low_vis, None)
+                            return
+                        lw_idxs, l_imgs, per_pg_low = item
+                        try:
+                            low_sizes = [im.size for im in l_imgs]
+                            l_vis = self._run_vision_batch(l_imgs, lw_idxs, output_format=output_format)
+                        except BaseException as exc:
+                            self._close_images_safe(l_imgs)
+                            _release_low(len(lw_idxs))
+                            _record_error(exc)
+                            return
+                        # Close EVERY low-DPI image immediately after Vision triage!
+                        self._close_images_safe(l_imgs)
+                        _release_low(len(lw_idxs))
+                        if not _put_q(q_low_vis, (lw_idxs, low_sizes, l_vis, per_pg_low)):
+                            return
+                except BaseException as exc:
+                    _record_error(exc)
+
+            t0 = threading.Thread(target=_low_render_worker, name="ocr-triage-stage0", daemon=True)
+            t1 = threading.Thread(target=_low_vision_worker, name="ocr-triage-stage1", daemon=True)
+            t0.start()
+            t1.start()
+
+            by_page: dict[int, OCRResult] = {}
+            esc_buf: list[tuple[int, OCRResult, tuple[int, int], float]] = []
+            esc_vis_by_idx: dict[int, OCRResult] = {}
+            all_upscale_dpis: dict[int, int] = {}
+            escalated_idxs_all: list[int] = []
+            next_emit_pos = 0
+            first_page_ready_ms: float | None = None
+
+            def _emit_ready_prefix() -> None:
+                nonlocal next_emit_pos, first_page_ready_ms
+                while next_emit_pos < n_total and indices[next_emit_pos] in by_page:
+                    res = by_page[indices[next_emit_pos]]
+                    if first_page_ready_ms is None:
+                        first_page_ready_ms = (time.perf_counter() - t_start) * 1000.0
+                    if on_page_done is not None:
+                        on_page_done(res)
+                    next_emit_pos += 1
+
+            def _flush_esc_batch(count: int) -> None:
+                chunk = esc_buf[:count]
+                del esc_buf[:count]
+                if not chunk:
+                    return
+                f_idxs = [c[0] for c in chunk]
+                f_vis = [c[1] for c in chunk]
+                f_low_szs = [c[2] for c in chunk]
+                f_low_ms = [c[3] for c in chunk]
+
+                hi_imgs, hi_idxs, hi_ren_ms = owner.render_pages(
+                    f_idxs, dpi=int(dpi), max_pixels=max_pixels,
+                )
+                _inc_live(len(hi_imgs))
+                per_page_hi = hi_ren_ms / max(1, len(hi_imgs))
+                upscale_dpis: dict[int, int] = {}
+                extra_hi_ms: dict[int, float] = {}
+                try:
+                    refresh_pos: list[int] = []
+                    for pos_e, (v_res, low_sz) in enumerate(zip(f_vis, f_low_szs)):
+                        an = getattr(v_res, "analysis", None)
+                        reasons = (
+                            _normalize_escalation_reasons(getattr(an, "escalation_reasons", None))
+                            if an is not None
+                            else frozenset()
+                        )
+                        if (
+                            an is None
+                            or int(an.inferred_rotation_cw) % 360 != 0
+                            or "rotated_page" in reasons
+                            or "low_vision_confidence" in reasons
+                            or min(low_sz) < 160
+                        ):
+                            refresh_pos.append(pos_e)
+                    if refresh_pos:
+                        refreshed = self._run_vision_batch(
+                            [hi_imgs[p] for p in refresh_pos],
+                            [hi_idxs[p] for p in refresh_pos],
+                            output_format=output_format,
+                        )
+                        for p_e, hi_r in zip(refresh_pos, refreshed):
+                            f_vis[p_e] = f_vis[p_e].replaced_by(hi_r, "triage_refresh")
+                    hi_imgs, f_vis, upscale_dpis, extra_hi_ms = self._apply_adaptive_pdf_upscale(
+                        pdf_path,
+                        hi_imgs,
+                        hi_idxs,
+                        f_vis,
+                        base_dpi=int(dpi),
+                        output_format=output_format,
+                        max_pixels=max_pixels,
+                        apply_pre_filters=False,
+                        pdf_owner=owner,
+                    )
+                    all_upscale_dpis.update(upscale_dpis)
+                    for idx_e, v_e in zip(hi_idxs, f_vis):
+                        esc_vis_by_idx[int(idx_e)] = v_e
+                        escalated_idxs_all.append(int(idx_e))
+
+                    chunk_outs = self._dispatch_escalated_vlm(
+                        hi_imgs,
+                        hi_idxs,
+                        f_vis,
+                        output_format=output_format,
+                        table_mode=table_mode,
+                        batch_size=bs,
+                        native_pdf_texts=native_pdf_texts,
+                    )
+                    chunk_outs = self._attach_upscale_metadata(
+                        chunk_outs, base_dpi=int(dpi), upscale_dpis=upscale_dpis,
+                    )
+                finally:
+                    n_hi = len(hi_imgs)
+                    self._close_images_safe(hi_imgs)
+                    _dec_live(n_hi)
+
+                low_ms_by_idx = dict(zip(f_idxs, f_low_ms))
+                for res in chunk_outs:
+                    pg_i = int(res.page_index)
+                    by_page[pg_i] = self._fold_pdf_overhead(
+                        res,
+                        preprocess_extra_ms=(
+                            low_ms_by_idx.get(pg_i, 0.0)
+                            + per_page_hi
+                            + extra_hi_ms.get(pg_i, 0.0)
+                        ),
+                        triage_dpi=eff_triage,
+                    )
+                _emit_ready_prefix()
+
+            try:
+                while True:
+                    ok, pkt = _get_q(q_low_vis)
+                    if not ok:
+                        break
+                    if pkt is None:
+                        while esc_buf:
+                            _flush_esc_batch(min(bs, len(esc_buf)))
+                        break
+                    lw_idxs, low_sizes, l_vis, per_pg_low = pkt
+                    for idx, low_sz, v_res in zip(lw_idxs, low_sizes, l_vis):
+                        if v_res.analysis is not None and v_res.analysis.needs_vlm:
+                            esc_buf.append((int(idx), v_res, low_sz, float(per_pg_low)))
+                        else:
+                            by_page[int(idx)] = self._fold_pdf_overhead(
+                                v_res,
+                                preprocess_extra_ms=per_pg_low,
+                                triage_dpi=eff_triage,
+                            )
+                    _emit_ready_prefix()
+                    while len(esc_buf) >= bs:
+                        _flush_esc_batch(bs)
+            except BaseException as exc:
+                _record_error(exc)
+            finally:
+                t0.join(timeout=30.0)
+                t1.join(timeout=30.0)
+                while True:
+                    try:
+                        d_item = q_low_ren.get_nowait()
+                    except queue.Empty:
+                        break
+                    if d_item is not None:
+                        self._close_images_safe(d_item[1])
+                        _release_low(len(d_item[1]))
+
+            if err_box:
+                raise err_box[0]
+
+            if escalated_idxs_all:
+                esc_results = [by_page[i] for i in escalated_idxs_all]
+                esc_results = self._maybe_escalate_low_confidence_pdf_pages(
+                    pdf_path,
+                    esc_results,
+                    base_dpi=int(dpi),
+                    output_format=output_format,
+                    table_mode=table_mode,
+                    batch_size=bs,
+                    max_pixels=max_pixels,
+                    native_pdf_texts=native_pdf_texts,
+                    pdf_owner=owner,
+                )
+                esc_results = self._finalize_stream_qwen4(
+                    owner,
+                    esc_results,
+                    dpi=int(dpi),
+                    max_pixels=max_pixels,
+                    upscale_dpis=all_upscale_dpis,
+                    apply_pre_filters=False,
+                    vision_texts=[getattr(esc_vis_by_idx.get(i), "text", None) for i in escalated_idxs_all],
+                    batch_size=bs,
+                )
+                for r in esc_results:
+                    by_page[int(r.page_index)] = r
+
+            _emit_ready_prefix()
+            self.last_pdf_stream_stats = {
+                "streamed": True,
+                "triage_dpi": int(eff_triage),
+                "n_pages": n_total,
+                "batch_size": bs,
+                "token_cap": low_cap + bs,
+                "peak_live_images": peak_live,
+                "owner_thread_id": owner.owner_thread_id,
+                "first_page_ready_ms": round(first_page_ready_ms or ((time.perf_counter() - t_start) * 1000.0), 3),
+                "escalated_pages": len(escalated_idxs_all),
+            }
+            return [by_page[idx] for idx in indices]
 
     @staticmethod
     def _attach_upscale_metadata(
@@ -2746,12 +4186,47 @@ class AutoOCRPipeline:
         batch_size: int,
         max_pixels: int | None = DEFAULT_MAX_PDF_PIXELS,
         native_pdf_texts: Mapping[int, str] | None = None,
+        stream_pdf: bool = True,
+        on_page_done: Callable[[OCRResult], None] | None = None,
     ) -> list[OCRResult]:
         eff_triage = (
             int(triage_dpi)
             if (self.backend == "auto" and triage_dpi is not None and 0 < int(triage_dpi) < int(dpi))
             else None
         )
+        if self._should_stream_raster_pdf(
+            pdf_path,
+            stream_pdf=stream_pdf,
+            page_indices=page_indices,
+            eff_triage=eff_triage,
+            batch_size=batch_size,
+        ):
+            if eff_triage is None:
+                return self._run_raster_pdf_streaming(
+                    pdf_path,
+                    dpi=int(dpi),
+                    page_indices=page_indices,
+                    output_format=output_format,
+                    table_mode=table_mode,
+                    batch_size=batch_size,
+                    max_pixels=max_pixels,
+                    native_pdf_texts=native_pdf_texts,
+                    on_page_done=on_page_done,
+                )
+            return self._run_raster_pdf_triage_streaming(
+                pdf_path,
+                dpi=int(dpi),
+                eff_triage=eff_triage,
+                page_indices=page_indices,
+                output_format=output_format,
+                table_mode=table_mode,
+                batch_size=batch_size,
+                max_pixels=max_pixels,
+                native_pdf_texts=native_pdf_texts,
+                on_page_done=on_page_done,
+            )
+
+        t_serial0 = time.perf_counter()
         if eff_triage is None:
             imgs, img_idxs, per_page_ren = self._render_pdf_subset(
                 pdf_path,
@@ -2768,6 +4243,7 @@ class AutoOCRPipeline:
                     img_idxs,
                     output_format=output_format,
                     apply_deskew=False,
+                    apply_faded_norm=False,
                 )
                 eff_imgs, vis_results, upscale_dpis, extra_ms = self._apply_adaptive_pdf_upscale(
                     pdf_path,
@@ -2849,10 +4325,26 @@ class AutoOCRPipeline:
                         esc_imgs,
                         vision_texts=esc_vis_texts,
                     )
-            return [
+            serial_out = [
                 self._fold_pdf_overhead(r, preprocess_extra_ms=per_page_ren + extra_ms.get(int(r.page_index), 0.0))
                 for r in ocr_outs
             ]
+            first_ms = (time.perf_counter() - t_serial0) * 1000.0
+            if on_page_done is not None:
+                for r in serial_out:
+                    on_page_done(self._attach_page_text_hygiene(r))
+            self.last_pdf_stream_stats = {
+                "streamed": False,
+                "triage_dpi": None,
+                "n_pages": len(serial_out),
+                "batch_size": max(1, int(batch_size)),
+                "token_cap": len(imgs),
+                "peak_live_images": len(imgs),
+                "owner_thread_id": threading.get_ident(),
+                "first_page_ready_ms": round(first_ms, 3),
+                "escalated_pages": sum(1 for r in serial_out if str(r.backend_used).startswith("ovis:")),
+            }
+            return serial_out
 
         # Two-stage ANE triage: render non-native pages at `triage_dpi` first, and re-render only escalated pages at `dpi`.
         low_imgs, low_idxs, per_page_low = self._render_pdf_subset(
@@ -2958,7 +4450,23 @@ class AutoOCRPipeline:
                     triage_dpi=eff_triage,
                 )
 
-        return [by_page[idx] for idx in low_idxs]
+        serial_triage_out = [by_page[idx] for idx in low_idxs]
+        first_ms = (time.perf_counter() - t_serial0) * 1000.0
+        if on_page_done is not None:
+            for r in serial_triage_out:
+                on_page_done(self._attach_page_text_hygiene(r))
+        self.last_pdf_stream_stats = {
+            "streamed": False,
+            "triage_dpi": int(eff_triage),
+            "n_pages": len(serial_triage_out),
+            "batch_size": max(1, int(batch_size)),
+            "token_cap": len(low_imgs) + len(esc_idxs),
+            "peak_live_images": len(low_imgs) + len(esc_idxs),
+            "owner_thread_id": threading.get_ident(),
+            "first_page_ready_ms": round(first_ms, 3),
+            "escalated_pages": len(esc_idxs),
+        }
+        return serial_triage_out
 
     def _postprocess_pdf_results(
         self,
@@ -3054,6 +4562,8 @@ class AutoOCRPipeline:
         use_native_text: bool | None = None,
         max_pixels: int | None = DEFAULT_MAX_PDF_PIXELS,
         detect_packets: bool | None = None,
+        stream_pdf: bool = True,
+        on_page_done: Callable[[OCRResult], None] | None = None,
     ) -> list[OCRResult]:
         """OCR a PDF: emit clean native digital pages without rasterizing, then route remaining pages.
 
@@ -3075,6 +4585,11 @@ class AutoOCRPipeline:
             max_pixels: Optional adaptive render pixel budget cap per page.
             detect_packets: Optional override for opt-in structural PDF packet boundary detection
                 (defaults to `self.detect_packets`).
+            stream_pdf: Enable bounded 3-stage ring-buffered raster PDF streaming (`True` by default).
+            on_page_done: Optional streaming callback invoked once per page in strict document order
+                (covering native, hybrid, and raster pages) with per-page `text_hygiene` attached and
+                deferred past confidence/Qwen4 escalation when enabled. Cross-page document passes
+                (`strip_headers_footers`, `detect_packets`) are applied to the full returned list.
         """
         fmt = output_format or self.output_format
         tmode = table_mode or self.table_mode
@@ -3093,6 +4608,8 @@ class AutoOCRPipeline:
                 check_native=check_native,
                 max_pixels=max_pixels,
                 eff_detect_packets=eff_detect_packets,
+                stream_pdf=stream_pdf,
+                on_page_done=on_page_done,
             )
 
     def _ocr_pdf_scoped(
@@ -3108,6 +4625,8 @@ class AutoOCRPipeline:
         check_native: bool,
         max_pixels: int | None,
         eff_detect_packets: bool,
+        stream_pdf: bool = True,
+        on_page_done: Callable[[OCRResult], None] | None = None,
     ) -> list[OCRResult]:
         fmt = output_format
         tmode = table_mode
@@ -3241,6 +4760,25 @@ class AutoOCRPipeline:
                         if p_h.native_text and len(p_h.native_text.strip()) >= 20:
                             raster_native_hints[p_h.page_index] = p_h.native_text.strip()
 
+            emit_pos = 0
+
+            def _emit_ordered_prefix() -> None:
+                nonlocal emit_pos
+                if on_page_done is None:
+                    return
+                while emit_pos < len(ordered_indices):
+                    pg_idx_e = ordered_indices[emit_pos]
+                    if pg_idx_e not in ordered_results:
+                        break
+                    on_page_done(self._attach_page_text_hygiene(ordered_results[pg_idx_e]))
+                    emit_pos += 1
+
+            _emit_ordered_prefix()
+
+            def _on_raster_page_done(res: OCRResult) -> None:
+                ordered_results[res.page_index] = res
+                _emit_ordered_prefix()
+
             if raster_indices:
                 for res in self._run_raster_pdf_pages(
                     pdf_path,
@@ -3252,8 +4790,11 @@ class AutoOCRPipeline:
                     batch_size=batch_size,
                     max_pixels=max_pixels,
                     native_pdf_texts=raster_native_hints or None,
+                    stream_pdf=stream_pdf,
+                    on_page_done=(_on_raster_page_done if on_page_done is not None else None),
                 ):
                     ordered_results[res.page_index] = res
+                _emit_ordered_prefix()
 
             return self._postprocess_pdf_results(
                 pdf_path,
@@ -3272,6 +4813,8 @@ class AutoOCRPipeline:
             table_mode=tmode,
             batch_size=batch_size,
             max_pixels=max_pixels,
+            stream_pdf=stream_pdf,
+            on_page_done=on_page_done,
         )
         return self._postprocess_pdf_results(
             pdf_path,

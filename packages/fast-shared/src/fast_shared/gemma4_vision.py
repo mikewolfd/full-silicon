@@ -146,26 +146,65 @@ def preprocess_gemma4_image(
     max_soft_tokens: int = 280,
 ) -> Gemma4ImageInputs:
     """Resize RGB image to Gemma-4 `pooling_kernel_size * patch_size` grid and rescale to `[0, 1]` CHW float32."""
-    from PIL import Image as _PILImage
-
+    from ._vimage_preprocess import vimage_resize_rgb_to_chw_f32
     from .vision_preprocess import load_image
 
-    img = load_image(source)
-    orig_w, orig_h = img.size
     p = int(patch_size)
     k = int(pooling_kernel_size)
     max_patches = int(max_soft_tokens) * (k * k)
-    target_h, target_w = get_aspect_ratio_preserving_size(
-        orig_h,
-        orig_w,
-        patch_size=p,
-        max_patches=max_patches,
-        pooling_kernel_size=k,
-    )
-    if (orig_w, orig_h) != (target_w, target_h):
-        img = img.resize((target_w, target_h), resample=_PILImage.Resampling.BICUBIC)
-    arr = np.asarray(img, dtype=np.float32) * (1.0 / 255.0)
-    chw = np.ascontiguousarray(np.transpose(arr, (2, 0, 1)), dtype=np.float32)
+
+    if isinstance(source, np.ndarray) and source.ndim == 3 and source.shape[2] == 3 and source.dtype == np.uint8:
+        orig_h, orig_w = int(source.shape[0]), int(source.shape[1])
+        target_h, target_w = get_aspect_ratio_preserving_size(
+            orig_h, orig_w, patch_size=p, max_patches=max_patches, pooling_kernel_size=k,
+        )
+        chw_vi = vimage_resize_rgb_to_chw_f32(
+            source, orig_w, orig_h, target_w, target_h,
+            mean=(0.0, 0.0, 0.0), std=(1.0, 1.0, 1.0), mode="keys_bicubic",
+        )
+        if chw_vi is not None:
+            ph = target_h // p
+            pw = target_w // p
+            return Gemma4ImageInputs(
+                pixel_values=chw_vi,
+                grid_hw=(ph, pw),
+                resized_height=target_h,
+                resized_width=target_w,
+                num_soft_tokens=(ph // k) * (pw // k),
+            )
+
+    from PIL import Image as _PILImage
+
+    img = load_image(source)
+    owned_img = img is not source
+    try:
+        orig_w, orig_h = img.size
+        target_h, target_w = get_aspect_ratio_preserving_size(
+            orig_h,
+            orig_w,
+            patch_size=p,
+            max_patches=max_patches,
+            pooling_kernel_size=k,
+        )
+        chw_vi = vimage_resize_rgb_to_chw_f32(
+            img.tobytes(), orig_w, orig_h, target_w, target_h,
+            mean=(0.0, 0.0, 0.0), std=(1.0, 1.0, 1.0), mode="keys_bicubic",
+        )
+        if chw_vi is not None:
+            chw = chw_vi
+        else:
+            work = img
+            if (orig_w, orig_h) != (target_w, target_h):
+                work = img.resize((target_w, target_h), resample=_PILImage.Resampling.BICUBIC)
+            try:
+                arr = np.asarray(work, dtype=np.float32) * (1.0 / 255.0)
+            finally:
+                if work is not img:
+                    work.close()
+            chw = np.ascontiguousarray(np.transpose(arr, (2, 0, 1)), dtype=np.float32)
+    finally:
+        if owned_img:
+            img.close()
     ph = target_h // p
     pw = target_w // p
     n_soft = (ph // k) * (pw // k)
