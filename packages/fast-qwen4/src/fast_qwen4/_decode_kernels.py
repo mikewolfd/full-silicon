@@ -1112,6 +1112,11 @@ def moe_route_b1_fp32(logits_f32, x, sg_weight):
 
 
 def qsa_prep_b1(q_gate, k_raw, q_scale, k_scale, w_u32, pos_arr, eps):
+    if w_u32.dtype != mx.uint32 or w_u32.shape != (64,):
+        raise ValueError(
+            "qsa_prep_b1 requires packed Q0.64 uint32[64] phase increments "
+            f"(rotary_emb._phase_inc_u32), got {w_u32.dtype}{tuple(w_u32.shape)}"
+        )
     t = q_gate.shape[1]
     return run(
         "qsa_prep",
