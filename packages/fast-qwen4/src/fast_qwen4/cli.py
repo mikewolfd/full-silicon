@@ -1036,10 +1036,12 @@ def _cmd_pack_omx(
 def _load_hessian_map(path: str | Path) -> dict[str, Any]:
     import numpy as np
 
-    hp = Path(path).expanduser().resolve()
+    raw_path = Path(path).expanduser()
+    raw_suffix = raw_path.suffix
+    suffix = raw_suffix.lower()
+    hp = raw_path.resolve()
     if not hp.is_file():
         raise FileNotFoundError(f"Hessian map file not found: {hp}")
-    suffix = hp.suffix.lower()
     if suffix == ".npz":
         loaded = np.load(str(hp), allow_pickle=False)
         try:
@@ -1067,21 +1069,23 @@ def _load_hessian_map(path: str | Path) -> dict[str, Any]:
             load_safetensors_file,
         )
 
-        _scan_safetensors_file_strict(hp)
+        locs = _scan_safetensors_file_strict(hp)
+        for k, loc in locs.items():
+            if loc.dtype not in ("F16", "BF16", "F32", "F64"):
+                raise ValueError(
+                    f"Hessian tensor {k!r} in {hp} must be F16/BF16/F32/F64, got {loc.dtype!r}"
+                )
         raw, _ = load_safetensors_file(hp)
         out = {}
-        for k, rt in raw.items():
+        while raw:
+            k, rt = raw.popitem()
             if rt.dtype == "BF16":
                 out[str(k)] = bf16_u16_to_f32(rt.array)
-            elif rt.dtype in ("F16", "F32", "F64"):
-                out[str(k)] = np.asarray(rt.array)
             else:
-                raise ValueError(
-                    f"Hessian tensor {k!r} in {hp} must be F16/BF16/F32/F64, got {rt.dtype!r}"
-                )
+                out[str(k)] = np.asarray(rt.array)
         return out
     raise ValueError(
-        f"Unsupported --hessian-map extension {hp.suffix!r} for {hp}; expected '.safetensors' or '.npz'"
+        f"Unsupported --hessian-map extension {raw_suffix!r} for {hp}; expected '.safetensors' or '.npz'"
     )
 
 
@@ -1119,11 +1123,12 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
             "--hessian-map and --ldlq-direction require --l5-codec l5_d8_g128_4bpw or l5_d8_g128_3bpw"
         )
     if hessian_path is not None:
-        hp_chk = Path(hessian_path).expanduser().resolve()
-        if hp_chk.suffix.lower() not in (".safetensors", ".npz"):
+        raw_hp = Path(hessian_path).expanduser()
+        if raw_hp.suffix.lower() not in (".safetensors", ".npz"):
             parser.error(
-                f"Unsupported --hessian-map extension {hp_chk.suffix!r}; expected '.safetensors' or '.npz'"
+                f"Unsupported --hessian-map extension {raw_hp.suffix!r}; expected '.safetensors' or '.npz'"
             )
+        hp_chk = raw_hp.resolve()
         if not hp_chk.is_file():
             parser.error(f"Hessian map file not found: {hp_chk}")
 
