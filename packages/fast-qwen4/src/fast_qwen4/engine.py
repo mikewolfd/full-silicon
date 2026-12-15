@@ -61,7 +61,13 @@ from .chat import (
 )
 from .grammar import Qwen4GrammarHelper
 from .model import load_qwen4_model
-from .paths import resolve_paths
+from .paths import (
+    _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB,
+    _DEFAULT_PREFIX_DISK_BUDGET_MB,
+    _normalize_prefix_disk_budget_policy,
+    resolve_paths,
+    resolve_prefix_disk_budget_mb,
+)
 from .ple import (
     PrefillPLEPrefetcher,
     ZipfianPackedPLECache,
@@ -75,8 +81,6 @@ _LOW_RAM_16GB_BYTES = 16 << 30
 _LOW_MEM_CACHE_LIMIT_MB = 64
 _DEFAULT_PREFILL_CHUNK_SIZE = 512
 _LOW_MEM_PREFILL_CHUNK_SIZE = 256
-_DEFAULT_PREFIX_DISK_BUDGET_MB = 8192
-_DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB = 4096
 _LIMIT_LOCK = RLock()
 _LIMIT_USERS = 0
 _WIRED_LIMIT: int | None = None
@@ -209,46 +213,6 @@ def _resolve_qwen4_prefill_chunk_size(
         low_ram_chunk=_DEFAULT_PREFILL_CHUNK_SIZE,
         high_ram_chunk=_DEFAULT_PREFILL_CHUNK_SIZE,
     )
-
-
-def _normalize_prefix_disk_budget_policy(prefix_disk_budget_mb: int | str) -> int | None:
-    """Validate `prefix_disk_budget_mb`, returning `None` for `'auto'` or an explicit int >= 0."""
-    if isinstance(prefix_disk_budget_mb, str):
-        if prefix_disk_budget_mb.strip().lower() != "auto":
-            raise ValueError(
-                "prefix_disk_budget_mb must be 'auto' or >= 0; "
-                f"got {prefix_disk_budget_mb!r}"
-            )
-        return None
-    if (
-        isinstance(prefix_disk_budget_mb, (bool, np.bool_))
-        or not isinstance(prefix_disk_budget_mb, (int, np.integer))
-        or int(prefix_disk_budget_mb) < 0
-    ):
-        raise ValueError(
-            "prefix_disk_budget_mb must be 'auto' or >= 0; "
-            f"got {prefix_disk_budget_mb!r}"
-        )
-    return int(prefix_disk_budget_mb)
-
-
-def resolve_prefix_disk_budget_mb(
-    prefix_disk_budget_mb: int | str = "auto",
-    *,
-    host_bytes: int | None = None,
-) -> int:
-    """Resolve L2 SSD prefix disk budget in MiB (`'auto'` -> 8192 on >=24 GB, 4096 on <=16 GB)."""
-    explicit = _normalize_prefix_disk_budget_policy(prefix_disk_budget_mb)
-    if explicit is not None:
-        return explicit
-    eff_host = (
-        int(host_phys_memory_bytes(default=0) or 0)
-        if host_bytes is None
-        else int(host_bytes)
-    )
-    if eff_host <= _LOW_RAM_16GB_BYTES:
-        return _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB
-    return _DEFAULT_PREFIX_DISK_BUDGET_MB
 
 
 def _normalize_indexer_transient_bf16_policy(
@@ -723,7 +687,8 @@ class FastQwen4Engine:
         proud_basis: str | Path | None = None,
         prefix_cache_mb: int | str | None = "auto",
         prefix_disk_dir: str | Path | None = None,
-        prefix_disk_budget_mb: int | str = "auto",
+        # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
+        prefix_disk_budget_mb: int | str = 2048,
         prefix_disk_min_tokens: int = 2048,
         prefix_disk_admission_min_hits: int = 2,
         prefix_disk_pin_sessions: bool = False,
@@ -1120,25 +1085,34 @@ class FastQwen4Engine:
             pds.pin_session(fkey, pinned=pinned)
             return True
 
-    def _estimate_prefix_snapshot_bytes(self, n_tokens: int) -> int:
-        """Estimate resting L2 prefix disk bytes (QSA chain + GDN snapshot) for `n_tokens`."""
+    def _estimate_prefix_snapshot_bytes(
+        self,
+        n_tokens: int,
+        *,
+        b_slots: int = 1,
+        mode_capacity: int | None = None,
+    ) -> int:
+        """Estimate L2 prefix disk bytes (QSA chain + GDN snapshot) captured during prefill for `n_tokens`."""
         cfg = getattr(self.model, "config", None)
         if cfg is None or n_tokens <= 0:
             return 0
         layer_types = getattr(cfg, "layer_types", None) or ()
         if not layer_types:
             return 0
+        slots = max(1, int(b_slots))
+        cap_for_mode = n_tokens if mode_capacity is None else max(int(mode_capacity), n_tokens)
         n_gdn = sum(1 for lt in layer_types if lt == "linear_attention")
         n_qsa = len(layer_types) - n_gdn
         total = 0
         if n_qsa > 0:
             from .mtp import estimate_mtp_cache_bytes
 
-            kv_mode = self.resolve_kv_mode(n_tokens, b_slots=1)
-            idx_mode = self.resolve_indexer_mode(n_tokens, b_slots=1)
+            kv_mode = self.resolve_kv_mode(cap_for_mode, b_slots=slots)
+            idx_mode = self.resolve_indexer_mode(cap_for_mode, b_slots=slots)
             act_fn = getattr(self.model, "_activation_dtype", None)
             act_dt = act_fn() if callable(act_fn) else None
             dtype_bytes = int(getattr(act_dt, "size", 2))
+            transient_bf16 = bool(self.indexer_transient_bf16_prefill) and slots == 1
             try:
                 per_layer = estimate_mtp_cache_bytes(
                     n_tokens,
@@ -1147,12 +1121,13 @@ class FastQwen4Engine:
                     dtype_bytes=dtype_bytes,
                     kv_mode=kv_mode,
                     indexer_mode=idx_mode,
-                    indexer_transient_bf16_prefill=False,
+                    indexer_transient_bf16_prefill=transient_bf16,
                     metal_32b_available=_metal_active(),
                 )
             except ValueError:
                 return 0
-            total += n_qsa * per_layer.steady_bytes
+            # `rolling.py` captures snapshots during prefill before `release_prefill_pooled_bf16()`.
+            total += n_qsa * (per_layer.peak_bytes if slots == 1 else per_layer.steady_bytes)
         if n_gdn > 0:
             nv = int(getattr(cfg, "linear_num_value_heads", 0) or 0)
             dk = int(getattr(cfg, "linear_key_head_dim", 0) or 0)
@@ -1172,6 +1147,9 @@ class FastQwen4Engine:
         n_tokens: int | None,
         *,
         estimated_bytes: int | None = None,
+        b_slots: int = 1,
+        mode_capacity: int | None = None,
+        queued_total: bool = False,
     ) -> bool:
         """Emit a `UserWarning` when a persisted prefix snapshot/chain exceeds `prefix_disk_budget_mb`."""
         if self.prefix_disk_store is None or self.prefix_disk_budget_mb <= 0:
@@ -1180,7 +1158,9 @@ class FastQwen4Engine:
         if estimated_bytes is None:
             if n_tokens is None or n_tokens < self.prefix_disk_min_tokens:
                 return False
-            est_bytes = self._estimate_prefix_snapshot_bytes(n_tokens)
+            est_bytes = self._estimate_prefix_snapshot_bytes(
+                n_tokens, b_slots=b_slots, mode_capacity=mode_capacity
+            )
         else:
             est_bytes = int(estimated_bytes)
         if est_bytes <= budget_bytes or est_bytes <= self._warned_prefix_disk_bytes:
@@ -1188,6 +1168,30 @@ class FastQwen4Engine:
         self._warned_prefix_disk_bytes = est_bytes
         est_mib = est_bytes / float(1 << 20)
         rec_mib = math.ceil(est_bytes / float(1 << 20))
+        policy_is_auto = (
+            isinstance(self._prefix_disk_budget_mb_policy, str)
+            and self._prefix_disk_budget_mb_policy.strip().lower() == "auto"
+        )
+        auto_mib = resolve_prefix_disk_budget_mb(
+            "auto", host_bytes=int(host_phys_memory_bytes(default=0) or 0)
+        )
+        hint = (
+            f"use 'auto' or >= {rec_mib}"
+            if (not policy_is_auto and rec_mib <= auto_mib)
+            else f"use >= {rec_mib}"
+        )
+        if queued_total:
+            warnings.warn(
+                f"Prefix disk flush saw admission rejections while total queued PrefixTree "
+                f"bytes (~{est_mib:.1f} MiB across all cached nodes) exceeded "
+                f"prefix_disk_budget_mb={self.prefix_disk_budget_mb} MiB; some entries may "
+                f"have been skipped due to budget limits or admission policy (e.g. hits < "
+                f"min_hits). Raise prefix_disk_budget_mb ({hint}) if oversize chains are "
+                f"being rejected.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return True
         scope = (
             f"for {n_tokens} tokens (~{est_mib:.1f} MiB)"
             if n_tokens is not None
@@ -1197,7 +1201,7 @@ class FastQwen4Engine:
             f"Estimated prefix disk snapshot {scope} exceeds "
             f"prefix_disk_budget_mb={self.prefix_disk_budget_mb} MiB; "
             f"L2 SSD persistence will be skipped unless prefix_disk_budget_mb is raised "
-            f"(use 'auto' or >= {rec_mib}).",
+            f"({hint}).",
             UserWarning,
             stacklevel=2,
         )
@@ -1213,7 +1217,7 @@ class FastQwen4Engine:
                 ds = getattr(ptree, "disk_store", None) if ptree is not None else None
                 if ptree is not None and ds is not None:
                     rejects_before = int(getattr(ds, "disk_admission_rejects", 0))
-                    held_before = int(ptree.stats().get("bytes_held", 0))
+                    held_before = int((ptree.stats() or {}).get("bytes_held", 0))
                     flushed += int(ptree.flush_to_disk())
                     rejects_after = int(getattr(ds, "disk_admission_rejects", 0))
                     if (
@@ -1222,7 +1226,7 @@ class FastQwen4Engine:
                         and held_before > budget_bytes
                     ):
                         self._warn_if_prefix_snapshot_exceeds_budget(
-                            None, estimated_bytes=held_before
+                            None, estimated_bytes=held_before, queued_total=True
                         )
             return flushed
 
@@ -3555,10 +3559,6 @@ class FastQwen4Engine:
                 )
                 for p in prompts
             ]
-            if self.prefix_disk_store is not None and self.prefix_disk_budget_mb > 0:
-                self._warn_if_prefix_snapshot_exceeds_budget(
-                    max((len(p) for p in encoded_prompts), default=0)
-                )
 
             host_gib = host_phys_memory_gib()
             eff_weight_gib = (
@@ -3571,6 +3571,18 @@ class FastQwen4Engine:
             )
             req_slots = _default_b_slots(host_gib) if batch_size is None else int(batch_size)
             eff_b_slots = max(1, min(req_slots, max_slots, n_docs))
+            if self.prefix_disk_store is not None and self.prefix_disk_budget_mb > 0:
+                max_prompt_tokens = max((len(p) for p in encoded_prompts), default=0)
+                self._warn_if_prefix_snapshot_exceeds_budget(
+                    max_prompt_tokens,
+                    b_slots=eff_b_slots,
+                    mode_capacity=(
+                        max_prompt_tokens
+                        + (eff_think_budget or 0)
+                        + (1 if eff_enable else 0)
+                        + eff_ans_max
+                    ),
+                )
             if (trace := engine_trace(self)) is not None:
                 trace.requested_slots = req_slots
                 trace.result["slot_ceiling"] = max_slots

@@ -554,22 +554,35 @@ def test_pcfv_prefix_disk_budget_auto_buckets_overrides_and_cli_cpu(
     tmp_path: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`fs-pcfv`: `prefix_disk_budget_mb='auto'` maps <=16 GB->4096 and >=24 GB->8192 across engine & CLI."""
+    """`fs-pcfv`: default stays 2048 until `fs-8vbi`; opt-in `'auto'` maps <=16 GB->4096 and >=24 GB->8192 `mlx`-free."""
     import inspect
+    import os
+    import subprocess
+    import sys
 
     from fast_qwen4 import FastQwen4Engine
     from fast_qwen4 import cli as q4_cli
     from fast_qwen4 import engine as engine_mod
+    from fast_qwen4 import paths as paths_mod
     from fast_qwen4 import server as srv_mod
-    from fast_qwen4.engine import resolve_prefix_disk_budget_mb
+    from fast_qwen4.engine import (
+        _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB,
+        _DEFAULT_PREFIX_DISK_BUDGET_MB,
+        resolve_prefix_disk_budget_mb,
+    )
     from fast_shared.idle_evict import SubprocessIdleEngineManager
 
+    assert resolve_prefix_disk_budget_mb is paths_mod.resolve_prefix_disk_budget_mb
+    assert _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB == 4096
+    assert _DEFAULT_PREFIX_DISK_BUDGET_MB == 8192
+    assert resolve_prefix_disk_budget_mb() == 2048
+
     sig = inspect.signature(FastQwen4Engine.__init__)
-    assert sig.parameters["prefix_disk_budget_mb"].default == "auto"
+    assert sig.parameters["prefix_disk_budget_mb"].default == 2048
     assert sig.parameters["prefill_chunk_size"].default == "auto"
 
-    # Host bucket sweep (decimal & binary + unknown 0).
-    for host_bytes, exp_budget, exp_chunk in (
+    # Host bucket sweep (decimal & binary + unknown 0): default remains 2048; opt-in "auto" resolves 4096/8192.
+    for host_bytes, exp_auto_budget, exp_chunk in (
         (0, 4096, 512),
         (8_000_000_000, 4096, 256),
         (8 << 30, 4096, 256),
@@ -582,8 +595,9 @@ def test_pcfv_prefix_disk_budget_auto_buckets_overrides_and_cli_cpu(
         (48_000_000_000, 8192, 512),
         (48 << 30, 8192, 512),
     ):
-        assert resolve_prefix_disk_budget_mb("auto", host_bytes=host_bytes) == exp_budget
-        assert resolve_prefix_disk_budget_mb(" AUTO ", host_bytes=host_bytes) == exp_budget
+        assert resolve_prefix_disk_budget_mb("auto", host_bytes=host_bytes) == exp_auto_budget
+        assert resolve_prefix_disk_budget_mb(" AUTO ", host_bytes=host_bytes) == exp_auto_budget
+        assert resolve_prefix_disk_budget_mb(host_bytes=host_bytes) == 2048
         monkeypatch.setattr(engine_mod, "_metal_active", lambda: False)
         monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: host_bytes)
         stub_model = SimpleNamespace(
@@ -598,19 +612,33 @@ def test_pcfv_prefix_disk_budget_auto_buckets_overrides_and_cli_cpu(
         )
         stub_tok = SimpleNamespace(eos_token_id=0, endoftext_id=1, mapped_vocab_size=32)
         with FastQwen4Engine(model=stub_model, tokenizer=stub_tok, prefix_cache_mb=0) as eng:
-            assert eng.prefix_disk_budget_mb == exp_budget
+            assert eng.prefix_disk_budget_mb == 2048
             assert eng.prefill_chunk_size == exp_chunk
+        with FastQwen4Engine(
+            model=stub_model,
+            tokenizer=stub_tok,
+            prefix_cache_mb=0,
+            prefix_disk_budget_mb="auto",
+        ) as eng_auto_b:
+            assert eng_auto_b.prefix_disk_budget_mb == exp_auto_budget
+            assert eng_auto_b.prefill_chunk_size == exp_chunk
 
-    # Explicit overrides (including 0 = disabled writes) preserved verbatim; invalid rejected.
-    for val in (0, 64, 2048, 16384):
-        assert resolve_prefix_disk_budget_mb(val, host_bytes=48 << 30) == val
-        assert resolve_prefix_disk_budget_mb(val, host_bytes=8 << 30) == val
-    for bad in (-1, True, False, 1.5, "fast", None, "2048"):
+    # Explicit overrides (including 0 = disabled writes, np.integer) preserved verbatim; invalid rejected.
+    for val in (0, 64, 2048, 16384, np.int64(4096)):
+        assert resolve_prefix_disk_budget_mb(val, host_bytes=48 << 30) == int(val)
+        assert resolve_prefix_disk_budget_mb(val, host_bytes=8 << 30) == int(val)
+    for bad in (-1, True, False, np.bool_(True), np.bool_(False), 1.5, "fast", None, "2048"):
         with pytest.raises(ValueError, match="prefix_disk_budget_mb"):
             resolve_prefix_disk_budget_mb(bad)  # type: ignore[arg-type]
+    for bad_host in (True, False, np.bool_(True), np.bool_(False), -1, 1.5, "48"):
+        with pytest.raises(ValueError, match="host_bytes"):
+            resolve_prefix_disk_budget_mb("auto", host_bytes=bad_host)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="host_bytes"):
+            resolve_prefix_disk_budget_mb(2048, host_bytes=bad_host)  # type: ignore[arg-type]
 
     monkeypatch.setattr(engine_mod, "_metal_active", lambda: False)
     monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: 48 << 30)
+    monkeypatch.setattr(paths_mod, "host_phys_memory_bytes", lambda **_kw: 48 << 30)
     stub_m = SimpleNamespace(
         config=SimpleNamespace(hidden_size=2048, vocab_size=32, layer_types=[], eos_id=0),
         lm_head=None,
@@ -635,23 +663,40 @@ def test_pcfv_prefix_disk_budget_auto_buckets_overrides_and_cli_cpu(
     with FastQwen4Engine(
         model=stub_m,
         tokenizer=stub_t,
+        prefix_disk_dir=tmp_path / "default_48g",
+    ) as eng_def:
+        assert eng_def.prefix_disk_budget_mb == 2048
+        assert eng_def.prefix_disk_store is not None
+        assert eng_def.prefix_disk_store.disk_byte_budget == 2048 << 20
+
+    with FastQwen4Engine(
+        model=stub_m,
+        tokenizer=stub_t,
         prefix_disk_dir=tmp_path / "auto_48g",
+        prefix_disk_budget_mb="auto",
     ) as eng_auto:
         assert eng_auto.prefix_disk_budget_mb == 8192
         assert eng_auto.prefix_disk_store is not None
         assert eng_auto.prefix_disk_store.disk_byte_budget == 8192 << 20
 
-    # CLI default & idle-evict forwarding.
+    # CLI default stays 2048; opt-in --prefix-disk-budget-mb auto resolves via mlx-free paths helper.
     parser = q4_cli.build_parser()
     disk_dir = tmp_path / "cli_auto_disk"
     args_def = parser.parse_args(["serve", "--prefix-disk-dir", str(disk_dir)])
-    assert args_def.prefix_disk_budget_mb == "auto"
-    assert q4_cli._engine_kwargs(args_def, profile="interactive")["prefix_disk_budget_mb"] == 8192
-    assert "budget_mb=8192," in q4_cli._format_prefix_disk_status(args_def)
+    assert args_def.prefix_disk_budget_mb == 2048
+    assert q4_cli._engine_kwargs(args_def, profile="interactive")["prefix_disk_budget_mb"] == 2048
+    assert "budget_mb=2048," in q4_cli._format_prefix_disk_status(args_def)
 
-    monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: 16 << 30)
-    assert q4_cli._engine_kwargs(args_def, profile="interactive")["prefix_disk_budget_mb"] == 4096
-    assert "budget_mb=4096," in q4_cli._format_prefix_disk_status(args_def)
+    args_explicit_auto = parser.parse_args(
+        ["serve", "--prefix-disk-dir", str(disk_dir), "--prefix-disk-budget-mb", "auto"]
+    )
+    assert args_explicit_auto.prefix_disk_budget_mb == "auto"
+    assert q4_cli._engine_kwargs(args_explicit_auto, profile="interactive")["prefix_disk_budget_mb"] == 8192
+    assert "budget_mb=8192," in q4_cli._format_prefix_disk_status(args_explicit_auto)
+
+    monkeypatch.setattr(paths_mod, "host_phys_memory_bytes", lambda **_kw: 16 << 30)
+    assert q4_cli._engine_kwargs(args_explicit_auto, profile="interactive")["prefix_disk_budget_mb"] == 4096
+    assert "budget_mb=4096," in q4_cli._format_prefix_disk_status(args_explicit_auto)
 
     args_zero = parser.parse_args(
         ["serve", "--prefix-disk-dir", str(disk_dir), "--prefix-disk-budget-mb", "0"]
@@ -659,10 +704,6 @@ def test_pcfv_prefix_disk_budget_auto_buckets_overrides_and_cli_cpu(
     assert args_zero.prefix_disk_budget_mb == 0
     assert q4_cli._engine_kwargs(args_zero, profile="interactive")["prefix_disk_budget_mb"] == 0
 
-    args_explicit_auto = parser.parse_args(
-        ["serve", "--prefix-disk-dir", str(disk_dir), "--prefix-disk-budget-mb", "auto"]
-    )
-    assert args_explicit_auto.prefix_disk_budget_mb == "auto"
     for bad_cli in ("-1", "bogus", "1.5"):
         with pytest.raises(SystemExit):
             parser.parse_args(["serve", "--prefix-disk-budget-mb", bad_cli])
@@ -671,7 +712,7 @@ def test_pcfv_prefix_disk_budget_auto_buckets_overrides_and_cli_cpu(
     with pytest.raises(ValueError, match="prefix-disk-budget-mb"):
         q4_cli._validate_common_args(bad_ns)
 
-    # serve --idle-unload-sec receives resolved int (not "auto").
+    # serve --idle-unload-sec receives resolved int (2048 default, 8192 opt-in auto on 24 GB).
     seen_engines: list[Any] = []
 
     class _SpySrv:
@@ -688,24 +729,50 @@ def test_pcfv_prefix_disk_budget_auto_buckets_overrides_and_cli_cpu(
             pass
 
     monkeypatch.setattr(srv_mod, "FastQwen4Server", _SpySrv)
-    monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: 24 << 30)
-    args_idle = parser.parse_args(
-        ["serve", "--idle-unload-sec", "30", "--prefix-disk-dir", str(disk_dir)]
+    monkeypatch.setattr(paths_mod, "host_phys_memory_bytes", lambda **_kw: 24 << 30)
+    for extra, exp_mb in (([], 2048), (["--prefix-disk-budget-mb", "auto"], 8192)):
+        args_idle = parser.parse_args(
+            ["serve", "--idle-unload-sec", "30", "--prefix-disk-dir", str(disk_dir), *extra]
+        )
+        assert q4_cli._cmd_serve(args_idle, parser) == 0
+        out = capsys.readouterr().out
+        assert f"budget_mb={exp_mb}," in out
+        mgr = seen_engines[-1]
+        assert isinstance(mgr, SubprocessIdleEngineManager)
+        assert mgr._prefix_disk_budget_mb == exp_mb
+        assert mgr._factory_kwargs["prefix_disk_budget_mb"] == exp_mb
+
+    # Subprocess check: supervisor CLI parsing/validation/kwargs keep `mlx` and `numpy` out of `sys.modules`.
+    probe_dir = str(tmp_path / "mlx_free_probe")
+    code = (
+        "import sys\n"
+        "from fast_qwen4 import cli\n"
+        "p = cli.build_parser()\n"
+        f"base = ['serve', '--prefix-disk-dir', {probe_dir!r}, '--idle-unload-sec', '30', '--rolling-sse']\n"
+        "for extra in ([], ['--prefix-disk-budget-mb', 'auto'], ['--prefix-disk-budget-mb', '4096']):\n"
+        "    args = p.parse_args(base + extra)\n"
+        "    cli._validate_common_args(args)\n"
+        "    kw = cli._engine_kwargs(args, profile='interactive')\n"
+        "    assert isinstance(kw['prefix_disk_budget_mb'], int)\n"
+        "    assert 'budget_mb=' in cli._format_prefix_disk_status(args)\n"
+        "assert 'mlx' not in sys.modules and not any(k.startswith('mlx.') for k in sys.modules)\n"
+        "assert 'numpy' not in sys.modules\n"
     )
-    assert q4_cli._cmd_serve(args_idle, parser) == 0
-    out = capsys.readouterr().out
-    assert "budget_mb=8192," in out
-    mgr = seen_engines[-1]
-    assert isinstance(mgr, SubprocessIdleEngineManager)
-    assert mgr._prefix_disk_budget_mb == 8192
-    assert mgr._factory_kwargs["prefix_disk_budget_mb"] == 8192
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ),
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 def test_pcfv_prefix_disk_snapshot_budget_warning_cpu(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
 ) -> None:
-    """`fs-pcfv`: warn clearly when an estimated/flushed prefix snapshot exceeds `prefix_disk_budget_mb`."""
+    """`fs-pcfv`: warn clearly when estimated/flushed prefix bytes exceed `prefix_disk_budget_mb`."""
     import warnings
 
     from fast_qwen4 import FastQwen4Engine
@@ -737,17 +804,17 @@ def test_pcfv_prefix_disk_snapshot_budget_warning_cpu(
     monkeypatch.setattr(engine_mod, "_metal_active", lambda: True)
     monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: 48 << 30)
 
-    # 1. Explicit 2048 MiB warns on 512K (~3.0-3.2 GB) and deduplicates identical size, then warns again on 1M.
+    # 1. Default 2048 MiB warns on 512K (~3.3 GiB incl. transient BF16 pooled_keys), deduplicates, warns again on 1M.
     with FastQwen4Engine(
         model=stub_m,
         tokenizer=stub_t,
         kv_mode="q4_quarot",
         indexer_mode="rb2_112_32b",
+        indexer_transient_bf16_prefill=True,
         prefix_disk_dir=tmp_path / "warn_2048",
-        prefix_disk_budget_mb=2048,
     ) as eng:
-        est_512k = eng._estimate_prefix_snapshot_bytes(524_288)
-        assert (2048 << 20) < est_512k < (4096 << 20)
+        est_512k_tr = eng._estimate_prefix_snapshot_bytes(524_288, b_slots=1)
+        assert (2048 << 20) < est_512k_tr < (4096 << 20)
         with warnings.catch_warnings(record=True) as rec:
             warnings.simplefilter("always")
             assert eng._warn_if_prefix_snapshot_exceeds_budget(524_288) is True
@@ -756,6 +823,7 @@ def test_pcfv_prefix_disk_snapshot_budget_warning_cpu(
         assert len(rec) == 2
         assert "prefix_disk_budget_mb=2048" in str(rec[0].message)
         assert "524288" in str(rec[0].message)
+        assert "use 'auto' or >=" in str(rec[0].message)
         assert "1048576" in str(rec[1].message)
         # Below min_disk_tokens -> no warning.
         with warnings.catch_warnings(record=True) as rec_short:
@@ -763,7 +831,45 @@ def test_pcfv_prefix_disk_snapshot_budget_warning_cpu(
             assert eng._warn_if_prefix_snapshot_exceeds_budget(1024) is False
         assert rec_short == []
 
-    # 2. Auto budget (8192 on 48 GB, 4096 on 16 GB) and explicit 0 emit no warning at 512K.
+    # 2. Transient BF16 pooled_keys counted at B=1, and B>=2 with 'auto' resolves BF16 indexer (not 32B).
+    with FastQwen4Engine(
+        model=stub_m,
+        tokenizer=stub_t,
+        kv_mode="auto",
+        indexer_mode="auto",
+        indexer_transient_bf16_prefill=False,
+        prefix_disk_dir=tmp_path / "notr",
+    ) as eng_notr:
+        est_b1_notr = eng_notr._estimate_prefix_snapshot_bytes(524_288, b_slots=1)
+        est_b2_auto = eng_notr._estimate_prefix_snapshot_bytes(524_288, b_slots=2)
+        expected_pooled_bf16 = 10 * (524_288 // 4) * 128 * 2
+        expected_idx_32b = 10 * (524_288 // 4) * 32
+        assert est_512k_tr - est_b1_notr == expected_pooled_bf16
+        assert est_b2_auto - est_b1_notr == expected_pooled_bf16 - expected_idx_32b
+        # mode_capacity crossing 8K+ shifts kv_mode from bf16 to q4_quarot when prompt is just below threshold.
+        est_short_mode = eng_notr._estimate_prefix_snapshot_bytes(4096, b_slots=1, mode_capacity=4096)
+        est_long_mode = eng_notr._estimate_prefix_snapshot_bytes(4096, b_slots=1, mode_capacity=32_768)
+        assert est_long_mode < est_short_mode
+
+    # 3. Omit `'auto'` suggestion when already `'auto'` or when required MiB exceeds the host's `'auto'` budget.
+    monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: 16 << 30)
+    for tag, budget_arg in (("fixed_16g", 2048), ("auto_16g", "auto")):
+        with FastQwen4Engine(
+            model=stub_m,
+            tokenizer=stub_t,
+            kv_mode="q4_quarot",
+            indexer_mode="rb2_112_32b",
+            prefix_disk_dir=tmp_path / tag,
+            prefix_disk_budget_mb=budget_arg,
+        ) as eng_16:
+            with warnings.catch_warnings(record=True) as rec_1m:
+                warnings.simplefilter("always")
+                assert eng_16._warn_if_prefix_snapshot_exceeds_budget(1_048_576) is True
+            assert len(rec_1m) == 1
+            msg_1m = str(rec_1m[0].message)
+            assert "'auto'" not in msg_1m and "use >= " in msg_1m
+
+    # 4. Auto budget (8192 on 48 GB, 4096 on 16 GB) and explicit 0 emit no warning at 512K.
     for host_gib, budget_arg in ((48, "auto"), (16, "auto"), (48, 0)):
         monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: host_gib << 30)
         with FastQwen4Engine(
@@ -779,7 +885,8 @@ def test_pcfv_prefix_disk_snapshot_budget_warning_cpu(
                 assert eng_ok._warn_if_prefix_snapshot_exceeds_budget(524_288) is False
             assert rec_ok == []
 
-    # 3. `flush_prefix_disk` warns only when rejects increase AND RAM bytes_held > budget (not hits<2 rejects).
+    # 5. `flush_prefix_disk` handles `stats() -> None`, warns only on reject+bytes_held>budget with honest queued-total wording.
+    monkeypatch.setattr(engine_mod, "host_phys_memory_bytes", lambda **_kw: 48 << 30)
     with FastQwen4Engine(
         model=stub_m,
         tokenizer=stub_t,
@@ -788,29 +895,38 @@ def test_pcfv_prefix_disk_snapshot_budget_warning_cpu(
     ) as eng_fl:
         ds = SimpleNamespace(disk_admission_rejects=0)
 
-        def _make_ptree(held_bytes: int):
+        def _make_ptree(stats_ret: dict[str, int] | None):
             def _flush() -> int:
                 ds.disk_admission_rejects += 1
                 return 0
 
             return SimpleNamespace(
                 disk_store=ds,
-                stats=lambda: {"bytes_held": held_bytes},
+                stats=lambda: stats_ret,
                 flush_to_disk=_flush,
             )
 
-        eng_fl._rolling_cache[(1, "fp32")] = SimpleNamespace(prefix_tree=_make_ptree(4 << 20))
+        eng_fl._rolling_cache[(1, "fp32")] = SimpleNamespace(prefix_tree=_make_ptree(None))
+        with warnings.catch_warnings(record=True) as rec_none:
+            warnings.simplefilter("always")
+            assert eng_fl.flush_prefix_disk() == 0
+        assert rec_none == []
+
+        eng_fl._rolling_cache[(1, "fp32")] = SimpleNamespace(prefix_tree=_make_ptree({"bytes_held": 4 << 20}))
         with warnings.catch_warnings(record=True) as rec_low:
             warnings.simplefilter("always")
             assert eng_fl.flush_prefix_disk() == 0
         assert rec_low == []
 
-        eng_fl._rolling_cache[(1, "fp32")] = SimpleNamespace(prefix_tree=_make_ptree(32 << 20))
+        eng_fl._rolling_cache[(1, "fp32")] = SimpleNamespace(prefix_tree=_make_ptree({"bytes_held": 32 << 20}))
         with warnings.catch_warnings(record=True) as rec_hi:
             warnings.simplefilter("always")
             assert eng_fl.flush_prefix_disk() == 0
         assert len(rec_hi) == 1
-        assert "prefix_disk_budget_mb=16" in str(rec_hi[0].message)
+        fl_msg = str(rec_hi[0].message)
+        assert "prefix_disk_budget_mb=16" in fl_msg
+        assert "queued PrefixTree" in fl_msg
+        assert "admission" in fl_msg
         eng_fl._rolling_cache.clear()
 
 
@@ -1038,7 +1154,7 @@ def test_2bq2_qsa_indexer_select_forwards_complete_host_zero_sync_cpu(
     assert np.array_equal(orig_asarray(sel_ch.blocks), orig_asarray(ref_sel.blocks))
     assert np.array_equal(orig_asarray(sel_mc.blocks), orig_asarray(ref_sel.blocks))
 
-    # Caller wiring: `Qwen4QSAIndexer.__call__` & `Qwen4SparseAttention` (uncached, cached ragged, exact verify, `_call_fast_b1`).
+    # Caller wiring: `Qwen4QSAIndexer.__call__` & `Qwen4SparseAttention` (uncached, cached ragged, exact singleton verify, shared-prefix `pre_len > 0`).
     attn = Qwen4SparseAttention(
         64,
         n_heads=4,
@@ -1065,12 +1181,18 @@ def test_2bq2_qsa_indexer_select_forwards_complete_host_zero_sync_cpu(
         mp.setattr(qim.np, "asarray", _spy_asarray)
         sync_calls = 0
 
-        # 1. `Qwen4QSAIndexer.__call__`
+        # 1. `Qwen4QSAIndexer.__call__` and uncached `Qwen4SparseAttention.__call__`
         x_idx = (mx.random.normal((2, 24, 64)) * 0.2).astype(mx.bfloat16)
         sel_u = attn.indexer(x_idx)
         assert sel_u is not None
         mx.eval(sel_u.blocks)  # guard: allow-eval
         assert sync_calls == 0 and "complete_host" in seen_kw[-1]
+
+        seen_before_u = len(seen_kw)
+        y_u = attn(x_idx)
+        mx.eval(y_u)  # guard: allow-eval
+        assert len(seen_kw) == seen_before_u + 1 and "complete_host" in seen_kw[-1]
+        assert sync_calls == 0
 
         # 2. `Qwen4SparseAttention.__call__` cached ragged + padded `B=2` (`_run_sparse`)
         cache = BatchQSAKVCache(2, 64, 2, 16, 32, compress_ratio=4, dtype=mx.bfloat16)
@@ -1088,6 +1210,16 @@ def test_2bq2_qsa_indexer_select_forwards_complete_host_zero_sync_cpu(
         mx.eval(y_ex)  # guard: allow-eval
         assert len(seen_kw) == seen_before + 2
         assert all(isinstance(kw.get("complete_host"), int) for kw in seen_kw[seen_before:])
+        assert sync_calls == 0
+
+        # 4. `Qwen4SparseAttention.__call__` with attached shared prefix (`pre_len > 0`)
+        c_sp = BatchQSAKVCache(2, 64, 2, 16, 32, compress_ratio=4, dtype=mx.bfloat16)
+        snap = c_ex.snapshot_slot(0, stop=12)
+        assert c_sp.attach_shared_prefix(snap) == 12
+        seen_before_sp = len(seen_kw)
+        y_sp = attn((mx.random.normal((2, 8, 64)) * 0.2).astype(mx.bfloat16), cache=c_sp)
+        mx.eval(y_sp)  # guard: allow-eval
+        assert len(seen_kw) == seen_before_sp + 1 and "complete_host" in seen_kw[-1]
         assert sync_calls == 0
 
     # Verify `_host_complete_matrix` with `pre_len > 0` and `padding > end` never underestimates device formula.

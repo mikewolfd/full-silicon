@@ -44,9 +44,10 @@ def _parse_prefix_disk_budget_mb(raw: str) -> int | str:
 
 
 def _resolve_cli_prefix_disk_budget_mb(args: argparse.Namespace) -> int:
-    from .engine import resolve_prefix_disk_budget_mb
+    from .paths import resolve_prefix_disk_budget_mb
 
-    raw = getattr(args, "prefix_disk_budget_mb", "auto")
+    # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
+    raw = getattr(args, "prefix_disk_budget_mb", 2048)
     try:
         return resolve_prefix_disk_budget_mb(raw)
     except ValueError as exc:
@@ -72,8 +73,9 @@ def _add_prefix_disk_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--prefix-disk-budget-mb",
         type=_parse_prefix_disk_budget_mb,
-        default="auto",
-        help="Maximum L2 SSD prefix cache budget in MiB, or 'auto' (8192 on >=24 GB, 4096 on <=16 GB; 0 disables writes; default: auto)",
+        # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
+        default=2048,
+        help="Maximum L2 SSD prefix cache budget in MiB, or opt-in 'auto' (8192 on >=24 GB, 4096 on <=16 GB; 0 disables writes; default: 2048)",
     )
     parser.add_argument(
         "--prefix-disk-min-tokens",

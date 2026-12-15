@@ -315,7 +315,7 @@ def test_qsa_call_end_to_end_wiring_and_cpu_safety_cpu(
             mp.setattr(
                 layer.indexer,
                 "select",
-                lambda iq, pooled, pos, ends, pad_arr, key_len: QSASelection(
+                lambda iq, pooled, pos, ends, pad_arr, key_len, **_k: QSASelection(
                     mx.zeros((iq.shape[0], iq.shape[1], 512), dtype=mx.int32),
                     mx.maximum(ends - pad_arr[:, None], 0) // 4,
                     ends,
