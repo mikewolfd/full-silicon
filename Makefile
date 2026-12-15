@@ -181,6 +181,10 @@ test-cpu: hw-check
 		tests/test_ldlq_control_and_fixtures_cpu.py \
 		packages/fast-shared/tests/test_rushton_mm_allocator_cpu.py \
 		packages/fast-shared/tests/test_revchol_ldlq_cpu.py \
+		packages/fast-shared/tests/test_bucketable_linear_and_shape_manifest_cpu.py \
+		packages/fast-shared/tests/test_slc_and_domain_batching_cpu.py \
+		packages/fast-shared/tests/test_rco_multibudget_cpu.py \
+		packages/fast-qwen4/tests/test_qwen4_16gb_residency_cpu.py \
 		packages/fast-shared/tests/test_ficg_dead_channels_cpu.py \
 		packages/fast-shared/tests/test_cold_head_l7rs_cpu.py \
 		packages/fast-shared/tests/test_uma_candidate_head_cpu.py \

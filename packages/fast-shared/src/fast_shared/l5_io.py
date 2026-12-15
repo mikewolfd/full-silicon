@@ -943,15 +943,6 @@ register_bucketable_linear(
 )
 
 
-def build_l5_bucketed_linear_group(
-    named_linears: Sequence[tuple[str, nn.Module]],
-    *,
-    enable_fusion: bool = True,
-) -> SpecBucketedLinearGroup:
-    """Temporary forwarding shim to `SpecBucketedLinearGroup`; removed atomically by Integrator 3."""
-    return SpecBucketedLinearGroup(named_linears, enable_fusion=enable_fusion)
-
-
 def extract_l5_linear_tensors(
     mod: L5Linear | L5D8Linear,
     key_prefix: str,
@@ -3109,7 +3100,6 @@ __all__ = [
     "VALID_L5_CODECS",
     "VALID_L5_MANIFEST_FORMAT_VERSIONS",
     "VALID_L5_MANIFEST_KINDS",
-    "build_l5_bucketed_linear_group",
     "collect_h_diag_map",
     "concat_compatible_l5_linears",
     "discover_l5_layer_files",
