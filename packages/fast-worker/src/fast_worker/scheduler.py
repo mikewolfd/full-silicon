@@ -42,6 +42,14 @@ _THERMAL_PENALTY: dict[str, float] = {
 ANE_LIGHT_COEXEC_MAX_MEM_GB = 1.0
 STRICT_MAX_AGX_UTIL_PCT = 5.0
 
+_CAPACITY_BLOCK_PREFIXES: tuple[str, ...] = (
+    "cpu_cores_exhausted(",
+    "uma_budget_exceeded(",
+    "free_uma_below_floor(",
+    "sme2_units_exhausted(",
+    "cpu_headroom(",
+)
+
 
 def _thermal_rank(state: str | None) -> int:
     if state is None:
@@ -1057,6 +1065,109 @@ class BoPFAgedSJFPolicy:
         total = coolness + drfh_headroom + locality + fit_bonus
         return NodeScore(node_id=node.node_id, score=round(total, 4), breakdown=breakdown)
 
+    @staticmethod
+    def _make_idle_node_snapshot(
+        node: NodeRecord,
+        active_jobs_on_node: Sequence[JobRecord],
+    ) -> NodeRecord:
+        tel = node.telemetry
+        active_mem = sum(j.mem_gb for j in active_jobs_on_node)
+        active_cores = sum(j.cpu_cores for j in active_jobs_on_node)
+        idle_free_uma = (
+            min(node.caps.mem_gb, tel.free_uma_gb + active_mem)
+            if (tel.free_uma_gb is not None and active_mem > 0.0)
+            else tel.free_uma_gb
+        )
+        # Sampled idle_cpu_cores already reflects tel.active_cpu_cores; newly claimed
+        # jobs since sampled_at have not yet reduced tel.idle_cpu_cores.
+        sampled_active_cores = min(active_cores, max(0, int(tel.active_cpu_cores)))
+        idle_cpu_cores = (
+            min(float(node.caps.cpu_cores), tel.idle_cpu_cores + sampled_active_cores)
+            if (
+                tel.idle_cpu_cores is not None
+                and sampled_active_cores > 0
+                and node.caps.cpu_cores > 0
+            )
+            else tel.idle_cpu_cores
+        )
+        idle_burden = (
+            BurdenState.IDLE
+            if tel.burden_state in (BurdenState.BUSY_MANAGED, BurdenState.RESERVING_STRICT)
+            else tel.burden_state
+        )
+        return replace(
+            node,
+            reserved_strict_job_id=None,
+            telemetry=replace(
+                tel,
+                burden_state=idle_burden,
+                free_uma_gb=idle_free_uma,
+                idle_cpu_cores=idle_cpu_cores,
+                active_jobs=0,
+                active_mem_gb=0.0,
+                active_cpu_cores=0,
+                active_gpu_slots=0,
+                active_ane_slots=0,
+            ),
+        )
+
+    def _cand_blocks_capacity_waiter(
+        self,
+        idle_node: NodeRecord,
+        cap_job: JobRecord,
+        cap_queue: QueueConfig,
+        cap_reason: str,
+        cand: JobRecord,
+        now: float,
+    ) -> bool:
+        """Return True iff admitting ``cand`` contends with ``cap_job``'s scarce resource drain."""
+        if cap_reason.startswith(("cpu_cores_exhausted(", "cpu_headroom(")):
+            if cand.cpu_cores > 0 and (
+                cand.queue == cap_job.queue
+                or cand.workload_class in CPU_WORKLOAD_CLASSES
+                or cand.workload_class in MEM_WORKLOAD_CLASSES
+            ):
+                return True
+        elif cap_reason.startswith(("uma_budget_exceeded(", "free_uma_below_floor(")):
+            if cand.mem_gb > 0.0 and (
+                cand.queue == cap_job.queue
+                or cand.workload_class in MEM_WORKLOAD_CLASSES
+                or cand.workload_class in CPU_WORKLOAD_CLASSES
+                or cand.workload_class in GPU_WORKLOAD_CLASSES
+            ):
+                return True
+        elif cap_reason.startswith("sme2_units_exhausted("):
+            if bool(cand.require.get("uses_sme2") or cand.prefer.get("uses_sme2")):
+                return True
+
+        # Cross-queue co-existence guard: even on a different queue, reject backfill if
+        # running ``cand`` alone on the drained node would still prevent ``cap_job`` from admitting.
+        idle_tel = idle_node.telemetry
+        cand_free_uma = (
+            max(0.0, idle_tel.free_uma_gb - cand.mem_gb)
+            if idle_tel.free_uma_gb is not None
+            else None
+        )
+        cand_idle_cores = (
+            max(0.0, idle_tel.idle_cpu_cores - cand.cpu_cores)
+            if idle_tel.idle_cpu_cores is not None
+            else None
+        )
+        node_with_cand = replace(
+            idle_node,
+            telemetry=replace(
+                idle_tel,
+                free_uma_gb=cand_free_uma,
+                idle_cpu_cores=cand_idle_cores,
+                active_jobs=1,
+                active_mem_gb=cand.mem_gb,
+                active_cpu_cores=cand.cpu_cores,
+                active_gpu_slots=1 if cand.workload_class in GPU_WORKLOAD_CLASSES else 0,
+                active_ane_slots=1 if cand.workload_class in ANE_WORKLOAD_CLASSES else 0,
+            ),
+        )
+        return not self.can_node_admit(node_with_cand, cap_queue, cap_job, [cand], now=now).admitted
+
     def _has_strictly_higher_priority_waiter(
         self,
         node: NodeRecord,
@@ -1071,32 +1182,7 @@ class BoPFAgedSJFPolicy:
         owner_usage_sec: Mapping[str, float] | None = None,
     ) -> bool:
         """True if a strictly higher-urgency non-strict job can run on ``node`` once active jobs finish."""
-        tel = node.telemetry
-        active_mem = sum(j.mem_gb for j in active_jobs_on_node)
-        idle_free_uma = (
-            min(node.caps.mem_gb, tel.free_uma_gb + active_mem)
-            if (tel.free_uma_gb is not None and active_mem > 0.0)
-            else tel.free_uma_gb
-        )
-        idle_burden = (
-            BurdenState.IDLE
-            if tel.burden_state in (BurdenState.BUSY_MANAGED, BurdenState.RESERVING_STRICT)
-            else tel.burden_state
-        )
-        idle_node = replace(
-            node,
-            reserved_strict_job_id=None,
-            telemetry=replace(
-                tel,
-                burden_state=idle_burden,
-                free_uma_gb=idle_free_uma,
-                active_jobs=0,
-                active_mem_gb=0.0,
-                active_cpu_cores=0,
-                active_gpu_slots=0,
-                active_ane_slots=0,
-            ),
-        )
+        idle_node = self._make_idle_node_snapshot(node, active_jobs_on_node)
         for job in queued_jobs:
             if job.job_id == strict_job_id or job.state != JobState.QUEUED:
                 continue
@@ -1252,6 +1338,8 @@ class BoPFAgedSJFPolicy:
         admissible: list[tuple[JobScore, JobRecord]] = []
         strict_drain: list[tuple[JobScore, JobRecord, str]] = []
         strict_settling: list[tuple[JobScore, JobRecord, str]] = []
+        capacity_blocked: list[tuple[JobScore, JobRecord, QueueConfig, str]] = []
+        idle_node: NodeRecord | None = None
         swap_delta_now = (
             float(node.telemetry.swap_delta_10s_mib)
             if node.telemetry.swap_delta_10s_mib is not None
@@ -1322,6 +1410,27 @@ class BoPFAgedSJFPolicy:
                         decision.reason,
                     )
                 )
+            elif (
+                active_jobs_on_node
+                and decision.reason.startswith(_CAPACITY_BLOCK_PREFIXES)
+            ):
+                if idle_node is None:
+                    idle_node = self._make_idle_node_snapshot(node, active_jobs_on_node)
+                if self.can_node_admit(idle_node, queue, job, (), now=now).admitted:
+                    capacity_blocked.append(
+                        (
+                            self.score_job(
+                                job,
+                                queue,
+                                now,
+                                owner_configs=owner_configs,
+                                owner_usage_sec=owner_usage_sec,
+                            ),
+                            job,
+                            queue,
+                            decision.reason,
+                        )
+                    )
 
         admissible.sort(key=lambda pair: pair[0].sort_key)
         strict_drain.sort(key=lambda triple: triple[0].sort_key)
@@ -1389,17 +1498,65 @@ class BoPFAgedSJFPolicy:
         if not admissible:
             return SelectionResult(selected_job=None, reason="no_eligible_jobs")
 
-        winner_score, winner = admissible[0]
+        # EASY-style Band-0 / higher-urgency capacity reservation & drain (fs-hadt):
+        # When a multi-slot CPU/MEM waiter is capacity-blocked ONLY by active jobs on
+        # this node (and would admit once active jobs drain) and holds Band-0 starvation
+        # promotion, strict FIFO (effective_max_jumps == 0), or strictly higher urgency,
+        # prevent lower-ranked candidates that consume its scarce resource from backfilling
+        # indefinitely around it.
+        if capacity_blocked:
+            capacity_blocked.sort(key=lambda quad: quad[0].sort_key)
+            assert idle_node is not None
+            filtered_admissible: list[tuple[JobScore, JobRecord]] = []
+            first_blocker: tuple[JobScore, str] | None = None
+            for cand_score, cand_job in admissible:
+                blocked_by: tuple[JobScore, str] | None = None
+                for cap_score, cap_job, cap_q, cap_reason in capacity_blocked:
+                    if cap_score.sort_key >= cand_score.sort_key:
+                        break
+                    must_reserve = (
+                        cap_score.starvation_promoted
+                        or cap_score.effective_max_jumps == 0
+                        or cap_score.effective_priority < cand_score.effective_priority
+                    )
+                    if not must_reserve:
+                        continue
+                    if self._cand_blocks_capacity_waiter(
+                        idle_node, cap_job, cap_q, cap_reason, cand_job, now
+                    ):
+                        blocked_by = (cap_score, cap_reason)
+                        break
+                if blocked_by is None:
+                    filtered_admissible.append((cand_score, cand_job))
+                elif first_blocker is None:
+                    first_blocker = blocked_by
+            if not filtered_admissible:
+                assert first_blocker is not None
+                blk_score, blk_reason = first_blocker
+                return SelectionResult(
+                    selected_job=None,
+                    score=blk_score,
+                    needs_strict_drain=False,
+                    reserved_job=None,
+                    reason=f"capacity_drain:{blk_reason}",
+                )
+            winner_score, winner = filtered_admissible[0]
+        else:
+            winner_score, winner = admissible[0]
 
         # Exact BoPF jump accounting:
         # Increment jumps_suffered ONLY for queued jobs in the SAME queue that:
         #   1) were enqueued strictly earlier than the claimed job,
         #   2) have equal or lower effective urgency
         #      (other_score.effective_priority >= winner_score.effective_priority), AND
-        #   3) were either directly eligible on THIS node (`admissible`) OR waiting solely
-        #      on brief post-job settle (`strict_settling`, zero external contenders/flock).
-        jumped_candidates: list[tuple[JobScore, JobRecord]] = list(admissible[1:])
+        #   3) were either directly eligible on THIS node (`admissible`), waiting solely
+        #      on brief post-job settle (`strict_settling`, zero external contenders/flock),
+        #      or capacity-blocked solely by active jobs on THIS node (`capacity_blocked`).
+        jumped_candidates: list[tuple[JobScore, JobRecord]] = [
+            (sc, jb) for sc, jb in admissible if jb.job_id != winner.job_id
+        ]
         jumped_candidates.extend((sc, jb) for sc, jb, _ in strict_settling)
+        jumped_candidates.extend((sc, jb) for sc, jb, _, _ in capacity_blocked)
         jumped_job_ids = [
             other.job_id
             for other_score, other in jumped_candidates

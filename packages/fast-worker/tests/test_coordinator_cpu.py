@@ -2219,6 +2219,124 @@ def test_status_why_surfaces_pending_restart_when_idle_and_clears_after_timeout_
         assert c_m4_after.job is not None and c_m4_after.job.job_id == j_queued.job_id
 
 
+def test_fs_lucn_head_bundle_dedup_and_legacy_405_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-lucn: HEAD /v1/bundles/{sha256} skips repeat upload bytes and falls back cleanly on 404/405."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from fast_worker.coordinator import _CoordinatorRequestHandler
+    from fast_worker.sync import HttpBundleSyncer, pack_bundle
+
+    post_uploads = 0
+    orig_upload = _CoordinatorRequestHandler._handle_upload_bundle
+
+    def _counted_upload(self: Any) -> None:
+        nonlocal post_uploads
+        post_uploads += 1
+        orig_upload(self)
+
+    monkeypatch.setattr(_CoordinatorRequestHandler, "_handle_upload_bundle", _counted_upload)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "app.py").write_text("print('dedup')\n", encoding="utf-8")
+    payload, sha = pack_bundle(ws)
+
+    with _make_server(tmp_path / "coord_dedup") as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+
+        # 1. HEAD returns 404 (no body) before upload -> bundle_exists is False.
+        assert client.bundle_exists(sha) is False
+        assert post_uploads == 0
+
+        # 2. First upload misses HEAD (404) -> falls back to POST -> stores bundle.
+        up1 = client.upload_bundle(payload, sha256=sha)
+        assert up1["bundle_id"] == sha
+        assert post_uploads == 1
+        assert client.bundle_exists(sha) is True
+
+        # 3. Second upload & HttpBundleSyncer.prepare_submit hit HEAD 200 -> ZERO POST upload bytes!
+        up2 = client.upload_bundle(payload, sha256=sha)
+        assert up2["bundle_id"] == sha
+        assert up2.get("deduplicated") is True
+        assert post_uploads == 1
+
+        syncer = HttpBundleSyncer()
+        bid = syncer.prepare_submit(ws, client)
+        assert bid == sha
+        assert post_uploads == 1
+        assert client.download_bundle(sha) == payload
+
+        # 4. SHA-256 mismatch against an ALREADY-STORED bundle still skips HEAD and fails 400!
+        with pytest.raises(ValidationError):
+            client.upload_bundle(b"corrupt-different-bytes", sha256=sha)
+        assert post_uploads == 2  # rejected on server
+
+        # 5. Truncated on-disk bundle causes HEAD to return 404 so client re-uploads and heals.
+        bundle_file = srv._bundles_dir / f"{sha}.tar.gz"
+        bundle_file.write_bytes(b"short")
+        assert client.bundle_exists(sha) is False
+        up_heal = client.upload_bundle(payload, sha256=sha)
+        assert up_heal["bundle_id"] == sha
+        assert post_uploads == 3
+        assert client.download_bundle(sha) == payload
+
+        # 6. Bad bearer token on HEAD still fails fast with 401 AuthError (never swallowed as 404).
+        bad_client = HttpCoordinatorClient(srv.url, "wrong-token")
+        with pytest.raises(AuthError):
+            bad_client.bundle_exists(sha)
+
+    # 7. Legacy coordinator returning 405 on HEAD falls back cleanly to POST.
+    legacy_events: list[str] = []
+
+    class _Legacy405Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_HEAD(self) -> None:
+            legacy_events.append(f"HEAD {self.path}")
+            self.send_response(405)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            legacy_events.append(f"POST {self.path}")
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            digest = hashlib.sha256(raw).hexdigest()
+            body = json.dumps(
+                {"bundle_id": digest, "sha256": digest, "size_bytes": len(raw)}
+            ).encode("utf-8")
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+    legacy_srv = HTTPServer(("127.0.0.1", 0), _Legacy405Handler)
+    legacy_port = legacy_srv.server_address[1]
+    legacy_thread = threading.Thread(target=legacy_srv.serve_forever, daemon=True)
+    legacy_thread.start()
+    try:
+        legacy_client = HttpCoordinatorClient(f"http://127.0.0.1:{legacy_port}", "tok")
+        assert legacy_client.bundle_exists(sha) is False
+        resp = legacy_client.upload_bundle(payload, sha256=sha)
+        assert resp["bundle_id"] == sha
+        assert legacy_events == [
+            f"HEAD /v1/bundles/{sha}",
+            f"HEAD /v1/bundles/{sha}",
+            "POST /v1/bundles",
+        ]
+    finally:
+        legacy_srv.shutdown()
+        legacy_srv.server_close()
+        legacy_thread.join(timeout=2.0)
+
+
+
 
 
 
