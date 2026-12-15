@@ -26,6 +26,7 @@ import pytest
 from fast_shared import _selective_risk as sr
 from fast_shared import croq
 from fast_shared.croq import (
+    ScoreSDRSelectionResult,
     SelectiveRiskCalibration,
     binom_cdf_le,
     build_fit_candidate_thresholds,
@@ -36,7 +37,10 @@ from fast_shared.croq import (
     clopper_pearson_ucb,
     dkw_epsilon,
     dkw_epsilon_onesided,
+    ebh_select,
     hoeffding_kl_ucb,
+    score_sdr_evalues,
+    select_batch_score_sdr,
 )
 
 CI_MC_TRIALS: int = 300
@@ -140,7 +144,7 @@ def test_pure_stdlib_and_croq_reexports() -> None:
     assert imported - stdlib == set(), f"Non-stdlib imports detected: {sorted(imported - stdlib)}"
 
     # Every public symbol in _selective_risk.__all__ is re-exported identically on fast_shared.croq
-    assert len(sr.__all__) == 19
+    assert len(sr.__all__) == 23
     for sym in sr.__all__:
         assert sym in croq.__all__, f"{sym!r} missing from fast_shared.croq.__all__"
         assert getattr(croq, sym) is getattr(sr, sym), f"{sym!r} mismatch between croq and _selective_risk"
@@ -157,9 +161,9 @@ def test_pure_stdlib_and_croq_reexports() -> None:
                 "sys.modules['_sr_probe'] = mod; "
                 "spec.loader.exec_module(mod); "
                 "assert 'numpy' not in sys.modules and 'mlx' not in sys.modules; "
-                "assert hasattr(mod, 'calibrate_scrc_pac_dkw'); "
+                "assert hasattr(mod, 'calibrate_scrc_pac_dkw') and hasattr(mod, 'select_batch_score_sdr'); "
                 "import fast_shared._selective_risk as pkg_m; "
-                "assert 'mlx' not in sys.modules and hasattr(pkg_m, 'calibrate_scrc_pac_dkw')"
+                "assert 'mlx' not in sys.modules and hasattr(pkg_m, 'select_batch_score_sdr')"
             ),
         ],
         check=True,
@@ -702,3 +706,512 @@ def test_split_crc_subnormal_and_extreme_alpha_no_overflow() -> None:
     assert cal_dkw.feasible is False and cal_dkw.abstained is True and cal_dkw.min_n_required is not None
     assert math.isfinite(float(cal_dkw.details["dkw_eps"]))
     assert cal_dkw.to_json()
+
+
+# ---------------------------------------------------------------------------
+# 7. Batch SCoRE-SDR Risk-Adjusted E-Values + Exact e-BH (Bai & Jin 2026)
+# ---------------------------------------------------------------------------
+
+
+def _bruteforce_score_sdr_evalues(
+    cal_scores: list[float],
+    cal_losses: list[float],
+    test_scores: list[float],
+    *,
+    gamma: float,
+    loss_upper_bound: float,
+    is_binary: bool,
+    n_grid: int = 500,
+) -> list[float]:
+    """Direct O(m * G * (N + m)^2) brute-force Eq. 5.1 / Cor. 5.4 oracle for parity verification."""
+    n = len(cal_scores)
+    m = len(test_scores)
+    M = sorted(set(cal_scores) | set(test_scores))
+    ell_vals = [loss_upper_bound] if is_binary else [loss_upper_bound * g / float(n_grid) for g in range(n_grid + 1)]
+    out: list[float] = []
+    for j in range(m):
+        sj = test_scores[j]
+        min_e = math.inf
+        for ell in ell_vals:
+            t_star = -math.inf
+            for t in M:
+                num = (ell if sj <= t else 0.0) + sum(lv for s, lv in zip(cal_scores, cal_losses) if s <= t)
+                den = 1 + sum(1 for k, sk in enumerate(test_scores) if k != j and sk <= t)
+                if (num / float(den)) * (float(m) / float(n + 1)) <= gamma + 1e-12:
+                    t_star = t
+            if sj > t_star:
+                min_e = 0.0
+                break
+            den_e = ell + sum(lv for s, lv in zip(cal_scores, cal_losses) if s <= t_star)
+            e_val = float(n + 1) / den_e if den_e > 0.0 else math.inf
+            if e_val < min_e:
+                min_e = e_val
+        out.append(min_e)
+    return out
+
+
+def test_ebh_and_score_sdr_exact_algebraic_and_validation() -> None:
+    """Hand-verified e-BH & SCoRE-SDR algebra, ties, NaN/None fail-closed, scale invariance, and brute-force parity."""
+    # 1. Exact e-BH hand-verified examples
+    # Empty -> fail-closed
+    assert ebh_select([], alpha=0.10) == ((), math.inf)
+
+    # Exact tie at k=2: m=3, alpha=0.3 -> thresholds k=1: 10.0, k=2: 5.0, k=3: 10/3
+    idx, thr = ebh_select([5.0, 0.0, 5.0], alpha=0.3)
+    assert idx == (0, 2) and thr == pytest.approx(5.0, rel=1e-15)
+
+    # Strict 1-ULP below threshold fails closed (never anti-conservative)
+    below_5 = math.nextafter(5.0, 0.0)
+    assert ebh_select([below_5, 0.0, 5.0], alpha=0.3) == ((), math.inf)
+
+    # All selected: m=4, alpha=0.25 -> k=4 threshold = 4.0
+    idx_all, thr_all = ebh_select([4.0, 6.0, 4.0, 10.0], alpha=0.25)
+    assert idx_all == (0, 1, 2, 3) and thr_all == pytest.approx(4.0, rel=1e-15)
+
+    # Non-finite / negative / None handling: NaN/None/negative/-inf -> 0.0, +inf -> eligible
+    idx_inf, thr_inf = ebh_select([math.nan, None, -10.0, -math.inf, math.inf, 12.0], alpha=0.25)
+    # m=6, alpha=0.25 -> k=1: 24.0 (+inf passes), k=2: 12.0 (12.0 passes!), k=3: 8.0 (0.0 fails)
+    assert idx_inf == (4, 5) and thr_inf == pytest.approx(12.0, rel=1e-15)
+
+    assert ebh_select([math.nan, None, -1.0, -math.inf], alpha=0.10) == ((), math.inf)
+
+    # 2. Hand-verified SCoRE-SDR binary & tie example
+    # n=9, m=4, alpha=0.25 -> (n+1)=10.
+    # Safe cluster at s=0.1 (5 cal with loss=0), bad cluster at s=0.5 (4 cal with loss=1).
+    # Test scores: [0.1, 0.1, 0.5, math.nan, None, math.inf, -math.inf] -> m=7
+    cal_s = [0.1] * 5 + [0.5] * 4
+    cal_l = [0.0] * 5 + [1.0] * 4
+    test_s: list[float | None] = [0.1, 0.1, 0.5, math.nan, None, math.inf, -math.inf]
+    # At t=0.1: A=0, C=2, FR(0.1; 1) = (1 / 2) * (7 / 10) = 0.35 <= 0.40 -> feasible!
+    # At t=0.5: A=4, C=3, FR(0.5; 1) = (5 / 3) * (7 / 10) = 7/6 > 0.40 -> infeasible!
+    # Surviving (s <= 0.1) get E = 10 / (1 + 0) = 10.0; e-BH at k=2 requires 7 / (0.40 * 2) = 8.75 <= 10.0!
+    res = select_batch_score_sdr(cal_s, cal_l, test_s, alpha=0.40, loss_upper_bound=1.0)
+    assert res.feasible is True
+    assert res.n_calibration == 9 and res.n_test == 7 and res.n_selected == 2
+    assert res.selected_indices == (0, 1)
+    assert res.selected_mask == (True, True, False, False, False, False, False)
+    assert res.e_values == (10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert res.selection_rate == pytest.approx(2.0 / 7.0, rel=1e-15)
+    assert res.ebh_threshold == pytest.approx(7.0 / (0.40 * 2.0), rel=1e-15)
+
+    # All-NaN / empty test batch fails closed
+    res_nan = select_batch_score_sdr(cal_s, cal_l, [math.nan, None], alpha=0.20)
+    assert res_nan.feasible is False and res_nan.selected_indices == () and res_nan.ebh_threshold == math.inf
+    assert res_nan.e_values == (0.0, 0.0) and res_nan.selection_rate == 0.0
+    res_empty = select_batch_score_sdr(cal_s, cal_l, [], alpha=0.20)
+    assert res_empty.feasible is False and res_empty.n_test == 0 and res_empty.selected_indices == ()
+    assert res_empty.ebh_threshold == math.inf and res_empty.selection_rate == 0.0
+
+    # Structurally infeasible small n vs feasible-but-high-loss abstention
+    res_infeas = select_batch_score_sdr([0.1, 0.2, 0.3], [0.0, 0.0, 0.0], [0.1, 0.2], alpha=0.10)
+    assert res_infeas.feasible is False and res_infeas.n_selected == 0 and res_infeas.ebh_threshold == math.inf
+    res_abstain = select_batch_score_sdr([0.1] * 20, [1.0] * 20, [0.1] * 5, alpha=0.10)
+    assert res_abstain.feasible is True and res_abstain.n_selected == 0 and res_abstain.ebh_threshold == math.inf
+
+    # 3. Scale invariance across B in {1e-13, 1e-6, 0.5, 2.5}
+    rng_sc = random.Random(31415)
+    sc_cs = [rng_sc.random() for _ in range(80)]
+    sc_cl_1 = [0.0 if s < 0.7 else rng_sc.uniform(0.2, 1.0) for s in sc_cs]
+    sc_ts = [rng_sc.random() for _ in range(32)]
+    ref_sc = select_batch_score_sdr(sc_cs, sc_cl_1, sc_ts, alpha=0.10, loss_upper_bound=1.0, is_binary=False)
+    assert ref_sc.n_selected > 0
+    for scale in (1e-13, 1e-6, 0.5, 2.5):
+        r_sc = select_batch_score_sdr(
+            sc_cs,
+            [scale * lv for lv in sc_cl_1],
+            sc_ts,
+            alpha=0.10 * scale,
+            loss_upper_bound=scale,
+            is_binary=False,
+        )
+        assert r_sc.feasible == ref_sc.feasible
+        assert r_sc.selected_indices == ref_sc.selected_indices
+        assert r_sc.selected_mask == ref_sc.selected_mask
+        assert r_sc.ebh_threshold == pytest.approx(ref_sc.ebh_threshold / scale, rel=1e-11)
+
+    # 4. Brute-force Eq. 5.1 & Cor. 5.4 parity across binary, continuous, heavy ties, and B != 1
+    rng_bf = random.Random(202607)
+    for trial in range(20):
+        n_bf = rng_bf.randint(8, 24)
+        m_bf = rng_bf.randint(1, 12)
+        alpha_bf = rng_bf.choice([0.10, 0.20, 0.30])
+        b_bf = rng_bf.choice([0.5, 1.0, 2.5])
+        is_bin_bf = trial % 2 == 0
+        if trial % 4 == 0:
+            pool = [0.1, 0.2, 0.3, 0.4]
+            cs_bf = [rng_bf.choice(pool) for _ in range(n_bf)]
+            ts_bf = [rng_bf.choice(pool) for _ in range(m_bf)]
+        else:
+            cs_bf = [rng_bf.random() for _ in range(n_bf)]
+            ts_bf = [rng_bf.random() for _ in range(m_bf)]
+        if is_bin_bf:
+            cl_bf = [b_bf if (s > 0.5 and rng_bf.random() < 0.6) else 0.0 for s in cs_bf]
+            gamma_bf = alpha_bf
+        else:
+            cl_bf = [rng_bf.random() * b_bf * (0.2 if s < 0.6 else 1.0) for s in cs_bf]
+            gamma_bf = alpha_bf if m_bf <= 1 else 0.9 * alpha_bf
+        fast_ev = score_sdr_evalues(
+            cs_bf, cl_bf, ts_bf, alpha=alpha_bf, loss_upper_bound=b_bf, gamma=gamma_bf, is_binary=is_bin_bf
+        )
+        ref_ev = _bruteforce_score_sdr_evalues(
+            cs_bf, cl_bf, ts_bf, gamma=gamma_bf, loss_upper_bound=b_bf, is_binary=is_bin_bf, n_grid=600
+        )
+        for fe, re in zip(fast_ev, ref_ev):
+            if is_bin_bf:
+                assert fe == pytest.approx(re, rel=1e-12, abs=1e-12)
+            else:
+                # Exact continuous infimum <= 600-point discrete grid upper approximation
+                assert fe <= re + 1e-9
+                assert abs(fe - re) <= 0.02 * max(1.0, re)
+
+    # 5. Fail-closed input validation
+    for bad_alpha in (0.0, -0.05, 1.0, 1.2, math.nan, math.inf, True):
+        with pytest.raises(ValueError):
+            ebh_select([10.0], alpha=bad_alpha)
+        with pytest.raises(ValueError):
+            score_sdr_evalues([0.1, 0.2], [0.0, 0.0], [0.1], alpha=bad_alpha)
+        with pytest.raises(ValueError):
+            select_batch_score_sdr([0.1, 0.2], [0.0, 0.0], [0.1], alpha=bad_alpha)
+    for bad_b in (0.0, -1.0, math.nan, math.inf, False):
+        with pytest.raises(ValueError):
+            score_sdr_evalues([0.1], [0.0], [0.1], alpha=0.10, loss_upper_bound=bad_b)
+    with pytest.raises(ValueError):
+        score_sdr_evalues([], [], [0.1], alpha=0.10)
+    with pytest.raises(ValueError):
+        score_sdr_evalues([0.1, 0.2], [0.0], [0.1], alpha=0.10)
+    with pytest.raises(ValueError):
+        score_sdr_evalues([0.1, 0.2], [-0.01, 0.0], [0.1], alpha=0.10)
+    with pytest.raises(ValueError):
+        score_sdr_evalues([0.1, 0.2], [0.0, 1.05], [0.1], alpha=0.10, loss_upper_bound=1.0)
+    with pytest.raises(ValueError):
+        score_sdr_evalues([0.1, math.nan], [0.0, 0.0], [0.1], alpha=0.10)
+    with pytest.raises(ValueError):
+        score_sdr_evalues([0.1], [0.0], [True], alpha=0.10)
+    with pytest.raises(ValueError):
+        ebh_select([True], alpha=0.10)
+
+
+def test_score_sdr_json_roundtrip_lossless() -> None:
+    """Lossless RFC 8259 JSON (`allow_nan=False`) round-trip for selected, abstained, and NaN-containing batches."""
+    rng = random.Random(8844)
+    cs = [rng.random() for _ in range(100)]
+    cl = [1.0 if (s >= 0.75 and rng.random() < 0.7) else 0.0 for s in cs]
+    ts: list[float | None] = [rng.random() for _ in range(20)] + [math.nan, None, math.inf]
+
+    res_sel = select_batch_score_sdr(cs, cl, ts, alpha=0.10, loss_upper_bound=1.0)
+    assert res_sel.n_selected > 0 and math.isfinite(res_sel.ebh_threshold)
+    raw_sel = res_sel.to_json()
+    assert "Infinity" not in raw_sel and "NaN" not in raw_sel
+    reloaded_sel = ScoreSDRSelectionResult.from_json(raw_sel)
+    assert reloaded_sel == res_sel
+    assert reloaded_sel.ebh_threshold.hex() == res_sel.ebh_threshold.hex()
+    assert [e.hex() for e in reloaded_sel.e_values] == [e.hex() for e in res_sel.e_values]
+    assert ScoreSDRSelectionResult.from_dict(res_sel.to_dict()) == res_sel
+
+    # Empty selection (`ebh_threshold == +inf`) must still serialize cleanly under strict RFC 8259
+    res_none = select_batch_score_sdr([0.1] * 30, [1.0] * 30, [0.1, 0.2, math.nan], alpha=0.10)
+    assert res_none.n_selected == 0 and res_none.ebh_threshold == math.inf
+    d_none = res_none.to_dict()
+    assert d_none["ebh_threshold"] is None and d_none["ebh_threshold_kind"] == "pos_inf"
+    raw_none = res_none.to_json()
+    assert "Infinity" not in raw_none and "NaN" not in raw_none
+    reloaded_none = ScoreSDRSelectionResult.from_json(raw_none)
+    assert reloaded_none == res_none and reloaded_none.ebh_threshold == math.inf
+
+
+def test_score_sdr_mc_500_trials_binary_and_continuous() -> None:
+    """500-trial exchangeable finite-sample MC certification across binary (16% & 60% err) and continuous [0, 1] losses."""
+    n_trials = 500
+    fit_grid = build_fit_candidate_thresholds([i / 200.0 for i in range(200)])
+
+    def _gen_bin16(rng: random.Random, n: int) -> tuple[list[float], list[float]]:
+        s = [rng.random() for _ in range(n)]
+        l = [1.0 if rng.random() < (0.01 if sv < 0.75 else 0.61) else 0.0 for sv in s]
+        return s, l
+
+    def _gen_bin60(rng: random.Random, n: int) -> tuple[list[float], list[float]]:
+        s = [rng.random() for _ in range(n)]
+        l = [1.0 if rng.random() < (0.01 if sv < 0.30 else 0.8529) else 0.0 for sv in s]
+        return s, l
+
+    def _gen_cont(rng: random.Random, n: int) -> tuple[list[float], list[float]]:
+        s = [rng.random() for _ in range(n)]
+        l = [rng.random() * 0.04 if sv < 0.70 else 0.40 + 0.60 * rng.random() for sv in s]
+        return s, l
+
+    regimes = (
+        ("binary_16pct", _gen_bin16, True),
+        ("binary_60pct", _gen_bin60, True),
+        ("continuous_01", _gen_cont, False),
+    )
+
+    for r_idx, (rname, gen_fn, is_bin) in enumerate(regimes):
+        for n_cal in (64, 100, 200):
+            for m_test in (16, 64):
+                for alpha in (0.05, 0.10, 0.15):
+                    rng = random.Random(202600 + r_idx * 10000 + n_cal * 100 + m_test * 10 + int(round(alpha * 100)))
+                    sdrs: list[float] = []
+                    covs: list[float] = []
+                    pac_covs: list[float] = []
+                    check_pac = n_cal in (64, 100) and m_test == 64 and alpha == 0.10
+
+                    for _ in range(n_trials):
+                        cs, cl = gen_fn(rng, n_cal)
+                        ts, tl = gen_fn(rng, m_test)
+                        res = select_batch_score_sdr(cs, cl, ts, alpha=alpha, loss_upper_bound=1.0, is_binary=is_bin)
+                        k_sel = res.n_selected
+                        covs.append(res.selection_rate)
+                        sdrs.append(sum(tl[i] for i in res.selected_indices) / float(max(k_sel, 1)))
+                        if check_pac:
+                            cal = calibrate_scrc_pac(
+                                cs, cl, candidate_thresholds=fit_grid, alpha=alpha, delta=0.05, is_binary=is_bin
+                            )
+                            pac_covs.append(sum(cal.accept_mask(ts)) / float(m_test))
+
+                    emp_sdr = statistics.fmean(sdrs)
+                    se_sdr = _se_mean(sdrs)
+                    assert emp_sdr <= alpha + 1.5 * se_sdr, (
+                        f"{rname} N={n_cal} m={m_test} alpha={alpha}: "
+                        f"emp_sdr={emp_sdr:.4f} > alpha + 1.5*SE = {alpha + 1.5 * se_sdr:.4f}"
+                    )
+                    if check_pac:
+                        sdr_cov = statistics.fmean(covs)
+                        pac_cov = statistics.fmean(pac_covs)
+                        assert sdr_cov - pac_cov >= 0.20, (
+                            f"{rname} N={n_cal} m={m_test} alpha={alpha}: "
+                            f"SCoRE-SDR cov={sdr_cov:.3f} vs SCRC-PAC cov={pac_cov:.3f} "
+                            f"(gain={(sdr_cov - pac_cov) * 100:+.1f}pp < +20pp)"
+                        )
+
+
+def test_score_sdr_latency_under_5ms_at_n200_m128() -> None:
+    """Pure-Python stdlib SCoRE-SDR + e-BH completes well below 5 ms at N=200, m=128."""
+    rng = random.Random(202699)
+    cal_scores = [rng.random() for _ in range(200)]
+    bin_losses = [1.0 if rng.random() < (0.01 if s < 0.75 else 0.61) else 0.0 for s in cal_scores]
+    cont_losses = [rng.random() * 0.04 if s < 0.75 else 0.40 + 0.60 * rng.random() for s in cal_scores]
+    test_scores = [rng.random() for _ in range(128)]
+
+    repeats = 15
+    gc.collect()
+    for label, losses, is_bin in (
+        ("score_sdr_binary_n200_m128", bin_losses, True),
+        ("score_sdr_continuous_n200_m128", cont_losses, False),
+    ):
+        for _ in range(3):
+            select_batch_score_sdr(cal_scores, losses, test_scores, alpha=0.10, is_binary=is_bin)
+        gc.collect()
+        samples_ms: list[float] = []
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            res = select_batch_score_sdr(cal_scores, losses, test_scores, alpha=0.10, is_binary=is_bin)
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert res.n_selected > 0
+        samples_ms.sort()
+        median_ms = samples_ms[repeats // 2]
+        assert median_ms < 5.0, f"{label} median_ms={median_ms:.4f} >= 5.0"
+
+
+def test_score_sdr_dimensional_alpha_and_extreme_scale_regressions() -> None:
+    """Verify dimensional `0 < alpha < B`, subnormal fail-closed, `+inf` overflow JSON, and exact `0.9*alpha` tie."""
+    # 1. Dimensional alpha validation for B != 1 (scale invariance for B > 1, rejection for alpha >= B when B < 1)
+    cs = [i / 50.0 for i in range(50)]
+    cl_unit = [0.0 if s < 0.7 else 0.8 for s in cs]
+    ts = [i / 20.0 for i in range(20)]
+
+    r_1_10 = select_batch_score_sdr(cs, cl_unit, ts, alpha=0.10, loss_upper_bound=1.0, is_binary=False)
+    r_100_10 = select_batch_score_sdr(
+        cs, [100.0 * lv for lv in cl_unit], ts, alpha=10.0, loss_upper_bound=100.0, is_binary=False
+    )
+    assert r_100_10.n_selected > 0
+    assert r_100_10.selected_indices == r_1_10.selected_indices
+    assert r_100_10.selected_mask == r_1_10.selected_mask
+    assert r_100_10.ebh_threshold == pytest.approx(r_1_10.ebh_threshold / 100.0, rel=1e-12)
+
+    ev_100 = score_sdr_evalues(
+        cs, [100.0 * lv for lv in cl_unit], ts, alpha=10.0, loss_upper_bound=100.0, is_binary=False
+    )
+    idx_100, thr_100 = ebh_select(ev_100, alpha=10.0, loss_upper_bound=100.0)
+    assert idx_100 == r_100_10.selected_indices
+    assert thr_100 == pytest.approx(r_100_10.ebh_threshold, rel=1e-12)
+
+    r_1_50 = select_batch_score_sdr(cs, cl_unit, ts, alpha=0.50, loss_upper_bound=1.0, is_binary=False)
+    r_25_125 = select_batch_score_sdr(
+        cs, [2.5 * lv for lv in cl_unit], ts, alpha=1.25, loss_upper_bound=2.5, is_binary=False
+    )
+    assert r_25_125.selected_indices == r_1_50.selected_indices
+    assert r_25_125.selected_mask == r_1_50.selected_mask
+
+    # Huge scale B=1e300 matches B=1.0
+    r_huge = select_batch_score_sdr(
+        cs, [1e300 * lv for lv in cl_unit], ts, alpha=1e299, loss_upper_bound=1e300, is_binary=False
+    )
+    assert r_huge.selected_indices == r_1_10.selected_indices
+    assert ScoreSDRSelectionResult.from_json(r_huge.to_json()) == r_huge
+
+    # Reject alpha >= B when B < 1 (including subnormal B)
+    for bad_a, bad_b in ((0.5, 1e-6), (1e-6, 1e-6), (1e-320, 1e-320), (2e-320, 1e-320)):
+        with pytest.raises(ValueError):
+            score_sdr_evalues([0.1], [0.0], [0.1], alpha=bad_a, loss_upper_bound=bad_b)
+        with pytest.raises(ValueError):
+            select_batch_score_sdr([0.1], [0.0], [0.1], alpha=bad_a, loss_upper_bound=bad_b)
+        with pytest.raises(ValueError):
+            ebh_select([10.0], alpha=bad_a, loss_upper_bound=bad_b)
+
+    # 2. Subnormal Counterexample A1: alpha=1.11e-321, B=1e-320, n=8, m=1 -> 9 * 1.11e-321 = 9.99e-321 < 1e-320
+    r_a1 = select_batch_score_sdr([0.1] * 8, [0.0] * 8, [0.1], alpha=1.11e-321, loss_upper_bound=1e-320)
+    assert r_a1.feasible is False
+    assert r_a1.n_selected == 0
+    assert r_a1.selected_indices == ()
+    assert r_a1.e_values == (0.0,)
+    assert r_a1.ebh_threshold == math.inf
+    assert ScoreSDRSelectionResult.from_json(r_a1.to_json()) == r_a1
+
+    # 3. Subnormal Counterexample A2: [5e-321]*8, [0.1, 0.9], alpha=1.11e-321, B=5e-321, is_binary=True
+    for cal_scores_a2 in ([0.1] * 8, [0.5] * 8):
+        r_a2 = select_batch_score_sdr(
+            cal_scores_a2, [5e-321] * 8, [0.1, 0.9], alpha=1.11e-321, loss_upper_bound=5e-321, is_binary=True
+        )
+        assert r_a2.n_selected == 0
+        assert r_a2.selected_indices == ()
+        assert r_a2.e_values == (0.0, 0.0)
+        assert r_a2.ebh_threshold == math.inf
+
+    # 4. Normal-float extreme-scale Counterexample B: B=1e-307, alpha=2.5e-308, n=250, m=50, is_binary=False
+    # r1_c=10, r0_c=12 => 10*10 < 9*12 => MUST reject (n_selected=0) even though dimensional e_global overflows to +inf!
+    b_ext = 1e-307
+    a_ext = 2.5e-308
+    cs_ext = [0.2] * 13 + [0.9] * 237
+    cl_ext = [b_ext] * 250
+    ts_ext = [0.1] * 10 + [0.5] * 2 + [0.95] * 38
+    r_ext = select_batch_score_sdr(cs_ext, cl_ext, ts_ext, alpha=a_ext, loss_upper_bound=b_ext, is_binary=False)
+    assert r_ext.feasible is True
+    assert r_ext.n_selected == 0
+    assert r_ext.selected_indices == ()
+    assert r_ext.ebh_threshold == math.inf
+    assert sum(math.isinf(ev) for ev in r_ext.e_values) == 10
+    raw_ext = r_ext.to_json()
+    assert "Infinity" not in raw_ext and "NaN" not in raw_ext
+    assert ScoreSDRSelectionResult.from_json(raw_ext) == r_ext
+
+    # Same extreme scale when e-BH genuinely selects (r1_c = r0_c = 10) also roundtrips cleanly
+    r_ext_sel = select_batch_score_sdr(
+        [0.9] * 250, [b_ext] * 250, [0.1] * 10 + [0.95] * 40, alpha=a_ext, loss_upper_bound=b_ext, is_binary=False
+    )
+    assert r_ext_sel.n_selected == 10 and r_ext_sel.selected_indices == tuple(range(10))
+    raw_ext_sel = r_ext_sel.to_json()
+    assert "Infinity" not in raw_ext_sel and "NaN" not in raw_ext_sel
+    assert ScoreSDRSelectionResult.from_json(raw_ext_sel) == r_ext_sel
+
+    # 5. Exact 0.9 * alpha tie boundary: r0_c=10, r1_c=9, alpha=0.10, m=10 selects all 9 without 1-ULP drop
+    cs_tie = [0.3] * 3 + [0.8] * 16
+    cl_tie = [0.5] * 3 + [1.0] * 16
+    ts_tie = [0.1] * 9 + [0.5]
+    r_tie = select_batch_score_sdr(cs_tie, cl_tie, ts_tie, alpha=0.10, loss_upper_bound=1.0, is_binary=False)
+    assert r_tie.n_selected == 9
+    assert r_tie.selected_indices == tuple(range(9))
+    assert r_tie.selected_mask == (True,) * 9 + (False,)
+    assert r_tie.e_values[0] == pytest.approx(100.0 / 9.0, rel=1e-15)
+    assert r_tie.ebh_threshold == pytest.approx(100.0 / 9.0, rel=1e-15)
+
+
+def test_score_sdr_result_validation_and_from_dict_hardening() -> None:
+    """Malformed `ScoreSDRSelectionResult`, `from_dict`, and `from_json` payloads all fail closed with `ValueError`."""
+    valid_kwargs: dict[str, object] = {
+        "selected_indices": (0,),
+        "selected_mask": (True, False),
+        "e_values": (20.0, 0.0),
+        "n_calibration": 20,
+        "n_test": 2,
+        "n_selected": 1,
+        "selection_rate": 0.5,
+        "alpha": 0.10,
+        "ebh_threshold": 20.0,
+        "loss_upper_bound": 1.0,
+        "feasible": True,
+    }
+    good = ScoreSDRSelectionResult(**valid_kwargs)  # type: ignore[arg-type]
+    good_dict = good.to_dict()
+    assert ScoreSDRSelectionResult.from_dict(good_dict) == good
+
+    # Direct dataclass constructor hardening
+    bad_ctor_overrides: list[dict[str, object]] = [
+        {"selection_rate": math.nan},
+        {"selection_rate": math.inf},
+        {"selection_rate": -math.inf},
+        {"selection_rate": True},
+        {"selection_rate": -0.1},
+        {"selection_rate": 1.1},
+        {"selection_rate": 0.9},  # inconsistent with 1/2
+        {"n_test": 0, "n_selected": 0, "selected_indices": (), "selected_mask": (), "e_values": (), "selection_rate": 0.1},
+        {"n_calibration": True},
+        {"n_calibration": 20.0},
+        {"n_test": True},
+        {"n_selected": True},
+        {"feasible": 1},
+        {"alpha": 1.0, "loss_upper_bound": 1.0},
+        {"alpha": 0.5, "loss_upper_bound": 0.25},
+        {"alpha": True},
+        {"loss_upper_bound": True},
+        {"ebh_threshold": 0.0},
+        {"ebh_threshold": -5.0},
+        {"ebh_threshold": math.nan},
+        {"ebh_threshold": -math.inf},
+        {"ebh_threshold": True},
+        {"e_values": (math.nan, 0.0)},
+        {"e_values": (-math.inf, 0.0)},
+        {"e_values": (-0.1, 0.0)},
+        {"e_values": (True, 0.0)},
+        {"selected_indices": (True,)},
+        {"selected_indices": (0, 0), "n_selected": 2, "selection_rate": 1.0, "selected_mask": (True, True)},
+        {"selected_indices": (1, 0), "n_selected": 2, "selection_rate": 1.0, "selected_mask": (True, True)},
+        {"selected_indices": (2,)},
+        {"selected_indices": (-1,)},
+        {"selected_indices": (1,), "selected_mask": (True, False)},  # mask mismatch
+        {"selected_mask": (1, False)},  # non-bool mask entry
+    ]
+    for overrides in bad_ctor_overrides:
+        with pytest.raises(ValueError):
+            ScoreSDRSelectionResult(**{**valid_kwargs, **overrides})  # type: ignore[arg-type]
+
+    # `from_dict` strict bool / type / contradiction hardening
+    bad_dict_overrides: list[dict[str, object]] = [
+        {"schema_version": True},
+        {"schema_version": 2},
+        {"n_calibration": True},
+        {"n_test": False},
+        {"n_selected": True},
+        {"alpha": True},
+        {"loss_upper_bound": True},
+        {"selection_rate": False},
+        {"selection_rate": math.nan},
+        {"ebh_threshold": True},
+        {"feasible": 1},
+        {"selected_mask": [1, 0]},
+        {"selected_indices": [True]},
+        {"e_values": [True, 0.0]},
+        {"ebh_threshold_kind": "pos_inf", "ebh_threshold": 20.0},
+        {"ebh_threshold_kind": "finite", "ebh_threshold": None},
+        {"ebh_threshold_kind": "finite", "ebh_threshold": math.inf},
+        {"ebh_threshold_kind": "finite", "ebh_threshold": math.nan},
+        {"ebh_threshold_kind": "neg_inf", "ebh_threshold": None},
+        {"e_values": [None, 0.0]},  # None without e_values_pos_inf_indices
+        {"e_values": [10.0, 0.0], "e_values_pos_inf_indices": [0]},  # finite value marked pos_inf
+        {"e_values": [None, 0.0], "e_values_pos_inf_indices": [True]},  # bool index
+        {"e_values": [None, None], "e_values_pos_inf_indices": [1, 0]},  # unsorted
+        {"e_values": [None, 0.0], "e_values_pos_inf_indices": [5]},  # OOB
+    ]
+    for overrides in bad_dict_overrides:
+        with pytest.raises(ValueError):
+            ScoreSDRSelectionResult.from_dict({**good_dict, **overrides})
+
+    # `from_json` rejects non-object JSON and contradictory serialized payloads
+    with pytest.raises(ValueError):
+        ScoreSDRSelectionResult.from_json("[1, 2, 3]")
+    with pytest.raises(ValueError):
+        ScoreSDRSelectionResult.from_json(
+            '{"schema_version": 1, "selected_indices": [], "selected_mask": [], "e_values": [], '
+            '"n_calibration": 10, "n_test": 0, "n_selected": 0, "selection_rate": 0.0, '
+            '"alpha": 0.1, "loss_upper_bound": 1.0, "feasible": false, '
+            '"ebh_threshold_kind": "pos_inf", "ebh_threshold": 5.0}'
+        )

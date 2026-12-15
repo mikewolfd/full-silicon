@@ -35,7 +35,9 @@ from typing import Any
 
 import numpy as np
 
+from . import hw_check as _hw_check
 from ._codec_trace import trace_dispatch
+from .hw_check import apple_gpu_generation
 
 # ---------------------------------------------------------------------------
 # 1. Versioned `xort_g128` ABI Constants & Verified Masks (Zero MLX Import!)
@@ -957,6 +959,43 @@ def _get_pal16_mx(mx: Any, *, normalized: bool = False) -> Any:
     return arr
 
 
+_ORIG_APPLE_GPU_GENERATION = _hw_check.apple_gpu_generation
+_ORIG_PROBE_HOST_HARDWARE = _hw_check.probe_host_hardware
+_APPLE_GPU_GEN_CACHE: tuple[int | None] | None = None
+
+
+def _cached_apple_gpu_generation() -> int | None:
+    """Return cached Apple Metal GPU family generation (monkeypatch-safe).
+
+    Stores a 1-tuple so ``None`` (unknown/non-Apple) is distinguished from an unset cache,
+    and bypasses the cache without poisoning it whenever ``apple_gpu_generation`` or
+    ``hw_check.probe_host_hardware`` is monkeypatched.
+    """
+    global _APPLE_GPU_GEN_CACHE
+    fn = apple_gpu_generation
+    hc_fn = _hw_check.apple_gpu_generation
+    hc_probe = _hw_check.probe_host_hardware
+    if (
+        fn is _ORIG_APPLE_GPU_GENERATION
+        and hc_fn is _ORIG_APPLE_GPU_GENERATION
+        and hc_probe is _ORIG_PROBE_HOST_HARDWARE
+    ):
+        cached = _APPLE_GPU_GEN_CACHE
+        if cached is not None:
+            return cached[0]
+        try:
+            val = fn()
+        except Exception:
+            val = None
+        _APPLE_GPU_GEN_CACHE = (val,)
+        return val
+    try:
+        target = fn if fn is not _ORIG_APPLE_GPU_GENERATION else hc_fn
+        return target()
+    except Exception:
+        return None
+
+
 def _select_xort_k_lanes(k_dim: int) -> int:
     """Select power-of-2 K-reduction lanes (multiple of 2) matching Apple Silicon QMV peak."""
     n_g128 = (k_dim + XORT_GROUP_SIZE - 1) // XORT_GROUP_SIZE
@@ -965,6 +1004,32 @@ def _select_xort_k_lanes(k_dim: int) -> int:
     if n_g128 <= 3:
         return 4
     return 8
+
+
+def _select_xort_rn(
+    gpu_gen: int | None,
+    eff_lut: str,
+    n_dim: int,
+    m_tokens: int,
+) -> int:
+    """Select QMV output-row unroll factor ``RN`` (``1`` vs ``2``) by chip, LUT, ``N``, and ``M``.
+
+    Only single-token decode (``m_tokens == 1``) switches to ``RN=1``:
+      - Apple9 (``gpu_gen == 9``): ``RN=1`` for ``dev_h2``.
+      - Apple10+ (``gpu_gen >= 10``): ``RN=1`` for ``tg_h2`` when ``1 <= n_dim <= 4096``.
+    Multi-token calls, unknown/older GPUs, and invalid/non-positive dimensions stay on ``RN=2``.
+    """
+    if isinstance(m_tokens, (bool, np.bool_)) or m_tokens != 1:
+        return 2
+    if gpu_gen is None or isinstance(gpu_gen, (bool, np.bool_)):
+        return 2
+    if isinstance(n_dim, (bool, np.bool_)) or n_dim <= 0:
+        return 2
+    if gpu_gen == 9 and eff_lut == "dev_h2":
+        return 1
+    if gpu_gen >= 10 and eff_lut == "tg_h2" and n_dim <= 4096:
+        return 1
+    return 2
 
 
 # ---------------------------------------------------------------------------
@@ -1731,9 +1796,18 @@ def _launch_qmv_metal(
     m_tasks: int,
     depth: int,
     eff_lut: str,
+    m_tokens: int | None = None,
 ) -> Any:
     k_lanes = _select_xort_k_lanes(k_dim)
-    rn = 2
+    if m_tokens is None:
+        rn = 2
+    else:
+        gpu_gen = (
+            _cached_apple_gpu_generation()
+            if (not isinstance(m_tokens, (bool, np.bool_)) and m_tokens == 1)
+            else None
+        )
+        rn = _select_xort_rn(gpu_gen, eff_lut, n_dim, m_tokens)
     tg_simds = 4 if (eff_lut == "tg_h2" and n_dim >= 4096) else 2
     tg_threads = tg_simds * 32
     subs_per_simd = 32 // k_lanes
@@ -1952,6 +2026,7 @@ def gather_qmm_xor_trellis(
         m_tasks=m_tasks,
         depth=depth,
         eff_lut=eff_lut,
+        m_tokens=m_tokens,
     )
     return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
@@ -1970,8 +2045,9 @@ def qmm_xor_trellis(
     """Dense quantized matmul ``x @ W_xort^T`` for ``xort_g128`` weights.
 
     Dispatch policy on Apple Silicon Metal GPU:
-      - ``M in {1, 2}``: ``tg_h2`` default QMV kernel (``rn=2``, overridable via
-        ``lut_mode="dev_h2"|"tg_h2"``; avoids 4-wide tile waste at ``M=2``).
+      - ``M in {1, 2}``: ``tg_h2`` default QMV kernel (chip/LUT-aware ``rn`` in ``{1, 2}`` at
+        ``M=1``, ``rn=2`` at ``M=2``, overridable via ``lut_mode="dev_h2"|"tg_h2"``; avoids
+        4-wide tile waste at ``M=2``).
       - ``3 <= M < prefill_dequant_min_m`` (default ``3..15``) for ``L in {12, 14}`` BF16/FP16
         aligned ``K`` with ``lut_mode in {"auto", "tg_h2"}``: zero-spill ``R_tile=4`` dense
         verify QMM amortizing weight reads 4x across tokens.
@@ -2083,6 +2159,7 @@ def qmm_xor_trellis(
         m_tasks=m_rows,
         depth=depth,
         eff_lut=eff_lut,
+        m_tokens=m_rows,
     )
     return out_2d.reshape(*out_prefix, n_dim)
 

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import ctypes
 import inspect
 import json
+import math
 import os
 import re
 import threading
@@ -19,6 +20,11 @@ import numpy as np
 
 DEFAULT_MAX_WHITESPACE_RUN: int = 32
 DEFAULT_GRAMMAR_CACHE_ENTRIES: int = 64
+DEFAULT_MAX_UNORDERED_EXACT_KEYS: int = 6
+DEFAULT_MAX_UNORDERED_DFA_STATES: int = 2048
+_MAX_UNORDERED_DEPTH: int = 16
+_MAX_UNORDERED_ARRAY_REPEAT: int = 128
+_MAX_UNORDERED_LOOP_KEYS: int = 128
 _UNSET: Any = object()
 _CLS_INIT_PARAMS_CACHE: dict[Any, tuple[frozenset[str], bool]] = {}
 
@@ -474,6 +480,771 @@ def normalize_json_schema(schema: str | dict[str, Any]) -> str:
     return json.dumps(schema, ensure_ascii=False)
 
 
+_UNORDERED_ANNOTATION_KEYS: frozenset[str] = frozenset(
+    (
+        "$comment",
+        "title",
+        "description",
+        "default",
+        "examples",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
+    )
+)
+_UNORDERED_DEF_KEYS: frozenset[str] = frozenset(("$defs", "definitions"))
+_UNORDERED_ROOT_ONLY_KEYS: frozenset[str] = _UNORDERED_DEF_KEYS | frozenset(
+    ("$schema", "$id", "$vocabulary")
+)
+_UNORDERED_FORBIDDEN_NESTED_KEYS: frozenset[str] = _UNORDERED_ROOT_ONLY_KEYS | frozenset(
+    ("$anchor", "$dynamicAnchor", "$dynamicRef", "$recursiveAnchor", "$recursiveRef")
+)
+_UNORDERED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    ("const", "enum", "default", "examples", "dependentRequired", "x-guidance")
+)
+_UNORDERED_SCHEMA_MAP_KEYS: frozenset[str] = frozenset(
+    ("properties", "patternProperties", "dependentSchemas", "$defs", "definitions", "dependencies")
+)
+_UNORDERED_REGEX_META: frozenset[str] = frozenset(r".^$*+?{}[]|()\\")
+_UNORDERED_OBJECT_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(
+    ("type", "properties", "required", "additionalProperties")
+)
+_UNORDERED_ARRAY_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(
+    ("type", "items", "minItems", "maxItems")
+)
+_UNORDERED_ANYOF_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(("anyOf",))
+_UNORDERED_REF_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(("$ref",))
+_UNORDERED_CONST_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(("const", "type"))
+
+
+class _AbortUnorderedLowering(Exception):
+    """Internal control-flow signal to abort lowering and fall back to `JsonCompiler`."""
+
+
+def _lark_string_literal(text: str) -> str:
+    """Encode `text` as an `llguidance` Lark double-quoted string literal."""
+    # `llguidance` 1.9.1's Lark lexer rejects raw ASCII DEL (`\x7f`) inside string literals.
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _decode_json_pointer_token(token: str) -> str:
+    return token.replace("~1", "/").replace("~0", "~")
+
+
+def _resolve_local_schema_ref(ref: str, root: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve `#/$defs/...` or `#/definitions/...` against `root`, returning `None` if absent."""
+    if ref.startswith("#/$defs/"):
+        container_key = "$defs"
+        rest = ref[len("#/$defs/") :]
+    elif ref.startswith("#/definitions/"):
+        container_key = "definitions"
+        rest = ref[len("#/definitions/") :]
+    else:
+        return None
+    if not rest:
+        return None
+    cur: Any = root.get(container_key)
+    for part in rest.split("/"):
+        if not isinstance(cur, dict):
+            return None
+        key = _decode_json_pointer_token(part)
+        if key not in cur:
+            return None
+        cur = cur[key]
+    return cur if isinstance(cur, dict) else None
+
+
+def _check_finite_json_values(val: Any) -> None:
+    """Abort lowering when a stripped annotation or pruned value contains `NaN` or `Inf`."""
+    stack: list[Any] = [val]
+    seen_ids: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise _AbortUnorderedLowering()
+        elif isinstance(cur, dict):
+            cid = id(cur)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                stack.extend(cur.values())
+        elif isinstance(cur, list):
+            cid = id(cur)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                stack.extend(cur)
+
+
+def _scan_schema_subtree(
+    node: Any,
+    out_refs: set[str],
+    *,
+    forbid_scoped_keys: bool = True,
+) -> None:
+    """Collect `$ref` targets within a subschema, skipping payload values and map keys.
+
+    When `forbid_scoped_keys=True`, aborts lowering if any nested subschema carries scoping or
+    definition-container keywords (`$defs`, `definitions`, `$id`, `$vocabulary`, `$anchor`,
+    `$dynamicAnchor`, `$dynamicRef`, `$recursiveAnchor`, `$recursiveRef`, `$schema`).
+    """
+    stack: list[Any] = [node]
+    seen_ids: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        if forbid_scoped_keys and (cur.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS):
+            raise _AbortUnorderedLowering()
+        if "$ref" in cur:
+            ref_val = cur["$ref"]
+            if not isinstance(ref_val, str):
+                raise _AbortUnorderedLowering()
+            out_refs.add(ref_val)
+        for k, v in cur.items():
+            if k == "$ref":
+                continue
+            if k in _UNORDERED_PAYLOAD_KEYS:
+                if k in ("default", "examples"):
+                    _check_finite_json_values(v)
+                continue
+            if k in _UNORDERED_SCHEMA_MAP_KEYS:
+                if isinstance(v, dict):
+                    for sv in v.values():
+                        if isinstance(sv, dict):
+                            stack.append(sv)
+                continue
+            if isinstance(v, dict):
+                stack.append(v)
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        stack.append(item)
+
+
+def _format_lark_repeated(
+    elem: str,
+    min_items: int,
+    max_items: int | None,
+    *,
+    isep: str,
+    empty: str,
+    open_tok: str,
+    close_tok: str,
+) -> str:
+    """Emit a Lark alternation matching `min_items..max_items` occurrences of atomic rule `elem`."""
+    if max_items == 0:
+        return empty
+    if max_items is not None:
+        hi = max_items - 1
+        if min_items == 0:
+            body = elem if hi == 0 else f"{elem} ({isep} {elem})~0..{hi}"
+            return f"{empty} | {open_tok} {body} {close_tok}"
+        lo = min_items - 1
+        if hi == 0:
+            body = elem
+        elif lo == hi:
+            body = f"{elem} ({isep} {elem})~{lo}"
+        else:
+            body = f"{elem} ({isep} {elem})~{lo}..{hi}"
+        return f"{open_tok} {body} {close_tok}"
+    if min_items == 0:
+        return f"{empty} | {open_tok} {elem} ({isep} {elem})* {close_tok}"
+    if min_items == 1:
+        return f"{open_tok} {elem} ({isep} {elem})* {close_tok}"
+    return f"{open_tok} {elem} ({isep} {elem})~{min_items - 1} ({isep} {elem})* {close_tok}"
+
+
+_B36_DIGITS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _to_base36(n: int) -> str:
+    if n < 36:
+        return _B36_DIGITS[n]
+    parts: list[str] = []
+    cur = n
+    while cur:
+        cur, rem = divmod(cur, 36)
+        parts.append(_B36_DIGITS[rem])
+    return "".join(reversed(parts))
+
+
+def _value_matches_json_type(val: Any, schema_type: str) -> bool:
+    if schema_type == "string":
+        return isinstance(val, str)
+    if schema_type == "integer":
+        return (isinstance(val, int) and not isinstance(val, bool)) or (
+            isinstance(val, float) and math.isfinite(val) and val.is_integer()
+        )
+    if schema_type == "number":
+        return (isinstance(val, int) and not isinstance(val, bool)) or (
+            isinstance(val, float) and math.isfinite(val)
+        )
+    if schema_type == "boolean":
+        return isinstance(val, bool)
+    if schema_type == "null":
+        return val is None
+    if schema_type == "array":
+        return isinstance(val, list)
+    if schema_type == "object":
+        return isinstance(val, dict)
+    return True
+
+
+def _is_provably_unsatisfiable_schema(subschema: dict[str, Any]) -> bool:
+    """Return True when a schema node is trivially unsatisfiable (e.g. `type: array` with string-only `enum`)."""
+    schema_type = subschema.get("type")
+    if "enum" in subschema and isinstance(subschema["enum"], list):
+        vals = subschema["enum"]
+        _check_finite_json_values(vals)
+        if not vals:
+            return True
+        if isinstance(schema_type, str) and not any(_value_matches_json_type(v, schema_type) for v in vals):
+            return True
+    if "const" in subschema and isinstance(schema_type, str):
+        _check_finite_json_values(subschema["const"])
+        if not _value_matches_json_type(subschema["const"], schema_type):
+            return True
+    return False
+
+
+class _UnorderedLarkBuilder:
+    """Lowers closed JSON Schema objects to hybrid `2^k` subset-DFA Lark + `%json` leaf rules."""
+
+    def __init__(
+        self,
+        root: dict[str, Any],
+        *,
+        whitespace_flexible: bool,
+        key_separator: str,
+        item_separator: str,
+        max_exact_keys: int,
+        max_total_states: int,
+    ) -> None:
+        self.root = root
+        self.ws_flex = bool(whitespace_flexible)
+        self.key_sep = key_separator
+        self.item_sep = item_separator
+        self.max_exact_keys = int(max_exact_keys)
+        self.max_total_states = int(max_total_states)
+        self.root_defs = root.get("$defs") if isinstance(root.get("$defs"), dict) else None
+        self.root_definitions = root.get("definitions") if isinstance(root.get("definitions"), dict) else None
+
+        self.rules: list[str] = []
+        self.leaf_cache: dict[str, str] = {}
+        self.ref_cache: dict[str, tuple[str | None, bool]] = {}
+        self.visiting: set[str] = set()
+        self.next_id = 0
+        self.total_states = 0
+        self.used_c = False
+        self.used_d = False
+
+        if self.ws_flex:
+            self.lb = '"{" W'
+            self.rb = 'W "}"'
+            self.empty_obj = '"{" W "}"'
+            self.lbr = '"[" W'
+            self.rbr = 'W "]"'
+            self.empty_arr = '"[" W "]"'
+        else:
+            # Keep every JSON delimiter as a separate Lark terminal matching `llguidance`'s `%json`
+            # lexeme boundaries; fusing `"{"` with `"\"key\""` or `"\"key\""` with `":"` causes
+            # `llguidance` 1.9.1's greedy lexer to shadow competing `%json` `anyOf` branches.
+            self.lb = '"{"'
+            self.rb = '"}"'
+            self.empty_obj = '"{" "}"'
+            self.lbr = '"["'
+            self.rbr = '"]"'
+            self.empty_arr = '"[" "]"'
+            self._isep_lit = _lark_string_literal(self.item_sep)
+            self._ksep_lit = _lark_string_literal(self.key_sep)
+
+    def _fresh(self) -> str:
+        idx = self.next_id
+        self.next_id += 1
+        return _to_base36(idx)
+
+    def _isep(self) -> str:
+        if self.ws_flex:
+            self.used_c = True
+            return "c"
+        return self._isep_lit
+
+    def _ksep(self) -> str:
+        if self.ws_flex:
+            self.used_d = True
+            return "d"
+        return self._ksep_lit
+
+    def _charge_states(self, count: int) -> None:
+        self.total_states += count
+        if self.total_states > self.max_total_states:
+            raise _AbortUnorderedLowering()
+
+    def _pure_string_const(self, subschema: dict[str, Any]) -> str | None:
+        if (
+            "const" in subschema
+            and type(subschema["const"]) is str
+            and "\x7f" not in subschema["const"]
+            and subschema.keys() <= _UNORDERED_CONST_KEYS
+            and ("type" not in subschema or subschema["type"] == "string")
+        ):
+            return json.dumps(subschema["const"], ensure_ascii=False)
+        return None
+
+    def _kv_rhs(self, key: str, val_expr: str) -> str:
+        json_key = json.dumps(key, ensure_ascii=False)
+        return f"{_lark_string_literal(json_key)} {self._ksep()} {val_expr}"
+
+    def _attach_reachable_defs(self, subschema: dict[str, Any], leaf_obj: dict[str, Any]) -> None:
+        if "$defs" in leaf_obj or "definitions" in leaf_obj:
+            raise _AbortUnorderedLowering()
+        refs: set[str] = set()
+        _scan_schema_subtree(subschema, refs, forbid_scoped_keys=True)
+        if not refs:
+            return
+        need_defs: dict[str, Any] = {}
+        need_definitions: dict[str, Any] = {}
+        queue = list(refs)
+        seen: set[str] = set()
+        while queue:
+            ref = queue.pop()
+            if ref in seen:
+                continue
+            seen.add(ref)
+            if ref.startswith("#/$defs/"):
+                rest = ref[len("#/$defs/") :]
+                container = self.root_defs
+                target_map = need_defs
+            elif ref.startswith("#/definitions/"):
+                rest = ref[len("#/definitions/") :]
+                container = self.root_definitions
+                target_map = need_definitions
+            else:
+                # Reject root `#`, `#/properties/...`, anchor refs, and external/relative URIs
+                # so they never silently rebind to the promoted `%json` leaf root.
+                raise _AbortUnorderedLowering()
+            if not rest or container is None or _resolve_local_schema_ref(ref, self.root) is None:
+                raise _AbortUnorderedLowering()
+            # Copy the enclosing top-level def entry (which also covers nested pointers like
+            # `#/$defs/A/properties/sub`) and scan it transitively for forbidden keys/refs.
+            name = _decode_json_pointer_token(rest.split("/", 1)[0])
+            if name not in container:
+                raise _AbortUnorderedLowering()
+            if name not in target_map:
+                target = container[name]
+                if not isinstance(target, dict):
+                    raise _AbortUnorderedLowering()
+                target_map[name] = target
+                sub_refs: set[str] = set()
+                _scan_schema_subtree(target, sub_refs, forbid_scoped_keys=True)
+                queue.extend(sub_refs - seen)
+        if need_defs:
+            leaf_obj["$defs"] = need_defs
+        if need_definitions:
+            leaf_obj["definitions"] = need_definitions
+
+    def _leaf(self, subschema: dict[str, Any]) -> str:
+        raw_const = self._pure_string_const(subschema)
+        if raw_const is not None:
+            if "default" in subschema:
+                _check_finite_json_values(subschema["default"])
+            if "examples" in subschema:
+                _check_finite_json_values(subschema["examples"])
+            return _lark_string_literal(raw_const)
+        # Strip pure non-scoping annotation keys for leaf deduplication across identical property types.
+        leaf_obj = {k: v for k, v in subschema.items() if k not in _UNORDERED_ANNOTATION_KEYS}
+        if leaf_obj.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS:
+            raise _AbortUnorderedLowering()
+        # Always scan `$ref`s and nested scoping keys even when root defines no `$defs`/`definitions`.
+        self._attach_reachable_defs(subschema, leaf_obj)
+        # Never inherit nested `"x-guidance"` keys (e.g. `coerce_one_of`, `whitespace_pattern`,
+        # `json_allow_general_unicode_escapes`, `json_allowed_escapes`): `JsonCompiler` ignores them
+        # on subschemas, so copying them into a promoted `%json` leaf root would silently activate them.
+        leaf_obj["x-guidance"] = {
+            "whitespace_flexible": self.ws_flex,
+            "key_separator": self.key_sep,
+            "item_separator": self.item_sep,
+        }
+        try:
+            leaf_json = json.dumps(leaf_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace(
+                "\x7f", "\\u007f"
+            )
+        except (TypeError, ValueError) as exc:
+            raise _AbortUnorderedLowering() from exc
+        cached = self.leaf_cache.get(leaf_json)
+        if cached is not None:
+            return cached
+        name = f"l{_to_base36(len(self.leaf_cache))}"
+        self.leaf_cache[leaf_json] = name
+        self.rules.append(f"{name}:%json {leaf_json}")
+        return name
+
+    def _allowed(self, base: frozenset[str], is_root: bool) -> frozenset[str]:
+        return (base | _UNORDERED_ROOT_ONLY_KEYS) if is_root else base
+
+    def _lower_node(self, node: dict[str, Any], depth: int, *, is_root: bool = False) -> tuple[str | None, bool]:
+        if depth > _MAX_UNORDERED_DEPTH:
+            raise _AbortUnorderedLowering()
+        if not isinstance(node, dict):
+            return None, False
+        keys = node.keys()
+        if not is_root and (keys & _UNORDERED_FORBIDDEN_NESTED_KEYS):
+            raise _AbortUnorderedLowering()
+        if "default" in node:
+            _check_finite_json_values(node["default"])
+        if "examples" in node:
+            _check_finite_json_values(node["examples"])
+
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str) or not (ref.startswith("#/$defs/") or ref.startswith("#/definitions/")):
+                raise _AbortUnorderedLowering()
+            if not (keys <= self._allowed(_UNORDERED_REF_KEYS, is_root)):
+                return None, False
+            if ref in self.visiting:
+                raise _AbortUnorderedLowering()
+            cached = self.ref_cache.get(ref)
+            if cached is not None:
+                return cached
+            target = _resolve_local_schema_ref(ref, self.root)
+            if target is None:
+                raise _AbortUnorderedLowering()
+            self.visiting.add(ref)
+            try:
+                expr, changed = self._lower_node(target, depth + 1)
+            finally:
+                self.visiting.remove(ref)
+            if not changed or expr is None:
+                res: tuple[str | None, bool] = (None, False)
+            else:
+                g_name = f"g{self._fresh()}"
+                self.rules.append(f"{g_name}:{expr}")
+                res = (g_name, True)
+            self.ref_cache[ref] = res
+            return res
+
+        if "anyOf" in node:
+            if not (keys <= self._allowed(_UNORDERED_ANYOF_KEYS, is_root)):
+                return None, False
+            branches = node["anyOf"]
+            if not isinstance(branches, list) or not branches or not all(isinstance(b, dict) for b in branches):
+                return None, False
+            lowered = [self._lower_node(b, depth + 1) for b in branches]
+            if not any(ch for _, ch in lowered):
+                return None, False
+            alts = [expr if (ch and expr is not None) else self._leaf(b) for b, (expr, ch) in zip(branches, lowered)]
+            if len(alts) == 1:
+                return alts[0], True
+            y_name = f"y{self._fresh()}"
+            self.rules.append(f"{y_name}:" + "|".join(alts))
+            return y_name, True
+
+        schema_type = node.get("type")
+        if schema_type == "array":
+            if not (keys <= self._allowed(_UNORDERED_ARRAY_KEYS, is_root)):
+                return None, False
+            items = node.get("items")
+            if not isinstance(items, dict):
+                return None, False
+            min_items = node.get("minItems", 0)
+            max_items = node.get("maxItems")
+            if isinstance(min_items, bool) or not isinstance(min_items, int) or min_items < 0:
+                return None, False
+            if max_items is not None:
+                if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < min_items:
+                    return None, False
+                if max_items == 0:
+                    return None, False
+                if max_items > _MAX_UNORDERED_ARRAY_REPEAT:
+                    return None, False
+            if min_items > _MAX_UNORDERED_ARRAY_REPEAT:
+                return None, False
+            item_expr, changed = self._lower_node(items, depth + 1)
+            if not changed or item_expr is None:
+                return None, False
+            a_name = f"a{self._fresh()}"
+            isep = self._isep() if (max_items is None or max_items > 1) else ""
+            rhs = _format_lark_repeated(
+                item_expr,
+                min_items,
+                max_items,
+                isep=isep,
+                empty=self.empty_arr,
+                open_tok=self.lbr,
+                close_tok=self.rbr,
+            )
+            self.rules.append(f"{a_name}:{rhs}")
+            return a_name, True
+
+        if schema_type == "object":
+            if node.get("additionalProperties") is not False:
+                return None, False
+            if not (keys <= self._allowed(_UNORDERED_OBJECT_KEYS, is_root)):
+                return None, False
+            props = node.get("properties")
+            if not isinstance(props, dict) or not props:
+                return None, False
+            if not all(isinstance(pk, str) and isinstance(pv, dict) for pk, pv in props.items()):
+                return None, False
+            raw_req = node.get("required", [])
+            if not isinstance(raw_req, list) or not all(isinstance(rk, str) for rk in raw_req):
+                return None, False
+            req_set = set(raw_req)
+            if not req_set.issubset(props.keys()):
+                return None, False
+            # Drop optional properties that are provably unsatisfiable (matching `JsonCompiler`, which
+            # prunes unsatisfiable optional fields rather than rejecting an enclosing `%json` leaf).
+            prop_keys: list[str] = []
+            for pk, pv in props.items():
+                if pv.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS:
+                    raise _AbortUnorderedLowering()
+                if _is_provably_unsatisfiable_schema(pv):
+                    if pk in req_set:
+                        return None, False
+                    pruned_refs: set[str] = set()
+                    _scan_schema_subtree(pv, pruned_refs, forbid_scoped_keys=True)
+                    if pruned_refs:
+                        raise _AbortUnorderedLowering()
+                    continue
+                prop_keys.append(pk)
+            k = len(prop_keys)
+            if k == 0:
+                return None, False
+
+            if k == 1:
+                only_k = prop_keys[0]
+                child_expr, changed = self._lower_node(props[only_k], depth + 1)
+                if not changed or child_expr is None:
+                    return None, False
+                o_name = f"o{self._fresh()}"
+                kv = f"{self.lb} {self._kv_rhs(only_k, child_expr)} {self.rb}"
+                if only_k in req_set:
+                    self.rules.append(f"{o_name}:{kv}")
+                else:
+                    self.rules.append(f"{o_name}:{self.empty_obj}|{kv}")
+                return o_name, True
+
+            if k <= self.max_exact_keys:
+                self._charge_states(1 << k)
+            else:
+                if k > _MAX_UNORDERED_LOOP_KEYS:
+                    return None, False
+                self._charge_states(k)
+
+            isep = self._isep()
+            o_name = f"o{self._fresh()}"
+            if k == 2 and k <= self.max_exact_keys:
+                k0, k1 = prop_keys[0], prop_keys[1]
+                c0, ch0 = self._lower_node(props[k0], depth + 1)
+                c1, ch1 = self._lower_node(props[k1], depth + 1)
+                v0 = c0 if (ch0 and c0 is not None) else self._leaf(props[k0])
+                v1 = c1 if (ch1 and c1 is not None) else self._leaf(props[k1])
+                kv0 = self._kv_rhs(k0, v0)
+                kv1 = self._kv_rhs(k1, v1)
+                req0 = k0 in req_set
+                req1 = k1 in req_set
+                alts: list[str] = []
+                if not req0 and not req1:
+                    alts.append(self.empty_obj)
+                alts.append(f"{self.lb} {kv0} {isep} {kv1} {self.rb}")
+                alts.append(f"{self.lb} {kv1} {isep} {kv0} {self.rb}")
+                if not req1:
+                    alts.append(f"{self.lb} {kv0} {self.rb}")
+                if not req0:
+                    alts.append(f"{self.lb} {kv1} {self.rb}")
+                self.rules.append(f"{o_name}:" + "|".join(alts))
+                return o_name, True
+
+            p_names: list[str] = []
+            q_names: list[str] = []
+            for pk in prop_keys:
+                child_expr, changed = self._lower_node(props[pk], depth + 1)
+                val_expr = child_expr if (changed and child_expr is not None) else self._leaf(props[pk])
+                fid = self._fresh()
+                pn = f"p{fid}"
+                qn = f"q{fid}"
+                self.rules.append(f"{pn}:{self._kv_rhs(pk, val_expr)}")
+                self.rules.append(f"{qn}:{isep} {pn}")
+                p_names.append(pn)
+                q_names.append(qn)
+
+            if k <= self.max_exact_keys:
+                req_mask = 0
+                for i, pk in enumerate(prop_keys):
+                    if pk in req_set:
+                        req_mask |= 1 << i
+                full = (1 << k) - 1
+                state_ref: dict[int, str] = {}
+                for mask in range(full - 1, 0, -1):
+                    rem = full ^ mask
+                    accepting = (mask & req_mask) == req_mask
+                    if not accepting and (rem & (rem - 1)) == 0:
+                        # Single remaining required key: inline `q_j` directly without emitting a rule.
+                        state_ref[mask] = q_names[rem.bit_length() - 1]
+                        continue
+                    alts = [""] if accepting else []
+                    bits = rem
+                    while bits:
+                        bit = bits & -bits
+                        j = bit.bit_length() - 1
+                        bits ^= bit
+                        nm = mask | bit
+                        alts.append(q_names[j] if nm == full else f"{q_names[j]} {state_ref[nm]}")
+                    sn = f"s{self._fresh()}"
+                    self.rules.append(f"{sn}:" + "|".join(alts))
+                    state_ref[mask] = sn
+                start_alts = [self.empty_obj] if req_mask == 0 else []
+                for i in range(k):
+                    start_alts.append(f"{self.lb} {p_names[i]} {state_ref[1 << i]} {self.rb}")
+                self.rules.append(f"{o_name}:" + "|".join(start_alts))
+                return o_name, True
+
+            # `k > max_exact_keys`: bounded unordered KV loop enforcing `len(required) <= count <= k`
+            # over declared keys (relaxes exact-once duplicate/required-set tracking to avoid `2^k` blowup).
+            v_name = f"v{self._fresh()}"
+            u_name = f"u{self._fresh()}"
+            self.rules.append(f"{v_name}:" + "|".join(p_names))
+            self.rules.append(f"{u_name}:" + "|".join(q_names))
+            min_req = len(req_set)
+            hi = k - 1
+            if min_req == 0:
+                rhs = f"{self.empty_obj}|{self.lb} {v_name} {u_name}~0..{hi} {self.rb}"
+            elif min_req == 1:
+                rhs = f"{self.lb} {v_name} {u_name}~0..{hi} {self.rb}"
+            elif min_req == k:
+                rhs = f"{self.lb} {v_name} {u_name}~{hi} {self.rb}"
+            else:
+                rhs = f"{self.lb} {v_name} {u_name}~{min_req - 1}..{hi} {self.rb}"
+            self.rules.append(f"{o_name}:{rhs}")
+            return o_name, True
+
+        return None, False
+
+    def build(self) -> str | None:
+        if self.root_defs is None and "$defs" in self.root:
+            return None
+        if self.root_definitions is None and "definitions" in self.root:
+            return None
+        try:
+            root_expr, changed = self._lower_node(self.root, 0, is_root=True)
+        except _AbortUnorderedLowering:
+            return None
+        if not changed or root_expr is None:
+            return None
+        lines = [f"start:{root_expr}"]
+        lines.extend(self.rules)
+        if self.ws_flex:
+            lines.append("W:/[ \\t\\n\\r]*/")
+            if self.used_c:
+                lines.append(f"c:W {_lark_string_literal(self.item_sep)} W")
+            if self.used_d:
+                lines.append(f"d:W {_lark_string_literal(self.key_sep)} W")
+        return "\n".join(lines) + "\n"
+
+
+def json_schema_to_unordered_lark(
+    schema: str | dict[str, Any],
+    *,
+    whitespace_flexible: bool = False,
+    key_separator: str = ":",
+    item_separator: str = ",",
+    max_exact_keys: int = DEFAULT_MAX_UNORDERED_EXACT_KEYS,
+    max_total_states: int = DEFAULT_MAX_UNORDERED_DFA_STATES,
+) -> str | None:
+    """Lower closed multi-key JSON Schema objects to hybrid `2^k` subset-DFA Lark + `%json` leaves.
+
+    Returns `None` when the schema contains no closed multi-key object (`k >= 2`), hits an
+    unsupported root/container construct, uses non-`#/$defs/`/`#/definitions/` `$ref` targets or
+    nested scoping/definition keywords (`$defs`, `definitions`, `$id`, `$vocabulary`, `$anchor`,
+    `$dynamicAnchor`, `$schema`), cycles through `$ref`, exceeds nesting depth 16, exceeds
+    `max_total_states`, contains non-finite numbers, or uses separator strings with regex
+    metacharacters (signaling callers to fall back to `llguidance.JsonCompiler`).
+
+    - Closed objects with `2 <= k <= max_exact_keys` emit an exact-once `2^k` bitmask subset DFA
+      (every key appears at most once; every required key appears exactly once; all permutations accepted).
+    - Closed objects with `max_exact_keys < k <= 128` emit a bounded unordered KV loop enforcing
+      `len(required) <= count <= k` over declared property keys and value schemas (relaxing
+      exact-once duplicate-key and required-set tracking above `max_exact_keys` to prevent
+      exponential grammar blowup).
+    - Every embedded `%json` leaf carries a fresh `"x-guidance"` dict with `whitespace_flexible`,
+      `key_separator`, and `item_separator` (never promoting nested `"x-guidance"` options), plus
+      transitively reachable root `$defs`/`definitions` when referencing `$ref`.
+    """
+    if isinstance(max_exact_keys, bool) or not isinstance(max_exact_keys, int) or max_exact_keys < 0:
+        raise ValueError(f"max_exact_keys must be a non-negative integer, got {max_exact_keys!r}")
+    if isinstance(max_total_states, bool) or not isinstance(max_total_states, int) or max_total_states < 0:
+        raise ValueError(f"max_total_states must be a non-negative integer, got {max_total_states!r}")
+    key_sep = str(key_separator)
+    item_sep = str(item_separator)
+    if any(ch in _UNORDERED_REGEX_META for ch in key_sep) or any(ch in _UNORDERED_REGEX_META for ch in item_sep):
+        return None
+    if isinstance(schema, str):
+        def _reject_constant(_token: str) -> Any:
+            raise ValueError("non-finite JSON constant")
+        try:
+            root = json.loads(schema, parse_constant=_reject_constant)
+        except ValueError:
+            return None
+    else:
+        root = schema
+    if not isinstance(root, dict):
+        return None
+    return _UnorderedLarkBuilder(
+        root,
+        whitespace_flexible=bool(whitespace_flexible),
+        key_separator=key_sep,
+        item_separator=item_sep,
+        max_exact_keys=max_exact_keys,
+        max_total_states=max_total_states,
+    ).build()
+
+
+def _compile_json_schema_grammar(
+    llguidance: Any,
+    ltok: Any,
+    schema_str: str,
+    schema_obj: Any,
+    *,
+    separators: tuple[str, str],
+    whitespace_flexible: bool,
+    unordered_object_keys: bool,
+    json_compiler: Any | None = None,
+) -> tuple[Any, Any]:
+    """Compile a JSON Schema (with optional unordered-key Lark lowering) and return `(gram, matcher)`."""
+    if unordered_object_keys and isinstance(schema_obj, dict):
+        item_sep, key_sep = separators
+        lark = json_schema_to_unordered_lark(
+            schema_obj,
+            whitespace_flexible=bool(whitespace_flexible),
+            key_separator=key_sep,
+            item_separator=item_sep,
+        )
+        if lark is not None:
+            try:
+                # `LLMatcher(ltok, gram)` eagerly validates both Lark syntax and embedded `%json`
+                # sub-grammars; passing `check=False` avoids compiling the grammar twice.
+                gram = llguidance.LarkCompiler().compile(lark, check=False)
+                matcher = llguidance.LLMatcher(ltok, gram)
+                if not matcher.is_error():
+                    return gram, matcher
+            except (ValueError, RuntimeError):
+                pass
+    compiler = (
+        json_compiler
+        if json_compiler is not None
+        else llguidance.JsonCompiler(
+            separators=separators,
+            whitespace_flexible=whitespace_flexible,
+        )
+    )
+    gram = compiler.compile(schema_str)
+    return gram, llguidance.LLMatcher(ltok, gram)
+
+
 def validate_json_against_schema(
     val: Any,
     sch: dict[str, Any],
@@ -874,6 +1645,7 @@ class GrammarHelper:
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = False,
+        unordered_object_keys: bool = False,
         _allow_ws_guard_when_fixed: bool = False,
     ) -> dict[str, Any]:
         schema_str = normalize_json_schema(schema)
@@ -906,6 +1678,7 @@ class GrammarHelper:
             "whitespace_flexible": eff_ws_flex,
             "max_whitespace_run": eff_max_ws,
             "canon_bpe_tier_a": bool(canon_bpe_tier_a),
+            "unordered_object_keys": bool(unordered_object_keys),
             "vocab_sig": vocab_sig,
         }
 
@@ -920,6 +1693,7 @@ class GrammarHelper:
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = False,
+        unordered_object_keys: bool = False,
         _allow_ws_guard_when_fixed: bool = False,
     ) -> None:
         llguidance = _import_llguidance()
@@ -932,6 +1706,7 @@ class GrammarHelper:
             eos_token_id=eos_token_id,
             separators=separators,
             canon_bpe_tier_a=canon_bpe_tier_a,
+            unordered_object_keys=unordered_object_keys,
             _allow_ws_guard_when_fixed=_allow_ws_guard_when_fixed,
         )
         self.tokenizer = tokenizer
@@ -942,11 +1717,16 @@ class GrammarHelper:
         self.separators: tuple[str, str] = resolved["separators"]
         self.whitespace_flexible: bool = resolved["whitespace_flexible"]
         self.max_whitespace_run: int = resolved["max_whitespace_run"]
-        self.gram = llguidance.JsonCompiler(
+        self.unordered_object_keys: bool = bool(resolved["unordered_object_keys"])
+        self.gram, m = _compile_json_schema_grammar(
+            llguidance,
+            self.ltok,
+            self.schema_str,
+            self.schema_obj,
             separators=self.separators,
             whitespace_flexible=self.whitespace_flexible,
-        ).compile(self.schema_str)
-        m = llguidance.LLMatcher(self.ltok, self.gram)
+            unordered_object_keys=self.unordered_object_keys,
+        )
         self.upfront_ff: list[int] = list(m.compute_ff_tokens())
         self.new_to_old, self.k_word, self.k_bit, self._vocab_sig = _resolve_vocab_arrays(
             int(self.ltok.vocab_size),
@@ -1299,6 +2079,7 @@ class GrammarHelperCache:
         max_whitespace_run: Any = _UNSET,
         eos_token_id: Any = _UNSET,
         canon_bpe_tier_a: Any = _UNSET,
+        unordered_object_keys: Any = _UNSET,
         **extra_kwargs: Any,
     ) -> GrammarHelper:
         """Return a cached `helper_cls` for `(schema, layout, guard, vocab_sig)` or compile outside the lock."""
@@ -1332,6 +2113,15 @@ class GrammarHelperCache:
                 init_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
                 if "canon_bpe_tier_a" in resolve_names or resolve_has_varkw:
                     resolve_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
+        if unordered_object_keys is not _UNSET and unordered_object_keys is not None:
+            accepts_unordered = "unordered_object_keys" in init_names or init_has_varkw
+            if not accepts_unordered:
+                if bool(unordered_object_keys):
+                    raise ValueError(f"unordered_object_keys=True is unsupported by {helper_cls.__name__}")
+            else:
+                init_kw["unordered_object_keys"] = bool(unordered_object_keys)
+                if "unordered_object_keys" in resolve_names or resolve_has_varkw:
+                    resolve_kw["unordered_object_keys"] = bool(unordered_object_keys)
 
         for ek, ev in extra_kwargs.items():
             init_kw[ek] = ev
@@ -1349,6 +2139,7 @@ class GrammarHelperCache:
             resolved["max_whitespace_run"],
             resolved["eos_token_id"],
             resolved["canon_bpe_tier_a"],
+            bool(resolved.get("unordered_object_keys", False)),
             resolved["vocab_sig"],
             (id(ltok), int(ltok.vocab_size)),
             extra_key,
@@ -2260,7 +3051,12 @@ def compute_rolling_doc_order(
     return list(range(n_docs))
 
 
-GrammarCacheKey = str | tuple[tuple[str, str], str] | tuple[tuple[str, str], bool, str]
+GrammarCacheKey = (
+    str
+    | tuple[tuple[str, str], str]
+    | tuple[tuple[str, str], bool, str]
+    | tuple[tuple[str, str], bool, bool, str]
+)
 
 
 def _helper_identity(helper: Any) -> tuple[Any, ...]:
@@ -2271,6 +3067,7 @@ def _helper_identity(helper: Any) -> tuple[Any, ...]:
         int(getattr(helper, "max_whitespace_run", 0) or 0),
         getattr(helper, "eos_token_id", None),
         bool(getattr(helper, "canon_bpe_tier_a", False)),
+        bool(getattr(helper, "unordered_object_keys", False)),
     )
 
 
@@ -2384,6 +3181,7 @@ class PerDocGrammarHelper:
         self.upfront_ff = list(self.std_helper.upfront_ff) if self.std_helper is not None else []
         self.new_to_old = getattr(self.std_helper, "new_to_old", None) if self.std_helper is not None else None
         self.canon_bpe_tier_a = bool(getattr(self.std_helper, "canon_bpe_tier_a", False))
+        self.unordered_object_keys = bool(getattr(self.std_helper, "unordered_object_keys", False))
         self._doc_order: list[int] = list(range(len(self._doc_helpers)))
         self._cursor = 0
         self.dispatched_doc_indices: list[int] = []
@@ -2432,6 +3230,8 @@ class PerDocGrammarHelper:
         )
         self._canon_bpe_tier_a = bool(getattr(gh_std, "canon_bpe_tier_a", False))
         self.canon_bpe_tier_a = self._canon_bpe_tier_a
+        self._unordered_object_keys = bool(getattr(gh_std, "unordered_object_keys", False))
+        self.unordered_object_keys = self._unordered_object_keys
         self._canon_bpe_profile = getattr(gh_std, "_canon_bpe_profile", None) if self._canon_bpe_tier_a else None
         if self._canon_bpe_tier_a and self._canon_bpe_profile is None:
             self._canon_bpe_profile = get_canon_bpe_profile(self.ltok, include_other_valid=False)
@@ -2472,6 +3272,7 @@ class PerDocGrammarHelper:
         eos_token_id: Any = _UNSET,
         separators: Any = _UNSET,
         canon_bpe_tier_a: Any = _UNSET,
+        unordered_object_keys: Any = _UNSET,
         std_schema: str | dict[str, Any] | None = None,
         sync_ff_with_std: bool = True,
         helper_cls: type[GrammarHelper] = GrammarHelper,
@@ -2494,6 +3295,7 @@ class PerDocGrammarHelper:
                         max_whitespace_run=max_whitespace_run,
                         eos_token_id=eos_token_id,
                         canon_bpe_tier_a=canon_bpe_tier_a,
+                        unordered_object_keys=unordered_object_keys,
                     )
                 else:
                     init_names, init_has_varkw = _callable_accepted_kwargs(helper_cls.__init__)
@@ -2513,6 +3315,11 @@ class PerDocGrammarHelper:
                             raise ValueError(
                                 f"canon_bpe_tier_a=True is strictly Gemma-4-only (Row 190); unsupported by {helper_cls.__name__}"
                             )
+                    if unordered_object_keys is not _UNSET and unordered_object_keys is not None:
+                        if "unordered_object_keys" in init_names or init_has_varkw:
+                            init_kw["unordered_object_keys"] = bool(unordered_object_keys)
+                        elif bool(unordered_object_keys):
+                            raise ValueError(f"unordered_object_keys=True is unsupported by {helper_cls.__name__}")
                     helper = helper_cls(tokenizer, key, new_to_old, **init_kw)
                 compiled[key] = helper
             return helper
@@ -2526,14 +3333,31 @@ class PerDocGrammarHelper:
         if self._mode != "keyed":
             raise RuntimeError("get_grammar_entry is only available in schema_for_key mode")
         cache_key: GrammarCacheKey
-        if self._whitespace_flexible:
+        if self._unordered_object_keys:
+            cache_key = (self._separators, self._whitespace_flexible, True, key)
+        elif self._whitespace_flexible:
             cache_key = (self._separators, True, key)
         else:
             cache_key = key if self._separators == (",", ":") else (self._separators, key)
         entry = self._grammar_cache.get(cache_key)
         if entry is None:
-            gram = self._compiler.compile(self._schema_for_key(key))
-            probe_m = self._llguidance.LLMatcher(self.ltok, gram)
+            schema_str = normalize_json_schema(self._schema_for_key(key))
+            schema_obj: Any = None
+            if self._unordered_object_keys:
+                try:
+                    schema_obj = json.loads(schema_str)
+                except (TypeError, ValueError):
+                    schema_obj = None
+            gram, probe_m = _compile_json_schema_grammar(
+                self._llguidance,
+                self.ltok,
+                schema_str,
+                schema_obj,
+                separators=self._separators,
+                whitespace_flexible=self._whitespace_flexible,
+                unordered_object_keys=self._unordered_object_keys,
+                json_compiler=self._compiler,
+            )
             up_ff = list(probe_m.compute_ff_tokens())
             entry = (gram, up_ff)
             self._grammar_cache[cache_key] = entry
@@ -4236,6 +5060,8 @@ __all__ = [
     "CanonBPEProfile",
     "CanonBPEStaticGuard",
     "DEFAULT_GRAMMAR_CACHE_ENTRIES",
+    "DEFAULT_MAX_UNORDERED_DFA_STATES",
+    "DEFAULT_MAX_UNORDERED_EXACT_KEYS",
     "DEFAULT_MAX_WHITESPACE_RUN",
     "GaaDZeroCloneVerifier",
     "GrammarCacheKey",
@@ -4258,6 +5084,7 @@ __all__ = [
     "get_canon_bpe_profile",
     "get_whitespace_profile",
     "is_repeat_loop_abort",
+    "json_schema_to_unordered_lark",
     "matcher_has_any_pruned_token",
     "normalize_json_schema",
     "pick_valid_token_safe",
