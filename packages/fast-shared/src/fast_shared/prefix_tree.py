@@ -1803,6 +1803,7 @@ class PrefixTree:
                         "disk_corruptions": int(dst["disk_corruptions"]),
                         "disk_writes": int(dst["disk_writes"]),
                         "disk_admission_rejects": int(dst["disk_admission_rejects"]),
+                        "disk_oversize_rejects": int(dst.get("disk_oversize_rejects", 0)),
                         "disk_reclaimable_entries": int(dst.get("disk_reclaimable_entries", 0)),
                         "disk_reclaimable_bytes": int(dst.get("disk_reclaimable_bytes", 0)),
                         "disk_session_reclaimed": int(dst.get("disk_session_reclaimed", 0)),
