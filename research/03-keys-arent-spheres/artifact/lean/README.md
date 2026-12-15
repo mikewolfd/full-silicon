@@ -1,6 +1,6 @@
 # Paper #3 Pure-Kernel Lean 4.36 Formalization (`Thm4D1`)
 
-This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean4:v4.36.0`, Mathlib `v4.36.0`) formalization and 4-layer audit receipts for all **9 theorems** supporting **Paper #3 (*Keys Aren't Spheres*, Theorems 1 & 5)**, packaged alongside the shared `Thm4D1` module (29 frozen theorems total across Papers #2 and #3).
+This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean4:v4.36.0`, Mathlib `v4.36.0`) formalization and 4-layer audit receipts for all **9 theorems** supporting **Paper #3 (*Keys Aren't Spheres*, Theorems 1(b) & 5(c))**, packaged alongside the shared `Thm4D1` module (29 frozen theorems total across Papers #2 and #3; `4D-1` is the internal multi-paper deliverable label, not a Paper #3 theorem number).
 
 ## Verification Status
 
@@ -24,7 +24,15 @@ This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean
 8. `pre_gate_inverse_fwht_contraction`
 9. `pre_gate_sigmoid_strict_contraction`
 
-*(Groups 1–3 in `Thm4D1Proofs.lean` contain the 20 complementary theorems for Paper #2.)*
+*(Groups 1–3 in `Thm4D1Proofs.lean` contain the 20 complementary theorems for Paper #2: Theorem 1, Lemma 2 & Theorem 2, and Theorem 3 & Lemma 3.)*
+
+## Scope Notes & Honest Boundaries
+
+- **Paper #3 Tier-2 / Tier-3 Scope (matching `../../main.tex` Appendix D and `../../SCOPE.md`):**
+  - `cone_blowup_identity` formalizes finite discrete weights (`Fin N`) rather than general probability measures; `cone_nsr_invariance_vs_blowup` parameterizes `V0_mc, V0_defl` as abstract real scalars under `q ⊥ μ_hat`. Haar `O(d-1)` unbiasedness/variance (Thm 1(a)), 32 B packing (Thm 1(c)), and query-weighted `e_0*` (Cor 1.1) are outside this suite.
+  - `pre_gate_inverse_fwht_contraction` and `pre_gate_sigmoid_strict_contraction` prove the diagonal-gate L2 contraction on `o_tilde := Hᵀ.mulVec o_tilde_H` matching `../../main.tex` Thm 5(c); the 2-line operator-norm lower bound `‖Hᵀ D_σ H - D_σ‖₂ ≥ max_{r,i} |σ_i - σ̄_r|` and `y_post - y_pre = (Hᵀ D_σ H - D_σ) õ` remain Tier-3 analytic steps outside Lean.
+- **Co-Packaged Paper #2 Scope (Groups 1–3):** `klDiv` uses Lean total real division (`p y / 0 = 0`, `Real.log 0 = 0`), requiring callers to enforce `p ≪ q` (satisfied by all 5 callers in `Thm4D1Spec.lean`). `fisher_rao_chord_bound` scopes to finite discrete contexts (`Fin X`) and `C¹` logit paths; `moe_router_flip_two_sided_scaling` is a deterministic assembly theorem over abstract functions `KL_free, KL_frz, P_flip : ℝ → ℝ`; and `cot_*` formalizes the deterministic algebraic fixed-point and quadratic equations under Paper #2's zero-extra-entry-cost convention (not a stochastic Markov chain / stopping-time proof).
+- **Archival Multi-Deliverable Receipts (`verify/`):** `verify/AUDIT_4LAYER_RECEIPT.md` and `verify/BLIND_REFEREE_REPORT.md` are retained verbatim from the combined `4D-1` audit; only **Suite 1 (`Thm4D1Defs`, `Thm4D1Spec`, `Thm4D1Proofs`)** is shipped in this directory (unrelated Paper #5/#6 modules `BW16FarkasShard*` and `D4LiuSpec`, along with pre-archival helper scripts, are not bundled here).
 
 ## Replay Instructions
 
@@ -57,5 +65,5 @@ EOF
 - `Thm4D1Spec.lean`: Frozen challenge signatures matching `Thm4D1Proofs.lean` declaration-for-declaration.
 - `Thm4D1Proofs.lean`: Complete pure-kernel proofs (`0 sorry`, `0 native_decide`).
 - `lean-toolchain`, `lakefile.toml`, `lake-manifest.json`: Pinned Lean `v4.36.0` + Mathlib `v4.36.0` build configuration.
-- `verify/AUDIT_4LAYER_RECEIPT.md`: 4-layer mechanical soundness receipt (static scan, raw kernel `Expr` diff, `#print axioms`, `leanchecker-paranoid`, vacuity audit, randomized falsification).
-- `verify/BLIND_REFEREE_REPORT.md`: Fresh-context comment-stripped back-translation referee report.
+- `verify/AUDIT_4LAYER_RECEIPT.md`: Archived multi-deliverable 4-layer mechanical soundness receipt (Suite 1 covers `Thm4D1Proofs`: static scan, raw kernel `Expr` diff, `#print axioms`, `leanchecker-paranoid`, vacuity audit, randomized falsification).
+- `verify/BLIND_REFEREE_REPORT.md`: Archived multi-deliverable fresh-context comment-stripped back-translation referee report (Suite 1 covers `Thm4D1Defs`/`Thm4D1Spec`/`Thm4D1Proofs`).

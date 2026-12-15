@@ -2,7 +2,7 @@
   Paper4BarriersProofs.lean
   =========================
   Pure-kernel Lean 4.36 machine-checked proofs for all 10 frozen theorems in
-  `Paper4BarriersSpec.lean` (Paper #4 32D Algebraic Barriers).
+  `Paper4BarriersSpec.lean` (Paper #4 Thm. 9(a),(c) / 4A.1, 4A.3 cores; see `SCOPE.md`).
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
 -/
@@ -16,7 +16,7 @@ private lemma p4_sum_div {ι : Type*} (s : Finset ι) (f : ι → ℝ) (a : ℝ)
     (∑ i ∈ s, f i) / a = ∑ i ∈ s, f i / a := by
   simp_rw [div_eq_mul_inv, Finset.sum_mul]
 
-/-! ### Group 1: Theorem 4A.1 (Covering-Radius Tightening & Pure-ℚ Certificate) -/
+/-! ### Group 1: Thm. 9(a) / 4A.1 (Post-Syndrome Covering-Inequality & Pure-ℚ Reduction; SCOPE.md SC-1) -/
 
 theorem two_half_duality_sum_le_16 (X : Fin 32 → ℝ) (hX : ∀ i : Fin 32, |X i| ≤ 2) :
     (∀ i : Fin 32, halfDist0 (X i) + halfDist1 (X i) = 1) ∧
@@ -217,7 +217,7 @@ theorem thm_4a1_l5_and_ns_pure_q_bounds (q1 q2 : ℝ)
       (by norm_num) (by norm_num) hq1 hq2 hsum (by unfold B_ns_cert; norm_num) (by unfold B_ns_cert; norm_num)
   · exact hsqrt2_lb B_ns_cert (by unfold B_ns_cert; norm_num) (by unfold B_ns_cert; norm_num)
 
-/-! ### Group 2: Theorem 4A.3(1)–(2) (Proper Sublattice & 16+16 Sequential Projection-Fiber Floors) -/
+/-! ### Group 2: Thm. 9(c)(i)–(ii) / 4A.3(1)–(2) (Sublattice Scaling & Trellis/cosh Inequality Cores; SCOPE.md SC-2) -/
 
 theorem thm_4a3_proper_sublattice_floor (m : ℕ) (hm : 2 ≤ m) (G_sub G_B32 : ℝ)
     (hB : 0 < G_B32) (hsp : G_B32 ≤ G_sub) :
@@ -278,7 +278,7 @@ theorem thm_4a3_griesmer_trellis_and_seq16_floor (d_past d_fut : ℕ) (G_B16 : �
       mul_nonneg (by linarith) (by linarith)
     linarith
 
-/-! ### Group 3: Theorem 4A.3(3) (Aut(L)-Symmetrization Dominance for W2 Kernels) -/
+/-! ### Group 3: Thm. 9(c)(iii) / 4A.3(3) (Finite-Grid Orbit-Averaging W2 Contraction; unbound I : ℝ, SCOPE.md SC-3) -/
 
 theorem aut_symmetrization_w2_dominance {M N : ℕ} (hM : 0 < M)
     (w : Fin N → ℝ) (hw : ∀ y : Fin N, 0 ≤ w y)
@@ -336,7 +336,7 @@ theorem aut_symmetrization_w2_dominance {M N : ℕ} (hM : 0 < M)
           simp [Finset.sum_const, nsmul_eq_mul, mul_div_cancel_left₀ _ hM_pos.ne']
   exact ⟨hle, div_le_div_of_nonneg_left (sq_nonneg I) hpos hle⟩
 
-/-! ### Group 4: Theorem 4A.3(5) (Markov–Krein Odd-Moment / 3-Ball Collapse) -/
+/-! ### Group 4: Thm. 9(c)(v) / 4A.3(5) (Markov–Krein Odd-Moment / 3-Ball Collapse on ℕ) -/
 
 theorem markov_krein_odd_moment_collapse (q : Polynomial ℝ) (d : ℕ)
     (hdeg : q.natDegree = 2 * d + 1)

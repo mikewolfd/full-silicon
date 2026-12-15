@@ -1,0 +1,12 @@
+name = "exact_prelude"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["ExactPrelude"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "ExactPrelude"

@@ -1,7 +1,7 @@
 # Layer D Blind Referee Report — `4C-Lean` Formalization (`Leech4CProofs`, Ticket `fs-25va`)
 
 **Audit Type:** Independent, adversarial, fresh-context Layer D Comment-Stripped Back-Translation & Faithfulness Audit  
-**Methodology:** All 13 comment-stripped `.stripped.lean` sources under `verify/stripped/` were read and mathematically back-translated **before** reading `lean4/SCOPE.md`, `verify/verify_4c_lean_receipt.json`, or `audit_21_orbits_receipt.json`. Every concrete code, lattice, group order, element-order spectrum, and rational census identity was independently verified in read-only Python directly from the stripped definitions. No Lean binaries (`lean`, `lake`, `leanchecker`, `nanoda_bin`) were invoked.
+**Methodology:** All 13 comment-stripped `.stripped.lean` outputs (transiently generated via `audit_lean_proof.py --strip-comments` into `verify/stripped/`, untracked in git) were read and mathematically back-translated **before** reading `../SCOPE.md`, `verify_4c_lean_receipt.json`, or `../../thm_4c/audit_21_orbits_receipt.json`. Every concrete code, lattice, group order, element-order spectrum, and rational census identity was independently verified in read-only Python directly from the stripped definitions. No Lean binaries (`lean`, `lake`, `leanchecker`, `nanoda_bin`) were invoked.
 
 ---
 
@@ -13,14 +13,14 @@
 | **Severity Counts** | **0 P0 (Critical)** · **0 P1 (Major)** · **5 P2 (Minor / Clarifying Notes)** |
 | **Spec-to-Proof Match** | 12/12 frozen theorems in `Leech4CSpec.stripped.lean` match `Leech4CProofs.stripped.lean` syntactically and (per receipt) bit-for-bit at the raw kernel `Expr` level |
 | **Forbidden Token / Axiom Hygiene** | 0 `sorry`, 0 `admit`, 0 `axiom`, 0 `native_decide`, 0 `unsafe`/`implemented_by`/`extern`/`partial` across all 12 non-spec stripped files; all 12 theorems use strictly standard axioms `[Classical.choice, Quot.sound, propext]` |
-| **21-Orbit Binding Faithfulness** | 21/21 indices match `audit_21_orbits_receipt.json` (and 307/307 rows match `leech_hole_census.json` bit-for-bit); every bound matches **both exact order and true geometric group isomorphism class** (including `G12StabSignedPair ≅ S_6`, NOT `M_10`, for `#293 a5 a2^10`) |
+| **21-Orbit Binding Faithfulness** | 21/21 indices match `../../thm_4c/audit_21_orbits_receipt.json` (and 307/307 rows match McCullough's external `leech_hole_census.json` dataset bit-for-bit); every bound matches **both exact order and true geometric group isomorphism class** (including `G12StabSignedPair ≅ S_6`, NOT `M_10`, for `#293 a5 a2^10`) |
 | **Completeness Squeeze Non-Vacuity** | Verified realizable at exact equality (`g0 i = (census307 i).g`, `|LeechAut| = |Co_0|`, total volume `= 1`) |
 
 ---
 
 ## 1. Hygiene & Proof-Structure Audit Across All 13 Stripped Files
 
-Independent regex and structural inspection of all 13 files in `verify/stripped/`:
+Independent regex and structural inspection of all 13 transient comment-stripped files (regenerable from `../Leech4C*.lean` via `audit_lean_proof.py --strip-comments`):
 
 | File | Lines | `sorry` / `admit` / `axiom` / `native_decide` / `unsafe` / `partial` | Structural Summary |
 | --- | ---: | --- | --- |
@@ -77,7 +77,7 @@ Each symbol below was translated blindly from `Leech4CDefs.stripped.lean` and `L
 
 ## 3. Independent Python Verification of Concrete Definitions & All 21 Orbit Bindings
 
-All checks below were executed directly in read-only Python against the literal tables and predicates in `verify/stripped/Leech4CDefs.stripped.lean`, `Leech4CCensusData.stripped.lean`, and `Leech4C_Co0.stripped.lean`:
+All checks below were executed directly in read-only Python against the literal tables and predicates in the comment-stripped versions of `../Leech4CDefs.lean`, `../Leech4CCensusData.lean`, and `../Leech4C_Co0.lean`:
 
 ### 3.1 Code, Lattice, and Automorphism-Group Verification
 
@@ -94,7 +94,7 @@ All checks below were executed directly in read-only Python against the literal 
 
 ### 3.2 Complete 21-Orbit Binding Verification Table
 
-Every index in `uncounted21List` matches `audit_21_orbits_receipt.json` (`shimada_number = idx + 1`, `census_name`, `kind`, `g_bcq`, `svol_24fact_vol`), and all 307 rows of `Leech4CCensusData` match `leech_hole_census.json` bit-for-bit:
+Every index in `uncounted21List` matches `../../thm_4c/audit_21_orbits_receipt.json` (`shimada_number = idx + 1`, `census_name`, `kind`, `g_bcq`, `svol_24fact_vol`), and all 307 rows of `Leech4CCensusData` match McCullough's external `leech_hole_census.json` table bit-for-bit:
 
 | 0-idx | Shimada `#` | Diagram (`census_name`) | Kind | Census `g` | `uncounted21Bound` Expression | Exact Value (Python) | Group Isomorphism Class |
 | ---: | ---: | --- | --- | ---: | --- | ---: | --- |

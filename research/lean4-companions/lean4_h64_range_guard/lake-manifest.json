@@ -1,0 +1,6 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages": [],
+ "name": "h64_range_guard",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

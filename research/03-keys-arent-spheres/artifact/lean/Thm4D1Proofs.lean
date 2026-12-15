@@ -4,8 +4,8 @@
   Complete pure-kernel Lean 4.36 proofs for all 29 frozen theorems in `Thm4D1Spec.lean`,
   covering all 5 core theorem groups of Deliverable 2 (`4D-1`):
     1. Paper #2 Theorem 1 (Sason–Verdú Fisher–Rao chord bound)
-    2. Paper #2 Lemma 1 & Theorem 2 (Discrete-routing MoE 3 dB/bit scaling law)
-    3. Paper #2 Theorem 3 & Lemma 2 (CoT backtracking phase transition & Rényi-2 trace)
+    2. Paper #2 Lemma 2 & Theorem 2 (Discrete-routing MoE 3 dB/bit scaling law)
+    3. Paper #2 Theorem 3 & Lemma 3 (CoT backtracking phase transition & Rényi-2 trace)
     4. Paper #3 Theorem 1 (Rank-1 multiplicative cone blow-up identity & NSR invariance)
     5. Paper #3 Theorem 5 (Exact block-g Hadamard gate commutator identity & contraction)
 
@@ -846,7 +846,7 @@ theorem fisher_rao_chord_bound {X V : ℕ} [NeZero V]
   exact ⟨hstep1, hstep2, hstep3⟩
 
 /-! ============================================================================
-    GROUP 2: Paper #2 Lemma 1 & Theorem 2 (Discrete-Routing 3 dB/bit Scaling Law)
+    GROUP 2: Paper #2 Lemma 2 & Theorem 2 (Discrete-Routing 3 dB/bit Scaling Law)
     ============================================================================ -/
 
 private lemma klDiv_softmax_expand {V : ℕ} [NeZero V]
@@ -1158,7 +1158,7 @@ theorem moe_router_flip_two_sided_scaling
     linarith
 
 /-! ============================================================================
-    GROUP 3: Paper #2 Theorem 3 & Lemma 2 (CoT Phase Transition & Rényi-2 Trace)
+    GROUP 3: Paper #2 Theorem 3 & Lemma 3 (CoT Phase Transition & Rényi-2 Trace)
     ============================================================================ -/
 
 theorem qCrit_mem_Ioc (p_det : ℝ) (hp_gt : 1 / 2 < p_det) (hp_le : p_det ≤ 1) :

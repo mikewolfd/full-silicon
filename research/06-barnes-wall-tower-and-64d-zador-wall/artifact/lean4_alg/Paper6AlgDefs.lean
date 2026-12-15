@@ -6,12 +6,12 @@
     - Exact Clifford Cl_{3,0} symmetric anticommuting 4×4 matrices A₁, A₂, A₃,
       block strain matrices S_q (q ∈ Fin 16), closed-form matrix exponential
       A_q(ε) = cosh(ε) I₄ + sinh(ε) S_q, unimodularity det(A_q(ε)) = 1,
-      and L ↔ R swap antisymmetry S_{q+8} = -S_q + antithetic unbiasedness
-    - Exact Eisenstein ring ℤ[ω] Frobenius–Schur carry-closure laws
-      (ℤ[ω]/2 ≅ 𝔽₄ and ℤ[ω]/θ³ skipping Level 1), zero-Schur coprime CRT
-      intersection, and exact rational Serre–Oesterlé genus certificate
-    - Exact Barnes–Wall trace-zero strain curvature identity, Δ₆ Hadamard isometry,
-      and sound one-sided variational NSM upper-bound principle
+      L ↔ R block-swap antisymmetry S_{q+8} = -S_q, and finite empirical mean/variance
+    - Exact Eisenstein ℤ[ω] finite-lift carry laws (φ : Fin 4 → Eis mod 4
+      and exact ψ : Fin 3 → Eis carry with θ² = -3 skipping Level 1), coprime CRT
+      set intersection, and exact trig/rational Serre–Oesterlé arithmetic certificate
+    - Algebraic Barnes–Wall strain curvature sign formula, 64×64 Hadamard matrix
+      I₃₂ ⊗ H₂, and finite-sum one-sided variational NSM upper-bound quadratic form
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
 -/
@@ -109,7 +109,7 @@ noncomputable def empCov {N : ℕ} (X Y : Fin N → ℝ) : ℝ :=
 noncomputable def empVar {N : ℕ} (X : Fin N → ℝ) : ℝ :=
   empCov X X
 
-/-! ### 2. Exact Eisenstein Ring `ℤ[ω]` & Carry-Closure Maps -/
+/-! ### 2. Exact Eisenstein `Eis` (`ℤ[ω]`) Operations & Finite-Lift Carry Maps -/
 
 /-- Exact Eisenstein integer `a + b ω` (`ω² + ω + 1 = 0`). -/
 structure Eis where
@@ -167,7 +167,7 @@ def f4Mul (x y : Fin 4) : Fin 4 :=
   | 3, 3 => ⟨2, by omega⟩
   | _, _ => ⟨0, by omega⟩
 
-/-- Canonical lift `φ : 𝔽₄ → {0, 1, ω, -1 - ω} ⊂ ℤ[ω]`. -/
+/-- Explicit lift `φ : Fin 4 → {0, 1, ω, -1 - ω} ⊂ Eis` (quotient ring `ℤ[ω]/2 ≅ 𝔽₄` stays outside Lean). -/
 def phiF4 (x : Fin 4) : Eis :=
   match x.val with
   | 0 => ⟨0, 0⟩
@@ -175,7 +175,7 @@ def phiF4 (x : Fin 4) : Eis :=
   | 2 => ⟨0, 1⟩
   | _ => ⟨-1, -1⟩
 
-/-- Balanced ternary lift `ψ : 𝔽₃ → {0, 1, -1} ⊂ ℤ[ω]`. -/
+/-- Explicit balanced ternary lift `ψ : Fin 3 → {0, 1, -1} ⊂ Eis` (quotient ring `ℤ[ω]/θ ≅ 𝔽₃` stays outside Lean). -/
 def psiF3 (x : Fin 3) : Eis :=
   match x.val with
   | 0 => ⟨0, 0⟩
@@ -190,9 +190,9 @@ def f3Add (x y : Fin 3) : Fin 3 :=
 def f3Mul (x y : Fin 3) : Fin 3 :=
   ⟨(x.val * y.val) % 3, Nat.mod_lt _ (by omega)⟩
 
-/-! ### 3. Barnes–Wall Strain Curvature, Δ₆ Isometry & Variational NSM Upper Bound -/
+/-! ### 3. Algebraic Strain-Curvature Formula, `I₃₂ ⊗ H₂` Matrix & Quadratic Form -/
 
-/-- Exact isotropic Barnes–Wall strain curvature `c(L)` (Paper #6 Thm. 1). -/
+/-- Algebraic isotropic Barnes–Wall strain curvature formula `c(L)` (Paper #6 Thm. 1; Voronoi Hessian stays outside Lean). -/
 noncomputable def bwStrainCurvature (n : ℕ) (rhoBarSq G : ℝ) : ℝ :=
   (2 * ((n : ℝ) + 1) / ((n : ℝ) * ((n : ℝ) - 1))) *
     ((2 * (n : ℝ) / (((n : ℝ) + 1) * ((n : ℝ) + 2))) * rhoBarSq - G)
@@ -205,7 +205,7 @@ noncomputable def bwRhoCritSq (n : ℕ) (G : ℝ) : ℝ :=
 def hadamard2 : Matrix (Fin 2) (Fin 2) ℝ :=
   !![1, 1; 1, -1]
 
-/-- `64 × 64` block-diagonal `I₃₂ ⊗ H₂` similarity matrix mapping `Λ₆` onto `Δ₆`. -/
+/-- `64 × 64` block-diagonal `I₃₂ ⊗ H₂` matrix (used as `Φ` in Paper #6; lattice equality `Φ(Λ₆) = Δ₆` stays outside Lean). -/
 def delta6Phi : Matrix (Fin 32 × Fin 2) (Fin 32 × Fin 2) ℝ :=
   Matrix.of fun p q => if p.1 = q.1 then hadamard2 p.2 q.2 else 0
 

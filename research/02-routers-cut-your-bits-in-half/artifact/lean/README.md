@@ -4,7 +4,7 @@ This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean
 
 ## Verification Status
 
-- **Axioms:** strictly `[propext, Classical.choice, Quot.sound]` across all 20 Paper #2 theorems (`0 sorry`, `0 admit`, `0 native_decide`, `0 Lean.ofReduceBool`, `0` custom axioms).
+- **Axioms:** strictly `[propext, Classical.choice, Quot.sound]` across all 29 frozen theorems (all 20 Paper #2 theorems and all 9 shared Paper #3 companion theorems; `0 sorry`, `0 admit`, `0 native_decide`, `0 Lean.ofReduceBool`, `0` custom axioms).
 - **Spec-to-Proof Match:** 100% alpha-equivalent raw Lean kernel `Expr` + identical `levelParams` between frozen `Thm4D1Spec.lean` and `Thm4D1Proofs.lean`.
 - **Independent Kernel Verification:** `lake env leanchecker Thm4D1Proofs` **PASS** and `lake env leanchecker-paranoid Thm4D1Proofs` **PASS**.
 - **Vacuity & Blind-Referee Audits:** `29/29` opaque-conclusion vacuity probes **PASS**; fresh-context comment-stripped blind referee verdict **`PASS WITH SCOPE NOTES`** (`0 P0`, `0 P1`; `SC-1`–`SC-4` documented in [`SCOPE.md`](SCOPE.md)). See `verify/AUDIT_4LAYER_RECEIPT.md` and `verify/BLIND_REFEREE_REPORT.md`.
@@ -70,6 +70,6 @@ EOF
 - `Thm4D1Spec.lean`: Frozen challenge signatures matching `Thm4D1Proofs.lean` declaration-for-declaration.
 - `Thm4D1Proofs.lean`: Complete pure-kernel proofs (`0 sorry`, `0 native_decide`).
 - `lean-toolchain`, `lakefile.toml`, `lake-manifest.json`: Pinned Lean `v4.36.0` + Mathlib `v4.36.0` build configuration.
-- `SCOPE.md`: Explicit Formalization Scope Card documenting `SC-1`–`SC-4` (Paper #2 boundaries) and cross-referencing `SC-5`–`SC-6` (shared Paper #3 declarations).
+- `SCOPE.md`: Explicit Formalization Scope Card documenting `SC-1`–`SC-4` (Paper #2 boundaries) and `SC-5`–`SC-6` (shared Paper #3 Groups 4–5 declarations).
 - `verify/AUDIT_4LAYER_RECEIPT.md`: 4-layer mechanical soundness receipt (static scan, raw kernel `Expr` diff, `#print axioms`, `leanchecker-paranoid`, vacuity audit, randomized falsification).
 - `verify/BLIND_REFEREE_REPORT.md`: Fresh-context comment-stripped back-translation referee report.

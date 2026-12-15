@@ -74,7 +74,7 @@ theorem bw16_half2_master_exterior_psd_of_map_eq_aux
     (hbhq : blochHessianQuad bw16R8Half bw16R12Half k u = bhq) :
     0 < bhq :=
   bw16_half2_master_exterior_psd_of_all_529_eq all529Certs
-    (fun k0 hk0 => List.mem_map.mp (hmap.symm ▸ hk0)) hvalid k u hk_ext hu bhq hbhq
+    (fun _ hk0 => List.mem_map.mp (hmap.symm ▸ hk0)) hvalid k u hk_ext hu bhq hbhq
 
 /-- **Theorem H2-4 Reduction (Exact Ordered `map` Interface for Track 2):**
     When Track 2 supplies `all529Certs : List OrbitCert` in exact canonical OID order
@@ -94,7 +94,7 @@ theorem bw16_half2_master_exterior_psd_of_map_eq
 
 end BW16Half2
 
-namespace BW16Half2Proofs
+namespace BW16Half2CoreSpec
 
 open BW16Half2
 
@@ -129,4 +129,4 @@ theorem bw16_half2_orbit_cert_sound
   generalize hbhq : blochHessianQuad bw16R8Half bw16R12Half (fun i => (cert.k0Num32.get i : ℝ) / 32 + δ i) u = bhq
   exact BW16Half2.bw16_half2_orbit_cert_sound_eq henv cert hchk δ u hV hδ hclip hu bhq hbhq
 
-end BW16Half2Proofs
+end BW16Half2CoreSpec

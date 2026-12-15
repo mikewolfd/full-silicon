@@ -135,9 +135,11 @@ To guarantee zero false negatives (neither parser artifacts nor downstream theor
 **Result: `35 / 35` PASS (ZERO vacuous proofs, ZERO contradictory hypothesis sets).** (Per-theorem logs summarized from the pre-archival `layer_b_isolated_results.json` run.)
 
 ### Non-Blocking Unused-Variable Linter Notes (Informational)
-Lean's unused-variable linter flagged two hypotheses in `Thm4D1Proofs.lean` that are mathematically stronger than needed (matching the paper's physical domain hypotheses, NOT vacuity bugs):
+Lean's unused-variable linter flags four hypotheses in `Thm4D1Proofs.lean` that are mathematically stronger than needed (matching the paper's physical domain hypotheses, NOT vacuity bugs):
 - `moe_layer_cake_integral_cap` (L963): `hf : 0 < f_max` is unused because the integral identity holds for all `f_max : ℝ` by linearity.
 - `cot_critical_no_finite_excursion` (L1253): `hq_lt : q_F < 1` is unused because no positive solution `E₁` exists for any `q_F ≥ qCrit(p_det)`.
+- `renyi2_fisher_quad_bound` (L1331): `hmax : ∀ y, p y ≤ p y₁` is unused because the variance bound holds for any pivot `y₁` (tightest at an argmax).
+- `block_hadamard_commutator_diag_entry` (L1942): `hg : 0 < g` is unused because `i : Fin g` already precludes `g = 0` in the diagonal-entry proof.
 
 ---
 
@@ -148,8 +150,8 @@ Pre-archival audit script: `layer_c_numerical_audit.py` (`OMP_NUM_THREADS=1`, wa
 | Section | Scope & Trial Counts | Key Quantitative Metrics | Verdict |
 | :--- | :--- | :--- | :--- |
 | **1. Paper #2 Thm. 1** | `50,013` `cH(t)` points (+ 60-digit Decimal near `0`), `50,000` Sason–Verdú `(p, q)` pairs (incl. sparse exact zeros & `p=q`), `20,000` softmax pairs (`±1e4`, constant shifts), `5,000` curved `C^1` Fisher–Rao paths | Sharp two-point 60-digit ratios at `ε=10^-7`: `0.9999999984` (`ω=0.1`), `0.9999999898` (`ω=1`), `0.9999999846` (`ω=3`), `0.9999999802` (`ω=10`); max random SV tightness `0.99999612`; max FR ratio `0.99964098` | **PASS** (`0` fail) |
-| **2. Paper #2 Lem. 1 & Thm. 2** | `50,000` vocab-free KL perturbation trials, `10,000` layer-cake integrals (32-pt GL split at kink `σ_bar/B_η`), `5,000` two-sided `Θ(2^-R)` sandwiches | `max(osc / (√2 ‖Δz‖_2)) = 1.0` (exact tightness); `max_layer_cake_rel_err = 5.70e-16`; `max |ratio - 1|` at `R=30` = `4.02e-8` | **PASS** (`0` fail) |
-| **3. Paper #2 Thm. 3 & Lem. 2** | `20,000` CoT subcritical/supercritical/boundary trials, `50,000` Rényi-2 trace & Fisher quadratic form trials | `max_cot_fixed_point_rel_err = 4.12e-16`; `max(q_res / trace) = 1.0`; `max(Var / (q_res osc^2)) = 1.0` | **PASS** (`0` fail) |
+| **2. Paper #2 Lem. 2 & Thm. 2** | `50,000` vocab-free KL perturbation trials, `10,000` layer-cake integrals (32-pt GL split at kink `σ_bar/B_η`), `5,000` two-sided `Θ(2^-R)` sandwiches | `max(osc / (√2 ‖Δz‖_2)) = 1.0` (exact tightness); `max_layer_cake_rel_err = 5.70e-16`; `max |ratio - 1|` at `R=30` = `4.02e-8` | **PASS** (`0` fail) |
+| **3. Paper #2 Thm. 3 & Lem. 3** | `20,000` CoT subcritical/supercritical/boundary trials, `50,000` Rényi-2 trace & Fisher quadratic form trials | `max_cot_fixed_point_rel_err = 4.12e-16`; `max(q_res / trace) = 1.0`; `max(Var / (q_res osc^2)) = 1.0` | **PASS** (`0` fail) |
 | **4. Paper #3 Thm. 1** | `20,000` pointwise energy-split & NSR invariance vs. blow-up trials, `10,000` finite-expectation blow-up trials (`d ∈ {2,4,16,64}`, `κ ∈ [0, 1e4]`) | `max_pointwise_rel_err = 3.58e-14` (condition-normalized); `max_blowup_ratio_rel_err = 1.40e-12`; `max_nsr_rel_err = 4.73e-8` | **PASS** (`0` fail) |
 | **5. Paper #3 Thm. 5** | Sylvester Hadamard `s = 0..6`, `10,000` block-`g` commutator + diagonal + zero-iff trials, `20,000` pre-gate & strict sigmoid contraction trials | `sylvester_max_orth_err = 2.22e-16`; `sylvester_max_flat_err = 1.11e-16`; `max_commutator_rel_err = 4.80e-15`; `max_diag_rel_err = 4.96e-16` | **PASS** (`0` fail) |
 | **6. `D4LiuSpec` Checks** | `D4Basis` (`det=2`, checkerboard on `[-2,2]^4`), `G(D_4)`, 2D hex recovery, `G_sphere(d) < G_liu_univ(d)` for `d=2..16`, 4D chain, Ajjanagadde concavity `d=2..10` | `G(D_4) = 0.0766032346`; `liuFacetBound(2,6) = 0.0801875374` (`abs_err = 1.39e-17` vs. `5/(36√3)`); `G_sphere(4) = 0.075026 < G_liu_univ(4) = 0.075796 < liuFacetBound(4,24) = 0.076093 < G(D_4) = 0.076603`; `15/15` dims `d=2..16` strictly above sphere; `max_second_diff = -1.51e-5 < 0` | **PASS** (`0` fail) |

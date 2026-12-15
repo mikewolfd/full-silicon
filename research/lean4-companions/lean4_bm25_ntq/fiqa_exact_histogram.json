@@ -1,0 +1,37 @@
+{
+  "source": "vpack_fiqa/corpus.parquet via fast_shared.hybrid_retrieval.BM25Index + RGP-4",
+  "n_docs": 57638,
+  "n_terms": 78280,
+  "p_tot": 4849319,
+  "n_short": 66373,
+  "p_short": 170499,
+  "n_long": 11907,
+  "p_long": 4678820,
+  "short_dummy_slots": 891469,
+  "long_tail_lists_mod16_nz": 10991,
+  "long_tail_dummy_slots": 94220,
+  "original": {
+    "short_lists_by_b": {"2": 3, "4": 18, "6": 23, "8": 175, "10": 573, "12": 2041, "16": 63540},
+    "short_dummy_by_b": {"2": 45, "4": 270, "6": 345, "8": 2625, "10": 8593, "12": 30491, "16": 849100},
+    "short_post_by_b": {"2": 3, "4": 18, "6": 23, "8": 175, "10": 575, "12": 2165, "16": 167540},
+    "short_pay_waste_bits": 14061662,
+    "short_pad_h4_waste_bits": 14327154,
+    "short_pad_h8_waste_bits": 14592646,
+    "long_tail_waste_bits": 1108110,
+    "total_pad_waste_h8_bits": 15700756,
+    "short_vbyte_bits": 3120816,
+    "short_pad16_total_h8_bits": 17306632
+  },
+  "rgp_ginger": {
+    "short_lists_by_b": {"2": 3, "6": 27, "8": 62, "10": 220, "12": 1776, "16": 64285},
+    "short_dummy_by_b": {"2": 45, "6": 405, "8": 929, "10": 3294, "12": 24575, "16": 862221},
+    "short_post_by_b": {"2": 3, "6": 27, "8": 63, "10": 226, "12": 3841, "16": 166339},
+    "short_pay_waste_bits": 14133328,
+    "short_pad_h4_waste_bits": 14398820,
+    "short_pad_h8_waste_bits": 14664312,
+    "long_tail_waste_bits": 1207102,
+    "total_pad_waste_h8_bits": 15871414,
+    "short_vbyte_bits": 2947976,
+    "short_pad16_total_h8_bits": 17374760
+  }
+}

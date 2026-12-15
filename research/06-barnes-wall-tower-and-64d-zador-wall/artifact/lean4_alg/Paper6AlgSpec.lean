@@ -1,10 +1,10 @@
 /-
   Paper6AlgSpec.lean
   ==================
-  Frozen challenge signatures for Paper #6 (64D Algebraic Core: Clifford Cl_{3,0}
-  unimodular strains, L ↔ R swap antisymmetry, Eisenstein Frobenius–Schur carry-closure
-  & coprime CRT, Serre–Oesterlé certificate, Barnes–Wall strain curvature, Δ₆ isometry,
-  and sound one-sided variational NSM upper-bound principle).
+  Frozen challenge signatures for Paper #6 (Elementary Finite Algebraic Lemmas: Clifford Cl_{3,0}
+  4×4 unimodular strains, block-swap antisymmetry & empirical variance, Eisenstein finite-lift
+  carries & coprime CRT, Serre–Oesterlé trig/rational certificate, BW curvature sign, I₃₂ ⊗ H₂
+  isometry, and finite-sum variational NSM upper bound; see `README.md` and `../SCOPE.md`).
 
   Matches `Paper6AlgProofs.lean` declaration-for-declaration up to `:=`.
 -/
@@ -46,7 +46,7 @@ theorem clifford_exp_closed_form_group_and_ode (q : Fin 16) (ε ε₁ ε₂ : �
 theorem clifford_exp_exact_unimodular (q : Fin 16) (ε : ℝ) :
     Matrix.det (cliffAq q ε) = 1 := by sorry
 
-/-! ### Group 2: L ↔ R Swap Antisymmetry & Antithetic Unbiasedness -/
+/-! ### Group 2: L ↔ R Swap Antisymmetry, Orthogonal Conjugation Isometry & Empirical Variance -/
 
 theorem clifford_swap_antisymmetry (q : Fin 16) (ε : ℝ) :
     swapBlock16 (swapBlock16 q) = q ∧
@@ -65,7 +65,7 @@ theorem antithetic_strain_isometry_and_variance {d N : ℕ}
     empVar (fun i => (X i + Y i) / 2) = (empVar X + empVar Y + 2 * empCov X Y) / 4 ∧
     empVar (fun i => (X i + Y i) / 2) ≤ (empVar X + empVar Y) / 2 := by sorry
 
-/-! ### Group 3: Exact Eisenstein Carry-Closure Laws, Coprime CRT & Serre–Oesterlé -/
+/-! ### Group 3: Eisenstein Finite-Lift Carries, Coprime CRT & Serre–Oesterlé Arithmetic -/
 
 theorem eisenstein_ring_and_norm_mult (x y z : Eis) :
     Eis.add x y = Eis.add y x ∧
@@ -110,7 +110,7 @@ theorem serre_oesterle_f4_genus_certificate (θ : ℝ) :
     1 + (12 + (281 / 65 : ℝ)) / (137 / 260 : ℝ) = (4381 / 137 : ℝ) ∧
     (4381 / 137 : ℝ) < 32 := by sorry
 
-/-! ### Group 4: Barnes–Wall Strain Curvature, Δ₆ Isometry & Variational NSM Principle -/
+/-! ### Group 4: Strain-Curvature Sign, I₃₂ ⊗ H₂ Isometry & Finite-Sum Variational NSM Bound -/
 
 theorem bw_trace_zero_strain_curvature_and_quartic (n : ℕ) (hn : 2 ≤ n) (rhoBarSq G : ℝ) :
     (bwStrainCurvature n rhoBarSq G < 0 ↔ rhoBarSq < bwRhoCritSq n G) ∧

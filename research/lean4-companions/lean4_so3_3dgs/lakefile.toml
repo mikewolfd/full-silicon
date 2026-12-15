@@ -1,0 +1,17 @@
+name = "so3_3dgs"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["SO3DesignQuantProofs"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+
+[[lean_lib]]
+name = "SO3DesignQuantDefs"
+
+[[lean_lib]]
+name = "SO3DesignQuantSpec"
+
+[[lean_lib]]
+name = "SO3DesignQuantProofs"
