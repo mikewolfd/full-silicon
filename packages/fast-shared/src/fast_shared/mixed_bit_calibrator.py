@@ -1697,5 +1697,1881 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0 if ok else 1
 
 
+# ---------------------------------------------------------------------------
+# Concave MM Router-Aware Joint Trunk + 2-Tier MoE Rushton Allocator (fs-b06y)
+# ---------------------------------------------------------------------------
+
+DEFAULT_RUSHTON_ETA: float = 1.2
+DEFAULT_RUSHTON_CONCAVITY_F: float = 0.55
+DEFAULT_RUSHTON_MM_ITERS: int = 8
+DEFAULT_RUSHTON_TOL: float = 1e-4
+DEFAULT_TINY_N_THRESHOLD: int = 64
+DEFAULT_ALPHAQ_REF: float = 2.0
+DEFAULT_ALPHAQ_BETA: float = 0.5
+
+PROTECTED_TRUNK_CATEGORIES: tuple[str, ...] = (
+    "router",
+    "shared_expert",
+    "qsa",
+    "ple_proj",
+    "tiny_n",
+    "l0_gdn",
+)
+
+# Informational reference matching Qwen4-35B-A3B oQ4e-mtp safetensors headers under the
+# disjoint rule-1..6 precedence of `classify_protected_trunk_tensor` (total 540,464,512 B,
+# ~0.5405 GB; within 0.044% of the 4-decimal rounded 0.5407 GB table
+# QSA 0.3036 + shared_expert 0.1298 + routers 0.0419 + L0_gdn 0.0359 + ple_proj 0.0224
+# + tiny_n 0.0071, where L0 `in_proj_{a,b}` = 139,264 B is assigned once to `tiny_n`).
+QWEN4_PROTECTED_FLOOR_BYTES_REF: dict[str, int] = {
+    "qsa": 303_595_520,
+    "shared_expert": 129_761_280,
+    "router": 41_943_040,
+    "l0_gdn": 35_717_504,
+    "ple_proj": 22_396_928,
+    "tiny_n": 7_050_240,
+}
+
+_RUSHTON_CANON_PREFIXES: tuple[str, ...] = (
+    "language_model.model.",
+    "model.language_model.",
+    "model.",
+    "language_model.",
+)
+_RUSHTON_ROUTER_GATE_RE = re.compile(r"(?:^|\.)mlp\.gate(?:\.|$)")
+_RUSHTON_SELF_ATTN_RE = re.compile(r"(?:^|\.)self_attn\.")
+_RUSHTON_QSA_PROJ_RE = re.compile(r"(?:^|\.)(?:q_proj|k_proj|v_proj|o_proj|index_qk_proj)(?:\.|$)")
+_RUSHTON_CONV_ND_RE = re.compile(r"conv\dd")
+_RUSHTON_TINY_N_RE = re.compile(
+    r"(?:^|\.)(?:block_inject_weight|in_proj_a|in_proj_b|shared_expert_gate)(?:\.|$)"
+)
+_RUSHTON_REPORT_BATCH_SIZES: tuple[int, ...] = (1, 2, 4, 8, 16)
+_RUSHTON_MEMORY_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
+_RUSHTON_POLICY_PCTS: tuple[int, ...] = (78, 80)
+_RUSHTON_DEFAULT_DRAM_BW_GBS: float = 123.4  # Base M5 empirical DRAM GB/s
+_RUSHTON_INV_SQRT2: float = 1.0 / math.sqrt(2.0)
+_RUSHTON_ERFC_UFUNC = np.frompyfunc(math.erfc, 1, 1)
+_RUSHTON_NATIVE_EXPERT_FORMATS: frozenset[str] = frozenset(
+    {"bf16", "fp16", "fp32", "bfloat16", "float16", "float32"}
+)
+_RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW: dict[str, float] = {
+    "oq4e": 4.5,
+    "oq4e_mtp": 4.5,
+    "q4": 4.5,
+    "q4_g64": 4.5,
+    "affine_q4_g64": 4.5,
+    "quantized": 4.5,
+    "mxfp4": 4.25,
+    "mxfp4_q8": 4.25,
+    "oq3e": 3.5,
+    "q3_g64": 3.5,
+}
+
+
+def _require_pos_int(value: Any, *, name: str) -> int:
+    iv = _require_nonneg_int(value, name=name)
+    if iv <= 0:
+        raise ValueError(f"{name} must be positive, got {iv}")
+    return iv
+
+
+def _require_finite_float(
+    value: Any,
+    *,
+    name: str,
+    min_val: float | None = None,
+    min_exclusive: bool = False,
+    max_val: float | None = None,
+    max_exclusive: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a real number (not bool), got {type(value).__name__}")
+    if isinstance(value, (complex, np.complexfloating, str, bytes, bytearray, memoryview)):
+        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TypeError(f"{name} must be a real number, got {type(value).__name__}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_val is not None:
+        if (fv <= min_val) if min_exclusive else (fv < min_val):
+            op = ">" if min_exclusive else ">="
+            raise ValueError(f"{name} must be {op} {min_val}, got {fv}")
+    if max_val is not None:
+        if (fv >= max_val) if max_exclusive else (fv > max_val):
+            op = "<" if max_exclusive else "<="
+            raise ValueError(f"{name} must be {op} {max_val}, got {fv}")
+    return fv
+
+
+def _require_real_f64_array(value: Any, *, name: str, allow_empty: bool = False) -> np.ndarray:
+    if isinstance(value, (bool, np.bool_, str, bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(f"{name} must be a numeric array, got {type(value).__name__}")
+    raw = np.asarray(value)
+    if raw.dtype == np.bool_ or np.issubdtype(raw.dtype, np.complexfloating):
+        raise TypeError(f"{name} must have real numeric dtype, got {raw.dtype}")
+    if raw.dtype == object or np.issubdtype(raw.dtype, np.str_) or np.issubdtype(raw.dtype, np.bytes_):
+        raise TypeError(f"{name} must have real numeric dtype, got {raw.dtype}")
+    try:
+        arr = raw.astype(np.float64, copy=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TypeError(f"{name} must be convertible to float64") from exc
+    if not allow_empty and arr.size == 0:
+        raise ValueError(f"{name} must be non-empty")
+    if arr.size > 0 and not bool(np.all(np.isfinite(arr))):
+        raise ValueError(f"{name} must contain only finite values")
+    return arr
+
+
+def _require_sequence_not_bytes(value: Any, *, name: str) -> SequenceABC[Any]:
+    if isinstance(value, (str, bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(f"{name} must be a sequence, not {type(value).__name__}")
+    if not isinstance(value, SequenceABC):
+        raise TypeError(f"{name} must be a sequence, not {type(value).__name__}")
+    return value
+
+
+def _normal_sf_nonneg_f64(x: np.ndarray) -> np.ndarray:
+    """Exact ``Phi(-x) = 0.5 * erfc(x / sqrt(2))`` for non-negative float64 ``x`` (zero scipy)."""
+    u = x * _RUSHTON_INV_SQRT2
+    out = np.zeros_like(u, dtype=np.float64)
+    # 0.5 * erfc(27.3) underflows to exact 0.0 in IEEE-754 float64.
+    active = u < 27.3
+    if bool(np.any(active)):
+        out[active] = 0.5 * np.asarray(_RUSHTON_ERFC_UFUNC(u[active]), dtype=np.float64)
+    return out
+
+
+def _canonicalize_trunk_name(name: str) -> str:
+    canon = name.strip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _RUSHTON_CANON_PREFIXES:
+            if canon.startswith(prefix):
+                canon = canon[len(prefix) :]
+                changed = True
+                break
+    return canon
+
+
+def _lookup_bpw_map(mapping: Mapping[float, Any] | None, bpw: float) -> tuple[bool, Any]:
+    if mapping is None:
+        return False, None
+    if bpw in mapping:
+        return True, mapping[bpw]
+    for k, v in mapping.items():
+        if math.isclose(float(k), bpw, rel_tol=0.0, abs_tol=1e-9):
+            return True, v
+    return False, None
+
+
+def _default_bytes_for_bpw(n_params: int, bpw: float) -> int:
+    if n_params <= 0:
+        return 0
+    return int(math.ceil((float(n_params) * float(bpw)) / 8.0))
+
+
+def _expected_active_prob_f64(pi_prob: np.ndarray, batch_size: int) -> np.ndarray:
+    """Numerically stable ``1 - (1 - pi)^B`` for ``pi in [0, 1]``."""
+    out = np.ones_like(pi_prob, dtype=np.float64)
+    lt_one = pi_prob < 1.0
+    if bool(np.any(lt_one)):
+        out[lt_one] = -np.expm1(float(batch_size) * np.log1p(-pi_prob[lt_one]))
+    return np.clip(out, 0.0, 1.0)
+
+
+def _compute_bucket_fits(total_bytes: int) -> dict[str, dict[str, bool]]:
+    tb = _require_nonneg_int(total_bytes, name="total_bytes")
+    return {
+        f"{gb}GB": {f"{pct}%": bool(tb <= (gb * 1_000_000_000 * pct) // 100) for pct in _RUSHTON_POLICY_PCTS}
+        for gb in _RUSHTON_MEMORY_BUCKETS_GB
+    }
+
+
+def classify_protected_trunk_tensor(
+    name: str,
+    *,
+    shape: Sequence[int] | None = None,
+    tiny_n_threshold: int = DEFAULT_TINY_N_THRESHOLD,
+    l0_gdn_pin: bool = True,
+) -> str | None:
+    """Classify whether a dense-trunk tensor belongs to one of the 6 protected floor categories (`fs-b06y`).
+
+    Canonicalizes leading ``language_model.model.`` / ``model.language_model.`` / ``model.`` /
+    ``language_model.`` prefixes and returns ``None`` for ``ple_embedding`` mmap tables,
+    ``switch_mlp``, ``mlp.experts`` (or standalone ``.experts.``), ``embed_tokens``, ``lm_head``,
+    ``vision_tower.`` / ``visual.``, and ``mtp.`` tensors (including ``mtp.layers.0.*``).
+
+    Checked in strict order:
+      1. ``"router"``: ``mlp.gate`` (excluding ``gate_proj``, ``gate_up*``, ``shared_expert_gate``),
+         ``.router.`` / ``router.``, or ``router_weight``.
+      2. ``"shared_expert"``: ``shared_expert`` / ``shared_experts`` (excluding ``shared_expert_gate``).
+      3. ``"qsa"``: ``self_attn.`` containing ``q_proj``, ``k_proj``, ``v_proj``, or ``o_proj``
+         (including ``indexer.index_qk_proj``).
+      4. ``"ple_proj"``: ``.ple.`` / ``ple.`` excluding ``ple_embedding``.
+      5. ``"tiny_n"``: ``block_inject_weight``, ``in_proj_a``, ``in_proj_b``, ``shared_expert_gate``,
+         or non-conv shape with ``len(shape) >= 2`` and ``int(shape[-2]) <= tiny_n_threshold``.
+      6. ``"l0_gdn"``: when ``l0_gdn_pin`` is True, ``layers.0.`` containing ``linear_attn.`` or ``gdn.``.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"name must be a str, got {type(name).__name__}")
+    if not isinstance(l0_gdn_pin, bool):
+        raise TypeError(f"l0_gdn_pin must be a bool, got {type(l0_gdn_pin).__name__}")
+    thresh = _require_nonneg_int(tiny_n_threshold, name="tiny_n_threshold")
+
+    norm_shape: tuple[int, ...] | None = None
+    if shape is not None:
+        seq = _require_sequence_not_bytes(shape, name="shape")
+        norm_shape = tuple(_require_nonneg_int(d, name=f"shape[{i}]") for i, d in enumerate(seq))
+
+    canon = _canonicalize_trunk_name(name)
+    if not canon:
+        return None
+
+    # Exclude non-trunk tables, routed MoE experts, embeddings, head, vision tower, and MTP namespace.
+    if (
+        canon == "mtp"
+        or canon.startswith("mtp.")
+        or ".mtp." in canon
+        or canon == "vision_tower"
+        or canon.startswith("vision_tower.")
+        or ".vision_tower." in canon
+        or canon == "visual"
+        or canon.startswith("visual.")
+        or ".visual." in canon
+        or "ple_embedding" in canon
+        or "switch_mlp" in canon
+        or "mlp.experts" in canon
+        or ".experts." in canon
+        or canon.endswith(".experts")
+        or canon.startswith("experts.")
+        or "embed_tokens" in canon
+        or "lm_head" in canon
+    ):
+        return None
+
+    # 1. Router
+    if (
+        _RUSHTON_ROUTER_GATE_RE.search(canon) is not None
+        or ".router." in canon
+        or canon.startswith("router.")
+        or "router_weight" in canon
+    ):
+        return "router"
+
+    # 2. Shared expert (shared_expert_gate falls through to tiny_n; still pinned)
+    if "shared_expert" in canon and "shared_expert_gate" not in canon:
+        return "shared_expert"
+
+    # 3. Full/sparse self-attention projections (QSA)
+    if _RUSHTON_SELF_ATTN_RE.search(canon) is not None and _RUSHTON_QSA_PROJ_RE.search(canon) is not None:
+        return "qsa"
+
+    # 4. Per-layer embedding projections (excluding ple_embedding already skipped above)
+    if ".ple." in canon or canon.startswith("ple."):
+        return "ple_proj"
+
+    # 5. Tiny-N projections (guard >=3D convNd kernels whose dim[-2] is kernel width, not N)
+    if _RUSHTON_TINY_N_RE.search(canon) is not None:
+        return "tiny_n"
+    if norm_shape is not None and len(norm_shape) >= 2 and norm_shape[-2] <= thresh:
+        if not (len(norm_shape) >= 3 and _RUSHTON_CONV_ND_RE.search(canon) is not None):
+            return "tiny_n"
+
+    # 6. Layer-0 GDN / linear_attn
+    if l0_gdn_pin and canon.startswith("layers.0.") and ("linear_attn." in canon or "gdn." in canon):
+        return "l0_gdn"
+
+    return None
+
+
+def build_protected_trunk_mask(
+    names: Sequence[str],
+    *,
+    shapes: Sequence[Sequence[int] | None] | None = None,
+    extra_pinned: Sequence[str] = (),
+    tiny_n_threshold: int = DEFAULT_TINY_N_THRESHOLD,
+    l0_gdn_pin: bool = True,
+) -> tuple[np.ndarray, dict[str, list[str]]]:
+    """Build a boolean protection mask and per-category name listing for trunk tensors (`fs-b06y`)."""
+    name_seq = _require_sequence_not_bytes(names, name="names")
+    extra_seq = _require_sequence_not_bytes(extra_pinned, name="extra_pinned")
+    extra_set: set[str] = set()
+    for idx, item in enumerate(extra_seq):
+        if not isinstance(item, str):
+            raise TypeError(f"extra_pinned[{idx}] must be a str, got {type(item).__name__}")
+        extra_set.add(item)
+
+    shape_seq: SequenceABC[Any] | None = None
+    if shapes is not None:
+        shape_seq = _require_sequence_not_bytes(shapes, name="shapes")
+        if len(shape_seq) != len(name_seq):
+            raise ValueError(f"shapes length ({len(shape_seq)}) must match names length ({len(name_seq)})")
+
+    mask = np.zeros(len(name_seq), dtype=bool)
+    categories: dict[str, list[str]] = {cat: [] for cat in PROTECTED_TRUNK_CATEGORIES}
+    for idx, nm in enumerate(name_seq):
+        shp = shape_seq[idx] if shape_seq is not None else None
+        cat = classify_protected_trunk_tensor(
+            nm,
+            shape=shp,
+            tiny_n_threshold=tiny_n_threshold,
+            l0_gdn_pin=l0_gdn_pin,
+        )
+        if cat is not None:
+            mask[idx] = True
+            categories[cat].append(nm)
+        elif nm in extra_set:
+            mask[idx] = True
+            categories.setdefault("extra", []).append(nm)
+    return mask, categories
+
+
+def compute_router_margin_fragility(
+    router_logits: np.ndarray,
+    *,
+    top_k: int,
+    noise_std: float | np.ndarray = 1.0,
+    runner_up_cap: int | None = None,
+) -> float | np.ndarray:
+    """Forward-only, zero-parameter router-margin fragility diagnostic (`fs-b06y`).
+
+    STRICTLY for offline calibration diagnostics and bit-allocation weighting — NEVER use as a
+    router-alignment training loss.
+
+    Computes::
+
+        c_hat_l = mean_t sum_{i <= k < j} Phi(-(z_(i) - z_(j)) / sigma_ij)
+
+    over descending-sorted router logits ``z`` using exact ``0.5 * erfc(x / sqrt(2))`` (zero
+    ``scipy``). Accepts ``(T, E)`` (returns scalar ``float``) or ``(L, T, E)`` (returns ``(L,)``
+    ``float64`` array). Scalar, ``(L,)``, ``(k, n_ru)``, ``(L, k, n_ru)``, ``(E, E)``, and
+    ``(L, E, E)`` ``noise_std`` supply ``sigma_ij`` directly; ``(E,)`` and ``(L, E)`` supply
+    per-expert standard deviations combined as ``sqrt(sigma_(i)^2 + sigma_(j)^2)`` (for 3D inputs
+    with ``L == E``, 1D ``noise_std`` is interpreted as per-layer ``(L,)``; pass ``(L, E)`` for
+    per-expert values). When ``runner_up_cap is None``, all ``E - k`` runner-ups are summed for
+    ``E <= 256`` and the top ``min(E - k, 32)`` runner-ups for ``E > 256``.
+    """
+    k = _require_pos_int(top_k, name="top_k")
+    logits = _require_real_f64_array(router_logits, name="router_logits")
+    if logits.ndim not in (2, 3):
+        raise ValueError(f"router_logits must be 2D (T, E) or 3D (L, T, E), got shape {logits.shape}")
+    is_2d = logits.ndim == 2
+    z3 = logits[None, :, :] if is_2d else logits
+    n_layers, n_tok, n_exp = int(z3.shape[0]), int(z3.shape[1]), int(z3.shape[2])
+    if n_tok < 1:
+        raise ValueError("router_logits must have at least 1 token (T >= 1)")
+    if k >= n_exp:
+        raise ValueError(f"top_k ({k}) must satisfy 1 <= top_k < E ({n_exp})")
+
+    if runner_up_cap is None:
+        n_ru = (n_exp - k) if n_exp <= 256 else min(n_exp - k, 32)
+    else:
+        n_ru = min(n_exp - k, _require_pos_int(runner_up_cap, name="runner_up_cap"))
+
+    sigma = _require_real_f64_array(noise_std, name="noise_std")
+    if bool(np.any(sigma <= 0.0)):
+        raise ValueError("noise_std must be strictly positive")
+
+    sigma_mode: str
+    if sigma.ndim == 0:
+        sigma_mode = "scalar"
+    elif (not is_2d) and sigma.shape == (n_layers,):
+        sigma_mode = "per_layer"
+    elif sigma.shape == (n_exp,):
+        sigma_mode = "per_expert"
+    elif (not is_2d) and sigma.shape == (n_layers, n_exp):
+        sigma_mode = "per_layer_expert"
+    elif sigma.shape == (k, n_ru):
+        sigma_mode = "pair"
+    elif (not is_2d) and sigma.shape == (n_layers, k, n_ru):
+        sigma_mode = "per_layer_pair"
+    elif sigma.shape == (n_exp, n_exp):
+        sigma_mode = "expert_pair"
+    elif (not is_2d) and sigma.shape == (n_layers, n_exp, n_exp):
+        sigma_mode = "per_layer_expert_pair"
+    else:
+        raise ValueError(
+            f"Incompatible noise_std shape {sigma.shape} for logits shape {logits.shape}, "
+            f"top_k={k}, runner_ups={n_ru}"
+        )
+
+    need_order = sigma_mode in ("per_expert", "per_layer_expert", "expert_pair", "per_layer_expert_pair")
+    t_chunk = 256
+    out = np.zeros((n_layers,), dtype=np.float64)
+    for layer_idx in range(n_layers):
+        acc = 0.0
+        zl = z3[layer_idx]
+        for t0 in range(0, n_tok, t_chunk):
+            blk = zl[t0 : min(t0 + t_chunk, n_tok)]
+            if need_order:
+                order = np.argsort(-blk, axis=-1, kind="stable")
+                z_sorted = np.take_along_axis(blk, order, axis=-1)
+                top_idx = order[:, :k]
+                ru_idx = order[:, k : k + n_ru]
+            else:
+                z_sorted = np.sort(blk, axis=-1)[:, ::-1]
+                top_idx = None
+                ru_idx = None
+            margins = np.maximum(z_sorted[:, :k, None] - z_sorted[:, None, k : k + n_ru], 0.0)
+            if sigma_mode == "scalar":
+                denom: float | np.ndarray = float(sigma.item())
+            elif sigma_mode == "per_layer":
+                denom = float(sigma[layer_idx])
+            elif sigma_mode == "per_expert":
+                assert top_idx is not None and ru_idx is not None
+                denom = np.hypot(sigma[top_idx][:, :, None], sigma[ru_idx][:, None, :])
+            elif sigma_mode == "per_layer_expert":
+                assert top_idx is not None and ru_idx is not None
+                sl = sigma[layer_idx]
+                denom = np.hypot(sl[top_idx][:, :, None], sl[ru_idx][:, None, :])
+            elif sigma_mode == "pair":
+                denom = sigma[None, :, :]
+            elif sigma_mode == "per_layer_pair":
+                denom = sigma[layer_idx][None, :, :]
+            elif sigma_mode == "expert_pair":
+                assert top_idx is not None and ru_idx is not None
+                denom = sigma[top_idx[:, :, None], ru_idx[:, None, :]]
+            else:
+                assert top_idx is not None and ru_idx is not None
+                denom = sigma[layer_idx][top_idx[:, :, None], ru_idx[:, None, :]]
+            acc += float(np.sum(_normal_sf_nonneg_f64(margins / denom)))
+        out[layer_idx] = acc / float(n_tok)
+
+    return float(out[0]) if is_2d else out
+
+
+def compute_alphaq_htsr_prior(
+    weights_or_eigs: Sequence[np.ndarray],
+    *,
+    is_eigenvalues: bool = False,
+    min_eigs: int = 16,
+    alpha_ref: float = DEFAULT_ALPHAQ_REF,
+    beta: float = DEFAULT_ALPHAQ_BETA,
+    clip_range: tuple[float, float] = (0.5, 2.0),
+    n_xmin_grid: int = 32,
+) -> dict[str, Any]:
+    """Pure-NumPy ``AlphaQ`` HT-SR (Clauset-Shalizi-Newman / Hill MLE) spectral prior (`fs-b06y`).
+
+    Estimates the power-law tail exponent ``alpha`` of each matrix's empirical spectral density
+    (or provided eigenvalues) by sweeping up to ``n_xmin_grid`` quantile-spaced ``xmin`` candidates
+    and minimizing the Kolmogorov-Smirnov distance against the fitted Pareto CDF. Heavier tails
+    (smaller ``alpha``) map to higher sensitivity weights ``clip((alpha_ref / max(alpha, 1))^beta,
+    lo, hi)``. Small, rank-deficient, zero, or flat-spectrum matrices fall back safely to
+    ``alpha = alpha_ref``, ``prior_weight = 1.0``, ``ks_stats = 1.0``, ``fallback_mask = True``.
+    When a weight matrix's top singular value satisfies ``top_orig >= 1e154`` (so squaring would
+    overflow ``float64``), ``xmins`` is returned in unit-normalized eigenvalue scale
+    (``lambda / lambda_max``); ``alphas`` and ``prior_weights`` remain exact and scale-invariant.
+    """
+    if isinstance(weights_or_eigs, (str, bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(f"weights_or_eigs must be a sequence of arrays, not {type(weights_or_eigs).__name__}")
+    if isinstance(weights_or_eigs, np.ndarray) and weights_or_eigs.ndim == 0:
+        raise ValueError("weights_or_eigs must be a sequence of arrays, not a 0D scalar")
+    if not isinstance(weights_or_eigs, (SequenceABC, np.ndarray)):
+        raise TypeError(f"weights_or_eigs must be a sequence of arrays, not {type(weights_or_eigs).__name__}")
+    if not isinstance(is_eigenvalues, bool):
+        raise TypeError(f"is_eigenvalues must be a bool, got {type(is_eigenvalues).__name__}")
+
+    min_e = _require_pos_int(min_eigs, name="min_eigs")
+    if min_e < 2:
+        raise ValueError(f"min_eigs must be >= 2, got {min_e}")
+    n_grid = _require_pos_int(n_xmin_grid, name="n_xmin_grid")
+    a_ref = _require_finite_float(alpha_ref, name="alpha_ref", min_val=0.0, min_exclusive=True)
+    beta_f = _require_finite_float(beta, name="beta", min_val=0.0)
+    clip_seq = _require_sequence_not_bytes(clip_range, name="clip_range")
+    if len(clip_seq) != 2:
+        raise ValueError(f"clip_range must have length 2, got {len(clip_seq)}")
+    lo_clip = _require_finite_float(clip_seq[0], name="clip_range[0]", min_val=0.0, min_exclusive=True)
+    hi_clip = _require_finite_float(clip_seq[1], name="clip_range[1]", min_val=lo_clip)
+
+    items = list(weights_or_eigs)
+    n_items = len(items)
+    alphas = np.full((n_items,), a_ref, dtype=np.float64)
+    prior_weights = np.ones((n_items,), dtype=np.float64)
+    xmins = np.zeros((n_items,), dtype=np.float64)
+    ks_stats = np.ones((n_items,), dtype=np.float64)
+    fallback_mask = np.ones((n_items,), dtype=bool)
+    min_tail = max(8, min_e // 2)
+
+    for idx, item in enumerate(items):
+        arr = _require_real_f64_array(item, name=f"weights_or_eigs[{idx}]", allow_empty=True)
+        scale_eig = 1.0
+        if is_eigenvalues:
+            if arr.ndim != 1:
+                raise ValueError(
+                    f"weights_or_eigs[{idx}] must be 1D when is_eigenvalues=True, got shape {arr.shape}"
+                )
+            pos = arr[arr > 0.0]
+            if pos.size == 0:
+                continue
+            scale_eig = float(np.max(pos))
+            lam_scaled = np.sort(pos / scale_eig)
+            lam_scaled = lam_scaled[lam_scaled > 1e-12]
+        else:
+            if arr.ndim != 2:
+                raise ValueError(
+                    f"weights_or_eigs[{idx}] must be 2D when is_eigenvalues=False, got shape {arr.shape}"
+                )
+            if arr.shape[0] == 0 or arr.shape[1] == 0:
+                continue
+            s_max = float(np.max(np.abs(arr)))
+            if s_max <= 0.0:
+                continue
+            sv = np.linalg.svd(arr / s_max, compute_uv=False)
+            if sv.size == 0 or float(sv[0]) <= 0.0:
+                continue
+            sv_top = float(sv[0])
+            sv_rel = sv / sv_top
+            # sv_rel^2 > 1e-12 <=> sv_rel > 1e-6; avoids squaring tiny/huge values before filtering.
+            sv_rel = sv_rel[sv_rel > 1e-6]
+            if sv_rel.size == 0:
+                continue
+            lam_scaled = np.sort(sv_rel * sv_rel)
+            top_orig = s_max * sv_top
+            scale_eig = float(top_orig * top_orig) if top_orig < 1e154 else float("inf")
+
+        m = int(lam_scaled.size)
+        if m == 0:
+            continue
+        first_orig = float(lam_scaled[0] * scale_eig) if math.isfinite(scale_eig) else float(lam_scaled[0])
+        xmins[idx] = first_orig
+        if m < min_e or m < min_tail or float(lam_scaled[0]) >= float(lam_scaled[-1]) * (1.0 - 1e-15):
+            continue
+
+        log_lam = np.log(lam_scaled)
+        max_start = m - min_tail
+        if max_start + 1 <= n_grid:
+            cand_raw = np.arange(0, max_start + 1, dtype=np.int64)
+        else:
+            cand_raw = np.unique(np.round(np.linspace(0.0, float(max_start), n_grid)).astype(np.int64))
+        _, uniq_pos = np.unique(lam_scaled[cand_raw], return_index=True)
+        cand_starts = cand_raw[np.sort(uniq_pos)]
+
+        best_ks = float("inf")
+        best_alpha = a_ref
+        best_xmin_s = float(lam_scaled[0])
+        found = False
+        for s_raw in cand_starts:
+            xv = float(lam_scaled[int(s_raw)])
+            s_first = int(np.searchsorted(lam_scaled, xv, side="left"))
+            n_tail = m - s_first
+            if n_tail < min_tail:
+                continue
+            log_x = float(log_lam[s_first])
+            tail_diff = log_lam[s_first:] - log_x
+            sum_log = float(np.sum(tail_diff))
+            if sum_log <= 1e-15:
+                continue
+            alpha_hat = 1.0 + float(n_tail) / sum_log
+            if not math.isfinite(alpha_hat):
+                continue
+            s_emp = np.arange(n_tail, dtype=np.float64) / float(n_tail)
+            p_cdf = -np.expm1(-(alpha_hat - 1.0) * tail_diff)
+            ks = float(np.max(np.abs(s_emp - p_cdf)))
+            if ks < best_ks:
+                best_ks = ks
+                best_alpha = alpha_hat
+                best_xmin_s = xv
+                found = True
+
+        if not found:
+            continue
+
+        pw = float(np.clip((a_ref / max(best_alpha, 1.0)) ** beta_f, lo_clip, hi_clip))
+        alphas[idx] = best_alpha
+        prior_weights[idx] = pw
+        xmins[idx] = float(best_xmin_s * scale_eig) if math.isfinite(scale_eig) else best_xmin_s
+        ks_stats[idx] = best_ks
+        fallback_mask[idx] = False
+
+    return {
+        "alphas": alphas,
+        "prior_weights": prior_weights,
+        "xmins": xmins,
+        "ks_stats": ks_stats,
+        "fallback_mask": fallback_mask,
+    }
+
+
+def estimate_rushton_coupling_prior(
+    delta_trunk_by_layer: np.ndarray,
+    kl_free_obs: np.ndarray,
+    kl_frozen_obs: np.ndarray,
+    moe_coupling: np.ndarray,
+    *,
+    eta_grid: Sequence[float] = (0.25, 0.5, 0.8, 1.2, 1.8, 2.5),
+    f_grid: Sequence[float] = (0.35, 0.55, 0.75, 1.0),
+) -> dict[str, Any]:
+    """2-pass ``cal_fit`` estimator for ``kl_free - kl_frozen ~= eta * sum_j c_j * (sum_{l < j} d_l)^f``.
+
+    Performs non-negative least-squares selection over ``(eta_grid, f_grid)``. Falls back to the
+    nominal prior ``(DEFAULT_RUSHTON_ETA, DEFAULT_RUSHTON_CONCAVITY_F)`` when fewer than 2
+    observations are supplied, when ``L < 2``, when all ``kl_free_obs <= kl_frozen_obs``, or when
+    the coupling basis is degenerate / non-positively correlated with ``kl_free - kl_frozen``.
+    """
+    d_arr = _require_real_f64_array(delta_trunk_by_layer, name="delta_trunk_by_layer", allow_empty=True)
+    if d_arr.ndim == 1:
+        d_mat = d_arr[None, :]
+    elif d_arr.ndim == 2:
+        d_mat = d_arr
+    else:
+        raise ValueError(f"delta_trunk_by_layer must be 1D or 2D, got shape {d_arr.shape}")
+    n_obs, n_layers = int(d_mat.shape[0]), int(d_mat.shape[1])
+
+    kl_free = _require_real_f64_array(kl_free_obs, name="kl_free_obs", allow_empty=True)
+    kl_frozen = _require_real_f64_array(kl_frozen_obs, name="kl_frozen_obs", allow_empty=True)
+    if kl_free.ndim != 1 or kl_free.shape[0] != n_obs:
+        raise ValueError(f"kl_free_obs shape {kl_free.shape} must match ({n_obs},)")
+    if kl_frozen.ndim != 1 or kl_frozen.shape[0] != n_obs:
+        raise ValueError(f"kl_frozen_obs shape {kl_frozen.shape} must match ({n_obs},)")
+
+    c_arr = _require_real_f64_array(moe_coupling, name="moe_coupling", allow_empty=True)
+    if c_arr.ndim == 1:
+        if c_arr.shape[0] != n_layers:
+            raise ValueError(f"moe_coupling shape {c_arr.shape} must match ({n_layers},)")
+        c_mat = c_arr[None, :]
+    elif c_arr.ndim == 2:
+        if c_arr.shape != (n_obs, n_layers):
+            raise ValueError(f"moe_coupling shape {c_arr.shape} must match {(n_obs, n_layers)}")
+        c_mat = c_arr
+    else:
+        raise ValueError(f"moe_coupling must be 1D or 2D, got shape {c_arr.shape}")
+
+    eta_seq = _require_sequence_not_bytes(eta_grid, name="eta_grid")
+    f_seq = _require_sequence_not_bytes(f_grid, name="f_grid")
+    if len(eta_seq) == 0:
+        raise ValueError("eta_grid must be non-empty")
+    if len(f_seq) == 0:
+        raise ValueError("f_grid must be non-empty")
+    etas = [_require_finite_float(e, name=f"eta_grid[{i}]", min_val=0.0) for i, e in enumerate(eta_seq)]
+    fs = [
+        _require_finite_float(fv, name=f"f_grid[{i}]", min_val=0.0, min_exclusive=True, max_val=1.0)
+        for i, fv in enumerate(f_seq)
+    ]
+
+    nominal = {
+        "eta": float(DEFAULT_RUSHTON_ETA),
+        "f": float(DEFAULT_RUSHTON_CONCAVITY_F),
+        "r2": 0.0,
+        "used_nominal": True,
+    }
+    if n_obs < 2 or n_layers < 2:
+        return nominal
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        y = kl_free - kl_frozen
+        if not bool(np.all(np.isfinite(y))) or not bool(np.any(y > 0.0)):
+            return nominal
+
+        y_scale = float(np.max(np.abs(y)))
+        if y_scale <= 0.0 or not math.isfinite(y_scale):
+            return nominal
+
+        d_nonneg = np.maximum(d_mat, 0.0)
+        c_nonneg = np.maximum(c_mat, 0.0)
+        d_prev = np.concatenate(
+            [np.zeros((n_obs, 1), dtype=np.float64), np.cumsum(d_nonneg[:, :-1], axis=1)],
+            axis=1,
+        )
+        if not bool(np.all(np.isfinite(d_prev))):
+            return nominal
+
+        # Use a single y-based scale across all (eta, f) so SSE comparisons stay exact without
+        # biasing toward larger |x_f| while preventing overflow/underflow at shared extreme scales.
+        y_s = y / y_scale
+        best_sse = float("inf")
+        best_eta = float(DEFAULT_RUSHTON_ETA)
+        best_f = float(DEFAULT_RUSHTON_CONCAVITY_F)
+        found_pos_corr = False
+
+        for fv in fs:
+            x_f = np.sum(c_nonneg * np.power(d_prev, fv), axis=1)
+            if not bool(np.all(np.isfinite(x_f))) or not bool(np.any(x_f > 0.0)):
+                continue
+            x_s = x_f / y_scale
+            if not bool(np.all(np.isfinite(x_s))):
+                continue
+            dot_xy = float(np.dot(x_s, y_s))
+            if not math.isfinite(dot_xy) or dot_xy <= 0.0:
+                continue
+            found_pos_corr = True
+            for ev in etas:
+                resid = y_s - ev * x_s
+                if not bool(np.all(np.isfinite(resid))):
+                    continue
+                sse = float(np.dot(resid, resid))
+                if not math.isfinite(sse):
+                    continue
+                if sse < best_sse:
+                    best_sse = sse
+                    best_eta = ev
+                    best_f = fv
+
+        if not found_pos_corr or not math.isfinite(best_sse):
+            return nominal
+
+        ss_tot = float(np.sum((y_s - float(np.mean(y_s))) ** 2))
+        if not math.isfinite(ss_tot):
+            return nominal
+        if ss_tot > 0.0:
+            r2 = 1.0 - best_sse / ss_tot
+        else:
+            r2 = 1.0 if best_sse <= 1e-24 * max(1.0, float(np.dot(y_s, y_s))) else 0.0
+    if not math.isfinite(r2):
+        return nominal
+    return {
+        "eta": float(best_eta),
+        "f": float(best_f),
+        "r2": float(r2),
+        "used_nominal": False,
+    }
+
+
+def compute_mm_router_pullback(
+    base_lambda: np.ndarray,
+    moe_coupling: np.ndarray,
+    trunk_distortion: np.ndarray,
+    *,
+    eta: float = DEFAULT_RUSHTON_ETA,
+    concavity_f: float = DEFAULT_RUSHTON_CONCAVITY_F,
+    eps: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact 5-line Concave MM router-aware pullback (`fs-b06y`).
+
+    At ``concavity_f == 1.0``, reduces identically to ``HeteroCascadeDefs.lean``
+    (``eff_lambda[l] = max(base_lambda[l], 0) + eta * sum_{j > l} max(moe_coupling[j], 0)``).
+    For ``concavity_f in (0, 1)``, computes the exact concave majorizer slope
+    ``slope[j] = c_j * eta * f * max(sum_{l < j} d_l, eps)^(f - 1)`` (with ``slope[0] = 0``) and
+    its cancellation-free strict suffix sum ``pullback[l] = sum_{j > l} slope[j]``, guaranteeing
+    ``pullback[-1] == 0.0`` and non-increasing monotonicity in ``l``.
+    """
+    eta_f = _require_finite_float(eta, name="eta", min_val=0.0)
+    f_val = _require_finite_float(concavity_f, name="concavity_f", min_val=0.0, min_exclusive=True, max_val=1.0)
+    eps_f = _require_finite_float(eps, name="eps", min_val=0.0, min_exclusive=True)
+
+    base = _require_real_f64_array(base_lambda, name="base_lambda", allow_empty=True)
+    coup = _require_real_f64_array(moe_coupling, name="moe_coupling", allow_empty=True)
+    dist = _require_real_f64_array(trunk_distortion, name="trunk_distortion", allow_empty=True)
+    if base.ndim != 1 or coup.ndim != 1 or dist.ndim != 1:
+        raise ValueError(
+            f"base_lambda, moe_coupling, and trunk_distortion must be 1D; "
+            f"got shapes {base.shape}, {coup.shape}, {dist.shape}"
+        )
+    if not (base.shape[0] == coup.shape[0] == dist.shape[0]):
+        raise ValueError(
+            f"Length mismatch: base_lambda={base.shape[0]}, "
+            f"moe_coupling={coup.shape[0]}, trunk_distortion={dist.shape[0]}"
+        )
+    if base.shape[0] == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    d_prev = np.concatenate(([0.0], np.cumsum(np.maximum(dist[:-1], 0.0))))
+    c_pos = np.maximum(coup, 0.0)
+    slope = np.zeros_like(c_pos, dtype=np.float64)
+    if eta_f > 0.0:
+        active = c_pos > 0.0
+        active[0] = False
+        if bool(np.any(active)):
+            if f_val == 1.0:
+                slope[active] = c_pos[active] * eta_f
+            else:
+                slope[active] = c_pos[active] * (eta_f * f_val) * np.power(
+                    np.maximum(d_prev[active], eps_f), f_val - 1.0
+                )
+    if not bool(np.all(np.isfinite(slope))):
+        raise ValueError("Non-finite pullback slope encountered; increase eps or reduce eta/moe_coupling")
+    with np.errstate(over="ignore", invalid="ignore"):
+        pullback = np.concatenate((np.cumsum(slope[:0:-1])[::-1], [0.0]))
+        eff_lambda = np.maximum(base, 0.0) + pullback
+    if not bool(np.all(np.isfinite(eff_lambda))):
+        raise ValueError(
+            "Non-finite effective lambda encountered after suffix sum; reduce base_lambda, eta, or moe_coupling"
+        )
+    return eff_lambda, pullback
+
+
+def _resolve_rushton_chip_roofline(
+    chip_name: str | None,
+    dram_bw_gbs: float | None,
+    expert_hot_bw_scale: float | None,
+    expert_cold_bw_scale: float | None,
+) -> tuple[float, float, float]:
+    """Resolve empirical DRAM bandwidth (GB/s) and hot/cold expert effective BW scale factors."""
+    profile: Mapping[str, Any] | None = None
+    if chip_name is not None:
+        if not isinstance(chip_name, str) or not chip_name.strip():
+            raise ValueError(f"chip_name must be a non-empty string or None, got {chip_name!r}")
+        from .hw_check import SUPPORTED_APPLE_SILICON_PROFILES
+
+        key = chip_name.strip()
+        profile = SUPPORTED_APPLE_SILICON_PROFILES.get(key)
+        if profile is None:
+            low = key.lower()
+            for pname, pval in SUPPORTED_APPLE_SILICON_PROFILES.items():
+                if pname.lower() == low or str(pval.get("chip_family", "")).lower() == low:
+                    profile = pval
+                    break
+        if profile is None and dram_bw_gbs is None:
+            raise ValueError(
+                f"Unknown chip_name={chip_name!r}; expected one of "
+                f"{sorted(SUPPORTED_APPLE_SILICON_PROFILES)} or an explicit dram_bw_gbs."
+            )
+
+    if dram_bw_gbs is not None:
+        bw = _require_finite_float(dram_bw_gbs, name="dram_bw_gbs", min_val=0.0, min_exclusive=True)
+    elif profile is not None:
+        raw_bw = profile.get("empirical_dram_gbs")
+        if raw_bw is None:
+            raw_bw = profile.get("nominal_bw_gbs", _RUSHTON_DEFAULT_DRAM_BW_GBS)
+        bw = _require_finite_float(raw_bw, name="profile.empirical_dram_gbs", min_val=0.0, min_exclusive=True)
+    else:
+        bw = _RUSHTON_DEFAULT_DRAM_BW_GBS
+
+    if expert_hot_bw_scale is not None:
+        hot_scale = _require_finite_float(
+            expert_hot_bw_scale, name="expert_hot_bw_scale", min_val=0.0, min_exclusive=True
+        )
+    else:
+        # Stratify using nominal chip bandwidth when a profile is known (e.g. M5 153 <= 180 -> 1.0,
+        # M4 Pro 273 > 200 -> 0.85) since M4 Pro's empirical DRAM BW sits right at 200 GB/s.
+        strat_bw = (
+            float(profile.get("nominal_bw_gbs", bw))
+            if (profile is not None and profile.get("nominal_bw_gbs") is not None)
+            else bw
+        )
+        if strat_bw <= 180.0:
+            hot_scale = 1.0
+        elif strat_bw >= 200.0:
+            hot_scale = 0.85
+        else:
+            hot_scale = 1.0 - 0.15 * (strat_bw - 180.0) / 20.0
+
+    if expert_cold_bw_scale is not None:
+        cold_scale = _require_finite_float(
+            expert_cold_bw_scale, name="expert_cold_bw_scale", min_val=0.0, min_exclusive=True
+        )
+    else:
+        cold_scale = 1.0
+
+    return bw, hot_scale, cold_scale
+
+
+def _bisect_monotone_noninc(
+    fn: Any,
+    target: float,
+    hi_hint: float,
+    *,
+    iters: int = 100,
+) -> float:
+    """Find smallest ``x >= 0`` with ``fn(x) <= target`` for monotone non-increasing ``fn``."""
+    if fn(0.0) <= target:
+        return 0.0
+    hi = max(float(hi_hint), 1e-30) if math.isfinite(float(hi_hint)) else 1e300
+    for _ in range(128):
+        if fn(hi) <= target:
+            break
+        nxt = hi * 2.0
+        if not math.isfinite(nxt):
+            return float("inf")
+        hi = nxt
+    else:
+        if fn(hi) > target:
+            return float("inf")
+
+    lo = hi * 1e-16
+    while lo > 1e-300 and fn(lo) <= target:
+        hi = lo
+        lo *= 1e-8
+    if lo <= 1e-300:
+        lo_lin = 0.0
+        hi_lin = hi
+        for _ in range(iters):
+            mid = 0.5 * (lo_lin + hi_lin)
+            if fn(mid) > target:
+                lo_lin = mid
+            else:
+                hi_lin = mid
+        return float(hi_lin)
+
+    log_lo = math.log(lo)
+    log_hi = math.log(hi)
+    for _ in range(iters):
+        log_mid = 0.5 * (log_lo + log_hi)
+        if fn(math.exp(log_mid)) > target:
+            log_lo = log_mid
+        else:
+            log_hi = log_mid
+    return float(math.exp(log_hi))
+
+
+def _solve_continuous_rushton_kkt(
+    *,
+    unpin_lam_amp: np.ndarray,
+    unpin_r_min: np.ndarray,
+    unpin_r_max: np.ndarray,
+    unpin_bpb: np.ndarray,
+    unpin_t_unit: np.ndarray,
+    free_moe_gains: np.ndarray,
+    free_moe_dt: np.ndarray,
+    delta_slot_bytes: int,
+    base_min_bytes: float,
+    uma_budget_bytes: int | None,
+    lambda_t: float,
+) -> tuple[np.ndarray, float, bool, float]:
+    """Solve continuous box-constrained KKT rates, ``mu_star``, ``storage_active``, and ``lambda_t_crit``.
+
+    Latency units match ``unpin_t_unit`` and ``free_moe_dt`` (ms/byte and ms/slot, so ``lambda_t``
+    is in loss-per-ms).
+    """
+    ln2_x2 = 2.0 * math.log(2.0)
+    has_unpin = unpin_lam_amp.size > 0
+    has_free_moe = free_moe_gains.size > 0 and delta_slot_bytes > 0
+    slot_b = float(delta_slot_bytes)
+
+    def _rates_at(mu: float, lt: float) -> np.ndarray:
+        if not has_unpin:
+            return np.empty(0, dtype=np.float64)
+        out = unpin_r_min.copy()
+        span_pos = unpin_r_max > unpin_r_min
+        lam_pos = unpin_lam_amp > 0.0
+        nu = mu + lt * unpin_t_unit
+        denom = nu * unpin_bpb
+        zero_cost = span_pos & lam_pos & (denom <= 0.0)
+        if bool(np.any(zero_cost)):
+            out[zero_cost] = unpin_r_max[zero_cost]
+        active = span_pos & lam_pos & (denom > 0.0)
+        if bool(np.any(active)):
+            ratio = (ln2_x2 * unpin_lam_amp[active]) / denom[active]
+            out[active] = np.clip(0.5 * np.log2(np.maximum(ratio, 1e-300)), unpin_r_min[active], unpin_r_max[active])
+        return out
+
+    def _total_bytes_at(mu: float, lt: float) -> float:
+        tot = base_min_bytes
+        if has_unpin:
+            r = _rates_at(mu, lt)
+            tot += float(np.sum((r - unpin_r_min) * unpin_bpb))
+        if has_free_moe:
+            thresh = mu * slot_b + lt * free_moe_dt
+            tot += slot_b * float(np.sum(free_moe_gains > thresh))
+        return tot
+
+    if uma_budget_bytes is None:
+        return _rates_at(0.0, lambda_t), 0.0, False, 0.0
+
+    cap = float(uma_budget_bytes)
+    if _total_bytes_at(0.0, 0.0) <= cap:
+        return _rates_at(0.0, lambda_t), 0.0, False, 0.0
+
+    # Upper bracket for lambda_t where every positive-t item drops to its minimum.
+    lt_hi = 0.0
+    if has_unpin:
+        active_t = (unpin_r_max > unpin_r_min) & (unpin_lam_amp > 0.0) & (unpin_bpb > 0.0) & (unpin_t_unit > 0.0)
+        if bool(np.any(active_t)):
+            slopes = (
+                ln2_x2 * unpin_lam_amp[active_t] * np.power(2.0, -2.0 * unpin_r_min[active_t])
+            ) / (unpin_bpb[active_t] * unpin_t_unit[active_t])
+            lt_hi = max(lt_hi, float(np.max(slopes)))
+    if has_free_moe:
+        pos_dt = free_moe_dt > 0.0
+        if bool(np.any(pos_dt)):
+            lt_hi = max(lt_hi, float(np.max(free_moe_gains[pos_dt] / free_moe_dt[pos_dt])))
+
+    lambda_t_crit = _bisect_monotone_noninc(lambda lt: _total_bytes_at(0.0, lt), cap, lt_hi * 1.1)
+
+    if _total_bytes_at(0.0, lambda_t) <= cap:
+        return _rates_at(0.0, lambda_t), 0.0, False, float(lambda_t_crit)
+
+    mu_hi = 0.0
+    if has_unpin:
+        active_m = (unpin_r_max > unpin_r_min) & (unpin_lam_amp > 0.0) & (unpin_bpb > 0.0)
+        if bool(np.any(active_m)):
+            slopes_m = (
+                ln2_x2 * unpin_lam_amp[active_m] * np.power(2.0, -2.0 * unpin_r_min[active_m])
+            ) / unpin_bpb[active_m]
+            mu_hi = max(mu_hi, float(np.max(slopes_m)))
+    if has_free_moe:
+        mu_hi = max(mu_hi, float(np.max(free_moe_gains)) / slot_b)
+
+    mu_star = _bisect_monotone_noninc(lambda mu: _total_bytes_at(mu, lambda_t), cap, mu_hi * 1.1)
+    storage_active = bool(mu_star > 0.0)
+    return _rates_at(mu_star, lambda_t), float(mu_star), storage_active, float(lambda_t_crit)
+
+
+def _best_trunk_upgrade_step(
+    *,
+    cur_idx: int,
+    opts_bytes: list[int],
+    opts_dists: list[float],
+    lam_eff: float,
+    t_unit_ms_per_byte: float,
+    lambda_t: float,
+    rem_bytes: int | None,
+) -> tuple[int, int, float, float] | None:
+    """Return ``(next_idx, delta_bytes, net_util, density)`` with best fitting marginal utility/byte."""
+    best: tuple[int, int, float, float] | None = None
+    cur_b = opts_bytes[cur_idx]
+    cur_d = opts_dists[cur_idx]
+    for nxt in range(cur_idx + 1, len(opts_bytes)):
+        d_s = opts_bytes[nxt] - cur_b
+        if rem_bytes is not None and d_s > rem_bytes:
+            continue
+        d_j = lam_eff * (cur_d - opts_dists[nxt])
+        d_t = float(d_s) * t_unit_ms_per_byte
+        util = d_j - lambda_t * d_t
+        if util <= 0.0:
+            continue
+        dens = float("inf") if d_s <= 0 else (util / float(d_s))
+        if best is None or dens > best[3] or (dens == best[3] and util > best[2]):
+            best = (nxt, d_s, util, dens)
+    return best
+
+
+def allocate_joint_trunk_moe_rushton(
+    trunk_blocks: Sequence[Mapping[str, Any]],
+    *,
+    pi_counts_or_probs: np.ndarray | None = None,
+    kl_frozen_moe: np.ndarray | None = None,
+    expert_distortion: np.ndarray | None = None,
+    expert_params: int = 0,
+    expert_hot_bpw: float = 3.25,
+    expert_cold_bpw: float = 2.25,
+    expert_hot_bw_scale: float | None = None,
+    expert_cold_bw_scale: float | None = None,
+    moe_coupling: np.ndarray | None = None,
+    router_aware: bool = True,
+    eta: float = DEFAULT_RUSHTON_ETA,
+    concavity_f: float = DEFAULT_RUSHTON_CONCAVITY_F,
+    mm_iters: int = DEFAULT_RUSHTON_MM_ITERS,
+    tol: float = DEFAULT_RUSHTON_TOL,
+    uma_budget_bytes: int | None = None,
+    batch_size: int = 1,
+    lambda_t: float = 0.0,
+    chip_name: str | None = None,
+    dram_bw_gbs: float | None = None,
+    rtaq_reserve_mask: np.ndarray | None = None,
+    force_full_layers: Sequence[int] = (),
+    alphaq_prior: np.ndarray | None = None,
+    pi_gamma: float = 1.0,
+    impute_unvisited: str = "median",
+    trunk_options_bpw: Sequence[float] = (4.0, 4.5, 5.5, 6.5, 8.0, 16.0),
+    r_min_trunk: float = 4.0,
+    r_max_trunk: float = 8.0,
+    dense_collinearity_warn: bool = True,
+    expert_source_format: str | None = None,
+    allow_lossy_cold_repack: bool = False,
+) -> dict[str, Any]:
+    """Concave MM router-aware joint dense-trunk + 2-tier MoE Rushton allocator (`fs-b06y`).
+
+    Solves the bi-objective Lagrangian::
+
+        min  sum_i Lambda_i delta_i(r_i) + lambda_t * sum_i T_i(r_i; B, chip)
+        s.t. UMA(r) <= uma_budget_bytes
+
+    with latency ``T_i`` measured in milliseconds (so ``lambda_t`` is strictly a non-negative
+    finite ``float`` in loss-per-ms). Pure NumPy + stdlib body with lazy lookup of
+    ``SUPPORTED_APPLE_SILICON_PROFILES`` from :mod:`.hw_check`.
+
+    Notes:
+      - ``pi_counts_or_probs`` values with ``max <= 1.0`` are treated directly as per-token
+        activation probabilities ``pi_{l,e} in [0, 1]`` (preserving top-``k`` sums such as
+        ``sum_e pi = 8``); arrays with ``max > 1.0`` are treated as counts and row-normalized.
+      - Pinned trunk blocks (``pinned=True`` or matching :func:`classify_protected_trunk_tensor`)
+        are locked to ``pinned_bpw`` (defaulting to ``current_bpw``) and are never downgraded.
+      - **Wave 0B guard:** when ``expert_source_format`` is an already-quantized format (e.g.
+        ``"oQ4e"`` / ``"q4_g64"`` @ ``4.5 bpw``, ``"mxfp4"`` @ ``4.25 bpw``, ``"oq3e"`` @
+        ``3.5 bpw``), and any active cold or hot tier targets strictly fewer bits than the source's
+        native ``bpw`` while ``allow_lossy_cold_repack`` is False, raises ``ValueError`` naming the
+        offending tier and citing the Wave 0B finding (``E4/E2_step = 0.1169``, ``+10.57%`` excess
+        MSE at ``L=12`` for ``oQ4e -> xort2``; stream experts directly from BF16 instead).
+    """
+    import heapq
+
+    blocks_seq = _require_sequence_not_bytes(trunk_blocks, name="trunk_blocks")
+    if len(blocks_seq) == 0:
+        raise ValueError("trunk_blocks must be non-empty")
+
+    if not isinstance(router_aware, bool):
+        raise TypeError(f"router_aware must be a bool, got {type(router_aware).__name__}")
+    if not isinstance(dense_collinearity_warn, bool):
+        raise TypeError(f"dense_collinearity_warn must be a bool, got {type(dense_collinearity_warn).__name__}")
+    if not isinstance(allow_lossy_cold_repack, bool):
+        raise TypeError(f"allow_lossy_cold_repack must be a bool, got {type(allow_lossy_cold_repack).__name__}")
+
+    eta_f = _require_finite_float(eta, name="eta", min_val=0.0)
+    f_val = _require_finite_float(concavity_f, name="concavity_f", min_val=0.0, min_exclusive=True, max_val=1.0)
+    max_iters = _require_pos_int(mm_iters, name="mm_iters")
+    tol_f = _require_finite_float(tol, name="tol", min_val=0.0)
+    opt_b = _require_pos_int(batch_size, name="batch_size")
+    lt_f = _require_finite_float(lambda_t, name="lambda_t", min_val=0.0)
+    r_min_f = _require_finite_float(r_min_trunk, name="r_min_trunk", min_val=0.0, min_exclusive=True)
+    r_max_f = _require_finite_float(r_max_trunk, name="r_max_trunk", min_val=r_min_f)
+    pi_gamma_f = _require_finite_float(pi_gamma, name="pi_gamma", min_val=0.0)
+
+    budget_int: int | None = None
+    if uma_budget_bytes is not None:
+        budget_int = _require_nonneg_int(uma_budget_bytes, name="uma_budget_bytes")
+
+    opts_seq = _require_sequence_not_bytes(trunk_options_bpw, name="trunk_options_bpw")
+    if len(opts_seq) == 0:
+        raise ValueError("trunk_options_bpw must be non-empty")
+    global_opts = sorted(
+        {
+            _require_finite_float(b, name=f"trunk_options_bpw[{i}]", min_val=0.0, min_exclusive=True)
+            for i, b in enumerate(opts_seq)
+        }
+    )
+    allowed_opts = [b for b in global_opts if r_min_f - 1e-12 <= b <= r_max_f + 1e-12]
+
+    src_fmt_norm: str | None = None
+    if expert_source_format is not None:
+        if not isinstance(expert_source_format, str) or not expert_source_format.strip():
+            raise ValueError(f"expert_source_format must be a non-empty string or None, got {expert_source_format!r}")
+        src_fmt_norm = expert_source_format.strip().lower().replace("-", "_")
+        if (
+            src_fmt_norm not in _RUSHTON_NATIVE_EXPERT_FORMATS
+            and src_fmt_norm not in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW
+        ):
+            allowed_fmt = sorted(_RUSHTON_NATIVE_EXPERT_FORMATS | _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW.keys())
+            raise ValueError(f"Unsupported expert_source_format={expert_source_format!r}; expected one of {allowed_fmt}")
+
+    bw_gbs, hot_bw_scale, cold_bw_scale = _resolve_rushton_chip_roofline(
+        chip_name, dram_bw_gbs, expert_hot_bw_scale, expert_cold_bw_scale
+    )
+    bw_bytes_per_ms = bw_gbs * 1_000_000.0
+
+    # Parse and validate trunk blocks.
+    parsed_blocks: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    pinned_blocks: list[str] = []
+    pinned_categories: dict[str, list[str]] = {cat: [] for cat in PROTECTED_TRUNK_CATEGORIES}
+    pinned_bytes = 0
+    min_unpinned_bytes = 0
+    q8_trunk_bytes = 0
+    max_trunk_layer = 0
+
+    for idx, blk in enumerate(blocks_seq):
+        if not isinstance(blk, Mapping):
+            raise TypeError(f"trunk_blocks[{idx}] must be a mapping, got {type(blk).__name__}")
+        for req in ("name", "layer", "n_params", "lambda_base"):
+            if req not in blk:
+                raise ValueError(f"trunk_blocks[{idx}] missing required key {req!r}")
+        nm = blk["name"]
+        if not isinstance(nm, str) or not nm.strip():
+            raise ValueError(f"trunk_blocks[{idx}]['name'] must be a non-empty str")
+        if nm in seen_names:
+            raise ValueError(f"Duplicate trunk block name: {nm!r}")
+        seen_names.add(nm)
+
+        layer_id = _require_nonneg_int(blk["layer"], name=f"trunk_blocks[{idx}]['layer']")
+        n_params = _require_nonneg_int(blk["n_params"], name=f"trunk_blocks[{idx}]['n_params']")
+        lam_base = _require_finite_float(blk["lambda_base"], name=f"trunk_blocks[{idx}]['lambda_base']", min_val=0.0)
+        cur_bpw = _require_finite_float(
+            blk.get("current_bpw", 8.0), name=f"trunk_blocks[{idx}]['current_bpw']", min_val=0.0, min_exclusive=True
+        )
+        shp = blk.get("shape")
+        explicit_pin = blk.get("pinned", False)
+        if not isinstance(explicit_pin, (bool, np.bool_)):
+            raise TypeError(f"trunk_blocks[{idx}]['pinned'] must be a bool")
+
+        dist_map_raw = blk.get("distortions")
+        dist_map: dict[float, float] | None = None
+        if dist_map_raw is not None:
+            if not isinstance(dist_map_raw, Mapping):
+                raise TypeError(f"trunk_blocks[{idx}]['distortions'] must be a mapping or None")
+            dist_map = {}
+            for dk, dv in dist_map_raw.items():
+                kb = _require_finite_float(dk, name=f"trunk_blocks[{idx}]['distortions'] key", min_val=0.0, min_exclusive=True)
+                dist_map[kb] = _require_finite_float(
+                    dv, name=f"trunk_blocks[{idx}]['distortions'][{dk!r}]", min_val=0.0
+                )
+
+        bytes_map_raw = blk.get("bytes_by_bpw")
+        bytes_map: dict[float, int] | None = None
+        if bytes_map_raw is not None:
+            if not isinstance(bytes_map_raw, Mapping):
+                raise TypeError(f"trunk_blocks[{idx}]['bytes_by_bpw'] must be a mapping or None")
+            bytes_map = {}
+            for bk, bv in bytes_map_raw.items():
+                kb = _require_finite_float(bk, name=f"trunk_blocks[{idx}]['bytes_by_bpw'] key", min_val=0.0, min_exclusive=True)
+                bytes_map[kb] = _require_nonneg_int(bv, name=f"trunk_blocks[{idx}]['bytes_by_bpw'][{bk!r}]")
+
+        cat = classify_protected_trunk_tensor(nm, shape=shp)
+        is_pinned = bool(explicit_pin) or (cat is not None)
+        max_trunk_layer = max(max_trunk_layer, layer_id)
+
+        def _blk_bytes(bpw_val: float, _bm: dict[float, int] | None = bytes_map, _np: int = n_params) -> int:
+            found, val = _lookup_bpw_map(_bm, bpw_val)
+            return int(val) if found else _default_bytes_for_bpw(_np, bpw_val)
+
+        def _blk_dist(bpw_val: float, _dm: dict[float, float] | None = dist_map) -> float:
+            found, val = _lookup_bpw_map(_dm, bpw_val)
+            return float(val) if found else float(2.0 ** (-2.0 * bpw_val))
+
+        if is_pinned:
+            raw_pin_bpw = blk.get("pinned_bpw")
+            pin_bpw = (
+                _require_finite_float(
+                    raw_pin_bpw, name=f"trunk_blocks[{idx}]['pinned_bpw']", min_val=0.0, min_exclusive=True
+                )
+                if raw_pin_bpw is not None
+                else cur_bpw
+            )
+            p_bytes = _blk_bytes(pin_bpw)
+            p_dist = _blk_dist(pin_bpw)
+            pinned_blocks.append(nm)
+            if cat is not None:
+                pinned_categories[cat].append(nm)
+            else:
+                pinned_categories.setdefault("extra", []).append(nm)
+            pinned_bytes += p_bytes
+            q8_trunk_bytes += p_bytes
+            parsed_blocks.append(
+                {
+                    "name": nm,
+                    "layer": layer_id,
+                    "n_params": n_params,
+                    "lambda_base": lam_base,
+                    "current_bpw": cur_bpw,
+                    "pinned": True,
+                    "pinned_bpw": pin_bpw,
+                    "pinned_bytes": p_bytes,
+                    "pinned_dist": p_dist,
+                    "dist_map": dist_map,
+                }
+            )
+        else:
+            if dist_map is not None:
+                cand_bpws = [b for b in allowed_opts if _lookup_bpw_map(dist_map, b)[0]]
+            else:
+                cand_bpws = list(allowed_opts)
+            if not cand_bpws:
+                raise ValueError(
+                    f"Unpinned trunk block {nm!r} has no valid candidate bpw in [{r_min_f}, {r_max_f}] "
+                    f"for trunk_options_bpw={global_opts}"
+                )
+            cand_bytes = [_blk_bytes(b) for b in cand_bpws]
+            for i_cb in range(len(cand_bytes) - 1):
+                if cand_bytes[i_cb] > cand_bytes[i_cb + 1]:
+                    raise ValueError(
+                        f"Unpinned trunk block {nm!r} has strictly decreasing byte cost as bpw increases: "
+                        f"bpw={cand_bpws[i_cb]} -> {cand_bytes[i_cb]} B > "
+                        f"bpw={cand_bpws[i_cb + 1]} -> {cand_bytes[i_cb + 1]} B"
+                    )
+            cand_dists = [_blk_dist(b) for b in cand_bpws]
+            min_unpinned_bytes += cand_bytes[0]
+            found_8, val_8 = _lookup_bpw_map(bytes_map, 8.0)
+            if found_8:
+                q8_blk_bytes = int(val_8)
+            elif 8.0 <= cur_bpw <= 8.5:
+                q8_blk_bytes = _blk_bytes(cur_bpw)
+            elif bytes_map is not None:
+                q8_keys = sorted(k for k in bytes_map if 8.0 <= k <= 8.5)
+                q8_blk_bytes = int(bytes_map[q8_keys[0]]) if q8_keys else _blk_bytes(8.0)
+            else:
+                q8_blk_bytes = _blk_bytes(8.0)
+            q8_trunk_bytes += q8_blk_bytes
+
+            r_lo = cand_bpws[0]
+            r_hi = cand_bpws[-1]
+            if dist_map is None:
+                amp = 1.0
+            else:
+                denom_d = (2.0 ** (-2.0 * r_lo)) - (2.0 ** (-2.0 * r_hi))
+                amp = max(cand_dists[0] - cand_dists[-1], 0.0) / denom_d if denom_d > 0.0 else 0.0
+            bpb = float(cand_bytes[-1] - cand_bytes[0]) / (r_hi - r_lo) if r_hi > r_lo else 0.0
+            parsed_blocks.append(
+                {
+                    "name": nm,
+                    "layer": layer_id,
+                    "n_params": n_params,
+                    "lambda_base": lam_base,
+                    "current_bpw": cur_bpw,
+                    "pinned": False,
+                    "opts_bpw": cand_bpws,
+                    "opts_bytes": cand_bytes,
+                    "opts_dists": cand_dists,
+                    "r_min": r_lo,
+                    "r_max": r_hi,
+                    "amp": amp,
+                    "bpb": bpb,
+                    "dist_map": dist_map,
+                }
+            )
+
+    # Parse and validate optional MoE inputs.
+    has_moe = pi_counts_or_probs is not None
+    if has_moe:
+        if kl_frozen_moe is None or expert_distortion is None:
+            raise ValueError("kl_frozen_moe and expert_distortion are required when pi_counts_or_probs is provided")
+        pi_raw = _require_real_f64_array(pi_counts_or_probs, name="pi_counts_or_probs")
+        kl_m = _require_real_f64_array(kl_frozen_moe, name="kl_frozen_moe")
+        exp_d = _require_real_f64_array(expert_distortion, name="expert_distortion")
+        if pi_raw.ndim != 2 or exp_d.shape != pi_raw.shape or kl_m.shape != (pi_raw.shape[0],):
+            raise ValueError(
+                f"Incompatible MoE shapes: pi={pi_raw.shape}, kl_frozen_moe={kl_m.shape}, "
+                f"expert_distortion={exp_d.shape}"
+            )
+        if bool(np.any(pi_raw < 0.0)):
+            raise ValueError("pi_counts_or_probs must be non-negative")
+        if bool(np.any(kl_m < 0.0)):
+            raise ValueError("kl_frozen_moe must be non-negative")
+        if bool(np.any(exp_d < 0.0)):
+            raise ValueError("expert_distortion must be non-negative")
+        n_moe_layers, n_experts = int(pi_raw.shape[0]), int(pi_raw.shape[1])
+        exp_params_i = _require_nonneg_int(expert_params, name="expert_params")
+        hot_bpw = _require_finite_float(expert_hot_bpw, name="expert_hot_bpw", min_val=0.0, min_exclusive=True)
+        cold_bpw = _require_finite_float(
+            expert_cold_bpw, name="expert_cold_bpw", min_val=0.0, min_exclusive=True, max_val=hot_bpw
+        )
+        hot_slot_bytes = _default_bytes_for_bpw(exp_params_i, hot_bpw)
+        cold_slot_bytes = _default_bytes_for_bpw(exp_params_i, cold_bpw)
+        delta_slot_bytes = hot_slot_bytes - cold_slot_bytes
+
+        if float(np.max(pi_raw)) <= 1.0:
+            pi_prob = np.clip(pi_raw, 0.0, 1.0)
+        else:
+            row_sums = np.sum(pi_raw, axis=1, keepdims=True)
+            pi_prob = np.where(row_sums > 0.0, pi_raw / np.maximum(row_sums, 1e-300), 1.0 / float(n_experts))
+
+        if impute_unvisited == "median":
+            pi_prob_opt = pi_prob.copy()
+            for l_idx in range(n_moe_layers):
+                row_p = pi_prob_opt[l_idx]
+                nz_p = row_p[row_p > 0.0]
+                fill_p = float(np.median(nz_p)) if nz_p.size > 0 else (1.0 / float(n_experts))
+                pi_prob_opt[l_idx] = np.where(row_p > 0.0, row_p, fill_p)
+        else:
+            pi_prob_opt = pi_prob
+
+        if alphaq_prior is not None:
+            aq = _require_real_f64_array(alphaq_prior, name="alphaq_prior")
+            if aq.shape != (n_moe_layers, n_experts):
+                raise ValueError(f"alphaq_prior shape {aq.shape} must match {(n_moe_layers, n_experts)}")
+            if bool(np.any(aq < 0.0)):
+                raise ValueError("alphaq_prior must be non-negative")
+            exp_d_eff = exp_d * aq
+        else:
+            exp_d_eff = exp_d
+
+        ffl_seq = _require_sequence_not_bytes(force_full_layers, name="force_full_layers")
+        ffl_list: list[int] = []
+        for i_fl, fl in enumerate(ffl_seq):
+            fl_i = _require_nonneg_int(fl, name=f"force_full_layers[{i_fl}]")
+            if fl_i >= n_moe_layers:
+                raise ValueError(f"force_full_layers[{i_fl}]={fl_i} out of range [0, {n_moe_layers})")
+            ffl_list.append(fl_i)
+
+        pinned_moe_mask = np.zeros((n_moe_layers, n_experts), dtype=bool)
+        for fl_i in ffl_list:
+            pinned_moe_mask[fl_i, :] = True
+        rtaq_bool: np.ndarray | None = None
+        if rtaq_reserve_mask is not None:
+            rtaq_raw = np.asarray(rtaq_reserve_mask)
+            if rtaq_raw.shape != (n_moe_layers, n_experts):
+                raise ValueError(f"rtaq_reserve_mask shape {rtaq_raw.shape} must match {(n_moe_layers, n_experts)}")
+            rtaq_bool = rtaq_raw.astype(bool)
+            pinned_moe_mask |= rtaq_bool
+
+        n_total_experts = n_moe_layers * n_experts
+        n_pinned_moe = int(np.sum(pinned_moe_mask))
+        min_moe_bytes = n_total_experts * cold_slot_bytes + n_pinned_moe * delta_slot_bytes
+    else:
+        if any(x is not None for x in (kl_frozen_moe, expert_distortion, rtaq_reserve_mask, alphaq_prior)):
+            raise ValueError(
+                "kl_frozen_moe, expert_distortion, rtaq_reserve_mask, and alphaq_prior require pi_counts_or_probs"
+            )
+        ffl_seq = _require_sequence_not_bytes(force_full_layers, name="force_full_layers")
+        if len(ffl_seq) > 0:
+            raise ValueError("force_full_layers requires pi_counts_or_probs")
+        pi_raw = np.empty((0, 0), dtype=np.float64)
+        pi_prob = np.empty((0, 0), dtype=np.float64)
+        kl_m = np.empty((0,), dtype=np.float64)
+        exp_d_eff = np.empty((0, 0), dtype=np.float64)
+        pinned_moe_mask = np.empty((0, 0), dtype=bool)
+        rtaq_bool = None
+        ffl_list = []
+        n_moe_layers = 0
+        n_experts = 0
+        n_total_experts = 0
+        n_pinned_moe = 0
+        hot_bpw = _require_finite_float(expert_hot_bpw, name="expert_hot_bpw", min_val=0.0, min_exclusive=True)
+        cold_bpw = _require_finite_float(
+            expert_cold_bpw, name="expert_cold_bpw", min_val=0.0, min_exclusive=True, max_val=hot_bpw
+        )
+        hot_slot_bytes = 0
+        cold_slot_bytes = 0
+        delta_slot_bytes = 0
+        min_moe_bytes = 0
+
+    min_total_bytes = pinned_bytes + min_unpinned_bytes + min_moe_bytes
+    if budget_int is not None and min_total_bytes > budget_int:
+        raise ValueError(
+            f"Infeasible uma_budget_bytes={budget_int}: pinned trunk ({pinned_bytes} B) + "
+            f"min unpinned trunk ({min_unpinned_bytes} B) + min MoE ({min_moe_bytes} B) = "
+            f"{min_total_bytes} B exceeds budget by {min_total_bytes - budget_int} B."
+        )
+
+    is_dense_collinear = not has_moe
+    if is_dense_collinear and dense_collinearity_warn:
+        warnings.warn(
+            "allocate_joint_trunk_moe_rushton called with pi_counts_or_probs=None (dense model): "
+            "all weights have activity p=1, so iso-UMA decode latency speedup is identically 1.000x "
+            "(Lean Thm C1 dense collinearity corollary; Rushton bit-latency reallocation is MoE-only).",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    n_layers_total = max(max_trunk_layer + 1, n_moe_layers)
+    if moe_coupling is not None:
+        coup_arr = _require_real_f64_array(moe_coupling, name="moe_coupling")
+        if coup_arr.ndim != 1 or coup_arr.shape[0] != n_layers_total:
+            raise ValueError(f"moe_coupling shape {coup_arr.shape} must match ({n_layers_total},)")
+        if bool(np.any(coup_arr < 0.0)):
+            raise ValueError("moe_coupling must be non-negative")
+        coupling = coup_arr.copy()
+    elif has_moe:
+        coupling = np.zeros((n_layers_total,), dtype=np.float64)
+        coupling[:n_moe_layers] = kl_m
+    else:
+        coupling = np.zeros((n_layers_total,), dtype=np.float64)
+
+    # Layer-level aggregation weights (parameter share so sum_{i in B_l} block_lambda_eff[i] == eff_layer_lambda[l]).
+    layer_block_ids: list[list[int]] = [[] for _ in range(n_layers_total)]
+    for b_idx, pb in enumerate(parsed_blocks):
+        layer_block_ids[pb["layer"]].append(b_idx)
+    base_layer_lambda = np.zeros((n_layers_total,), dtype=np.float64)
+    block_layer_weight = np.zeros((len(parsed_blocks),), dtype=np.float64)
+    for l_id, b_ids in enumerate(layer_block_ids):
+        if not b_ids:
+            continue
+        base_layer_lambda[l_id] = sum(parsed_blocks[bi]["lambda_base"] for bi in b_ids)
+        tot_p = sum(parsed_blocks[bi]["n_params"] for bi in b_ids)
+        if tot_p > 0:
+            for bi in b_ids:
+                block_layer_weight[bi] = float(parsed_blocks[bi]["n_params"]) / float(tot_p)
+        else:
+            eq_w = 1.0 / float(len(b_ids))
+            for bi in b_ids:
+                block_layer_weight[bi] = eq_w
+
+    unpin_indices = [bi for bi, pb in enumerate(parsed_blocks) if not pb["pinned"]]
+    unpin_pos_of = {bi: pos for pos, bi in enumerate(unpin_indices)}
+    unpin_r_min = np.array([parsed_blocks[bi]["r_min"] for bi in unpin_indices], dtype=np.float64)
+    unpin_r_max = np.array([parsed_blocks[bi]["r_max"] for bi in unpin_indices], dtype=np.float64)
+    unpin_bpb = np.array([parsed_blocks[bi]["bpb"] for bi in unpin_indices], dtype=np.float64)
+    unpin_amp = np.array([parsed_blocks[bi]["amp"] for bi in unpin_indices], dtype=np.float64)
+    trunk_t_unit = 1.0 / bw_bytes_per_ms
+    unpin_t_unit = np.full((len(unpin_indices),), trunk_t_unit, dtype=np.float64)
+
+    # Precompute MoE KL scores via allocate_moe_zipf_kkt and per-expert active delta latency.
+    if has_moe:
+        base_moe_alloc = allocate_moe_zipf_kkt(
+            pi_raw,
+            kl_m,
+            exp_d_eff,
+            total_hot_slots=n_pinned_moe,
+            budget_regime="storage",
+            pi_gamma=pi_gamma_f,
+            impute_unvisited=impute_unvisited,
+            force_full_layers=ffl_list,
+            rtaq_reserve_mask=rtaq_bool,
+        )
+        moe_scores = np.asarray(base_moe_alloc["scores"], dtype=np.float64)
+        p_opt = _expected_active_prob_f64(pi_prob_opt, opt_b)
+        eff_hot_b = float(hot_slot_bytes) / hot_bw_scale
+        eff_cold_b = float(cold_slot_bytes) / cold_bw_scale
+        moe_delta_t = p_opt * ((eff_hot_b - eff_cold_b) / bw_bytes_per_ms)
+        free_mask = ~pinned_moe_mask
+        free_moe_gains = moe_scores[free_mask]
+        free_moe_dt = moe_delta_t[free_mask]
+    else:
+        base_moe_alloc = None
+        moe_scores = np.empty((0, 0), dtype=np.float64)
+        moe_delta_t = np.empty((0, 0), dtype=np.float64)
+        free_moe_gains = np.empty((0,), dtype=np.float64)
+        free_moe_dt = np.empty((0,), dtype=np.float64)
+
+    def _interp_unpin_dist(pb: Mapping[str, Any], r_val: float) -> float:
+        if pb["dist_map"] is None:
+            return float(2.0 ** (-2.0 * r_val))
+        xs = pb["opts_bpw"]
+        ys = pb["opts_dists"]
+        if len(xs) == 1:
+            return float(ys[0])
+        if all(y > 0.0 for y in ys):
+            return float(math.exp(float(np.interp(r_val, xs, np.log(ys)))))
+        return float(np.interp(r_val, xs, ys))
+
+    def _compute_layer_distortion(r_cont_vec: np.ndarray) -> np.ndarray:
+        ld = np.zeros((n_layers_total,), dtype=np.float64)
+        for bi, pb in enumerate(parsed_blocks):
+            w = float(block_layer_weight[bi])
+            if w <= 0.0:
+                continue
+            d_val = pb["pinned_dist"] if pb["pinned"] else _interp_unpin_dist(pb, float(r_cont_vec[unpin_pos_of[bi]]))
+            ld[pb["layer"]] += w * d_val
+        return ld
+
+    # Initialize continuous rates at current_bpw (clamped to block box) for MM iteration 0.
+    r_cont = (
+        np.clip(
+            np.array([parsed_blocks[bi]["current_bpw"] for bi in unpin_indices], dtype=np.float64),
+            unpin_r_min,
+            unpin_r_max,
+        )
+        if unpin_indices
+        else np.empty((0,), dtype=np.float64)
+    )
+
+    eff_layer_lambda = base_layer_lambda.copy()
+    pullback = np.zeros((n_layers_total,), dtype=np.float64)
+    block_lambda_eff = np.array([pb["lambda_base"] for pb in parsed_blocks], dtype=np.float64)
+    mu_star = 0.0
+    storage_active = False
+    lambda_t_crit = 0.0
+    mm_iters_run = 0
+    mm_converged = False
+    outer_limit = max_iters if router_aware else 1
+
+    prev_r_cont: np.ndarray | None = None
+    prev_eff_lam: np.ndarray | None = None
+    for it in range(outer_limit):
+        mm_iters_run = it + 1
+        if router_aware:
+            layer_dist = _compute_layer_distortion(r_cont)
+            eff_layer_lambda, pullback = compute_mm_router_pullback(
+                base_layer_lambda, coupling, layer_dist, eta=eta_f, concavity_f=f_val
+            )
+            block_lambda_eff = np.array(
+                [
+                    parsed_blocks[bi]["lambda_base"] + float(pullback[parsed_blocks[bi]["layer"]]) * float(block_layer_weight[bi])
+                    for bi in range(len(parsed_blocks))
+                ],
+                dtype=np.float64,
+            )
+        else:
+            eff_layer_lambda = base_layer_lambda.copy()
+            pullback = np.zeros((n_layers_total,), dtype=np.float64)
+            block_lambda_eff = np.array([pb["lambda_base"] for pb in parsed_blocks], dtype=np.float64)
+
+        unpin_lam_eff = (
+            np.array([block_lambda_eff[bi] for bi in unpin_indices], dtype=np.float64)
+            if unpin_indices
+            else np.empty((0,), dtype=np.float64)
+        )
+        r_next, mu_star, storage_active, lambda_t_crit = _solve_continuous_rushton_kkt(
+            unpin_lam_amp=unpin_lam_eff * unpin_amp,
+            unpin_r_min=unpin_r_min,
+            unpin_r_max=unpin_r_max,
+            unpin_bpb=unpin_bpb,
+            unpin_t_unit=unpin_t_unit,
+            free_moe_gains=free_moe_gains,
+            free_moe_dt=free_moe_dt,
+            delta_slot_bytes=delta_slot_bytes,
+            base_min_bytes=float(min_total_bytes),
+            uma_budget_bytes=budget_int,
+            lambda_t=lt_f,
+        )
+        r_cont = r_next
+
+        if not router_aware:
+            mm_converged = True
+            break
+        if prev_r_cont is not None and prev_eff_lam is not None:
+            r_diff = float(np.max(np.abs(r_cont - prev_r_cont))) if r_cont.size > 0 else 0.0
+            lam_scale = np.maximum(np.maximum(np.abs(eff_layer_lambda), np.abs(prev_eff_lam)), 1e-12)
+            lam_rel = float(np.max(np.abs(eff_layer_lambda - prev_eff_lam) / lam_scale))
+            if r_diff <= tol_f and lam_rel <= tol_f:
+                mm_converged = True
+                break
+        elif float(np.max(pullback)) == 0.0 or f_val == 1.0:
+            mm_converged = True
+            break
+        prev_r_cont = r_cont.copy()
+        prev_eff_lam = eff_layer_lambda.copy()
+
+    # Discrete selection via marginal (delta_J - lambda_t * delta_T) / delta_S.
+    rem_bytes: int | None = (budget_int - min_total_bytes) if budget_int is not None else None
+    cur_opt_idx = [0] * len(unpin_indices)
+    heap: list[tuple[float, float, int, int, int]] = []
+    for pos, bi in enumerate(unpin_indices):
+        pb = parsed_blocks[bi]
+        step = _best_trunk_upgrade_step(
+            cur_idx=0,
+            opts_bytes=pb["opts_bytes"],
+            opts_dists=pb["opts_dists"],
+            lam_eff=float(block_lambda_eff[bi]),
+            t_unit_ms_per_byte=trunk_t_unit,
+            lambda_t=lt_f,
+            rem_bytes=rem_bytes,
+        )
+        if step is not None:
+            nxt_i, d_s, util, dens = step
+            heapq.heappush(heap, (-dens, -util, pos, nxt_i, d_s))
+
+    extra_hot_slots = 0
+    if has_moe:
+        u_moe = moe_scores - lt_f * moe_delta_t
+        free_u = free_moe_gains - lt_f * free_moe_dt
+        elig_u = np.sort(free_u[free_u > 0.0])[::-1]
+        if delta_slot_bytes == 0:
+            extra_hot_slots = int(elig_u.size)
+            elig_dens = np.empty((0,), dtype=np.float64)
+        else:
+            elig_dens = elig_u / float(delta_slot_bytes)
+        e_ptr = 0
+        n_elig = int(elig_dens.size)
+        moe_done = n_elig == 0 or (rem_bytes is not None and delta_slot_bytes > rem_bytes)
+    else:
+        u_moe = np.empty((0, 0), dtype=np.float64)
+        elig_dens = np.empty((0,), dtype=np.float64)
+        e_ptr = 0
+        n_elig = 0
+        moe_done = True
+
+    while heap or (not moe_done):
+        top_trunk_dens = -heap[0][0] if heap else -float("inf")
+        top_moe_dens = float(elig_dens[e_ptr]) if not moe_done else -float("inf")
+        if top_trunk_dens >= top_moe_dens and heap:
+            neg_dens, _neg_util, pos, nxt_i, d_s = heapq.heappop(heap)
+            if cur_opt_idx[pos] >= nxt_i:
+                continue
+            bi = unpin_indices[pos]
+            pb = parsed_blocks[bi]
+            if rem_bytes is not None and d_s > rem_bytes:
+                re_step = _best_trunk_upgrade_step(
+                    cur_idx=cur_opt_idx[pos],
+                    opts_bytes=pb["opts_bytes"],
+                    opts_dists=pb["opts_dists"],
+                    lam_eff=float(block_lambda_eff[bi]),
+                    t_unit_ms_per_byte=trunk_t_unit,
+                    lambda_t=lt_f,
+                    rem_bytes=rem_bytes,
+                )
+                if re_step is not None:
+                    r_nxt, r_ds, r_u, r_dens = re_step
+                    heapq.heappush(heap, (-r_dens, -r_u, pos, r_nxt, r_ds))
+                continue
+            cur_opt_idx[pos] = nxt_i
+            if rem_bytes is not None:
+                rem_bytes -= d_s
+                if not moe_done and delta_slot_bytes > rem_bytes:
+                    moe_done = True
+            nxt_step = _best_trunk_upgrade_step(
+                cur_idx=nxt_i,
+                opts_bytes=pb["opts_bytes"],
+                opts_dists=pb["opts_dists"],
+                lam_eff=float(block_lambda_eff[bi]),
+                t_unit_ms_per_byte=trunk_t_unit,
+                lambda_t=lt_f,
+                rem_bytes=rem_bytes,
+            )
+            if nxt_step is not None:
+                nn_i, nn_ds, nn_u, nn_dens = nxt_step
+                heapq.heappush(heap, (-nn_dens, -nn_u, pos, nn_i, nn_ds))
+        elif not moe_done:
+            if rem_bytes is not None and delta_slot_bytes > rem_bytes:
+                moe_done = True
+                continue
+            extra_hot_slots += 1
+            e_ptr += 1
+            if rem_bytes is not None:
+                rem_bytes -= delta_slot_bytes
+                if delta_slot_bytes > rem_bytes:
+                    moe_done = True
+            if e_ptr >= n_elig:
+                moe_done = True
+        else:
+            break
+
+    total_hot_slots = n_pinned_moe + extra_hot_slots
+    if has_moe and src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
+        src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
+        n_cold_slots = n_total_experts - total_hot_slots
+        offending: list[str] = []
+        if n_cold_slots > 0 and cold_bpw < src_bpw:
+            offending.append(f"cold tier ({n_cold_slots} experts at expert_cold_bpw={cold_bpw} < {src_bpw})")
+        if total_hot_slots > 0 and hot_bpw < src_bpw:
+            offending.append(f"hot tier ({total_hot_slots} experts at expert_hot_bpw={hot_bpw} < {src_bpw})")
+        if offending:
+            raise ValueError(
+                f"Refusing lossy expert repack plan from quantized expert_source_format="
+                f"{expert_source_format!r} (native {src_bpw} bpw) on {', '.join(offending)} "
+                "(Wave 0B guard: E4/E2_step=0.1169, +10.57% excess MSE at L=12 for "
+                "oQ4e -> xort2; cascaded repack is disallowed). Stream experts directly from BF16, "
+                "or pass allow_lossy_cold_repack=True strictly for synthetic/ablation runs."
+            )
+
+    trunk_bpw: dict[str, float] = {}
+    unpinned_bytes = 0
+    for bi, pb in enumerate(parsed_blocks):
+        if pb["pinned"]:
+            trunk_bpw[pb["name"]] = float(pb["pinned_bpw"])
+        else:
+            opt_i = cur_opt_idx[unpin_pos_of[bi]]
+            trunk_bpw[pb["name"]] = float(pb["opts_bpw"][opt_i])
+            unpinned_bytes += int(pb["opts_bytes"][opt_i])
+    trunk_bytes = pinned_bytes + unpinned_bytes
+
+    trunk_layer_mean_bpw: list[float] = []
+    for b_ids in layer_block_ids:
+        if not b_ids:
+            trunk_layer_mean_bpw.append(0.0)
+            continue
+        tot_p = sum(parsed_blocks[bi]["n_params"] for bi in b_ids)
+        if tot_p > 0:
+            mean_b = sum(parsed_blocks[bi]["n_params"] * trunk_bpw[parsed_blocks[bi]["name"]] for bi in b_ids) / float(
+                tot_p
+            )
+        else:
+            mean_b = sum(trunk_bpw[parsed_blocks[bi]["name"]] for bi in b_ids) / float(len(b_ids))
+        trunk_layer_mean_bpw.append(float(mean_b))
+
+    if n_layers_total < 2:
+        early_gt_late_bpw_delta = 0.0
+    else:
+        mid = n_layers_total // 2
+        early_gt_late_bpw_delta = float(np.mean(trunk_layer_mean_bpw[:mid]) - np.mean(trunk_layer_mean_bpw[mid:]))
+
+    if has_moe:
+        if lt_f == 0.0:
+            moe_allocation = allocate_moe_zipf_kkt(
+                pi_raw,
+                kl_m,
+                exp_d_eff,
+                total_hot_slots=total_hot_slots,
+                budget_regime="storage",
+                pi_gamma=pi_gamma_f,
+                impute_unvisited=impute_unvisited,
+                force_full_layers=ffl_list,
+                rtaq_reserve_mask=rtaq_bool,
+            )
+        else:
+            u_pos = np.maximum(u_moe, 0.0)
+            row_u = np.sum(u_pos, axis=1)
+            u_norm = np.where(row_u[:, None] > 0.0, u_pos / np.maximum(row_u[:, None], 1e-300), 0.0)
+            moe_allocation = allocate_moe_zipf_kkt(
+                pi_raw,
+                row_u,
+                u_norm,
+                total_hot_slots=total_hot_slots,
+                budget_regime="decode_read",
+                pi_gamma=0.0,
+                impute_unvisited="zero",
+                force_full_layers=ffl_list,
+                rtaq_reserve_mask=rtaq_bool,
+            )
+            assert base_moe_alloc is not None
+            moe_allocation["unvisited_count"] = int(base_moe_alloc["unvisited_count"])
+            moe_allocation["kl_scores"] = moe_scores
+        hot_mask = np.asarray(moe_allocation["hot_mask"], dtype=bool)
+        moe_bytes = int(np.sum(hot_mask)) * hot_slot_bytes + int(np.sum(~hot_mask)) * cold_slot_bytes
+    else:
+        moe_allocation = None
+        hot_mask = np.empty((0, 0), dtype=bool)
+        moe_bytes = 0
+
+    total_bytes = trunk_bytes + moe_bytes
+    slack_bytes = (budget_int - total_bytes) if budget_int is not None else None
+
+    # Active bytes, latency, and speedup vs Q8-trunk-first baseline across B in {1, 2, 4, 8, 16}.
+    if has_moe:
+        min_trunk_bytes = pinned_bytes + min_unpinned_bytes
+        if (not storage_active) and total_bytes < q8_trunk_bytes + min_moe_bytes:
+            ref_total = (
+                min(q8_trunk_bytes + min_moe_bytes, budget_int)
+                if budget_int is not None
+                else (q8_trunk_bytes + min_moe_bytes)
+            )
+        else:
+            ref_total = total_bytes
+        ref_rem = max(0, ref_total - (min_trunk_bytes + min_moe_bytes))
+        base_trunk_add = min(ref_rem, max(0, q8_trunk_bytes - min_trunk_bytes))
+        base_trunk_bytes = min_trunk_bytes + base_trunk_add
+        ref_rem -= base_trunk_add
+        if delta_slot_bytes > 0:
+            base_extra_hot = min(n_total_experts - n_pinned_moe, ref_rem // delta_slot_bytes)
+        else:
+            base_extra_hot = n_total_experts - n_pinned_moe
+        base_total_hot = n_pinned_moe + base_extra_hot
+        base_q8_alloc = allocate_moe_zipf_kkt(
+            pi_raw,
+            kl_m,
+            exp_d_eff,
+            total_hot_slots=base_total_hot,
+            budget_regime="storage",
+            pi_gamma=pi_gamma_f,
+            impute_unvisited=impute_unvisited,
+            force_full_layers=ffl_list,
+            rtaq_reserve_mask=rtaq_bool,
+        )
+        base_hot_mask = np.asarray(base_q8_alloc["hot_mask"], dtype=bool)
+        alloc_slot_b = np.where(hot_mask, float(hot_slot_bytes), float(cold_slot_bytes))
+        alloc_slot_eff_b = np.where(
+            hot_mask, float(hot_slot_bytes) / hot_bw_scale, float(cold_slot_bytes) / cold_bw_scale
+        )
+        base_slot_eff_b = np.where(
+            base_hot_mask, float(hot_slot_bytes) / hot_bw_scale, float(cold_slot_bytes) / cold_bw_scale
+        )
+    else:
+        base_trunk_bytes = total_bytes
+        alloc_slot_b = np.empty((0, 0), dtype=np.float64)
+        alloc_slot_eff_b = np.empty((0, 0), dtype=np.float64)
+        base_slot_eff_b = np.empty((0, 0), dtype=np.float64)
+
+    active_bytes_by_b: dict[int, float] = {}
+    est_latency_ms_by_b: dict[int, float] = {}
+    est_speedup_vs_q8_trunk_by_b: dict[int, float] = {}
+    for b_sz in _RUSHTON_REPORT_BATCH_SIZES:
+        if has_moe:
+            p_b = _expected_active_prob_f64(pi_prob, b_sz)
+            act_b = float(trunk_bytes) + float(np.sum(p_b * alloc_slot_b))
+            lat_ms = (float(trunk_bytes) + float(np.sum(p_b * alloc_slot_eff_b))) / bw_bytes_per_ms
+            base_lat_ms = (float(base_trunk_bytes) + float(np.sum(p_b * base_slot_eff_b))) / bw_bytes_per_ms
+            speedup = (base_lat_ms / lat_ms) if lat_ms > 0.0 else 1.0
+        else:
+            act_b = float(total_bytes)
+            lat_ms = float(total_bytes) / bw_bytes_per_ms
+            speedup = 1.0
+        active_bytes_by_b[b_sz] = act_b
+        est_latency_ms_by_b[b_sz] = lat_ms
+        est_speedup_vs_q8_trunk_by_b[b_sz] = speedup
+
+    return {
+        "trunk_bpw": trunk_bpw,
+        "trunk_layer_mean_bpw": trunk_layer_mean_bpw,
+        "trunk_bytes": int(trunk_bytes),
+        "pinned_blocks": pinned_blocks,
+        "pinned_categories": pinned_categories,
+        "pinned_bytes": int(pinned_bytes),
+        "unpinned_bytes": int(unpinned_bytes),
+        "moe_allocation": moe_allocation,
+        "moe_bytes": int(moe_bytes),
+        "total_hot_slots": int(total_hot_slots),
+        "total_bytes": int(total_bytes),
+        "uma_budget_bytes": budget_int,
+        "slack_bytes": slack_bytes,
+        "storage_active": bool(storage_active),
+        "mu_star": float(mu_star),
+        "lambda_t": float(lt_f),
+        "lambda_t_crit": float(lambda_t_crit),
+        "active_bytes_by_b": active_bytes_by_b,
+        "est_latency_ms_by_b": est_latency_ms_by_b,
+        "est_speedup_vs_q8_trunk_by_b": est_speedup_vs_q8_trunk_by_b,
+        "effective_layer_lambda": [float(x) for x in eff_layer_lambda],
+        "router_pullback": [float(x) for x in pullback],
+        "mm_iters_run": int(mm_iters_run),
+        "mm_converged": bool(mm_converged),
+        "router_aware": bool(router_aware),
+        "eta": float(eta_f),
+        "concavity_f": float(f_val),
+        "early_gt_late_bpw_delta": float(early_gt_late_bpw_delta),
+        "is_dense_collinear": bool(is_dense_collinear),
+        "bucket_fits": _compute_bucket_fits(total_bytes),
+    }
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
