@@ -40,6 +40,7 @@ from .kv_quant import (
     SpecBucketedLinearGroup,
     register_bucketable_linear,
 )
+from .moe_xort_mixed_metal import DEFAULT_FUSED_GU_MAX_M
 from .xor_trellis_metal import (
     DEFAULT_XORT_L,
     DEFAULT_XORT_PREFILL_DEQUANT_MIN_M,
@@ -864,10 +865,11 @@ class OmxXortSwitchGLUAdapter(nn.Module):
         prefill_min_toks_per_expert: int | None = None,
         prefill_dequant_max_bytes: int | None = None,
         group_decode_tasks: bool = False,
+        fused_gu_max_m: int = DEFAULT_FUSED_GU_MAX_M,
     ) -> None:
         super().__init__()
         from .moe_xort_mixed_metal import (
-            DEFAULT_FUSED_GU_MAX_M,
+            _validate_int_not_bool,
             can_single_launch_exact_omx,
             normalize_gu_layout,
             normalize_hot_format,
@@ -901,6 +903,10 @@ class OmxXortSwitchGLUAdapter(nn.Module):
             n_hot=self.n_hot,
         )
         self.group_decode_tasks = bool(group_decode_tasks)
+        fgm = _validate_int_not_bool(fused_gu_max_m, "fused_gu_max_m")
+        if fgm < 1:
+            raise ValueError(f"fused_gu_max_m must be >= 1, got {fgm}")
+        self.fused_gu_max_m = fgm
 
         tensors = {
             "gu_w_hot": gu_w_hot,
@@ -969,6 +975,7 @@ class OmxXortSwitchGLUAdapter(nn.Module):
             x,
             experts,
             scores=None,
+            fused_gu_max_m=self.fused_gu_max_m,
             group_decode_tasks=self.group_decode_tasks,
             prefill_dequant_min_m=self.prefill_dequant_min_m,
             prefill_min_toks_per_expert=self.prefill_min_toks_per_expert,
@@ -1036,6 +1043,7 @@ class OmxXortSwitchGLUAdapter(nn.Module):
                     x,
                     indices,
                     scores=None,
+                    fused_gu_max_m=self.fused_gu_max_m,
                     group_decode_tasks=self.group_decode_tasks,
                     prefill_dequant_min_m=self.prefill_dequant_min_m,
                     prefill_min_toks_per_expert=self.prefill_min_toks_per_expert,
