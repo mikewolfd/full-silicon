@@ -85,7 +85,7 @@ DEFAULT_XORT3_ALPHA_GRID_1A: tuple[float, ...] = (0.80,)
 DEFAULT_XORT3_ALPHA_GRID_2A: tuple[float, ...] = (0.72, 0.90)
 DEFAULT_XORT3_LDLQ_DAMP_FRAC: float = 0.05
 VALID_LDLQ_DIRECTIONS: tuple[str, ...] = ("bwd", "fwd", "auto")
-DEFAULT_XORT3_LDLQ_DIRECTION: str = "bwd"
+DEFAULT_XORT3_LDLQ_DIRECTION: str = "auto"
 _VALID_XORT3_META_LDLQ_DIRECTIONS: tuple[str, ...] = (*VALID_LDLQ_DIRECTIONS, "mixed", "none")
 DEFAULT_XORT3_DEAD_FLOOR_FRAC: float = 0.10  # fs-ficg: diagonal h_diag Viterbi dead-channel floor
 DEFAULT_XORT3_LDLQ_DEAD_FLOOR_FRAC: float = 1.0  # fs-ficg: Block-LDLQ Schur-complement dead weight (=1x block alive mean)
@@ -2450,6 +2450,10 @@ def quantize_xort3_weights(
         blind column `1/d_i^2`), alive-only ridge damping `damp_frac * mean_d` (default `0.05`,
         excluding dead `H_ii <= 1e-12`), and per-block Schur-complement dead-channel scaling
         (`dead_floor_frac`, defaulting to `1.0` for `H` and `0.10` for diagonal `h_diag`).
+      - `ldlq_direction` defaults to `DEFAULT_XORT3_LDLQ_DIRECTION` (`"auto"`), choosing the
+        lower-trace direction from 0-byte 2-way `min(J_fwd, J_bwd)` Reverse-Cholesky Schur
+        scoring per 2D matrix / expert (ties break to `"bwd"`). Explicit `"bwd"` (bit-identical
+        to the legacy backward sweep) and `"fwd"` overrides remain supported.
       - `n_alpha=1` (`(0.80,)`) or `n_alpha=2` (`(0.72, 0.90)`) refinement (or custom `alpha_grid`).
       - Non-aligned `K % 128 != 0` via zero-weighted tail padding.
       - Clean CPU fallback when `FAST_SILICON_CPU_ONLY=1` or running on CPU device.
