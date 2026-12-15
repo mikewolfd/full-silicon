@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from types import SimpleNamespace
 import warnings
 
 import mlx.core as mx
@@ -19,6 +20,7 @@ from .expert_offload import (
     slab_capacity_for_ratio,
 )
 from .model import (
+    ColdLMHeadWrapper,
     Qwen4Config,
     Qwen4LanguageModel,
     Qwen4MTPModule,
@@ -1053,6 +1055,153 @@ def _complete(
     _materialize(module)
 
 
+_ST_FLOAT_MX_DTYPES: dict[str, mx.Dtype] = {
+    "BF16": mx.bfloat16,
+    "F16": mx.float16,
+    "F32": mx.float32,
+}
+
+
+def _resolve_safe_rel_safetensors(
+    directory: Path, raw_name: object, *, label: str
+) -> Path:
+    if (
+        not isinstance(raw_name, str)
+        or not raw_name
+        or "\x00" in raw_name
+        or "\\" in raw_name
+    ):
+        raise ValueError(f"Invalid {label}: {raw_name!r}")
+    rel = Path(raw_name)
+    if rel.is_absolute() or ".." in rel.parts or rel.suffix != ".safetensors":
+        raise ValueError(f"Invalid {label}: {raw_name!r}")
+    root = directory.resolve()
+    resolved = (root / rel).resolve()
+    if os.path.commonpath([str(root), str(resolved)]) != str(root) or resolved == root:
+        raise ValueError(f"{label} escapes checkpoint directory: {raw_name!r}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Missing {label}: {resolved}")
+    return resolved
+
+
+def _read_st_tensor_info(
+    sources: dict[str, tuple[Path, str]],
+) -> dict[str, tuple[str, tuple[int, ...]]]:
+    by_path: dict[Path, list[tuple[str, str]]] = defaultdict(list)
+    for field, (path, key) in sources.items():
+        by_path[Path(path)].append((field, key))
+    info: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for path, items in by_path.items():
+        with SafeTensorMMap(path, use_mmap=False, nocache=True) as sf:
+            for field, key in items:
+                tr = sf.tensor(key)
+                info[field] = (tr.kind, tuple(int(d) for d in tr.shape))
+    return info
+
+
+def _read_raw_sources_to_mx(
+    sources: dict[str, tuple[Path, str]],
+) -> dict[str, mx.array]:
+    """Read raw safetensors fields directly without `mx.load` (for tied mmap-embed + resident head)."""
+    from fast_shared.cold_head import SAFETENSORS_DTYPES
+
+    by_path: dict[Path, list[tuple[str, str]]] = defaultdict(list)
+    for field, (path, key) in sources.items():
+        by_path[Path(path)].append((field, key))
+    out: dict[str, mx.array] = {}
+    for path, items in by_path.items():
+        with SafeTensorMMap(path, use_mmap=False, nocache=True) as sf:
+            for field, key in items:
+                tr = sf.tensor(key)
+                dt = np.dtype(SAFETENSORS_DTYPES[tr.kind])
+                buf = np.empty(tr.shape, dtype=dt)
+                tr.read_all_into(buf)
+                arr = mx.array(buf)
+                out[field] = arr.view(mx.bfloat16) if tr.kind == "BF16" else arr
+    return out
+
+
+def _open_bitwoven_head(
+    hi4_path,
+    lo4_path,
+    active_vocab_size: int,
+    *,
+    expected_vocab: int,
+    hidden_size: int,
+    hi4_resident: bool | None,
+    tied: bool,
+):
+    from fast_shared.cold_head import BitWovenQ8ColdLMHead
+
+    eff_hi4_res = (not tied) if hi4_resident is None else bool(hi4_resident)
+    bw_head = BitWovenQ8ColdLMHead(
+        hi4_path,
+        lo4_path,
+        active_vocab_size,
+        hi4_resident=eff_hi4_res,
+        lo4_resident=False,
+        tied_embeddings=tied,
+    )
+    if bw_head.full_vocab_size != int(expected_vocab):
+        got_v = bw_head.full_vocab_size
+        bw_head.close()
+        raise ValueError(
+            f"Bit-woven cold head full_vocab_size={got_v} != expected vocab_size={expected_vocab}"
+        )
+    if bw_head.hidden_size != int(hidden_size):
+        got_h = bw_head.hidden_size
+        bw_head.close()
+        raise ValueError(
+            f"Bit-woven cold head hidden_size={got_h} != model hidden_size={hidden_size}"
+        )
+    return bw_head
+
+
+def _infer_cold_head_spec_and_dtype(
+    config: Qwen4Config,
+    head_sources: dict[str, tuple[Path, str]],
+    *,
+    expected_hidden: int,
+) -> tuple[dict | None, tuple[int, int] | None, mx.Dtype, int]:
+    extra = set(head_sources) - {"weight", "scales", "biases", "bias", "weight_scale_inv"}
+    if extra:
+        raise ValueError(f"Unexpected lm_head checkpoint fields: {sorted(extra)}")
+    info = _read_st_tensor_info(head_sources)
+    w_kind, w_shape = info["weight"]
+    if len(w_shape) != 2:
+        raise ValueError(f"lm_head.weight must be 2D, got shape {w_shape}")
+    full_vocab = int(w_shape[0])
+    w_orig = head_sources["weight"][1]
+    spec = None
+    block = None
+    if "weight_scale_inv" in info:
+        block = _fp8_block_size(config)
+        if w_shape[1] != int(expected_hidden):
+            raise ValueError(
+                f"lm_head.weight expected width {expected_hidden}, got {w_shape}"
+            )
+        out_dtype = mx.bfloat16
+    elif "scales" in info:
+        s_kind, s_shape = info["scales"]
+        spec = _quant_spec(
+            config,
+            _source_module(w_orig),
+            SimpleNamespace(shape=w_shape),
+            SimpleNamespace(shape=s_shape),
+            int(expected_hidden),
+        )
+        if spec["mode"] == "affine" and "biases" not in info:
+            raise ValueError(f"Missing affine biases for {_source_module(w_orig)}")
+        out_dtype = _ST_FLOAT_MX_DTYPES.get(s_kind, mx.bfloat16)
+    else:
+        if w_shape[1] != int(expected_hidden):
+            raise ValueError(
+                f"lm_head.weight expected width {expected_hidden}, got {w_shape}"
+            )
+        out_dtype = _ST_FLOAT_MX_DTYPES.get(w_kind, mx.bfloat16)
+    return spec, block, out_dtype, full_vocab
+
+
 def _validate_bitwoven_head_options(
     *,
     cold_head: bool,
@@ -1060,6 +1209,7 @@ def _validate_bitwoven_head_options(
     lo4_path,
     hi4_resident,
     tied_embeddings: bool | None = None,
+    allow_deferred_paths: bool = False,
 ) -> None:
     if (hi4_path is None) != (lo4_path is None):
         raise ValueError(
@@ -1070,7 +1220,7 @@ def _validate_bitwoven_head_options(
             f"cold_head_hi4_resident must be bool or None, got {type(hi4_resident).__name__}"
         )
     if hi4_path is None:
-        if hi4_resident is not None:
+        if hi4_resident is not None and not allow_deferred_paths:
             raise ValueError(
                 "cold_head_hi4_resident requires cold_head_hi4_path and cold_head_lo4_path"
             )
@@ -1128,26 +1278,25 @@ def _finish_head(
     _materialize(model.lm_head)
     if cold_head:
         if cold_head_hi4_path is not None:
-            from fast_shared.cold_head import BitWovenQ8ColdLMHead
-
-            eff_hi4_res = (
-                (not tied) if cold_head_hi4_resident is None else cold_head_hi4_resident
-            )
-            bw_head = BitWovenQ8ColdLMHead(
-                cold_head_hi4_path,
-                cold_head_lo4_path,
-                model.active_vocab_size,
-                hi4_resident=eff_hi4_res,
-                lo4_resident=False,
-                tied_embeddings=tied,
-            )
-            if bw_head.hidden_size != int(c.hidden_size):
-                got_h = bw_head.hidden_size
-                bw_head.close()
-                raise ValueError(
-                    f"Bit-woven cold head hidden_size={got_h} != model hidden_size={c.hidden_size}"
+            if model.sample_indices is None:
+                warnings.warn(
+                    "Ignoring cold_head_hi4_path/cold_head_lo4_path because lm_head is resident "
+                    "and sample_indices is None (pass resident_lm_head=False to serve the "
+                    "bit-woven cold head directly).",
+                    UserWarning,
+                    stacklevel=2,
                 )
-            model._cold_lm_head = bw_head
+                model._cold_lm_head = None
+            else:
+                model._cold_lm_head = _open_bitwoven_head(
+                    cold_head_hi4_path,
+                    cold_head_lo4_path,
+                    model.active_vocab_size,
+                    expected_vocab=int(weight.shape[0]),
+                    hidden_size=int(c.hidden_size),
+                    hi4_resident=cold_head_hi4_resident,
+                    tied=tied,
+                )
         else:
             model._cold_lm_head = ColdLMHead(
                 {field: (files[key], key) for field, key in names.items()},
@@ -1183,12 +1332,34 @@ def load_qwen4_model(
     l5_dir=None,
     l5_backend="auto",
     l5_fused_swiglu_min_rows=128,
+    resident_lm_head: bool | None = None,
+    mmap_embeddings: bool | None = None,
+    mmap_embeddings_cache_bytes: int = 8 * 1024 * 1024,
+    mmap_embeddings_nocache: bool = True,
 ):
+    if resident_lm_head is not None and not isinstance(resident_lm_head, bool):
+        raise ValueError(
+            f"resident_lm_head must be bool or None, got {type(resident_lm_head).__name__}"
+        )
+    if mmap_embeddings is not None and not isinstance(mmap_embeddings, bool):
+        raise ValueError(
+            f"mmap_embeddings must be bool or None, got {type(mmap_embeddings).__name__}"
+        )
+    if not isinstance(mmap_embeddings_nocache, bool):
+        raise ValueError(
+            f"mmap_embeddings_nocache must be bool, got {type(mmap_embeddings_nocache).__name__}"
+        )
+    if isinstance(mmap_embeddings_cache_bytes, bool) or int(mmap_embeddings_cache_bytes) < 0:
+        raise ValueError(
+            f"mmap_embeddings_cache_bytes must be a non-negative int, got {mmap_embeddings_cache_bytes!r}"
+        )
+    directory = Path(model_dir)
     _validate_bitwoven_head_options(
         cold_head=bool(cold_head),
         hi4_path=cold_head_hi4_path,
         lo4_path=cold_head_lo4_path,
         hi4_resident=cold_head_hi4_resident,
+        allow_deferred_paths=(directory / "config.json").is_file(),
     )
     if e8_backend not in ("auto", "nax", "simdgroup"):
         raise ValueError(
@@ -1206,8 +1377,43 @@ def load_qwen4_model(
         raise ValueError(
             f"l5_fused_swiglu_min_rows must be >= 0, got {l5_fused_swiglu_min_rows}"
         )
-    directory = Path(model_dir)
     config = Qwen4Config.from_model_dir(directory)
+    has_cfg_bitwoven = bool(config.bitwoven_lm_head)
+    if (
+        has_cfg_bitwoven
+        and bool(cold_head)
+        and cold_head_hi4_path is None
+        and cold_head_lo4_path is None
+    ):
+        bw_cfg = config.bitwoven_lm_head
+        cold_head_hi4_path = _resolve_safe_rel_safetensors(
+            directory, bw_cfg.get("hi4_file"), label="bitwoven_lm_head.hi4_file"
+        )
+        cold_head_lo4_path = _resolve_safe_rel_safetensors(
+            directory, bw_cfg.get("lo4_file"), label="bitwoven_lm_head.lo4_file"
+        )
+        if cold_head_hi4_resident is None and "hi4_resident" in bw_cfg:
+            cfg_hi4_res = bw_cfg["hi4_resident"]
+            if not isinstance(cfg_hi4_res, bool):
+                raise ValueError(
+                    f"bitwoven_lm_head.hi4_resident must be bool, got {type(cfg_hi4_res).__name__}"
+                )
+            cold_head_hi4_resident = cfg_hi4_res
+    if resident_lm_head is not None:
+        eff_resident_lm_head = bool(resident_lm_head)
+    elif config.cold_head_resident is not None:
+        eff_resident_lm_head = bool(config.cold_head_resident)
+    elif has_cfg_bitwoven:
+        eff_resident_lm_head = False
+    else:
+        eff_resident_lm_head = True
+    if not eff_resident_lm_head and not cold_head:
+        raise ValueError("resident_lm_head=False requires cold_head=True")
+    eff_mmap_embeddings = (
+        bool(mmap_embeddings)
+        if mmap_embeddings is not None
+        else bool(config.mmap_embeddings)
+    )
     _validate_bitwoven_head_options(
         cold_head=bool(cold_head),
         hi4_path=cold_head_hi4_path,
@@ -1348,7 +1554,24 @@ def load_qwen4_model(
             "pass cold_expert_offload_ratio=0.0."
         )
     eff_fp32_router = bool(fp32_router)
+    rec_rt = (
+        config.omx_xort.get("recommended_runtime")
+        if isinstance(config.omx_xort, dict)
+        else None
+    )
+    if not eff_fp32_router and (
+        has_cfg_bitwoven
+        or (isinstance(rec_rt, dict) and rec_rt.get("fp32_router") is True)
+    ):
+        warnings.warn(
+            "Loading 16 GB residency Qwen4 checkpoint with fp32_router=False; "
+            "pass fp32_router=True for qualified routing accuracy.",
+            UserWarning,
+            stacklevel=2,
+        )
     model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=eff_fp32_router)
+    if not eff_resident_lm_head:
+        model.lm_head = None
     model._model_dir = directory
     model._fp32_router = eff_fp32_router
     model._cold_expert_offload_ratio = (
@@ -1428,6 +1651,8 @@ def load_qwen4_model(
         names = defaultdict(dict)
         pending = defaultdict(dict)
         all_base_shards: set[Path] = set()
+        embed_sources: dict[str, tuple[Path, str]] = {}
+        lm_head_sources: dict[str, tuple[Path, str]] = {}
         skipped_e8_moe_keys = 0
         skipped_l5_moe_keys = 0
         for original, path in index.items():
@@ -1478,6 +1703,16 @@ def load_qwen4_model(
                         raise ValueError(f"Duplicate checkpoint tensor {key}")
                     offload_layer_sources[layer_idx][field] = (path, original)
                     continue
+            if component == "embed_tokens" and eff_mmap_embeddings:
+                if field in embed_sources:
+                    raise ValueError(f"Duplicate checkpoint tensor {key}")
+                embed_sources[field] = (path, original)
+                continue
+            if component == "lm_head" and not eff_resident_lm_head:
+                if field in lm_head_sources:
+                    raise ValueError(f"Duplicate checkpoint tensor {key}")
+                lm_head_sources[field] = (path, original)
+                continue
             if field in names[component]:
                 raise ValueError(f"Duplicate checkpoint tensor {key}")
             by_shard[path].append((component, field, original))
@@ -1493,6 +1728,146 @@ def load_qwen4_model(
             required.add("lm_head")
         if load_mtp:
             required |= _REQUIRED_MTP_COMPONENTS
+
+        if eff_mmap_embeddings:
+            if "weight" not in embed_sources:
+                raise ValueError("Missing Qwen4 checkpoint components: ['embed_tokens']")
+            if "weight_scale_inv" in embed_sources:
+                raise ValueError(
+                    "FP8 embed_tokens is not supported with mmap_embeddings=True"
+                )
+            extra_emb = set(embed_sources) - {"weight", "scales", "biases"}
+            if extra_emb:
+                raise ValueError(
+                    f"Unexpected embed_tokens checkpoint fields: {sorted(extra_emb)}"
+                )
+            emb_info = _read_st_tensor_info(embed_sources)
+            if "scales" in emb_info:
+                _quant_spec(
+                    config,
+                    _source_module(embed_sources["weight"][1]),
+                    SimpleNamespace(shape=emb_info["weight"][1]),
+                    SimpleNamespace(shape=emb_info["scales"][1]),
+                    int(config.hidden_size),
+                )
+                emb_out_dtype = _ST_FLOAT_MX_DTYPES.get(
+                    emb_info["scales"][0], mx.bfloat16
+                )
+            else:
+                emb_out_dtype = _ST_FLOAT_MX_DTYPES.get(
+                    emb_info["weight"][0], mx.bfloat16
+                )
+            from fast_shared.cold_head import MMapEmbeddingTable
+
+            w_path, w_orig = embed_sources["weight"]
+            s_path, s_orig = embed_sources.get("scales", (None, None))
+            b_path, b_orig = embed_sources.get("biases", (None, None))
+            mmap_emb = MMapEmbeddingTable(
+                w_path,
+                weight_key=w_orig,
+                scales_key=s_orig,
+                biases_key=b_orig,
+                scales_path=s_path,
+                biases_path=b_path,
+                hidden_size=int(config.hidden_size),
+                nocache=bool(mmap_embeddings_nocache),
+                cache_max_bytes=int(mmap_embeddings_cache_bytes),
+                out_dtype=emb_out_dtype,
+            )
+            if mmap_emb.vocab_size != int(config.vocab_size) or mmap_emb.hidden_size != int(
+                config.hidden_size
+            ):
+                got_shape = (mmap_emb.vocab_size, mmap_emb.hidden_size)
+                mmap_emb.close()
+                raise ValueError(
+                    f"embed_tokens.weight expected {(config.vocab_size, config.hidden_size)}, got {got_shape}"
+                )
+            model.embed_tokens = mmap_emb
+            required.discard("embed_tokens")
+
+        if not eff_resident_lm_head:
+            if cold_head_hi4_path is not None:
+                if "weight" in lm_head_sources:
+                    lm_info = _read_st_tensor_info({"weight": lm_head_sources["weight"]})
+                    lm_shape = lm_info["weight"][1]
+                    if len(lm_shape) != 2:
+                        raise ValueError(
+                            f"lm_head.weight must be 2D, got shape {lm_shape}"
+                        )
+                    expected_vocab = int(lm_shape[0])
+                else:
+                    expected_vocab = int(config.vocab_size)
+                bw_head = _open_bitwoven_head(
+                    cold_head_hi4_path,
+                    cold_head_lo4_path,
+                    model.active_vocab_size,
+                    expected_vocab=expected_vocab,
+                    hidden_size=int(config.hidden_size),
+                    hi4_resident=cold_head_hi4_resident,
+                    tied=bool(config.tie_word_embeddings),
+                )
+                model._cold_lm_head = bw_head
+                model.lm_head = ColdLMHeadWrapper(
+                    bw_head, sample_indices=model.sample_indices
+                )
+                required.discard("lm_head")
+            else:
+                if lm_head_sources:
+                    head_sources = lm_head_sources
+                elif config.tie_word_embeddings:
+                    head_sources = (
+                        embed_sources
+                        if eff_mmap_embeddings
+                        else {
+                            fld: (index[orig], orig)
+                            for fld, orig in names.get("embed_tokens", {}).items()
+                        }
+                    )
+                else:
+                    head_sources = {}
+                if "weight" not in head_sources:
+                    raise ValueError("Missing Qwen4 checkpoint components: ['lm_head']")
+                h_spec, h_block, h_out_dtype, h_vocab = _infer_cold_head_spec_and_dtype(
+                    config, head_sources, expected_hidden=int(config.hidden_size)
+                )
+                if h_vocab < model.active_vocab_size:
+                    raise ValueError(
+                        "Checkpoint output head is smaller than the active vocabulary"
+                    )
+                cold = ColdLMHead(
+                    head_sources,
+                    model.active_vocab_size,
+                    spec=h_spec,
+                    fp8_block_size=h_block,
+                )
+                model._cold_lm_head = cold
+                model.lm_head = ColdLMHeadWrapper(
+                    cold,
+                    sample_indices=model.sample_indices,
+                    out_dtype=h_out_dtype,
+                )
+                required.discard("lm_head")
+        elif (
+            eff_mmap_embeddings
+            and config.tie_word_embeddings
+            and "lm_head" not in names
+        ):
+            # Tied checkpoint with mmap embeddings + resident head: load head rows via SafeTensorMMap
+            # so `embed_tokens` stays out of `mx.load` (Qwen4-35B is untied).
+            tied_vals = _read_raw_sources_to_mx(embed_sources)
+            tied_names = {fld: orig for fld, (_, orig) in embed_sources.items()}
+            _finish_head(
+                model,
+                tied_vals,
+                tied_names,
+                index,
+                cold_head=cold_head,
+                cold_head_hi4_path=cold_head_hi4_path,
+                cold_head_lo4_path=cold_head_lo4_path,
+                cold_head_hi4_resident=cold_head_hi4_resident,
+            )
+            del tied_vals
+
         if missing := required - remaining.keys():
             raise ValueError(f"Missing Qwen4 checkpoint components: {sorted(missing)}")
 
@@ -1523,7 +1898,12 @@ def load_qwen4_model(
                         cold_head_hi4_resident=cold_head_hi4_resident,
                     )
                 elif component in required:
-                    if component == "embed_tokens" and "lm_head" not in names:
+                    if (
+                        component == "embed_tokens"
+                        and eff_resident_lm_head
+                        and "lm_head" not in names
+                        and not lm_head_sources
+                    ):
                         _finish_head(
                             model,
                             values,
