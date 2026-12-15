@@ -141,20 +141,33 @@ def test_qwen4_pipeline_default_skips_telemetry_and_preserves_extractconf_parity
     )
     assert expected_with_tel != pytest.approx(expected_structural)
 
-    # 1. Default emit_extractconf=True with no calibrator -> collect_telemetry=False (structural risk emitted).
-    spy_pq = _TelemetrySpyEngine()
+    # 1. Default emit_extractconf=True with no calibrator on opt-out engine -> collect_telemetry=False.
+    spy_pq = _TelemetrySpyEngine(auto_collect=False)
     out_pq = tmp_path / "out_default.parquet"
     extract_parquet(spy_pq, in_pq, out_pq, system_prompt="sys", json_schema=SCHEMA_X, max_tokens=32, mlx_cache_limit_mb=None)
     assert spy_pq.seen_flags == [False]
     row_pq = pq.read_table(out_pq).to_pylist()[0]
     assert row_pq["extractconf_risk"] == pytest.approx(expected_structural, abs=1e-6)
 
-    spy_jl = _TelemetrySpyEngine()
+    spy_jl = _TelemetrySpyEngine(auto_collect=False)
     out_jl = tmp_path / "out_default.jsonl"
     extract_jsonl(spy_jl, in_jl, out_jl, system_prompt="sys", json_schema=SCHEMA_X, max_tokens=32, mlx_cache_limit_mb=None)
     assert spy_jl.seen_flags == [False]
     row_jl = json.loads(out_jl.read_text(encoding="utf-8").strip())
     assert row_jl["extractconf_risk"] == pytest.approx(round(expected_structural, 6), abs=1e-6)
+
+    # Engine opting into auto telemetry (default True) matches pipeline_llm.py and gets collect_telemetry=True.
+    spy_optin = _TelemetrySpyEngine()
+    extract_parquet(
+        spy_optin,
+        in_pq,
+        tmp_path / "out_optin.parquet",
+        system_prompt="sys",
+        json_schema=SCHEMA_X,
+        max_tokens=32,
+        mlx_cache_limit_mb=None,
+    )
+    assert spy_optin.seen_flags == [True]
 
     # 2. Explicit collect_telemetry=True -> full telemetry collected, exact ExtractConf parity.
     spy_tel_pq = _TelemetrySpyEngine()
@@ -189,7 +202,7 @@ def test_qwen4_pipeline_default_skips_telemetry_and_preserves_extractconf_parity
         telemetry=SAMPLE_TELEMETRY,
         calibrator=cal,
     )
-    spy_cal = _TelemetrySpyEngine()
+    spy_cal = _TelemetrySpyEngine(auto_collect=False)
     out_cal = tmp_path / "out_cal.jsonl"
     extract_jsonl(
         spy_cal,
@@ -207,7 +220,7 @@ def test_qwen4_pipeline_default_skips_telemetry_and_preserves_extractconf_parity
     )
 
     # 4. Explicit collect_telemetry=False overrides calibrator auto-enable; emit_extractconf=False disables it.
-    spy_override = _TelemetrySpyEngine()
+    spy_override = _TelemetrySpyEngine(auto_collect=False)
     extract_parquet(
         spy_override,
         in_pq,
@@ -221,7 +234,7 @@ def test_qwen4_pipeline_default_skips_telemetry_and_preserves_extractconf_parity
     )
     assert spy_override.seen_flags == [False]
 
-    spy_off = _TelemetrySpyEngine()
+    spy_off = _TelemetrySpyEngine(auto_collect=False)
     extract_parquet(
         spy_off,
         in_pq,

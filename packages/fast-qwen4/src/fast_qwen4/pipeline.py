@@ -31,10 +31,14 @@ def _apply_default_collect_telemetry(
     if extra_gen_kwargs.get("collect_telemetry") is not None:
         return
     extra_gen_kwargs.pop("collect_telemetry", None)
-    if not _engine_accepts_explicit_kwarg(engine, "collect_telemetry"):
+    if (
+        not emit_extractconf
+        or not _engine_accepts_explicit_kwarg(engine, "collect_telemetry")
+        or getattr(engine, "auto_collect_extractconf_telemetry", True)
+    ):
         return
-    extra_gen_kwargs["collect_telemetry"] = bool(
-        emit_extractconf and extra_gen_kwargs.get("extractconf_calibrator") is not None
+    extra_gen_kwargs["collect_telemetry"] = (
+        extra_gen_kwargs.get("extractconf_calibrator") is not None
     )
 
 
