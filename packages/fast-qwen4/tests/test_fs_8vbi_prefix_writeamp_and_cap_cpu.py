@@ -1117,3 +1117,352 @@ def test_shared_qsa_snaps_eligible_past_32k_with_disk_budget_cpu(
             stats=_fresh_stats(),
         )
     assert probed_limits == [shared_len], f"Expected shared_qsa probe at 524288, got {probed_limits}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Blind-review regression tests (Findings 1-5 & Lane W 2D positions)
+# ---------------------------------------------------------------------------
+
+
+def test_ssd_only_shared_qsa_promotes_deeper_ram_suffix_without_livelock_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, toy_dir: Path  # noqa: F811
+) -> None:
+    """Finding 1: empty RAM + warm SSD `shared_qsa_snaps` hit must NOT wipe `_seen_chunk_chains` mid-window."""
+    monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda: 48.0)
+
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _build_toy_model(
+        tmp_path,
+        tok,
+        layer_types=["linear_attention", "full_attention"],
+        seed=107,
+        with_ple=True,
+    )
+    shared_1024 = _make_seq(tok.mapped_vocab_size, 1024, mult=5, offset=7)
+    ext_512 = _make_seq(tok.mapped_vocab_size, 512, mult=11, offset=13)
+    shared_1536 = shared_1024 + ext_512
+
+    attached_lens: list[int] = []
+    orig_attach = BatchQSAKVCache.attach_shared_prefix
+
+    def _spy_attach(self, snapshot):
+        n = orig_attach(self, snapshot)
+        attached_lens.append(int(n))
+        return n
+
+    monkeypatch.setattr(BatchQSAKVCache, "attach_shared_prefix", _spy_attach)
+
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="fp32", kv_mode="bf16"
+    ) as engine:
+        ram_ref = FastQwen4RollingEngine(
+            engine, b_slots=8, gdn_state_mode="fp32", prefix_budget_bytes=16 << 20, ple_cache_bytes=0
+        )
+        ram_ref.generate_batch([shared_1024 + [3, 4], shared_1024 + [5, 6]], max_tokens=2, loop_abort=False)
+
+        disk_eng = FastQwen4RollingEngine(
+            engine,
+            b_slots=8,
+            gdn_state_mode="fp32",
+            prefix_budget_bytes=16 << 20,
+            prefix_disk_dir=tmp_path / "ssd_promote_disk",
+            prefix_disk_budget_bytes=64 << 20,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_pin_sessions=True,
+            prefix_disk_snapshot_stride=0,
+            ple_cache_bytes=0,
+        )
+        assert disk_eng.prefix_tree is not None and disk_eng.prefix_disk_store is not None
+
+        # Seed 1024 on SSD and clear RAM completely (`node_count == 0`, `seen_first_chunks == 0`, `entry_count >= 1`).
+        disk_eng.generate_batch([shared_1024 + [3, 4]], max_tokens=2, loop_abort=False)
+        assert disk_eng.prefix_tree.flush_to_disk() >= 1
+        disk_eng.prefix_tree.clear()
+        assert disk_eng.prefix_tree.node_count == 0
+        assert int(disk_eng.prefix_tree.stats()["seen_first_chunks"]) == 0
+        assert disk_eng.prefix_disk_store.entry_count >= 1
+
+        # B=8 batch: all 8 share 1024 (SSD shared_qsa_snaps), while docs 0..1 ALSO share 1536!
+        # Slot 0 records depth 5..6 at cnt=1; Slot 1 must NOT wipe `_seen_chunk_chains`, so depth 6 (1536) publishes to RAM!
+        docs_b8 = [shared_1536 + [3, 4], shared_1536 + [5, 6]] + [
+            shared_1024 + _make_seq(tok.mapped_vocab_size, 16, mult=17 + j * 2, offset=3 + j)
+            for j in range(6)
+        ]
+        attached_lens.clear()
+        r_warm = disk_eng.generate_batch(docs_b8, max_tokens=4, loop_abort=False)
+        assert attached_lens == [1024]
+        attached_lens.clear()
+        r_ref = ram_ref.generate_batch(docs_b8, max_tokens=4, loop_abort=False)
+        assert attached_lens == [1024]
+        assert r_warm.stats["prefix_hits"] == 8
+        assert r_warm.stats["prefix_reused_tokens"] == 8 * 1024
+        assert r_warm.stats["prefix_published"] == 1, "Deeper 1536 suffix must promote into RAM on 2nd slot sighting"
+        assert disk_eng.prefix_tree.snapshot_count == 1
+        k_1536 = ROOT_KEY
+        for c in range(6):
+            k_1536 = chain_key(k_1536, shared_1536[c * _PREFIX_CHUNK : (c + 1) * _PREFIX_CHUNK])
+        assert disk_eng.prefix_tree.has_snapshot(k_1536)
+        for i in range(8):
+            assert r_warm.items[i].token_ids == r_ref.items[i].token_ids
+
+
+def test_composed_jensen_32b_3d_mrope_lower_bound_and_2d_positions_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2 + Lane W 2D positions: `assume_at_target=True` stays `<= actual` when `pos_ok` flips False."""
+    monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda: 48.0)
+
+    for drop_pool in (False, True):
+        engine, cache, _ = _make_qwen4_10l_mock_engine(
+            cap=512,
+            kv_mode="q4_quarot",
+            indexer_mode="composed_jensen_32b",
+            n_qsa_layers=1,
+            n_gdn_layers=0,
+            transient_bf16_prefill=not drop_pool,
+        )
+        sched = FastQwen4RollingEngine(
+            engine, b_slots=1, prefix_budget_bytes=16 << 20, ple_cache_bytes=0  # type: ignore[arg-type]
+        )
+        qsa = cache.layers[0]
+        assert isinstance(qsa, BatchQSAKVCache)
+        if drop_pool:
+            # Simulate Metal `_drop_pooled_bf16=True` + `transient_bf16_prefill=False` (empty pooled_keys bank).
+            qsa._drop_pooled_bf16 = True
+            qsa._transient_bf16_prefill = False
+            qsa.pooled_keys = mx.zeros((1, 0, 128), dtype=mx.bfloat16)
+        ls = mx.zeros((1, 16), dtype=mx.bfloat16)
+        ds_auto = _CountingDiskStub(disk_byte_budget=8 << 30, bf16_codec="auto")
+
+        est_pre = sched._estimate_prefix_snapshot_bytes(
+            cache, 0, prefix_len=256, last_streams_row=ls, disk_store=ds_auto, assume_at_target=True
+        )
+        # Append with 3D M-RoPE `position_ids` `(3, B, T)` -> flips `_indexer_32b_slot_pos_ok[0] = False`!
+        pos_3d = mx.broadcast_to(mx.arange(256, dtype=mx.int32)[None, None, :], (3, 1, 256))
+        qsa.append(
+            mx.ones((1, 256, 2, 256), dtype=mx.bfloat16),
+            mx.ones((1, 256, 2, 256), dtype=mx.bfloat16),
+            mx.ones((1, 256, 128), dtype=mx.bfloat16),
+            position_ids=pos_3d,
+            slot_ids=(0,),
+        )
+        assert qsa._indexer_32b_slot_pos_ok[0] is False
+        est_cap = sched._estimate_prefix_snapshot_bytes(
+            cache, 0, prefix_len=256, last_streams_row=ls, disk_store=ds_auto, assume_at_target=False
+        )
+        qsa_snaps, _ = sched._capture_prefix_snapshot(cache, 0, ls, prefix_len=256)
+        assert qsa_snaps[0].indexer_32b is None
+        actual_qsa = payload_nbytes(qsa_snaps)
+        assert est_pre[0] <= est_cap[0] <= actual_qsa, (
+            f"Lower-bound violated (drop_pool={drop_pool}): pre={est_pre[0]}, cap={est_cap[0]}, actual={actual_qsa}"
+        )
+        assert est_cap[0] == actual_qsa
+
+    # Lane W 2D `(b_slots, cap)` `_positions` check: 4 B/tok vs 12 B/tok for 3D `(b_slots, cap, 3)`.
+    eng_2d, cache_2d, _ = _make_qwen4_10l_mock_engine(
+        cap=512, kv_mode="q4_quarot", indexer_mode="bf16", n_qsa_layers=1
+    )
+    sched_2d = FastQwen4RollingEngine(
+        eng_2d, b_slots=1, prefix_budget_bytes=16 << 20, ple_cache_bytes=0  # type: ignore[arg-type]
+    )
+    qsa_2d = cache_2d.layers[0]
+    assert isinstance(qsa_2d, BatchQSAKVCache)
+    est_3d = sched_2d._estimate_prefix_snapshot_bytes(cache_2d, 0, prefix_len=256, assume_at_target=True)
+    qsa_2d._positions = mx.zeros((1, 512), dtype=mx.int32)
+    est_2d = sched_2d._estimate_prefix_snapshot_bytes(cache_2d, 0, prefix_len=256, assume_at_target=True)
+    assert est_3d[0] - est_2d[0] == 256 * 8  # 12 B/tok -> 4 B/tok = -8 B/tok
+
+
+def test_max_ram_prefix_chunks_bf16_loomkv_disk_budget_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3: `_max_ram_prefix_chunks(include_disk=True)` accounts for LoomKV `0.5x` floor on BF16 KV."""
+    monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda: 48.0)
+    engine, _, _ = _make_qwen4_10l_mock_engine(
+        cap=1 << 20, kv_mode="bf16", indexer_mode="bf16", n_qsa_layers=10
+    )
+
+    # 8 GiB disk budget + LoomKV BF16 codec reaches >= 512K (2048 chunks); `bf16_codec="none"` stays < 2048.
+    disk_loom = _CountingDiskStub(disk_byte_budget=8 << 30, bf16_codec="loomkv")
+    disk_none = _CountingDiskStub(disk_byte_budget=8 << 30, bf16_codec="none")
+    disk_2g = _CountingDiskStub(disk_byte_budget=2 << 30, bf16_codec="loomkv")
+
+    s_loom = FastQwen4RollingEngine(
+        engine, b_slots=8, prefix_budget_bytes=512 << 20, prefix_disk_store=disk_loom, ple_cache_bytes=0  # type: ignore[arg-type]
+    )
+    s_none = FastQwen4RollingEngine(
+        engine, b_slots=8, prefix_budget_bytes=512 << 20, prefix_disk_store=disk_none, ple_cache_bytes=0  # type: ignore[arg-type]
+    )
+    s_2g = FastQwen4RollingEngine(
+        engine, b_slots=8, prefix_budget_bytes=512 << 20, prefix_disk_store=disk_2g, ple_cache_bytes=0  # type: ignore[arg-type]
+    )
+
+    assert s_loom._max_ram_prefix_chunks(kv_mode="bf16", idx_mode="bf16", include_disk=False) == 128
+    assert s_none._max_ram_prefix_chunks(kv_mode="bf16", idx_mode="bf16", include_disk=True) < 2048
+    assert s_loom._max_ram_prefix_chunks(kv_mode="bf16", idx_mode="bf16", include_disk=True) >= 2048
+    assert s_2g._max_ram_prefix_chunks(kv_mode="bf16", idx_mode="bf16", include_disk=True) >= 512
+
+
+def test_short_prompt_large_gdn_writeamp_cap_and_unaligned_stage_b_start_cpu() -> None:
+    """Finding 4: `<= 32K` downsampling counts `sp_b` in cumulative 2.75x cap and keeps `_PREFIX_CHUNK` alignment."""
+    # Large constant GDN fp32 state (60 MiB) vs modest 32K QSA (20 MiB -> full_ram = 80 MiB, 2.75x = 220 MiB).
+    gdn_bytes = 60 << 20
+
+    def _est_heavy_gdn(pos: int) -> tuple[int, int, int, int]:
+        q = pos * 640  # 20 MiB at 32K
+        return q, gdn_bytes, q, gdn_bytes
+
+    pts, skipped = _select_disk_snapshot_boundaries(
+        reused_len=0,
+        full_limit=32768,
+        snapshot_stride=2,
+        stage_b_start=256,
+        chunk_size=256,
+        min_disk_tokens=2048,
+        ram_budget=100 << 20,
+        disk_budget=8 << 30,
+        estimate_fn=_est_heavy_gdn,
+    )
+    assert skipped is False
+    assert pts[-1] == 32768
+    full_ram = 32768 * 640 + gdn_bytes
+    total_with_gdn = sum(p * 640 + gdn_bytes for p in pts)
+    assert total_with_gdn <= (full_ram * 11) // 4, (
+        f"Cumulative bytes including sp_b exceeded 2.75x: {total_with_gdn} vs {(full_ram * 11) // 4} ({pts})"
+    )
+
+    # Unaligned `stage_b_start = 300` must still emit strictly 256-aligned boundaries for both <=32K and 512K.
+    for full_lim in (32768, 524288):
+        pts_u, skip_u = _select_disk_snapshot_boundaries(
+            reused_len=0,
+            full_limit=full_lim,
+            snapshot_stride=2,
+            stage_b_start=300,
+            chunk_size=1024,
+            min_disk_tokens=2048,
+            ram_budget=128 << 20,
+            disk_budget=8 << 30,
+            estimate_fn=lambda p: (p * 6520, 36, p * 6520, 36),
+        )
+        assert skip_u is False
+        assert pts_u[-1] == full_lim
+        assert all((p % _PREFIX_CHUNK) == 0 and _PREFIX_CHUNK < p <= full_lim for p in pts_u), (
+            f"Unaligned boundary emitted for full_limit={full_lim}: {pts_u}"
+        )
+
+
+def test_shared_qsa_corrupt_pfxd_fallback_and_real_disk_lru_4_checkpoints_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, toy_dir: Path  # noqa: F811
+) -> None:
+    """Finding 5: corrupt `.pfxd` fails closed to cold prefill on `shared_qsa_snaps`, and 4 root-anchored puts LRU-evict cleanly."""
+    monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda: 48.0)
+
+    # (a) Corrupt `.pfxd` fallback during B=8 `shared_qsa_snaps` lookup.
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _build_toy_model(
+        tmp_path,
+        tok,
+        layer_types=["linear_attention", "full_attention"],
+        seed=113,
+        with_ple=True,
+    )
+    shared_1024 = _make_seq(tok.mapped_vocab_size, 1024, mult=9, offset=5)
+    docs_b8 = [
+        shared_1024 + _make_seq(tok.mapped_vocab_size, 12, mult=19 + j * 2, offset=3 + j)
+        for j in range(8)
+    ]
+    attached_lens: list[int] = []
+    orig_attach = BatchQSAKVCache.attach_shared_prefix
+
+    def _spy_attach(self, snapshot):
+        n = orig_attach(self, snapshot)
+        attached_lens.append(int(n))
+        return n
+
+    monkeypatch.setattr(BatchQSAKVCache, "attach_shared_prefix", _spy_attach)
+
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="fp32", kv_mode="bf16"
+    ) as engine:
+        cold = FastQwen4RollingEngine(
+            engine, b_slots=8, gdn_state_mode="fp32", prefix_budget_bytes=0, ple_cache_bytes=0
+        )
+        disk_dir = tmp_path / "corrupt_shared_qsa"
+        disk_eng = FastQwen4RollingEngine(
+            engine,
+            b_slots=8,
+            gdn_state_mode="fp32",
+            prefix_budget_bytes=16 << 20,
+            prefix_disk_dir=disk_dir,
+            prefix_disk_budget_bytes=64 << 20,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_pin_sessions=True,
+            prefix_disk_snapshot_stride=0,
+            ple_cache_bytes=0,
+        )
+        assert disk_eng.prefix_tree is not None and disk_eng.prefix_disk_store is not None
+        disk_eng.generate_batch([shared_1024 + [3, 4]], max_tokens=2, loop_abort=False)
+        assert disk_eng.prefix_tree.flush_to_disk() >= 1
+        disk_eng.prefix_tree.clear()
+
+        pfxd_files = list(disk_dir.glob("*.pfxd"))
+        assert len(pfxd_files) == 1
+        raw_blob = bytearray(pfxd_files[0].read_bytes())
+        # Flip bytes inside the data section past the 16 KiB header so CRC32 verification fails on load.
+        raw_blob[16384] ^= 0xFF
+        raw_blob[16385] ^= 0xAA
+        pfxd_files[0].write_bytes(bytes(raw_blob))
+
+        attached_lens.clear()
+        r_fb = disk_eng.generate_batch(docs_b8, max_tokens=4, loop_abort=False)
+        r_cold = cold.generate_batch(docs_b8, max_tokens=4, loop_abort=False)
+        assert attached_lens == [], "Corrupt `.pfxd` must fail closed without attaching shared_qsa_snaps"
+        assert disk_eng.prefix_disk_store.disk_corruptions >= 1
+        for i in range(8):
+            assert r_fb.items[i].token_ids == r_cold.items[i].token_ids
+
+    # (b) Real `PrefixDiskStore` LRU eviction across 4 root-anchored checkpoints when budget holds < 4.
+    # Each checkpoint has ~192-384 KiB payload; 640 KiB budget forces earlier intermediates to LRU-evict
+    # while keeping the deepest checkpoint intact and bit-exact on reload!
+    lru_store = PrefixDiskStore(
+        tmp_path / "lru_4ckpt",
+        disk_byte_budget=640 * 1024,
+        min_disk_tokens=1024,
+        admission_min_hits=2,
+        pin_session=True,
+        bf16_codec="none",
+    )
+    all_toks = [tuple((c * 256 + j) % 500 for j in range(256)) for c in range(16)]
+    keys: list[str] = []
+    cur_k = ROOT_KEY
+    for t in all_toks:
+        cur_k = chain_key(cur_k, t)
+        keys.append(cur_k)
+    first_k = keys[0]
+
+    depths = (4, 8, 12, 16)
+    deep_payload = mx.arange(16 * 4096, dtype=mx.uint32).reshape(1, 16 * 4096)
+    for d in depths:
+        arr = deep_payload if d == 16 else mx.full((1, d * 4096), d, dtype=mx.uint32)
+        ok = lru_store.put(
+            chain_key=keys[d - 1],
+            parent_chain_key=ROOT_KEY,
+            first_chunk_key=first_k,
+            start_depth=1,
+            end_depth=d,
+            chunk_tokens=256,
+            tokens=all_toks[:d],
+            chunks=[() for _ in range(d - 1)] + [arr],
+            snapshot={"depth": d},
+            payload_bytes=int(arr.nbytes),
+        )
+        assert ok is True
+        assert lru_store.disk_bytes_held <= lru_store.disk_byte_budget
+
+    assert lru_store.disk_evictions >= 1
+    assert not lru_store.contains(keys[3]), "Oldest intermediate checkpoint should have been LRU-evicted"
+    assert lru_store.contains(keys[15]), "Deepest checkpoint must remain resident after LRU eviction"
+    loaded = lru_store.get(keys[15], load_snapshot=True)
+    assert loaded is not None
+    assert loaded.snapshot == {"depth": 16}
+    assert np.array_equal(np.asarray(loaded.chunks[-1]), np.asarray(deep_payload))

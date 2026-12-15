@@ -568,6 +568,8 @@ def _select_disk_snapshot_boundaries(
         if pos < stage_b_start:
             return None
         aligned = stage_b_start + ((pos - stage_b_start) // align_step) * align_step
+        if (aligned % _PREFIX_CHUNK) != 0:
+            aligned = (aligned // _PREFIX_CHUNK) * _PREFIX_CHUNK
         if aligned <= min_pos or aligned >= full_limit:
             return None
         return aligned
@@ -658,7 +660,7 @@ def _select_disk_snapshot_boundaries(
         include_deepest=True,
     )
     seen_s: set[int] = set()
-    ram_inter: list[tuple[int, int]] = []
+    ram_inter: list[tuple[int, int, int]] = []
     spill_inter: list[tuple[int, int]] = []
     for p in dense:
         if p >= full_limit:
@@ -672,16 +674,16 @@ def _select_disk_snapshot_boundaries(
             if ap >= min_disk_tokens and _put_min(ap, qdp, sdp) <= disk_budget:
                 spill_inter.append((ap, qp + sp_b))
         elif _snap_min(sdp) <= disk_budget:
-            ram_inter.append((ap, qp))
+            ram_inter.append((ap, qp, qp + sp_b))
 
     # Each intermediate RAM node retains a monolithic `[0..pos)` `QSASnapshot`; when their
     # combined footprint exceeds `ram_budget`, `PrefixTree.insert()` repeatedly spills entire
     # stacked segments to SSD (`O(L^2)` even for `<= 32K`). Downsample jointly whenever the
     # cumulative RAM footprint overflows or `> 4` full-prefix spills would occur.
-    cum_ram_bytes = (0 if full_spills else full_ram) + sum(qb for _, qb in ram_inter)
+    cum_ram_bytes = (0 if full_spills else full_ram) + sum(qb for _, qb, _ in ram_inter)
     max_total_inter = _MAX_LONG_CONTEXT_DISK_CHECKPOINTS - 1
     if cum_ram_bytes > ram_budget:
-        all_map = dict(ram_inter)
+        all_map: dict[int, int] = {p: tot for p, _, tot in ram_inter}
         all_map.update(spill_inter)
         all_pos = sorted(all_map)
         picked_all = _geometric_downsample(
@@ -710,7 +712,7 @@ def _select_disk_snapshot_boundaries(
         max_spill_inter,
         base_bytes=full_ram if full_spills else 0,
     )
-    return sorted({p for p, _ in ram_inter} | set(spill_keep_s)) + [full_limit], False
+    return sorted({p for p, _, _ in ram_inter} | set(spill_keep_s)) + [full_limit], False
 
 
 def _collect_cache_arrays(cache: Qwen4Cache) -> list[mx.array]:
@@ -1135,6 +1137,7 @@ class FastQwen4RollingEngine:
         *,
         kv_mode: str | None = None,
         idx_mode: str | None = None,
+        bf16_loomkv_floor: bool = False,
     ) -> int:
         """Return a conservative lower bound on QSA snapshot bytes per `_PREFIX_CHUNK` tokens."""
         model = self.engine.model
@@ -1166,18 +1169,21 @@ class FastQwen4RollingEngine:
             idx_d = max(1, int(getattr(sa, "index_head_dim", default_id) or default_id))
             cr = max(1, int(getattr(sa, "compress_ratio", default_cr) or default_cr))
             if eff_kv == "bf16":
-                kv_bpt = 2 * n_kv * hd * 2
+                kv_bpt = (2 * n_kv * hd) if bf16_loomkv_floor else (2 * n_kv * hd * 2)
             elif eff_kv == "q8":
                 pack_b = ((hd * 8) // 32) * 4 if (hd * 8) >= 32 else hd
-                sb_b = max(1, hd // 128) * 4
+                sb_b = max(1, hd // 128) * (2 if bf16_loomkv_floor else 4)
                 kv_bpt = 2 * n_kv * (pack_b + sb_b)
             else:
                 # `q4_quarot` or `auto` (use smallest quantized footprint so `auto` never under-caps).
                 pack_b = ((hd * 4) // 32) * 4 if (hd * 4) >= 32 else max(1, hd // 2)
-                sb_b = max(1, hd // 64) * 4
+                sb_b = max(1, hd // 64) * (2 if bf16_loomkv_floor else 4)
                 kv_bpt = 2 * n_kv * (pack_b + sb_b)
-            pos_bpt = 12
-            idx_bpt = (32 // cr) if eff_idx != "bf16" else ((idx_d * 2) // cr)
+            pos_bpt = 4  # 1D int32 lower bound (covers both 2D text-only and 3D M-RoPE positions).
+            if eff_idx != "bf16":
+                idx_bpt = 32 // cr
+            else:
+                idx_bpt = (idx_d // cr) if bf16_loomkv_floor else ((idx_d * 2) // cr)
             bpt += kv_bpt + pos_bpt + idx_bpt
         return max(1, bpt * _PREFIX_CHUNK)
 
@@ -1192,15 +1198,31 @@ class FastQwen4RollingEngine:
         ptree = self.prefix_tree
         if ptree is None:
             return _MAX_RAM_PREFIX_CHUNKS
-        budget = max(0, int(ptree.byte_budget))
-        if include_disk and self.prefix_disk_store is not None:
-            budget = max(budget, max(0, int(self.prefix_disk_store.disk_byte_budget)))
-        if budget <= 0:
-            return _MAX_RAM_PREFIX_CHUNKS
-        chunk_bytes = self._estimate_min_qsa_bytes_per_chunk(
-            kv_mode=kv_mode, idx_mode=idx_mode
+        ram_budget = max(0, int(ptree.byte_budget))
+        ram_chunk_bytes = self._estimate_min_qsa_bytes_per_chunk(
+            kv_mode=kv_mode, idx_mode=idx_mode, bf16_loomkv_floor=False
         )
-        budget_chunks = budget // chunk_bytes
+        budget_chunks = (ram_budget // ram_chunk_bytes) if ram_budget > 0 else 0
+        if include_disk and self.prefix_disk_store is not None:
+            ds = self.prefix_disk_store
+            disk_budget = max(0, int(ds.disk_byte_budget))
+            if disk_budget > 0:
+                ds_bf16_codec = str(getattr(ds, "bf16_codec", "none") or "none").strip().lower()
+                bf16_can_compress = False
+                if ds_bf16_codec == "loomkv":
+                    bf16_can_compress = True
+                elif ds_bf16_codec != "none":
+                    from fast_shared.prefix_disk import _loomkv_codec_available
+
+                    bf16_can_compress = bool(_loomkv_codec_available())
+                disk_chunk_bytes = (
+                    self._estimate_min_qsa_bytes_per_chunk(
+                        kv_mode=kv_mode, idx_mode=idx_mode, bf16_loomkv_floor=True
+                    )
+                    if bf16_can_compress
+                    else ram_chunk_bytes
+                )
+                budget_chunks = max(budget_chunks, disk_budget // disk_chunk_bytes)
         return max(_MAX_RAM_PREFIX_CHUNKS, min(_HARD_MAX_RAM_PREFIX_CHUNKS, budget_chunks))
 
     def _seen_chain_window_size(self, max_ram_chunks: int) -> int:
@@ -1400,6 +1422,10 @@ class FastQwen4RollingEngine:
             qsa_ram += idx_nb
             qsa_disk += _disk_min(idx_nb, dt)
 
+            pool_materialized = int(layer_cache.pooled_keys.shape[1]) > 0 or (
+                assume_at_target
+                and bool(getattr(layer_cache, "_transient_bf16_prefill", False))
+            )
             idx32 = getattr(layer_cache, "_indexer_32b", None)
             pos_ok = bool(layer_cache._indexer_32b_slot_pos_ok[slot_id])
             mode_ok = layer_cache.indexer_mode == "rb2_112_32b" or pad == 0
@@ -1412,16 +1438,21 @@ class FastQwen4RollingEngine:
             )
             if will_idx32 and idx32 is not None:
                 if assume_at_target:
-                    if local_complete >= int(idx32.cal_blocks) or bool(
-                        idx32.slot_calibrated[slot_id]
-                    ):
-                        i32_nb = local_complete * 32
-                        qsa_ram += i32_nb
-                        qsa_disk += i32_nb
-                    else:
-                        i32_nb = local_complete * idx_d * dt_sz
-                        qsa_ram += i32_nb
-                        qsa_disk += _disk_min(i32_nb, dt)
+                    # When `pool_materialized` is True, `pool_nb` alone is guaranteed even if
+                    # `_indexer_32b_slot_pos_ok` later flips False (e.g. `composed_jensen_32b`
+                    # + 3D M-RoPE), so skip `i32_nb` to preserve a strict lower bound. When
+                    # `not pool_materialized`, `i32_nb <= pool_nb` stays a strict lower bound.
+                    if not pool_materialized:
+                        if local_complete >= int(idx32.cal_blocks) or bool(
+                            idx32.slot_calibrated[slot_id]
+                        ):
+                            i32_nb = local_complete * 32
+                            qsa_ram += i32_nb
+                            qsa_disk += i32_nb
+                        else:
+                            i32_nb = local_complete * idx_d * dt_sz
+                            qsa_ram += i32_nb
+                            qsa_disk += _disk_min(i32_nb, dt)
                 elif bool(idx32.slot_calibrated[slot_id]) and idx32._keys_u64 is not None:
                     i32_nb = (
                         local_complete
@@ -1440,10 +1471,6 @@ class FastQwen4RollingEngine:
                     qsa_ram += i32_nb
                     qsa_disk += _disk_min(i32_nb, b0.dtype)
 
-            pool_materialized = int(layer_cache.pooled_keys.shape[1]) > 0 or (
-                assume_at_target
-                and bool(getattr(layer_cache, "_transient_bf16_prefill", False))
-            )
             if has_sp and sp is not None:
                 if (l_sys % ratio) == 0 and int(sp.pooled_keys.shape[1]) == (l_sys // ratio):
                     pool_blocks = (l_sys // ratio) + local_complete
@@ -1977,6 +2004,22 @@ class FastQwen4RollingEngine:
         has_shared_qsa = shared_qsa_len > 0
         disk_on = (self.prefix_disk_store is not None) and (not has_shared_qsa)
 
+        # Clear stale 2-hit chunk sightings only when BOTH RAM and SSD caches are empty
+        # and no pass-scoped shared match is active; hoisted outside the slot loop so
+        # one slot in a window can never wipe a peer slot's sightings (`fs-8vbi`).
+        if (
+            self.prefix_tree is not None
+            and shared_prefix_match is None
+            and self.prefix_tree.node_count == 0
+            and int(self.prefix_tree.stats().get("seen_first_chunks", 0)) == 0
+            and (
+                self.prefix_disk_store is None
+                or int(getattr(self.prefix_disk_store, "entry_count", 0)) == 0
+            )
+            and self._seen_chunk_chains
+        ):
+            self._seen_chunk_chains.clear()
+
         for slot in window_slots:
             orig_ids = orig_prompts[slot.slot_id]
             prefix_elig = prefix_eligible_lens[slot.slot_id]
@@ -1986,12 +2029,6 @@ class FastQwen4RollingEngine:
             hit = False
             reused_len = 0
             if self.prefix_tree is not None and prefix_elig >= _PREFIX_CHUNK:
-                if (
-                    self.prefix_tree.node_count == 0
-                    and int(self.prefix_tree.stats().get("seen_first_chunks", 0)) == 0
-                    and self._seen_chunk_chains
-                ):
-                    self._seen_chunk_chains.clear()
                 full_limit = (prefix_elig // _PREFIX_CHUNK) * _PREFIX_CHUNK
                 match_limit = shared_qsa_len if has_shared_qsa else full_limit
                 if (
