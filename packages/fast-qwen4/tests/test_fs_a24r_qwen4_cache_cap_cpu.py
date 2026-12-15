@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,18 +23,28 @@ def _dummy_model(
     vocab: int = 32,
     cold_head: bool = False,
     hot_format: str | None = None,
+    n_hot_per_layer: list[int] | None = None,
+    num_experts: int = 256,
 ) -> Any:
+    omx_xort: dict[str, Any] = {}
+    if hot_format:
+        omx_xort = {
+            "format": "omx_xort_v1",
+            "hot_format": hot_format,
+            "n_hot_per_layer": ([32, 32] if n_hot_per_layer is None else list(n_hot_per_layer)),
+        }
     cfg = SimpleNamespace(
         hidden_size=16,
         vocab_size=vocab,
         eos_id=0,
-        omx_xort=({"format": "omx_xort_v1", "hot_format": hot_format} if hot_format else {}),
+        omx_xort=omx_xort,
         cold_head_resident=(False if cold_head else None),
         bitwoven_lm_head=({"hi4_file": "hi.safetensors"} if cold_head else None),
         num_hidden_layers=0,
         layer_types=[],
         head_dim=16,
         indexer_head_dim=8,
+        num_experts=num_experts,
     )
     lm_head = SimpleNamespace(cold_head=object()) if cold_head else SimpleNamespace()
 
@@ -275,5 +286,67 @@ def test_qwen4_engine_concurrent_shared_lifecycle_and_low_mem_defaults_cpu(
                     stats={},
                 )
             assert state_crit["cache"] == (64 << 20)
+
+        # Qwen4MemoryLimits rejects bool/negative/non-int cache_limit_bytes.
+        for bad_bytes in (True, False, -1, 1.5, "64"):
+            with pytest.raises(ValueError, match="cache_limit_bytes"):
+                engine_mod.Qwen4MemoryLimits(cache_limit_bytes=bad_bytes)  # type: ignore[arg-type]
+    finally:
+        set_active_mlx_cache_limit_mb(prev_global)
+
+
+def test_qwen4_engine_deferred_load_tightening_with_metal_active_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Deferred model=None load of modeb with _metal_active=True tightens 256 -> 64 MiB and restores original."""
+    prev_global = set_active_mlx_cache_limit_mb(None)
+    state, _ = _patch_metal_limits(monkeypatch, host_gib=48, initial_cache_bytes=4 << 30)
+    try:
+        modeb = _dummy_model(cold_head=True, hot_format="xort3_g128", n_hot_per_layer=[32, 32], num_experts=256)
+        monkeypatch.setattr(
+            engine_mod,
+            "resolve_paths",
+            lambda _home: SimpleNamespace(resolve_model_dir=lambda _d, **_kw: tmp_path, vocab_dir=tmp_path),
+        )
+        monkeypatch.setattr(engine_mod, "Qwen4Tokenizer", lambda _d: _dummy_tok())
+        monkeypatch.setattr(engine_mod, "load_qwen4_model", lambda _d, **_kw: modeb)
+        with FastQwen4Engine(model_dir=tmp_path, prefix_cache_mb=0) as eng:
+            assert state["cache"] == (64 << 20)
+            assert eng._mlx_cache_limit_mb == 64
+            assert eng._memory_lifecycle is engine_mod._SHARED_LIFECYCLE
+            assert eng._memory_lifecycle is not None
+            assert eng._memory_lifecycle.prev_cache_limit_bytes == (4 << 30)
+            assert eng._memory_governor is not None
+            assert eng._memory_governor._cache_ceiling_mb == 64
+        assert state["cache"] == (4 << 30)
+
+        # When enter() preserved 32 MiB, deferred modeb tighten (64 MiB) keeps 32 MiB.
+        state32, _ = _patch_metal_limits(monkeypatch, host_gib=48, initial_cache_bytes=32 << 20)
+        with FastQwen4Engine(model_dir=tmp_path, prefix_cache_mb=0) as eng32:
+            assert state32["cache"] == (32 << 20)
+            assert eng32._mlx_cache_limit_mb == 32
+        assert state32["cache"] == (32 << 20)
+
+        # Qwen4MemoryLimits.__enter__ closes partial lifecycle if enter() raises.
+        closed_called = [0]
+        real_lc = engine_mod.EngineMemoryLifecycle
+
+        class _BoomLifecycle(real_lc):
+            def enter(self):
+                self.prev_cache_limit_bytes = 4 << 30
+                raise RuntimeError("enter boom")
+
+            def close(self, *, clear_cache: bool = False) -> None:
+                closed_called[0] += 1
+                super().close(clear_cache=clear_cache)
+
+        monkeypatch.setattr(engine_mod, "EngineMemoryLifecycle", _BoomLifecycle)
+        with pytest.raises(RuntimeError, match="enter boom"):
+            with engine_mod.Qwen4MemoryLimits(cache_limit_bytes=64 << 20):
+                pass
+        assert closed_called[0] == 1
+        assert engine_mod._SHARED_LIFECYCLE is None
+        assert engine_mod._LIMIT_USERS == 0
     finally:
         set_active_mlx_cache_limit_mb(prev_global)

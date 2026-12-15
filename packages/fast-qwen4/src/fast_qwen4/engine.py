@@ -79,13 +79,20 @@ _WIRED_LIMIT: int | None = None
 _SHARED_LIFECYCLE: EngineMemoryLifecycle | None = None
 
 
-def _has_non_resident_cold_head(model: Any) -> bool:
+def _has_non_resident_cold_head(
+    model: Any,
+    *,
+    resident_lm_head: bool | None = None,
+) -> bool:
     """Return True when `model` serves `lm_head` through a non-resident cold-head wrapper."""
-    if model is None:
+    if resident_lm_head is True or model is None:
         return False
     lm_head = getattr(model, "lm_head", None)
+    if isinstance(lm_head, HeadRows):
+        return False
     if lm_head is not None and (
-        hasattr(lm_head, "cold_head") or getattr(lm_head, "_cold", None) is not None
+        getattr(lm_head, "cold_head", None) is not None
+        or getattr(lm_head, "_cold", None) is not None
     ):
         return True
     cfg = getattr(model, "config", None)
@@ -101,12 +108,42 @@ def _has_non_resident_cold_head(model: Any) -> bool:
 
 
 def _is_modeb_omx_xort(model: Any) -> bool:
-    """Return True for `modeb` `omx_xort` checkpoints (`hot_format == 'xort3_g128'`)."""
+    """Return True for `modeb` mixed `omx_xort` checkpoints (`xort3_g128` hot with cold experts)."""
     cfg = getattr(model, "config", None) if model is not None else None
     omx = getattr(cfg, "omx_xort", None) if cfg is not None else None
     if not isinstance(omx, Mapping):
         return False
-    return str(omx.get("hot_format", "")).strip().lower() == "xort3_g128"
+    raw_hot = omx.get("hot_format")
+    if raw_hot is None:
+        return False
+    try:
+        from fast_shared.moe_xort_mixed_metal import normalize_hot_format
+
+        norm_hot = normalize_hot_format(str(raw_hot))
+    except (ImportError, ValueError):
+        return False
+    if norm_hot != "xort3_g128":
+        return False
+    n_hot = omx.get("n_hot_per_layer")
+    raw_num_experts = getattr(cfg, "num_experts", 0) or 0
+    num_experts = (
+        int(raw_num_experts)
+        if isinstance(raw_num_experts, (int, np.integer))
+        and not isinstance(raw_num_experts, (bool, np.bool_))
+        else 0
+    )
+    if (
+        isinstance(n_hot, Sequence)
+        and not isinstance(n_hot, (str, bytes, bytearray))
+        and len(n_hot) > 0
+        and num_experts > 0
+    ):
+        try:
+            if not any(int(v) < num_experts for v in n_hot):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def _is_low_mem_qwen4_profile(
@@ -120,7 +157,9 @@ def _is_low_mem_qwen4_profile(
         return True
     if resident_lm_head is False:
         return True
-    return _has_non_resident_cold_head(model) or _is_modeb_omx_xort(model)
+    return _has_non_resident_cold_head(
+        model, resident_lm_head=resident_lm_head
+    ) or _is_modeb_omx_xort(model)
 
 
 def _normalize_prefill_chunk_policy(prefill_chunk_size: int | str) -> int | None:
@@ -193,11 +232,19 @@ class Qwen4MemoryLimits:
 
     def __init__(self, *, cache_limit_bytes: int | None = _CACHE_LIMIT):
         self._active = False
-        self._cache_limit_bytes: int | None = (
-            None
-            if cache_limit_bytes is None
-            else max(0, int(cache_limit_bytes))
-        )
+        if cache_limit_bytes is None:
+            self._cache_limit_bytes: int | None = None
+        elif (
+            isinstance(cache_limit_bytes, (bool, np.bool_))
+            or not isinstance(cache_limit_bytes, (int, np.integer))
+            or int(cache_limit_bytes) < 0
+        ):
+            raise ValueError(
+                "cache_limit_bytes must be None or a non-negative integer; "
+                f"got {cache_limit_bytes!r}"
+            )
+        else:
+            self._cache_limit_bytes = int(cache_limit_bytes)
         self.lifecycle: EngineMemoryLifecycle | None = None
 
     def __enter__(self):
@@ -240,7 +287,11 @@ class Qwen4MemoryLimits:
                     host_memory_bytes_fn=host_phys_memory_bytes,
                     mx_mod=mx,
                 )
-                lifecycle.enter()
+                try:
+                    lifecycle.enter()
+                except BaseException:
+                    lifecycle.close()
+                    raise
                 _SHARED_LIFECYCLE = lifecycle
                 _WIRED_LIMIT = lifecycle.effective_wired_limit_bytes
             elif _SHARED_LIFECYCLE is not None and self._cache_limit_bytes is not None:

@@ -250,3 +250,211 @@ def test_standalone_governor_and_pipeline_enter_mlx_limits_preserve_tighter_cap_
         assert state["cache"] == (64 << 20)
     finally:
         set_active_mlx_cache_limit_mb(prev_global)
+
+
+def test_relaxing_cache_does_not_raise_past_tighter_nested_cap_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review P1 #1: relaxing governor checks `min_existing_bytes` and restores tighter active external cap."""
+    import numpy as np
+
+    prev_global = set_active_mlx_cache_limit_mb(None)
+    state, _, _ = _install_fake_mlx(monkeypatch, initial_cache_bytes=1 << 30)
+    monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda _mb=0: None)
+    try:
+        for bad in (-1, True, 1.5, "64"):
+            with pytest.raises(ValueError, match="min_existing_bytes"):
+                set_mlx_cache_limit(256, min_existing_bytes=bad)  # type: ignore[arg-type]
+
+        gov = LiveMemoryGovernor(poll_interval_sec=0.0, clean_polls_to_relax=1)
+        healthy = _snap(uma_frac=0.25, pressure="normal")
+        crit = _snap(uma_frac=0.92, avail_gib=0.4, healthy_gib=0.3, pressure="critical")
+
+        gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert state["cache"] == (256 << 20)
+        gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=crit)
+        assert state["cache"] == (64 << 20)
+
+        # Nested/external caller lowers MLX cache to 16 MiB while governor is throttled at 64 MiB.
+        state["cache"] = 16 << 20
+        ad_rel = gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert ad_rel.cache_limit_mb == 16
+        assert state["cache"] == (16 << 20)
+
+        # Lowering when old is already between target and min_existing_bytes does not raise back up.
+        state["cache"] = 96 << 20
+        assert set_mlx_cache_limit(64, min_existing_bytes=np.int64(128 << 20)) == (64 << 20)
+        assert state["cache"] == (64 << 20)
+    finally:
+        set_active_mlx_cache_limit_mb(prev_global)
+
+
+def test_tighten_cache_limit_no_throttle_latch_noop_and_validation_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review P1 #2: tighten_cache_limit skips re-probe on >= cap, avoids latching temp throttle, validates types."""
+    prev_global = set_active_mlx_cache_limit_mb(None)
+    state, calls, fake_core = _install_fake_mlx(monkeypatch, initial_cache_bytes=1 << 30)
+    monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda _mb=0: None)
+    try:
+        lc = EngineMemoryLifecycle(
+            cache_limit_bytes=256 << 20,
+            apply_wired_limit=False,
+            never_raise_existing=True,
+            poll_interval_sec=0.0,
+            mx_mod=fake_core,
+        ).enter()
+        lc.governor.clean_polls_to_relax = 1
+
+        for bad in (None, True, 1.5, "64", -1):
+            with pytest.raises(ValueError, match="limit_bytes"):
+                lc.tighten_cache_limit(bad)  # type: ignore[arg-type]
+
+        # Trigger temporary critical throttle 256 -> 64 MiB.
+        healthy = _snap(uma_frac=0.25, pressure="normal")
+        crit = _snap(uma_frac=0.92, avail_gib=0.4, healthy_gib=0.3, pressure="critical")
+        lc.governor.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=crit)
+        assert state["cache"] == (64 << 20)
+
+        # Looser/equal tighten while throttled returns effective immediately without re-probing MLX.
+        calls.clear()
+        assert lc.tighten_cache_limit(256 << 20) == (256 << 20)
+        assert lc.tighten_cache_limit(512 << 20) == (256 << 20)
+        assert calls == []
+        assert lc.governor._cache_ceiling_mb == 256
+
+        # Strict tighten 256 -> 128 MiB while temporarily throttled at 64 MiB clamps ceiling to 128 (not 64!).
+        assert lc.tighten_cache_limit(128 << 20) == (128 << 20)
+        assert lc.effective_cache_limit_bytes == (128 << 20)
+        assert lc.governor._cache_ceiling_mb == 128
+        assert lc.governor._last_applied_cache_mb == 64
+        assert state["cache"] == (64 << 20)
+
+        # Relaxing recovers to 128 MiB (the tightened ceiling), not stuck at 64 MiB and not 256 MiB.
+        ad_rel = lc.governor.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert ad_rel.cache_limit_mb == 128
+        assert state["cache"] == (128 << 20)
+
+        lc.close()
+        assert state["cache"] == (1 << 30)
+        assert lc.governor._cache_ceiling_mb is None
+        assert lc.governor._last_applied_cache_mb is None
+    finally:
+        set_active_mlx_cache_limit_mb(prev_global)
+
+
+def test_close_restores_preserved_cap_after_throttle_and_rollback_failure_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review P2 #5: close() restores preserved cap dropped by governor and rollback failure keeps limit_val."""
+    prev_global = set_active_mlx_cache_limit_mb(None)
+    state, _, fake_core = _install_fake_mlx(monkeypatch, initial_cache_bytes=128 << 20)
+    monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda _mb=0: None)
+    try:
+        lc = EngineMemoryLifecycle(
+            cache_limit_bytes=256 << 20,
+            apply_wired_limit=False,
+            never_raise_existing=True,
+            poll_interval_sec=0.0,
+            mx_mod=fake_core,
+        ).enter()
+        assert lc.prev_cache_limit_bytes is None
+        assert state["cache"] == (128 << 20)
+
+        crit = _snap(uma_frac=0.92, avail_gib=0.4, healthy_gib=0.3, pressure="critical")
+        lc.governor.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=crit)
+        assert state["cache"] == (64 << 20)
+
+        # Closing while still throttled restores the preserved 128 MiB cap.
+        lc.close()
+        assert state["cache"] == (128 << 20)
+        assert lc.governor._cache_ceiling_mb is None
+        assert lc.governor._last_applied_cache_mb is None
+
+        # Preserved 128 MiB -> throttled 64 MiB -> tighten 32 MiB -> close() restores 128 MiB (not 64 MiB).
+        lc2 = EngineMemoryLifecycle(
+            cache_limit_bytes=256 << 20,
+            apply_wired_limit=False,
+            never_raise_existing=True,
+            poll_interval_sec=0.0,
+            mx_mod=fake_core,
+        ).enter()
+        lc2.governor.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=crit)
+        assert state["cache"] == (64 << 20)
+        assert lc2.tighten_cache_limit(32 << 20) == (32 << 20)
+        assert lc2.prev_cache_limit_bytes == (128 << 20)
+        lc2.close()
+        assert state["cache"] == (128 << 20)
+
+        # Rollback failure in _set_limit_guarded keeps limit_val (matching set_mlx_cache_limit) and records prev.
+        fail_state, _, fail_core = _install_fake_mlx(
+            monkeypatch, initial_cache_bytes=64 << 20, fail_restore_value=64 << 20
+        )
+        lc3 = EngineMemoryLifecycle(
+            cache_limit_bytes=256 << 20,
+            apply_wired_limit=False,
+            never_raise_existing=True,
+            mx_mod=fail_core,
+        ).enter()
+        assert fail_state["cache"] == (256 << 20)
+        assert lc3.effective_cache_limit_bytes == (256 << 20)
+        assert lc3.prev_cache_limit_bytes == (64 << 20)
+        lc3.close()
+    finally:
+        set_active_mlx_cache_limit_mb(prev_global)
+
+
+def test_scoped_zero_mib_does_not_poison_governor_and_enter_mlx_limits_np_int_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review P2 #6: scoped `_enter_mlx_limits(..., 0)` doesn't poison ceiling; np.integer & rollback error handled."""
+    import numpy as np
+
+    prev_global = set_active_mlx_cache_limit_mb(None)
+    state, _, _ = _install_fake_mlx(monkeypatch, initial_cache_bytes=1 << 30)
+    monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda _mb=0: None)
+    try:
+        gov = LiveMemoryGovernor(poll_interval_sec=0.0, clean_polls_to_relax=1)
+        healthy = _snap(uma_frac=0.25, pressure="normal")
+        warn = _snap(uma_frac=0.76, avail_gib=2.0, healthy_gib=1.2, pressure="warning")
+
+        gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert gov.active_cache_limit_mb == 256
+        assert gov._cache_ceiling_mb is None
+
+        with ExitStack() as stack:
+            _enter_mlx_limits(stack, mlx_cache_limit_mb=0, use_wired_limit=False)
+            assert state["cache"] == 0
+            # Warn tick observes 0 MiB via never_raise_existing=True, but must NOT latch _cache_ceiling_mb=0.
+            gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=warn)
+            assert state["cache"] == 0
+            assert gov._cache_ceiling_mb is None
+        assert state["cache"] == (256 << 20)
+
+        ad_rel = gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
+        assert ad_rel.cache_limit_mb == 256
+        assert state["cache"] == (256 << 20)
+
+        # np.integer return value and rollback failure inside _enter_mlx_limits are handled cleanly.
+        np_state = {"cache": 64 << 20}
+        calls: list[int] = []
+        fail_once = [True]
+
+        def _np_set(v: int) -> np.int64:
+            iv = int(v)
+            calls.append(iv)
+            if iv == (64 << 20) and fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("transient rollback error")
+            prev, np_state["cache"] = np_state["cache"], iv
+            return np.int64(prev)
+
+        monkeypatch.setattr(sys.modules["mlx.core"], "set_cache_limit", _np_set)
+        with ExitStack() as stack:
+            _enter_mlx_limits(stack, mlx_cache_limit_mb=256, use_wired_limit=False)
+            assert np_state["cache"] == (256 << 20)
+        # Restore callback retried on exit and restored 64 MiB without triggering fallback set_mlx_cache_limit.
+        assert np_state["cache"] == (64 << 20)
+        assert calls == [256 << 20, 64 << 20, 64 << 20]
+    finally:
+        set_active_mlx_cache_limit_mb(prev_global)

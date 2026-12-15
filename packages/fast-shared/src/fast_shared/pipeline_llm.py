@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 from weakref import WeakKeyDictionary
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -1683,12 +1684,16 @@ def _enter_mlx_limits(
             set_limit = getattr(mx, "set_cache_limit", None)
             if callable(set_limit):
                 prev = set_limit(target_bytes)
-                if isinstance(prev, int) and not isinstance(prev, bool):
-                    if never_raise_existing and 0 <= prev <= target_bytes:
-                        if prev < target_bytes:
-                            set_limit(prev)
+                if isinstance(prev, (int, np.integer)) and not isinstance(prev, (bool, np.bool_)):
+                    prev_int = int(prev)
+                    if never_raise_existing and 0 <= prev_int <= target_bytes:
+                        if prev_int < target_bytes:
+                            try:
+                                set_limit(prev_int)
+                            except Exception:
+                                prev_limit = prev_int
                     else:
-                        prev_limit = prev
+                        prev_limit = prev_int
         except Exception:
             set_mlx_cache_limit(int(mlx_cache_limit_mb), never_raise_existing=never_raise_existing)
         if prev_limit is not None:
