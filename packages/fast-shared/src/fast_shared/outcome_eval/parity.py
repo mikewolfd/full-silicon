@@ -59,16 +59,23 @@ def compute_token_kl_and_ear_f64(
     if not (np.all(np.isfinite(r)) and np.all(np.isfinite(t))):
         raise ValueError("ref_logits and cand_logits must contain only finite values")
 
-    r_shift = r - np.max(r, axis=-1, keepdims=True)
-    t_shift = t - np.max(t, axis=-1, keepdims=True)
-    log_p = r_shift - np.log(np.sum(np.exp(r_shift), axis=-1, keepdims=True))
-    log_q = t_shift - np.log(np.sum(np.exp(t_shift), axis=-1, keepdims=True))
-    p = np.exp(log_p)
-    q = np.exp(log_q)
+    with np.errstate(over="ignore", invalid="ignore"):
+        r_shift = r - np.max(r, axis=-1, keepdims=True)
+        t_shift = t - np.max(t, axis=-1, keepdims=True)
+        log_p = r_shift - np.log(np.sum(np.exp(r_shift), axis=-1, keepdims=True))
+        log_q = t_shift - np.log(np.sum(np.exp(t_shift), axis=-1, keepdims=True))
+        p = np.exp(log_p)
+        q = np.exp(log_q)
+        kl_raw = np.sum(np.where(p > 0.0, p * (log_p - log_q), 0.0), axis=-1)
+        ear_raw = 1.0 - 0.5 * np.sum(np.abs(p - q), axis=-1)
+        ent_raw = -np.sum(np.where(p > 0.0, p * log_p, 0.0), axis=-1)
 
-    kl = np.maximum(0.0, np.sum(p * (log_p - log_q), axis=-1))
-    ear = np.clip(1.0 - 0.5 * np.sum(np.abs(p - q), axis=-1), 0.0, 1.0)
-    ref_entropy = np.maximum(0.0, -np.sum(p * log_p, axis=-1))
+    if not (np.all(np.isfinite(kl_raw)) and np.all(np.isfinite(ear_raw)) and np.all(np.isfinite(ent_raw))):
+        raise ValueError("Logit range overflowed float64 while computing KL/EAR/entropy")
+
+    kl = np.maximum(0.0, kl_raw)
+    ear = np.clip(ear_raw, 0.0, 1.0)
+    ref_entropy = np.maximum(0.0, ent_raw)
     ref_argmax = np.argmax(r, axis=-1).astype(np.int32)
     cand_argmax = np.argmax(t, axis=-1).astype(np.int32)
     top1_match = ref_argmax == cand_argmax
@@ -86,7 +93,8 @@ def compute_token_kl_and_ear_f64(
     if include_top2_margin:
         if r.shape[1] >= 2:
             part2 = np.partition(r, -2, axis=-1)[:, -2:]
-            out["ref_top2_margin"] = np.maximum(0.0, part2[:, 1] - part2[:, 0])
+            with np.errstate(over="ignore"):
+                out["ref_top2_margin"] = np.maximum(0.0, part2[:, 1] - part2[:, 0])
         else:
             out["ref_top2_margin"] = np.zeros((r.shape[0],), dtype=np.float64)
     return out
@@ -252,38 +260,48 @@ def compute_per_file_kl(
     greedy_matches = 0
     max_abs_diff = 0.0
 
-    for la, lb in zip(ref_rows, cand_rows):
-        a = np.asarray(la, dtype=np.float64).reshape(-1)
-        b = np.asarray(lb, dtype=np.float64).reshape(-1)
-        if a.size == 0 or a.shape != b.shape:
-            raise ValueError(f"Logit shape mismatch or empty vector: {a.shape} vs {b.shape}")
-        if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
-            raise ValueError("logits_ref and logits_cand must contain only finite values")
+    with np.errstate(over="ignore", invalid="ignore"):
+        for la, lb in zip(ref_rows, cand_rows):
+            a = np.asarray(la, dtype=np.float64).reshape(-1)
+            b = np.asarray(lb, dtype=np.float64).reshape(-1)
+            if a.size == 0 or a.shape != b.shape:
+                raise ValueError(f"Logit shape mismatch or empty vector: {a.shape} vs {b.shape}")
+            if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+                raise ValueError("logits_ref and logits_cand must contain only finite values")
 
-        a_shift = a - float(np.max(a))
-        b_shift = b - float(np.max(b))
-        exp_a = np.exp(a_shift)
-        exp_b = np.exp(b_shift)
-        sum_a = float(np.sum(exp_a))
-        sum_b = float(np.sum(exp_b))
-        log_pa = a_shift - math.log(sum_a)
-        log_pb = b_shift - math.log(sum_b)
-        pa = exp_a * (1.0 / sum_a)
-        pb = exp_b * (1.0 / sum_b)
-        kl = float(max(0.0, float(np.dot(pa, log_pa - log_pb))))
-        ear = float(min(1.0, max(0.0, 1.0 - 0.5 * float(np.sum(np.abs(pa - pb))))))
-        ent = float(max(0.0, -float(np.dot(pa, log_pa))))
-        per_file_kl.append(kl)
-        per_file_ear.append(ear)
-        per_file_ent.append(ent)
+            a_shift = a - float(np.max(a))
+            b_shift = b - float(np.max(b))
+            exp_a = np.exp(a_shift)
+            exp_b = np.exp(b_shift)
+            sum_a = float(np.sum(exp_a))
+            sum_b = float(np.sum(exp_b))
+            log_pa = a_shift - math.log(sum_a)
+            log_pb = b_shift - math.log(sum_b)
+            pa = exp_a * (1.0 / sum_a)
+            pb = exp_b * (1.0 / sum_b)
+            kl_raw = float(np.dot(pa, log_pa - log_pb))
+            ent_raw = -float(np.dot(pa, log_pa))
+            if not (math.isfinite(kl_raw) and math.isfinite(ent_raw)):
+                # Fallback masks zero-probability tail entries where 0 * (-inf) would yield NaN.
+                kl_raw = float(np.sum(np.where(pa > 0.0, pa * (log_pa - log_pb), 0.0)))
+                ent_raw = -float(np.sum(np.where(pa > 0.0, pa * log_pa, 0.0)))
+            ear_raw = 1.0 - 0.5 * float(np.sum(np.abs(pa - pb)))
+            if not (math.isfinite(kl_raw) and math.isfinite(ear_raw) and math.isfinite(ent_raw)):
+                raise ValueError("Logit range overflowed float64 while computing KL/EAR/entropy")
+            kl = kl_raw if kl_raw > 0.0 else 0.0
+            ear = 0.0 if ear_raw < 0.0 else (1.0 if ear_raw > 1.0 else ear_raw)
+            ent = ent_raw if ent_raw > 0.0 else 0.0
+            per_file_kl.append(kl)
+            per_file_ear.append(ear)
+            per_file_ent.append(ent)
 
-        diff = float(np.max(np.abs(a - b)))
-        if diff > max_abs_diff:
-            max_abs_diff = diff
-        matched = int(np.argmax(a)) == int(np.argmax(b))
-        top1_matches.append(matched)
-        if matched:
-            greedy_matches += 1
+            diff = float(np.max(np.abs(a - b)))
+            if diff > max_abs_diff:
+                max_abs_diff = diff
+            matched = int(np.argmax(a)) == int(np.argmax(b))
+            top1_matches.append(matched)
+            if matched:
+                greedy_matches += 1
 
     n_files = len(per_file_kl)
     kl_arr = np.asarray(per_file_kl, dtype=np.float64)

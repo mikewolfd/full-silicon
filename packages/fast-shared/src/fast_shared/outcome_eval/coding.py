@@ -1,6 +1,8 @@
-"""Deterministic zero-dependency ``killpg``-sandboxed Python coding benchmark (``MBPP`` / ``HumanEval+``).
+"""Best-effort deterministic zero-dependency ``killpg`` coding-eval harness (``MBPP`` / ``HumanEval+``).
 
 Pure Python standard library only (zero ``mlx``, ``datasets``, ``torch``, or ``scipy`` imports).
+Note: this is a best-effort harness for non-adversarial LLM evaluation (not an OS-enforced
+security sandbox such as a container/VM/seatbelt profile).
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,7 +48,8 @@ _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 
 # Executed in an isolated ``python -I`` child inside a fresh session (``start_new_session=True``).
 # Applies ``RLIMIT_CPU`` / ``RLIMIT_AS`` / ``RLIMIT_FSIZE`` inside the spawned child rather than
-# ``preexec_fn`` so the parent uses ``posix_spawn`` and never calls ``fork()`` after Metal/ObjC init.
+# ``preexec_fn`` so CPython uses its async-signal-safe ``fork_exec`` path without running Python
+# bytecode between fork and exec after Metal/ObjC initialization.
 _SANDBOX_RUNNER_SOURCE = r'''
 import json as _json
 import os as _os
@@ -68,6 +72,7 @@ def _run() -> None:
     cpu_sec = int(cfg["cpu_sec"])
     mem_bytes = cfg["mem_bytes"]
     fsize_bytes = int(cfg["fsize_bytes"])
+    del cfg
 
     with open(setup_path, "r", encoding="utf-8") as _sf:
         setup_src = _sf.read()
@@ -76,7 +81,16 @@ def _run() -> None:
     with open(tests_path, "r", encoding="utf-8") as _tf:
         tests_src = _tf.read()
 
-    status_fp = open(status_path, "w", encoding="utf-8")
+    for _tmp_p in (cfg_path, setup_path, code_path, tests_path):
+        try:
+            _os.unlink(_tmp_p)
+        except OSError:
+            pass
+    del cfg_path, setup_path, code_path, tests_path
+
+    _status_flags = _os.O_WRONLY | _os.O_TRUNC | getattr(_os, "O_NOFOLLOW", 0)
+    status_fp = _os.fdopen(_os.open(status_path, _status_flags, 0o600), "w", encoding="utf-8")
+    del status_path, _status_flags
     _dumps = _json.dumps
     _getrusage = _resource.getrusage
     _r_self = _resource.RUSAGE_SELF
@@ -135,6 +149,8 @@ def _run() -> None:
             pass
 
     _blocked_events = frozenset({
+        "os.setpgid",
+        "os.setsid",
         "socket.__new__",
         "socket.connect",
         "socket.bind",
@@ -184,6 +200,8 @@ def _run() -> None:
 
     def _audit(event: str, _args) -> None:
         if event in _blocked_events:
+            if event.startswith("os."):
+                raise _perm_err(f"Process-group escape is disabled inside the coding harness ({event})")
             raise _perm_err(f"Network access is disabled inside the coding sandbox ({event})")
 
     if hasattr(_sys, "addaudithook"):
@@ -283,14 +301,14 @@ def _build_test_source(
         if ep:
             if not ep.isidentifier():
                 raise ValueError(f"Invalid Python identifier for entry_point: {entry_point!r}")
-            has_def_check = re.search(r"^\s*def\s+check\s*\(", test_src, re.M) is not None
-            has_call_check = re.search(rf"^\s*check\s*\(\s*{re.escape(ep)}\s*\)", test_src, re.M) is not None
+            has_def_check = re.search(r"^def\s+check\s*\(", test_src, re.M) is not None
+            has_call_check = re.search(rf"^check\s*\(\s*{re.escape(ep)}\s*\)", test_src, re.M) is not None
             if has_def_check and not has_call_check:
                 test_src = f"{test_src.rstrip()}\n\ncheck({ep})\n"
     return test_src
 
 
-def _process_group_rss_bytes(pgid: int) -> int | None:
+def _process_group_rss_bytes(pgid: int, *, timeout_sec: float = 1.0) -> int | None:
     ps_bin = shutil.which("ps")
     if not ps_bin:
         return None
@@ -300,7 +318,7 @@ def _process_group_rss_bytes(pgid: int) -> int | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=1.0,
+            timeout=max(0.05, float(timeout_sec)),
             check=False,
         )
     except Exception:
@@ -319,12 +337,41 @@ def _process_group_rss_bytes(pgid: int) -> int | None:
     return total_kib * 1024
 
 
-def _read_bounded_text(path: Path, max_bytes: int) -> str:
-    if max_bytes <= 0 or not path.is_file():
+def _decode_bounded_utf8(raw: bytes, max_bytes: int) -> str:
+    """Decode ``raw`` as UTF-8, stripping any incomplete trailing sequence so output stays ``<= max_bytes``."""
+    if max_bytes <= 0 or not raw:
         return ""
-    with path.open("rb") as fp:
-        raw = fp.read(max_bytes)
-    return raw.decode("utf-8", errors="replace")
+    buf = raw[:max_bytes]
+    if buf[-1] >= 0x80:
+        cont = 0
+        while cont < 3 and len(buf) - 1 - cont >= 0 and (buf[len(buf) - 1 - cont] & 0xC0) == 0x80:
+            cont += 1
+        lead_idx = len(buf) - 1 - cont
+        if lead_idx >= 0:
+            lead = buf[lead_idx]
+            if (lead & 0xE0) == 0xC0:
+                expected = 2
+            elif (lead & 0xF0) == 0xE0:
+                expected = 3
+            elif (lead & 0xF8) == 0xF0:
+                expected = 4
+            else:
+                expected = 1
+            if cont + 1 < expected:
+                buf = buf[:lead_idx]
+    text = buf.decode("utf-8", errors="replace")
+    # Invalid interior bytes expand to U+FFFD (3 UTF-8 bytes); trim if needed to guarantee byte cap.
+    while text and len(text.encode("utf-8")) > max_bytes:
+        text = text[:-1]
+    return text
+
+
+def _read_bounded_fp_text(fp: Any, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    fp.seek(0)
+    raw = fp.read(max_bytes)
+    return _decode_bounded_utf8(raw, max_bytes)
 
 
 def _kill_process_group(pid: int) -> None:
@@ -357,11 +404,16 @@ def execute_python_sandbox(
 ) -> dict[str, Any]:
     """Execute Python ``code`` and ``tests`` inside a ``killpg``-isolated temp-dir subprocess.
 
+    Best-effort harness for non-adversarial LLM evaluation (not an OS-enforced sandbox).
     Spawns ``[python_exe, "-I", runner]`` with ``start_new_session=True``, a stripped environment
-    (no parent secrets, no proxies), blocked ``socket``/audit-hook network calls, and an empty temp
-    working directory. ``RLIMIT_CPU``, ``RLIMIT_AS``, and ``RLIMIT_FSIZE`` are applied inside the
-    spawned child (wrapped in ``try/except (ValueError, OSError)`` for macOS compatibility) rather
-    than via ``preexec_fn`` so the parent never calls ``fork()`` after Metal/ObjC initialization.
+    (no parent secrets, no proxies), blocked ``socket``/audit-hook network and session calls, and
+    a separate empty temp working directory (disjoint from the control directory). ``RLIMIT_CPU``,
+    ``RLIMIT_AS``, and ``RLIMIT_FSIZE`` are applied inside the spawned child (wrapped in
+    ``try/except (ValueError, OSError)`` for macOS compatibility) rather than via ``preexec_fn``
+    so CPython uses async-signal-safe ``fork_exec`` without running Python bytecode between fork
+    and exec after Metal/ObjC initialization. The in-process completion nonce guards against
+    accidental/``sys.exit(0)``/``os._exit(0)`` test-bypass exits rather than adversarial CPython
+    frame introspection (``sys._getframe``/``gc``/``ctypes``).
     """
     t_lim = float(timeout_sec)
     if not math.isfinite(t_lim) or t_lim <= 0.0:
@@ -379,10 +431,14 @@ def execute_python_sandbox(
     exe = str(python_exe or sys.executable)
     nonce = secrets.token_hex(16)
 
-    with tempfile.TemporaryDirectory(prefix="fs_coding_sb_") as td:
-        ctrl_dir = Path(td)
-        work_dir = ctrl_dir / "work"
-        work_dir.mkdir(mode=0o700)
+    with (
+        tempfile.TemporaryDirectory(prefix="fs_coding_ctrl_") as ctrl_td,
+        tempfile.TemporaryDirectory(prefix="fs_coding_work_") as work_td,
+    ):
+        ctrl_dir = Path(ctrl_td)
+        work_dir = Path(work_td)
+        os.chmod(ctrl_dir, 0o700)
+        os.chmod(work_dir, 0o700)
 
         runner_path = ctrl_dir / "_runner.py"
         cfg_path = ctrl_dir / "_cfg.json"
@@ -392,6 +448,14 @@ def execute_python_sandbox(
         status_path = ctrl_dir / "_status.json"
         stdout_path = ctrl_dir / "_stdout.log"
         stderr_path = ctrl_dir / "_stderr.log"
+
+        # Pre-create status file exclusively (0600, no symlink follow) so the child opens the exact inode.
+        status_create_fd = os.open(
+            status_path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        os.close(status_create_fd)
 
         runner_path.write_text(_SANDBOX_RUNNER_SOURCE, encoding="utf-8")
         setup_path.write_text(str(setup_code or ""), encoding="utf-8")
@@ -442,7 +506,7 @@ def execute_python_sandbox(
         returncode: int | None = None
         proc: subprocess.Popen[bytes] | None = None
 
-        with stdout_path.open("wb") as out_fp, stderr_path.open("wb") as err_fp:
+        with stdout_path.open("w+b") as out_fp, stderr_path.open("w+b") as err_fp:
             try:
                 proc = subprocess.Popen(
                     [exe, "-I", str(runner_path), str(cfg_path)],
@@ -455,20 +519,34 @@ def execute_python_sandbox(
                     close_fds=True,
                 )
                 while True:
-                    remaining = deadline - time.monotonic()
+                    rc = proc.poll()
+                    if rc is not None:
+                        returncode = rc
+                        break
+                    now = time.monotonic()
+                    remaining = deadline - now
                     if remaining <= 0.0:
                         timed_out = True
                         break
-                    step = 0.02 if (time.monotonic() - t0) < 0.25 else 0.05
+                    step = 0.02 if (now - t0) < 0.25 else 0.05
                     try:
                         returncode = proc.wait(timeout=min(step, remaining))
                         break
                     except subprocess.TimeoutExpired:
+                        rc = proc.poll()
+                        if rc is not None:
+                            returncode = rc
+                            break
                         if mem_cap is not None:
-                            rss = _process_group_rss_bytes(proc.pid)
-                            if rss is not None and rss > mem_cap:
-                                killed_memory = True
-                                break
+                            rem_after = deadline - time.monotonic()
+                            if rem_after > 0.0:
+                                rss = _process_group_rss_bytes(
+                                    proc.pid,
+                                    timeout_sec=min(1.0, max(0.05, rem_after)),
+                                )
+                                if rss is not None and rss > mem_cap:
+                                    killed_memory = True
+                                    break
             finally:
                 if proc is not None:
                     _kill_process_group(proc.pid)
@@ -479,18 +557,24 @@ def execute_python_sandbox(
                     if returncode is None and not timed_out:
                         returncode = proc.returncode
 
-        elapsed = max(0.0, time.monotonic() - t0)
-        stdout = _read_bounded_text(stdout_path, out_cap)
-        stderr = _read_bounded_text(stderr_path, out_cap)
+            elapsed = max(0.0, time.monotonic() - t0)
+            stdout = _read_bounded_fp_text(out_fp, out_cap)
+            stderr = _read_bounded_fp_text(err_fp, out_cap)
 
         status: dict[str, Any] | None = None
-        if status_path.is_file():
+        try:
+            st_fd = os.open(status_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             try:
-                parsed = json.loads(status_path.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and parsed.get("nonce") == nonce:
-                    status = parsed
-            except Exception:
-                status = None
+                if stat.S_ISREG(os.fstat(st_fd).st_mode):
+                    with os.fdopen(st_fd, "rb", closefd=False) as st_fp:
+                        raw_status = st_fp.read(65536)
+                    parsed = json.loads(raw_status.decode("utf-8"))
+                    if isinstance(parsed, dict) and parsed.get("nonce") == nonce:
+                        status = parsed
+            finally:
+                os.close(st_fd)
+        except Exception:
+            status = None
 
         passed = False
         error_kind = "unknown"
@@ -534,21 +618,51 @@ def execute_python_sandbox(
         }
 
 
+_FUTURE_IMPORT_RE = re.compile(r"^from\s+__future__\s+import\s+.+$")
+
+
+def _split_future_imports(src: str) -> tuple[list[str], str]:
+    futures: list[str] = []
+    rest: list[str] = []
+    for line in src.splitlines():
+        if line and not line[0].isspace() and _FUTURE_IMPORT_RE.match(line.rstrip()):
+            futures.append(line.rstrip())
+        else:
+            rest.append(line)
+    return futures, "\n".join(rest)
+
+
 def _assemble_candidate_code(item: Mapping[str, Any], extracted: str) -> str:
     entry_point = str(item.get("entry_point") or "").strip()
     prompt_src = str(item.get("prompt") or "")
     is_completion_style = (
         str(item.get("benchmark") or "") == "humaneval_plus"
-        or (bool(entry_point) and re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(entry_point)}\s*\(", prompt_src, re.M) is not None)
+        or (bool(entry_point) and re.search(rf"^(?:async\s+)?def\s+{re.escape(entry_point)}\s*\(", prompt_src, re.M) is not None)
     )
     if not is_completion_style or not entry_point:
         return extracted
 
-    defines_fn = re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(entry_point)}\s*\(", extracted, re.M) is not None
+    defines_fn = re.search(rf"^(?:async\s+)?def\s+{re.escape(entry_point)}\s*\(", extracted, re.M) is not None
     if defines_fn:
-        if prompt_src.strip():
-            return f"{prompt_src.rstrip()}\n\n{extracted}\n"
-        return extracted
+        if not prompt_src.strip():
+            return extracted
+        p_fut, p_body = _split_future_imports(prompt_src)
+        e_fut, e_body = _split_future_imports(extracted)
+        future_lines = list(dict.fromkeys([*p_fut, *e_fut]))
+        # Handle signature-only prompts without a docstring body (e.g. ``def foo():\n``).
+        p_prefix = p_body.rstrip()
+        if p_prefix:
+            try:
+                ast.parse(p_prefix)
+            except (SyntaxError, IndentationError):
+                candidate_with_pass = f"{p_prefix}\n    pass"
+                try:
+                    ast.parse(candidate_with_pass)
+                    p_prefix = candidate_with_pass
+                except (SyntaxError, IndentationError):
+                    pass
+        parts = [blk for blk in ("\n".join(future_lines), p_prefix, e_body.strip("\r\n")) if blk]
+        return "\n\n".join(parts) + "\n"
 
     body = extracted
     first_nonempty = next((ln for ln in body.splitlines() if ln.strip()), "")
@@ -637,12 +751,24 @@ def evaluate_coding_completions(
             if raw_cids is None and "completion_ids" not in comp:
                 raw_cids = comp.get("token_ids")
             if raw_cids is not None:
+                if isinstance(raw_cids, (str, bytes, bytearray)):
+                    raise TypeError(
+                        f"Completion token IDs at index {idx} must be a sequence of ints, "
+                        f"not {type(raw_cids).__name__}"
+                    )
                 cids = [int(t) for t in raw_cids]
-                token_counts.append(len(cids))
-            elif comp.get("completion_tokens") is not None:
-                token_counts.append(int(comp["completion_tokens"]))
+            explicit_toks = comp.get("completion_tokens")
+            if explicit_toks is not None:
+                item_tok_count: int | None = int(explicit_toks)
+                token_counts.append(item_tok_count)
+            elif cids is not None:
+                item_tok_count = len(cids)
+                token_counts.append(item_tok_count)
+            else:
+                item_tok_count = None
         elif isinstance(comp, str):
             raw_text = comp
+            item_tok_count = None
         else:
             raise TypeError(f"Completion at index {idx} must be str or Mapping, got {type(comp).__name__}")
 
@@ -696,11 +822,7 @@ def evaluate_coding_completions(
                 "error_kind": kind,
                 "returncode": res["returncode"],
                 "elapsed_sec": float(res["elapsed_sec"]),
-                "completion_tokens": len(cids) if cids is not None else (
-                    int(comp["completion_tokens"])
-                    if isinstance(comp, Mapping) and comp.get("completion_tokens") is not None
-                    else None
-                ),
+                "completion_tokens": item_tok_count,
                 "has_think_close": has_think_close,
                 "stderr": str(res["stderr"]),
             }
@@ -728,11 +850,68 @@ def evaluate_coding_completions(
     }
 
 
-def _collect_function_ast_dumps(tree: ast.AST) -> tuple[dict[str, str], set[str]]:
+def _collect_declared_globals(body: Sequence[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Global):
+            names.update(node.names)
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def _iter_binding_targets(target: ast.AST, prefix: str) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [f"{prefix}.{target.id}" if prefix else target.id]
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+        return [f"{prefix}.{target.value.id}.{target.attr}" if prefix else f"{target.value.id}.{target.attr}"]
+    if isinstance(target, ast.Starred):
+        return _iter_binding_targets(target.value, prefix)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_iter_binding_targets(elt, prefix))
+        return out
+    return []
+
+
+def _collect_function_ast_dumps(
+    tree: ast.AST,
+) -> tuple[dict[str, str], set[str], set[str], set[str]]:
     dumps: dict[str, str] = {}
     duplicates: set[str] = set()
+    conditional: set[str] = set()
+    rebound: set[str] = set()
+    seen_classes: set[str] = set()
 
-    def _visit_body(body: Sequence[ast.stmt], prefix: str) -> None:
+    def _mark_global_rebind(name: str, global_names: frozenset[str]) -> None:
+        if name in global_names:
+            rebound.add(name)
+
+    def _visit_target(target: ast.AST | None, prefix: str, global_names: frozenset[str]) -> None:
+        if target is None:
+            return
+        for qn in _iter_binding_targets(target, prefix):
+            rebound.add(qn)
+            if isinstance(target, ast.Name):
+                _mark_global_rebind(target.id, global_names)
+        for sub in ast.walk(target):
+            if isinstance(sub, ast.Name):
+                _mark_global_rebind(sub.id, global_names)
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and prefix:
+                rebound.add(f"{sub.value.id}.{sub.attr}")
+
+    def _visit_body(
+        body: Sequence[ast.stmt],
+        prefix: str,
+        *,
+        is_conditional: bool = False,
+        global_names: frozenset[str] = frozenset(),
+    ) -> None:
         for stmt in body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qname = f"{prefix}.{stmt.name}" if prefix else stmt.name
@@ -741,14 +920,75 @@ def _collect_function_ast_dumps(tree: ast.AST) -> tuple[dict[str, str], set[str]
                     duplicates.add(qname)
                 else:
                     dumps[qname] = dumped
-                _visit_body(stmt.body, qname)
+                if is_conditional:
+                    conditional.add(qname)
+                _mark_global_rebind(stmt.name, global_names)
+                fn_globals = frozenset(_collect_declared_globals(stmt.body))
+                _visit_body(stmt.body, qname, is_conditional=False, global_names=fn_globals)
             elif isinstance(stmt, ast.ClassDef):
                 qname = f"{prefix}.{stmt.name}" if prefix else stmt.name
-                _visit_body(stmt.body, qname)
+                if qname in seen_classes or qname in dumps:
+                    rebound.add(qname)
+                seen_classes.add(qname)
+                if is_conditional:
+                    conditional.add(qname)
+                _mark_global_rebind(stmt.name, global_names)
+                _visit_body(stmt.body, qname, is_conditional=False, global_names=frozenset())
+            elif isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    _visit_target(tgt, prefix, global_names)
+            elif isinstance(stmt, ast.AnnAssign):
+                _visit_target(stmt.target, prefix, global_names)
+            elif isinstance(stmt, ast.AugAssign):
+                _visit_target(stmt.target, prefix, global_names)
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    _visit_target(tgt, prefix, global_names)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    if bound != "*":
+                        rebound.add(f"{prefix}.{bound}" if prefix else bound)
+                        _mark_global_rebind(bound, global_names)
+            elif isinstance(stmt, ast.If):
+                _visit_body(stmt.body, prefix, is_conditional=True, global_names=global_names)
+                _visit_body(stmt.orelse, prefix, is_conditional=True, global_names=global_names)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _visit_target(stmt.target, prefix, global_names)
+                _visit_body(stmt.body, prefix, is_conditional=True, global_names=global_names)
+                _visit_body(stmt.orelse, prefix, is_conditional=True, global_names=global_names)
+            elif isinstance(stmt, ast.While):
+                _visit_body(stmt.body, prefix, is_conditional=True, global_names=global_names)
+                _visit_body(stmt.orelse, prefix, is_conditional=True, global_names=global_names)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _visit_target(item.optional_vars, prefix, global_names)
+                _visit_body(stmt.body, prefix, is_conditional=True, global_names=global_names)
+            elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                _visit_body(stmt.body, prefix, is_conditional=True, global_names=global_names)
+                for handler in stmt.handlers:
+                    if handler.name:
+                        rebound.add(f"{prefix}.{handler.name}" if prefix else handler.name)
+                        _mark_global_rebind(handler.name, global_names)
+                    _visit_body(handler.body, prefix, is_conditional=True, global_names=global_names)
+                _visit_body(stmt.orelse, prefix, is_conditional=True, global_names=global_names)
+                _visit_body(stmt.finalbody, prefix, is_conditional=True, global_names=global_names)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit_body(case.body, prefix, is_conditional=True, global_names=global_names)
 
     if isinstance(tree, ast.Module):
         _visit_body(tree.body, "")
-    return dumps, duplicates
+    return dumps, duplicates, conditional, rebound
+
+
+def _has_ancestor_violation(name: str, bad_names: set[str], allowed_names: set[str]) -> bool:
+    parts = name.split(".")
+    for i in range(1, len(parts)):
+        anc = ".".join(parts[:i])
+        if anc in bad_names and anc not in allowed_names:
+            return True
+    return False
 
 
 def evaluate_protected_patch(
@@ -766,7 +1006,7 @@ def evaluate_protected_patch(
     if isinstance(protected_functions, (str, bytes, bytearray)):
         raise TypeError("protected_functions must be a sequence of function names, not str/bytes")
     orig_tree = ast.parse(str(original_source), filename="<original>")
-    orig_dumps, orig_dups = _collect_function_ast_dumps(orig_tree)
+    orig_dumps, orig_dups, orig_cond, orig_rebound = _collect_function_ast_dumps(orig_tree)
 
     targets = [str(name).strip() for name in protected_functions]
     for name in targets:
@@ -788,13 +1028,19 @@ def evaluate_protected_patch(
             "reason": f"patched_source syntax error: {exc}",
         }
 
-    patch_dumps, patch_dups = _collect_function_ast_dumps(patch_tree)
+    patch_dumps, patch_dups, patch_cond, patch_rebound = _collect_function_ast_dumps(patch_tree)
     missing: list[str] = []
     modified: list[str] = []
     for name in sorted(set(targets)):
         if name not in patch_dumps:
             missing.append(name)
-        elif name in patch_dups or patch_dumps[name] != orig_dumps[name]:
+        elif (
+            name in patch_dups
+            or (name in patch_rebound and name not in orig_rebound)
+            or (name in patch_cond and name not in orig_cond)
+            or _has_ancestor_violation(name, patch_rebound | patch_dups | patch_cond, orig_rebound | orig_dups | orig_cond)
+            or patch_dumps[name] != orig_dumps[name]
+        ):
             modified.append(name)
 
     if missing or modified:

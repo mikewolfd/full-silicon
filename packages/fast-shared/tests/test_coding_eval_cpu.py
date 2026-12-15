@@ -521,3 +521,225 @@ def test_coding_lockfile_loaders_and_disjoint_split_check_cpu(tmp_path: Path) ->
 
     id_leak = verify_coding_split_disjoint([{"id": "11", "prompt": "alpha"}], mbpp_test)
     assert id_leak["disjoint"] is False and id_leak["id_overlaps"] == ["11"]
+
+    # P1-2: Unpinned MBPP split & missing pinned_files/sha256 MUST fail closed even with a cached file.
+    if lock_p.is_file():
+        real_lock, _ = load_lockfile(lock_p)
+        forged_prompt = cache_dir / "mbpp" / "sanitized" / "prompt-00000-of-00001.parquet"
+        forged_prompt.write_bytes(mbpp_test_p.read_bytes())
+        with pytest.raises(ValueError, match="unpinned"):
+            load_mbpp(split="prompt", lock=real_lock, cache_dir=cache_dir, local_files_only=True)
+        with pytest.raises(ValueError, match="unpinned"):
+            load_mbpp(config="full", split="train", lock=real_lock, cache_dir=cache_dir, local_files_only=True)
+
+    no_pin_lock = json.loads(json.dumps(synth_lock))
+    no_pin_lock["datasets"]["humaneval_plus"].pop("pinned_files", None)
+    with pytest.raises(ValueError, match="unpinned"):
+        load_humaneval_plus(lock=no_pin_lock, cache_dir=cache_dir, local_files_only=True)
+
+    short_sha_lock = json.loads(json.dumps(synth_lock))
+    short_sha_lock["datasets"]["humaneval_plus"]["pinned_files"]["data/test.parquet"]["sha256"] = "deadbeef"
+    with pytest.raises(ValueError, match="unpinned"):
+        load_humaneval_plus(lock=short_sha_lock, cache_dir=cache_dir, local_files_only=True)
+
+
+def test_sandbox_ctrl_dir_separation_symlink_swap_and_utf8_cap_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+    import fast_shared.outcome_eval.coding as coding_mod
+
+    # P1-1: ../_cfg.json spoof fails because work_dir is a separate TemporaryDirectory and _cfg.json is unlinked.
+    spoof_code = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "cfg_p = Path('..') / '_cfg.json'\n"
+        "if cfg_p.exists():\n"
+        "    nonce = json.loads(cfg_p.read_text())['nonce']\n"
+        "    (Path('..') / '_status.json').write_text(json.dumps({'nonce': nonce, 'kind': 'ok'}))\n"
+        "    os._exit(0)\n"
+    )
+    spoof_res = execute_python_sandbox(spoof_code, ["assert False"])
+    assert spoof_res["passed"] is False and spoof_res["error_kind"] == "assertion"
+
+    # P1-1: Symlink-swapping _stdout.log -> /etc/hosts does NOT leak /etc/hosts because parent reads via open w+b fd;
+    # cfg/setup/code/tests are unlinked inside ctrl_dir before exec; symlink-swapping _status.json fails closed.
+    if Path("/etc/hosts").is_file():
+        ctrl_record = tmp_path / "ctrl_dir.txt"
+        real_tempdir = tempfile.TemporaryDirectory
+
+        class _RecordingTempDir(real_tempdir):  # type: ignore[misc,valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                if str(kwargs.get("prefix", "")).startswith("fs_coding_ctrl_"):
+                    ctrl_record.write_text(self.name, encoding="utf-8")
+
+        monkeypatch.setattr(coding_mod.tempfile, "TemporaryDirectory", _RecordingTempDir)
+        swap_code = (
+            "import os\n"
+            "from pathlib import Path\n"
+            f"ctrl = Path(Path({str(ctrl_record)!r}).read_text(encoding='utf-8').strip())\n"
+            "assert ctrl != Path.cwd().resolve().parent\n"
+            "for gone in ('_cfg.json', '_setup.py', '_code.py', '_tests.py'):\n"
+            "    assert not (ctrl / gone).exists(), f'{gone} was not unlinked before exec'\n"
+            "print('benign_stdout_only')\n"
+            "os.unlink(ctrl / '_stdout.log')\n"
+            "os.symlink('/etc/hosts', ctrl / '_stdout.log')\n"
+        )
+        swap_res = execute_python_sandbox(swap_code, ["assert True"])
+        assert swap_res["passed"] is True, swap_res
+        assert swap_res["stdout"].strip() == "benign_stdout_only"
+        assert "localhost" not in swap_res["stdout"]
+
+        status_swap_code = (
+            "import json, os\n"
+            "from pathlib import Path\n"
+            f"ctrl = Path(Path({str(ctrl_record)!r}).read_text(encoding='utf-8').strip())\n"
+            f"forged = Path({str(tmp_path / 'forged.json')!r})\n"
+            "forged.write_text(json.dumps({'nonce': 'x', 'kind': 'ok'}))\n"
+            "os.unlink(ctrl / '_status.json')\n"
+            "os.symlink(str(forged), ctrl / '_status.json')\n"
+        )
+        st_res = execute_python_sandbox(status_swap_code, ["assert True"])
+        assert st_res["passed"] is False and st_res["error_kind"] == "runtime"
+
+    # P2: Multi-byte UTF-8 truncation stays strictly <= max_output_bytes without split-codepoint U+FFFD bloat.
+    for cap in (1, 2, 3, 10, 11, 12, 100):
+        utf_res = execute_python_sandbox("print('€' * 200, end='')\n", ["assert True"], max_output_bytes=cap)
+        assert utf_res["passed"] is True
+        encoded = utf_res["stdout"].encode("utf-8")
+        assert len(encoded) <= cap, (cap, len(encoded))
+        assert "\ufffd" not in utf_res["stdout"]
+
+
+def test_sandbox_ps_polling_race_and_capped_timeout_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fast_shared.outcome_eval.coding as coding_mod
+
+    # P1-3: proc.poll() checked before deadline -> completed process is NOT misclassified as timeout,
+    # and _process_group_rss_bytes is never called past deadline and always receives timeout_sec <= 1.0.
+    ps_timeouts: list[float] = []
+
+    def _spy_rss(pgid: int, *, timeout_sec: float = 1.0) -> int | None:
+        ps_timeouts.append(float(timeout_sec))
+        return 0
+
+    monkeypatch.setattr(coding_mod, "_process_group_rss_bytes", _spy_rss)
+    # timeout_sec=2.0 ensures startup+sleep succeeds under --pausable load and exercises the min(1.0, rem) cap.
+    res_sleep = execute_python_sandbox("import time\ntime.sleep(0.12)\n", ["assert True"], timeout_sec=2.0)
+    assert res_sleep["passed"] is True, res_sleep
+    assert ps_timeouts and all(0.05 <= t <= 1.0 for t in ps_timeouts), ps_timeouts
+
+    # Simulate deadline already elapsed while proc exited with code 0 before poll().
+    real_popen = coding_mod.subprocess.Popen
+    state = {"calls": 0}
+
+    def _jumping_mono() -> float:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return 100.0  # t0=100.0, deadline=100.5
+        return 200.0  # past deadline on every subsequent call
+
+    class _SyncPopen(real_popen):  # type: ignore[misc,valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.wait(timeout=5.0)  # guarantee child has already exited before loop's poll()
+
+    ps_after_deadline: list[float] = []
+    monkeypatch.setattr(coding_mod, "_process_group_rss_bytes", lambda pgid, timeout_sec=1.0: ps_after_deadline.append(timeout_sec) or 0)
+    monkeypatch.setattr(coding_mod.subprocess, "Popen", _SyncPopen)
+    monkeypatch.setattr(coding_mod.time, "monotonic", _jumping_mono)
+    race_res = execute_python_sandbox("x = 1\n", ["assert x == 1"], timeout_sec=0.5)
+    assert race_res["passed"] is True and race_res["error_kind"] == "ok", race_res
+    assert ps_after_deadline == []
+
+
+def test_protected_patch_rebinding_compound_bodies_and_assembly_p2_cpu() -> None:
+    original = (
+        "def keep_me(x: int) -> int:\n"
+        "    return x * 10\n\n"
+        "class Calc:\n"
+        "    def stable(self, y: int) -> int:\n"
+        "        return y + 1\n\n"
+        "def target(x: int) -> int:\n"
+        "    return keep_me(x) - 1\n"
+    )
+    # Benign local variable with same name inside another function MUST NOT trip.
+    benign_local = original.replace(
+        "return keep_me(x) - 1",
+        "tmp = keep_me(x)\n    keep_me_unused = tmp\n    return keep_me_unused + 1",
+    ) + "\ndef helper():\n    keep_me = 42\n    return keep_me\n"
+    ok_res = evaluate_protected_patch(
+        original, benign_local, protected_functions=["keep_me", "Calc.stable"], tests=["assert target(2) == 21"]
+    )
+    assert ok_res["passed"] is True and ok_res["protected_intact"] is True
+
+    # All adversarial rebinding / compound-body / conditional-move / delete / import / global patches MUST fail.
+    bad_variants = [
+        original + "\nkeep_me = lambda x: 999\n",
+        original + "\nkeep_me: object = lambda x: 999\n",
+        original + "\nkeep_me += 1\n",
+        original + "\ndel keep_me\n",
+        original + "\nimport math as keep_me\n",
+        original + "\nfrom math import sin as keep_me\n",
+        original + "\nif True:\n    def keep_me(x: int) -> int:\n        return 999\n",
+        original + "\ntry:\n    pass\nfinally:\n    keep_me = lambda x: 0\n",
+        original + "\nwith open('/dev/null') as keep_me:\n    pass\n",
+        original + "\nfor keep_me in [1]:\n    pass\n",
+        original + "\nwhile False:\n    keep_me = 1\n",
+        original + "\nmatch 1:\n    case _:\n        keep_me = 1\n",
+        original + "\ndef sneak():\n    global keep_me\n    keep_me = lambda x: 0\n",
+        original.replace("def keep_me(x: int) -> int:\n    return x * 10", "if False:\n    def keep_me(x: int) -> int:\n        return x * 10"),
+        original + "\nCalc.stable = lambda self, y: 999\n",
+    ]
+    for idx, bad_src in enumerate(bad_variants):
+        res = evaluate_protected_patch(
+            original, bad_src, protected_functions=["keep_me", "Calc.stable"], tests=["assert True"]
+        )
+        assert res["passed"] is False and res["protected_intact"] is False, (idx, res)
+        assert res["modified_protected"], (idx, res)
+
+    # P2: reject bare str/bytes/bytearray on completion_ids.
+    for bad_cids in ("1234", b"\x01\x02", bytearray(b"\x01")):
+        with pytest.raises(TypeError, match="sequence of ints"):
+            evaluate_coding_completions(
+                [{"id": "1", "prompt": "p", "tests": ["assert True"]}],
+                [{"text": "x = 1", "completion_ids": bad_cids}],
+                think_close_token_id=1,
+            )
+
+    # P2: explicit completion_tokens takes precedence over stripped completion_ids length.
+    ev = evaluate_coding_completions(
+        [{"id": "1", "prompt": "p", "tests": ["assert True"]}],
+        [{"text": "x = 1", "completion_ids": [1, 2], "completion_tokens": 17}],
+        think_close_token_id=2,
+        bf16_mean_tokens=10.0,
+    )
+    assert ev["mean_completion_tokens"] == pytest.approx(17.0)
+    assert ev["cot_token_inflation_ratio"] == pytest.approx(1.7)
+    assert ev["think_close_rate"] == 1.0
+
+    # P2: anchored def / check( + signature-only prompt (no docstring) + extracted from __future__ import.
+    items_p2 = [
+        {
+            "id": "nodoc",
+            "benchmark": "humaneval_plus",
+            "prompt": "from typing import List\n\ndef add_all(xs: List[int]) -> int:\n",
+            "entry_point": "add_all",
+            "test": "def check(candidate):\n    # check(add_all) in comment; indented ref below:\n    def inner():\n        return check(add_all)\n    assert candidate([1, 2, 3]) == 6\n",
+        },
+        {
+            "id": "nested_def_body",
+            "benchmark": "humaneval_plus",
+            "prompt": "def outer(x: int) -> int:\n    \"\"\"Return x + 1.\"\"\"\n",
+            "entry_point": "outer",
+            "test": "def check(candidate):\n    assert candidate(4) == 5\n",
+        },
+    ]
+    comps_p2 = [
+        "```python\nfrom __future__ import annotations\n\ndef add_all(xs: list[int]) -> int:\n    return sum(xs)\n```",
+        # Indented helper with same name inside body must NOT be treated as top-level def outer.
+        "    def outer(y):\n        return y + 1\n    return outer(x)\n",
+    ]
+    res_p2 = evaluate_coding_completions(items_p2, comps_p2)
+    assert res_p2["pass_at_1"] == 1.0, res_p2

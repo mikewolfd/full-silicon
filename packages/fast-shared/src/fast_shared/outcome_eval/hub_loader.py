@@ -1272,6 +1272,9 @@ def load_livebench_reasoning(
     )
 
 
+_CODING_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
 def _require_allowed_coding_license(dataset_key: str, ds: Mapping[str, Any]) -> None:
     """Enforce permissive license allowlist for coding benchmarks before any network/file access."""
     lic = str(ds.get("license") or "").strip().lower()
@@ -1279,6 +1282,18 @@ def _require_allowed_coding_license(dataset_key: str, ds: Mapping[str, Any]) -> 
         raise ValueError(
             f"Refusing coding dataset {dataset_key!r} with unapproved license {ds.get('license')!r}; "
             f"allowed={sorted(ALLOWED_CODING_LICENSES)}"
+        )
+
+
+def _require_pinned_coding_file(dataset_key: str, ds: Mapping[str, Any], filename: str) -> None:
+    """Fail closed unless ``filename`` has a non-empty 64-char hex ``sha256`` in ``pinned_files``."""
+    pinned = ds.get("pinned_files")
+    meta = pinned.get(filename) if isinstance(pinned, Mapping) else None
+    sha = meta.get("sha256") if isinstance(meta, Mapping) else None
+    if not isinstance(sha, str) or _CODING_SHA256_RE.fullmatch(sha) is None:
+        raise ValueError(
+            f"Refusing unpinned coding dataset file {dataset_key!r}/{filename!r}: "
+            "missing valid 64-char hex sha256 in pinned_files"
         )
 
 
@@ -1315,6 +1330,7 @@ def load_mbpp(
         filename = str(ds["files"][0])
     else:
         filename = f"{config}/{split}-00000-of-00001.parquet"
+    _require_pinned_coding_file("mbpp", ds, filename)
     p = download_pinned_file(
         "mbpp", filename, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
     )
@@ -1383,8 +1399,13 @@ def load_humaneval_plus(
         raise PermissionError("Refusing gated dataset 'humaneval_plus'")
     _require_allowed_coding_license("humaneval_plus", ds)
 
+    files = ds.get("files") or ()
+    if not files:
+        raise ValueError("Refusing coding dataset 'humaneval_plus': missing files list in lockfile")
+    filename = str(files[0])
+    _require_pinned_coding_file("humaneval_plus", ds, filename)
     p = download_pinned_file(
-        "humaneval_plus", ds["files"][0], lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
+        "humaneval_plus", filename, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
     )
     rows = read_jsonl_rows(p) if p.suffix == ".jsonl" else read_parquet_rows(p)
     items: list[dict[str, Any]] = []
