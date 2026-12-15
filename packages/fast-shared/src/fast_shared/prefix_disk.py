@@ -78,6 +78,8 @@ VALID_SNAPSHOT_CODECS: frozenset[str] = frozenset(
 )
 STATETIER_BLOB_CODEC: str = "statetier_vint8_v1"
 RHT128_STATETIER_BLOB_CODEC: str = "rht128_vint8_g32_fp16"
+EF4_GEOMETRY_TAG: str = "1.00_c15"
+_EF4_SCHEMA_MARKERS: frozenset[str] = frozenset({"gdn_i8ef4", "int8_ef4"})
 STATETIER_MIN_MATRIX_DIM: int = 32
 STATETIER_VALUE_AXIS: int = -2
 RHT128_MIN_KEY_DIM: int = 128
@@ -377,6 +379,60 @@ class _BlobEntry:
     statetier_scales_nbytes: int = 0
     rht128_eligible: bool = False
     rht128_layer_idx: int = -1
+
+
+def _is_ef4_packed_triple(c_node: Any, s_node: Any, e_node: Any) -> bool:
+    """Return True if `(c_node, s_node, e_node)` is a serialized 4D `(int8, bfloat16, uint16)` block-32 EF4 triple."""
+    if not (isinstance(c_node, dict) and isinstance(s_node, dict) and isinstance(e_node, dict)):
+        return False
+    if (
+        c_node.get("__t") != "mx"
+        or s_node.get("__t") != "mx"
+        or e_node.get("__t") != "mx"
+        or c_node.get("dt") != "int8"
+        or s_node.get("dt") != "bfloat16"
+        or e_node.get("dt") != "uint16"
+    ):
+        return False
+    c_sh = c_node.get("sh")
+    s_sh = s_node.get("sh")
+    e_sh = e_node.get("sh")
+    if not (isinstance(c_sh, list) and isinstance(s_sh, list) and isinstance(e_sh, list)):
+        return False
+    if len(c_sh) != 4 or len(s_sh) != 4 or len(e_sh) != 4:
+        return False
+    dk = int(c_sh[3])
+    return (
+        dk >= 32
+        and (dk % 32) == 0
+        and c_sh[:3] == s_sh[:3] == e_sh[:3]
+        and int(s_sh[3]) == dk // 32
+        and int(e_sh[3]) == dk // 4
+    )
+
+
+def _schema_has_ef4(schema: Any) -> bool:
+    """Return True if a serialized `.pfxd`/`.pfxs` schema tree contains an `int8_ef4` GDN state."""
+    if schema is None:
+        return False
+    stack: list[Any] = [schema]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if cur in _EF4_SCHEMA_MARKERS:
+                return True
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            if cur.get("__t") in ("tup", "lst"):
+                vals = cur.get("v")
+                if isinstance(vals, list):
+                    if len(vals) == 3 and _is_ef4_packed_triple(vals[0], vals[1], vals[2]):
+                        return True
+                    if len(vals) == 4 and _is_ef4_packed_triple(vals[1], vals[2], vals[3]):
+                        return True
+            stack.extend(cur.values())
+    return False
 
 
 class _SectionEncoder:
@@ -1836,6 +1892,13 @@ class PrefixDiskStore:
         ckey = _validate_key(str(hdr["chain_key"]))
         if path.stem != ckey:
             raise ValueError(f"Filename key {path.stem!r} != header chain_key {ckey!r}")
+        uses_ef4 = _schema_has_ef4(hdr.get("chunks_schema")) or (
+            has_snap and _schema_has_ef4(hdr.get("snapshot_schema"))
+        )
+        if uses_ef4 and hdr.get("ef4_geom") != EF4_GEOMETRY_TAG:
+            raise ValueError(
+                f"Incompatible int8_ef4 snapshot geometry {hdr.get('ef4_geom')!r} != {EF4_GEOMETRY_TAG!r}"
+            )
 
         meta = DiskEntryMeta(
             chain_key=ckey,
@@ -2423,6 +2486,8 @@ class PrefixDiskStore:
                 hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
                 hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
                 hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
+            if _schema_has_ef4(chunks_schema) or (has_snap and _schema_has_ef4(snap_schema)):
+                hdr_dict["ef4_geom"] = EF4_GEOMETRY_TAG
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
@@ -2629,6 +2694,8 @@ class PrefixDiskStore:
                 hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
                 hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
                 hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
+            if _schema_has_ef4(snap_schema):
+                hdr_dict["ef4_geom"] = EF4_GEOMETRY_TAG
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
@@ -3062,6 +3129,7 @@ __all__ = [
     "DEFAULT_LOOMKV_MIN_BYTES",
     "DEFAULT_MIN_DISK_TOKENS",
     "DEFAULT_SNAPSHOT_CODEC",
+    "EF4_GEOMETRY_TAG",
     "FILE_EXT",
     "FORMAT_VERSION",
     "LOOMKV_BLOB_CODEC",

@@ -178,6 +178,22 @@ def payload_nbytes(obj: Any) -> int:
     )
 
 
+def _release_payload(obj: Any) -> None:
+    """Invoke optional `.release()` lifecycle hook on evicted/cleared prefix payloads (e.g. SparsePrefixPagesChunk)."""
+    if obj is None:
+        return
+    rel = getattr(obj, "release", None)
+    if callable(rel):
+        rel()
+        return
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            _release_payload(item)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            _release_payload(val)
+
+
 def chain_key(parent_key: str, tokens: Sequence[int]) -> str:
     """Compute chained SHA-256 hex digest extending `parent_key` with one chunk of `int32` token IDs."""
     h = hashlib.sha256()
@@ -876,6 +892,8 @@ class PrefixTree:
                             self.evicted_nodes += 1
                             self.reclaimed_nodes += 1
                             reclaimed_ram += 1
+                            _release_payload(node.chunk)
+                            _release_payload(node.snapshot)
                             changed = True
             ds = self.disk_store
             disk_count = int(ds.release_session(sid, evict=evict)) if ds is not None else 0
@@ -928,9 +946,11 @@ class PrefixTree:
         if not wrote:
             return False
         if clear_ram:
+            old_snap = node.snapshot
             self._bytes_held = max(0, self._bytes_held - node.snapshot_bytes)
             node.snapshot = None
             node.snapshot_bytes = 0
+            _release_payload(old_snap)
         node.snapshot_on_disk = True
         self.demoted_snapshots += 1
         return True
@@ -1343,6 +1363,8 @@ class PrefixTree:
         if collected is None:
             return False
         seg, parent_disk_key = collected
+        if any(getattr(nd.chunk, "_is_ephemeral_gpu_pages", False) for _, nd in seg):
+            return False
         if evict_from_ram:
             # Guarantee no sibling branch in RAM would be orphaned by evicting seg[:-1] or seg[-1].
             for _, nd in seg[:-1]:
@@ -1390,6 +1412,8 @@ class PrefixTree:
                 self._nodes.pop(k, None)
                 self._bytes_held = max(0, self._bytes_held - nd.total_bytes)
                 self.evicted_nodes += 1
+                _release_payload(nd.chunk)
+                _release_payload(nd.snapshot)
         return True
 
     def flush_to_disk(self) -> int:
@@ -1451,6 +1475,8 @@ class PrefixTree:
             if existing is not None:
                 if existing.tokens != tok_tup:
                     return None
+                if not callable(chunk) and chunk is not existing.chunk:
+                    _release_payload(chunk)
                 self._clock += 1
                 existing.last_used = self._clock
                 if session_id is not None:
@@ -1529,6 +1555,8 @@ class PrefixTree:
                 self._bytes_held = max(0, self._bytes_held - node.total_bytes)
                 if node.parent is not None and node.parent in self._nodes:
                     self._nodes[node.parent].children = max(0, self._nodes[node.parent].children - 1)
+                _release_payload(node.chunk)
+                _release_payload(node.snapshot)
                 removed += 1
         return removed
 
@@ -1614,6 +1642,7 @@ class PrefixTree:
             self._session_pin_keys.clear()
             freed = self._bytes_held
             self.evicted_nodes += len(self._nodes)
+            old_nodes = list(self._nodes.values())
             self._nodes.clear()
             self._session_nodes.clear()
             self._reclaimable_nodes.clear()
@@ -1622,8 +1651,14 @@ class PrefixTree:
             self._seen_first_chunks.clear()
             self._last_admitted_disk_key = None
             freed += self._header_bytes_held
+            old_headers = list(self._headers.values())
             self._headers.clear()
             self._header_bytes_held = 0
+            for nd in old_nodes:
+                _release_payload(nd.chunk)
+                _release_payload(nd.snapshot)
+            for _, hdr_payload, _ in old_headers:
+                _release_payload(hdr_payload)
             return freed
 
     shed = clear
@@ -1691,13 +1726,15 @@ class PrefixTree:
             old = self._headers.pop(key, None)
             if old is not None:
                 self._header_bytes_held -= int(old[2])
+                _release_payload(old[1])
             while self._headers and (
                 len(self._headers) >= self.max_header_entries
                 or (self._header_bytes_held + size) > self.max_header_bytes
             ):
-                _, (_, _, vic_bytes) = self._headers.popitem(last=False)
+                _, (_, vic_payload, vic_bytes) = self._headers.popitem(last=False)
                 self._header_bytes_held -= int(vic_bytes)
                 self.header_evictions += 1
+                _release_payload(vic_payload)
             if (self._header_bytes_held + size) > self.max_header_bytes:
                 return False
             self._headers[key] = (n_tok, payload, size)
@@ -1857,6 +1894,8 @@ class PrefixTree:
                 self._bytes_held -= victim.total_bytes
                 self.evicted_nodes += 1
                 self.reclaimed_nodes += 1
+                _release_payload(victim.chunk)
+                _release_payload(victim.snapshot)
 
         if self._bytes_held + needed_bytes <= self.byte_budget:
             return True
@@ -1911,6 +1950,8 @@ class PrefixTree:
                 self._nodes[victim.parent].children -= 1
             self._bytes_held -= victim.total_bytes
             self.evicted_nodes += 1
+            _release_payload(victim.chunk)
+            _release_payload(victim.snapshot)
         return self._bytes_held + needed_bytes <= self.byte_budget
 
 
