@@ -11,9 +11,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["std"]
+default = ["std", "query-enc"]
 std = []
 test-util = []
+wasm-simd = []
+query-enc = []
+starse = []
 
 [dependencies]
 bytemuck.workspace = true
