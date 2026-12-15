@@ -5,11 +5,10 @@ Pure Python 3.12+ standard library core (zero MLX, numpy, or fast_shared imports
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
-
 __version__ = "0.1.0"
 
-if TYPE_CHECKING:
+if False:  # pragma: no cover — static type-checking exports without eager `typing` import (~4.5 ms saved)
+    from ._mlx_pause_hook import get_mlx_pause_hook_dir as get_mlx_pause_hook_dir
     from .agent import (
         AgentConfig as AgentConfig,
         WorkerAgent as WorkerAgent,
@@ -25,6 +24,21 @@ if TYPE_CHECKING:
     from .coordinator import (
         CoordinatorConfig as CoordinatorConfig,
         CoordinatorServer as CoordinatorServer,
+    )
+    from .discovery import (
+        DEFAULT_BONJOUR_SERVICE_TYPE as DEFAULT_BONJOUR_SERVICE_TYPE,
+        BonjourAdvertiser as BonjourAdvertiser,
+        DiscoveredCoordinator as DiscoveredCoordinator,
+        decode_txt_record as decode_txt_record,
+        discover_coordinators as discover_coordinators,
+        encode_txt_record as encode_txt_record,
+    )
+    from .executor import (
+        DarwinPowerAssertion as DarwinPowerAssertion,
+        ExecutionReceipt as ExecutionReceipt,
+        ExecutionSpec as ExecutionSpec,
+        JobExecutor as JobExecutor,
+        RunningProcessHandle as RunningProcessHandle,
     )
     from .models import (
         ACTIVE_JOB_STATES as ACTIVE_JOB_STATES,
@@ -54,6 +68,7 @@ if TYPE_CHECKING:
         QuiesceMode as QuiesceMode,
         WorkloadClass as WorkloadClass,
         apply_profile as apply_profile,
+        assess_launch_and_timing as assess_launch_and_timing,
         compute_code_fingerprint as compute_code_fingerprint,
         compute_valid_row61 as compute_valid_row61,
         effective_wall_timeout_sec as effective_wall_timeout_sec,
@@ -88,6 +103,10 @@ if TYPE_CHECKING:
         ValidationError as ValidationError,
         error_from_http as error_from_http,
     )
+    from .placement import (
+        apply_darwin_io_policy as apply_darwin_io_policy,
+        set_darwin_pid_bg as set_darwin_pid_bg,
+    )
     from .scheduler import (
         AdmissionDecision as AdmissionDecision,
         BoPFAgedSJFPolicy as BoPFAgedSJFPolicy,
@@ -96,12 +115,16 @@ if TYPE_CHECKING:
         SchedulingPolicy as SchedulingPolicy,
         SelectionResult as SelectionResult,
         estimate_queue_etas as estimate_queue_etas,
+        find_gpu_pause_preemption_candidates as find_gpu_pause_preemption_candidates,
     )
     from .store import StateStore as StateStore
     from .sync import (
         HttpBundleSyncer as HttpBundleSyncer,
         LocalCwdSyncer as LocalCwdSyncer,
+        clonefile_darwin as clonefile_darwin,
+        set_fd_nocache as set_fd_nocache,
     )
+    from .telemetry import DarwinKernelEventMonitor as DarwinKernelEventMonitor
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     # models
@@ -132,6 +155,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "TERMINAL_JOB_STATES": ("models", "TERMINAL_JOB_STATES"),
     "WorkloadClass": ("models", "WorkloadClass"),
     "apply_profile": ("models", "apply_profile"),
+    "assess_launch_and_timing": ("models", "assess_launch_and_timing"),
     "compute_code_fingerprint": ("models", "compute_code_fingerprint"),
     "compute_valid_row61": ("models", "compute_valid_row61"),
     "effective_wall_timeout_sec": ("models", "effective_wall_timeout_sec"),
@@ -172,8 +196,27 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SchedulingPolicy": ("scheduler", "SchedulingPolicy"),
     "SelectionResult": ("scheduler", "SelectionResult"),
     "estimate_queue_etas": ("scheduler", "estimate_queue_etas"),
+    "find_gpu_pause_preemption_candidates": ("scheduler", "find_gpu_pause_preemption_candidates"),
     # store
     "StateStore": ("store", "StateStore"),
+    # native Darwin & cooperative GPU pause primitives
+    "BonjourAdvertiser": ("discovery", "BonjourAdvertiser"),
+    "DEFAULT_BONJOUR_SERVICE_TYPE": ("discovery", "DEFAULT_BONJOUR_SERVICE_TYPE"),
+    "DarwinKernelEventMonitor": ("telemetry", "DarwinKernelEventMonitor"),
+    "DarwinPowerAssertion": ("executor", "DarwinPowerAssertion"),
+    "DiscoveredCoordinator": ("discovery", "DiscoveredCoordinator"),
+    "ExecutionReceipt": ("executor", "ExecutionReceipt"),
+    "ExecutionSpec": ("executor", "ExecutionSpec"),
+    "JobExecutor": ("executor", "JobExecutor"),
+    "RunningProcessHandle": ("executor", "RunningProcessHandle"),
+    "apply_darwin_io_policy": ("placement", "apply_darwin_io_policy"),
+    "clonefile_darwin": ("sync", "clonefile_darwin"),
+    "decode_txt_record": ("discovery", "decode_txt_record"),
+    "discover_coordinators": ("discovery", "discover_coordinators"),
+    "encode_txt_record": ("discovery", "encode_txt_record"),
+    "get_mlx_pause_hook_dir": ("_mlx_pause_hook", "get_mlx_pause_hook_dir"),
+    "set_darwin_pid_bg": ("placement", "set_darwin_pid_bg"),
+    "set_fd_nocache": ("sync", "set_fd_nocache"),
     # coordinator & client (Wave 2A)
     "CoordinatorConfig": ("coordinator", "CoordinatorConfig"),
     "CoordinatorServer": ("coordinator", "CoordinatorServer"),
@@ -192,7 +235,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = ["__version__", *sorted(_EXPORTS.keys())]
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> object:
     target = _EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

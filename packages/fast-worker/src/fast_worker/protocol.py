@@ -69,6 +69,8 @@ ROUTE_JOBS = "/v1/jobs"
 ROUTE_JOB = "/v1/jobs/{job_id}"
 ROUTE_JOB_CANCEL = "/v1/jobs/{job_id}/cancel"
 ROUTE_JOB_PREEMPT = "/v1/jobs/{job_id}/preempt"
+ROUTE_JOB_PAUSE = "/v1/jobs/{job_id}/pause"
+ROUTE_JOB_RESUME = "/v1/jobs/{job_id}/resume"
 ROUTE_JOBS_CLAIM = "/v1/jobs/claim"
 ROUTE_JOB_HEARTBEAT = "/v1/jobs/{job_id}/heartbeat"
 ROUTE_JOB_RELEASE = "/v1/jobs/{job_id}/release"
@@ -115,6 +117,14 @@ def job_cancel_path(job_id: str) -> str:
 
 def job_preempt_path(job_id: str) -> str:
     return f"/v1/jobs/{_q(job_id)}/preempt"
+
+
+def job_pause_path(job_id: str) -> str:
+    return f"/v1/jobs/{_q(job_id)}/pause"
+
+
+def job_resume_path(job_id: str) -> str:
+    return f"/v1/jobs/{_q(job_id)}/resume"
 
 
 def job_heartbeat_path(job_id: str) -> str:
@@ -361,6 +371,8 @@ class JobHeartbeatPayload:
     paused_since: float | None = None
     paused_sec: float | None = None
     paused_count: int | None = None
+    paused: bool | None = None
+    paused_gpu_uma_mib: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -382,6 +394,10 @@ class JobHeartbeatPayload:
             payload["paused_sec"] = float(self.paused_sec)
         if self.paused_count is not None:
             payload["paused_count"] = int(self.paused_count)
+        if self.paused is not None:
+            payload["paused"] = bool(self.paused)
+        if self.paused_gpu_uma_mib is not None:
+            payload["paused_gpu_uma_mib"] = float(self.paused_gpu_uma_mib)
         return payload
 
     @classmethod
@@ -422,6 +438,14 @@ class JobHeartbeatPayload:
             if raw_paused_count is not None
             else None
         )
+        raw_paused = data.get("paused")
+        if raw_paused is not None and not isinstance(raw_paused, bool):
+            raise ValidationError("paused must be a boolean or None")
+        paused_gpu_uma_mib = _wire_float(
+            data.get("paused_gpu_uma_mib"), "paused_gpu_uma_mib", allow_none=True
+        )
+        if paused_gpu_uma_mib is not None and paused_gpu_uma_mib < 0.0:
+            raise ValidationError("paused_gpu_uma_mib must be >= 0")
         return cls(
             node_id=node_id,
             fencing_token=fencing_token,
@@ -433,6 +457,8 @@ class JobHeartbeatPayload:
             paused_since=paused_since,
             paused_sec=max(0.0, paused_sec) if paused_sec is not None else None,
             paused_count=max(0, paused_count) if paused_count is not None else None,
+            paused=raw_paused,
+            paused_gpu_uma_mib=paused_gpu_uma_mib,
         )
 
 
@@ -564,12 +590,14 @@ class LeaseHeartbeatResult:
     preempted_by: str | None = None
     lease_expires_at: float | None = None
     reason: str = ""
+    pause_requested: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "abort": bool(self.abort),
             "cancel_requested": bool(self.cancel_requested),
             "preempt_requested": bool(self.preempt_requested),
+            "pause_requested": bool(self.pause_requested),
             "lease_expires_at": (
                 float(self.lease_expires_at)
                 if self.lease_expires_at is not None
@@ -599,6 +627,9 @@ class LeaseHeartbeatResult:
                 data.get("lease_expires_at"), "lease_expires_at", allow_none=True
             ),
             reason=str(data.get("reason", "")),
+            pause_requested=_wire_bool(
+                data.get("pause_requested", False), "pause_requested"
+            ),
         )
 
 
@@ -889,6 +920,8 @@ class CoordinatorClient(Protocol):
         paused_since: float | None = None,
         paused_sec: float | None = None,
         paused_count: int | None = None,
+        paused: bool | None = None,
+        paused_gpu_uma_mib: float | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
         ...

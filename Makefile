@@ -251,6 +251,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_yoiv_partc_topk_grammar_mc_cpu.py \
 		packages/fast-shared/tests/test_6n66_uma_fallback_and_batched_topk_cpu.py \
 		packages/fast-shared/tests/test_a5v7_ignore_eos_all4_cpu.py \
+		packages/fast-shared/tests/test_io_hygiene_and_pressure_evict_cpu.py \
 		packages/fast-decision-models/tests/test_constraints_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_rk3_audit_mode_cpu.py \
 		packages/fast-decision-models/tests/test_kev_gdn_wy_dispatch_cpu.py \
@@ -488,7 +489,10 @@ test-cpu: hw-check
 		packages/fast-worker/tests/test_agent_runtime_cpu.py \
 		packages/fast-worker/tests/test_resident_cpu.py \
 		packages/fast-worker/tests/test_protected_cpu.py \
-		packages/fast-worker/tests/test_cli_and_sync_cpu.py; \
+		packages/fast-worker/tests/test_cli_and_sync_cpu.py \
+		packages/fast-worker/tests/test_darwin_native_primitives_cpu.py \
+		packages/fast-worker/tests/test_gpu_pause_and_executor_native_cpu.py \
+		packages/fast-worker/tests/test_wave2b_pause_bonjour_pressure_cpu.py; \
 	rc6=$$?; \
 	echo "=== test-cpu group summary ==="; \
 	echo "  group 1a (shared/decision/emb2/gpt-oss CPU): exit $$rc1a"; \

@@ -2336,6 +2336,68 @@ def test_fs_lucn_head_bundle_dedup_and_legacy_405_fallback(
         legacy_thread.join(timeout=2.0)
 
 
+def test_head_bundle_does_not_resurrect_gc_deleted_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HEAD /v1/bundles/{sha256} must return 404 without inserting a phantom DB row if GC wins."""
+    from fast_worker.protocol import NotFoundError
+    from fast_worker.sync import pack_bundle
+
+    ws = tmp_path / "ws_gc"
+    ws.mkdir()
+    (ws / "main.py").write_text("print('gc-race')\n", encoding="utf-8")
+    payload, sha = pack_bundle(ws)
+
+    with _make_server(tmp_path / "coord_head_gc") as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.upload_bundle(payload, sha256=sha)
+        before = srv.store.get_bundle(sha)
+        orig_ts = float(before["created_at"])
+
+        # Monotonic touch_bundle semantics & size guard.
+        assert srv.store.touch_bundle(sha, now=orig_ts - 500.0) is True
+        assert float(srv.store.get_bundle(sha)["created_at"]) == orig_ts
+        assert srv.store.touch_bundle(sha, expected_size_bytes=len(payload) + 1) is False
+        assert srv.store.touch_bundle(sha, expected_size_bytes=len(payload), now=orig_ts + 50.0) is True
+        assert float(srv.store.get_bundle(sha)["created_at"]) == orig_ts + 50.0
+
+        # Simulate GC deleting the tarball and DB row after HEAD's get_bundle/stat,
+        # immediately before touch_bundle acquires the store write lock.
+        orig_touch = srv.store.touch_bundle
+        bundle_file = srv._bundles_dir / f"{sha}.tar.gz"
+        assert bundle_file.is_file()
+        raced = False
+
+        def _racy_touch(
+            bundle_id: str,
+            *,
+            expected_size_bytes: int | None = None,
+            now: float | None = None,
+        ) -> bool:
+            nonlocal raced
+            if not raced and bundle_id == sha:
+                raced = True
+                with srv.store._write_tx() as tx:
+                    bundle_file.unlink()
+                    tx.execute("DELETE FROM bundles WHERE bundle_id = ?", (sha,))
+            return orig_touch(bundle_id, expected_size_bytes=expected_size_bytes, now=now)
+
+        monkeypatch.setattr(srv.store, "touch_bundle", _racy_touch)
+        assert client.bundle_exists(sha) is False
+        assert raced is True
+        assert not bundle_file.exists()
+        with pytest.raises(NotFoundError):
+            srv.store.get_bundle(sha)
+
+        # Subsequent upload_bundle sees the 404 and cleanly re-uploads the tarball + row.
+        reup = client.upload_bundle(payload, sha256=sha)
+        assert reup["bundle_id"] == sha
+        assert not reup.get("deduplicated", False)
+        assert bundle_file.is_file()
+        assert srv.store.get_bundle(sha)["size_bytes"] == len(payload)
+
+
 
 
 

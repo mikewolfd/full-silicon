@@ -20,6 +20,8 @@ import re
 import secrets
 import socket
 import sqlite3
+import stat
+import sys
 import threading
 import time
 from typing import Any
@@ -309,6 +311,7 @@ class CoordinatorConfig:
     reap_interval_sec: float = 2.0
     node_stale_sec: float = 15.0
     gc_interval_sec: float = 60.0
+    advertise_bonjour: bool | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.state_dir, str):
@@ -1069,6 +1072,16 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                         raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
                     self._handle_preempt_job(job_id)
                     return
+                if action == "pause":
+                    if method != "POST":
+                        raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+                    self._handle_pause_job(job_id, paused=True)
+                    return
+                if action == "resume":
+                    if method != "POST":
+                        raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+                    self._handle_pause_job(job_id, paused=False)
+                    return
                 if action == "heartbeat":
                     if method != "POST":
                         raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
@@ -1145,6 +1158,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             payload["instance_id"] = coord.instance_id
             payload["code_fingerprint"] = coord.code_fingerprint
             payload["uptime_sec"] = round(max(0.0, time.monotonic() - coord._started_mono), 3)
+            payload["node_id"] = coord.bonjour_node_id
         self._send_json(200, payload)
 
     def _handle_status(self, query: dict[str, list[str]]) -> None:
@@ -1374,6 +1388,13 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             coord._notify_job_state_change()
         self._send_json(200, job.to_dict())
 
+    def _handle_pause_job(self, job_id: str, *, paused: bool) -> None:
+        self._read_json_body(allow_empty=True)
+        coord = self.server.coordinator
+        job = coord.store.request_pause_job(job_id, paused=paused)
+        coord._notify_job_state_change()
+        self._send_json(200, job.to_dict())
+
     def _handle_claim_job(self) -> None:
         coord = self.server.coordinator
         body = self._read_json_body()
@@ -1422,6 +1443,8 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             paused_since=hb.paused_since,
             paused_sec=hb.paused_sec,
             paused_count=hb.paused_count,
+            paused=hb.paused,
+            paused_gpu_uma_mib=hb.paused_gpu_uma_mib,
         )
         payload = LeaseHeartbeatResult(
             abort=bool(res["abort"]),
@@ -1429,6 +1452,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             preempt_requested=bool(res.get("preempt_requested", False)),
             preempted_by=res.get("preempted_by"),
             lease_expires_at=res["lease_expires_at"],
+            pause_requested=bool(res.get("pause_requested", False)),
         )
         self._send_json(200, payload.to_dict())
 
@@ -1597,7 +1621,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         if head_only:
             try:
                 st = target.stat()
-                if not target.is_file():
+                if not stat.S_ISREG(st.st_mode):
                     raise NotFoundError(f"bundle {bundle_id!r} not found")
                 size = st.st_size
             except FileNotFoundError as exc:
@@ -1605,8 +1629,13 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             recorded_size = int(meta.get("size_bytes", -1))
             if recorded_size >= 0 and size != recorded_size:
                 raise NotFoundError(f"bundle {bundle_id!r} not found")
-            # Refresh bundle timestamp so disk GC respects recent dedup reuse.
-            coord.store.record_bundle(bundle_id=bundle_id, sha256=bundle_id, size_bytes=size)
+            # Atomically refresh created_at only if the row still exists (never upsert
+            # a phantom row if concurrent GC just deleted the file and DB record).
+            if not coord.store.touch_bundle(
+                bundle_id,
+                expected_size_bytes=size if recorded_size >= 0 else None,
+            ):
+                raise NotFoundError(f"bundle {bundle_id!r} not found")
             self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", CONTENT_TYPE_OCTET_STREAM)
@@ -1739,6 +1768,7 @@ class CoordinatorServer:
         self._closed: bool = False
         self._wrote_daemon_json: bool = False
         self._local_node_id: str | None = None
+        self._bonjour_advertiser: Any | None = None
 
     @staticmethod
     def _validate_config(config: CoordinatorConfig) -> None:
@@ -1778,6 +1808,8 @@ class CoordinatorServer:
             raise CoordinatorConfigError("node_stale_sec must be a finite number > 0")
         if not _is_finite_positive(config.gc_interval_sec):
             raise CoordinatorConfigError("gc_interval_sec must be a finite number > 0")
+        if config.advertise_bonjour is not None and not isinstance(config.advertise_bonjour, bool):
+            raise CoordinatorConfigError("advertise_bonjour must be a boolean or None")
 
     def __enter__(self) -> CoordinatorServer:
         self.start()
@@ -1948,13 +1980,124 @@ class CoordinatorServer:
         _atomic_write_bytes(self._token_path, (generated + "\n").encode("utf-8"), 0o600)
         self._token = generated
 
-    def set_local_node_id(self, node_id: str | None) -> None:
-        """Record the embedded local agent's ``node_id`` in ``daemon.json``."""
-        cleaned = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+    @property
+    def bonjour_node_id(self) -> str:
+        """Canonical coordinator node ID shared by Bonjour TXT and authenticated ``/v1/health``."""
         with self._lifecycle_lock:
+            local = self._local_node_id
+        if local:
+            return local
+        raw_host = socket.gethostname().split(".", 1)[0].strip()
+        safe_host = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_host).strip("-._")
+        return safe_host or f"coord-{self._instance_id[:8]}"
+
+    @property
+    def bonjour_advertising(self) -> bool:
+        with self._lifecycle_lock:
+            adv = self._bonjour_advertiser
+            return bool(adv is not None and getattr(adv, "is_running", False))
+
+    def _should_advertise_bonjour(self) -> bool:
+        if self._config.advertise_bonjour is True:
+            return True
+        if self._config.advertise_bonjour is False:
+            return False
+        return (
+            sys.platform == "darwin"
+            and not is_loopback_host(self._config.bind_host)
+            and os.environ.get("FAST_WORKER_BONJOUR", "1").strip() != "0"
+        )
+
+    def _start_bonjour(self) -> bool:
+        if not self._should_advertise_bonjour():
+            return False
+        with self._lifecycle_lock:
+            if self._closed:
+                return False
+            old_adv = self._bonjour_advertiser
+            self._bonjour_advertiser = None
+            node_or_host = self.bonjour_node_id
+            port = self._actual_port
+        if old_adv is not None:
+            try:
+                old_adv.stop()
+            except Exception:
+                _LOGGER.debug("Bonjour advertisement stop failed", exc_info=True)
+        try:
+            from . import __version__ as fw_version
+            from .discovery import BonjourAdvertiser
+
+            txt: dict[str, str] = {
+                "node_id": node_or_host,
+                "ver": str(fw_version),
+                "proto": "http",
+            }
+            advertiser = BonjourAdvertiser(
+                name=f"fast-worker-{node_or_host}",
+                port=port,
+                txt=txt,
+                scheme="http",
+            )
+            if not advertiser.start():
+                advertiser.stop()
+                return False
+        except Exception:
+            _LOGGER.debug("Bonjour advertisement startup skipped/failed", exc_info=True)
+            return False
+
+        discard_new = False
+        replaced_adv: Any | None = None
+        with self._lifecycle_lock:
+            if self._closed or self.bonjour_node_id != node_or_host:
+                discard_new = True
+            else:
+                replaced_adv = self._bonjour_advertiser
+                self._bonjour_advertiser = advertiser
+        if discard_new:
+            try:
+                advertiser.stop()
+            except Exception:
+                pass
+            return False
+        if replaced_adv is not None:
+            try:
+                replaced_adv.stop()
+            except Exception:
+                pass
+        return True
+
+    def _stop_bonjour(self) -> None:
+        with self._lifecycle_lock:
+            adv = self._bonjour_advertiser
+            self._bonjour_advertiser = None
+        if adv is not None:
+            try:
+                adv.stop()
+            except Exception:
+                _LOGGER.debug("Bonjour advertisement stop failed", exc_info=True)
+
+    def set_local_node_id(self, node_id: str | None) -> None:
+        """Record the embedded local agent's ``node_id`` in ``daemon.json`` and Bonjour TXT."""
+        cleaned = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        old_adv: Any | None = None
+        restart_bonjour = False
+        with self._lifecycle_lock:
+            changed = cleaned != self._local_node_id
             self._local_node_id = cleaned
-            if self._started and not self._closed and self._config.write_daemon_json:
-                self._write_daemon_json()
+            if self._started and not self._closed:
+                if self._config.write_daemon_json:
+                    self._write_daemon_json()
+                if changed and self._should_advertise_bonjour():
+                    old_adv = self._bonjour_advertiser
+                    self._bonjour_advertiser = None
+                    restart_bonjour = True
+        if old_adv is not None:
+            try:
+                old_adv.stop()
+            except Exception:
+                _LOGGER.debug("Bonjour advertisement stop failed", exc_info=True)
+        if restart_bonjour:
+            self._start_bonjour()
 
     def _write_daemon_json(self) -> None:
         payload: dict[str, Any] = {
@@ -2076,12 +2219,14 @@ class CoordinatorServer:
                 maint_thread.start()
                 maint_thread_started = True
 
-                # 6. Post-bind only: atomically write 0o600 daemon.json.
+                # 6. Post-bind only: atomically write 0o600 daemon.json and start Bonjour if enabled.
                 if self._config.write_daemon_json:
                     self._write_daemon_json()
+                self._start_bonjour()
 
                 self._started = True
             except BaseException:
+                self._stop_bonjour()
                 self._shutdown_event.set()
                 self._log_hub.notify_all()
                 if httpd is not None:
@@ -2147,6 +2292,15 @@ class CoordinatorServer:
             http_thread = self._http_thread
             maint_thread = self._maint_thread
             store = self._store
+            bonjour_adv = self._bonjour_advertiser
+            self._bonjour_advertiser = None
+
+        # 0. Stop Bonjour advertisement immediately so peers stop seeing this endpoint.
+        if bonjour_adv is not None:
+            try:
+                bonjour_adv.stop()
+            except Exception:
+                pass
 
         # 1. Signal shutdown and immediately wake every active log long-poller.
         self._shutdown_event.set()
@@ -2180,6 +2334,14 @@ class CoordinatorServer:
         self._httpd = None
         self._http_thread = None
         self._maint_thread = None
+
+    def stop(self) -> None:
+        """Alias for ``shutdown()``."""
+        self.shutdown()
+
+    def close(self) -> None:
+        """Alias for ``shutdown()``."""
+        self.shutdown()
 
 
 __all__ = [

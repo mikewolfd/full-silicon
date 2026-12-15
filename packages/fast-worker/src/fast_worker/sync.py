@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+import errno
 import fnmatch
 import gzip
 import hashlib
@@ -162,8 +163,106 @@ _SAFE_REMOTE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _SAFE_REMOTE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
 _RSYNC_SSH_KEEPALIVE_CMD = "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes"
 _SHA256_CHUNK_BYTES = 1024 * 1024
+_NOCACHE_MIN_BYTES = 16 * 1024 * 1024
+_DARWIN_F_NOCACHE = 48
+_DARWIN_CLONE_NOFOLLOW = 0x0001
+_LAST_CLONEFILE_ERRNO = threading.local()
 _RSYNC_PROBE_LOCK = threading.Lock()
 _RSYNC_PROTECT_ARGS_CACHE: dict[str, bool] = {}
+
+_DARWIN_LIBSYSTEM_LOCK = threading.Lock()
+_DARWIN_LIBSYSTEM_LOADED = False
+_DARWIN_LIBSYSTEM: Any = None
+
+
+def _get_darwin_libsystem() -> Any:
+    """Lazy-load Darwin ``libSystem.B.dylib`` with ``clonefile(2)`` configured."""
+    global _DARWIN_LIBSYSTEM_LOADED, _DARWIN_LIBSYSTEM
+    if sys.platform != "darwin":
+        return None
+    if _DARWIN_LIBSYSTEM_LOADED:
+        return _DARWIN_LIBSYSTEM
+    with _DARWIN_LIBSYSTEM_LOCK:
+        if not _DARWIN_LIBSYSTEM_LOADED:
+            try:
+                import ctypes
+
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+                if hasattr(lib, "clonefile"):
+                    lib.clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                    lib.clonefile.restype = ctypes.c_int
+                _DARWIN_LIBSYSTEM = lib
+            except OSError:
+                _DARWIN_LIBSYSTEM = None
+            _DARWIN_LIBSYSTEM_LOADED = True
+    return _DARWIN_LIBSYSTEM
+
+
+def clonefile_darwin(src: Path | str, dst: Path | str) -> bool:
+    """Copy-on-write clone ``src`` to non-existent ``dst`` via Darwin ``clonefile(2)``."""
+    _LAST_CLONEFILE_ERRNO.value = 0
+    if sys.platform != "darwin":
+        return False
+    lib = _get_darwin_libsystem()
+    if lib is None or not hasattr(lib, "clonefile"):
+        return False
+    try:
+        import ctypes
+
+        ctypes.set_errno(0)
+        rc = int(lib.clonefile(os.fsencode(src), os.fsencode(dst), _DARWIN_CLONE_NOFOLLOW))
+        if rc == 0:
+            return True
+        _LAST_CLONEFILE_ERRNO.value = int(ctypes.get_errno())
+        return False
+    except Exception:
+        return False
+
+
+def set_fd_nocache(fd: int, enabled: bool = True) -> bool:
+    """Hint the OS page cache to bypass/drop pages for one-shot bulk reads on ``fd``.
+
+    On Darwin uses ``fcntl(fd, F_NOCACHE=48, 1|0)``.
+    On Linux uses ``os.posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)`` when ``enabled`` is True.
+    Degrades gracefully to ``False`` on unsupported platforms or OS errors.
+    """
+    if isinstance(fd, bool) or not isinstance(fd, int) or fd < 0:
+        return False
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1 if enabled else 0)
+            return True
+        except (OSError, AttributeError, ImportError):
+            return False
+    if sys.platform.startswith("linux"):
+        if not enabled:
+            return False
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            return True
+        except (OSError, AttributeError):
+            return False
+    return False
+
+
+def _read_file_bytes_nocache(path: Path | str) -> bytes:
+    """Read a file's bytes, bypassing/evicting OS page cache when >= 16 MiB."""
+    with open(path, "rb") as fh:
+        fd = fh.fileno()
+        is_large = False
+        try:
+            is_large = os.fstat(fd).st_size >= _NOCACHE_MIN_BYTES
+        except OSError:
+            is_large = False
+        if is_large and not sys.platform.startswith("linux"):
+            set_fd_nocache(fd, True)
+        try:
+            return fh.read()
+        finally:
+            if is_large and sys.platform.startswith("linux"):
+                set_fd_nocache(fd, True)
 
 
 class BundleTooLargeError(ValidationError):
@@ -1253,7 +1352,7 @@ def pack_bundle(
                     )
                     tf.addfile(ti)
                 else:
-                    file_bytes = full_path.read_bytes()
+                    file_bytes = _read_file_bytes_nocache(full_path)
                     ti = _make_deterministic_tarinfo(
                         rel_posix,
                         size=len(file_bytes),
@@ -1665,7 +1764,7 @@ def _pack_artifact_entries(
     with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for rel_posix, full_path in entries:
-                file_bytes = full_path.read_bytes()
+                file_bytes = _read_file_bytes_nocache(full_path)
                 mode = stat.S_IMODE(os.stat(full_path).st_mode)
                 ti = _make_deterministic_tarinfo(
                     rel_posix,
@@ -1896,7 +1995,18 @@ def _clone_dir_cow(
     *,
     runner: Callable[..., Any] | None = None,
 ) -> None:
-    """Clone ``src_dir`` to non-existent ``dst_dir`` via APFS ``cp -cR`` with safe fallback."""
+    """Clone ``src_dir`` to non-existent ``dst_dir`` via Darwin ``clonefile(2)`` / ``cp -cR`` with safe fallback."""
+    if dst_dir.exists() or dst_dir.is_symlink():
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst_dir))
+
+    if sys.platform == "darwin" and runner is None:
+        _LAST_CLONEFILE_ERRNO.value = 0
+        if clonefile_darwin(src_dir, dst_dir):
+            return
+        if getattr(_LAST_CLONEFILE_ERRNO, "value", 0) == errno.EEXIST:
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst_dir))
+        _remove_partial_dst(dst_dir)
+
     run_fn = runner if runner is not None else subprocess.run
 
     def _run_cp(cmd: list[str]) -> bool:
@@ -2017,6 +2127,9 @@ def overlay_cow_artifacts(
                         f"CoW overlay destination escapes target_dir after clone: {dst_dir}"
                     )
                 _audit_tree_within_boundary(real_dst, target_root)
+            except FileExistsError:
+                # Target already existed (including concurrent creation); never delete it.
+                continue
             except Exception:
                 _remove_partial_dst(dst_dir)
                 raise
@@ -2030,11 +2143,23 @@ def compute_file_sha256(path: Path | str, *, chunk_size: int = _SHA256_CHUNK_BYT
     h = hashlib.sha256()
     step = max(4096, int(chunk_size))
     with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(step)
-            if not chunk:
-                break
-            h.update(chunk)
+        fd = fh.fileno()
+        is_large = False
+        try:
+            is_large = os.fstat(fd).st_size >= _NOCACHE_MIN_BYTES
+        except OSError:
+            is_large = False
+        if is_large and not sys.platform.startswith("linux"):
+            set_fd_nocache(fd, True)
+        try:
+            while True:
+                chunk = fh.read(step)
+                if not chunk:
+                    break
+                h.update(chunk)
+        finally:
+            if is_large and sys.platform.startswith("linux"):
+                set_fd_nocache(fd, True)
     return h.hexdigest()
 
 
@@ -3168,12 +3293,14 @@ __all__ = [
     "RsyncArtifactSyncer",
     "WorkspaceSyncer",
     "build_artifact_sha256_manifest",
+    "clonefile_darwin",
     "compute_file_sha256",
     "discover_bundle_pythonpaths",
     "overlay_cow_artifacts",
     "pack_bundle",
     "pull_artifacts_rsync",
     "resolve_bundle_execution",
+    "set_fd_nocache",
     "syncer_for_mode",
     "unpack_bundle",
     "verify_sha256_manifest",
