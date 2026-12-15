@@ -34,8 +34,10 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -97,7 +99,11 @@ from .models import (
 )
 from .placement import (
     PlacementBackend,
+    MLX_CACHE_LIMIT_BYTES_ENV,
+    TIMEOUT_SEC_ENV,
     PlacementRequest,
+    _format_positive_float_env,
+    _parse_strict_positive_int_env,
     _snapshot_procfs_pid_tree,
     build_child_env,
     compute_safe_wired_limit_bytes,
@@ -163,6 +169,12 @@ _CACHED_WEIGHT_EXTENSIONS: tuple[str, ...] = (
 _MAX_DISCOVERED_WEIGHTS = 256
 _MAX_WEIGHT_SCAN_ENTRIES_PER_DIR = 2000
 _WEIGHT_SCAN_DEADLINE_SEC = 2.0
+MAX_RESIDENT_IDLE_SEC = 600.0
+DEFAULT_RESIDENT_MAX_SWAP_DELTA_MIB = 4.0
+DEFAULT_WEIGHTS_REFRESH_INTERVAL_SEC = 300.0
+DEFAULT_WORK_GC_GRACE_SEC = 3600.0
+DEFAULT_WORK_GC_INTERVAL_SEC = 300.0
+DEFAULT_MAX_CACHED_BUNDLES = 16
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +431,44 @@ def _hf_model_slugs(dirname: str) -> tuple[str, ...]:
     return (parts[0],)
 
 
+def _resolve_hf_hub_candidate(hf_home: str | Path | None = None) -> Path:
+    if hf_home is not None:
+        hf_base = Path(hf_home)
+        if hf_base.name == "hub":
+            return hf_base
+        return hf_base / "hub"
+    env_hf = os.environ.get("HF_HOME", "").strip()
+    hf_base = Path(env_hf) if env_hf else (Path.home() / ".cache" / "huggingface")
+    return hf_base / "hub"
+
+
+def _weights_roots_mtime_sig(
+    weights_dirs: Sequence[str | Path] = (),
+    *,
+    hf_home: str | Path | None = None,
+) -> tuple[tuple[str, int, int], ...]:
+    """Return a lightweight sorted ``(path, ino, mtime_ns)`` signature for weight cache roots."""
+    candidates: list[Path] = [_resolve_hf_hub_candidate(hf_home)]
+    candidates.extend(Path(d) for d in weights_dirs)
+    sig: list[tuple[str, int, int]] = []
+    seen: set[str] = set()
+    for path in candidates:
+        key = os.fspath(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            st = os.stat(path)
+            if stat.S_ISDIR(st.st_mode):
+                sig.append((key, st.st_ino, st.st_mtime_ns))
+            else:
+                sig.append((key, 0, -1))
+        except OSError:
+            sig.append((key, 0, -1))
+    sig.sort()
+    return tuple(sig)
+
+
 def discover_cached_weights(
     weights_dirs: Sequence[str | Path] = (),
     *,
@@ -475,18 +525,9 @@ def discover_cached_weights(
 
     hf_hub: Path | None = None
     if not _timed_out():
-        if hf_home is not None:
-            hf_base = Path(hf_home)
-            if (hf_base / "hub").is_dir():
-                hf_hub = hf_base / "hub"
-            elif hf_base.name == "hub" and hf_base.is_dir():
-                hf_hub = hf_base
-        else:
-            env_hf = os.environ.get("HF_HOME", "").strip()
-            hf_base = Path(env_hf) if env_hf else (Path.home() / ".cache" / "huggingface")
-            cand_hub = hf_base / "hub"
-            if cand_hub.is_dir():
-                hf_hub = cand_hub
+        cand_hub = _resolve_hf_hub_candidate(hf_home)
+        if cand_hub.is_dir():
+            hf_hub = cand_hub
 
     if hf_hub is not None and not _cap_reached() and not _timed_out():
         try:
@@ -629,6 +670,12 @@ class AgentConfig:
     log_flush_interval_sec: float = 0.25
     max_log_bytes: int = 50 * 1024 * 1024
     resident_idle_sec: float = field(default_factory=lambda: float(os.getenv("FAST_WORKER_LOCAL_RESIDENT_SEC", "0")))
+    resident_max_swap_delta_mib: float = DEFAULT_RESIDENT_MAX_SWAP_DELTA_MIB
+    weights_refresh_interval_sec: float = DEFAULT_WEIGHTS_REFRESH_INTERVAL_SEC
+    work_gc_grace_sec: float = DEFAULT_WORK_GC_GRACE_SEC
+    work_gc_interval_sec: float = DEFAULT_WORK_GC_INTERVAL_SEC
+    max_cached_bundles: int = DEFAULT_MAX_CACHED_BUNDLES
+    mlx_cache_limit_bytes: int | None = None
     enable_kernel_events: bool = True
     coordinator_url: str | None = None
     bonjour_fallback: bool = False
@@ -636,9 +683,54 @@ class AgentConfig:
     bonjour_failover_threshold: int = 3
 
     def __post_init__(self) -> None:
-        _validate_nonneg_finite(self.resident_idle_sec, "resident_idle_sec")
-        if self.resident_idle_sec > 30:
-            raise ValidationError("resident_idle_sec cannot exceed 30")
+        res_idle = _validate_nonneg_finite(self.resident_idle_sec, "resident_idle_sec")
+        if res_idle > MAX_RESIDENT_IDLE_SEC:
+            raise ValidationError(
+                f"resident_idle_sec cannot exceed {int(MAX_RESIDENT_IDLE_SEC)}"
+            )
+        object.__setattr__(self, "resident_idle_sec", res_idle)
+        object.__setattr__(
+            self,
+            "resident_max_swap_delta_mib",
+            _validate_nonneg_finite(
+                self.resident_max_swap_delta_mib, "resident_max_swap_delta_mib"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "weights_refresh_interval_sec",
+            _validate_nonneg_finite(
+                self.weights_refresh_interval_sec, "weights_refresh_interval_sec"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "work_gc_grace_sec",
+            _validate_nonneg_finite(self.work_gc_grace_sec, "work_gc_grace_sec"),
+        )
+        object.__setattr__(
+            self,
+            "work_gc_interval_sec",
+            _validate_nonneg_finite(self.work_gc_interval_sec, "work_gc_interval_sec"),
+        )
+        if (
+            isinstance(self.max_cached_bundles, bool)
+            or not isinstance(self.max_cached_bundles, int)
+            or self.max_cached_bundles < 0
+        ):
+            raise ValidationError(
+                f"max_cached_bundles must be an integer >= 0, got {self.max_cached_bundles!r}"
+            )
+        if self.mlx_cache_limit_bytes is not None:
+            if (
+                isinstance(self.mlx_cache_limit_bytes, bool)
+                or not isinstance(self.mlx_cache_limit_bytes, int)
+                or self.mlx_cache_limit_bytes <= 0
+            ):
+                raise ValidationError(
+                    "mlx_cache_limit_bytes must be a positive integer or None, "
+                    f"got {self.mlx_cache_limit_bytes!r}"
+                )
         if not isinstance(self.state_dir, Path):
             object.__setattr__(self, "state_dir", Path(self.state_dir))
         object.__setattr__(
@@ -1191,6 +1283,7 @@ class _ActiveJob:
     preempt_cooldown_until: float = 0.0
     preempt_backoff_strikes: int = 0
     preempt_last_waiter_sig: tuple[str, ...] = ()
+    workdir_name: str | None = None
 
     def child_env(self, node_id: str) -> dict[str, str]:
         """The current claim supplies worker identity even if the caller sets these keys."""
@@ -1343,6 +1436,7 @@ class WorkerAgent:
         self._config: AgentConfig = config
         self._state_dir: Path = Path(os.path.realpath(os.fspath(config.state_dir)))
         self._work_root: Path = self._state_dir / "work"
+        self._bundle_cache_dir: Path = self._state_dir / "bundle_cache"
         self._agent_logs_dir: Path = self._state_dir / "agent_logs"
 
         self._owns_probe = probe is None
@@ -1466,6 +1560,17 @@ class WorkerAgent:
                 initial_coord_nid = raw_client_nid.strip()
         self._known_coordinator_node_id: str | None = initial_coord_nid
         self._last_bonjour_attempt_mono: float = 0.0
+        self._last_weights_refresh_mono: float = time.monotonic()
+        self._last_weights_mtime_sig: tuple[tuple[str, int, int], ...] = (
+            _weights_roots_mtime_sig(config.weights_dirs, hf_home=config.hf_home)
+            if config.auto_scan_weights
+            else ()
+        )
+        self._weights_refresh_lock = threading.Lock()
+        self._weights_registration_dirty: bool = False
+        self._weights_push_failures: int = 0
+        self._weights_push_backoff_until: float = 0.0
+        self._last_work_gc_mono: float = 0.0
 
         self._burden_thread: threading.Thread | None = None
         self._claim_thread: threading.Thread | None = None
@@ -1494,6 +1599,11 @@ class WorkerAgent:
             pass
         self._work_root.mkdir(parents=True, exist_ok=True)
         self._agent_logs_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.gc_orphaned_workdirs()
+        except Exception:
+            logger.debug("WorkerAgent(%s) startup workdir GC failed", self._node_id, exc_info=True)
+        self._last_work_gc_mono = time.monotonic()
 
         already_resolved = bool(
             getattr(self._client, "_initial_health_verified", False)
@@ -1957,12 +2067,274 @@ class WorkerAgent:
             min_free_mem_gb=floor,
             min_free_swap_mb=cfg.min_free_swap_mb,
             swap_delta_halt_mib=cfg.swap_delta_halt_mib,
+            resident_max_swap_delta_mib=self._config.resident_max_swap_delta_mib,
             thermal_backpressure_level=cfg.thermal_backpressure_level,
             cltm_clamp_threshold=cfg.cltm_clamp_threshold,
             window_server_block_cpu_pct=cfg.window_server_block_cpu_pct,
             browser_block_cpu_pct=cfg.browser_block_cpu_pct,
             ide_helper_block_cpu_pct=cfg.ide_helper_block_cpu_pct,
         )
+
+    def _resident_swap_delta_ok(self, swap_delta_mib: float | None) -> bool:
+        """True when 10s swap delta stays within the resident jitter tolerance."""
+        return float(swap_delta_mib or 0.0) <= float(self._config.resident_max_swap_delta_mib)
+
+    def _resolved_mlx_cache_limit_bytes(self) -> int | None:
+        if self._config.mlx_cache_limit_bytes is not None:
+            return int(self._config.mlx_cache_limit_bytes)
+        return _parse_strict_positive_int_env(os.environ.get(MLX_CACHE_LIMIT_BYTES_ENV))
+
+    def refresh_cached_weights(
+        self,
+        *,
+        force: bool = False,
+        telemetry: NodeTelemetry | None = None,
+        now_mono: float | None = None,
+    ) -> bool:
+        """Re-scan cached model weights when TTL expires or root directory mtime changes.
+
+        Re-registers updated capabilities with the coordinator (passing ``config=None``
+        and ``telemetry=None`` so live coordinator node config and telemetry transitions
+        are never overwritten) only when ``has_weights`` actually changed or a prior push
+        failed. Serialized via ``_weights_refresh_lock`` with exponential backoff on push
+        failure. Returns ``True`` iff ``has_weights`` changed during this call.
+        """
+        del telemetry
+        if not self._config.auto_scan_weights:
+            return False
+        with self._weights_refresh_lock:
+            interval = float(self._config.weights_refresh_interval_sec)
+            cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+            if not force and interval <= 0.0:
+                return False
+            cur_sig = _weights_roots_mtime_sig(
+                self._config.weights_dirs,
+                hf_home=self._config.hf_home,
+            )
+            with self._state_lock:
+                elapsed = cur_mono - self._last_weights_refresh_mono
+                sig_changed = cur_sig != self._last_weights_mtime_sig
+                dirty = self._weights_registration_dirty
+                backoff_until = self._weights_push_backoff_until
+            needs_scan = force or elapsed >= interval or sig_changed
+            if not needs_scan and not dirty:
+                return False
+            if not needs_scan and dirty and not force and cur_mono < backoff_until:
+                return False
+
+            changed = False
+            if needs_scan:
+                new_weights = list(
+                    discover_cached_weights(
+                        self._config.weights_dirs,
+                        hf_home=self._config.hf_home,
+                        explicit=(*self._config.has_weights, *self._hw.has_weights),
+                    )
+                )
+                with self._state_lock:
+                    changed = new_weights != list(self._caps.has_weights)
+                    if changed:
+                        self._caps = dataclasses.replace(self._caps, has_weights=new_weights)
+                        self._weights_registration_dirty = True
+                        self._weights_push_backoff_until = 0.0
+                    self._last_weights_refresh_mono = cur_mono
+                    self._last_weights_mtime_sig = cur_sig
+
+            with self._state_lock:
+                should_push = (
+                    self._weights_registration_dirty
+                    and (force or cur_mono >= self._weights_push_backoff_until)
+                    and not self._shutdown_requested
+                    and not self._stop_event.is_set()
+                )
+
+            if should_push:
+                try:
+                    with self._heartbeat_send_lock:
+                        with self._state_lock:
+                            if self._shutdown_requested or self._stop_event.is_set():
+                                return changed
+                            updated_caps = self._caps
+                        self._client.register_node(
+                            self._node_id,
+                            updated_caps,
+                            config=None,
+                            telemetry=None,
+                        )
+                    with self._state_lock:
+                        if list(self._caps.has_weights) == list(updated_caps.has_weights):
+                            self._weights_registration_dirty = False
+                        self._weights_push_failures = 0
+                        self._weights_push_backoff_until = 0.0
+                except Exception:
+                    with self._state_lock:
+                        self._weights_push_failures += 1
+                        delay = min(300.0, 2.0 * (2 ** min(self._weights_push_failures - 1, 7)))
+                        self._weights_push_backoff_until = cur_mono + delay
+                    logger.debug(
+                        "WorkerAgent(%s) failed to push refreshed cached weights",
+                        self._node_id,
+                        exc_info=True,
+                    )
+            return changed
+
+    def _is_active_workdir_name_locked(self, name: str) -> bool:
+        if name in self._active_jobs:
+            return True
+        if "_" in name:
+            prefix, tok = name.rsplit("_", 1)
+            if tok.isdigit() and prefix in self._active_jobs:
+                return True
+        for entry in self._active_jobs.values():
+            if entry.workdir_name == name:
+                return True
+        return False
+
+    def gc_orphaned_workdirs(
+        self,
+        *,
+        grace_sec: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Prune stale orphaned entries under ``state_dir/work/`` without touching active jobs.
+
+        Scans ``work/`` before snapshotting ``_active_jobs``, never follows symlinks,
+        verifies containment inside canonical ``work/``, and skips any entry whose most
+        recent ``lstat`` mtime is younger than ``grace_sec`` (protecting in-flight
+        materialization and recently retained ``artifact_sync_mode='rsync'`` workdirs).
+        """
+        eff_grace = (
+            float(self._config.work_gc_grace_sec)
+            if grace_sec is None
+            else max(0.0, float(grace_sec))
+        )
+        ts = float(now if now is not None else time.time())
+        removed: list[str] = []
+        skipped_active: list[str] = []
+        skipped_fresh: list[str] = []
+        freed_bytes = 0
+
+        if self._work_root.is_symlink() or not self._work_root.is_dir():
+            return {
+                "removed": removed,
+                "skipped_active": skipped_active,
+                "skipped_fresh": skipped_fresh,
+                "freed_bytes": freed_bytes,
+            }
+        root_real = Path(os.path.realpath(self._work_root))
+        try:
+            entries = sorted(self._work_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return {
+                "removed": removed,
+                "skipped_active": skipped_active,
+                "skipped_fresh": skipped_fresh,
+                "freed_bytes": freed_bytes,
+            }
+
+        with self._state_lock:
+            active_names_snap = {
+                e.workdir_name for e in self._active_jobs.values() if e.workdir_name
+            }
+            active_jids_snap = set(self._active_jobs.keys())
+
+        def _snap_is_active(name: str) -> bool:
+            if name in active_names_snap or name in active_jids_snap:
+                return True
+            if "_" in name:
+                prefix, tok = name.rsplit("_", 1)
+                if tok.isdigit() and prefix in active_jids_snap:
+                    return True
+            return False
+
+        for item in entries:
+            name = item.name
+            if _snap_is_active(name):
+                skipped_active.append(name)
+                continue
+            try:
+                lst = os.lstat(item)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode):
+                if (ts - lst.st_mtime) < eff_grace:
+                    skipped_fresh.append(name)
+                    continue
+                with self._state_lock:
+                    if self._is_active_workdir_name_locked(name):
+                        skipped_active.append(name)
+                        continue
+                try:
+                    item.unlink(missing_ok=True)
+                    removed.append(name)
+                except OSError:
+                    continue
+                continue
+            if stat.S_ISDIR(lst.st_mode):
+                max_mtime = lst.st_mtime
+                dir_bytes = 0
+                def _raise_walk_err(err: OSError) -> None:
+                    raise err
+
+                try:
+                    for dirpath, dirnames, filenames in os.walk(
+                        item, followlinks=False, onerror=_raise_walk_err
+                    ):
+                        dp = Path(dirpath)
+                        try:
+                            dst = os.lstat(dp)
+                            if dst.st_mtime > max_mtime:
+                                max_mtime = dst.st_mtime
+                        except OSError:
+                            pass
+                        for child_name in (*dirnames, *filenames):
+                            try:
+                                cst = os.lstat(dp / child_name)
+                                if cst.st_mtime > max_mtime:
+                                    max_mtime = cst.st_mtime
+                                if stat.S_ISREG(cst.st_mode):
+                                    dir_bytes += cst.st_size
+                            except OSError:
+                                pass
+                except OSError:
+                    continue
+                if (ts - max_mtime) < eff_grace:
+                    skipped_fresh.append(name)
+                    continue
+                if item.is_symlink() or Path(os.path.realpath(item)).parent != root_real:
+                    continue
+                with self._state_lock:
+                    if self._is_active_workdir_name_locked(name):
+                        skipped_active.append(name)
+                        continue
+                try:
+                    shutil.rmtree(item)
+                    removed.append(name)
+                    freed_bytes += dir_bytes
+                except OSError:
+                    continue
+                continue
+            if (ts - lst.st_mtime) < eff_grace:
+                skipped_fresh.append(name)
+                continue
+            with self._state_lock:
+                if self._is_active_workdir_name_locked(name):
+                    skipped_active.append(name)
+                    continue
+            try:
+                item.unlink(missing_ok=True)
+                removed.append(name)
+                if stat.S_ISREG(lst.st_mode):
+                    freed_bytes += lst.st_size
+            except OSError:
+                continue
+
+        return {
+            "removed": removed,
+            "skipped_active": skipped_active,
+            "skipped_fresh": skipped_fresh,
+            "freed_bytes": freed_bytes,
+        }
 
     def _snapshot_managed_state(
         self,
@@ -3456,6 +3828,29 @@ class WorkerAgent:
                     self._apply_node_record(rec)
                 if stale_tick:
                     continue
+                if not self._shutdown_requested and not self._stop_event.is_set():
+                    try:
+                        self.refresh_cached_weights(telemetry=telemetry)
+                    except Exception:
+                        logger.debug(
+                            "WorkerAgent(%s) periodic cached-weight refresh failed",
+                            self._node_id,
+                            exc_info=True,
+                        )
+                    if (
+                        self._config.work_gc_interval_sec > 0.0
+                        and (time.monotonic() - self._last_work_gc_mono)
+                        >= self._config.work_gc_interval_sec
+                    ):
+                        try:
+                            self.gc_orphaned_workdirs()
+                        except Exception:
+                            logger.debug(
+                                "WorkerAgent(%s) periodic workdir GC failed",
+                                self._node_id,
+                                exc_info=True,
+                            )
+                        self._last_work_gc_mono = time.monotonic()
                 if consecutive_failures >= 3:
                     msg = (
                         f"[fast-worker] node {self._node_id}: coordinator heartbeat recovered "
@@ -3572,7 +3967,8 @@ class WorkerAgent:
 
             if self._resident and (
                 telemetry.free_uma_gb is None or telemetry.vm_pressure != "normal"
-                or telemetry.thermal_state == "critical" or telemetry.swap_delta_10s_mib > 0
+                or telemetry.thermal_state == "critical"
+                or not self._resident_swap_delta_ok(telemetry.swap_delta_10s_mib)
                 or assessment.burden_state in ("pressured", "draining")
             ):
                 self._resident.retire(force=True)
@@ -4404,6 +4800,7 @@ class WorkerAgent:
             prevent_sleep=(job.workload_class in GPU_WORKLOAD_CLASSES),
             dvfs_prewarm_hint=bool(job.dvfs_prewarm_hint),
             safe_wired_limit_bytes=safe_wired_bytes,
+            mlx_cache_limit_bytes=self._resolved_mlx_cache_limit_bytes(),
         )
         return legacy_lock_path, placement_req
 
@@ -4412,6 +4809,7 @@ class WorkerAgent:
         if self._resident:
             self._resident.retire()
         paused_handles: list[RunningProcessHandle] = []
+        unspawned_claim_job: JobRecord | None = None
         with self._state_lock:
             self._reserving_strict_job_id = reserved_job_id
             self._reservation_confirmed_by_coordinator = (
@@ -4550,10 +4948,12 @@ class WorkerAgent:
 
             # 6. Re-call claim_job now that node is drained, evicted, and quiescent.
             try:
+                claim2_started = time.monotonic()
                 claim2 = self._client.claim_job(
                     self._node_id,
                     lease_ttl_sec=self._config.lease_ttl_sec,
                     telemetry=quiet_telemetry,
+                    **({"protected_fingerprint": self._code_fingerprint} if self._caps.protected_placement else {}),
                 )
             except Exception:
                 self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
@@ -4643,10 +5043,12 @@ class WorkerAgent:
                     return
 
                 try:
+                    claim2_started = time.monotonic()
                     claim2 = self._client.claim_job(
                         self._node_id,
                         lease_ttl_sec=self._config.lease_ttl_sec,
                         telemetry=quiet_telemetry,
+                        **({"protected_fingerprint": self._code_fingerprint} if self._caps.protected_placement else {}),
                     )
                 except Exception:
                     self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
@@ -4675,6 +5077,7 @@ class WorkerAgent:
 
             # Hand ownership of paused_handles & evicted_servers to the claimed job thread,
             # clearing paused_handles ONLY AFTER _spawn_job succeeds.
+            unspawned_claim_job = claim2.job
             if _is_strict_job(claim2.job):
                 was_degraded = bool(getattr(self, "_last_strict_quiesce_degraded", False))
                 degraded_wait = getattr(self, "_last_strict_quiesce_degraded_wait_sec", None)
@@ -4687,10 +5090,13 @@ class WorkerAgent:
                     quiesce_degraded=was_degraded,
                     quiesce_degraded_wait_sec=degraded_wait if was_degraded else None,
                     initial_degraded_assessment=last_assess if was_degraded else None,
+                    claim_started=claim2_started,
                 )
                 if entry is not None:
+                    unspawned_claim_job = None
                     paused_handles.clear()
                 else:
+                    unspawned_claim_job = None
                     self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
             else:
                 self._resume_handles(paused_handles)
@@ -4698,7 +5104,8 @@ class WorkerAgent:
                 with self._state_lock:
                     self._reserving_strict_job_id = None
                     self._state_cv.notify_all()
-                self._spawn_job(claim2.job, skip_strict_precheck=False)
+                self._spawn_job(claim2.job, skip_strict_precheck=False, claim_started=claim2_started)
+                unspawned_claim_job = None
         except Exception:
             logger.debug(
                 "WorkerAgent(%s) strict reservation error for %s",
@@ -4706,6 +5113,11 @@ class WorkerAgent:
                 reserved_job_id,
                 exc_info=True,
             )
+            if unspawned_claim_job is not None:
+                try:
+                    self._release_unspawned_job(unspawned_claim_job, reason="spawn_error")
+                except Exception:
+                    pass
             self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
 
     # -----------------------------------------------------------------------
@@ -4718,7 +5130,17 @@ class WorkerAgent:
         if job.sync_mode == "bundle" or bool(job.artifacts):
             from .sync import syncer_for_mode
 
-            return syncer_for_mode(job.sync_mode, base_repo_dir=self._config.base_repo_dir)
+            cache_dir = (
+                self._bundle_cache_dir
+                if job.sync_mode == "bundle" and self._config.max_cached_bundles > 0
+                else None
+            )
+            return syncer_for_mode(
+                job.sync_mode,
+                base_repo_dir=self._config.base_repo_dir,
+                unpacked_cache_dir=cache_dir,
+                max_cached_bundles=self._config.max_cached_bundles,
+            )
         return None
 
     def _materialize_workdir(self, job: JobRecord) -> tuple[Any | None, Path | None]:
@@ -5614,6 +6036,8 @@ class WorkerAgent:
                     host_ram_gb=self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
                     max_uma_fraction=pf_uma_frac,
                     safe_wired_limit_bytes=pf_safe_wired,
+                    mlx_cache_limit_bytes=self._resolved_mlx_cache_limit_bytes(),
+                    timeout_sec=preflight_timeout if preflight_timeout > 0.0 else None,
                     mem_limit_gb=job.mem_limit_gb,
                     clear_m4_lock_env_key=M4_LOCK_HELD_ENV,
                 )
@@ -5621,6 +6045,8 @@ class WorkerAgent:
                     M4_LOCK_HELD_ENV,
                     GENERIC_GPU_LOCK_HELD_ENV,
                     GPU_LOCK_HELD_PATH_ENV,
+                    "FAST_WORKER_PAUSABLE",
+                    "FAST_WORKER_DEMOTABLE",
                 ):
                     preflight_env.pop(_stale_lock_key, None)
                 pf_ok, pf_rc, pf_err, pf_log = _run_preflight_cmd(
@@ -5726,10 +6152,16 @@ class WorkerAgent:
                     if protected:
                         self._check_protected_claim(entry)
                     if protected and job.sync_mode == "none":
-                        probe_dir = tempfile.TemporaryDirectory(dir=self._work_root)
-                        syncer, workdir = self._resolve_syncer(job), Path(probe_dir.name)
+                        syncer = self._resolve_syncer(job)
+                        with self._state_lock:
+                            probe_dir = tempfile.TemporaryDirectory(dir=self._work_root)
+                            workdir = Path(probe_dir.name)
+                            entry.workdir_name = workdir.name
                     else:
                         syncer, workdir = self._materialize_workdir(job)
+                        if workdir is not None and Path(os.path.realpath(workdir)).parent == Path(os.path.realpath(self._work_root)):
+                            with self._state_lock:
+                                entry.workdir_name = workdir.name
                     materialized = True
                 except FencingAbortError:
                     self._trigger_job_abort(entry, fencing=True)
@@ -5890,7 +6322,7 @@ class WorkerAgent:
                     pre_sample.free_uma_gb is not None
                     and pre_sample.vm_pressure == "normal"
                     and pre_sample.thermal_state != "critical"
-                    and (pre_sample.swap_delta_10s_mib or 0) <= 0
+                    and self._resident_swap_delta_ok(pre_sample.swap_delta_10s_mib)
                 )
                 below_min_floor_retire_fits = (
                     pre_sample.free_uma_gb is not None
@@ -6171,8 +6603,34 @@ class WorkerAgent:
             exec_env["FAST_WORKER_QUIESCE_MODE"] = str(job.quiesce)
             if job.preemptible:
                 exec_env["FAST_WORKER_PREEMPTIBLE"] = "1"
+            if job.pausable:
+                exec_env["FAST_WORKER_PAUSABLE"] = "1"
+            else:
+                exec_env.pop("FAST_WORKER_PAUSABLE", None)
+            if job.demotable:
+                exec_env["FAST_WORKER_DEMOTABLE"] = "1"
+            else:
+                exec_env.pop("FAST_WORKER_DEMOTABLE", None)
             if job.owner:
                 exec_env["FAST_WORKER_OWNER"] = job.owner
+            if MLX_CACHE_LIMIT_BYTES_ENV in exec_env:
+                parsed_mlx_cache = _parse_strict_positive_int_env(
+                    exec_env.get(MLX_CACHE_LIMIT_BYTES_ENV)
+                )
+                if parsed_mlx_cache is not None:
+                    exec_env[MLX_CACHE_LIMIT_BYTES_ENV] = str(parsed_mlx_cache)
+                else:
+                    exec_env.pop(MLX_CACHE_LIMIT_BYTES_ENV, None)
+            if (
+                MLX_CACHE_LIMIT_BYTES_ENV not in exec_env
+                and placement_req.mlx_cache_limit_bytes is not None
+            ):
+                exec_env[MLX_CACHE_LIMIT_BYTES_ENV] = str(placement_req.mlx_cache_limit_bytes)
+            eff_timeout_sec = effective_wall_timeout_sec(job)
+            if eff_timeout_sec is not None and math.isfinite(eff_timeout_sec) and eff_timeout_sec > 0.0:
+                exec_env[TIMEOUT_SEC_ENV] = _format_positive_float_env(eff_timeout_sec)
+            else:
+                exec_env.pop(TIMEOUT_SEC_ENV, None)
             def _on_exec_liveness(*args: Any, **kwargs: Any) -> None:
                 ts = kwargs.get(
                     "last_output_at",
@@ -6192,7 +6650,7 @@ class WorkerAgent:
                 "cwd": str(workdir) if workdir is not None else None,
                 "env": exec_env,
                 "placement": placement_req,
-                "timeout_sec": effective_wall_timeout_sec(job),
+                "timeout_sec": eff_timeout_sec,
                 "kill_grace_sec": 0.0 if protected else job.kill_grace_sec,
                 "mem_limit_gb": job.mem_limit_gb,
                 "legacy_lock_path": legacy_lock_path,
@@ -6241,7 +6699,7 @@ class WorkerAgent:
                 elif self._resident and job.workload_class in GPU_WORKLOAD_CLASSES:
                     if (use_resident and legacy_lock_path
                             and pre_sample.free_uma_gb is not None and pre_sample.vm_pressure == "normal"
-                            and pre_sample.thermal_state != "critical" and (pre_sample.swap_delta_10s_mib or 0) <= 0):
+                            and pre_sample.thermal_state != "critical" and self._resident_swap_delta_ok(pre_sample.swap_delta_10s_mib)):
                         handle = resident_run = self._resident.launch(exec_spec, entry)
                     else:
                         self._resident.retire()
@@ -6770,6 +7228,7 @@ def default_service_path(
 
 
 __all__ = [
+    "MAX_RESIDENT_IDLE_SEC",
     "AgentConfig",
     "WorkerAgent",
     "default_service_path",

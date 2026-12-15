@@ -10,7 +10,8 @@ Provides:
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 import errno
 import fnmatch
 import gzip
@@ -30,6 +31,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from typing import Any, Protocol, runtime_checkable
 import zlib
 
@@ -162,6 +164,10 @@ _SAFE_REMOTE_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 _SAFE_REMOTE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _SAFE_REMOTE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
 _RSYNC_SSH_KEEPALIVE_CMD = "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes"
+WEIGHT_PACK_PARTIAL_DIR = ".fw-partial"
+DEFAULT_WEIGHT_PACK_STALL_TIMEOUT_SEC = 120
+DEFAULT_MAX_CACHED_BUNDLES = 16
+_STALE_BUNDLE_CACHE_TMP_AGE_SEC = 300.0
 _SHA256_CHUNK_BYTES = 1024 * 1024
 _MAX_WORKSPACE_PYPROJECT_BYTES = 1024 * 1024
 _PEP503_NAME_RE = re.compile(r"[-_.]+")
@@ -178,6 +184,10 @@ _DARWIN_CLONE_NOFOLLOW = 0x0001
 _LAST_CLONEFILE_ERRNO = threading.local()
 _RSYNC_PROBE_LOCK = threading.Lock()
 _RSYNC_PROTECT_ARGS_CACHE: dict[str, bool] = {}
+_RSYNC_NO_COMPRESS_CACHE: dict[str, bool] = {}
+_BUNDLE_CACHE_LOCKS_GUARD = threading.Lock()
+_BUNDLE_CACHE_LOCKS: dict[str, threading.RLock] = {}
+_RSYNC_GLOB_ESCAPE_RE = re.compile(r"([\\*?\[\]])")
 
 _DARWIN_LIBSYSTEM_LOCK = threading.Lock()
 _DARWIN_LIBSYSTEM_LOADED = False
@@ -2526,6 +2536,167 @@ def _rsync_supports_protect_args(rsync_bin: str = "rsync") -> bool:
     return supported
 
 
+def _rsync_supports_no_compress(rsync_bin: str = "rsync") -> bool:
+    """Probe once per binary path whether ``rsync`` accepts ``--no-compress``."""
+    resolved_bin = shutil.which(rsync_bin) or rsync_bin
+    with _RSYNC_PROBE_LOCK:
+        cached = _RSYNC_NO_COMPRESS_CACHE.get(resolved_bin)
+        if cached is not None:
+            return cached
+    try:
+        res = subprocess.run(
+            [resolved_bin, "--no-compress", "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
+    supported = (
+        int(res.returncode) == 0
+        and "unrecognized option" not in combined
+        and "unknown option" not in combined
+    )
+    with _RSYNC_PROBE_LOCK:
+        _RSYNC_NO_COMPRESS_CACHE[resolved_bin] = supported
+    return supported
+
+
+def _validate_rsync_bin(rsync_bin: str) -> str:
+    if not isinstance(rsync_bin, str) or not rsync_bin.strip():
+        raise ValidationError("rsync_bin must be a non-empty string")
+    if rsync_bin != rsync_bin.strip() or any(ch in rsync_bin for ch in ("\r", "\n", "\x00")):
+        raise BundleSecurityError(f"invalid characters rejected in rsync_bin: {rsync_bin!r}")
+    if rsync_bin.startswith("-"):
+        raise BundleSecurityError(f"option-like rsync_bin rejected: {rsync_bin!r}")
+    return rsync_bin
+
+
+def _validate_partial_dir_name(partial_dir: str) -> str:
+    if not isinstance(partial_dir, str) or not partial_dir:
+        raise ValidationError("partial_dir must be a non-empty directory name")
+    if partial_dir in (".", "..") or partial_dir.startswith("-"):
+        raise BundleSecurityError(f"unsafe partial_dir rejected: {partial_dir!r}")
+    if not _SAFE_SEGMENT_RE.match(partial_dir):
+        raise BundleSecurityError(f"invalid partial_dir rejected: {partial_dir!r}")
+    return partial_dir
+
+
+def _validate_local_source(local_source: Path | str) -> tuple[Path, bool]:
+    raw = os.fspath(local_source)
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValidationError("local_source must be a non-empty path")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise BundleSecurityError(f"control character rejected in local_source: {raw!r}")
+    if raw.startswith("-"):
+        raise BundleSecurityError(f"option-like local_source rejected: {raw!r}")
+    if ".." in PurePosixPath(raw.replace("\\", "/")).parts:
+        raise BundleSecurityError(f"path traversal '..' rejected in local_source: {raw!r}")
+    trailing_slash = raw.endswith("/") or (os.sep != "/" and raw.endswith(os.sep))
+    stripped = raw.rstrip("/" + os.sep) if trailing_slash else raw
+    src_path = Path(stripped) if stripped else Path(raw)
+    if src_path.is_symlink():
+        raise BundleSecurityError(f"symlinked local_source rejected: {raw!r}")
+    resolved = Path(os.path.realpath(src_path))
+    if resolved == resolved.parent:
+        raise BundleSecurityError(f"filesystem root rejected as local_source: {raw!r}")
+    if not resolved.exists():
+        raise ValidationError(f"local_source does not exist: {raw!r}")
+    if trailing_slash and not resolved.is_dir():
+        raise ValidationError(f"local_source with trailing slash must be a directory: {raw!r}")
+    return resolved, trailing_slash
+
+
+def _clone_file_cow(src: Path, dst: Path) -> bool:
+    """Copy-on-write clone regular file ``src`` to ``dst`` on Darwin, falling back to atomic copy.
+
+    Returns ``True`` iff Darwin ``clonefile(2)`` succeeded without falling back to a full copy.
+    """
+    if src.is_symlink() or not src.is_file():
+        raise BundleSecurityError(f"refusing to clone non-regular file: {src}")
+    if dst.is_symlink():
+        raise BundleSecurityError(f"refusing to overwrite symlink destination: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        if dst.is_dir():
+            raise BundleSecurityError(f"refusing to overwrite directory with file: {dst}")
+        try:
+            if os.path.samefile(src, dst):
+                raise BundleSecurityError(f"refusing to clone file onto itself: {dst}")
+        except OSError:
+            pass
+    if sys.platform == "darwin":
+        if dst.exists():
+            dst.unlink()
+        _LAST_CLONEFILE_ERRNO.value = 0
+        if clonefile_darwin(src, dst):
+            return True
+        _remove_partial_dst(dst)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        src_fd = os.open(src, os.O_RDONLY | nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BundleSecurityError(f"refusing to follow symlinked source file: {src}") from exc
+        raise
+    tmp_path: str | None = None
+    try:
+        with os.fdopen(src_fd, "rb") as in_fh:
+            src_st = os.fstat(in_fh.fileno())
+            if not stat.S_ISREG(src_st.st_mode):
+                raise BundleSecurityError(f"refusing to clone non-regular file: {src}")
+            tmp_fd, tmp_path = tempfile.mkstemp(prefix=".fw-clone-", dir=str(dst.parent))
+            with os.fdopen(tmp_fd, "wb") as out_fh:
+                shutil.copyfileobj(in_fh, out_fh, length=_SHA256_CHUNK_BYTES)
+        try:
+            os.chmod(tmp_path, stat.S_IMODE(src_st.st_mode))
+            os.utime(tmp_path, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+        except OSError:
+            pass
+        if dst.is_symlink():
+            raise BundleSecurityError(f"refusing to overwrite symlink destination: {dst}")
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return False
+
+
+def _ensure_safe_staged_target(staging_root: Path, rel_posix: str) -> Path:
+    """Validate every parent component and leaf of ``staging_root / rel_posix`` stays inside ``staging_root``."""
+    parts = PurePosixPath(rel_posix).parts
+    cur = staging_root
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise BundleSecurityError(
+                f"refusing to traverse symlinked staging directory: {cur}"
+            )
+        if cur.exists() and not cur.is_dir():
+            raise BundleSecurityError(
+                f"non-directory staging path component encountered: {cur}"
+            )
+        if not _is_within(os.path.realpath(cur), staging_root):
+            raise BundleSecurityError(
+                f"staging parent resolves outside staging_root: {cur}"
+            )
+    target = staging_root / rel_posix
+    if target.is_symlink():
+        raise BundleSecurityError(f"refusing to use symlinked staging file: {target}")
+    if target.exists() and not _is_within(os.path.realpath(target), staging_root):
+        raise BundleSecurityError(f"staging target resolves outside staging_root: {target}")
+    return target
+
+
 def _validate_remote_host(remote_host: str) -> str:
     if not isinstance(remote_host, str) or not remote_host.strip():
         raise ValidationError("remote_host must be a non-empty string")
@@ -2607,6 +2778,7 @@ def _scan_local_files_sha256(
     dest_root: Path,
     *,
     reject_symlinks: bool = False,
+    skip_dirs: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """Compute SHA-256 for every regular file under ``dest_root`` with strict symlink/type checks."""
     hashes: dict[str, str] = {}
@@ -2626,6 +2798,8 @@ def _scan_local_files_sha256(
                     raise BundleSecurityError(
                         f"pulled symlink directory escapes local_dest: {dp}"
                     )
+                continue
+            if dname in skip_dirs:
                 continue
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
@@ -2998,6 +3172,330 @@ def pull_artifacts_rsync(
     }
 
 
+def _build_weight_pack_rsync_argv(
+    *,
+    rsync_bin: str = "rsync",
+    stall_timeout_sec: int = DEFAULT_WEIGHT_PACK_STALL_TIMEOUT_SEC,
+    partial_dir: str = WEIGHT_PACK_PARTIAL_DIR,
+) -> list[str]:
+    # Omit --protect-args (-s): _validate_remote_path already restricts remote paths to
+    # ^[A-Za-z0-9._/+-]+$, and stock macOS openrsync (protocol 29) rejects -s sent by GNU rsync.
+    return [
+        rsync_bin,
+        "-rt",
+        "--no-links",
+        "--no-devices",
+        "--no-specials",
+        "--no-compress" if _rsync_supports_no_compress(rsync_bin) else "--compress-level=0",
+        "--partial",
+        f"--partial-dir={partial_dir}",
+        f"--timeout={int(stall_timeout_sec)}",
+    ]
+
+
+def _validate_weight_pack_timeouts(
+    stall_timeout_sec: int,
+    timeout_sec: float | None,
+) -> tuple[int, float | None]:
+    if isinstance(stall_timeout_sec, bool) or not isinstance(stall_timeout_sec, int) or stall_timeout_sec < 1:
+        raise ValidationError(
+            f"stall_timeout_sec must be an integer >= 1, got {stall_timeout_sec!r}"
+        )
+    eff_wall: float | None = None
+    if timeout_sec is not None:
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(float(timeout_sec))
+            or float(timeout_sec) <= 0.0
+        ):
+            raise ValidationError(
+                f"timeout_sec must be a finite number > 0 or None, got {timeout_sec!r}"
+            )
+        eff_wall = float(timeout_sec)
+    return int(stall_timeout_sec), eff_wall
+
+
+def _run_weight_pack_rsync(
+    cmd: list[str],
+    *,
+    direction: str,
+    host: str,
+    timeout_sec: float | None,
+    runner: Callable[..., Any] | None,
+) -> None:
+    run_fn = runner if runner is not None else subprocess.run
+    try:
+        res = run_fn(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        detail = f" after {timeout_sec:.1f}s" if timeout_sec is not None else ""
+        raise ArtifactSyncError(f"weight-pack rsync {direction} ({host}) timed out{detail}") from exc
+    except OSError as exc:
+        raise ArtifactSyncError(f"failed to invoke rsync: {exc}") from exc
+    rc = int(getattr(res, "returncode", 1))
+    if rc != 0:
+        err_out = str(getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        snippet = f": {err_out[:300]}" if err_out else ""
+        raise ArtifactSyncError(f"weight-pack rsync {direction} ({host}) failed (exit={rc}){snippet}")
+
+
+def pull_weight_pack(
+    remote_host: str,
+    remote_path: str,
+    local_dest: Path | str,
+    *,
+    expected_sha256: Mapping[str, str] | None = None,
+    seed_dir: Path | str | None = None,
+    stall_timeout_sec: int = DEFAULT_WEIGHT_PACK_STALL_TIMEOUT_SEC,
+    timeout_sec: float | None = None,
+    partial_dir: str = WEIGHT_PACK_PARTIAL_DIR,
+    rsync_bin: str = "rsync",
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Resumably pull a weight pack via ``rsync`` over SSH without discarding ``.fw-partial``.
+
+    Uses uncompressed transfers (``--no-compress`` when supported, else ``--compress-level=0``
+    for macOS ``openrsync`` compatibility), ``--partial``, ``--partial-dir=<partial_dir>``, and
+    ``--timeout=<stall_timeout_sec>`` stall detection (default 120s; wall-clock ``timeout_sec``
+    defaults to ``None`` so multi-GB transfers do not abort while actively making progress).
+
+    Stages into a deterministic sibling directory so retries after timeout or disconnect reuse
+    ``.fw-partial`` and completed files instead of wiping them. When ``expected_sha256`` is
+    provided, matching local files from ``seed_dir`` or ``local_dest`` are cloned into staging
+    via Darwin ``clonefile(2)`` (with ``shutil.copy2`` fallback) before invoking ``rsync``.
+    """
+    host = _validate_remote_host(remote_host)
+    valid_remote = _validate_remote_path(remote_path)
+    valid_partial = _validate_partial_dir_name(partial_dir)
+    valid_rsync = _validate_rsync_bin(rsync_bin)
+    eff_stall, eff_wall = _validate_weight_pack_timeouts(stall_timeout_sec, timeout_sec)
+
+    norm_expected: dict[str, str] | None = None
+    if expected_sha256 is not None:
+        norm_expected = _normalize_expected_sha256_map(expected_sha256)
+
+    raw_dest_path = Path(os.fsdecode(os.fspath(local_dest)))
+    dest_root = _validate_local_dest(local_dest)
+    seed_root: Path | None = None
+    if seed_dir is not None:
+        raw_seed = Path(os.fsdecode(os.fspath(seed_dir)))
+        if raw_seed.is_symlink():
+            raise BundleSecurityError(f"symlinked seed_dir rejected: {raw_seed}")
+        seed_root = _validate_local_dest(seed_dir)
+        if seed_root.exists() and not seed_root.is_dir():
+            raise ValidationError(f"seed_dir must be a directory: {seed_dir}")
+
+    key_hash = hashlib.sha256(f"{host}:{valid_remote}".encode("utf-8")).hexdigest()[:16]
+    dest_root.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = dest_root.parent / f".{dest_root.name}.fw-weight-stage-{key_hash}"
+    lock_path = dest_root.parent / f".{dest_root.name}.fw-weight-stage-{key_hash}.lock"
+
+    with _acquire_path_lock(lock_path):
+        if staging_dir.is_symlink():
+            raise BundleSecurityError(f"symlinked weight-pack staging dir rejected: {staging_dir}")
+        staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if Path(os.path.realpath(staging_dir)).parent != dest_root.parent:
+            raise BundleSecurityError(f"weight-pack staging dir escapes destination parent: {staging_dir}")
+        partial_path = staging_dir / valid_partial
+        if partial_path.is_symlink():
+            raise BundleSecurityError(f"symlinked partial_dir rejected: {partial_path}")
+        partial_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        cloned_files: list[str] = []
+        cow_cloned_files: list[str] = []
+        satisfied: set[str] = set()
+        rsync_invoked = False
+        try:
+            if norm_expected:
+                for rel_posix, expected_hex in sorted(norm_expected.items()):
+                    staged_target = _ensure_safe_staged_target(staging_dir, rel_posix)
+                    if staged_target.is_file() and compute_file_sha256(staged_target) == expected_hex:
+                        satisfied.add(rel_posix)
+                        continue
+                    for cand_root in (seed_root, dest_root if dest_root.is_dir() else None):
+                        if cand_root is None or not cand_root.is_dir():
+                            continue
+                        cand_file = cand_root / rel_posix
+                        if (
+                            cand_file.is_symlink()
+                            or not cand_file.is_file()
+                            or not _is_within(os.path.realpath(cand_file), cand_root)
+                        ):
+                            continue
+                        if compute_file_sha256(cand_file) != expected_hex:
+                            continue
+                        used_cow = _clone_file_cow(cand_file, staged_target)
+                        cloned_files.append(rel_posix)
+                        if used_cow:
+                            cow_cloned_files.append(rel_posix)
+                        satisfied.add(rel_posix)
+                        break
+
+            if norm_expected is None or len(satisfied) < len(norm_expected):
+                exclude_args = [
+                    f"--exclude=/{_RSYNC_GLOB_ESCAPE_RE.sub(r'\\\1', rel)}"
+                    for rel in sorted(satisfied)
+                ]
+                rsync_cmd = [
+                    *_build_weight_pack_rsync_argv(
+                        rsync_bin=valid_rsync,
+                        stall_timeout_sec=eff_stall,
+                        partial_dir=valid_partial,
+                    ),
+                    *exclude_args,
+                    "-e",
+                    _RSYNC_SSH_KEEPALIVE_CMD,
+                    "--",
+                    f"{host}:{valid_remote}",
+                    f"{staging_dir}{os.sep}",
+                ]
+                rsync_invoked = True
+                # Preserve staging_dir (including .fw-partial) on ArtifactSyncError so retries resume.
+                _run_weight_pack_rsync(
+                    rsync_cmd,
+                    direction="pull",
+                    host=host,
+                    timeout_sec=eff_wall,
+                    runner=runner,
+                )
+
+            if partial_path.is_symlink():
+                raise BundleSecurityError(f"symlinked partial_dir rejected after pull: {partial_path}")
+            actual_hashes = _scan_local_files_sha256(
+                staging_dir,
+                reject_symlinks=True,
+                skip_dirs=frozenset({valid_partial}),
+            )
+            if norm_expected is not None:
+                for rel_posix, expected_hex in sorted(norm_expected.items()):
+                    actual_hex = actual_hashes.get(rel_posix)
+                    if actual_hex is None:
+                        raise BundleSecurityError(
+                            f"expected weight-pack file missing after pull for {dest_root}: {rel_posix!r}"
+                        )
+                    if actual_hex != expected_hex:
+                        raise BundleSecurityError(
+                            f"weight-pack SHA-256 mismatch for {rel_posix!r}: "
+                            f"expected {expected_hex}, got {actual_hex}"
+                        )
+            _promote_staged_files(
+                staging_dir,
+                dest_root,
+                raw_dest_path,
+                sorted(actual_hashes.keys()),
+            )
+        except BundleSecurityError:
+            if staging_dir.exists() and not staging_dir.is_symlink():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+        if staging_dir.exists() and not staging_dir.is_symlink():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    return {
+        "ok": True,
+        "direction": "pull",
+        "remote_host": host,
+        "remote_path": valid_remote,
+        "local_dest": str(dest_root),
+        "files": sorted(actual_hashes.keys()),
+        "sha256": actual_hashes,
+        "verified": norm_expected is not None,
+        "cloned_files": sorted(cloned_files),
+        "cow_cloned_files": sorted(cow_cloned_files),
+        "rsync_invoked": rsync_invoked,
+    }
+
+
+def push_weight_pack(
+    local_source: Path | str,
+    remote_host: str,
+    remote_dest: str,
+    *,
+    expected_sha256: Mapping[str, str] | None = None,
+    stall_timeout_sec: int = DEFAULT_WEIGHT_PACK_STALL_TIMEOUT_SEC,
+    timeout_sec: float | None = None,
+    partial_dir: str = WEIGHT_PACK_PARTIAL_DIR,
+    rsync_bin: str = "rsync",
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Resumably push a local weight pack to a remote host via ``rsync`` over SSH.
+
+    Preserves remote ``.fw-partial`` on timeout/failure so retries resume without restarting.
+    When ``expected_sha256`` is supplied, verifies local files (rejecting symlinks) before
+    invoking ``rsync``.
+    """
+    src_real, trailing_slash = _validate_local_source(local_source)
+    host = _validate_remote_host(remote_host)
+    valid_remote = _validate_remote_path(remote_dest)
+    valid_partial = _validate_partial_dir_name(partial_dir)
+    valid_rsync = _validate_rsync_bin(rsync_bin)
+    eff_stall, eff_wall = _validate_weight_pack_timeouts(stall_timeout_sec, timeout_sec)
+
+    norm_expected: dict[str, str] | None = None
+    if expected_sha256 is not None:
+        norm_expected = _normalize_expected_sha256_map(expected_sha256)
+
+    verified_hashes: dict[str, str] = {}
+    if src_real.is_dir():
+        if norm_expected is not None:
+            verified_hashes = verify_sha256_manifest(src_real, norm_expected)
+    elif src_real.is_file():
+        if norm_expected is not None:
+            if set(norm_expected.keys()) != {src_real.name}:
+                raise BundleSecurityError(
+                    f"expected_sha256 keys {sorted(norm_expected.keys())!r} do not match "
+                    f"single file {src_real.name!r}"
+                )
+            actual_hex = compute_file_sha256(src_real)
+            expected_hex = norm_expected[src_real.name]
+            if actual_hex != expected_hex:
+                raise BundleSecurityError(
+                    f"weight-pack SHA-256 mismatch for {src_real.name!r}: "
+                    f"expected {expected_hex}, got {actual_hex}"
+                )
+            verified_hashes = {src_real.name: actual_hex}
+    else:
+        raise BundleSecurityError(f"refusing to push non-regular local_source: {src_real}")
+
+    src_arg = f"{src_real}{os.sep}" if trailing_slash else str(src_real)
+    rsync_cmd = [
+        *_build_weight_pack_rsync_argv(
+            rsync_bin=valid_rsync,
+            stall_timeout_sec=eff_stall,
+            partial_dir=valid_partial,
+        ),
+        "-e",
+        _RSYNC_SSH_KEEPALIVE_CMD,
+        "--",
+        src_arg,
+        f"{host}:{valid_remote}",
+    ]
+    _run_weight_pack_rsync(
+        rsync_cmd,
+        direction="push",
+        host=host,
+        timeout_sec=eff_wall,
+        runner=runner,
+    )
+    return {
+        "ok": True,
+        "direction": "push",
+        "local_source": str(src_real),
+        "remote_host": host,
+        "remote_dest": valid_remote,
+        "files": sorted(verified_hashes.keys()),
+        "sha256": verified_hashes,
+        "verified": norm_expected is not None,
+    }
+
+
 class RsyncArtifactSyncer:
     """Thin out-of-band ``rsync`` + SHA-256 verifier for large (> 20 MiB) artifacts."""
 
@@ -3130,6 +3628,132 @@ class LocalCwdSyncer:
         del job, workdir
 
 
+def _get_bundle_cache_lock(cache_root: Path) -> threading.RLock:
+    key = os.path.realpath(cache_root)
+    with _BUNDLE_CACHE_LOCKS_GUARD:
+        lock = _BUNDLE_CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _BUNDLE_CACHE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _acquire_path_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize both threads and processes on ``lock_path`` (opened with ``O_NOFOLLOW``)."""
+    tlock = _get_bundle_cache_lock(lock_path)
+    with tlock:
+        if lock_path.is_symlink():
+            raise BundleSecurityError(f"refusing to follow symlinked lockfile: {lock_path}")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise BundleSecurityError(
+                    f"refusing to follow symlinked lockfile: {lock_path}"
+                ) from exc
+            raise
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+
+def _touch_cached_bundle_dir(cached_entry: Path, cache_root: Path) -> bool:
+    """Verify ``cached_entry`` is a real non-symlink dir under ``cache_root`` and touch its mtime."""
+    if cached_entry.is_symlink():
+        raise BundleSecurityError(f"refusing to use symlinked bundle cache entry: {cached_entry}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(cached_entry, flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise BundleSecurityError(
+                f"refusing to use non-directory or symlinked bundle cache entry: {cached_entry}"
+            ) from exc
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if Path(os.path.realpath(cached_entry)).parent != cache_root:
+            raise BundleSecurityError(f"bundle cache entry escapes cache_root: {cached_entry}")
+        try:
+            if os.utime in os.supports_fd:
+                os.utime(fd, None)
+            else:
+                os.utime(cached_entry, None)
+        except OSError:
+            pass
+        return True
+    finally:
+        os.close(fd)
+
+
+def _evict_unpacked_bundle_cache(
+    cache_root: Path,
+    max_entries: int,
+    *,
+    keep: frozenset[str] = frozenset(),
+) -> list[str]:
+    """LRU-evict oldest unpacked bundle directories beyond ``max_entries``."""
+    evicted: list[str] = []
+    now_ts = time.time()
+    entries: list[tuple[int, str, Path]] = []
+    try:
+        with os.scandir(cache_root) as it:
+            for item in it:
+                name = item.name
+                p = Path(item.path)
+                try:
+                    if item.is_symlink():
+                        continue
+                    st = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if name.startswith(".") and ".fw-bcache-" in name and stat.S_ISDIR(st.st_mode):
+                    if (now_ts - st.st_mtime) >= _STALE_BUNDLE_CACHE_TMP_AGE_SEC:
+                        shutil.rmtree(p, ignore_errors=True)
+                    continue
+                if stat.S_ISDIR(st.st_mode) and _SHA256_HEX_RE.match(name):
+                    entries.append((st.st_mtime_ns, name, p))
+    except OSError:
+        return evicted
+
+    cap = max(0, int(max_entries))
+    if len(entries) <= cap:
+        return evicted
+    entries.sort(key=lambda tup: (tup[0], tup[1]))
+    to_drop = len(entries) - cap
+    for _, name, p in entries:
+        if to_drop <= 0:
+            break
+        if name in keep:
+            continue
+        if p.is_symlink():
+            continue
+        try:
+            shutil.rmtree(p)
+            evicted.append(name)
+            to_drop -= 1
+        except OSError:
+            continue
+    return evicted
+
+
 class HttpBundleSyncer:
     """Bounded HTTP tar.gz bundle syncer for ``sync_mode="bundle"``."""
 
@@ -3144,7 +3768,13 @@ class HttpBundleSyncer:
         base_repo_dir: Path | str | None = None,
         cow_subdirs: Sequence[str] = ("artifacts", "build"),
         cow_runner: Callable[..., Any] | None = None,
+        unpacked_cache_dir: Path | str | None = None,
+        max_cached_bundles: int = DEFAULT_MAX_CACHED_BUNDLES,
     ) -> None:
+        if isinstance(max_cached_bundles, bool) or not isinstance(max_cached_bundles, int) or max_cached_bundles < 0:
+            raise ValidationError(
+                f"max_cached_bundles must be an integer >= 0, got {max_cached_bundles!r}"
+            )
         self.max_bundle_bytes = max_bundle_bytes
         self.max_artifact_bytes = max_artifact_bytes
         self.max_uncompressed_bytes = max_uncompressed_bytes
@@ -3155,6 +3785,10 @@ class HttpBundleSyncer:
         )
         self.cow_subdirs = tuple(str(s) for s in cow_subdirs)
         self.cow_runner = cow_runner
+        self.unpacked_cache_dir: Path | None = (
+            Path(unpacked_cache_dir) if unpacked_cache_dir is not None else None
+        )
+        self.max_cached_bundles = int(max_cached_bundles)
         self._workdirs_lock = threading.Lock()
         self._materialized_workdirs: set[str] = set()
 
@@ -3185,6 +3819,148 @@ class HttpBundleSyncer:
         bundle_id = resp.get("bundle_id") if isinstance(resp, dict) else None
         return str(bundle_id or sha256)
 
+    def _materialize_via_cache(
+        self,
+        job: JobRecord,
+        client: CoordinatorClient,
+        root_real: Path,
+        workdir: Path,
+    ) -> None:
+        assert self.unpacked_cache_dir is not None
+        assert job.bundle_id is not None
+        bundle_id = job.bundle_id
+        cache_raw = self.unpacked_cache_dir
+        if cache_raw.is_symlink():
+            raise BundleSecurityError(f"refusing to use symlinked unpacked_cache_dir: {cache_raw}")
+        cache_lock = _get_bundle_cache_lock(cache_raw)
+
+        def _prepare_clean_workdir() -> None:
+            root_real.mkdir(parents=True, exist_ok=True)
+            if workdir.is_symlink():
+                raise BundleSecurityError(
+                    f"refusing to materialize bundle over symlinked workdir: {workdir}"
+                )
+            if workdir.exists():
+                if workdir.is_dir():
+                    shutil.rmtree(workdir)
+                else:
+                    workdir.unlink()
+
+        def _clone_from_cached(cache_root: Path, cached_entry: Path) -> bool:
+            if not _touch_cached_bundle_dir(cached_entry, cache_root):
+                return False
+            _prepare_clean_workdir()
+            try:
+                _clone_dir_cow(cached_entry, workdir, runner=self.cow_runner)
+            except (FileNotFoundError, shutil.Error):
+                _remove_partial_dst(workdir)
+                return False
+            except Exception:
+                _remove_partial_dst(workdir)
+                raise
+            return True
+
+        cloned = False
+        with cache_lock:
+            if cache_raw.is_symlink():
+                raise BundleSecurityError(
+                    f"refusing to use symlinked unpacked_cache_dir: {cache_raw}"
+                )
+            if cache_raw.is_dir():
+                cache_root = Path(os.path.realpath(cache_raw))
+                with _acquire_path_lock(cache_root / ".fw-bcache.lock"):
+                    cached_entry = cache_root / bundle_id
+                    cloned = _clone_from_cached(cache_root, cached_entry)
+
+        if not cloned:
+            # Download and verify integrity BEFORE creating any cache or workdir on disk.
+            data = client.download_bundle(bundle_id)
+            actual_sha = hashlib.sha256(data).hexdigest()
+            if actual_sha != bundle_id:
+                raise BundleSecurityError(
+                    f"bundle SHA-256 mismatch: expected {bundle_id}, got {actual_sha}"
+                )
+            if workdir.is_symlink():
+                raise BundleSecurityError(
+                    f"refusing to materialize bundle over symlinked workdir: {workdir}"
+                )
+            cache_raw.mkdir(parents=True, mode=0o700, exist_ok=True)
+            if cache_raw.is_symlink():
+                raise BundleSecurityError(
+                    f"refusing to use symlinked unpacked_cache_dir: {cache_raw}"
+                )
+            cache_root = Path(os.path.realpath(cache_raw))
+            tmp_cache: Path | None = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{bundle_id[:12]}.fw-bcache-",
+                    dir=str(cache_root),
+                )
+            )
+            os.chmod(tmp_cache, 0o700)
+            try:
+                unpack_bundle(
+                    data,
+                    tmp_cache,
+                    max_compressed_bytes=self.max_bundle_bytes,
+                    max_uncompressed_bytes=self.max_uncompressed_bytes,
+                    max_members=self.max_members,
+                )
+                with _acquire_path_lock(cache_root / ".fw-bcache.lock"):
+                    cached_entry = cache_root / bundle_id
+                    if cached_entry.is_symlink():
+                        raise BundleSecurityError(
+                            f"refusing to use symlinked bundle cache entry: {cached_entry}"
+                        )
+                    # Clone directly from verified tmp_cache before publishing into the shared
+                    # cache so concurrent eviction or rename conflicts can never lose workdir.
+                    _prepare_clean_workdir()
+                    _clone_dir_cow(tmp_cache, workdir, runner=self.cow_runner)
+                    if not cached_entry.exists():
+                        try:
+                            os.rename(tmp_cache, cached_entry)
+                            tmp_cache = None
+                        except OSError as exc:
+                            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                                raise
+                            shutil.rmtree(tmp_cache, ignore_errors=True)
+                            tmp_cache = None
+                    else:
+                        shutil.rmtree(tmp_cache, ignore_errors=True)
+                        tmp_cache = None
+                    _touch_cached_bundle_dir(cached_entry, cache_root)
+                    _evict_unpacked_bundle_cache(
+                        cache_root,
+                        self.max_cached_bundles,
+                        keep=frozenset({bundle_id}),
+                    )
+            except Exception:
+                if tmp_cache is not None and tmp_cache.exists():
+                    shutil.rmtree(tmp_cache, ignore_errors=True)
+                _remove_partial_dst(workdir)
+                raise
+
+        try:
+            if workdir.is_symlink():
+                raise BundleSecurityError(
+                    f"materialized workdir became symlink after cache clone: {workdir}"
+                )
+            real_wd = Path(os.path.realpath(workdir))
+            if not _is_within(real_wd, root_real):
+                raise BundleSecurityError(
+                    f"materialized workdir escapes work_root after cache clone: {workdir}"
+                )
+            _audit_tree_within_boundary(real_wd, root_real)
+            if bool(getattr(job, "cow_overlay", False)) and self.base_repo_dir is not None:
+                overlay_cow_artifacts(
+                    self.base_repo_dir,
+                    workdir,
+                    subdirs=self.cow_subdirs,
+                    runner=self.cow_runner,
+                )
+        except Exception:
+            _remove_partial_dst(workdir)
+            raise
+
     def materialize_for_job(
         self,
         job: JobRecord,
@@ -3200,6 +3976,22 @@ class HttpBundleSyncer:
         workdir = root_real / f"{safe_job_id}_{int(job.fencing_token)}"
         if not _is_within(workdir, root_real):
             raise BundleSecurityError(f"materialized workdir escapes work_root: {workdir}")
+
+        job_spec = getattr(job, "spec", None)
+        use_cache = (
+            self.unpacked_cache_dir is not None
+            and self.max_cached_bundles > 0
+            and bool(_SHA256_HEX_RE.match(job.bundle_id))
+            and job_spec is not None
+            and getattr(job_spec, "protected_node_id", None) is None
+            and not getattr(job_spec, "protected_command", False)
+        )
+        if use_cache:
+            self._materialize_via_cache(job, client, root_real, workdir)
+            resolved_workdir = os.path.realpath(workdir)
+            with self._workdirs_lock:
+                self._materialized_workdirs.add(resolved_workdir)
+            return Path(resolved_workdir)
 
         # Download and verify integrity BEFORE creating any workdir on disk.
         data = client.download_bundle(job.bundle_id)
@@ -3649,12 +4441,18 @@ def syncer_for_mode(
     sync_mode: str,
     *,
     base_repo_dir: Path | str | None = None,
+    unpacked_cache_dir: Path | str | None = None,
+    max_cached_bundles: int = DEFAULT_MAX_CACHED_BUNDLES,
 ) -> WorkspaceSyncer:
     """Factory returning the syncer matching ``JobSpec.sync_mode``."""
     if sync_mode == "none":
         return LocalCwdSyncer()
     if sync_mode == "bundle":
-        return HttpBundleSyncer(base_repo_dir=base_repo_dir)
+        return HttpBundleSyncer(
+            base_repo_dir=base_repo_dir,
+            unpacked_cache_dir=unpacked_cache_dir,
+            max_cached_bundles=max_cached_bundles,
+        )
     raise ValidationError(f"invalid sync_mode {sync_mode!r}; expected 'none' or 'bundle'")
 
 
@@ -3662,9 +4460,12 @@ __all__ = [
     "DEFAULT_BUNDLE_EXCLUDES",
     "DEFAULT_BUNDLE_EXCLUDE_DIRS",
     "DEFAULT_BUNDLE_EXCLUDE_GLOBS",
+    "DEFAULT_MAX_CACHED_BUNDLES",
+    "DEFAULT_WEIGHT_PACK_STALL_TIMEOUT_SEC",
     "MAX_ARTIFACT_BYTES",
     "MAX_BUNDLE_MEMBERS",
     "MAX_UNCOMPRESSED_BYTES",
+    "WEIGHT_PACK_PARTIAL_DIR",
     "ArtifactSyncError",
     "BundleSecurityError",
     "BundleTooLargeError",
@@ -3680,6 +4481,8 @@ __all__ = [
     "overlay_cow_artifacts",
     "pack_bundle",
     "pull_artifacts_rsync",
+    "pull_weight_pack",
+    "push_weight_pack",
     "resolve_bundle_execution",
     "set_fd_nocache",
     "syncer_for_mode",

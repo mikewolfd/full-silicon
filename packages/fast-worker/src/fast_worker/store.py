@@ -328,6 +328,8 @@ class StateStore:
         self._shared_mem_conn: _ThreadConn | None = None
         self._tx_depth: int = 0
         self._closed: bool = False
+        self._bundle_touch_gen: dict[str, int] = {}
+        self._bundle_last_submit_gen: dict[str, int] = {}
         self._init_database()
 
     def __enter__(self) -> StateStore:
@@ -1392,6 +1394,14 @@ class StateStore:
                     int(bool(spec_to_store.preemptible)),
                 ),
             )
+            if (
+                spec_to_store.bundle_id
+                and initial_state != JobState.DEP_FAILED
+                and spec_to_store.bundle_id in self._bundle_touch_gen
+            ):
+                self._bundle_last_submit_gen[spec_to_store.bundle_id] = self._bundle_touch_gen[
+                    spec_to_store.bundle_id
+                ]
             for dep_id in unique_deps:
                 tx.execute(
                     "INSERT INTO job_deps (job_id, dep_job_id) VALUES (?, ?)",
@@ -2950,6 +2960,7 @@ class StateStore:
                 """,
                 (bundle_id, sha256, int(size_bytes), ts),
             )
+            self._bundle_touch_gen[bundle_id] = self._bundle_touch_gen.get(bundle_id, 0) + 1
         return {
             "bundle_id": bundle_id,
             "sha256": sha256,
@@ -2989,7 +3000,10 @@ class StateStore:
                     """,
                     (ts, ts, bundle_id),
                 )
-            return int(cur.rowcount or 0) > 0
+            touched = int(cur.rowcount or 0) > 0
+            if touched:
+                self._bundle_touch_gen[bundle_id] = self._bundle_touch_gen.get(bundle_id, 0) + 1
+            return touched
 
     def get_bundle(self, bundle_id: str) -> dict[str, Any]:
         rows = self._read_execute(
@@ -3094,31 +3108,46 @@ class StateStore:
 
         # 2. Query SQLite active job IDs, referenced active bundle IDs, and timestamps.
         job_rows = self._read_execute(
-            "SELECT job_id, state, finished_at, spec_json FROM jobs"
+            "SELECT job_id, state, created_at, finished_at, spec_json FROM jobs"
         )
         active_job_ids: set[str] = set()
         active_bundle_ids: set[str] = set()
+        bundle_last_created: dict[str, float] = {}
         finished_times: dict[str, float] = {}
         for r in job_rows:
             jid = str(r["job_id"])
             st = JobState(str(r["state"]))
+            bid_str: str | None = None
+            try:
+                spec_d = json.loads(r["spec_json"])
+                bid = spec_d.get("bundle_id")
+                if isinstance(bid, str) and bid:
+                    bid_str = bid
+            except (ValueError, TypeError):
+                pass
             if st in ACTIVE_JOB_STATES:
                 active_job_ids.add(jid)
-                try:
-                    spec_d = json.loads(r["spec_json"])
-                    bid = spec_d.get("bundle_id")
-                    if isinstance(bid, str) and bid:
-                        active_bundle_ids.add(bid)
-                except (ValueError, TypeError):
-                    pass
-            elif r["finished_at"] is not None:
-                finished_times[jid] = float(r["finished_at"])
+                if bid_str is not None:
+                    active_bundle_ids.add(bid_str)
+            else:
+                if r["finished_at"] is not None:
+                    finished_times[jid] = float(r["finished_at"])
+                # Key on immutable created_at (never mutable enqueued_at) and ignore DEP_FAILED
+                # jobs so an immediately terminal dependency-failed job cannot clear HEAD grace.
+                if bid_str is not None and st != JobState.DEP_FAILED and r["created_at"] is not None:
+                    crt_ts = float(r["created_at"])
+                    prev_crt = bundle_last_created.get(bid_str)
+                    if prev_crt is None or crt_ts > prev_crt:
+                        bundle_last_created[bid_str] = crt_ts
 
-        bundle_rows = self._read_execute("SELECT bundle_id, created_at FROM bundles")
+        with self._lock:
+            bundle_rows = self._read_execute("SELECT bundle_id, created_at FROM bundles")
+            touch_gens_snap = dict(self._bundle_touch_gen)
+            submit_gens_snap = dict(self._bundle_last_submit_gen)
         bundle_times = {str(r["bundle_id"]): float(r["created_at"]) for r in bundle_rows}
 
-        # Tuple: (sort_ts, size_bytes, path, kind, item_id, observed_bundle_ts)
-        deletable: list[tuple[float, int, Path, str, str, float | None]] = []
+        # Tuple: (sort_ts, size_bytes, path, kind, item_id, observed_bundle_ts, observed_touch_gen)
+        deletable: list[tuple[float, int, Path, str, str, float | None, int]] = []
         protected_bytes = 0
 
         for entry, kind, item_id, size, mtime in scanned:
@@ -3127,11 +3156,24 @@ class StateStore:
                     protected_bytes += size
                     continue
                 obs_bundle_ts = bundle_times.get(item_id)
-                if obs_bundle_ts is None and (ts - mtime) < unlinked_grace_sec:
+                obs_gen = touch_gens_snap.get(item_id, 0)
+                obs_submit_gen = submit_gens_snap.get(item_id, 0)
+                sort_ts = obs_bundle_ts if obs_bundle_ts is not None else mtime
+                # Protect bundles within the 60s grace period when unlinked: no DB row yet,
+                # never referenced by a non-DEP_FAILED job, uploaded/HEAD-touched after the
+                # most recent referencing job's immutable created_at, or touched in-process
+                # since the last submit (closing equal-tick and backward-clock races).
+                last_crt_ts = bundle_last_created.get(item_id)
+                is_pending_unlinked = (
+                    obs_bundle_ts is None
+                    or last_crt_ts is None
+                    or obs_bundle_ts > last_crt_ts
+                    or obs_gen > obs_submit_gen
+                )
+                if is_pending_unlinked and (ts - sort_ts) < unlinked_grace_sec:
                     protected_bytes += size
                     continue
-                sort_ts = obs_bundle_ts if obs_bundle_ts is not None else mtime
-                deletable.append((sort_ts, size, entry, kind, item_id, obs_bundle_ts))
+                deletable.append((sort_ts, size, entry, kind, item_id, obs_bundle_ts, obs_gen))
             else:
                 if item_id in active_job_ids:
                     protected_bytes += size
@@ -3141,7 +3183,7 @@ class StateStore:
                     protected_bytes += size
                     continue
                 sort_ts = finished_ts if finished_ts is not None else mtime
-                deletable.append((sort_ts, size, entry, kind, item_id, None))
+                deletable.append((sort_ts, size, entry, kind, item_id, None, 0))
 
         deletable.sort(key=lambda item: (item[0], str(item[2])))
         total_bytes = protected_bytes + sum(item[1] for item in deletable)
@@ -3165,10 +3207,11 @@ class StateStore:
             kind: str,
             item_id: str,
             observed_bundle_ts: float | None,
+            observed_touch_gen: int,
         ) -> bool:
             if kind == "bundles":
-                # Re-verify bundle liveness and created_at under self._lock before
-                # deleting the file and its DB metadata row atomically.
+                # Re-verify bundle liveness, created_at, and touch generation under self._lock
+                # before deleting the file and its DB metadata row atomically.
                 with self._write_tx() as tx:
                     if self._is_bundle_active_locked(tx, item_id):
                         return False
@@ -3176,23 +3219,34 @@ class StateStore:
                         "SELECT created_at FROM bundles WHERE bundle_id = ?",
                         (item_id,),
                     ).fetchone()
-                    if b_row is not None:
+                    if b_row is None:
+                        # Row vanished since snapshot (concurrent GC); never unlink a possible
+                        # freshly os.replace()'d re-upload awaiting record_bundle().
+                        if observed_bundle_ts is not None:
+                            return False
+                    else:
                         live_created = float(b_row["created_at"])
-                        if observed_bundle_ts is None or live_created > observed_bundle_ts:
+                        if (
+                            observed_bundle_ts is None
+                            or live_created > observed_bundle_ts
+                            or self._bundle_touch_gen.get(item_id, 0) != observed_touch_gen
+                        ):
                             return False
                     if not _remove_entry(entry):
                         return False
                     tx.execute("DELETE FROM bundles WHERE bundle_id = ?", (item_id,))
+                    self._bundle_touch_gen.pop(item_id, None)
+                    self._bundle_last_submit_gen.pop(item_id, None)
                     return True
             return _remove_entry(entry)
 
-        remaining_deletable: list[tuple[float, int, Path, str, str, float | None]] = []
+        remaining_deletable: list[tuple[float, int, Path, str, str, float | None, int]] = []
 
         # Pass 1: Retention days expiry.
         for item in deletable:
-            sort_ts, size, entry, kind, item_id, obs_bundle_ts = item
+            sort_ts, size, entry, kind, item_id, obs_bundle_ts, obs_gen = item
             if sort_ts < cutoff_ts:
-                if _delete_candidate(entry, kind, item_id, obs_bundle_ts):
+                if _delete_candidate(entry, kind, item_id, obs_bundle_ts, obs_gen):
                     freed_bytes += size
                     total_bytes -= size
                     deleted_paths.append(str(entry))
@@ -3203,8 +3257,8 @@ class StateStore:
         for item in remaining_deletable:
             if total_bytes <= max_bytes:
                 break
-            _, size, entry, kind, item_id, obs_bundle_ts = item
-            if _delete_candidate(entry, kind, item_id, obs_bundle_ts):
+            _, size, entry, kind, item_id, obs_bundle_ts, obs_gen = item
+            if _delete_candidate(entry, kind, item_id, obs_bundle_ts, obs_gen):
                 freed_bytes += size
                 total_bytes -= size
                 deleted_paths.append(str(entry))
@@ -3345,12 +3399,25 @@ class StateStore:
                 root_resolved = root_path.resolve()
 
         if root_resolved is not None and pruned_job_ids:
+            pruned_set = set(pruned_job_ids)
             job_candidates: list[Path] = []
             for jid in pruned_job_ids:
                 if not _is_safe_path_segment(jid):
                     continue
                 job_candidates.append(root_resolved / "logs" / f"{jid}.log")
                 job_candidates.append(root_resolved / "artifacts" / jid)
+            work_dir = root_resolved / "work"
+            if work_dir.is_dir() and not work_dir.is_symlink():
+                try:
+                    for w_entry in sorted(work_dir.iterdir()):
+                        w_name = w_entry.name
+                        if "_" not in w_name:
+                            continue
+                        w_jid, w_tok = w_name.rsplit("_", 1)
+                        if w_tok.isdigit() and w_jid in pruned_set and _is_safe_path_segment(w_jid):
+                            job_candidates.append(w_entry)
+                except OSError:
+                    pass
 
             for target in job_candidates:
                 if not target.exists() and not target.is_symlink():

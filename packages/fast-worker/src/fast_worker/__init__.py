@@ -122,6 +122,8 @@ if False:  # pragma: no cover — static type-checking exports without eager `ty
         HttpBundleSyncer as HttpBundleSyncer,
         LocalCwdSyncer as LocalCwdSyncer,
         clonefile_darwin as clonefile_darwin,
+        pull_weight_pack as pull_weight_pack,
+        push_weight_pack as push_weight_pack,
         set_fd_nocache as set_fd_nocache,
     )
     from .telemetry import DarwinKernelEventMonitor as DarwinKernelEventMonitor
@@ -230,6 +232,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "LocalCwdSyncer": ("sync", "LocalCwdSyncer"),
     "main": ("cli", "main"),
     "parse_duration_spec": ("cli", "parse_duration_spec"),
+    "pull_weight_pack": ("sync", "pull_weight_pack"),
+    "push_weight_pack": ("sync", "push_weight_pack"),
 }
 
 __all__ = ["__version__", *sorted(_EXPORTS.keys())]

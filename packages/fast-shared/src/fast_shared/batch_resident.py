@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import signal
 import socket
+import stat
 import threading
 import time
 
@@ -23,6 +24,17 @@ GEMMA = DEFAULT_TEMPLATE.factory
 # `fast_shared/__init__` eagerly imports `tokenizers` before `serve()` begins,
 # so pin it at resident startup alongside core runtime packages.
 _CORE_RUNTIME_MODULES = ("fast_worker", "fast_shared", "mlx", "tokenizers")
+_RUNTIME_FILE_SUFFIXES = frozenset({".py", ".so", ".dylib", ".metallib"})
+_MAX_RESIDENT_IDLE_SEC = 600.0
+_MAX_RUNTIME_ROOT_CACHE_ENTRIES = 256
+_RUNTIME_ROOT_CACHE_LOCK = threading.Lock()
+# Maps (raw_root, real_root) -> (sorted (dirpath, ino, mtime_ns, ctime_ns, nlink) stamps, sorted file Paths).
+# Caches directory enumeration only; each call still stats the discovered runtime files so in-place
+# edits (which leave the parent directory's mtime_ns unchanged on POSIX) are always detected.
+_RUNTIME_ROOT_CACHE: dict[
+    tuple[str, str],
+    tuple[tuple[tuple[str, int, int, int, int], ...], tuple[Path, ...]],
+] = {}
 
 
 def reset(engine, template: WorkerTemplate | str | None = None):
@@ -74,6 +86,103 @@ def _version(path):
     return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
+def _clear_runtime_files_cache() -> None:
+    """Clear the cached runtime-file directory enumeration (used by tests)."""
+    with _RUNTIME_ROOT_CACHE_LOCK:
+        _RUNTIME_ROOT_CACHE.clear()
+
+
+def _scan_runtime_root(
+    root_path: Path,
+) -> tuple[tuple[tuple[str, int, int, int, int], ...], tuple[Path, ...]]:
+    """Enumerate runtime files under ``root_path`` and collect directory metadata stamps.
+
+    Calls ``os.stat(dirpath)`` strictly before opening ``os.scandir(dirpath)`` so an entry
+    added concurrently during enumeration cannot be omitted while caching the newer stamp.
+    """
+    dirs: list[tuple[str, int, int, int, int]] = []
+    paths: list[Path] = []
+    stack: list[str] = [os.fspath(root_path)]
+    while stack:
+        dirpath = stack.pop()
+        try:
+            dst = os.stat(dirpath)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(dst.st_mode):
+            continue
+        dir_p = Path(dirpath)
+        try:
+            with os.scandir(dirpath) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            # Skip bytecode cache dirs so lazy .pyc writes do not invalidate the cache.
+                            if name != "__pycache__":
+                                stack.append(entry.path)
+                            continue
+                        if entry.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    if os.path.splitext(name)[1] in _RUNTIME_FILE_SUFFIXES:
+                        paths.append(dir_p / name)
+        except OSError:
+            continue
+        dirs.append((dirpath, dst.st_ino, dst.st_mtime_ns, dst.st_ctime_ns, dst.st_nlink))
+    dirs.sort()
+    paths.sort()
+    return tuple(dirs), tuple(paths)
+
+
+def _cached_runtime_root_versions(root: str | os.PathLike[str]) -> dict[Path, tuple[int, int, int, int]]:
+    raw_root = os.fspath(root)
+    real_root = os.path.realpath(raw_root)
+    cache_key = (raw_root, real_root)
+    with _RUNTIME_ROOT_CACHE_LOCK:
+        cached = _RUNTIME_ROOT_CACHE.get(cache_key)
+    if cached is not None:
+        dir_stamps, file_paths = cached
+        valid = True
+        for dirpath, ino, mtime_ns, ctime_ns, nlink in dir_stamps:
+            try:
+                dst = os.stat(dirpath)
+            except OSError:
+                valid = False
+                break
+            if (dst.st_ino, dst.st_mtime_ns, dst.st_ctime_ns, dst.st_nlink) != (
+                ino,
+                mtime_ns,
+                ctime_ns,
+                nlink,
+            ):
+                valid = False
+                break
+        if valid:
+            versions: dict[Path, tuple[int, int, int, int]] = {}
+            try:
+                for path in file_paths:
+                    versions[path] = _version(path)
+                return versions
+            except OSError:
+                pass
+
+    dir_stamps, file_paths = _scan_runtime_root(Path(raw_root))
+    versions = {}
+    for path in file_paths:
+        try:
+            versions[path] = _version(path)
+        except OSError:
+            continue
+    if dir_stamps:
+        with _RUNTIME_ROOT_CACHE_LOCK:
+            if len(_RUNTIME_ROOT_CACHE) >= _MAX_RUNTIME_ROOT_CACHE_ENTRIES:
+                _RUNTIME_ROOT_CACHE.clear()
+            _RUNTIME_ROOT_CACHE[cache_key] = (dir_stamps, file_paths)
+    return versions
+
+
 def _runtime_files_for_modules(modules):
     """Pin source and native files, including packages loaded lazily."""
     from importlib.util import find_spec
@@ -84,9 +193,7 @@ def _runtime_files_for_modules(modules):
         if spec is None or not spec.submodule_search_locations:
             raise RuntimeError(f"Missing runtime module for resident execution: {name}")
         for root in spec.submodule_search_locations:
-            for path in Path(root).rglob("*"):
-                if path.suffix in (".py", ".so", ".dylib", ".metallib"):
-                    files[path] = _version(path)
+            files.update(_cached_runtime_root_versions(root))
     return files
 
 
@@ -161,6 +268,7 @@ def serve(fd, key, execute):
         args = task["args"]
         if args[-1] != "--resident-key=" + key or env["FAST_WORKER_FIRST_ATTEMPT"] != "1":
             raise RuntimeError("Wrong resident scope")
+        os.environ.pop("FAST_WORKER_TIMEOUT_SEC", None)
         os.environ.update(env)
         job = env["FAST_WORKER_JOB_ID"]
         if verified_gpu_reservation(os.environ[GPU_LOCK_HELD_PATH_ENV]) != (job, env["FAST_WORKER_NODE_ID"]):
@@ -192,7 +300,7 @@ def serve(fd, key, execute):
                 abort()
             idle = True
             # Bound idle time even if the agent stops servicing its timer.
-            until = time.monotonic() + min(30.0, task["idle_sec"] + 1.0)
+            until = time.monotonic() + min(_MAX_RESIDENT_IDLE_SEC, task["idle_sec"] + 1.0)
             reply["idle_until"] = until
         channel.sendall(json.dumps(reply).encode() + b"\n")
         del task, env, args

@@ -125,9 +125,10 @@ def _assert_retired(pool, run):
 def test_resident_disabled_by_default_and_bounded(tmp_path, monkeypatch):
     monkeypatch.delenv("FAST_WORKER_LOCAL_RESIDENT_SEC", raising=False)
     assert AgentConfig(tmp_path).resident_idle_sec == 0
-    monkeypatch.setenv("FAST_WORKER_LOCAL_RESIDENT_SEC", "30")
-    assert AgentConfig(tmp_path).resident_idle_sec == 30
-    for value in ("-1", "31", "nan", "inf"):
+    for allowed in ("30", "300", "600"):
+        monkeypatch.setenv("FAST_WORKER_LOCAL_RESIDENT_SEC", allowed)
+        assert AgentConfig(tmp_path).resident_idle_sec == float(allowed)
+    for value in ("-1", "601", "nan", "inf"):
         monkeypatch.setenv("FAST_WORKER_LOCAL_RESIDENT_SEC", value)
         with pytest.raises(ValidationError):
             AgentConfig(tmp_path)
