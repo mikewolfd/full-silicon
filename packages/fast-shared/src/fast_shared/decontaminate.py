@@ -17,14 +17,20 @@ are absent on a fresh machine (unless ``strict_missing=True``).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence as SequenceABC
 import contextlib
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
+import math
+from numbers import Integral, Real
+import os
 from pathlib import Path
 import re
 import sys
 from typing import Any, Callable, Iterable, Sequence
 import unicodedata
+import uuid
 
 DEFAULT_BENCHMARK_ROOT = Path.home() / ".cache/fast-silicon/outcome-benchmarks"
 DEFAULT_NGRAM_SIZE = 13
@@ -780,6 +786,703 @@ def decontaminate_jsonl(
     }
 
 
+# ---------------------------------------------------------------------------
+# Tokenizer-ID-Exact 13-Token HF Parquet Screening & Split-Use Ledger (fs-n6wy)
+# ---------------------------------------------------------------------------
+
+VALID_SPLIT_ROLES: tuple[str, ...] = ("fit", "select", "confirm", "control")
+_SPLIT_LEDGER_SCHEMA_VERSION = 1
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _as_int_token_tuple(token_ids: Sequence[int]) -> tuple[int, ...]:
+    if isinstance(token_ids, (str, bytes, bytearray, Mapping)):
+        raise TypeError(
+            f"token_ids must be a sequence of ints, not {type(token_ids).__name__}"
+        )
+    if hasattr(token_ids, "tolist") and hasattr(token_ids, "ndim"):
+        if int(token_ids.ndim) != 1:
+            raise ValueError(f"token_ids must be 1D, got ndim={token_ids.ndim}")
+        token_ids = token_ids.tolist()
+    if not isinstance(token_ids, SequenceABC):
+        raise TypeError(
+            f"token_ids must be a sequence of ints, not {type(token_ids).__name__}"
+        )
+    out: list[int] = []
+    for idx, tok in enumerate(token_ids):
+        if isinstance(tok, bool) or not isinstance(tok, Integral):
+            raise TypeError(
+                f"token_ids[{idx}] must be an integer (not bool), got {type(tok).__name__}"
+            )
+        out.append(int(tok))
+    return tuple(out)
+
+
+def _validate_str_sequence(
+    value: Any,
+    *,
+    field_name: str,
+    allow_empty: bool,
+) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(
+            f"{field_name} must be a sequence of strings, not {type(value).__name__}"
+        )
+    if not isinstance(value, SequenceABC):
+        raise TypeError(
+            f"{field_name} must be a sequence of strings, not {type(value).__name__}"
+        )
+    out: list[str] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, str):
+            raise TypeError(
+                f"{field_name}[{idx}] must be a str, got {type(item).__name__}"
+            )
+        stripped = item.strip()
+        if not stripped:
+            raise ValueError(f"{field_name}[{idx}] must be a non-empty string")
+        out.append(stripped)
+    if not allow_empty and not out:
+        raise ValueError(f"{field_name} must be a non-empty sequence of strings")
+    return tuple(out)
+
+
+@dataclass
+class TokenIdDecontaminationIndex:
+    """In-memory tokenizer-ID-exact contiguous n-gram decontamination index."""
+
+    ngram_size: int = DEFAULT_NGRAM_SIZE
+    ngram_map: dict[tuple[int, ...], tuple[str, str]] = field(default_factory=dict)
+    item_counts: dict[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.ngram_size, bool) or not isinstance(self.ngram_size, Integral):
+            raise TypeError(
+                f"ngram_size must be a positive int, got {type(self.ngram_size).__name__}"
+            )
+        self.ngram_size = int(self.ngram_size)
+        if self.ngram_size <= 0:
+            raise ValueError(f"ngram_size must be positive, got {self.ngram_size}")
+
+    @property
+    def total_items(self) -> int:
+        return sum(self.item_counts.values())
+
+    def add_token_ids(self, source: str, item_id: str, token_ids: Sequence[int]) -> None:
+        """Index all contiguous ``ngram_size`` token-ID tuples from ``token_ids``."""
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source must be a non-empty string")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError("item_id must be a non-empty string")
+        toks = _as_int_token_tuple(token_ids)
+        if not toks:
+            return
+        src = source.strip()
+        iid = item_id.strip()
+        self.item_counts[src] = self.item_counts.get(src, 0) + 1
+        n = self.ngram_size
+        if len(toks) < n:
+            return
+        ref = (src, iid)
+        for i in range(len(toks) - n + 1):
+            self.ngram_map.setdefault(toks[i : i + n], ref)
+
+    def check_token_ids(self, token_ids: Sequence[int]) -> ContaminationMatch | None:
+        """Return first contiguous ``ngram_size`` token-ID overlap, or ``None`` if clean."""
+        toks = _as_int_token_tuple(token_ids)
+        n = self.ngram_size
+        if len(toks) < n:
+            return None
+        rule = f"token_id_ngram_{n}"
+        for i in range(len(toks) - n + 1):
+            ng = toks[i : i + n]
+            hit = self.ngram_map.get(ng)
+            if hit is not None:
+                return ContaminationMatch(
+                    rule=rule,
+                    benchmark=hit[0],
+                    item_id=hit[1],
+                    snippet=" ".join(str(x) for x in ng),
+                )
+        return None
+
+
+def screen_parquet_input_fields(
+    parquet_paths: Sequence[str | Path],
+    *,
+    input_columns: Sequence[str],
+    encode_fn: Callable[[str], Sequence[int]],
+    prior_index: TokenIdDecontaminationIndex | None = None,
+    ngram_size: int = DEFAULT_NGRAM_SIZE,
+    min_tokens: int = DEFAULT_NGRAM_SIZE,
+    check_self_overlap: bool = True,
+    id_column: str | None = None,
+    family_column: str | None = None,
+) -> dict[str, Any]:
+    """Screen Parquet shards using strictly requested input columns (zero label/outcome reads).
+
+    Inspects ``pq.read_schema(pf).names`` first and passes only the intersection with
+    ``input_columns`` (plus optional ``id_column`` and ``family_column``) to
+    ``pq.read_table(..., columns=...)``. Performs prior tokenizer-ID n-gram checks,
+    minimum-token filtering, exact input-field deduplication, and optional self-overlap
+    filtering without mutating ``prior_index``.
+    """
+    if isinstance(parquet_paths, (str, bytes, bytearray)) or not isinstance(
+        parquet_paths, SequenceABC
+    ):
+        raise TypeError(
+            f"parquet_paths must be a sequence of paths, not {type(parquet_paths).__name__}"
+        )
+    req_inputs = list(
+        dict.fromkeys(
+            _validate_str_sequence(
+                input_columns, field_name="input_columns", allow_empty=False
+            )
+        )
+    )
+    if isinstance(ngram_size, bool) or not isinstance(ngram_size, Integral):
+        raise TypeError(
+            f"ngram_size must be a positive int, got {type(ngram_size).__name__}"
+        )
+    ngram_n = int(ngram_size)
+    if ngram_n <= 0:
+        raise ValueError(f"ngram_size must be positive, got {ngram_n}")
+    if isinstance(min_tokens, bool) or not isinstance(min_tokens, Integral):
+        raise TypeError(
+            f"min_tokens must be a non-negative int, got {type(min_tokens).__name__}"
+        )
+    min_tok_n = int(min_tokens)
+    if min_tok_n < 0:
+        raise ValueError(f"min_tokens must be non-negative, got {min_tok_n}")
+    if id_column is not None and (not isinstance(id_column, str) or not id_column.strip()):
+        raise ValueError("id_column must be a non-empty string or None")
+    if family_column is not None and (
+        not isinstance(family_column, str) or not family_column.strip()
+    ):
+        raise ValueError("family_column must be a non-empty string or None")
+    if prior_index is not None and prior_index.ngram_size != ngram_n:
+        raise ValueError(
+            f"prior_index.ngram_size ({prior_index.ngram_size}) != ngram_size ({ngram_n})"
+        )
+
+    id_col = id_column.strip() if id_column is not None else None
+    fam_col = family_column.strip() if family_column is not None else None
+
+    total_rows = 0
+    dropped_prior = 0
+    dropped_self = 0
+    dropped_short = 0
+    dropped_exact = 0
+    kept: list[dict[str, Any]] = []
+    flagged: list[dict[str, Any]] = []
+    seen_exact: set[tuple[tuple[str, str], ...]] = set()
+    kept_families: set[str] = set()
+    self_index = TokenIdDecontaminationIndex(ngram_size=ngram_n) if check_self_overlap else None
+
+    if parquet_paths:
+        import pyarrow.parquet as pq
+    else:
+        pq = None
+
+    for file_idx, raw_path in enumerate(parquet_paths):
+        pf = Path(raw_path)
+        schema_set = set(pq.read_schema(pf).names)
+        present_inputs = [col for col in req_inputs if col in schema_set]
+        if not present_inputs:
+            continue
+        cols_to_read = list(present_inputs)
+        if id_col is not None and id_col in schema_set and id_col not in cols_to_read:
+            cols_to_read.append(id_col)
+        if fam_col is not None and fam_col in schema_set and fam_col not in cols_to_read:
+            cols_to_read.append(fam_col)
+
+        table = pq.read_table(pf, columns=cols_to_read)
+        col_lists: dict[str, list[Any]] = {
+            col: table[col].to_pylist() for col in cols_to_read
+        }
+        n_rows = table.num_rows
+        source_label = pf.name
+        default_family = pf.stem
+        id_vals = col_lists[id_col] if (id_col is not None and id_col in col_lists) else None
+        fam_vals = col_lists[fam_col] if (fam_col is not None and fam_col in col_lists) else None
+
+        for row_i in range(n_rows):
+            total_rows += 1
+            raw_inputs = {col: col_lists[col][row_i] for col in present_inputs}
+            if id_vals is not None and id_vals[row_i] is not None and str(id_vals[row_i]).strip():
+                item_id = str(id_vals[row_i]).strip()
+            else:
+                item_id = f"{default_family}:{file_idx}:{row_i}"
+            if (
+                fam_vals is not None
+                and fam_vals[row_i] is not None
+                and str(fam_vals[row_i]).strip()
+            ):
+                family = str(fam_vals[row_i]).strip()
+            else:
+                family = default_family
+
+            parts: list[str] = []
+            exact_key_parts: list[tuple[str, str]] = []
+            for col in present_inputs:
+                val = raw_inputs[col]
+                if val is None:
+                    exact_key_parts.append((col, ""))
+                else:
+                    text_val = str(val)
+                    stripped_val = text_val.strip()
+                    exact_key_parts.append((col, stripped_val))
+                    if stripped_val:
+                        parts.append(text_val)
+            exact_key = tuple(exact_key_parts)
+            joined = "\n".join(parts)
+            toks = _as_int_token_tuple(encode_fn(joined)) if joined else ()
+
+            def _record_flag(reason: str, match: ContaminationMatch | None = None) -> None:
+                flagged.append(
+                    {
+                        "id": item_id,
+                        "family": family,
+                        "source": source_label,
+                        "file_index": file_idx,
+                        "row_index": row_i,
+                        "num_tokens": len(toks),
+                        "reason": reason,
+                        "match": match.to_dict() if match is not None else None,
+                    }
+                )
+
+            if prior_index is not None:
+                prior_hit = prior_index.check_token_ids(toks)
+                if prior_hit is not None:
+                    dropped_prior += 1
+                    _record_flag("prior_overlap", prior_hit)
+                    continue
+
+            if len(toks) < min_tok_n:
+                dropped_short += 1
+                _record_flag("short")
+                continue
+
+            if exact_key in seen_exact:
+                dropped_exact += 1
+                _record_flag("exact_duplicate")
+                continue
+
+            if self_index is not None:
+                self_hit = self_index.check_token_ids(toks)
+                if self_hit is not None:
+                    dropped_self += 1
+                    _record_flag("self_overlap", self_hit)
+                    continue
+
+            seen_exact.add(exact_key)
+            if self_index is not None:
+                self_index.add_token_ids(family, item_id, toks)
+            kept_families.add(family)
+            kept.append(
+                {
+                    "id": item_id,
+                    "family": family,
+                    "source": source_label,
+                    "file_index": file_idx,
+                    "row_index": row_i,
+                    "num_tokens": len(toks),
+                    "inputs": raw_inputs,
+                }
+            )
+
+    return {
+        "total_rows": total_rows,
+        "kept_rows": len(kept),
+        "dropped_prior": dropped_prior,
+        "dropped_self": dropped_self,
+        "dropped_short": dropped_short,
+        "dropped_exact": dropped_exact,
+        "kept": kept,
+        "flagged": flagged,
+        "distinct_families": len(kept_families),
+        "ngram_size": ngram_n,
+    }
+
+
+@dataclass(frozen=True)
+class SplitUseEntry:
+    """Typed record in a persistent ``uses.json`` split-consumption ledger."""
+
+    use_id: str
+    role: str
+    families: tuple[str, ...]
+    template_ids: tuple[str, ...] = ()
+    created_utc: str = field(default_factory=_utc_now_iso)
+    n_total: int = 0
+    rate_lower: float | None = None
+    fit: bool = False
+    note: str = ""
+    sha256: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        fams = _validate_str_sequence(
+            self.families, field_name="families", allow_empty=False
+        )
+        tids = _validate_str_sequence(
+            self.template_ids, field_name="template_ids", allow_empty=True
+        )
+        return {
+            "use_id": self.use_id,
+            "role": self.role,
+            "families": list(fams),
+            "template_ids": list(tids),
+            "created_utc": self.created_utc,
+            "n_total": self.n_total,
+            "rate_lower": self.rate_lower,
+            "fit": self.fit,
+            "note": self.note,
+            "sha256": self.sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "SplitUseEntry":
+        if not isinstance(raw, Mapping):
+            raise TypeError(
+                f"SplitUseEntry payload must be a mapping, got {type(raw).__name__}"
+            )
+        for req_key in ("use_id", "role", "families"):
+            if req_key not in raw:
+                raise ValueError(f"SplitUseEntry payload missing required key {req_key!r}")
+        fams = _validate_str_sequence(
+            raw["families"], field_name="families", allow_empty=False
+        )
+        tids = _validate_str_sequence(
+            raw.get("template_ids", ()), field_name="template_ids", allow_empty=True
+        )
+        created_utc = raw.get("created_utc", "")
+        if not isinstance(created_utc, str):
+            raise TypeError(
+                f"created_utc must be a str, got {type(created_utc).__name__}"
+            )
+        note = raw.get("note", "")
+        if not isinstance(note, str):
+            raise TypeError(f"note must be a str, got {type(note).__name__}")
+        sha256 = raw.get("sha256")
+        if sha256 is not None and not isinstance(sha256, str):
+            raise TypeError(f"sha256 must be a str or None, got {type(sha256).__name__}")
+        return cls(
+            use_id=raw["use_id"],
+            role=raw["role"],
+            families=fams,
+            template_ids=tids,
+            created_utc=created_utc,
+            n_total=raw.get("n_total", 0),
+            rate_lower=raw.get("rate_lower"),
+            fit=raw.get("fit", False),
+            note=note,
+            sha256=sha256,
+        )
+
+
+class SplitUseLedger:
+    """Append-only typed ``uses.json`` ledger guarding fit/select/confirm split hygiene.
+
+    Enforces:
+      - ``rate_lower`` presence, finiteness, ``[0, 1]`` bounds, and ``>= min_rate_lower``
+        whenever ``entry.fit`` is ``True``.
+      - Rejection of bare ``str``/``bytes``/``bytearray`` for ``families`` and ``template_ids``.
+      - Unique ``use_id`` values.
+      - Strict isolation of ``confirm`` families (and templates unless
+        ``allow_repeat_templates=True``) from all prior and subsequent entries.
+    """
+
+    def __init__(self, entries: Sequence[SplitUseEntry] = ()) -> None:
+        if isinstance(entries, (str, bytes, bytearray)) or not isinstance(
+            entries, SequenceABC
+        ):
+            raise TypeError(
+                f"entries must be a sequence of SplitUseEntry, not {type(entries).__name__}"
+            )
+        self._entries: list[SplitUseEntry] = []
+        self._by_id: dict[str, SplitUseEntry] = {}
+        self._family_roles: dict[str, set[str]] = {}
+        self._template_roles: dict[str, set[str]] = {}
+        for entry in entries:
+            self.record(entry)
+
+    @property
+    def entries(self) -> tuple[SplitUseEntry, ...]:
+        return tuple(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def record(
+        self,
+        entry: SplitUseEntry,
+        *,
+        min_rate_lower: float = 0.0,
+        allow_repeat_templates: bool = False,
+    ) -> None:
+        """Validate and append ``entry`` without mutating ledger state on failure."""
+        if not isinstance(entry, SplitUseEntry):
+            raise TypeError(
+                f"entry must be a SplitUseEntry, got {type(entry).__name__}"
+            )
+        if not isinstance(entry.use_id, str):
+            raise TypeError(
+                f"use_id must be a str, got {type(entry.use_id).__name__}"
+            )
+        use_id = entry.use_id.strip()
+        if not use_id:
+            raise ValueError("use_id must be a non-empty string")
+        if use_id in self._by_id:
+            raise ValueError(f"Duplicate use_id {use_id!r} in SplitUseLedger")
+
+        if not isinstance(entry.role, str) or entry.role not in VALID_SPLIT_ROLES:
+            raise ValueError(
+                f"Invalid split role {entry.role!r}; expected one of {VALID_SPLIT_ROLES}"
+            )
+        role = entry.role
+
+        families = _validate_str_sequence(
+            entry.families, field_name="families", allow_empty=False
+        )
+        template_ids = _validate_str_sequence(
+            entry.template_ids, field_name="template_ids", allow_empty=True
+        )
+
+        if not isinstance(entry.created_utc, str):
+            raise TypeError(
+                f"created_utc must be a str, got {type(entry.created_utc).__name__}"
+            )
+        if isinstance(entry.n_total, bool) or not isinstance(entry.n_total, Integral):
+            raise TypeError(
+                f"n_total must be a non-negative int, got {type(entry.n_total).__name__}"
+            )
+        n_total = int(entry.n_total)
+        if n_total < 0:
+            raise ValueError(f"n_total must be non-negative, got {n_total}")
+        if not isinstance(entry.fit, bool):
+            raise TypeError(f"fit must be a bool, got {type(entry.fit).__name__}")
+        if not isinstance(entry.note, str):
+            raise TypeError(f"note must be a str, got {type(entry.note).__name__}")
+        if entry.sha256 is not None and not isinstance(entry.sha256, str):
+            raise TypeError(
+                f"sha256 must be a str or None, got {type(entry.sha256).__name__}"
+            )
+
+        if isinstance(min_rate_lower, bool) or not isinstance(min_rate_lower, Real):
+            raise ValueError(
+                f"min_rate_lower must be a finite float in [0.0, 1.0], got {min_rate_lower!r}"
+            )
+        min_rl = float(min_rate_lower)
+        if not math.isfinite(min_rl) or min_rl < 0.0 or min_rl > 1.0:
+            raise ValueError(
+                f"min_rate_lower must be finite and in [0.0, 1.0], got {min_rate_lower!r}"
+            )
+
+        rate_lower: float | None
+        if entry.rate_lower is None:
+            if entry.fit:
+                raise ValueError(
+                    f"rate_lower is required when fit=True (use_id={use_id!r})"
+                )
+            rate_lower = None
+        else:
+            if isinstance(entry.rate_lower, bool) or not isinstance(entry.rate_lower, Real):
+                raise ValueError(
+                    f"rate_lower must be a finite float in [0.0, 1.0], got {entry.rate_lower!r}"
+                )
+            rate_lower = float(entry.rate_lower)
+            if not math.isfinite(rate_lower) or rate_lower < 0.0 or rate_lower > 1.0:
+                raise ValueError(
+                    f"rate_lower must be finite and in [0.0, 1.0], got {entry.rate_lower!r}"
+                )
+            if entry.fit and rate_lower < min_rl:
+                raise ValueError(
+                    f"rate_lower={rate_lower!r} < min_rate_lower={min_rl!r} "
+                    f"for fit=True entry {use_id!r}"
+                )
+
+        if role == "confirm":
+            used_fams = sorted({f for f in families if f in self._family_roles})
+            if used_fams:
+                raise ValueError(
+                    f"Confirmation contamination for {use_id!r}: family/families already used: "
+                    f"{used_fams}"
+                )
+            if not allow_repeat_templates:
+                used_tids = sorted({t for t in template_ids if t in self._template_roles})
+                if used_tids:
+                    raise ValueError(
+                        f"Confirmation contamination for {use_id!r}: template_id(s) already used: "
+                        f"{used_tids}"
+                    )
+        else:
+            sealed_fams = sorted(
+                {f for f in families if "confirm" in self._family_roles.get(f, ())}
+            )
+            if sealed_fams:
+                raise ValueError(
+                    f"Cannot reuse sealed confirm family/families in role={role!r} "
+                    f"({use_id!r}): {sealed_fams}"
+                )
+            if not allow_repeat_templates:
+                sealed_tids = sorted(
+                    {t for t in template_ids if "confirm" in self._template_roles.get(t, ())}
+                )
+                if sealed_tids:
+                    raise ValueError(
+                        f"Cannot reuse sealed confirm template_id(s) in role={role!r} "
+                        f"({use_id!r}): {sealed_tids}"
+                    )
+
+        normalized = SplitUseEntry(
+            use_id=use_id,
+            role=role,
+            families=families,
+            template_ids=template_ids,
+            created_utc=entry.created_utc,
+            n_total=n_total,
+            rate_lower=rate_lower,
+            fit=entry.fit,
+            note=entry.note,
+            sha256=entry.sha256,
+        )
+        self._entries.append(normalized)
+        self._by_id[use_id] = normalized
+        for fam in families:
+            self._family_roles.setdefault(fam, set()).add(role)
+        for tid in template_ids:
+            self._template_roles.setdefault(tid, set()).add(role)
+
+    def unseal(
+        self,
+        families: Sequence[str],
+        *,
+        use_id: str,
+        role: str = "confirm",
+        template_ids: Sequence[str] = (),
+        note: str = "",
+    ) -> SplitUseEntry:
+        """Unseal fresh families/templates after verifying zero prior ledger use."""
+        if not isinstance(role, str) or role not in VALID_SPLIT_ROLES:
+            raise ValueError(
+                f"Invalid split role {role!r}; expected one of {VALID_SPLIT_ROLES}"
+            )
+        fams = _validate_str_sequence(
+            families, field_name="families", allow_empty=False
+        )
+        tids = _validate_str_sequence(
+            template_ids, field_name="template_ids", allow_empty=True
+        )
+        used_fams = sorted({f for f in fams if f in self._family_roles})
+        if used_fams:
+            raise ValueError(
+                f"Cannot unseal already-used family/families for {use_id!r}: {used_fams}"
+            )
+        used_tids = sorted({t for t in tids if t in self._template_roles})
+        if used_tids:
+            raise ValueError(
+                f"Cannot unseal already-used template_id(s) for {use_id!r}: {used_tids}"
+            )
+        entry = SplitUseEntry(
+            use_id=use_id,
+            role=role,
+            families=fams,
+            template_ids=tids,
+            created_utc=_utc_now_iso(),
+            note=note,
+        )
+        self.record(entry, allow_repeat_templates=False)
+        return self._entries[-1]
+
+    def count_independent_families(self, role: str | None = None) -> int:
+        """Count distinct ``(source_family, template_id)`` clusters without inflating repeats.
+
+        Entries with empty ``template_ids`` map each family to ``(family, "")``.
+        When ``len(families) == len(template_ids)``, entries are paired element-wise via
+        ``zip``; otherwise distinct ``(family, template_id)`` pairs are taken.
+        """
+        if role is not None and (not isinstance(role, str) or role not in VALID_SPLIT_ROLES):
+            raise ValueError(
+                f"Invalid split role {role!r}; expected one of {VALID_SPLIT_ROLES} or None"
+            )
+        clusters: set[tuple[str, str]] = set()
+        for entry in self._entries:
+            if role is not None and entry.role != role:
+                continue
+            if not entry.template_ids:
+                for fam in entry.families:
+                    clusters.add((fam, ""))
+            elif len(entry.families) == len(entry.template_ids):
+                for fam, tid in zip(entry.families, entry.template_ids):
+                    clusters.add((fam, tid))
+            else:
+                for fam in entry.families:
+                    for tid in entry.template_ids:
+                        clusters.add((fam, tid))
+        return len(clusters)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": _SPLIT_LEDGER_SCHEMA_VERSION,
+            "entries": [entry.to_dict() for entry in self._entries],
+        }
+
+    @classmethod
+    def load(cls, path: str | Path) -> "SplitUseLedger":
+        """Load and validate a typed ``uses.json`` ledger from disk."""
+        src = Path(path)
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise TypeError(
+                f"SplitUseLedger file must contain a JSON object, got {type(raw).__name__}"
+            )
+        version = raw.get("schema_version", _SPLIT_LEDGER_SCHEMA_VERSION)
+        if isinstance(version, bool) or version != _SPLIT_LEDGER_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported SplitUseLedger schema_version={version!r}; "
+                f"expected {_SPLIT_LEDGER_SCHEMA_VERSION}"
+            )
+        raw_entries = raw.get("entries")
+        if not isinstance(raw_entries, list):
+            raise TypeError(
+                f"SplitUseLedger 'entries' must be a list, got {type(raw_entries).__name__}"
+            )
+        ledger = cls()
+        for item in raw_entries:
+            # Preserve valid ledgers recorded with allow_repeat_templates=True while still
+            # enforcing rate_lower, bare-str rejection, unique use_id, and family isolation.
+            ledger.record(
+                SplitUseEntry.from_dict(item),
+                min_rate_lower=0.0,
+                allow_repeat_templates=True,
+            )
+        return ledger
+
+    def save_atomic(self, path: str | Path) -> Path:
+        """Atomically persist the ledger via temp file + ``fsync`` + ``os.replace``."""
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.{uuid.uuid4().hex}.tmp"
+        payload = json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n"
+        try:
+            with tmp.open("w", encoding="utf-8") as fp:
+                fp.write(payload)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp, dst)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return dst
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="Decontaminate candidate SFT JSONL against cached local outcome benchmarks."
@@ -857,6 +1560,10 @@ __all__ = [
     "DEFAULT_NGRAM_SIZE",
     "DecontaminationIndex",
     "SUPPORTED_BENCHMARKS",
+    "SplitUseEntry",
+    "SplitUseLedger",
+    "TokenIdDecontaminationIndex",
+    "VALID_SPLIT_ROLES",
     "decontaminate_jsonl",
     "decontaminate_records",
     "decontaminate_tokenized_pairs",
@@ -865,6 +1572,7 @@ __all__ = [
     "main",
     "normalize_alnum",
     "normalize_text",
+    "screen_parquet_input_fields",
     "word_tokens",
 ]
 

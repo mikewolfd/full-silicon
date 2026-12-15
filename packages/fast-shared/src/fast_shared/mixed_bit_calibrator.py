@@ -23,9 +23,11 @@ Unifies all Paper #2 + Literature Harvest upgrades:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence as SequenceABC
 from contextlib import nullcontext
 import json
 import math
+from numbers import Integral
 import os
 from pathlib import Path
 import re
@@ -220,6 +222,148 @@ def knapsack_01_layers(
             chosen.append(i)
             rem -= int(costs[i])
     return sorted(chosen)
+
+
+def _require_nonneg_int(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must be an integer (not bool), got {type(value).__name__}")
+    iv = int(value)
+    if iv < 0:
+        raise ValueError(f"{name} must be non-negative, got {iv}")
+    return iv
+
+
+def solve_gcd_byte_budget(
+    costs: Sequence[int],
+    budget_bytes: int,
+    *,
+    base_bytes: int = 0,
+    return_selection: bool = False,
+) -> dict[str, Any]:
+    """Exact GCD-reduced bitset subset-sum feasibility solver for integer byte budgets (`fs-n6wy`).
+
+    Reduces positive item costs by their greatest common divisor and propagates reachable
+    sums using a Python arbitrary-precision integer bitset up to ``budget_bytes - base_bytes``.
+    Pure-Python body; rejects ``bool`` and non-integer inputs.
+    """
+    if isinstance(costs, (str, bytes, bytearray, Mapping)):
+        raise TypeError(f"costs must be a sequence of ints, not {type(costs).__name__}")
+    if hasattr(costs, "tolist") and hasattr(costs, "ndim"):
+        if int(costs.ndim) != 1:
+            raise ValueError(f"costs must be 1D, got ndim={costs.ndim}")
+        costs = costs.tolist()
+    if not isinstance(costs, SequenceABC):
+        raise TypeError(f"costs must be a sequence of ints, not {type(costs).__name__}")
+    budget = _require_nonneg_int(budget_bytes, name="budget_bytes")
+    base = _require_nonneg_int(base_bytes, name="base_bytes")
+    norm_costs = [_require_nonneg_int(c, name=f"costs[{i}]") for i, c in enumerate(costs)]
+
+    pos_items: list[tuple[int, int]] = []
+    zero_indices: list[int] = []
+    for idx, cost in enumerate(norm_costs):
+        if cost == 0:
+            zero_indices.append(idx)
+        else:
+            pos_items.append((idx, cost))
+
+    unit_all = math.gcd(*(cost for _, cost in pos_items)) if pos_items else 1
+    rem = budget - base
+    if rem < 0:
+        return {
+            "feasible": False,
+            "budget_bytes": budget,
+            "base_bytes": base,
+            "unit_bytes": unit_all,
+            "best_bytes": base,
+            "slack_bytes": rem,
+            "exact_hit": False,
+            "selected_indices": None,
+        }
+
+    eligible = [(idx, cost) for idx, cost in pos_items if cost <= rem]
+    if not eligible:
+        return {
+            "feasible": True,
+            "budget_bytes": budget,
+            "base_bytes": base,
+            "unit_bytes": unit_all,
+            "best_bytes": base,
+            "slack_bytes": rem,
+            "exact_hit": rem == 0,
+            "selected_indices": list(zero_indices) if return_selection else None,
+        }
+
+    solve_unit = math.gcd(*(cost for _, cost in eligible))
+    cap_units = rem // solve_unit
+    scaled = [(idx, cost // solve_unit) for idx, cost in eligible]
+
+    total_scaled = sum(u for _, u in scaled)
+    if total_scaled <= cap_units:
+        best_bytes = base + total_scaled * solve_unit
+        slack_bytes = budget - best_bytes
+        selected = (
+            sorted(zero_indices + [idx for idx, _ in scaled]) if return_selection else None
+        )
+        return {
+            "feasible": True,
+            "budget_bytes": budget,
+            "base_bytes": base,
+            "unit_bytes": unit_all,
+            "best_bytes": best_bytes,
+            "slack_bytes": slack_bytes,
+            "exact_hit": slack_bytes == 0,
+            "selected_indices": selected,
+        }
+
+    cap_bit_len = cap_units + 1
+    mask = (1 << cap_bit_len) - 1
+    bits = 1
+    if return_selection:
+        history: list[tuple[int, int, int]] = []
+        for orig_idx, u in scaled:
+            shifted = bits << u
+            if shifted.bit_length() > cap_bit_len:
+                shifted &= mask
+            new_bits = bits | shifted
+            if new_bits != bits:
+                history.append((orig_idx, u, bits))
+                bits = new_bits
+                if bits.bit_length() == cap_bit_len:
+                    break
+        best_units = bits.bit_length() - 1
+        chosen = list(zero_indices)
+        cur = best_units
+        for orig_idx, u, prev in reversed(history):
+            if cur == 0:
+                break
+            if not ((prev >> cur) & 1):
+                chosen.append(orig_idx)
+                cur -= u
+        chosen.sort()
+        selected_indices: list[int] | None = chosen
+    else:
+        for _orig_idx, u in scaled:
+            shifted = bits << u
+            if shifted.bit_length() > cap_bit_len:
+                shifted &= mask
+            bits |= shifted
+            if bits.bit_length() == cap_bit_len:
+                break
+        best_units = bits.bit_length() - 1
+        selected_indices = None
+
+    best_bytes = base + best_units * solve_unit
+    slack_bytes = budget - best_bytes
+    return {
+        "feasible": True,
+        "budget_bytes": budget,
+        "base_bytes": base,
+        "unit_bytes": unit_all,
+        "best_bytes": best_bytes,
+        "slack_bytes": slack_bytes,
+        "exact_hit": slack_bytes == 0,
+        "selected_indices": selected_indices,
+    }
 
 
 def score_layers_empirical_kkt(
