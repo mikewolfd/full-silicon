@@ -11,6 +11,15 @@
       h1 { margin: 0; font-size: 2.25rem; letter-spacing: -0.04em; }
       p { margin: 0.25rem 0 0; overflow-wrap: anywhere; }
       header { margin-bottom: 1.75rem; }
+      .meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.25rem; }
+      .badge {
+        display: inline-block;
+        padding: 0.1rem 0.5rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 650;
+        border: 1px solid GrayText;
+      }
       label, caption { font-weight: 650; }
       textarea, button { font: inherit; }
       textarea {
@@ -37,8 +46,8 @@
       #status { margin-top: 0.75rem; min-height: 1.5em; }
       table { width: 100%; border-collapse: collapse; margin-top: 1.5rem; font-variant-numeric: tabular-nums; }
       caption { text-align: left; padding-bottom: 0.35rem; }
-      td, th { padding: 0.35rem 0.6rem; border-bottom: 1px solid GrayText; text-align: left; }
-      td:last-child, th:last-child { text-align: right; }
+      td, th { padding: 0.35rem 0.6rem; border-bottom: 1px solid GrayText; text-align: left; vertical-align: top; }
+      td:last-child, th:last-child { text-align: right; white-space: nowrap; }
     </style>
   </head>
   <body>
@@ -46,7 +55,10 @@
       <header>
         <h1>VPack search</h1>
         <p id="pack"></p>
-        <p id="adapter"></p>
+        <div class="meta-row">
+          <p id="adapter"></p>
+          <span id="tier-badge" class="badge" hidden></span>
+        </div>
       </header>
       <form id="query-form">
         <label for="query">Query embedding</label>
@@ -62,78 +74,167 @@
       </table>
     </main>
     <script type="module">
-      import { loadSearch } from "/vpack.js";
+      import { createSearchClient, loadSearch } from "/vpack.js";
 
       const query = document.querySelector("#query");
       const status = document.querySelector("#status");
       const button = document.querySelector("#search");
       const table = document.querySelector("#results");
+      const adapterLabel = document.querySelector("#adapter");
+      const tierBadge = document.querySelector("#tier-badge");
+      const passageCol = document.querySelector("#passage-column");
+      const help = document.querySelector("#query-help");
 
       try {
-        const adapterLabel = document.querySelector("#adapter");
-        const { info, search } = await loadSearch({
-          onBackend(backend, detail) {
-            adapterLabel.textContent = (backend === "cpu" ? "CPU" : "WebGPU") +
-              (detail ? " · " + detail : "");
-          }
-        });
-        if (info.labelColumn) document.querySelector("#passage-column").textContent = info.labelColumn;
-        const model = info.model && info.model !== "unknown" ? ` · ${info.model}` : "";
-        document.querySelector("#pack").textContent =
-          `${info.name} · ${info.rows.toLocaleString()} vectors · ${info.dimensions} dimensions${model} · ${info.codebook ? "PQ4D + Packed10" : "one-bit"}`;
-        const help = document.querySelector("#query-help");
-        const sampleQuery = info.sample ? JSON.stringify(info.sample.query) : "";
-        let embedQuery;
-        if (info.queryPrefix) {
-          status.textContent = "Loading BGE Small…";
-          const { loadEmbedder } = await import("/bge.js");
-          embedQuery = await loadEmbedder(info.queryPrefix);
+        const indexResp = await fetch("/index.json");
+        if (!indexResp.ok) throw new Error(`Unable to load /index.json (HTTP ${indexResp.status}).`);
+        const info = await indexResp.json();
 
-          document.querySelector("label[for='query']").textContent = "Search query";
-          help.textContent = "Enter a question or describe what you want to find.";
-          query.rows = 3;
-          query.value = info.sampleText || "";
-        } else {
-          help.textContent = info.vectorSpace
-            ? `Enter a JSON object with an embedding of ${info.dimensions} numbers and vectorSpace ${JSON.stringify(info.vectorSpace)}.`
-            : `Enter a JSON array of ${info.dimensions} numbers from the pack’s embedding model.`;
-          query.value = sampleQuery;
-        }
-        document.querySelector("#passage-column").hidden = !info.passages;
-        button.disabled = false;
-        status.textContent = info.sample || info.sampleText ? "Sample query loaded." : "Ready to search.";
-        document.querySelector("#query-form").addEventListener("submit", async event => {
-          event.preventDefault();
-          button.disabled = true;
-          table.hidden = true;
-          status.textContent = "Searching…";
-          try {
-            const text = query.value.trim();
-            if (!text) throw new Error("Enter a query to search.");
-            const input = embedQuery ? await embedQuery(text) : JSON.parse(text);
-            const matches = await search(input);
-            const rows = matches.map(({ row, score }) => {
-              const entry = document.createElement("tr");
-              entry.insertCell().textContent = row.toString();
-              if (info.passages) entry.insertCell().textContent = info.passages[row];
-              entry.insertCell().textContent = score.toFixed(6);
-              return entry;
-            });
-            table.tBodies[0].replaceChildren(...rows);
-            table.hidden = matches.length === 0;
-            status.textContent = matches.length ? "Search complete." : "The pack is empty.";
-            if (info.sample && JSON.stringify(input) === sampleQuery) {
-              const reference = info.sample.reference;
-              const agrees = matches.length === reference.length && matches.every(({ row, score }, i) =>
-                row === reference[i].row && Math.abs(score - reference[i].score) <= 2e-6);
-              status.textContent = agrees ? "Top 10 matches native VPack." : "Results differ from the native sample.";
-            }
-          } catch (error) {
-            status.textContent = error.message;
-          } finally {
-            button.disabled = false;
+        if (info.mode === "range") {
+          const client = createSearchClient();
+          client.on("tier0_ready", ev => {
+            tierBadge.hidden = false;
+            tierBadge.textContent = "Instant Lexical";
+            adapterLabel.textContent = `Worker WASM · Range (${ev.cacheBackend})`;
+          });
+          client.on("tier1_ready", ev => {
+            tierBadge.hidden = false;
+            tierBadge.textContent = `Hybrid ${ev.outputDim}D Neural`;
+          });
+          client.on("tier1_error", () => {
+            tierBadge.hidden = false;
+            tierBadge.textContent = "Instant Lexical (Tier-1 offline)";
+          });
+
+          const initRes = await client.initRange({
+            wasmJsUrl: info.wasmJsUrl,
+            wasmUrl: info.wasmUrl,
+            encWasmJsUrl: info.encWasmJsUrl,
+            encWasmUrl: info.encWasmUrl,
+            manifestUrl: info.manifestUrl,
+            baseUrl: info.baseUrl,
+            autoLoadTier1: true,
+          });
+
+          if (info.fsq1Url && !initRes.tier1Scheduled) {
+            void client.loadTier1Encoder({
+              encWasmJsUrl: info.encWasmJsUrl,
+              encWasmUrl: info.encWasmUrl,
+              fsq1Url: info.fsq1Url,
+              etag: info.fsq1Etag || null,
+            }).catch(() => {});
           }
-        });
+
+          document.querySelector("#pack").textContent =
+            `${initRes.bundleId || info.name} · ${initRes.numDocs.toLocaleString()} docs · ${initRes.canonicalDim}D · Range (${initRes.sparseLeg})`;
+          document.querySelector("label[for='query']").textContent = "Search query";
+          help.textContent = "Enter a natural-language query for 2-RTT Range hybrid search.";
+          query.rows = 3;
+          passageCol.textContent = "Snippet";
+          passageCol.hidden = false;
+          button.disabled = false;
+          status.textContent = `Ready (Tier-0 in ${initRes.initMs.toFixed(1)} ms).`;
+
+          document.querySelector("#query-form").addEventListener("submit", async event => {
+            event.preventDefault();
+            button.disabled = true;
+            table.hidden = true;
+            status.textContent = "Searching…";
+            try {
+              const text = query.value.trim();
+              if (!text) throw new Error("Enter a query to search.");
+              const res = await client.search({ text, topK: 10, fetchTexts: true });
+              const rows = [];
+              for (let i = 0; i < res.count; i++) {
+                const entry = document.createElement("tr");
+                entry.insertCell().textContent = res.ids[i].toString();
+                entry.insertCell().textContent = res.texts ? (res.texts[i] || "") : "";
+                entry.insertCell().textContent = res.scores[i].toFixed(6);
+                rows.push(entry);
+              }
+              table.tBodies[0].replaceChildren(...rows);
+              table.hidden = res.count === 0;
+              const tel = res.rangeTelemetry;
+              status.textContent = res.count
+                ? `Search complete (${res.modeUsed}, Tier-${res.tierUsed}, ${res.timingMs.total.toFixed(1)} ms, ${tel ? tel.rtt1TotalBytes + tel.rtt2TextBytes : 0} B).`
+                : "No matches found.";
+            } catch (error) {
+              status.textContent = error.message;
+            } finally {
+              button.disabled = false;
+            }
+          });
+        } else {
+          const { info: loadedInfo, search } = await loadSearch({
+            info,
+            onBackend(backend, detail) {
+              adapterLabel.textContent = (backend === "cpu" ? "CPU" : "WebGPU") +
+                (detail ? " · " + detail : "");
+            },
+          });
+          if (loadedInfo.labelColumn) passageCol.textContent = loadedInfo.labelColumn;
+          const model = loadedInfo.model && loadedInfo.model !== "unknown" ? ` · ${loadedInfo.model}` : "";
+          const codecLabel = loadedInfo.codebook
+            ? "PQ4D + Packed10"
+            : (loadedInfo.codec === "osq_4b"
+              ? (loadedInfo.streamingSplitOsq ? "Split-OSQ-4b" : "OSQ-4b")
+              : (loadedInfo.codec === "osq_2b" ? "OSQ-2b" : "one-bit"));
+          document.querySelector("#pack").textContent =
+            `${loadedInfo.name} · ${loadedInfo.rows.toLocaleString()} vectors · ${loadedInfo.dimensions} dimensions${model} · ${codecLabel}`;
+          const sampleQuery = loadedInfo.sample ? JSON.stringify(loadedInfo.sample.query) : "";
+          let embedQuery;
+          if (loadedInfo.queryPrefix) {
+            status.textContent = "Loading BGE Small…";
+            const { loadEmbedder } = await import("/bge.js");
+            embedQuery = await loadEmbedder(loadedInfo.queryPrefix);
+
+            document.querySelector("label[for='query']").textContent = "Search query";
+            help.textContent = "Enter a question or describe what you want to find.";
+            query.rows = 3;
+            query.value = loadedInfo.sampleText || "";
+          } else {
+            const expectedDim = loadedInfo.inputDimensions || loadedInfo.dimensions;
+            help.textContent = loadedInfo.vectorSpace
+              ? `Enter a JSON object with an embedding of ${expectedDim} numbers and vectorSpace ${JSON.stringify(loadedInfo.vectorSpace)}.`
+              : `Enter a JSON array of ${expectedDim} numbers from the pack’s embedding model.`;
+            query.value = sampleQuery;
+          }
+          passageCol.hidden = !loadedInfo.passages;
+          button.disabled = false;
+          status.textContent = loadedInfo.sample || loadedInfo.sampleText ? "Sample query loaded." : "Ready to search.";
+          document.querySelector("#query-form").addEventListener("submit", async event => {
+            event.preventDefault();
+            button.disabled = true;
+            table.hidden = true;
+            status.textContent = "Searching…";
+            try {
+              const text = query.value.trim();
+              if (!text) throw new Error("Enter a query to search.");
+              const input = embedQuery ? await embedQuery(text) : JSON.parse(text);
+              const matches = await search(input);
+              const rows = matches.map(({ row, score }) => {
+                const entry = document.createElement("tr");
+                entry.insertCell().textContent = row.toString();
+                if (loadedInfo.passages) entry.insertCell().textContent = loadedInfo.passages[row];
+                entry.insertCell().textContent = score.toFixed(6);
+                return entry;
+              });
+              table.tBodies[0].replaceChildren(...rows);
+              table.hidden = matches.length === 0;
+              status.textContent = matches.length ? "Search complete." : "The pack is empty.";
+              if (loadedInfo.sample && JSON.stringify(input) === sampleQuery) {
+                const reference = loadedInfo.sample.reference;
+                const agrees = matches.length === reference.length && matches.every(({ row, score }, i) =>
+                  row === reference[i].row && Math.abs(score - reference[i].score) <= 2e-6);
+                status.textContent = agrees ? "Top 10 matches native VPack." : "Results differ from the native sample.";
+              }
+            } catch (error) {
+              status.textContent = error.message;
+            } finally {
+              button.disabled = false;
+            }
+          });
+        }
       } catch (error) {
         status.textContent = error.message;
       }
