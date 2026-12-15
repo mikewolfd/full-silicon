@@ -12400,17 +12400,17 @@ static inline void build_centered_query_gram(
     const float* __restrict__ q_norm_q,
     int n_qtok,
     int D,
-    FsVec<float>& out_gc
+    FsVec<double>& out_gc
 ) {
     out_gc.resize(static_cast<size_t>(n_qtok) * static_cast<size_t>(n_qtok));
     for (int i = 0; i < n_qtok; ++i) {
         const double ni = static_cast<double>(q_norm_q[i]);
         const double ni2 = ni * ni;
-        out_gc[static_cast<size_t>(i) * static_cast<size_t>(n_qtok) + static_cast<size_t>(i)] = static_cast<float>(ni2);
+        out_gc[static_cast<size_t>(i) * static_cast<size_t>(n_qtok) + static_cast<size_t>(i)] = ni2;
         const float* qi = q_ptr + static_cast<size_t>(i) * static_cast<size_t>(D);
         for (int j = i + 1; j < n_qtok; ++j) {
             const double nj = static_cast<double>(q_norm_q[j]);
-            float gf = 0.0f;
+            double g = 0.0;
             if (ni != 0.0 && nj != 0.0) {
                 const double nj2 = nj * nj;
                 const float* qj = q_ptr + static_cast<size_t>(j) * static_cast<size_t>(D);
@@ -12419,14 +12419,19 @@ static inline void build_centered_query_gram(
                     const double d = static_cast<double>(qi[c]) - static_cast<double>(qj[c]);
                     diff2 += d * d;
                 }
-                double g = 0.5 * (ni2 + nj2 - diff2);
-                const double bound = std::fabs(ni * nj);
-                if (g > bound) g = bound;
-                if (g < -bound) g = -bound;
-                gf = static_cast<float>(g);
+                if (!std::isfinite(diff2)) {
+                    g = std::numeric_limits<double>::quiet_NaN();
+                } else {
+                    g = 0.5 * (ni2 + nj2 - diff2);
+                    if (!std::isnan(g)) {
+                        const double bound = std::fabs(ni * nj);
+                        if (g > bound) g = bound;
+                        if (g < -bound) g = -bound;
+                    }
+                }
             }
-            out_gc[static_cast<size_t>(i) * static_cast<size_t>(n_qtok) + static_cast<size_t>(j)] = gf;
-            out_gc[static_cast<size_t>(j) * static_cast<size_t>(n_qtok) + static_cast<size_t>(i)] = gf;
+            out_gc[static_cast<size_t>(i) * static_cast<size_t>(n_qtok) + static_cast<size_t>(j)] = g;
+            out_gc[static_cast<size_t>(j) * static_cast<size_t>(n_qtok) + static_cast<size_t>(i)] = g;
         }
     }
 }
@@ -12449,7 +12454,7 @@ static inline void rabitq_siftmax_eval_stage1_doc(
     const float* __restrict__ d_norm,
     int qt0, int qt1, int w0, int w1, int n_bytes,
     bool exact_det, float t_sigma,
-    const float* __restrict__ q_gram,
+    const double* __restrict__ q_gram,
     int* __restrict__ win_idx_buf,
     const uint8_t* __restrict__ q_luts,
     float& out_est, float& out_ub
@@ -12502,39 +12507,56 @@ static inline void rabitq_siftmax_eval_stage1_doc(
 
     auto finish_shared_var = [&]() {
         out_est = sum_est;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
         if (std::isnan(sum_est) || doc_has_nan_sigma) {
-            out_ub = std::numeric_limits<float>::quiet_NaN();
+            out_ub = qnan;
             return;
         }
+        int* clus = win_idx_buf + n_qtok;
         double v_d = 0.0;
-#if FS_ARM64 && FS_ENABLE_DOTPROD
-        const float32x4_t v_zf = vdupq_n_f32(0.0f);
-#endif
         for (int i = 0; i < n_qtok; ++i) {
-            const int wi = win_idx_buf[i];
-            const float ds_f = (doc_has_zero && d_norm[wi] < 0.0f) ? 0.0f : d_sigma[wi];
-            if (ds_f == 0.0f) continue;
-            const double ds = static_cast<double>(ds_f);
-            const double ds2 = ds * ds;
-            const float* gc_row = q_gram + static_cast<size_t>(i) * static_cast<size_t>(n_qtok);
-            double off_sum = 0.0;
-            int j = i + 1;
-#if FS_ARM64 && FS_ENABLE_DOTPROD
-            if (j + 4 <= n_qtok) {
-                const int32x4_t v_wi = vdupq_n_s32(wi);
-                float32x4_t v_acc = v_zf;
-                for (; j + 4 <= n_qtok; j += 4) {
-                    const uint32x4_t eq = vceqq_s32(vld1q_s32(win_idx_buf + j), v_wi);
-                    v_acc = vaddq_f32(v_acc, vbslq_f32(eq, vld1q_f32(gc_row + j), v_zf));
+            const int w = win_idx_buf[i];
+            if (w < 0) continue;
+            win_idx_buf[i] = -1;
+            int m = 0;
+            clus[m++] = i;
+            for (int j = i + 1; j < n_qtok; ++j) {
+                if (win_idx_buf[j] == w) {
+                    win_idx_buf[j] = -1;
+                    clus[m++] = j;
                 }
-                off_sum = static_cast<double>(vaddvq_f32(v_acc));
             }
-#endif
-            for (; j < n_qtok; ++j) {
-                off_sum += (win_idx_buf[j] == wi) ? static_cast<double>(gc_row[j]) : 0.0;
+            const float ds_f = (doc_has_zero && d_norm[w] < 0.0f) ? 0.0f : d_sigma[w];
+            if (std::isnan(ds_f)) {
+                out_ub = qnan;
+                return;
             }
-            const double row_sum = static_cast<double>(gc_row[i]) + 2.0 * off_sum;
-            if (row_sum != 0.0) v_d += ds2 * row_sum;
+            double s_w = 0.0;
+            for (int a = 0; a < m; ++a) {
+                const int ia = clus[a];
+                const double* gc_row = q_gram + static_cast<size_t>(ia) * static_cast<size_t>(n_qtok);
+                double off = 0.0;
+                for (int b = a + 1; b < m; ++b) {
+                    off += gc_row[clus[b]];
+                }
+                s_w += gc_row[ia] + 2.0 * off;
+            }
+            if (std::isnan(s_w)) {
+                out_ub = qnan;
+                return;
+            }
+            if (s_w < 0.0) s_w = 0.0;
+            if (ds_f == 0.0f || s_w == 0.0) continue;
+            const double ds = static_cast<double>(ds_f);
+            v_d += (ds * ds) * s_w;
+            if (std::isnan(v_d)) {
+                out_ub = qnan;
+                return;
+            }
+        }
+        if (std::isnan(v_d)) {
+            out_ub = qnan;
+            return;
         }
         const double sd = (v_d > 0.0) ? std::sqrt(v_d) : 0.0;
         const float margin = (sd == 0.0) ? 0.0f : static_cast<float>(static_cast<double>(t_sigma) * sd);
@@ -13261,7 +13283,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
         return (h.size < h.cap) ? neg_inf : h.thresh;
     };
 
-    auto process_one_query_seq = [&](int qi, FsVec<float>& ub_buf, FsVec<uint8_t>& visited, FsVec<ScoreId>& seed_buf, FsVec<ScoreId>& topk_buf, FsVec<float>& q_max_buf, FsVec<float>& q_gram_buf, FsVec<int>& win_idx_buf, FsVec<uint8_t>& q_lut_buf, int64_t& loc_pruned, int64_t& loc_sv) {
+    auto process_one_query_seq = [&](int qi, FsVec<float>& ub_buf, FsVec<uint8_t>& visited, FsVec<ScoreId>& seed_buf, FsVec<ScoreId>& topk_buf, FsVec<float>& q_max_buf, FsVec<double>& q_gram_buf, FsVec<int>& win_idx_buf, FsVec<uint8_t>& q_lut_buf, int64_t& loc_pruned, int64_t& loc_sv) {
         (void)q_lut_buf;
         const int qt0 = q_offsets[qi], qt1 = q_offsets[qi + 1];
         int32_t* o_idx = out_idx + static_cast<size_t>(qi) * top_k;
@@ -13285,11 +13307,12 @@ static void rabitq_siftmax_maxsim_topk_impl(
         const float* q_ptr = q_f32 + static_cast<size_t>(qt0) * D;
         if (static_cast<int>(q_max_buf.size()) < n_qtok) q_max_buf.resize(static_cast<size_t>(n_qtok));
         const bool use_shared_var = (!exact_det && t_sigma > 0.0f && n_qtok >= 2);
-        const float* q_gram_ptr = nullptr;
+        const double* q_gram_ptr = nullptr;
         int* win_idx_ptr = nullptr;
         if (use_shared_var) {
             build_centered_query_gram(q_ptr, q_norm + qt0, n_qtok, D, q_gram_buf);
-            if (static_cast<int>(win_idx_buf.size()) < n_qtok) win_idx_buf.resize(static_cast<size_t>(n_qtok));
+            const size_t need_win = static_cast<size_t>(n_qtok) * 2;
+            if (win_idx_buf.size() < need_win) win_idx_buf.resize(need_win);
             q_gram_ptr = q_gram_buf.data();
             win_idx_ptr = win_idx_buf.data();
         }
@@ -13364,7 +13387,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
         FsVec<ScoreId> seed_buf(static_cast<size_t>(eff_k));
         FsVec<ScoreId> topk_buf(static_cast<size_t>(eff_k));
         FsVec<float> q_max_buf;
-        FsVec<float> q_gram_buf;
+        FsVec<double> q_gram_buf;
         FsVec<int> win_idx_buf;
         FsVec<uint8_t> q_lut_buf;
         for (int qi = 0; qi < Q; ++qi) {
@@ -13386,7 +13409,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
         FsVec<ScoreId> seed_exact(static_cast<size_t>(eff_k));
         FsVec<ScoreId> merged;
         FsVec<float> q_max_main;
-        FsVec<float> q_gram_par;
+        FsVec<double> q_gram_par;
         FsVec<uint8_t> q_lut_par;
         (void)q_lut_par;
 
@@ -13413,7 +13436,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
             const float* q_ptr = q_f32 + static_cast<size_t>(qt0) * D;
             if (static_cast<int>(q_max_main.size()) < n_qtok) q_max_main.resize(static_cast<size_t>(n_qtok));
             const bool use_shared_var = (!exact_det && t_sigma > 0.0f && n_qtok >= 2);
-            const float* q_gram_ptr = nullptr;
+            const double* q_gram_ptr = nullptr;
             if (use_shared_var) {
                 build_centered_query_gram(q_ptr, q_norm + qt0, n_qtok, D, q_gram_par);
                 q_gram_ptr = q_gram_par.data();
@@ -13434,7 +13457,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
                 FsVec<int> win_idx_loc;
                 int* win_idx_ptr = nullptr;
                 if (use_shared_var) {
-                    win_idx_loc.resize(static_cast<size_t>(n_qtok));
+                    win_idx_loc.resize(static_cast<size_t>(n_qtok) * 2);
                     win_idx_ptr = win_idx_loc.data();
                 }
                 for (int idx = i0; idx < i1; ++idx) {
@@ -13536,7 +13559,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
             FsVec<ScoreId> seed_buf(static_cast<size_t>(eff_k));
             FsVec<ScoreId> topk_buf(static_cast<size_t>(eff_k));
             FsVec<float> q_max_buf;
-            FsVec<float> q_gram_buf;
+            FsVec<double> q_gram_buf;
             FsVec<int> win_idx_buf;
             FsVec<uint8_t> q_lut_buf;
             int64_t lp = 0, lsv = 0;
@@ -22352,21 +22375,25 @@ def rabitq_siftmax_maxsim_topk_fast(
         if use_shared_var:
             q_mat64 = qf[qt0:qt1].astype(np.float64)
             qn64 = qn[qt0:qt1].astype(np.float64)
-            qn2 = qn64 * qn64
             diff2 = np.zeros((n_qtok, n_qtok), dtype=np.float64)
-            for i_g in range(n_qtok - 1):
-                d_ij = q_mat64[i_g] - q_mat64[i_g + 1 :]
-                s_ij = np.sum(d_ij * d_ij, axis=1)
-                diff2[i_g, i_g + 1 :] = s_ij
-                diff2[i_g + 1 :, i_g] = s_ij
             with np.errstate(invalid="ignore", over="ignore"):
+                qn2 = qn64 * qn64
+                for i_g in range(n_qtok - 1):
+                    d_ij = q_mat64[i_g] - q_mat64[i_g + 1 :]
+                    s_ij = np.sum(d_ij * d_ij, axis=1)
+                    diff2[i_g, i_g + 1 :] = s_ij
+                    diff2[i_g + 1 :, i_g] = s_ij
                 zero_n = (qn64[:, None] == 0.0) | (qn64[None, :] == 0.0)
                 bound = np.where(zero_n, 0.0, np.abs(qn64[:, None] * qn64[None, :]))
-                g_tmp = np.where(zero_n, 0.0, 0.5 * (qn2[:, None] + qn2[None, :] - diff2))
-                g_tmp = np.clip(g_tmp, -bound, bound)
+                raw_g = np.where(
+                    np.isfinite(diff2),
+                    0.5 * (qn2[:, None] + qn2[None, :] - diff2),
+                    np.nan,
+                )
+                g_tmp = np.where(zero_n, 0.0, raw_g)
+                g_tmp = np.where(np.isnan(g_tmp), np.nan, np.clip(g_tmp, -bound, bound))
             np.fill_diagonal(g_tmp, qn2)
-            # Round through float32 to match C++ FsVec<float> q_gram storage identically
-            g_c64 = g_tmp.astype(np.float32).astype(np.float64)
+            g_c64 = g_tmp
         t_eff = 0.0 if exact_det else ts
         est_arr = np.full((active.size,), np.float32(-1e30), dtype=np.float32)
         ub_arr = np.full((active.size,), np.float32(-1e30), dtype=np.float32)
@@ -22433,22 +22460,49 @@ def rabitq_siftmax_maxsim_topk_fast(
                     assert win_idx is not None and g_c64 is not None
                     dsg_doc = dsg[w0:w1]
                     dsg_w = np.where(zero_doc[win_idx], np.float64(0.0), dsg_doc[win_idx].astype(np.float64))
+                    visited_q = [False] * n_qtok
                     v_d = 0.0
+                    failed_nan = False
                     for i_v in range(n_qtok):
-                        ds_f = float(dsg_w[i_v])
-                        if ds_f == 0.0:
+                        if visited_q[i_v]:
                             continue
                         wi_v = int(win_idx[i_v])
-                        row_sum = float(g_c64[i_v, i_v])
+                        visited_q[i_v] = True
+                        clus = [i_v]
                         for j_v in range(i_v + 1, n_qtok):
-                            if int(win_idx[j_v]) == wi_v:
-                                row_sum += 2.0 * float(g_c64[i_v, j_v])
-                        if row_sum != 0.0:
-                            v_d += (ds_f * ds_f) * row_sum
-                    sd = math.sqrt(v_d) if v_d > 0.0 else 0.0
-                    with np.errstate(over="ignore"):
-                        margin_f = np.float32(0.0) if sd == 0.0 else np.float32(float(ts) * sd)
-                        ub_arr[idx_i] = np.float32(s_est + margin_f)
+                            if not visited_q[j_v] and int(win_idx[j_v]) == wi_v:
+                                visited_q[j_v] = True
+                                clus.append(j_v)
+                        ds_f = float(dsg_w[i_v])
+                        if math.isnan(ds_f):
+                            failed_nan = True
+                            break
+                        s_w = 0.0
+                        m_c = len(clus)
+                        for a_i in range(m_c):
+                            ia = clus[a_i]
+                            off = 0.0
+                            for b_i in range(a_i + 1, m_c):
+                                off += float(g_c64[ia, clus[b_i]])
+                            s_w += float(g_c64[ia, ia]) + 2.0 * off
+                        if math.isnan(s_w):
+                            failed_nan = True
+                            break
+                        if s_w < 0.0:
+                            s_w = 0.0
+                        if ds_f == 0.0 or s_w == 0.0:
+                            continue
+                        v_d += (ds_f * ds_f) * s_w
+                        if math.isnan(v_d):
+                            failed_nan = True
+                            break
+                    if failed_nan or math.isnan(v_d):
+                        ub_arr[idx_i] = np.float32(np.nan)
+                    else:
+                        sd = math.sqrt(v_d) if v_d > 0.0 else 0.0
+                        with np.errstate(over="ignore", invalid="ignore"):
+                            margin_f = np.float32(0.0) if sd == 0.0 else np.float32(float(ts) * sd)
+                            ub_arr[idx_i] = np.float32(s_est + margin_f)
             else:
                 ub_arr[idx_i] = s_ub
 
@@ -22471,7 +22525,8 @@ def rabitq_siftmax_maxsim_topk_fast(
                 ex = float(-1e30)
             else:
                 tot_sv += n_qtok * (w1 - w0)
-                ex = float(np.sum(np.max(q_mat @ rr_f16[w0:w1].astype(np.float32).T, axis=1), dtype=np.float32))
+                with np.errstate(invalid="ignore", over="ignore"):
+                    ex = float(np.sum(np.max(q_mat @ rr_f16[w0:w1].astype(np.float32).T, axis=1), dtype=np.float32))
             if not math.isnan(ex):
                 best_ids.append(doc)
                 best_sc.append(ex)
@@ -22499,7 +22554,8 @@ def rabitq_siftmax_maxsim_topk_fast(
                 ex = float(-1e30)
             else:
                 tot_sv += n_qtok * (w1 - w0)
-                ex = float(np.sum(np.max(q_mat @ rr_f16[w0:w1].astype(np.float32).T, axis=1), dtype=np.float32))
+                with np.errstate(invalid="ignore", over="ignore"):
+                    ex = float(np.sum(np.max(q_mat @ rr_f16[w0:w1].astype(np.float32).T, axis=1), dtype=np.float32))
             if not math.isnan(ex):
                 best_ids.append(doc)
                 best_sc.append(ex)

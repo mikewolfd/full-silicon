@@ -1595,3 +1595,183 @@ def test_fs_r82a_shared_winner_variance_duplicated_mask_queries() -> None:
         assert int(gi_c[0, 0]) == 0
         assert st_c["docs_pruned"] == 2, f"Expected exact centered-Gram variance cancellation on {bk}, got {st_c}"
 
+
+def test_fs_r82a_fp64_gram_cluster_var_regressions() -> None:
+    """Blind-review P1-1/P1-2 regressions: catastrophic cancellation, d_sigma=+inf obtuse queries, q_norm=1e20/q_f32=+-inf, and FP32 v_acc overflow."""
+    import warnings
+
+    dim = 128
+    doc_len = 20  # >= 16 exercises NEON 4x16 QTBL + UDOT
+    n_docs = 2
+    n_toks = n_docs * doc_len
+    offs = np.arange(0, (n_docs + 1) * doc_len, doc_len, dtype=np.int32)
+
+    e0 = np.zeros((dim,), dtype=np.float32)
+    e0[0] = 1.0
+    e1 = np.zeros((dim,), dtype=np.float32)
+    e1[1] = 1.0
+
+    # --- Counterexample 1: Catastrophic cancellation across distinct winner clusters ---
+    # q0 = +e0, q1 = +e1, q2 = -e0. Doc 1 token 0 wins (q0, q2) with d_sigma=1e9f (s_w == 0.0),
+    # token 1 wins q1 with d_sigma=2.0f (s_w == 1.0). True V_D = 4.0 -> sd = 2.0 -> ub = 0.0 + 2.0 >= tau(1.5).
+    q_c1 = np.stack([e0, e1, -e0], axis=0)
+    q_offs_c1 = np.array([0, 3], dtype=np.int32)
+    q_planes_c1 = np.zeros((3, 4, dim // 8), dtype=np.uint8)
+    q_planes_c1[0, 0, 0] = 0x01  # q0 -> dim 0 (u4=1)
+    q_planes_c1[1, 0, 0] = 0x02  # q1 -> dim 1 (u4=1)
+    q_planes_c1[2, 0, 0] = 0x01  # q2 -> dim 0 (u4=1)
+    q_min_c1 = np.zeros((3,), dtype=np.float32)
+    q_delta_c1 = np.ones((3,), dtype=np.float32)
+    q_sum_u_c1 = np.zeros((3,), dtype=np.float32)
+    q_norm_c1 = np.ones((3,), dtype=np.float32)
+    q_const_c1 = np.zeros((3,), dtype=np.float32)
+    q_4b_err_c1 = np.zeros((3,), dtype=np.float32)
+
+    d_bits_c1 = np.zeros((n_toks, dim // 8), dtype=np.uint8)
+    d_bits_c1[doc_len + 0, 0] = 0x01  # Doc 1 tok 0 wins q0 & q2 (ip=1 -> 2*1=2.0)
+    d_bits_c1[doc_len + 1, 0] = 0x02  # Doc 1 tok 1 wins q1      (ip=1 -> 2*1=2.0)
+    d_pop_c1 = np.zeros((n_toks,), dtype=np.float32)
+    d_scale_c1 = np.ones((n_toks,), dtype=np.float32)
+    d_bias_c1 = np.full((n_toks,), np.float32(-10.0), dtype=np.float32)
+    d_bias_c1[0:doc_len] = np.float32(1.0)         # Doc 0 est = 3.0 (seeded first)
+    d_bias_c1[doc_len + 0] = np.float32(-2.0)      # Doc 1 est(q0,0)=est(q2,0)=0.0
+    d_bias_c1[doc_len + 1] = np.float32(-2.0)      # Doc 1 est(q1,1)=0.0 -> Doc 1 est = 0.0
+    d_sigma_c1 = np.full((n_toks,), np.float32(0.01), dtype=np.float32)
+    d_sigma_c1[doc_len + 0] = np.float32(1e9)
+    d_sigma_c1[doc_len + 1] = np.float32(2.0)
+    d_det_sc_c1 = np.zeros((n_toks,), dtype=np.float32)
+    d_det_eta_c1 = np.zeros((n_toks,), dtype=np.float32)
+    d_norm_c1 = np.ones((n_toks,), dtype=np.float32)
+
+    rr_c1 = np.zeros((n_toks, dim), dtype=np.float16)
+    rr_c1[0] = (0.5 * e0).astype(np.float16)
+    rr_c1[1] = (0.5 * e1).astype(np.float16)
+    rr_c1[2] = (-0.5 * e0).astype(np.float16)      # Doc 0 exact MaxSim = 1.5 -> tau = 1.5
+    rr_c1[doc_len + 0] = (10.0 * e0).astype(np.float16)
+    rr_c1[doc_len + 1] = (10.0 * e1).astype(np.float16)
+    rr_c1[doc_len + 2] = (-10.0 * e0).astype(np.float16)  # Doc 1 exact MaxSim = 30.0 (true top-1!)
+
+    for bk in ("auto", "portable_cpp", "numpy"):
+        gi, gs, st = rabitq_siftmax_maxsim_topk_fast(
+            q_c1, q_planes_c1, q_min_c1, q_delta_c1, q_sum_u_c1, q_norm_c1, q_const_c1, q_4b_err_c1, q_offs_c1,
+            d_bits_c1, d_pop_c1, d_bias_c1, d_scale_c1, d_sigma_c1, d_det_sc_c1, d_det_eta_c1, d_norm_c1,
+            rr_c1, offs, k=1, t_sigma=1.0, return_stats=True, cpu_backend=bk,
+        )
+        assert int(gi[0, 0]) == 1, f"Catastrophic cancellation dropped true top-1 Doc 1 on {bk}"
+        assert abs(float(gs[0, 0]) - 30.0) < 0.05
+        assert st["docs_pruned"] == 0, f"Unexpected prune on {bk}: {st}"
+
+    # --- Counterexample 2: d_sigma = +inf with obtuse finite unit queries ---
+    inv_s2 = np.float32(1.0 / math.sqrt(2.0))
+    q_obt = np.stack([e0, -inv_s2 * e0 + inv_s2 * e1], axis=0).astype(np.float32)
+    q_offs_2 = np.array([0, 2], dtype=np.int32)
+    q_planes_2 = np.zeros((2, 4, dim // 8), dtype=np.uint8)
+    q_min_2 = np.zeros((2,), dtype=np.float32)
+    q_delta_2 = np.ones((2,), dtype=np.float32)
+    q_sum_u_2 = np.zeros((2,), dtype=np.float32)
+    q_norm_2 = np.ones((2,), dtype=np.float32)
+    q_const_2 = np.zeros((2,), dtype=np.float32)
+    q_4b_err_2 = np.zeros((2,), dtype=np.float32)
+
+    d_bits_2 = np.zeros((n_toks, dim // 8), dtype=np.uint8)
+    d_pop_2 = np.zeros((n_toks,), dtype=np.float32)
+    d_scale_2 = np.zeros((n_toks,), dtype=np.float32)
+    d_bias_2 = np.zeros((n_toks,), dtype=np.float32)
+    d_bias_2[0:doc_len] = np.float32(2.5)  # Doc 0 est = 5.0 (seeded first)
+    d_bias_2[doc_len:] = np.float32(0.0)   # Doc 1 est = 0.0 (< tau=2.0), shared winner = tok 0
+    d_sigma_inf = np.full((n_toks,), np.float32(0.1), dtype=np.float32)
+    d_sigma_inf[doc_len:] = np.float32(np.inf)
+
+    rr_2 = np.zeros((n_toks, dim), dtype=np.float16)
+    rr_2[0] = (1.0 * q_obt[0]).astype(np.float16)
+    rr_2[1] = (1.0 * q_obt[1]).astype(np.float16)       # Doc 0 exact MaxSim = 2.0 (tau = 2.0)
+    rr_2[doc_len + 0] = (10.0 * q_obt[0]).astype(np.float16)
+    rr_2[doc_len + 1] = (10.0 * q_obt[1]).astype(np.float16)  # Doc 1 exact MaxSim = 20.0 (true top-1!)
+
+    for bk in ("auto", "portable_cpp", "numpy"):
+        gi, gs, st = rabitq_siftmax_maxsim_topk_fast(
+            q_obt, q_planes_2, q_min_2, q_delta_2, q_sum_u_2, q_norm_2, q_const_2, q_4b_err_2, q_offs_2,
+            d_bits_2, d_pop_2, d_bias_2, d_scale_2, d_sigma_inf, d_det_sc_c1, d_det_eta_c1, d_norm_c1,
+            rr_2, offs, k=1, t_sigma=1.0, return_stats=True, cpu_backend=bk,
+        )
+        assert int(gi[0, 0]) == 1, f"d_sigma=+inf obtuse queries dropped Doc 1 on {bk}"
+        assert abs(float(gs[0, 0]) - 20.0) < 0.1
+        assert st["docs_pruned"] == 0, f"Unexpected prune on {bk}: {st}"
+
+    # --- Counterexample 3a: q_norm = 1e20 (finite float32 whose square overflows float32) + obtuse queries ---
+    q_norm_huge = np.full((2,), np.float32(1e20), dtype=np.float32)
+    d_sigma_01 = np.full((n_toks,), np.float32(0.1), dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for bk in ("auto", "portable_cpp", "numpy"):
+            gi, gs, st = rabitq_siftmax_maxsim_topk_fast(
+                q_obt, q_planes_2, q_min_2, q_delta_2, q_sum_u_2, q_norm_huge, q_const_2, q_4b_err_2, q_offs_2,
+                d_bits_2, d_pop_2, d_bias_2, d_scale_2, d_sigma_01, d_det_sc_c1, d_det_eta_c1, d_norm_c1,
+                rr_2, offs, k=1, t_sigma=1.0, return_stats=True, cpu_backend=bk,
+            )
+            assert int(gi[0, 0]) == 1, f"q_norm=1e20 obtuse queries dropped Doc 1 on {bk}"
+            assert abs(float(gs[0, 0]) - 20.0) < 0.1
+            assert st["docs_pruned"] == 0, f"Unexpected prune on {bk}: {st}"
+
+    # --- Counterexample 3b: q_f32 = +-inf fails closed (out_ub = NaN, NEVER collapses NaN -> 0.0 -> false prune!) ---
+    for signs in ((1.0, 1.0), (1.0, -1.0)):
+        q_inf = np.zeros((2, dim), dtype=np.float32)
+        q_inf[0, 0] = np.float32(signs[0] * np.inf)
+        q_inf[1, 0] = np.float32(signs[1] * np.inf)
+        # Seeded Doc 0 has both +1 and -1 at dim 0 (and 1 elsewhere) so max_t <q_i, d_t> = +inf for both signs -> tau = +inf!
+        rr_inf = np.full((n_toks, dim), np.float16(1.0), dtype=np.float16)
+        rr_inf[1, 0] = np.float16(-1.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            res_inf = {}
+            for bk in ("auto", "portable_cpp", "numpy"):
+                gi, gs, st = rabitq_siftmax_maxsim_topk_fast(
+                    q_inf, q_planes_2, q_min_2, q_delta_2, q_sum_u_2, q_norm_2, q_const_2, q_4b_err_2, q_offs_2,
+                    d_bits_2, d_pop_2, d_bias_2, d_scale_2, d_sigma_01, d_det_sc_c1, d_det_eta_c1, d_norm_c1,
+                    rr_inf, offs, k=1, t_sigma=1.0, return_stats=True, cpu_backend=bk,
+                )
+                # tau == +inf, so if NaN collapsed to sd=0 -> ub=0 < +inf -> docs_pruned would be 1!
+                # Fail-closed ub == NaN skips Doc 1 without counting it as pruned (docs_pruned == 0).
+                assert st["docs_pruned"] == 0, f"q_f32=+-inf collapsed NaN->0 and falsely pruned on {bk}: {st}"
+                res_inf[bk] = (gi, gs, st)
+            for bk in ("auto", "portable_cpp"):
+                assert np.array_equal(res_inf[bk][0], res_inf["numpy"][0])
+                assert res_inf[bk][2] == res_inf["numpy"][2]
+
+    # --- Counterexample 4: NEON vs portable_cpp/numpy FP32 v_acc overflow (20 identical tokens, q_norm=1e19, d_sigma=1e-19) ---
+    n_q4 = 20
+    q_dup4 = np.repeat(e0[None, :], n_q4, axis=0)
+    q_offs4 = np.array([0, n_q4], dtype=np.int32)
+    q_planes4 = np.zeros((n_q4, 4, dim // 8), dtype=np.uint8)
+    q_min4 = np.zeros((n_q4,), dtype=np.float32)
+    q_delta4 = np.ones((n_q4,), dtype=np.float32)
+    q_sum_u4 = np.zeros((n_q4,), dtype=np.float32)
+    q_norm4 = np.full((n_q4,), np.float32(1e19), dtype=np.float32)
+    q_const4 = np.zeros((n_q4,), dtype=np.float32)
+    q_4b_err4 = np.zeros((n_q4,), dtype=np.float32)
+
+    d_bias4 = np.empty((n_toks,), dtype=np.float32)
+    d_bias4[0:doc_len] = np.float32(0.5)     # Doc 0 est = 10.0 (seeded first)
+    d_bias4[doc_len:] = np.float32(-1.25)    # Doc 1 est = -25.0; true V_D = 400 -> sd = 20 -> ub = -5.0 < tau(0.0) -> PRUNE!
+    d_sigma4 = np.full((n_toks,), np.float32(1e-19), dtype=np.float32)
+    rr4 = np.zeros((n_toks, dim), dtype=np.float16)
+    rr4[0:doc_len] = e1[None, :].astype(np.float16)   # Doc 0 exact = 0.0 -> tau = 0.0
+    rr4[doc_len:] = e0[None, :].astype(np.float16)    # Doc 1 exact = 20.0 (skipped because ub = -5.0 < 0.0)
+
+    res4 = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for bk in ("auto", "portable_cpp", "numpy"):
+            gi, gs, st = rabitq_siftmax_maxsim_topk_fast(
+                q_dup4, q_planes4, q_min4, q_delta4, q_sum_u4, q_norm4, q_const4, q_4b_err4, q_offs4,
+                d_bits_2, d_pop_2, d_bias4, d_scale_2, d_sigma4, d_det_sc_c1, d_det_eta_c1, d_norm_c1,
+                rr4, offs, k=1, t_sigma=1.0, return_stats=True, cpu_backend=bk,
+            )
+            assert int(gi[0, 0]) == 0, f"Expected Doc 1 pruned on {bk}, got top-1={gi[0, 0]}"
+            assert st["docs_pruned"] == 1, f"Expected docs_pruned==1 on {bk}, got {st}"
+            res4[bk] = (gi, gs, st)
+    for bk in ("auto", "portable_cpp"):
+        assert np.array_equal(res4[bk][0], res4["numpy"][0])
+        assert res4[bk][2] == res4["numpy"][2]
+
+
