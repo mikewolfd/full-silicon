@@ -3509,9 +3509,9 @@ class FastGemma4Model:
             self.layers.append(ld)
             if has_overlay:
                 ld_targets = [
-                    v.parameters() if isinstance(v, nn.Module) else v
+                    v.parameters() if callable(getattr(v, "parameters", None)) else v
                     for v in ld.values()
-                    if isinstance(v, (mx.array, nn.Module))
+                    if isinstance(v, mx.array) or callable(getattr(v, "parameters", None))
                 ]
                 ld_arrs = [a for _, a in tree_flatten(ld_targets) if isinstance(a, mx.array)]
                 if ld_arrs:
