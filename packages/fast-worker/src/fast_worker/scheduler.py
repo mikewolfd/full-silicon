@@ -123,6 +123,20 @@ def _is_paused_gpu_job(job: JobRecord) -> bool:
     )
 
 
+def _paused_gpu_residual_gb(job: JobRecord) -> float:
+    """Return conservative residual UMA (GiB) retained by a paused ``gpu_pausable`` job (FW-10).
+
+    Uses the pause hook's measured ``paused_gpu_uma_mib`` when positive; otherwise
+    falls back conservatively to ``job.mem_gb`` because a paused MLX/GPU process still
+    retains its weights/footprint in UMA when residual telemetry is absent or zero
+    (including prior to cooperative pause on tight 8/16/24 GiB hosts).
+    """
+    raw_mib = _safe_float(getattr(job, "paused_gpu_uma_mib", None))
+    if raw_mib is not None and raw_mib > 0.0:
+        return raw_mib / 1024.0
+    return max(0.0, float(_safe_float(getattr(job, "mem_gb", None)) or 0.0))
+
+
 @dataclass(frozen=True)
 class AdmissionDecision:
     """Outcome of checking whether a specific node can admit a job right now."""
@@ -659,16 +673,13 @@ class BoPFAgedSJFPolicy:
 
         # The agent synchronously retires or reuses its one idle process
         # before any new GPU job. CPU/ANE jobs may overlap it.
-        paused_gpu_uma_gb = (
-            sum(
-                max(0.0, float(j.paused_gpu_uma_mib))
-                for j in active_jobs
-                if _is_paused_gpu_job(j)
-            )
-            / 1024.0
+        paused_gpu_uma_gb = sum(
+            _paused_gpu_residual_gb(j)
+            for j in active_jobs
+            if _is_paused_gpu_job(j)
         )
         active_mem_gb = sum(
-            (max(0.0, float(j.paused_gpu_uma_mib)) / 1024.0)
+            _paused_gpu_residual_gb(j)
             if _is_paused_gpu_job(j)
             else j.mem_gb
             for j in active_jobs
@@ -684,6 +695,17 @@ class BoPFAgedSJFPolicy:
             if job.workload_class not in GPU_WORKLOAD_CLASSES:
                 active_mem_gb += tel.resident_mem_gb
         max_uma_gb = node.caps.mem_gb * cfg.max_uma_fraction
+        # FW-10: Reject/defer admission when paused GPU residual UMA plus incoming job
+        # alone exceeds the node UMA cap (protecting tight 8/16/24 GiB hosts without
+        # triggering fruitless capacity-drain of unrelated unpaused jobs).
+        if paused_gpu_uma_gb > 0.0 and paused_gpu_uma_gb + float(job.mem_gb) > max_uma_gb + 1e-9:
+            return AdmissionDecision(
+                False,
+                (
+                    f"paused_gpu_uma_risk(paused={paused_gpu_uma_gb:.1f}"
+                    f"+incoming={float(job.mem_gb):.1f}>{max_uma_gb:.1f})"
+                ),
+            )
         if active_mem_gb + job.mem_gb > max_uma_gb + 1e-9:
             return AdmissionDecision(
                 False,
@@ -1203,7 +1225,7 @@ class BoPFAgedSJFPolicy:
 
         # 2. DRFH fractional UMA & CPU headroom after placing job.
         active_mem = sum(
-            (max(0.0, float(j.paused_gpu_uma_mib)) / 1024.0)
+            _paused_gpu_residual_gb(j)
             if _is_paused_gpu_job(j)
             else j.mem_gb
             for j in active_jobs
@@ -1392,7 +1414,7 @@ class BoPFAgedSJFPolicy:
         paused = [j for j in active_jobs_on_node if _is_paused_gpu_job(j)]
         drained = cls._make_idle_node_snapshot(node, unpaused)
         if paused:
-            paused_mem = sum(max(0.0, float(j.paused_gpu_uma_mib)) / 1024.0 for j in paused)
+            paused_mem = sum(_paused_gpu_residual_gb(j) for j in paused)
             drained = replace(
                 drained,
                 telemetry=replace(drained.telemetry, active_mem_gb=paused_mem),
@@ -1600,7 +1622,7 @@ class BoPFAgedSJFPolicy:
                         free_uma_gb=sim_free_uma,
                         active_jobs=len(sim_unpaused_remaining),
                         active_mem_gb=sum(
-                            (max(0.0, float(a.paused_gpu_uma_mib)) / 1024.0)
+                            _paused_gpu_residual_gb(a)
                             if _is_paused_gpu_job(a)
                             else a.mem_gb
                             for a in remaining_active
@@ -2608,9 +2630,23 @@ def find_gpu_pause_preemption_candidates(
     3. Express short GPU probe (``timeout_sec <= 60`` and ``est_sec <= 30``) with equal or
        higher urgency (``queued.priority <= running.priority``) while the running job is longer
        (``est_sec > 60`` or ``unbounded``) and untimed.
+
+    FW-10 UMA guard: when ``node`` reports ``caps.mem_gb > 0``, refuses to select ``running``
+    for any waiter whose ``mem_gb`` plus projected resident UMA (``running``'s residual via
+    ``_paused_gpu_residual_gb`` — conservatively ``running.mem_gb`` when unknown — plus any
+    already-paused GPU jobs on ``node_id``, plus active non-GPU jobs for non-strict waiters)
+    would exceed ``node.caps.mem_gb * node.config.max_uma_fraction``. This prevents pointless
+    pause/resume churn and OOM/swap overshoot on tight 8/16/24 GiB hosts.
     """
     check_now = float(now) if now is not None else time.time()
     cap_policy = BoPFAgedSJFPolicy() if node is not None else None
+    node_max_uma_gb: float | None = None
+    if node is not None:
+        node_mem_gb = _safe_float(getattr(node.caps, "mem_gb", None))
+        if node_mem_gb is not None and node_mem_gb > 0.0:
+            node_uma_frac = _safe_float(getattr(node.config, "max_uma_fraction", None))
+            frac = node_uma_frac if (node_uma_frac is not None and node_uma_frac > 0.0) else 0.78
+            node_max_uma_gb = node_mem_gb * frac
     waiting_gpu: list[JobRecord] = []
     for q in queued_jobs:
         if q.state != JobState.QUEUED:
@@ -2633,6 +2669,23 @@ def find_gpu_pause_preemption_candidates(
         waiting_gpu.append(q)
     if not waiting_gpu:
         return []
+
+    # Pre-compute already-resident UMA on node_id (excluding exiting jobs) for FW-10 checks.
+    total_paused_gpu_gb = 0.0
+    total_active_non_gpu_gb = 0.0
+    if node_max_uma_gb is not None:
+        for other in node_running_jobs:
+            if (
+                other.state != JobState.RUNNING
+                or other.node_id != node_id
+                or other.cancel_requested
+                or other.preempt_requested
+            ):
+                continue
+            if _is_paused_gpu_job(other):
+                total_paused_gpu_gb += _paused_gpu_residual_gb(other)
+            elif other.workload_class not in GPU_WORKLOAD_CLASSES:
+                total_active_non_gpu_gb += max(0.0, float(_safe_float(other.mem_gb) or 0.0))
 
     candidates: list[JobRecord] = []
     for running in node_running_jobs:
@@ -2658,8 +2711,20 @@ def find_gpu_pause_preemption_candidates(
 
         running_untimed = running.quiesce in (QuiesceMode.NONE, QuiesceMode.SOFT)
         running_long = running.unbounded or float(running.est_sec) > 60.0
+        running_residual_gb = _paused_gpu_residual_gb(running) if node_max_uma_gb is not None else 0.0
         should_pause = False
         for waiter in waiting_gpu:
+            if node_max_uma_gb is not None:
+                waiter_is_strict = (
+                    waiter.quiesce == QuiesceMode.STRICT
+                    or waiter.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                )
+                base_resident_gb = total_paused_gpu_gb + running_residual_gb + (
+                    0.0 if waiter_is_strict else total_active_non_gpu_gb
+                )
+                waiter_mem_gb = max(0.0, float(_safe_float(waiter.mem_gb) or 0.0))
+                if base_resident_gb + waiter_mem_gb > node_max_uma_gb + 1e-9:
+                    continue
             if int(waiter.priority) < int(running.priority):
                 should_pause = True
                 break

@@ -1503,6 +1503,13 @@ class RunningProcessHandle:
         with self._state_lock:
             return float(self._paused_gpu_uma_mib)
 
+    def snapshot_detached_ids(self) -> tuple[set[int], set[int]]:
+        """Return a thread-safe copy of tracked detached ``(pids, pgids)`` for this handle."""
+        with self._state_lock:
+            if self._done:
+                return set(), set()
+            return set(self._detached_pid_pgid.keys()), set(self._detached_pgids)
+
     @property
     def power_assertion(self) -> DarwinPowerAssertion | None:
         return self._power_assertion

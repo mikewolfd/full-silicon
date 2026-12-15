@@ -317,9 +317,11 @@ def test_parse_xsw_usage_and_vm_stat64() -> None:
     struct.pack_into("<I", buf, 136, 3 * pages_per_gib)  # external = 3 GiB
     struct.pack_into("<I", buf, 140, 4 * pages_per_gib)  # internal = 4 GiB
     struct.pack_into("<Q", buf, 144, 6 * pages_per_gib)  # compressed = 6 GiB (> 2x compressor)
-    # reclaimable = (4 - 1) + 3 + 1 = 7 GiB; credit = 4 // 2 = 2 GiB -> 9.0 GiB
-    assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="normal") == 9.0
-    # Under critical pressure, compression credit is disabled -> 7.0 GiB
+    # reclaimable = (4 - 1) + 3 + 1 = 7 GiB; non-purgeable internal = 4 - 1 = 3 GiB;
+    # credit = 3 // 2 = 1.5 GiB -> 8.5 GiB (purgeable is already counted in reclaimable)
+    assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="normal") == 8.5
+    # Under warning/warn/critical/unknown pressure, compression credit is disabled -> 7.0 GiB
+    assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="warning") == 7.0
     assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="critical") == 7.0
 
 

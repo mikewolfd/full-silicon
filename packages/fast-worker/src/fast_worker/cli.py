@@ -859,7 +859,7 @@ def _check_code_fingerprint_warning(
         return None
     detail = ", ".join(mismatches)
     return (
-        f"Warning: daemon running older fast-worker code ({detail} != {_short_code_fp(local_fp)}); "
+        f"Warning: daemon running different fast-worker code ({detail} != {_short_code_fp(local_fp)}); "
         "run fast-worker restart --when-idle"
     )
 
