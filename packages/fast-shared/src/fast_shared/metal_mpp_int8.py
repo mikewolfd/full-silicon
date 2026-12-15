@@ -215,8 +215,8 @@ def _get_qx_kernel(k: int, in_dtype_name: str = "bf16") -> tuple[Any, int]:
     float amax = simd_max(max(abs(f0), abs(f1)));
     float sc = (amax > 0x1p-100f) ? metal::precise::divide(amax, 127.0f) : 0.0f;
     float inv = (sc != 0.0f) ? metal::precise::divide(1.0f, sc) : 0.0f;
-    int q0 = int(clamp(rint(f0 * inv), -127.0f, 127.0f));
-    int q1 = int(clamp(rint(f1 * inv), -127.0f, 127.0f));
+    int q0 = int(clamp(metal::precise::rint(f0 * inv), -127.0f, 127.0f));
+    int q1 = int(clamp(metal::precise::rint(f1 * inv), -127.0f, 127.0f));
     int qsum = simd_sum(q0 + q1);
     uint pair = (uint(uint8_t(int8_t(q0)))) | (uint(uint8_t(int8_t(q1))) << 8u);
     uint other = simd_shuffle_xor(pair, 1u);

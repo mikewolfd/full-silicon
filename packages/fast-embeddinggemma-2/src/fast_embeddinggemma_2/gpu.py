@@ -243,7 +243,7 @@ def _probe_tanh_mpp_kernels(caps: dict[str, Any] | None = None):
                 int c = tg_x + (int)idx[0];
                 if (r < M && c < N) {
                     float g = cF[i];
-                    float p = (float)PLI[r * N + c];
+                    float p = (float)PLI[(size_t)r * (size_t)N + (size_t)c];
                     float inner = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -9.0f, 9.0f);
                     float e2 = exp2(2.8853900818f * inner);
                     cO[i] = static_cast<half>((g * e2 / (e2 + 1.0f)) * p);

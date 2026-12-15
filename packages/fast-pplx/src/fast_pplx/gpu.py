@@ -543,12 +543,12 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
         threadgroup float sh_b[TILE_ROWS];
         {seg_decl}
 
-        auto q_base = q + (b_idx * T * Hk + hk_idx) * Dk;
-        auto k_base = k + (b_idx * T * Hk + hk_idx) * Dk;
-        auto v_base = v + (b_idx * T * Hv + hv_idx) * Dv;
-        auto y_base = y + (b_idx * T * Hv + hv_idx) * Dv;
-        auto g_base = g + b_idx * T * Hv + hv_idx;
-        auto b_base = beta + b_idx * T * Hv + hv_idx;
+        auto q_base = q + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+        auto k_base = k + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+        auto v_base = v + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
+        auto y_base = y + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
+        auto g_base = g + size_t(b_idx) * size_t(T) * Hv + hv_idx;
+        auto b_base = beta + size_t(b_idx) * size_t(T) * Hv + hv_idx;
         {flg_ptr}
 
         int ldv = int(sg) * kRowsPerSg + int(row_in_sg);
@@ -568,7 +568,7 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
           for (int idx4 = int(tid); idx4 < total_qk4; idx4 += kThreads) {{
             int r = idx4 / kQkVecs;
             int d = (idx4 - r * kQkVecs) * 4;
-            int src_off = (t_base + r) * total_qk_stride + d;
+            size_t src_off = size_t(t_base + r) * size_t(total_qk_stride) + size_t(d);
             int dst_off = r * Dk + d;
             sh_q[dst_off + 0] = q_base[src_off + 0];
             sh_q[dst_off + 1] = q_base[src_off + 1];
@@ -586,7 +586,7 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
             int grdv = dv_tile_base + dv_off;
             int dst_off = r * TG_DV + dv_off;
             if (grdv + 3 < Dv) {{
-              int src_off = (t_base + r) * total_vy_stride + grdv;
+              size_t src_off = size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv);
               sh_v[dst_off + 0] = v_base[src_off + 0];
               sh_v[dst_off + 1] = v_base[src_off + 1];
               sh_v[dst_off + 2] = v_base[src_off + 2];
@@ -595,20 +595,20 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
               #pragma unroll
               for (int j = 0; j < 4; ++j) {{
                 sh_v[dst_off + j] = (grdv + j < Dv)
-                    ? v_base[(t_base + r) * total_vy_stride + grdv + j]
+                    ? v_base[size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv + j)]
                     : static_cast<InT>(0);
               }}
             }}
           }}
           if (int(tid) < tile_rows) {{
-            sh_g[tid] = static_cast<float>(g_base[(t_base + int(tid)) * Hv]);
-            sh_b[tid] = static_cast<float>(b_base[(t_base + int(tid)) * Hv]);
+            sh_g[tid] = static_cast<float>(g_base[size_t(t_base + int(tid)) * size_t(Hv)]);
+            sh_b[tid] = static_cast<float>(b_base[size_t(t_base + int(tid)) * size_t(Hv)]);
           }}
           {seg_load}
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
           for (int r = 0; r < tile_rows; ++r) {{
-            auto y_row = y_base + (t_base + r) * total_vy_stride;
+            auto y_row = y_base + size_t(t_base + r) * size_t(total_vy_stride);
             {seg_open}
             float gt = sh_g[r];
             float bt = sh_b[r];
@@ -686,9 +686,9 @@ def _make_gdn_state_quantize_i8_kernel():
         int lane_in_row = int(lane & 7u);
         if (row >= rows) return;
 
-        auto src = state + row * Dk;
-        auto wc = codes + row * Dk;
-        auto ws = scales + row * kQuads;
+        auto src = state + size_t(row) * size_t(Dk);
+        auto wc = codes + size_t(row) * size_t(Dk);
+        auto ws = scales + size_t(row) * size_t(kQuads);
         #pragma unroll
         for (int pb = 0; pb < kQuads; ++pb) {
           int d0 = pb * 32 + lane_in_row * 4;
@@ -746,9 +746,9 @@ def _make_gdn_state_dequantize_i8_kernel():
         int lane_in_row = int(lane & 7u);
         if (row >= rows) return;
 
-        auto rc = codes + row * Dk;
-        auto rs = scales + row * kQuads;
-        auto dst = state + row * Dk;
+        auto rc = codes + size_t(row) * size_t(Dk);
+        auto rs = scales + size_t(row) * size_t(kQuads);
+        auto dst = state + size_t(row) * size_t(Dk);
         #pragma unroll
         for (int pb = 0; pb < kQuads; ++pb) {
           bfloat sc_bf = rs[pb];
@@ -815,10 +815,10 @@ def _make_conv_silu_qknorm_kernel():
           ch = kKeyDim + kt * Dk + int(lane_c);
           is_qk = true;
         } else {
-          int vt = int(tile) - kQKTiles;
-          int voff = vt * Dk + int(lane_c);
-          if (voff < kValDim) {
-            ch = 2 * kKeyDim + voff;
+          uint vt = tile - uint(kQKTiles);
+          uint voff = vt * uint(Dk) + lane_c;
+          if (voff < uint(kValDim)) {
+            ch = 2 * kKeyDim + int(voff);
           }
         }
 
@@ -834,14 +834,14 @@ def _make_conv_silu_qknorm_kernel():
           w2 = static_cast<float>(cw[2]);
           w3 = static_cast<float>(cw[3]);
 
-          auto st_in_b = conv_state_in + b_idx * 3 * kConvDim + ch;
-          auto xb = x + b_idx * T * kConvDim + ch;
+          auto st_in_b = conv_state_in + size_t(b_idx) * 3 * size_t(kConvDim) + size_t(ch);
+          auto xb = x + size_t(b_idx) * size_t(T) * size_t(kConvDim) + size_t(ch);
           int t0 = t_start - 3;
           int t1 = t_start - 2;
           int t2 = t_start - 1;
-          c0 = (t0 < 0) ? static_cast<float>(st_in_b[(3 + t0) * kConvDim]) : static_cast<float>(xb[t0 * kConvDim]);
-          c1 = (t1 < 0) ? static_cast<float>(st_in_b[(3 + t1) * kConvDim]) : static_cast<float>(xb[t1 * kConvDim]);
-          c2 = (t2 < 0) ? static_cast<float>(st_in_b[(3 + t2) * kConvDim]) : static_cast<float>(xb[t2 * kConvDim]);
+          c0 = (t0 < 0) ? static_cast<float>(st_in_b[size_t(3 + t0) * size_t(kConvDim)]) : static_cast<float>(xb[size_t(t0) * size_t(kConvDim)]);
+          c1 = (t1 < 0) ? static_cast<float>(st_in_b[size_t(3 + t1) * size_t(kConvDim)]) : static_cast<float>(xb[size_t(t1) * size_t(kConvDim)]);
+          c2 = (t2 < 0) ? static_cast<float>(st_in_b[size_t(3 + t2) * size_t(kConvDim)]) : static_cast<float>(xb[size_t(t2) * size_t(kConvDim)]);
         }
 
         float q_sc = float(inv_scale[0]);
@@ -851,7 +851,7 @@ def _make_conv_silu_qknorm_kernel():
         for (int t = t_start; t < t_end; ++t) {
           float val = 0.0f;
           if (ch >= 0) {
-            float xt = static_cast<float>(x[(b_idx * T + t) * kConvDim + ch]);
+            float xt = static_cast<float>(x[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kConvDim) + size_t(ch)]);
             float acc = c0 * w0 + c1 * w1 + c2 * w2 + xt * w3;
             c0 = c1;
             c1 = c2;
@@ -878,18 +878,18 @@ def _make_conv_silu_qknorm_kernel():
             float inv_n = sq_finite ? rsqrt(tot_sq + eps_v) : as_type<float>(0x7fc00000u);
             float normed = val * inv_n * (is_q ? q_sc : 1.0f);
             if (is_q) {
-              q_out[(b_idx * T + t) * kKeyDim + int(tile) * Dk + int(lane_c)] = static_cast<InT>(normed);
+              q_out[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kKeyDim) + size_t(tile) * size_t(Dk) + size_t(lane_c)] = static_cast<InT>(normed);
             } else {
-              k_out[(b_idx * T + t) * kKeyDim + (int(tile) - kHeadsQ) * Dk + int(lane_c)] = static_cast<InT>(normed);
+              k_out[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kKeyDim) + size_t(int(tile) - kHeadsQ) * size_t(Dk) + size_t(lane_c)] = static_cast<InT>(normed);
             }
           } else if (ch >= 0) {
             int voff = ch - 2 * kKeyDim;
-            v_out[(b_idx * T + t) * kValDim + voff] = static_cast<InT>(val);
+            v_out[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kValDim) + size_t(voff)] = static_cast<InT>(val);
           }
         }
 
         if (write_state) {
-          auto st_out_b = conv_state_out + b_idx * 3 * kConvDim + ch;
+          auto st_out_b = conv_state_out + size_t(b_idx) * 3 * size_t(kConvDim) + size_t(ch);
           st_out_b[0 * kConvDim] = static_cast<StOutT>(c0);
           st_out_b[1 * kConvDim] = static_cast<StOutT>(c1);
           st_out_b[2 * kConvDim] = static_cast<StOutT>(c2);

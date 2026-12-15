@@ -78,7 +78,7 @@ def _kernel():
             int key;
             if (i < keys) {
                 if (SPARSE && complete > TOPK) {
-                    int block = blocks[qt * TOPK + i / RATIO];
+                    int block = blocks[size_t(qt) * size_t(TOPK) + size_t(i / RATIO)];
                     if (block < 0) continue;
                     key = start + block * RATIO + i % RATIO;
                 } else {
@@ -287,7 +287,7 @@ def _quant_kernel(bits: int, has_bf16_window: bool = False):
             int key;
             if (i < keys) {{
                 if (SPARSE && complete > TOPK) {{
-                    int block = blocks[qt * TOPK + i / RATIO];
+                    int block = blocks[size_t(qt) * size_t(TOPK) + size_t(i / RATIO)];
                     if (block < 0) continue;
                     key = start + block * RATIO + i % RATIO;
                 }} else {{
