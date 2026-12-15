@@ -690,9 +690,16 @@ def test_split_use_ledger_bugs_isolation_and_roundtrip_cpu(tmp_path: Path) -> No
     assert [p.name for p in out_path.parent.iterdir()] == ["uses.json"]
     reloaded = SplitUseLedger.load(out_path)
     assert reloaded.entries == ledger.entries
+    with pytest.raises(ValueError, match="template_id"):
+        SplitUseLedger.load(out_path, allow_repeat_templates=False)
+    with pytest.raises(TypeError, match="allow_repeat_templates"):
+        SplitUseLedger.load(out_path, allow_repeat_templates=1)  # type: ignore[arg-type]
 
-    # Tampered JSON rejected on load
+    # Tampered JSON rejected on load (including missing or float schema_version)
     for bad_payload, exc_type in (
+        ({"entries": []}, ValueError),
+        ({"schema_version": 1.0, "entries": []}, ValueError),
+        ({"schema_version": "1", "entries": []}, ValueError),
         ({"schema_version": True, "entries": []}, ValueError),
         ({"schema_version": 99, "entries": []}, ValueError),
         ({"schema_version": 1, "entries": [{"use_id": "u1", "role": "fit", "families": "abc"}]}, TypeError),
@@ -731,3 +738,92 @@ def test_decontaminate_zero_mlx_and_lazy_pyarrow_import_cpu() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stderr={proc.stderr}"
+
+
+def test_split_use_ledger_count_independent_broadcast_and_ambiguous_cpu() -> None:
+    """`count_independent_families` allows 1xk and kx1 broadcasts and rejects 3x2 ambiguity."""
+    l_1xk = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1",), ("t1", "t2", "t3"))])
+    assert l_1xk.count_independent_families() == 3
+
+    l_1xk_dup = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1", "f1"), ("t1", "t2", "t2", "t3"))])
+    assert l_1xk_dup.count_independent_families() == 3
+
+    l_kx1 = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1", "f2", "f3"), ("t1",))])
+    assert l_kx1.count_independent_families() == 3
+
+    l_kx1_dup = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1", "f2", "f2", "f3"), ("t1", "t1"))])
+    assert l_kx1_dup.count_independent_families() == 3
+
+    l_3x2 = SplitUseLedger([SplitUseEntry("u_amb", "fit", ("f1", "f2", "f3"), ("t1", "t2"))])
+    with pytest.raises(ValueError, match="Ambiguous family/template pairing"):
+        l_3x2.count_independent_families()
+    # Role filter skipping the ambiguous entry still succeeds cleanly
+    assert l_3x2.count_independent_families(role="confirm") == 0
+
+
+def test_screen_parquet_nan_missing_and_heterogeneous_exact_dedup_cpu(tmp_path: Path) -> None:
+    """`screen_parquet_input_fields` treats NaN as missing and canonicalizes absent optional columns."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    tok_16 = " ".join(f"w{i}" for i in range(1, 17))
+    tok_16_b = " ".join(f"w{i}" for i in range(100, 116))
+
+    def _encode(text: str) -> list[int]:
+        return [int(p[1:]) if p.startswith("w") and p[1:].isdigit() else 99999 for p in text.split()]
+
+    s_a = tmp_path / "hetero_a.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([float("nan"), 42.0], type=pa.float64()),
+                "family": pa.array([float("nan"), 7.0], type=pa.float64()),
+                "prompt": [tok_16, tok_16_b],
+                "opt_num": pa.array([float("nan"), 3.5], type=pa.float64()),
+            }
+        ),
+        s_a,
+    )
+
+    s_b = tmp_path / "hetero_b.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": ["dup_absent_col"],
+                "family": ["fam_b"],
+                "prompt": [tok_16],
+                # opt_num intentionally absent; must canonicalize identically to NaN/None in s_a
+                "opt_str": [""],
+            }
+        ),
+        s_b,
+    )
+
+    res = screen_parquet_input_fields(
+        [s_a, s_b],
+        input_columns=["prompt", "opt_num", "opt_str"],
+        encode_fn=_encode,
+        id_column="id",
+        family_column="family",
+    )
+    assert res["total_rows"] == 3
+    assert res["kept_rows"] == 2
+    assert res["dropped_exact"] == 1
+    assert res["flagged"][0]["id"] == "dup_absent_col"
+    assert res["flagged"][0]["reason"] == "exact_duplicate"
+
+    first = res["kept"][0]
+    assert first["id"] == "hetero_a:0:0"
+    assert first["family"] == "hetero_a"
+    assert first["inputs"]["opt_num"] is None
+    assert first["num_tokens"] == 16  # NaN not encoded as "nan" token
+
+    # memoryview rejected for token_ids and ledger string sequences
+    idx = TokenIdDecontaminationIndex(ngram_size=3)
+    with pytest.raises(TypeError):
+        idx.add_token_ids("s", "i", memoryview(b"\x01\x02\x03"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        idx.check_token_ids(memoryview(b"\x01\x02\x03"))  # type: ignore[arg-type]
+    ledger = SplitUseLedger()
+    with pytest.raises(TypeError):
+        ledger.unseal(memoryview(b"abc"), use_id="mv")  # type: ignore[arg-type]

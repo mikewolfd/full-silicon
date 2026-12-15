@@ -798,8 +798,19 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _is_missing(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, Real) and not isinstance(val, (bool, Integral)):
+        try:
+            return math.isnan(float(val))
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return False
+
+
 def _as_int_token_tuple(token_ids: Sequence[int]) -> tuple[int, ...]:
-    if isinstance(token_ids, (str, bytes, bytearray, Mapping)):
+    if isinstance(token_ids, (str, bytes, bytearray, memoryview, Mapping)):
         raise TypeError(
             f"token_ids must be a sequence of ints, not {type(token_ids).__name__}"
         )
@@ -827,7 +838,7 @@ def _validate_str_sequence(
     field_name: str,
     allow_empty: bool,
 ) -> tuple[str, ...]:
-    if isinstance(value, (str, bytes, bytearray)):
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
         raise TypeError(
             f"{field_name} must be a sequence of strings, not {type(value).__name__}"
         )
@@ -930,7 +941,7 @@ def screen_parquet_input_fields(
     minimum-token filtering, exact input-field deduplication, and optional self-overlap
     filtering without mutating ``prior_index``.
     """
-    if isinstance(parquet_paths, (str, bytes, bytearray)) or not isinstance(
+    if isinstance(parquet_paths, (str, bytes, bytearray, memoryview)) or not isinstance(
         parquet_paths, SequenceABC
     ):
         raise TypeError(
@@ -1011,25 +1022,28 @@ def screen_parquet_input_fields(
 
         for row_i in range(n_rows):
             total_rows += 1
-            raw_inputs = {col: col_lists[col][row_i] for col in present_inputs}
-            if id_vals is not None and id_vals[row_i] is not None and str(id_vals[row_i]).strip():
-                item_id = str(id_vals[row_i]).strip()
+            raw_inputs: dict[str, Any] = {}
+            for col in present_inputs:
+                val = col_lists[col][row_i]
+                raw_inputs[col] = None if _is_missing(val) else val
+
+            id_raw = id_vals[row_i] if id_vals is not None else None
+            if not _is_missing(id_raw) and str(id_raw).strip():
+                item_id = str(id_raw).strip()
             else:
                 item_id = f"{default_family}:{file_idx}:{row_i}"
-            if (
-                fam_vals is not None
-                and fam_vals[row_i] is not None
-                and str(fam_vals[row_i]).strip()
-            ):
-                family = str(fam_vals[row_i]).strip()
+
+            fam_raw = fam_vals[row_i] if fam_vals is not None else None
+            if not _is_missing(fam_raw) and str(fam_raw).strip():
+                family = str(fam_raw).strip()
             else:
                 family = default_family
 
             parts: list[str] = []
             exact_key_parts: list[tuple[str, str]] = []
-            for col in present_inputs:
-                val = raw_inputs[col]
-                if val is None:
+            for col in req_inputs:
+                val = raw_inputs.get(col)
+                if _is_missing(val):
                     exact_key_parts.append((col, ""))
                 else:
                     text_val = str(val)
@@ -1197,7 +1211,7 @@ class SplitUseLedger:
     """
 
     def __init__(self, entries: Sequence[SplitUseEntry] = ()) -> None:
-        if isinstance(entries, (str, bytes, bytearray)) or not isinstance(
+        if isinstance(entries, (str, bytes, bytearray, memoryview)) or not isinstance(
             entries, SequenceABC
         ):
             raise TypeError(
@@ -1403,7 +1417,10 @@ class SplitUseLedger:
 
         Entries with empty ``template_ids`` map each family to ``(family, "")``.
         When ``len(families) == len(template_ids)``, entries are paired element-wise via
-        ``zip``; otherwise distinct ``(family, template_id)`` pairs are taken.
+        ``zip``. Otherwise, unambiguous singleton broadcasts are allowed when
+        ``len(set(template_ids)) == 1`` or ``len(set(families)) == 1``; unequal lengths
+        with multiple distinct families and multiple distinct templates raise
+        ``ValueError`` rather than forming a Cartesian product.
         """
         if role is not None and (not isinstance(role, str) or role not in VALID_SPLIT_ROLES):
             raise ValueError(
@@ -1420,9 +1437,23 @@ class SplitUseLedger:
                 for fam, tid in zip(entry.families, entry.template_ids):
                     clusters.add((fam, tid))
             else:
-                for fam in entry.families:
-                    for tid in entry.template_ids:
-                        clusters.add((fam, tid))
+                uniq_fams = set(entry.families)
+                uniq_tids = set(entry.template_ids)
+                if len(uniq_tids) == 1:
+                    only_tid = next(iter(uniq_tids))
+                    for fam in uniq_fams:
+                        clusters.add((fam, only_tid))
+                elif len(uniq_fams) == 1:
+                    only_fam = next(iter(uniq_fams))
+                    for tid in uniq_tids:
+                        clusters.add((only_fam, tid))
+                else:
+                    raise ValueError(
+                        f"Ambiguous family/template pairing in entry {entry.use_id!r}: "
+                        f"{len(entry.families)} families ({len(uniq_fams)} distinct) vs "
+                        f"{len(entry.template_ids)} template_ids ({len(uniq_tids)} distinct); "
+                        "pass equal-length paired sequences or a single shared family/template."
+                    )
         return len(clusters)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1432,16 +1463,39 @@ class SplitUseLedger:
         }
 
     @classmethod
-    def load(cls, path: str | Path) -> "SplitUseLedger":
-        """Load and validate a typed ``uses.json`` ledger from disk."""
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        allow_repeat_templates: bool = True,
+    ) -> "SplitUseLedger":
+        """Load and validate a typed ``uses.json`` ledger from disk.
+
+        Requires an explicit integer ``schema_version == 1`` and re-validates every entry
+        via :meth:`record` (enforcing ``rate_lower``, bare-``str``/``bytes`` rejection,
+        unique ``use_id``, and cross-role ``confirm`` family isolation). Defaults to
+        ``allow_repeat_templates=True`` so valid ledgers saved after
+        ``record(..., allow_repeat_templates=True)`` round-trip cleanly; pass
+        ``allow_repeat_templates=False`` to enforce strict template uniqueness on reload.
+        """
+        if not isinstance(allow_repeat_templates, bool):
+            raise TypeError(
+                f"allow_repeat_templates must be a bool, got {type(allow_repeat_templates).__name__}"
+            )
         src = Path(path)
         raw = json.loads(src.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
             raise TypeError(
                 f"SplitUseLedger file must contain a JSON object, got {type(raw).__name__}"
             )
-        version = raw.get("schema_version", _SPLIT_LEDGER_SCHEMA_VERSION)
-        if isinstance(version, bool) or version != _SPLIT_LEDGER_SCHEMA_VERSION:
+        if "schema_version" not in raw:
+            raise ValueError("SplitUseLedger file missing required key 'schema_version'")
+        version = raw["schema_version"]
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != _SPLIT_LEDGER_SCHEMA_VERSION
+        ):
             raise ValueError(
                 f"Unsupported SplitUseLedger schema_version={version!r}; "
                 f"expected {_SPLIT_LEDGER_SCHEMA_VERSION}"
@@ -1453,12 +1507,10 @@ class SplitUseLedger:
             )
         ledger = cls()
         for item in raw_entries:
-            # Preserve valid ledgers recorded with allow_repeat_templates=True while still
-            # enforcing rate_lower, bare-str rejection, unique use_id, and family isolation.
             ledger.record(
                 SplitUseEntry.from_dict(item),
                 min_rate_lower=0.0,
-                allow_repeat_templates=True,
+                allow_repeat_templates=allow_repeat_templates,
             )
         return ledger
 

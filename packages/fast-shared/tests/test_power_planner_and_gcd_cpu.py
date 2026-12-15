@@ -243,8 +243,8 @@ def test_solve_gcd_byte_budget_brute_force_parity_cpu() -> None:
         n = int(rng.integers(0, 11))
         scale = int(rng.choice([1, 2, 16, 4096, 1 << 20]))
         raw = [int(rng.integers(0, 25)) * scale for _ in range(n)]
-        if n > 0 and rng.random() < 0.2:
-            raw[int(rng.integers(0, n))] += 1  # introduce coprime term
+        if n > 0 and scale <= 4096 and rng.random() < 0.25:
+            raw[int(rng.integers(0, n))] += 1  # introduce coprime term within bounded DP size
         base = int(rng.integers(0, 50)) * scale
         rem_offset = int(rng.integers(-5, max(10, sum(c // max(1, scale) for c in raw) + 10)))
         budget = max(0, base + rem_offset * scale + int(rng.integers(0, 3)))
@@ -316,15 +316,17 @@ def test_solve_gcd_byte_budget_edges_and_256_item_perf_cpu() -> None:
     r_np = solve_gcd_byte_budget(np.asarray([1024, 2048, 4096], dtype=np.int64), 3072, return_selection=True)
     assert r_np["exact_hit"] is True and r_np["selected_indices"] == [0, 1]
 
-    # Reject bools (including np.bool_), floats, negative ints, bare str/bytes even when budget < base
+    # Reject bools (including np.bool_), floats, negative ints, bare str/bytes/memoryview even when budget < base
     for bad_call in (
         lambda: solve_gcd_byte_budget([True], 10),  # type: ignore[list-item]
         lambda: solve_gcd_byte_budget([np.bool_(False)], 10),  # type: ignore[list-item]
         lambda: solve_gcd_byte_budget([10], True),  # type: ignore[arg-type]
         lambda: solve_gcd_byte_budget([10], 20, base_bytes=False),  # type: ignore[arg-type]
+        lambda: solve_gcd_byte_budget([10], 20, max_dp_bytes=True),  # type: ignore[arg-type]
         lambda: solve_gcd_byte_budget([1.5], 10),  # type: ignore[list-item]
         lambda: solve_gcd_byte_budget("123", 10),  # type: ignore[arg-type]
         lambda: solve_gcd_byte_budget(b"123", 10),  # type: ignore[arg-type]
+        lambda: solve_gcd_byte_budget(memoryview(b"\x01\x02\x03"), 10),  # type: ignore[arg-type]
     ):
         with pytest.raises(TypeError):
             bad_call()
@@ -333,10 +335,38 @@ def test_solve_gcd_byte_budget_edges_and_256_item_perf_cpu() -> None:
         lambda: solve_gcd_byte_budget([-1], 0, base_bytes=10),
         lambda: solve_gcd_byte_budget([1], -1),
         lambda: solve_gcd_byte_budget([1], 10, base_bytes=-1),
+        lambda: solve_gcd_byte_budget([1], 10, max_dp_bytes=0),
+        lambda: solve_gcd_byte_budget([1], 10, max_dp_bytes=-16),
         lambda: solve_gcd_byte_budget(np.zeros((2, 2), dtype=np.int64), 10),
     ):
         with pytest.raises(ValueError):
             bad_val()
+
+    # Single-item exact coprime hit succeeds in O(n) without entering bitset DP
+    big = 10**19
+    r_single_exact = solve_gcd_byte_budget([1, big, big], big, return_selection=True)
+    assert r_single_exact["feasible"] is True
+    assert r_single_exact["exact_hit"] is True
+    assert r_single_exact["best_bytes"] == big
+    assert r_single_exact["selected_indices"] == [1]
+    r_single = solve_gcd_byte_budget([0, 1, big, big], big, return_selection=True, max_dp_bytes=64)
+    assert r_single["feasible"] is True
+    assert r_single["exact_hit"] is True
+    assert r_single["best_bytes"] == big
+    assert r_single["slack_bytes"] == 0
+    assert r_single["unit_bytes"] == 1
+    assert r_single["selected_indices"] == [0, 2]
+
+    # Coprime budget exceeding max_dp_bytes fails closed with ValueError (no MemoryError)
+    with pytest.raises(ValueError, match="align or coarsen costs"):
+        solve_gcd_byte_budget([1, big, big], big + 5)
+
+    # History growth exceeding max_dp_bytes fails closed when return_selection=True
+    hist_costs = [1] + [10] * 40
+    r_hist_ok = solve_gcd_byte_budget(hist_costs, 200, return_selection=False, max_dp_bytes=200)
+    assert r_hist_ok["exact_hit"] is True
+    with pytest.raises(ValueError, match="align or coarsen costs"):
+        solve_gcd_byte_budget(hist_costs, 200, return_selection=True, max_dp_bytes=200)
 
     # Realistic 256-item model upgrade budget (MiB-aligned expert/layer upgrades)
     mib = 1 << 20
@@ -357,3 +387,42 @@ def test_solve_gcd_byte_budget_edges_and_256_item_perf_cpu() -> None:
         solve_gcd_byte_budget(costs_256, budget_256, base_bytes=base_256, return_selection=False)
         timings_ms.append((time.perf_counter() - t0) * 1000.0)
     assert min(timings_ms) < 50.0, f"Unexpectedly slow 256-item GCD solve: min={min(timings_ms):.3f} ms"
+
+
+def test_power_planner_overflow_underflow_and_direct_fsum_precision_cpu() -> None:
+    """`power_planner` converts float64 overflow/underflow to `ValueError` and keeps LOO exact."""
+    # tail_p underflow to 0.0 and int->float overflow in num_comparisons
+    with pytest.raises(ValueError, match="underflow"):
+        bonferroni_ratio_power([1.0, 2.0], [1.0, 2.1], alpha=1e-300, num_comparisons=10**30)
+    with pytest.raises(ValueError, match="underflow"):
+        bonferroni_ratio_power([1.0, 2.0], [1.0, 2.1], alpha=0.05, num_comparisons=10**400)
+
+    # math.fsum OverflowError converted to ValueError
+    with pytest.raises(ValueError, match="overflow"):
+        bonferroni_ratio_power([1e308, 1e308], [1.0, 1.0])
+    with pytest.raises(ValueError, match="overflow"):
+        bonferroni_ratio_power([1.0, 1.0], [1e308, 1e308])
+    with pytest.raises(ValueError, match="overflow"):
+        bonferroni_ratio_power([1e308, 1e308, 1.0], [1.0, 1.0, 1.0], group_ids=["g0", "g0", "g1"])
+    with pytest.raises(ValueError, match="overflow"):
+        leave_one_out_sign_audit([1e308, 1e308])
+
+    # Non-finite sd_z overflow (np.std squaring 1e200 -> inf)
+    with pytest.raises(ValueError, match="overflow"):
+        bonferroni_ratio_power([1.0, 1.0], [1e200, -1e200])
+
+    # (z_crit * sd_z / target_half_width)**2 overflow
+    with pytest.raises(ValueError, match="required_independent_n overflows"):
+        bonferroni_ratio_power([1.0, 1.0], [1.0, 2.0], target_half_width=1e-200)
+
+    # Direct math.fsum for m <= 4096 preserves exact loo_sum despite 1e16 cancellation + 1e12 offset
+    vals = [1.0, 1e16, -1e16, 1e12, 2.0]
+    audit = leave_one_out_sign_audit(vals, ids=["one", "pos16", "neg16", "pos12", "two"])
+    assert audit["full_sum"] == 1e12 + 3.0
+    assert audit["per_item"][4]["loo_sum"] == 1e12 + 1.0
+
+    # memoryview rejected
+    with pytest.raises(TypeError):
+        bonferroni_ratio_power(memoryview(b"\x01\x02"), [1.0, 2.0])  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        leave_one_out_sign_audit([1.0, 2.0], group_ids=memoryview(b"ab"))  # type: ignore[arg-type]
