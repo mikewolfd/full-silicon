@@ -1,0 +1,104 @@
+{
+  "suite_id": "so3_3dgs",
+  "suite_path": "research/lean4-companions/lean4_so3_3dgs",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "modules": [
+    "SO3DesignQuantDefs.lean",
+    "SO3DesignQuantSpec.lean",
+    "SO3DesignQuantProofs.lean"
+  ],
+  "exact_q_verifier": "verify_so3_exact_q.py",
+  "sha256": {
+    "SO3DesignQuantDefs.lean": "8ae3e75fadf82187a012032a7a911ec09a0df9d1938fcae6991055fde233ab6c",
+    "SO3DesignQuantSpec.lean": "3e97f1d53b6895712f85ab01b2737663068971eecdeaa81fdb95fe1c29529c81",
+    "SO3DesignQuantProofs.lean": "7fd243f99a6db77fc9f87e48f6652b1dd05941a1890458b129dc2a36b076178f",
+    "verify_so3_exact_q.py": "5cc97ac73966e6b29cf00cd99f2fad3c529d9580b1b23db2988c2016680abaf1"
+  },
+  "theorem_count": 53,
+  "theorems": [
+    "moment2_of_even_trans",
+    "moment4_of_even_trans",
+    "moment6_of_even_trans",
+    "H4_orth",
+    "H4Int_preserves_D4",
+    "H4Int_involutive",
+    "signFlip_preserves_D4",
+    "swap_preserves_D4",
+    "d4_spherical_5_design_isotropy",
+    "d4_deg6_invariant_H4",
+    "d4_deg6_anisotropy_witness",
+    "QE8_orth",
+    "QE8Int_preserves_E8",
+    "QE8Int_involutive",
+    "flipPairInt_preserves_E8",
+    "swapInt_preserves_E8",
+    "e8_spherical_7_design_isotropy_deg4",
+    "e8_spherical_7_design_isotropy_deg6",
+    "H16_orth",
+    "H16Int_preserves_BW16",
+    "H16Int_involutive",
+    "rm2_sign_flips_preserve_BW16",
+    "twoFlatRM2_in_RM2",
+    "exists_disjoint_2flat_fin16",
+    "rm2_sign_flips_kill_odd_mult6_bw16",
+    "bw16_spherical_7_design_isotropy_deg4",
+    "bw16_spherical_7_design_isotropy_deg6",
+    "bw16_spherical_7_design_isotropy_deg6_from_rm2",
+    "rm2_sign_flips_kill_odd_mult4_bw16",
+    "gaTrans_preserves_BW16",
+    "gaShear_preserves_BW16",
+    "ga42_preserves_BW16",
+    "ga42_is_3_transitive",
+    "ga42_inv_implies_trans2_bw16",
+    "ga42_inv_implies_trans3_bw16",
+    "bw16_spherical_7_design_isotropy_deg4_from_aut",
+    "bw16_spherical_7_design_isotropy_deg6_from_aut",
+    "usq_m2_isotropic_trap",
+    "usq_m4_exact_bounds",
+    "usq_m6_exact_bounds",
+    "e8_vs_usq_exact_moment_certificates",
+    "sh_addition_theorem_l0_to_3",
+    "so3_view_angle_isotropy_bw16_and_aligned_e8",
+    "usq_breaks_so3_sh_l4_isotropy",
+    "naive_e8_blocking_breaks_so3_l4_isotropy",
+    "naive_e8_blocking_breaks_so3_l4_isotropy_unconditional",
+    "o3_color_so3_view_commutativity_and_cov_invariance",
+    "ycocg_not_orthogonal",
+    "e8_first_shell_240_spherical_7_design",
+    "involution_fixed_point_parity",
+    "even_pow_is_even",
+    "even_cardinality_centrally_symmetric_with_zero_impossible",
+    "rat_nonvacuity_witness"
+  ],
+  "stages": {
+    "static_scan": {
+      "status": "PASS",
+      "errors": 0,
+      "warnings": 0
+    },
+    "leanchecker": {
+      "status": "PASS",
+      "modules": [
+        "SO3DesignQuantDefs",
+        "SO3DesignQuantProofs"
+      ]
+    },
+    "audit_lean_proof": {
+      "status": "PASS",
+      "frozen_spec_signatures_matched": 53,
+      "axioms_allowlist": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "vacuity_probes_passed": 53,
+      "vacuity_probes_total": 53,
+      "summary": "AUDIT PASSED (0 errors, 0 warning(s); 53/53 frozen spec + axioms + opaque-conclusion vacuity)"
+    },
+    "verify_so3_exact_q": {
+      "status": "PASS",
+      "mode": "python3 -S -B (pure stdlib, 0 floats)",
+      "summary": "SO3_3DGS_EXACT_Q_VERIFIER_PASS (0 floats, E8/D4 Voronoi + shells + SH l<=3 + 3 negative controls)"
+    }
+  }
+}

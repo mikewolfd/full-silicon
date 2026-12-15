@@ -108,7 +108,23 @@ audits = [{ proof = "NestedLatticeProofs.lean" }]
 verifiers = [["python3", "-S", "-B", "verify_theorem3_stdlib.py"]]
 tickets = ["fs-iu9u"]
 summary = "Q^d Voronoi non-rep-tile obstructions for D4/E8 (all rational sqrt(2)-similarities and lattice-aligned homotheties alpha > 1), 2Z^d rep-tile contrast, sharp discrete variance floors (3/4 on D4, 1 on E8), and excess-MSE corollaries."
-note = "Pure-Init single-module formalization over Q^d (no separate frozen *Spec.lean). Excess-MSE corollaries use hardcoded Conway-Sloane Voronoi second moments (13/30, 929/1620) and external parallel-axis identity; rational homothety obstructions require lattice-aligned translates. A_2/BW_32/L_5 (including L_5 31/31 similarity in fs-iu9u) are outside Lean scope."
+note = "Pure-Init single-module formalization over Q^d (no separate frozen *Spec.lean). Excess-MSE corollaries use hardcoded Conway-Sloane Voronoi second moments (13/30, 929/1620) and external parallel-axis identity; rational homothety obstructions require lattice-aligned translates. Full-R A_2, BW_32, and L_5 non-rep-tile obstructions plus continuous Lebesgue-measure theorems live in bfbm_landmarks."
+
+[[suite]]
+id = "bfbm_landmarks"
+path = "research/lean4-companions/lean4_bfbm_landmarks"
+kind = "companion"
+group = "Quantization Geometry"
+tier = "standard"
+targets = ["FlatOrthGlobalProofs", "NestedLatticeRealProofs"]
+audits = [
+  { proof = "FlatOrthGlobalProofs.lean", spec = "FlatOrthGlobalSpec.lean" },
+  { proof = "NestedLatticeRealProofs.lean", spec = "NestedLatticeRealSpec.lean" },
+]
+verifiers = [["python3", "-S", "-B", "verify_bfbm_exact_q.py"]]
+tickets = ["fs-bfbm"]
+summary = "Exact global O(5) minimax coherence mu*(O(5))=6/11 + Q5_circ global uniqueness + universal odd-r>=5 strict Stiefel separation (7 thms); full-R A_2 (arbitrary alpha>1) and full-R^32 BW_32/L_5 non-rep-tile obstructions + Mathlib Lebesgue-measure Voronoi folding excess (20 thms)."
+note = "Closes the open O(5) (1/2, 6/11] interval and extends nested_lattice to full R (A_2, BW_32, L_5) and continuous MeasureTheory.volume; exact mu*(O(7))/mu*(O(9)) values remain open, Part C Lebesgue-measure theorems are proved as a general R^d framework, and InEBCH32 vs l5_lattice.py generator equivalence is verified zero-float in verify_bfbm_exact_q.py (see SCOPE.md)."
 
 [[suite]]
 id = "weyl_bise"
@@ -234,6 +250,18 @@ summary = "Dense activation sparsity roofline & Amdahl ceilings (B > 0; M4 Pro /
 note = "See lean4_sparsity_bpe/SCOPE.md: Target 6A uses an idealized zero-overhead roofline (B > 0) with external empirical constants (f_down = 0.269/0.189, M_ridge = 66/22.7) and assumes saturated batch union U = 1 for the B <= 128 and B <= 32 impossibilities; Target 5B proves 2m + 2 <= rPsi in index m for fixed single-rule mergePair 1 1 3 (without an in-Lean length->log N bridge or all-m unmerged rPsi = 4 baseline) while frequency-driven 4-merge merge-rank vs. UTF-8 lex separation is certified on finite witnesses k = 8, 10; Target 5C proves range/monotonicity of closed-form shannonIvfRhoSqMax rather than deriving Shannon rate-distortion."
 
 [[suite]]
+id = "steal_pivots"
+path = "research/lean4-companions/lean4_steal_pivots"
+kind = "companion"
+group = "Compression & Retrieval"
+tier = "fast"
+audits = [{ proof = "StealPivotsProofs.lean", spec = "StealPivotsSpec.lean" }]
+verifiers = [["python3", "-S", "-B", "verify_steal_pivots_exact_q.py"]]
+tickets = ["fs-eb77", "fs-59y2", "fs-8mfo", "fs-sh6e", "fs-u9va", "fs-tae7"]
+summary = "6 post-audit compression/rotation pivot families (24 pure-Init thms incl. 6 negative controls): TurboQuant QJL vs 0-bit gamma_K*, positive SplitZip-Top15-Sentinel lossless BF16, zero-LUT OSQ-(4+4+2) 2-term SDOT & rep-tile, BM25 min(EF128, OptPFD128), CELT (1-s)^2 excess & FP32 8->4b cap, Paley H_12 & exact 2^m-sign Rademacher 4th-moment master identity."
+note = "Pure Init.Data.Rat algebraic core with 9 AST-audited zero-float negative controls in verify_steal_pivots_exact_q.py; continuous Haar/Gaussian densities, transcendental pi/2 (Archimedes bracket [223/142, 11/7]), container header overhead, and multi-layer residual drift sit outside Lean (see SCOPE.md)."
+
+[[suite]]
 id = "exact_prelude"
 path = "research/lean4-companions/lean4_exact_prelude"
 kind = "companion"
@@ -293,6 +321,18 @@ summary = "BW16 applied-path FP16 range guard: abstract binary32/BF16 Product an
 note = "Recovered from a Codex BW16 campaign session (2026-12-12); the applied BW16 path is closed (retired guard). Uses abstract Nat-scaled Prop enclosures (no formalized IEEE-754/Metal bridge), single-rounded Reciprocal (instantiated only at k = 1024), dyadic non-FP32 mean in normalized_witness, and non-spec concrete tail_reject (n = 33, coord (32, 2559)); *Spec.lean files are bare-by textual templates."
 
 [[suite]]
+id = "wave3_gaps_pure"
+path = "research/lean4-companions/lean4_wave3_gaps_pure"
+kind = "companion"
+group = "Numerics & Kernels"
+tier = "fast"
+audits = [{ proof = "Wave3GapsPureProofs.lean", spec = "Wave3GapsPureSpec.lean" }]
+verifiers = [["python3", "-S", "-B", "verify_wave3_gaps_pure_exact_q.py"]]
+tickets = ["fs-7pa9", "fs-l7rs", "fs-b8d6", "fs-g2w7", "fs-rmfk", "fs-d1e7", "fs-8au6", "fs-ea3o", "fs-fz57", "fs-e0dm"]
+summary = "Pure-Init discrete algebraic barriers across 11 groups (32 thms): Bit-Weaving b_hi*/Gray/AM-GM, M-RoPE/VarB1/Nyquist, Top-K trie/Dinkelbach, log2_g bypass/reset flush, Kleinrock hypot identifiability, E8 coset parity & H4 600-cell, GDN fovea/crossover, minWindowMargin, PoTAS equivariance, hyperbolic BoPF/hetero makespan, int8_ef4 moments, llguidance sticky-error monad, and 2-way Block-LDLQ."
+note = "Pure Init.Data.Rat / Z[phi] algebraic formalization (zero Mathlib) with non-vacuity instantiation witnesses across all 11 groups and zero-float exact-Q negative controls in verify_wave3_gaps_pure_exact_q.py; transcendental/empirical bridges remain outside Lean (see SCOPE.md)."
+
+[[suite]]
 id = "serving_control"
 path = "research/lean4-companions/lean4_serving_control"
 kind = "companion"
@@ -305,6 +345,30 @@ audits = [
 ]
 tickets = ["fs-qj6e"]
 summary = "Discrete Ville e-values, Pareto-LTT-FST FWER & split crossover, Dinkelbach stopping, two-cap UMA safety, Zipfian MoE fan-out/Kleinrock bifurcation, cyclic sub-kL LRU 0% hit rate."
+
+[[suite]]
+id = "conformal_subspace"
+path = "research/lean4-companions/lean4_conformal_subspace"
+kind = "companion"
+group = "Serving & Statistics"
+tier = "standard"
+audits = [{ proof = "ConformalSubspaceProofs.lean", spec = "ConformalSubspaceSpec.lean" }]
+verifiers = [["python3", "-S", "-B", "verify_conformal_subspace_exact_q.py"]]
+tickets = ["fs-zoyx", "fs-6d0m", "fs-c3tf", "fs-vpsl", "fs-3lq8"]
+summary = "Online & B>8 batched Conformal PID/DtACI telescoping, Hunter-Lange MM & BatchGCP/BatchMVP descent/KKT coverage, P_perp subspace escape & L-layer RMS-clamp envelope, canonical thin-QR Q_512 & MRL non-commutativity + modality-split Defl240 iff, and rank-deficient N<K Hessian nullspace optimism (18 thms)."
+note = "Exact R and finite-dimensional linear algebra formalization; floating-point rounding, stochastic exchangeability/regret, and live croq.py/subspace_adapter.py clipping/continuation heuristics are documented as explicit boundaries in SCOPE.md."
+
+[[suite]]
+id = "wave3_gaps_analytic"
+path = "research/lean4-companions/lean4_wave3_gaps_analytic"
+kind = "companion"
+group = "Serving & Statistics"
+tier = "standard"
+audits = [{ proof = "Wave3AnalyticProofs.lean", spec = "Wave3AnalyticSpec.lean" }]
+verifiers = [["python3", "-S", "-B", "verify_wave3_analytic_exact_q.py"]]
+tickets = ["fs-f0eq", "fs-cizv", "fs-z8il", "fs-rahx", "fs-rmfk", "fs-g2w7"]
+summary = "Analytic real/Mathlib theorems across 5 groups (21 thms): Weyl-Golden bf16_weyl_dwa Parseval/Fejer/Hurwitz/Ostrowski AR(1) separation, minimax 4-dir Cauchy-Crofton c_P*/c_delta* & speckle limits, 3-action H-Treeverse DP & 2D-MCKP Karp hardness, DeltaNet Widrow self-dither Gamma_c/scale-feedback/KKT b_h*, and grammar-masked sparse-escape (HPYP/KT/PPM-C) regret."
+note = "Closed-form stationary AR(1) spectral series, continuum straight-segment minimax CC4 constants (not multigrid-convergent), PARTITION->2D-MCKP Karp reduction, and Poisson-summation Widrow series; time-domain Wiener-Khinchin, discrete integer-tier rounding, and live GPU measurements sit outside Lean (see SCOPE.md)."
 
 [[suite]]
 id = "hetero_compiler"

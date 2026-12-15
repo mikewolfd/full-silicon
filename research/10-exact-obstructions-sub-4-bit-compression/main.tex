@@ -1,0 +1,556 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage[colorlinks=true,linkcolor=fsBlue,citecolor=fsBlue,urlcolor=fsBlue]{hyperref}
+
+% --- Okabe-Ito Palette & Semantic Macros (matching fs_macros.tex) -----------
+\definecolor{fsBlue}{HTML}{0072B2}
+\definecolor{fsVermillion}{HTML}{D55E00}
+\definecolor{fsGreen}{HTML}{009E73}
+\definecolor{fsAmber}{HTML}{E69F00}
+\definecolor{fsPurple}{HTML}{CC79A7}
+\definecolor{fsGray}{HTML}{6E6E6E}
+
+\newcommand{\textgray}[1]{\textcolor{fsGray}{#1}}
+\newcommand{\ours}[1]{\textcolor{fsBlue}{{\bfseries\mathversion{bold}#1}}}
+\newcommand{\best}[1]{{\bfseries\mathversion{bold}#1}}
+\newcommand{\second}[1]{\underline{#1}}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\calV}{\mathcal{V}}
+\newcommand{\calC}{\mathcal{C}}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\DKL}{D_{\mathrm{KL}}}
+\DeclareMathOperator{\DKLtwo}{D_{\mathrm{KL},2}}
+\DeclareMathOperator{\TV}{d_{\mathrm{TV}}}
+\DeclareMathOperator{\EAR}{EAR}
+\DeclareMathOperator{\softmax}{softmax}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-3.2ex \@plus -1ex \@minus -.2ex}{1.8ex \@plus .2ex}{\normalfont\Large\bfseries\raggedright}}
+\makeatother
+\widowpenalty=10000
+\clubpenalty=10000
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{proposition}[lemma]{Proposition}
+\newtheorem{corollary}[lemma]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[lemma]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[lemma]{Remark}
+
+\title{\large\bfseries Exact Obstructions in Sub-4-Bit Neural Compression:\\Lattices, Trellises, Entropy, and Memory}
+
+\author{
+  Michael Deeb\thanks{\raggedright TealWolf Consulting LLC, Washington, DC. Email: \texttt{Michael.deeb@tealwolf.consulting} \,$\cdot$\, GitHub: \href{https://github.com/mikewolfd}{\texttt{github.com/mikewolfd}} \,$\cdot$\, LinkedIn: \href{https://www.linkedin.com/in/michael-deeb}{\texttt{linkedin.com/in/michael-deeb}}. Code, exact-$\Q$ replay checkers, and seven companion Lean~4.36 suites: \texttt{research/10-exact-obstructions-sub-4-bit-compression} and \texttt{research/lean4-companions/}. Research conducted with AI assistance; see Acknowledgments and AI-Assistance Disclosure.}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}\normalsize
+Compressing neural language models, key--value (KV) caches, and batched inference below $4$ bits per parameter has inspired nested lattices, entropy-coded weight streams, permutation trellises, sub-bit KV memories, and activation-sparse kernels.
+Yet many appealing mechanisms collide with exact geometric, combinatorial, information-theoretic, or microarchitectural walls hidden by asymptotic laws.
+We establish a unified \emph{obstruction calculus} across five sub-4-bit subsystems, pairing each provable barrier with its sharp constructive escape.
+First, $D_4$ and $E_8$ admit no Voronoi rep-tile under any rational $\sqrt{2}$-similarity or rational dilation $\alpha > 1$ ($+1.35$/$+1.37\,\mathrm{dB}$ granular excess), yet standalone non-nested $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$ with single-flip decoding cuts 32-layer \texttt{Qwen3.5-4B} KL by $17.4\%$ vs.\ $E_8$-BISE10 and closes $65.5\%$ of the $3\text{b}\to 4\text{b}$ gap.
+Second, finite-sample plug-in collision ceilings, cubic $E_8$ shell growth, and full-alphabet \texttt{Pair-tANS} floor waste ($>0.13\text{ bpw}$) collapse sub-$2.70\text{-bpw}$ coding, while rate-$1/1$ trellis bijectivity ($8{\times}$ state waste) and an Apple Silicon $4.86\text{ lc/w}$ roofline separate \texttt{XOR-Trellis} from multiply-based trellises.
+Third, we prove half-bit KV distractor impossibility, sharp $\sinh^2(\eta_0)$ softmax $\chi^2$ duality, causal-Fano memory converses, $B>8$ sparsity collapse, and Pinsker anti-lobotomy bounds.
+All $70$ directly backing headline theorems ($58$ frozen specs plus $12$ headline \texttt{NestedLatticeProofs} theorems, within $187$ cataloged declarations across seven Lean~4.36 suites) are formally verified alongside Tier-2 exact-$\Q$ and numerical checkers.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction and Main Results}
+\label{sec:intro}
+% ============================================================================
+
+Pushing large language model (LLM) inference below $4$ bits per parameter forces compression designers across five coupled subsystems: multi-resolution weight lattices~\cite{savkin2025nestquant,ordentlich2024matmul,kaplan2025nested}, variable-length entropy coding~\cite{duda2013ans,sanyal2025entrollm,zhang2026entropack,schatzle2026mine}, trellis-coded weight quantizers~\cite{tseng2024qtip,que2026xortrellis,balin2026cptc}, sub-bit KV-cache compression~\cite{hooper2024kvquant,liu2024kivi,haverbeck2026riskkv,zhang2026rdkv}, and batched sparsity or heterogeneous compilation~\cite{sieberling2024evopress,helcig2026slq,zhao2026drq,choi2026rtaq}.
+While classical high-rate asymptotics~\cite{zador1982asymptotic,conway1982voronoi,zamir1996lattice,equitz1991successive} predict smooth, universal gains from higher lattice dimensions, entropy coding, and adaptive sparsity, real sub-4-bit deployments repeatedly encounter abrupt walls: progressive lattice bit-truncation degrades by $> 1.3\,\mathrm{dB}$, entropy-coded $8\mathrm{D}$ lattice streams fail to beat fixed $3.00\text{-bpw}$ framing, multiply-based trellises stall on unified-memory GPUs, mixed-precision KV caches lose needle recall, and dense activation sparsity evaporates at batch size $B > 8$.
+
+This paper shows that these failures are not tuning artifacts; they are governed by \emph{exact algebraic, combinatorial, and information-theoretic obstructions}.
+Better yet, making each obstruction sharp immediately identifies the narrow constructive escape where compression succeeds (Figure~\ref{fig:obstruction-map}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_obstruction_map.pdf}
+  \caption{\textbf{Five machine-checked obstructions partition sub-4-bit neural compression into provable dead ends and sharp constructive escapes.}
+  Each row pairs an exact obstruction formally proved across our seven Lean~4.36 companion suites ($70$ directly backing headline theorems plus $63$ supporting \texttt{NestedLatticeProofs} lemmas within $187$ cataloged declarations; Appendix~\ref{app:lean-ledger}) with the unique operating boundary that bypasses it.}
+  \label{fig:obstruction-map}
+\end{figure}
+
+\subsection{Main Results}
+\label{sec:main-results}
+
+We state our eight core theorems in timeless mathematical form; all Lean~4.36 verification receipts, Tier-2 exact-$\Q$ / numerical checkers, and LLM empirical receipts are isolated in Section~\ref{sec:verification} and Appendix~\ref{app:lean-ledger}.
+
+\begin{theorem}[Universal Voronoi Non-Rep-Tile Obstruction and Sharp Variance Floors]
+  \label{thm:reptile}
+  For every integer dimension $d \ge 1$, the dyadic integer pair $2\Z^d \subset \Z^d$ forms an exact shifted Voronoi rep-tile on $\Q^d$.
+  By contrast, neither $D_4$ nor $E_8$ admits a shifted Voronoi rep-tile on $\Q^d$ under any invertible rational $\sqrt{2}$-similarity $T$ preserving the lattice (with arbitrary finite tile set $C$ and shift $s \in \Q^d$), nor under any rational dilation $\alpha > 1$ with lattice-aligned $C$.
+  Moreover, every $4$-point set in $D_4$ satisfies $\Var(C) \ge \tfrac{3}{4}$ and every $16$-point set in $E_8$ satisfies $\Var(C) \ge 1$ (both sharp), implying granular Fine-First excess ratios at least $\tfrac{71}{52}$ ($+1.353\,\mathrm{dB}$) for $\phi_4 D_4$ and $\tfrac{2549}{1858}$ ($+1.373\,\mathrm{dB}$) for $\phi_8 E_8$.
+\end{theorem}
+
+\begin{theorem}[Finite-Box Collapse vs.\ Standalone $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$ Escape]
+  \label{thm:l5-escape}
+  The finite $BW_{16}$ box $[0,7]^{16} \cap BW_{16}$ admits an exact affine symmetry group of order $10{,}321{,}920$, yet $1$-bit right-shift truncation from $4\mathrm{b}$ to $3\mathrm{b}$ preserves membership with exact probability $2^{-11}$.
+  Conversely, the $32\mathrm{D}$ lattice $L_5$ satisfies $[L_5 : 16\phi_{32}(D_8^4)] = 2^{105}$, decomposes cleanly into an exact $5$-bit $\Z^8 / \phi_8(D_8)$ coset bijection per $8\mathrm{D}$ block, and admits a pair-centered initialization pinning every rotated coordinate to $[-16, 15]$ so exact nearest-coset recovery requires at most a single coordinate flip.
+  Under equalized bit allocation, a uniform fractional rate $R_0 + \theta$ (specializing to a half-bit rate at $\theta = \tfrac{1}{2}$) strictly beats a $2$-tier $(k/M)$-fraction allocation iff the top-$k$ sensitivity share satisfies $f_\theta < (4 - 4^{1-\theta})/3$ ($f_{1/2} < \tfrac{2}{3}$).
+\end{theorem}
+
+\begin{theorem}[Entropy-Coded Weight Obstructions and Two-Level Scale Salvage]
+  \label{thm:entropy}
+  Let $c : \{1,\dots,K\} \to \N$ be a count vector of $M = \sum_i c_i > 0$ samples.
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item \textbf{Plug-in collision ceiling:} $2^{M H_{\mathrm{plug}}(c)} \le K_{\mathrm{active}}^M \le M^M$, with strict composite bound $2^{M H_{\mathrm{plug}}(c)} < M^M$ on any collision ($c_i \ge 2$); at $M = 327{,}680$, $\log_2(M)/8 < \tfrac{55}{24} < 2.53 < R_{\mathcal{N}}(15.24\,\mathrm{dB})$.
+    \item \textbf{Cubic $E_8$ shells:} $N_{E_8}(2k) = 240\sigma_3(k) \ge 240k^3$ ($k \ge 1$); any raw rate $\ge 2.69\text{ bpw}$ plus $g{=}128$ FP16 scales and $\ge \tfrac{1}{32}\text{ bpw}$ headers exceeds $2.70\text{ bpw}$.
+    \item \textbf{Pair-tANS floor waste \& optimal-escape ceiling:} In an $L$-state ANS table ($\sum_i F_i = L$) with $0 < K_{\mathrm{rare}} < L$ rare symbols ($I_{\mathrm{rare}}$) and useful mass $P_u := \sum_{i \in I_u} c_i / M \ge 1 - K_{\mathrm{rare}}/L$, forcing $F_i \ge 1$ on $I_{\mathrm{rare}}$ ($c_i > 0 \Rightarrow F_i > 0$) adds $\ge \DKLtwo(\mathrm{Bern}(P_u) \,\|\, \allowbreak \mathrm{Bern}(1 - K_{\mathrm{rare}}/L))$ bits/pair ($> 0.13\text{ bpw}$ at $L{=}512, K_{\mathrm{rare}}{=}130, P_u \ge \tfrac{29}{30}$). Even an optimal-escape table with raw entropy $\ge 2.807\text{ bpw}$, $g{=}128$ FP16 scales ($\tfrac{1}{8}\text{ bpw}$), and header $\ge 0$ exceeds $2.70\text{ bpw}$ ($< 0.30\text{ bpw}$ saved vs.\ $3.00\text{-bpw}$ \textnormal{\texttt{L5-D8}}).
+    \item \textbf{Scale salvage:} Two-level FP16 + \textnormal{\texttt{UFP8\_E4M4}} scales save $\tfrac{8}{g} - \tfrac{16}{K}\text{ bpw}$ ($>0 \iff K > 2g$) with $[1,2]$-binade relative error $\le \tfrac{1}{32}$ vs.\ $\tfrac{1}{3}$ for \textnormal{\texttt{E8M0}}.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Rate-$1/1$ Trellis Bijectivity and SKU-Invariant $M{=}1$ Roofline]
+  \label{thm:trellis}
+  \leavevmode
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item Every causal linear rate-$1/1$ convolutional filter over $\F_2^N$ with unit leading tap ($h_0 = 1$) is a bijection on $\F_2^N$; applying it to an uncoded MSB plane preserves the exact minimum-distortion set (zero coding gain) while multiplying $2^{s}$ by $8$ when $3$ MSB state bits are folded into a joint budget. Dropping $h_0 = 1$ breaks injectivity.
+    \item Every even-weight cyclic filter maps $1^N \mapsto 0^N$, whereas cyclic $1+X+X^2$ is bijective with zero gain on every $N = 3q+2$ (including $N=128$) and non-injective whenever $3 \mid N$.
+    \item A decoder costing $\ell$ lane-cycles/weight saturates DRAM iff $\ell \le \ell_{\max} := \tfrac{\text{lanes}\cdot f \cdot b}{8 B_{\mathrm{dram}}}$, invariant under proportional $(\text{lanes}, B_{\mathrm{dram}}) \mapsto (k\,\text{lanes}, k B_{\mathrm{dram}})$ scaling (evaluating to $\ell_{\max} = \tfrac{243}{50} = 4.86\text{ lc/w}$ on Apple Silicon versus $\tfrac{128}{9} > 14$ on high-compute GPUs at $b=\tfrac{9}{4}$).
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Sub-Bit KV-Cache Impossibility, Softmax $\chi^2$ Duality, and Causal-Fano Converse]
+  \label{thm:kv}
+  \leavevmode
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item \textbf{Half-bit distractor floor:} For any two-tier rate allocation $\bar{b} = \rho b_{\mathrm{hi}} + (1{-}\rho)b_{\mathrm{lo}}$ with $\rho \in (0,1)$, $b_{\mathrm{lo}} < b_{\mathrm{hi}}$, and $\sigma(b) = \sigma_0 2^{-b}$ ($\sigma_0 > 0$), whenever $\bar{b} - b_{\mathrm{lo}} \ge \tfrac{1}{2}$ the paired needle--distractor noise strictly exceeds uniform allocation: $\sigma_{\mathrm{hi}}^2 + \sigma_{\mathrm{lo}}^2 > 2\sigma(\bar{b})^2$. Escape requires either $\bar{b} - b_{\mathrm{lo}} < \tfrac{1}{2}$ or a salience mass $r$ exceeding the exact linear-KL and MGF thresholds.
+    \item \textbf{Softmax $\chi^2$ box duality:} Let $\hat{a} := \softmax(\hat{z})$. Under bounded logit perturbations $|\delta_i| \le \eta_0$, the tilted attention distribution $a = \softmax(\hat{z}+\delta)$ satisfies the exact all-orders identity and sharp Kantorovich ceiling $\chi^2(a \,\|\, \hat{a}) \le \sinh^2(\eta_0)$, attained identically by a two-point distribution.
+    \item \textbf{Causal hybrid-memory converse:} Any randomized pre-query encoder mapping $m$ uniform $b$-bit items into $B_{\mathrm{kv}} + B_{\mathrm{rec}}$ total bits with average query error $P_e$ obeys $m\bigl(b(1 - P_e) - H_2(P_e)\bigr) \le B_{\mathrm{kv}} + B_{\mathrm{rec}}$, whereas revealing the query first achieves $P_e = 0$ in $B_{\mathrm{kv}}=0, B_{\mathrm{rec}}=b$ bits for all $m \ge 1$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Universal $B > 8$ Dense Sparsity Collapse]
+  \label{thm:sparsity}
+  For batch size $B \ge 1$, intermediate width $I \ge 1$, and any partition of batch requests into $G$ clusters with hot cache $S_{\mathrm{hot}}$, active DRAM traffic is lower-bounded by the union fraction $|\bigcup_b M_b|/I$.
+  For independent token activity $f \in [0,1]$, the expected batch union $f_{\mathrm{union}}(f,B) = 1 - (1-f)^B$ is concave in $f$, satisfies $f_{\mathrm{union}}(f,B) \ge 1 - e^{-Bf}$, and exceeds $99.998\%$ at $B=16, f \ge \tfrac{1}{2}$ ($>98.99\%$ at $f \ge \tfrac{1}{4}$).
+  Under Amdahl's law with dense-MLP share $f_{\mathrm{down}} = 0.269$ and ridge $M_{\mathrm{ridge}} = 66$, no dense sparsity scheme attains a $1.15{\times}$ end-to-end speedup for $B \le 128$ once the batch union saturates ($U = 1$).
+\end{theorem}
+
+\begin{theorem}[Cascaded Repacking Cliff and MoE SLC Crossover]
+  \label{thm:hetero}
+  \leavevmode
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item \textbf{Cascaded repack cliff:} For symmetric PSD Hessian $H$, $\rho \ge 0$, and stage errors $(d_4, d_2)$ with $\|d_4\|_H^2 \le \rho^2 \|d_2\|_H^2$, $\|d_4+d_2\|_H^2 \le (1+\rho)^2\|d_2\|_H^2$, tightening to $(1+\rho^2)\|d_2\|_H^2$ under $H$-orthogonality. At $\|d_4\|_H^2/\|d_2\|_H^2 = \tfrac{1}{256}$, orthogonal \textnormal{\texttt{Q4}}\,$\to$\,\textnormal{\texttt{xort2}} repacking adds $< 0.5\%$ excess MSE, whereas collinear rounding inflates excess to $\tfrac{33}{256} \approx 12.89\%$.
+    \item \textbf{MoE Rushton \& SLC crossover:} On dense models ($p_i \equiv 1$), storage-active decode latency is locked at $M_{\mathrm{cap}}/B_{\mathrm{dram}}$ ($1.000{\times}$ ceiling), whereas on MoE models ($\bar{p} < 1$), transferring $\Delta b$ bytes from dense trunk to sparse experts preserves UMA while cutting active traffic by $\Delta b(1-\bar{p})$. For $w_E > 0$ and routing with $\exists e,\, 0 < \pi_e < 1$, single-layer working set $W(B)$ increases strictly with $B$; whenever $W(1) \le C_{\mathrm{SLC}} < \lim_{B\to\infty} W(B)$, it crosses $C_{\mathrm{SLC}}$ at a unique integer $B^\star$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Anti-Lobotomy Anchor Law and Domain-Divergence Phase Boundary]
+  \label{thm:safety}
+  \leavevmode
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item \textbf{Anti-lobotomy anchor law:} Let $P \ll Q$ on finite vocabulary $V$, $\alpha \in (0, 1]$, $E_{\mathrm{dom}}, E_{\mathrm{gen}}, E_{\mathrm{ood}} \ge 0$, and $c_H, \kappa_{\mathrm{shift}}, \varepsilon_{\mathrm{OOD}} > 0$. Setting $E_{\mathrm{cal}} = (1{-}\alpha)E_{\mathrm{dom}} + \alpha E_{\mathrm{gen}}$ with $E_{\mathrm{ood}} \le \kappa_{\mathrm{shift}} E_{\mathrm{gen}}$ and $\DKL(P\|Q) \le c_H E_{\mathrm{ood}}$ (nats) certifies $\EAR \ge 1 - \varepsilon_{\mathrm{OOD}}$ and $Q(T) \ge P(T) - \varepsilon_{\mathrm{OOD}}$ for any subset $T \subseteq V$ whenever $\alpha \ge \alpha^\star := \tfrac{c_H \kappa_{\mathrm{shift}} E_{\mathrm{cal}}}{2\varepsilon_{\mathrm{OOD}}^2}$ ($\alpha^\star = \tfrac{1}{5}$ at $c_H{=}1,\kappa{=}2,E_{\mathrm{cal}}{=}\tfrac{1}{2000},\varepsilon{=}\tfrac{1}{20}$), whereas $\alpha = 0$ permits unbounded OOD loss.
+    \item \textbf{Domain-divergence wall:} Universal KKT waterfilling on $M$-domain average sensitivity never beats average specialized waterfilling (equality iff domains are proportional). Under symmetric $2{\times}2$ divergence $\eta \in [0,1)$ and any $\delta > 0$, specialization gains factor $> 1 + \delta$ iff $\eta^2 > 1 - (1+\delta)^{-2}$ ($\eta > \sqrt{41}/21 \approx 30.49\%$ at $\delta = 5\%$).
+  \end{enumerate}
+\end{theorem}
+
+\subsection{Organization of the Paper}
+
+Section~\ref{sec:prelim} establishes formal definitions and standing notation (Table~\ref{tab:notation}).
+Sections~\ref{sec:lattice} through~\ref{sec:hetero} prove Theorems~\ref{thm:reptile}--\ref{thm:safety} across our five subsystems, pairing each obstruction with its sharp negative controls and empirical validation on production LLMs.
+Section~\ref{sec:verification} presents the 3-tier verification hierarchy linking our $70$ directly backing headline theorems (plus $63$ supporting \texttt{NestedLatticeProofs} lemmas, within $187$ cataloged declarations across seven Lean~4.36 companion suites), with the exhaustive 1-to-1 Lean identifier ledger in Appendix~\ref{app:lean-ledger}.
+Section~\ref{sec:conclusion} positions our results against prior work, summarizes honest negative boundaries, and lists open problems.
+
+% ============================================================================
+\section{Preliminaries and Notation}
+\label{sec:prelim}
+% ============================================================================
+
+Table~\ref{tab:notation} collects our standing mathematical symbols across all five compression subsystems.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Standing notation across all five compression subsystems.}}
+  \label{tab:notation}
+  \footnotesize
+  \begin{tabular}{@{}lp{0.73\linewidth}@{}}
+    \toprule
+    \textbf{Symbol} & \textbf{Definition} \\
+    \midrule
+    $\Lambda \subset \Q^d,\; \calV(\Lambda)$ & Lattice ($D_4, E_8, BW_{16}, L_5, \Z^d$) and its closed fundamental Voronoi cell around $0$. \\
+    $\phi_d$ & Rational $\sqrt{2}$-similarity preserving $D_4$ ($d{=}4$), $E_8$ ($d{=}8$), or $L_5$ ($d{=}32$). \\
+    $\Var(C)$ & Finite point-set variance $\frac{1}{|C|}\sum_{c \in C} \|c - \bar{c}\|_2^2$ with centroid $\bar{c}$. \\
+    $H_{\mathrm{plug}}(c),\; N_{E_8}(2k)$ & Empirical plug-in entropy (bits) of count vector $c$ and $E_8$ norm-$2k$ shell cardinality $240\sigma_3(k)$. \\
+    $\DKLtwo,\; \DKL,\; I_{\mathrm{corr}}$ & Kullback--Leibler divergence in bits ($\log_2$, Sec.~\ref{sec:entropy}) vs.\ nats ($\ln$, Sec.~\ref{sec:hetero}), and intra-block multi-information (bpw). \\
+    $\ell,\; \ell_{\max}$ & Decoder compute cost and DRAM-hidden ceiling $\frac{\text{lanes}\cdot f \cdot b}{8 B_{\mathrm{dram}}}$ in lane-cycles/weight. \\
+    $\chi^2(a \| \hat{a}),\; H_2(p)$ & Chi-squared divergence $\sum_i (a_i - \hat{a}_i)^2/\hat{a}_i$ and binary entropy in bits. \\
+    $f_{\mathrm{union}}(f,B),\; \bar{\rho}_{\mathrm{act}},\; W(B)$ & Expected batch-union fraction $1-(1-f)^B$, dense mean active neuron density $\frac{1}{BI}\sum_b|M_b|$, and MoE working set. \\
+    $\EAR(P,Q),\; \TV(P,Q)$ & Expected acceptance rate $\sum_v \min(P_v, Q_v) = 1 - \TV(P,Q)$ under optimal coupling. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{definition}[Shifted Voronoi Rep-Tile]
+  \label{def:reptile}
+  A coarse sublattice $\Lambda_c \subset \Lambda_f \subset \Q^d$ forms a \emph{shifted Voronoi rep-tile} with finite tile set $C \subset \Q^d$ and shift $s \in \Q^d$ if $\calV(\Lambda_c) + s = \bigcup_{c \in C} (\calV(\Lambda_f) + c)$ with pairwise disjoint interiors.
+  We call $C$ \emph{lattice-aligned} if $c_1 - c_2 \in \Lambda_f$ for all $c_1, c_2 \in C$.
+\end{definition}
+
+\begin{definition}[DRAM-Hidden Compute Ceiling]
+  \label{def:roofline}
+  On an accelerator with $\text{lanes}$ scalar ALU lanes clocked at $f\,\mathrm{GHz}$ and DRAM bandwidth $B_{\mathrm{dram}}\,\mathrm{GB/s}$ reading $b\text{-bpw}$ weights, the DRAM-required weight rate is $8 B_{\mathrm{dram}} / b$ and the ALU weight rate is $(\text{lanes}\cdot f)/\ell$, giving effective bandwidth $B_{\mathrm{eff}}(\ell) = \min(B_{\mathrm{dram}}, B_{\mathrm{dram}} \ell_{\max}/\ell)$.
+\end{definition}
+
+% ============================================================================
+\section{Lattice Nesting, Finite-Box Collapse, and the \texorpdfstring{$3.500\text{-bpw}$}{3.500-bpw} Escape}
+\label{sec:lattice}
+% ============================================================================
+
+Single-rate nested lattice quantizers $\Lambda_f / q\Lambda_f$ achieve optimal high-rate shaping gain for matrix products~\cite{ordentlich2024matmul,savkin2025nestquant}.
+A natural hope is to build \emph{progressive multi-resolution} lattice weight formats where a single fine lattice codeword truncates cleanly to a coarse lattice codeword without re-quantizing.
+Theorem~\ref{thm:reptile} proves that this fails universally for $D_4$ and $E_8$, whereas dyadic integer lattices $2\Z^d \subset \Z^d$ succeed identically.
+
+\begin{proof}[Proof of Theorem~\ref{thm:reptile}]
+  For $2\Z^d \subset \Z^d$, taking $s = \tfrac{1}{2}\mathbf{1}$ and $C = \{0,1\}^d$ partitions $[-\tfrac{1}{2},\tfrac{3}{2}]^d = \bigcup_{c \in \{0,1\}^d} (c + [-\tfrac{1}{2},\tfrac{1}{2}]^d)$ with disjoint interiors on $\Q^d$.
+  For $D_4$ and $E_8$, the non-rep-tile obstruction rests on a sharp mismatch between the covering radius squared $R_{\mathrm{cov}}^2$ and the minimum nonzero norm squared $\lambda_1^2$: in standard scaling both $D_4$ and $E_8$ satisfy $\lambda_1^2 = 2$ and $R_{\mathrm{cov}}^2 = 1$, whereas $\phi_4 D_4$ and $\phi_8 E_8$ have coarse covering radius squared $2$.
+  Suppose $\calV(T\Lambda) + s = \bigcup_{c \in C}(\calV(\Lambda) + c)$ for a $\sqrt{2}$-similarity $T$ preserving $\Lambda \in \{D_4, E_8\}$.
+  Because $T\Lambda$ contains a deep hole at distance $\sqrt{2}$ from $0$, any Voronoi tile $\calV(\Lambda)+c$ covering a boundary neighborhood of $\calV(T\Lambda)+s$ must protrude outside $\calV(T\Lambda)+s$ unless its facets align with the coarse bisectors; an explicit rational witness $x^\star = \tfrac{1}{16}(-3,-14,-7,7,-5,-5,5,5) \in \mathrm{int}(\calV(\phi_8 E_8))$ has unique $E_8$ nearest neighbor $q_f^\star = (-\tfrac{1}{2},-\tfrac{3}{2},-\tfrac{1}{2},\tfrac{1}{2},-\tfrac{1}{2},-\tfrac{1}{2},\tfrac{1}{2},\tfrac{1}{2})$ strictly closer to $(0,-2,0^6) \in \phi_8 E_8$ than to $0$, and a general distance-gap argument extends this contradiction to every rational $\sqrt{2}$-similarity $T$, arbitrary $s \in \Q^d$, and every rational dilation $\alpha > 1$ with lattice-aligned $C$.
+  For the discrete variance lower bounds, rewriting $2|C|^2 \Var(C) = \sum_{x,y \in C}\|x - y\|_2^2$ gives immediately $\Var(C) \ge \tfrac{|C|-1}{2|C|}\lambda_1^2$; for $D_4$ ($|C|=4, \lambda_1^2=2$) this gives $\Var(C) \ge \tfrac{3}{4}$ directly (attained by $\phi_4 D_4$ cosets).
+  For $E_8$ ($|C|=16, \lambda_1^2=2$), the pairwise bound gives $\tfrac{15}{16}$, which we sharpen to $\Var(C) \ge 1$ via a heavy-edge dichotomy in $\Q^8$: assuming $\Var(C) < 1$ forces the heavy-edge graph $G_{\ge 4} := \{\{x,y\} \subset C : \|x - y\|_2^2 \ge 4\}$ to have at most $7$ edges (since every pair has squared distance $\ge 2$ and even integer norm squared).
+  Any $16$-vertex graph with $\le 7$ edges that is either non-matching or has $\le 6$ edges contains a $10$-vertex independent set---yielding a $10$-point equilateral simplex of squared edge length $2$ in $\Q^8$, which is impossible---whereas the unique extremal matching $7K_2 + 2K_1$ (seven disjoint norm-$4$ pairs $\{a_r, b_r\}$ plus two isolated vertices $w_0, w_1$, with $w_0$ translated to $0$) produces $9$ pairwise orthogonal nonzero vectors in $\Q^8$ ($a_r - b_r$ for $r=0,\dots,6$, $w_1$, and $a_0 + b_0 - w_1$), contradicting $\dim \Q^8 = 8$.
+  Combining $\Var(C) \ge \tfrac{3}{4}, 1$ with the classical Conway--Sloane Voronoi second moments $\sigma_{\mathrm{vor}}^2(D_4) = \tfrac{13}{30}$ and $\sigma_{\mathrm{vor}}^2(E_8) = \tfrac{929}{1620}$~\cite{conway1982voronoi} under the parallel-axis identity yields exact Fine-First excess ratios $\ge \tfrac{71}{52}$ ($+1.353\,\mathrm{dB}$) and $\ge \tfrac{2549}{1858}$ ($+1.373\,\mathrm{dB}$).
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:l5-escape}]
+  For $BW_{16} = \mathrm{RM}(1,4) + 2D_{16}$ restricted to $[0,7]^{16}$, the group $\mathrm{AGL}(4,2)$ ($|\mathrm{GL}(4,2)| = 20{,}160$, $|\mathrm{AGL}(4,2)| = 322{,}560$) acts faithfully by coordinate permutations preserving both $\mathrm{RM}(1,4)$ and $D_{16}$, while the $32$ codewords $c \in \mathrm{RM}(1,4)$ act by coordinatewise box reflections $x_i \mapsto 7 - x_i$ on $\{i : c_i = 1\}$ (fixing coordinates with $c_i = 0$), generating $322{,}560 \times 32 = 10{,}321{,}920$ distinct affine box symmetries.
+  Under $4\mathrm{b} \to 3\mathrm{b}$ right-shift $x \mapsto \lfloor x/2\rfloor$, a codeword $c_0 + 2b_1 + 4b_2 + 8b_3$ remains in $BW_{16}$ iff $b_1 \in \mathrm{RM}(1,4)$ (probability $2^5/2^{15}$) and $b_2 \in D_{16}$ (probability $2^{15}/2^{16}$), giving exact survival probability $2^{-11}$.
+
+  For $L_5 \subset \Z^{32}$ built via Construction~B$^+$ over $\mathrm{eBCH}[32,21,6]$, the MacWilliams identity on the $2^{11}$-element dual code fixes exact weight counts $A_0=1, A_2=A_4=0, A_6=992, A_8=10{,}540$, yielding exact shell cardinalities $N_{L_5}(24) = 31{,}744$ and $N_{L_5}(32) = 2{,}432{,}448$, with three-stage index $[\Z^{32} : L_5]$ factorization $2^{31}\cdot 2^{11}\cdot 2^1 = 2^{43}$ and quotient $[L_5 : 16\phi_{32}(D_8^4)] = 2^{148}/2^{43} = 2^{105}$.
+  Packing four $32\mathrm{D}$ blocks ($4{\times}105 = 420$ lattice coset bits) with $28$ bits of shared FP16 scale, mode-toggle, and subgain metadata fills $448\text{ bits} = 56\,\mathrm{B}$ per $128$ weights ($3.500\text{ bpw}$).
+  On each $8\mathrm{D}$ block, $\phi_8^\top \phi_8 = 2I_8$ yields a surjective $\F_2$-linear homomorphism $\Z^8 \to \F_2^4 \times \F_2$ whose kernel is $\phi_8(D_8)$, defining an exact $5$-bit coset bijection (4 pair-parities plus 1 global flip bit).
+  Initializing each pair $(b_0, b_1) \in \{0,\dots,15\}^2$ by pair-centered shifts pins every rotated coordinate $w_r = (\phi_8^\top v)_r \in [-16, 15]$; inside $[-16,15]^8$, since $2\|v - 16\phi_8 q\|_2^2 = \sum_r (w_r - 32 q_r)^2$, $q = 0$ minimizes $\|v - 16\phi_8 q\|_2^2$ over all $q \in \Z^8$, and when parity disagrees, flipping a single coordinate $r^\star \in \arg\max_r |w_r|$ attains the minimum over all odd-parity $q \notin D_8$ (with ties possible at the boundary $w_r = -16$ or equal $|w_r|$).
+  Finally, for sorted positive sensitivities $s_1 \ge \dots \ge s_M > 0$ with $k/M = \theta$, rearrangement minimizes $2$-tier distortion on the top-$k$ subset; comparing uniform rate $R_0 + \theta$ ($2^{-2(R_0+\theta)} = 4^{-\theta}2^{-2R_0}$) against $2$-tier $(R_0+1, R_0)$ yields $4^{-\theta} < \tfrac{1}{4}f_\theta + (1 - f_\theta) \iff f_\theta < (4 - 4^{1-\theta})/3$.
+\end{proof}
+
+\paragraph{Empirical Validation on Real LLM Weights.}
+Figure~\ref{fig:nested-l5} and Table~\ref{tab:qwen35-kl} verify Theorems~\ref{thm:reptile} and~\ref{thm:l5-escape} directly against our archived receipts on Gaussian sources and 32-layer \texttt{Qwen3.5-4B}.
+On granular and finite-rate progressive coding, every tested $d \ge 4$ non-cubic lattice in Figure~\ref{fig:nested-l5} pays $+0.81$ to $+1.76\,\mathrm{dB}$ granular Fine-First excess ($+0.55$ to $+1.77\,\mathrm{dB}$ across all non-cubic lattices including $A_2$ and $BW_{32}$; on real \texttt{Qwen3.5-4B} weights, $+1.13$ to $+1.51\,\mathrm{dB}$ Fine-First and $+0.93$ to $+1.45\,\mathrm{dB}$ Coarse-First, vs.\ $+0.008$ to $+0.083\,\mathrm{dB}$ for converged Nested NTQ).
+Yet harvesting the lone non-nested algebraic survivor---standalone $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$ ($56\,\mathrm{B}/128\mathrm{w}$, $0\,\mathrm{B}$ LUTs, $69.99\%$ zero-flip blocks across 10 canonical layers, $0.0000\%$ wrap rate)---under full-rank \texttt{Block-LDLQ(128)} cuts 32-layer \texttt{Qwen3.5-4B} \texttt{ALL32} KL by $17.44\%$ vs.\ \texttt{E8-BISE10} ($143.53$ vs.\ $173.85\text{ mnats}$) and $8.39\%$ vs.\ 2-tier $3\mathrm{b}/4\mathrm{b}$ ($156.68\text{ mnats}$), closing $65.48\%$ of the $3\mathrm{b} \to 4\mathrm{b}$ KL gap.
+(Under bare round-to-nearest without \texttt{Block-LDLQ(128)}, uncompensated \texttt{attn\_out} layers lag \texttt{attn\_in} by $5.22\,\mathrm{dB}$, so 2-tier/3-tier mixes still edge uniform RTN; pairing $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$ with \texttt{Block-LDLQ(128)} equalizes \texttt{attn\_out} by $+4.69\,\mathrm{dB}$ and cuts KL by $30.3\%$.)
+Consistent with the $f_{1/2} < \tfrac{2}{3}$ crossover in Theorem~\ref{thm:l5-escape}, uniform $3.500\text{-bpw}$ excels on equalized dense projections but does not displace $2$-tier allocation on strongly Zipfian MoE experts where $f_{1/2} > 0.76$ ($0/40$ real \texttt{Qwen4-35B-A3B} MoE layers fall below $\tfrac{2}{3}$, with minimum frequency share $0.7666$, verified in our archived receipts).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_nested_vs_l5_3p5b.pdf}
+  \caption{\textbf{Progressive $d \ge 4$ nested lattices fail universally by $+0.81$ to $+1.76\,\mathrm{dB}$, whereas standalone non-nested $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$ wins outright on 32-layer \texttt{Qwen3.5-4B}.}
+  \textbf{Left:} Granular Fine-First excess MSE across dyadic and $\sqrt{2}$-similar $d \ge 4$ nested lattices (zero excess exclusively for rep-tile $2\Z^8 \subset \Z^8$; halving step from $2\Lambda$ to $\phi\Lambda$ \emph{worsens} distortion on $D_4, E_8,$ and $L_5$).
+  \textbf{Right:} 32-layer \texttt{Qwen3.5-4B} \texttt{ALL32} KL (\texttt{cal\_score\_32x256}, \texttt{Block-LDLQ(128)}): uniform $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$ achieves $143.5\,\mathrm{mnats}$, beating \texttt{E8-BISE10} ($-17.4\%$) and 2-tier $3\mathrm{b}/4\mathrm{b}$ ($-8.4\%$).}
+  \label{fig:nested-l5}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{32-layer \texttt{Qwen3.5-4B} GPU \texttt{ALL32} KL shootout (\texttt{Block-LDLQ(128)}, $0.0000\%$ wrap rate) confirms standalone $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$ closes $65.48\%$ of the $3\mathrm{b}\to 4\mathrm{b}$ gap.}
+  Evaluated on disjoint \texttt{cal\_score\_32x256} ($8{,}192$ tokens; also used for \texttt{p95 KL} and \texttt{Top-1}) and \texttt{cal\_score\_8x256} ($2{,}048$ tokens) in FP64 KL (all KL columns in mnats); \ours{blue bold} marks best and \second{underline} marks second-best among $3.50\text{-bpw}$ codecs; \textgray{gray} marks $3.00\text{-bpw}$ and $4.00\text{-bpw}$ endpoints.}
+  \label{tab:qwen35-kl}
+  \footnotesize
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+    \textbf{Codec (32L \texttt{Qwen3.5-4B}, LDLQ-128)} & \textbf{bpw} & \textbf{32$\times$256 KL$\downarrow$} & \textbf{p95 KL$\downarrow$} & \textbf{Top-1$\uparrow$} & \textbf{8$\times$256 KL$\downarrow$} \\
+    \midrule
+    \textgray{\texttt{L5-D8} $3.0\mathrm{b}$ (Endpoint)} & \textgray{3.000} & \textgray{273.031} & \textgray{842.3} & \textgray{80.33\%} & \textgray{190.455} \\
+    \midrule
+    \texttt{E8-BISE10 40st} & 3.500 & 173.847 & 447.0 & \second{85.83\%} & 102.225 \\
+    \texttt{L5-D8} 2-Tier KKT ($3\mathrm{b}/4\mathrm{b}$) & 3.500 & 156.678 & 455.4 & 85.38\% & 113.923 \\
+    \texttt{L5-D8} 3-Tier KKT ($3/3.5/4\mathrm{b}$) & 3.499 & \second{144.574} & \second{413.3} & 85.73\% & \second{101.150} \\
+    \ours{$L_5/16\phi_{32}(D_8^4)$ Uniform (Ours)} & \ours{3.500} & \ours{143.526} & \ours{382.0} & \ours{86.88\%} & \ours{90.352} \\
+    \midrule
+    \textgray{\texttt{L5-D8} $4.0\mathrm{b}$ (Endpoint)} & \textgray{4.000} & \textgray{75.255} & \textgray{177.4} & \textgray{91.19\%} & \textgray{48.423} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Entropy-Coded Weight Obstructions and Two-Level Scale Salvage}
+\label{sec:entropy}
+% ============================================================================
+
+Entropy-coded weight formats~\cite{sanyal2025entrollm,zhang2026entropack,schatzle2026mine} promise fractional bitrates below $2.70\,\mathrm{bpw}$ by applying asymmetric numeral systems (tANS~\cite{duda2013ans}) to scalar or $E_8$ lattice indices.
+Theorem~\ref{thm:entropy} exposes three compounding obstructions that collapse sub-$2.70\text{-bpw}$ gains at iso-$15.24\,\mathrm{dB}$ SQNR---starting with a subtle finite-sample measurement trap.
+
+\begin{proof}[Proof of Theorem~\ref{thm:entropy}]
+  \textbf{(i) Plug-in collision ceiling.} By weighted AM--GM (equivalently Jensen's inequality on $\log$) over the $K_{\mathrm{active}}$ nonzero counts $c_i > 0$ summing to $M$,
+  \[
+    \prod_{c_i > 0} \left(\frac{M}{c_i}\right)^{c_i}
+    \le \left(\sum_{c_i > 0} \frac{c_i}{M} \cdot \frac{M}{c_i}\right)^M
+    = K_{\mathrm{active}}^M \le M^M,
+  \]
+  with strict composite inequality $2^{M H_{\mathrm{plug}}(c)} < M^M$ whenever some $c_i \ge 2$ (since $K_{\mathrm{active}} \le M - 1 < M$; uniform collisions attain $2^{M H_{\mathrm{plug}}(c)} = K_{\mathrm{active}}^M$).
+  At $M = 327{,}680$ ($1024 \times 2560 / 8$ $8\mathrm{D}$ vectors), exact integer arithmetic verifies $327{,}680^3 < 2^{55}$ and $2^{93} < 10^{28}$, giving $\log_2(M)/8 < \tfrac{55}{24} \approx 2.292 < 2.53 < \tfrac{381}{500}\cdot \tfrac{93}{28} < R_{\mathcal{N}}(15.24\,\mathrm{dB})$.
+  Thus empirical plug-in entropy on $8\mathrm{D}$ vectors severely underestimates true bitrate whenever $\DKLtwo(p_X \| \mathcal{N}) + I_{\mathrm{corr}} < \tfrac{143}{600} \approx 0.238\,\mathrm{bpw}$.
+
+  \textbf{(ii) Cubic $E_8$ shell barrier.} By Jacobi's theta-series identity $\Theta_{E_8}(q) = E_4(q)$, the norm-$2k$ shell has exact cardinality $N_{E_8}(2k) = 240\sigma_3(k) = 240\sum_{d\mid k} d^3 \ge 240 k^3$ (and $\ge 240(k^3+1)$ for $k \ge 2$).
+  Adding per-group FP16 scale overhead $16/g$ ($0.25\text{ bpw}$ at $g{=}64$, $0.125\text{ bpw}$ at $g{=}128$) plus row headers ($\ge \tfrac{1}{32}\text{ bpw}$) pushes every true shell+index rate $\ge 2.69\text{ bpw}$ strictly above $2.70\text{ bpw}$ (failing to save $0.30\text{ bpw}$ vs.\ fixed $3.00\text{-bpw}$ \texttt{L5-D8}).
+
+  \textbf{(iii) Full-alphabet Pair-tANS floor waste.} Partition symbols into rare ($I_{\mathrm{rare}}$, $|I_{\mathrm{rare}}| = K_{\mathrm{rare}} \in (0, L)$) and useful ($I_u$), with empirical useful mass $P_u := \sum_{i \in I_u} c_i / M$.
+  Forcing $F_i \ge 1$ ($\sum_i F_i = L$) on every rare symbol steals $\sum_{i \in I_{\mathrm{rare}}} F_i \ge K_{\mathrm{rare}}$ states, leaving useful table mass $Q_u := \sum_{i \in I_u} F_i / L \le 1 - K_{\mathrm{rare}}/L$.
+  By log-sum (data-processing) inequality applied to the binary partition $(I_u, I_{\mathrm{rare}})$ and monotonicity of binary KL (in bits) in the binding regime $P_u \ge 1 - K_{\mathrm{rare}}/L$, full-alphabet code-length excess over $H(c)$ is at least $\DKLtwo(\mathrm{Bern}(P_u) \,\|\, \mathrm{Bern}((L{-}K_{\mathrm{rare}})/L))$ bits/pair (halved per weight).
+  Exact integer powers certify $> 0.13\text{ bpw}$ at $L{=}512, K_{\mathrm{rare}}{=}130, P_u \ge \tfrac{29}{30}$ (satisfied by real \texttt{Qwen3.5-4B}: $K_{\mathrm{rare}}=130, P_u=96.704\%$) and $> 0.15\text{ bpw}$ at $K_{\mathrm{rare}}=150, P_u \ge \tfrac{24}{25}$ (Figure~\ref{fig:entropy-trellis}, Left).
+  Moreover, even after replacing the $F_i \ge 1$ floor with an optimal-escape table attaining raw pair Shannon entropy $\ge 2.807\text{ bpw}$ (at iso-$15.24\,\mathrm{dB}$ SQNR), adding $g{=}128$ FP16 scales ($\tfrac{1}{8}\text{ bpw}$) and any header $\ge 0$ yields net rate $\ge 2.932 > 2.70\text{ bpw}$ (saving $< 0.30\text{ bpw}$ vs.\ fixed $3.00\text{-bpw}$ \texttt{L5-D8}).
+
+  \textbf{(iv) Two-level scale salvage.} Replacing per-block FP16 scales ($16/g$) with an FP16 row super-scale plus 8-bit \texttt{UFP8\_E4M4} block scales ($16/K + 8/g$) saves exactly $8/g - 16/K$ ($>0 \iff K > 2g$; in $[\tfrac{15}{128}, \tfrac{1}{8})$ for $g{=}64, K \ge 2048$).
+  Within the normal binade $[1, 2]$, \texttt{UFP8\_E4M4} partitions into $16$ uniform sub-intervals of width $\tfrac{1}{16}$, certifying the conservative relative-error ceiling $\tfrac{1}{32}$ ($3.125\%$; exact worst-case $\tfrac{1}{33}$ at $x=\tfrac{33}{32}$), whereas exponent-only \texttt{E8M0} ($\{1,2\}$) incurs exact relative error $\tfrac{1}{3}$ ($33.33\%$) at $x = \tfrac{3}{2}$---a certified $\tfrac{32}{3} > 10{\times}$ ceiling ratio (and $11{\times}$ exact worst-case advantage) at $0$ LUT bytes.
+\end{proof}
+
+% ============================================================================
+\section{Trellis Coding Bijectivity and Single-Batch Roofline Walls}
+\label{sec:trellis}
+% ============================================================================
+
+Trellis-coded weight quantizers~\cite{ungerboeck1982channel,marcellin1990tcq,tseng2024qtip,que2026xortrellis,balin2026cptc} achieve high shaping gain without large VQ tables.
+Yet two structural questions govern practical sub-3.5-bit deployment: (1) should the most-significant bit (MSB) plane in a 3-bit Ungerboeck trellis be passed through a rate-$1/1$ convolutional filter, and (2) which trellis decoder actually saturates memory bandwidth at batch size $M = 1$?
+Theorem~\ref{thm:trellis} resolves both questions exactly (Figure~\ref{fig:entropy-trellis}, Right).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_entropy_trellis_roofline.pdf}
+  \caption{\textbf{Finite-table tANS state theft exceeds $0.13\text{ bpw}$, while Apple Silicon's SKU-invariant $4.86\text{ lc/w}$ ceiling separates bit-sliced \texttt{XOR-Trellis} from multiply-based trellises.}
+  \textbf{Left:} Exact binary-KL lower bound per weight on $L=512$ \texttt{Pair-tANS} over the binding region $K_{\mathrm{rare}} \ge (1-P_u)L$, showing real \texttt{Qwen3.5-4B} ($K_{\mathrm{rare}}=130, P_u=96.7\%$) exceeds $0.13\text{ bpw}$.
+  \textbf{Right:} Effective DRAM bandwidth percentage vs.\ decoder lane-cycles/weight: Apple Silicon SKUs share $\ell_{\max} = 4.86\text{ lc/w}$ (saturating $100\%$ for \texttt{XOR-Trellis} at $3.5\text{ lc/w}$ while throttling $10\text{ lc/w}$ $2{\times}\texttt{IMUL}$ trellises to $48.6\%$), whereas high-compute GPUs ($\ell_{\max} = 14.22\text{ lc/w}$) hide $10\text{ lc/w}$ cleanly.}
+  \label{fig:entropy-trellis}
+\end{figure}
+
+\begin{proof}[Proof of Theorem~\ref{thm:trellis}]
+  \textbf{(i) Causal rate-$1/1$ bijectivity.} Let $y_t = x_t \oplus \bigoplus_{j=1}^m h_j x_{t-j}$ over $\F_2^N$ with fixed initial state $(x_{-m},\dots,x_{-1})$.
+  Because $h_0 = 1$, strong induction on $t = 0,\dots,N-1$ defines the unique two-sided inverse $x_t = y_t \oplus \bigoplus_{j=1}^m h_j x_{t-j}$.
+  Consequently, for any product-codebook distortion $J(b_2, c_{01})$, the image $\{J(\mathcal{F}(x), c) : x \in \F_2^N\}$ equals $\{J(x, c) : x \in \F_2^N\}$ identically: filtering the decoupled MSB plane adds strictly zero coding gain while folding $3$ MSB state bits into a joint budget multiplies $2^{s}$ by $8$ (shrinking coded $c_{01}$ states from $1{,}024$ to $128$ under a $10$-bit budget; Lean certifies the bijectivity, zero-gain equivalence, and $2^{s+3}=8\cdot 2^s$ arithmetic, leaving Viterbi product-trellis modeling external).
+  When $h_0 = 0$, flipping $x_{N-1}$ leaves $y$ unchanged, confirming $h_0 = 1$ is sharp.
+
+  \textbf{(ii) Cyclic boundary obstructions.} Under cyclic convolution mod $N$, an even-weight tap vector maps both $0^N$ and $1^N$ to $0^N$, violating injectivity.
+  For $p(X) = 1 + X + X^2$ ($y_t = x_t \oplus x_{(t-1)\bmod N} \oplus x_{(t-2)\bmod N}$) on $N = 3q + 2$ (specializing to $N=128$ at $q=42$), the stride-$3$ partition sum $\bigoplus_{j=0}^{q} y_{(t-3j)\bmod N}$ spans $3(q+1) = N+1$ consecutive shifts modulo $N$---covering every index $u \neq t$ once and index $t$ twice---so $\bigoplus_{j=0}^{q} y_{(t-3j)\bmod N} = \bigl(\bigoplus_{u=0}^{N-1} x_u\bigr) \oplus x_t$; XORing with the global parity sum $\bigoplus_{u=0}^{N-1} y_u = \bigoplus_{u=0}^{N-1} x_u$ yields the exact closed-form inverse $x_t = \bigl(\bigoplus_{u=0}^{N-1} y_u\bigr) \oplus \bigoplus_{j=0}^{q} y_{(t-3j)\bmod N}$, proving bijectivity and zero coding gain. Conversely, whenever $3 \mid N$, repeating the $3$-bit pattern $(1,1,0)^{N/3}$ maps to $0^N$ (machine-checked directly at $N = 3$ in Lean).
+  Pure-kernel verification of live \texttt{xort\_g128}/\texttt{xort3\_g128} shift-reuse hex masks certifies uniform occupancy---$256$ hits per coset across all $16$ cosets ($4{,}096$ transitions) and $256$ hits per palette entry across all $32$ entries ($8{,}192$ transition--MSB pairs)---and exact wire rates $\tfrac{9}{4}$ and $\tfrac{13}{4}\text{ bpw}$ (corresponding to external circuit counts of $0.5625$ and $0.375$ bit-ops/w at $L{=}14, 12$).
+
+  \textbf{(iii) SKU-invariant $M{=}1$ roofline.} Equating $(\text{lanes}\cdot f)/\ell \ge 8B_{\mathrm{dram}}/b$ gives $\ell \le \ell_{\max} = \tfrac{\text{lanes}\cdot f \cdot b}{8B_{\mathrm{dram}}}$, manifestly invariant under $(\text{lanes}, B_{\mathrm{dram}}) \mapsto (k\,\text{lanes}, k B_{\mathrm{dram}})$.
+  Evaluating this rational model on parameterized Apple Silicon Base M5 inputs ($1{,}280$ ALU lanes, $1.62\,\mathrm{GHz}$, $120\,\mathrm{GB/s}$, $b = \tfrac{9}{4}\text{ bpw}$) yields $\ell_{\max} = \tfrac{243}{50} = 4.86\text{ lc/w}$ identically across proportional Apple Silicon SKUs (e.g., $20$-core M4 Pro at $240\,\mathrm{GB/s}$, $40$-core Max at $480\,\mathrm{GB/s}$).
+  Under external decoder cycle budgets, fused bit-sliced \texttt{XOR-Trellis} ($\le 3.5\text{ lc/w}$) saturates $120\,\mathrm{GB/s}$, whereas \texttt{CPTC-63} caps at $\tfrac{855}{32} \approx 26.72\,\mathrm{GB/s}$ (\texttt{simd\_shuffle}, $95\text{ Gshuffles/s}$) and $\tfrac{9351}{160} \approx 58.44$ to $\tfrac{1107}{16} \approx 69.19\,\mathrm{GB/s}$ ($2{\times}16\mathrm{b}$ \texttt{IMUL}, $207.8$--$246\text{ Gw/s}$).
+  In contrast, a $16{,}384$-lane, $2.5\,\mathrm{GHz}$, $810\,\mathrm{GB/s}$ GPU has $\ell_{\max} = \tfrac{128}{9} \approx 14.22 > 10$, flipping $10\text{ lc/w}$ \texttt{IMUL} trellises to $100\%$ DRAM-bound.
+\end{proof}
+
+% ============================================================================
+\section{Sub-Bit KV-Cache and Causal Hybrid-Memory Obstructions}
+\label{sec:kv}
+% ============================================================================
+
+Long-context KV-cache compression schemes routinely allocate higher bit-width $b_{\mathrm{hi}}$ to a fraction $\rho$ of ``important'' tokens while dropping the remaining $1-\rho$ tokens to low precision $b_{\mathrm{lo}}$, or replace KV caches with fixed-size recurrent states.
+Theorem~\ref{thm:kv} establishes three exact barriers governing both strategies.
+
+\begin{proof}[Proof of Theorem~\ref{thm:kv}]
+  \textbf{(i) Half-bit distractor floor.} Suppose a query compares a high-precision needle ($b_{\mathrm{hi}}$) against a low-precision distractor ($b_{\mathrm{lo}}$) under independent quantization noise variances $\sigma_{\mathrm{hi}}^2 + \sigma_{\mathrm{lo}}^2$ versus uniform allocation $2\sigma(\bar{b})^2$, where $\sigma(b) = \sigma_0 2^{-b}$ and $\bar{b} = \rho b_{\mathrm{hi}} + (1{-}\rho)b_{\mathrm{lo}}$.
+  Since $\sigma(b_{\mathrm{lo}})^2 = 4^{\bar{b} - b_{\mathrm{lo}}}\sigma(\bar{b})^2$, whenever $\bar{b} - b_{\mathrm{lo}} = \rho(b_{\mathrm{hi}} - b_{\mathrm{lo}}) \ge \tfrac{1}{2}$ we have $\sigma(b_{\mathrm{lo}})^2 \ge 2\sigma(\bar{b})^2$, so adding any positive $\sigma_{\mathrm{hi}}^2 > 0$ yields $\sigma_{\mathrm{hi}}^2 + \sigma_{\mathrm{lo}}^2 > 2\sigma(\bar{b})^2$ strictly, lowering pairwise signal-to-noise ratio $\Delta/\sqrt{\sigma_{\mathrm{hi}}^2 + \sigma_{\mathrm{lo}}^2}$.
+  In particular, integer-tier mixes $(6\mathrm{b}/3\mathrm{b}, \rho{=}\tfrac{1}{4})$, $(8\mathrm{b}/3\mathrm{b}, \rho{=}\tfrac{1}{5})$, and $(5\mathrm{b}/3\mathrm{b}, \rho{=}\tfrac{1}{4})$ all violate the half-bit ceiling, whereas a sub-half-bit gap $(6\mathrm{b}/3.75\mathrm{b}, \rho{=}\tfrac{1}{10})$ escapes cleanly.
+  When attention concentrates mass $r$ on high-precision tokens, mixed precision beats uniform MSE iff $r > r_{\mathrm{KL}}^\star := \tfrac{\sigma_{\mathrm{lo}}^2 - \sigma_{\bar{b}}^2}{\sigma_{\mathrm{lo}}^2 - \sigma_{\mathrm{hi}}^2} \in (\rho, 1)$ (and an even tighter MGF threshold $r_{\mathrm{MGF}}^\star > r_{\mathrm{KL}}^\star$ for exponential tails).
+
+  \textbf{(ii) Softmax $\chi^2$ box duality.} Set $V_i^c := V_i - \sum_j \hat{a}_j V_j$ and let $\sigma_{\max} \ge 0$ be the spectral norm of the $\sqrt{\hat{a}}$-weighted centered value matrix ($\sum_i \hat{a}_i \langle V_i^c, u\rangle^2 \le \sigma_{\max}^2 \|u\|_2^2$ for all $u$). Writing $a_i = \hat{a}_i e^{\delta_i} / Z$ with $Z = \sum_i \hat{a}_i e^{\delta_i}$ and $\psi(x) := e^x - 1 - x \ge 0$ yields the exact centered-value identity $\sum_i (a_i - \hat{a}_i) V_i^c = \tfrac{1}{Z}\sum_i \hat{a}_i \delta_i V_i^c + \tfrac{1}{Z}\sum_i \hat{a}_i \psi(\delta_i) V_i^c$, with $Z \ge \exp(\sum_i \hat{a}_i \delta_i)$ by Jensen and attention-shift output error norm $\|\sum_i (a_i - \hat{a}_i)V_i^c\|_2 \le \sigma_{\max}\sqrt{\chi^2(a\|\hat{a})}$ by Cauchy--Schwarz.
+  Directly expanding $\chi^2(a\|\hat{a}) = S/Z^2 - 1$ with $S := \sum_i \hat{a}_i e^{2\delta_i}$ and bounding via the quadratic box-dual functional $\Phi(\hat{a}, \eta, \lambda) = \sum_i \hat{a}_i \max_{|\delta|\le \eta_i}(e^{2\delta} - 2\lambda e^\delta)$ yields $S - 2\lambda Z \le \Phi$ and hence $\chi^2(a\|\hat{a}) \le \lambda^2 / (-\Phi) - 1$ whenever $\Phi < 0$.
+  At uniform bound $\eta_i \equiv \eta_0$ and $\lambda = \cosh \eta_0$, convexity of $t \mapsto t^2 - 2\cosh(\eta_0) t$ on $[e^{-\eta_0}, e^{\eta_0}]$ gives $e^{2\delta} - 2\cosh(\eta_0)e^\delta \le -1$ everywhere on $[-\eta_0, \eta_0]$ with equality at $\pm \eta_0$, yielding $\Phi = -1$ and the sharp Kantorovich bound $\chi^2(a\|\hat{a}) \le \cosh^2(\eta_0) - 1 = \sinh^2(\eta_0)$, attained identically by the tilted two-point distribution $\hat{a} = \bigl(\tfrac{e^{-\eta_0}}{2\cosh\eta_0},\, \tfrac{e^{\eta_0}}{2\cosh\eta_0}\bigr)$ and $\delta = (\eta_0, -\eta_0)$ (where $Z = 1/\cosh\eta_0$ and $S = 1$).
+
+  \textbf{(iii) Causal-Fano hybrid-memory converse.} For uniform $X \in \{0,\dots,2^b{-}1\}^m$ compressed causally into $Y = \mathrm{enc}(X) \in \{0,\dots,2^{B_{\mathrm{kv}}+B_{\mathrm{rec}}}{-}1\}$ before seeing query $q \in \{1,\dots,m\}$, the zero-error pigeonhole bound immediately forces $mb \le B_{\mathrm{kv}} + B_{\mathrm{rec}}$.
+  With average per-coordinate error $P_e = \tfrac{1}{m}\sum_{i=1}^m \Prob[\hat{X}_i \neq X_i]$, subadditivity of conditional entropy and Fano's inequality give $mb - (B_{\mathrm{kv}} + B_{\mathrm{rec}}) \le H(X \mid Y) \le \sum_{i=1}^m H(X_i \mid Y) \le m\bigl(H_2(P_e) + P_e \log_2(2^b - 1)\bigr) \le m\bigl(H_2(P_e) + b P_e\bigr)$, and concavity of $H_2$ extends both inequalities to randomized encoders.
+  Conversely, if the query $q$ is revealed before encoding, storing $X_q$ alone achieves $P_e = 0$ in $B_{\mathrm{kv}}=0, B_{\mathrm{rec}}=b < mb$ bits for every $m \ge 2, b \ge 1$.
+\end{proof}
+
+% ============================================================================
+\section{Batched Sparsity Collapse and Heterogeneous Compilation Boundaries}
+\label{sec:hetero}
+% ============================================================================
+
+At batch size $B = 1$, activation sparsity and per-domain quantization look attractive; at concurrent serving batch sizes $B \ge 8$--$16$, batch unions and cache capacities invert both regimes (Figure~\ref{fig:kv-slc}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_kv_sparsity_slc.pdf}
+  \caption{\textbf{Concurrent batching collapses dense activation sparsity above $99.99\%$ and caps in-SLC MoE batch size at $B^\star = 3$ (M5, spilling at $B=4$) and $B^\star = 5$ (M4 Pro, spilling at $B=6$).}
+  \textbf{Left:} Top-$k{=}8$ Zipf($s{=}1.0$) conservation model evaluated at \texttt{Qwen4-35B} dimensions ($E{=}256$, \texttt{xort2} $0.84375\,\mathrm{MiB}$/expert), staying within $16\,\mathrm{MiB}$ Base M5 SLC up to $B^\star = 3$ ($15.97\,\mathrm{MiB}$, spilling at $B=4$) and $24\,\mathrm{MiB}$ M4 Pro SLC up to $B^\star = 5$ ($23.57\,\mathrm{MiB}$, spilling at $B=6$).
+  \textbf{Right:} Independent batch-union active weight fraction $1-(1-f)^B$ exceeds $99.998\%$ at $B=16, f=50\%$ and $98.99\%$ at $f=25\%$, extinguishing dense-MLP DRAM savings.}
+  \label{fig:kv-slc}
+\end{figure}
+
+\begin{proof}[Proof of Theorem~\ref{thm:sparsity}]
+  Because every request $b \in \{1,\dots,B\}$ belongs to at least one cluster $C_g$, any active neuron $i \in \bigcup_b M_b$ lies either in the hot cache $S_{\mathrm{hot}}$ or in some cluster cold union $\bigcup_{b \in C_g} M_b \setminus S_{\mathrm{hot}}$, proving the DRAM subadditivity inequality $|\bigcup_b M_b| \le |S_{\mathrm{hot}}| + \sum_g |\mathrm{cold}_g|$.
+  Normalized by width $I$, global cluster-batched normalized roofline time $T_{\mathrm{global}}$ (the maximum of normalized DRAM traffic and normalized compute time) satisfies $T_{\mathrm{global}} \ge \max(U,\, B\bar{\rho}_{\mathrm{act}}/M_{\mathrm{ridge}})$ with batch-union fraction $U = |\bigcup_b M_b|/I$ and mean active neuron density $\bar{\rho}_{\mathrm{act}} := \tfrac{1}{BI}\sum_{b=1}^B |M_b| \le U$; combining both lower bounds with $\bar{\rho}_{\mathrm{act}} \le U$ caps MLP speedup $T_{\mathrm{dense}}/T_{\mathrm{global}}$ by $\min(\max(1, B/M_{\mathrm{ridge}})/U,\, 1/\bar{\rho}_{\mathrm{act}})$.
+  For i.i.d.\ per-token density $f \in [0,1]$, $1 - f \le e^{-f}$ yields $f_{\mathrm{union}}(f,B) = 1 - (1-f)^B \ge 1 - e^{-Bf}$, concavity follows from convexity of $(1-f)^B$, and exact rational evaluation gives $1 - 2^{-16} = \tfrac{65535}{65536} > 0.99998$ and $1 - (\tfrac{3}{4})^{16} > 0.9899$.
+  Under Amdahl's law $S_{\mathrm{E2E}} = (1 - f_{\mathrm{down}} + f_{\mathrm{down}}/S_{\mathrm{down}})^{-1}$, reaching $S_{\mathrm{E2E}} \ge 1.15$ at $f_{\mathrm{down}} = 0.269$ requires $S_{\mathrm{down}} \ge \tfrac{6187}{3187} \approx 1.9413$; at saturated union $U = 1$ and $M_{\mathrm{ridge}} = 66$, every $B \le 128$ satisfies $\max(1, B/66) \le \tfrac{128}{66} < \tfrac{6187}{3187}$, making $1.15{\times}$ end-to-end speedup impossible.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:hetero}]
+  \textbf{(i) Cascaded repacking.} Expanding $\|d_4 + d_2\|_H^2 = \|d_4\|_H^2 + 2\langle d_4, d_2\rangle_H + \|d_2\|_H^2$ and applying PSD Cauchy--Schwarz $|\langle d_4, d_2\rangle_H| \le \|d_4\|_H\|d_2\|_H \le \rho \|d_2\|_H^2$ proves both the $(1+\rho)^2$ worst-case envelope and the $(1+\rho^2)$ orthogonal bound.
+  At $E_4 / E_2 = \tfrac{1}{256}$, orthogonal stages give relative excess $\tfrac{1}{256} < \tfrac{1}{200}$ ($0.39\% < 0.5\%$, avoiding multi-GB BF16 shard streaming), whereas 1D collinear rounding $(d_4, d_2) = (1, 16)$ still has $E_4/E_2 = \tfrac{1}{256}$ yet pushes relative excess to $\tfrac{17^2 - 16^2}{16^2} = \tfrac{33}{256} \approx 12.89\%$.
+
+  \textbf{(ii) MoE Rushton \& SLC crossover.} Setting $p_i \equiv 1$ in the Rushton Lagrangian $\sum_i \Lambda_i \delta_i + \lambda_T \sum_i p_i S_i / B_{\mathrm{dram}} + \mu \sum_i S_i$ collapses $\lambda_T$ into $\mu_{\mathrm{eff}} = \mu + \lambda_T/B_{\mathrm{dram}}$ and locks active latency to $M_{\mathrm{cap}}/B_{\mathrm{dram}}$ for all storage-active dense allocations.
+  On MoE models ($\bar{p} < 1$), transferring $\Delta b$ bytes from dense trunk ($p=1$) to sparse experts ($p=\bar{p}$) preserves total UMA while strictly reducing active bytes by $\Delta b(1-\bar{p}) > 0$ (yielding $> 1.42{\times}$ at \texttt{Qwen4-35B} $M_T = 2.87, M_E = 9.50, \bar{p}=\tfrac{1}{32}, \Delta b = 0.97$).
+  Since $1 - (1-\pi_e)^B$ is strictly increasing in $B$ whenever $0 < \pi_e < 1$, for $w_E > 0$ and any routing with $\exists e,\, 0 < \pi_e < 1$, working set $W(B) = W_{\mathrm{trunk}} + w_E \sum_e (1 - (1-\pi_e)^B)$ increases strictly with $B$ and---whenever bracketed by $W(1) \le C_{\mathrm{SLC}} < \lim_{B\to\infty} W(B)$---crosses $C_{\mathrm{SLC}}$ at a unique integer $B^\star$.
+  With $w_E = 884{,}736\,\mathrm{B}$ ($0.84375\,\mathrm{MiB}$) on \texttt{Qwen4-35B} (\texttt{xort2}), Lean formally certifies the chip-stratified separation $8 w_E < 16\,\mathrm{MiB} < 20 w_E < 24\,\mathrm{MiB}$, and the Tier-2 top-$k{=}8$ Zipf($s{=}1.0$) conservation model gives $N_{\mathrm{act}}(3) = 18.926$ ($15.97\,\mathrm{MiB} \le 16\,\mathrm{MiB}$, spilling at $B=4$) and $N_{\mathrm{act}}(5) = 27.931$ ($23.57\,\mathrm{MiB} \le 24\,\mathrm{MiB}$, spilling at $B=6$).
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:safety}]
+  \textbf{(i) Anti-lobotomy anchor law.} Under discrete Pinsker's inequality $\TV(P,Q)^2 \le \tfrac{1}{2}\DKL(P\|Q)$ in nats (proved via elementary calculus inside Lean for $P \ll Q$), optimal-coupling acceptance satisfies $1 - \EAR(P,Q) = \TV(P,Q) \le \sqrt{c_H E_{\mathrm{ood}} / 2}$ and $|P(T) - Q(T)| \le \TV(P,Q)$ for any termination token subset $T$.
+  Since $\alpha \in (0,1]$ and $E_{\mathrm{dom}}, E_{\mathrm{gen}} \ge 0$, $E_{\mathrm{cal}} = (1-\alpha)E_{\mathrm{dom}} + \alpha E_{\mathrm{gen}} \ge \alpha E_{\mathrm{gen}}$ yields $E_{\mathrm{ood}} \le (\kappa_{\mathrm{shift}}/\alpha)E_{\mathrm{cal}}$; solving $\sqrt{c_H E_{\mathrm{ood}}/2} \le \varepsilon_{\mathrm{OOD}}$ gives $\alpha \ge \alpha^\star = \tfrac{c_H \kappa_{\mathrm{shift}} E_{\mathrm{cal}}}{2\varepsilon_{\mathrm{OOD}}^2}$ (exact $\tfrac{1}{5}$ at $c_H=1,\kappa=2,E_{\mathrm{cal}}=\tfrac{1}{2000},\varepsilon=\tfrac{1}{20}$), while $\alpha = 0$ allows $E_{\mathrm{cal}} = 0$ with arbitrarily large $E_{\mathrm{gen}}$.
+
+  \textbf{(ii) Domain-divergence wall.} KKT waterfilling on $L$ layers with sensitivity vector $w > 0$ achieves minimum distortion $L\,2^{-2B/L}(\prod_l w_l)^{1/L}$; by concavity of the geometric mean, universal waterfilling on $\bar{s} = \tfrac{1}{M}\sum_m s_m$ exceeds average specialized distortion, with exact equality when domains are proportional (certified directly in Lean; strict concavity of $(\prod_l w_l)^{1/L}$ up to rays gives the converse).
+  For symmetric $2{\times}2$ divergence $s_{\mathrm{sym}} = \bigl(\begin{smallmatrix}1+\eta & 1-\eta \\ 1-\eta & 1+\eta\end{smallmatrix}\bigr)$, the exact ratio equals $1/\sqrt{1-\eta^2}$, exceeding $1+\delta$ iff $\eta^2 > 1 - (1+\delta)^{-2}$ (yielding $\eta_{\mathrm{crit}} = \sqrt{41}/21 \approx 30.49\%$ at $\delta = 5\%$, certified by $\eta = \tfrac{3}{10}$ failing and $\eta = \tfrac{31}{100}$ clearing).
+\end{proof}
+
+% ============================================================================
+\section{Machine-Checked Verification Architecture}
+\label{sec:verification}
+% ============================================================================
+
+To separate pure-kernel proofs from Tier-2 exact-$\Q$ / float64 replay checks and empirical LLM measurements, Table~\ref{tab:verify-tiers} maps every theorem in this manuscript onto its exact companion suite in \texttt{../lean4-companions/}.
+Every suite compiles under pinned Lean~\texttt{v4.36.0}~\cite{moura2021lean4} with zero \texttt{sorry}, zero \texttt{admit}, zero \texttt{native\_decide}, and axioms strictly within \texttt{[propext, Classical.choice, Quot.sound]}, passing full \texttt{static}, \texttt{lake build}, \texttt{leanchecker}, and \texttt{audit\_lean\_proof.py} signature/axiom audits (recorded in \texttt{receipts/standard.json} together with \texttt{receipts/sparsity\_bpe.json} for the repaired \texttt{sparsity\_bpe} verifier path), complemented by sampled and suite-specific opaque-conclusion vacuity probes (\texttt{smoke\_vacuity.json} sampling one declaration per module across all seven suites, plus 14/14 on \texttt{sparsity\_bpe}, 24/24 on \texttt{kv\_memory}, and 6 of the 12 headline theorems on \texttt{nested\_lattice}).
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Three-tier verification hierarchy mapping all $70$ directly backing headline Lean~4.36 theorems (plus $63$ supporting \texttt{NestedLatticeProofs} lemmas, within $187$ cataloged declarations across seven suites) to Tier-2 and Tier-3 receipts.}
+  All companion suites live under \texttt{../lean4-companions/}; ``Headline/Suite'' gives apples-to-apples headline theorems vs.\ cataloged suite declarations (Appendix~\ref{app:lean-ledger}).}
+  \label{tab:verify-tiers}
+  \scriptsize
+  \setlength{\tabcolsep}{2.2pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llllcl@{}}
+    \toprule
+    \textbf{Paper Result} & \textbf{Companion Suite / Artifact} & \textbf{Tier} & \textbf{Backend} & \textbf{Headline/Suite} & \textbf{Tier-2 / Tier-3 Verifier or Receipt} \\
+    \midrule
+    \ours{Thm.~\ref{thm:reptile}} & \ours{\texttt{lean4\_nested\_lattice/}} & \ours{Tier~1} & Pure \texttt{Init} & 12 (+63) / 75 & \texttt{verify\_theorem3\_stdlib.py} (FP64) \\
+    \ours{Thm.~\ref{thm:l5-escape}} & \ours{\texttt{lean4\_quant\_geometry/}} & \ours{Tier~1} & \texttt{Init}+Mathlib & 4 / 24 & \texttt{verify\_all\_lean.py} (Lean) \\
+    \ours{Thm.~\ref{thm:entropy}(i--iii)} & \ours{\texttt{lean4\_entropy\_bf16/}} & \ours{Tier~1} & Pure \texttt{Init} & 13 / 26 & \texttt{verify\_ec\_e8\_exact\_q.py} (exact-$\Q$) \\
+    \ours{Thms.~\ref{thm:entropy}(iv), \ref{thm:trellis}} & \ours{\texttt{lean4\_xor\_trellis/}} & \ours{Tier~1} & Pure \texttt{Init} & 12 / 12 & \texttt{verify\_xor\_trellis\_exact\_q.py} (exact-$\Q$) \\
+    \ours{Thm.~\ref{thm:kv}} & \ours{\texttt{lean4\_kv\_memory/}} & \ours{Tier~1} & Mathlib & 13 / 24 & \texttt{verification\_receipt.json} (24/24 vac.) \\
+    \ours{Thm.~\ref{thm:sparsity}} & \ours{\texttt{lean4\_sparsity\_bpe/}} & \ours{Tier~1} & Mathlib & 8 / 14 & \texttt{verify\_suite2.py} (14/14 vac.) \\
+    \ours{Thms.~\ref{thm:hetero}--\ref{thm:safety}} & \ours{\texttt{lean4\_hetero\_compiler/}} & \ours{Tier~1} & \texttt{Init}+Mathlib & 8 / 12 & \texttt{verify\_hetero\_compiler\_1e5.py} (FP64 MC) \\
+    \midrule
+    \textgray{Sec.~\ref{sec:lattice} ALL32 KL} & \textgray{\texttt{stage0\_gpu\_all32\_kl\_receipt.json}} & \textgray{Tier~3} & \textgray{Qwen3.5-4B} & \textgray{---} & \textgray{Disjoint FP64 KL ($0.0000\%$ wrap)} \\
+    \textgray{Sec.~\ref{sec:lattice} 10L 0-Flip} & \textgray{\texttt{stage0\_fs\_iu9u\_10layer\_receipt.json}} & \textgray{Tier~3} & \textgray{Qwen3.5-4B} & \textgray{---} & \textgray{10L $69.99\%$ 0-flip ($0.0\%$ wrap)} \\
+    \textgray{Sec.~\ref{sec:lattice} MoE $f_{1/2}$} & \textgray{\texttt{receipt\_w3\_qwen4\_f12.json}} & \textgray{Tier~3} & \textgray{Qwen4-35B} & \textgray{---} & \textgray{0/40 layers $< 2/3$ (min $0.7666$)} \\
+    \textgray{Sec.~\ref{sec:hetero} Non-Vac.} & \textgray{\texttt{nonvacuity\_1e5\_receipt.json}} & \textgray{Tier~2} & \textgray{$10^5$ trials/cls.} & \textgray{---} & \textgray{0 violations across 12 thms} \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\par\medskip\noindent\begin{minipage}{\linewidth}
+\paragraph{One-Command Replay.}
+All seven companion suites replay cleanly from the repository root via the unified runner:
+{\small
+\begin{verbatim}
+python3 research/lean4-companions/verify_all_lean.py \
+  --suite nested_lattice --suite quant_geometry --suite entropy_bf16 \
+  --suite xor_trellis --suite kv_memory --suite sparsity_bpe --suite hetero_compiler
+\end{verbatim}
+}
+\end{minipage}\par\medskip
+Our two standalone zero-float exact-$\Q$ checkers (\texttt{python3 -S -B}) enforce deliberate negative controls (5/5 on \texttt{EC-E8}/\texttt{Pair-tANS} and 5/5 on \texttt{XOR-Trellis}) that must fail as expected, while \texttt{verify\_theorem3\_\allowbreak stdlib.py} audits \texttt{NestedLatticeProofs.lean} and validates float64 invariants on \texttt{stage0\_v2\_results.json}, and \texttt{verify\_hetero\_compiler\_1e5.py} runs $10^5$-trial Monte Carlo non-vacuity checks.
+
+% ============================================================================
+\section{Related Work, Honest Boundaries, Open Problems, and Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+
+\paragraph{Related Literature.}
+Classical quantization theory characterizes single-rate Voronoi optimality~\cite{zador1982asymptotic,conway1982voronoi,conway1983voronoi,conway1999splag,zamir1996lattice,agrell2023best} and asymptotic successive refinement~\cite{equitz1991successive}, while modern LLM quantization applies rotations, Hessian updates, lattices, trellises, and entropy coders empirically~\cite{frantar2023gptq,ashkboos2024quarot,tseng2024quipsharp,tseng2024qtip,ordentlich2024matmul,savkin2025nestquant,kaplan2025nested,que2026xortrellis,balin2026cptc,sanyal2025entrollm,zhang2026entropack,schatzle2026mine}.
+On KV caches and heterogeneous serving, recent work analyzes minimax compression risk~\cite{haverbeck2026riskkv,zhang2026rdkv}, evolutionary precision search~\cite{sieberling2024evopress}, and statistically lossless or distributionally robust quantization~\cite{helcig2026slq,zhao2026drq,choi2026rtaq}.
+Our contribution is orthogonal and complementary: we isolate the sharp finite-dimensional and finite-table obstructions separating viable from doomed designs and certify all $70$ directly backing headline theorems (plus $63$ supporting \texttt{NestedLatticeProofs} lemmas, within $187$ cataloged declarations across seven companion suites) in pure-kernel Lean~4.
+
+\paragraph{Honest Negative Boundaries.}
+Four scope fences preserve exactness:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Lattice non-rep-tile scope:} Theorem~\ref{thm:reptile} proves non-existence on $\Q^d$ for rational shifts, rational $\sqrt{2}$-similarities, and rational $\alpha > 1$ (lattice-aligned $C$); non-lattice shrunk-coset decoding ($q_c + \beta(r - \bar{r})$) cuts Coarse-First dB excess by $41\%$--$45\%$ on $+0.5$-bit $\phi D_4 / \phi E_8$ ($6\%$--$23\%$ on dyadic $2\Lambda$) and sits outside pure-lattice deterministic coding.
+  \item \textbf{Non-Gaussian entropy escape:} Theorem~\ref{thm:entropy}(i) rules out i.i.d.\ Gaussian $8\mathrm{D}$ plug-in mirages; heavily non-Gaussian or ultra-sparse sources with $\DKLtwo(p_X \| \mathcal{N}) + I_{\mathrm{corr}} > 0.238\text{ bpw}$ can still profit from entropy coding if table sizes scale past $L = 512$.
+  \item \textbf{Hardware-dependent trellis flip:} Theorem~\ref{thm:trellis}(iii) explicitly shows via its high-compute negative control ($\ell_{\max} = \tfrac{128}{9}$) that multiply-based trellises such as \texttt{CPTC} become fully DRAM-bound on GPUs with $3{\times}$ higher compute-to-bandwidth ratio than Apple Silicon.
+  \item \textbf{Dense vs.\ Zipfian MoE scope for $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$:} By Theorem~\ref{thm:l5-escape}, uniform $3.500\text{-bpw}$ beats $2$-tier $3\mathrm{b}/4\mathrm{b}$ only when $f_{1/2} < \tfrac{2}{3}$; on skewed MoE expert layers ($f_{1/2} \ge 0.76$), $2$-tier allocation remains strictly superior.
+\end{enumerate}
+
+\par\medskip\noindent\begin{minipage}{\linewidth}
+\paragraph{Open Problems.}
+Three sharp mathematical problems remain open:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Irrational and non-$\sqrt{2}$ rep-tile rigidity:} Does the Voronoi non-rep-tile obstruction of Theorem~\ref{thm:reptile} extend to all irrational dilations $\alpha \in \R_{>1} \setminus \Q$ and arbitrary orthogonal similarities of $D_4, E_8,$ and $\Lambda_{24}$?
+  \item \textbf{Tight finite-sample tANS minimax redundancy:} For arbitrary discrete sources with heavy tails compressed into an $L$-state tANS table with escape symbols, what is the exact minimax redundancy as a function of $(L, K_{\mathrm{rare}})$?
+  \item \textbf{Tight $N$-candidate order-statistic KV bounds:} Can the single-pair half-bit distractor impossibility (Theorem~\ref{thm:kv}) be strengthened to an exact $N$-distractor extreme-value phase transition matching finite-precision attention softmaxes?
+\end{enumerate}
+\end{minipage}\par\medskip
+
+\paragraph{Conclusion.}
+Sub-4-bit neural compression is governed by sharp, machine-checkable geometry rather than heuristic folklore.
+By unifying $70$ directly verified headline theorems across lattices, entropy coding, trellises, KV memory, and batched serving, our obstruction calculus eliminates entire classes of dead-end codecs upfront while pinpointing exact, high-leverage escapes such as standalone $3.500\text{-bpw}$ $L_5/16\phi_{32}(D_8^4)$, zero-entropy two-level \texttt{UFP8\_E4M4} scaling, uncoded-MSB \texttt{XOR-Trellis}, and $20\%$ general-anchored heterogeneous compilation.
+
+\section*{Acknowledgments and AI-Assistance Disclosure}
+Portions of theorem exploration, Lean~4 proof engineering, verification scripting, and manuscript drafting were conducted with AI research assistance (Gemini Neon xHigh and Fable 5.2 Max).
+All $70$ directly backing headline theorems (and all $187$ cataloged declarations across the seven companion suites) were independently verified by the Lean~4.36 kernel, \texttt{leanchecker}, and spec/axiom audits (complemented by sampled/suite-specific vacuity probes); all exact-$\Q$, numerical, and LLM empirical numbers were reproduced deterministically from tracked companion scripts and archived receipts under \texttt{artifact/}.
+
+{\small
+\setlength{\bibsep}{1.5pt}
+\bibliographystyle{plainnat}
+\bibliography{references}
+}
+
+\clearpage
+\appendix
+
+% ============================================================================
+\section{Lean~4.36 Theorem-to-Suite Ledger and Scope Boundaries}
+\label{app:lean-ledger}
+% ============================================================================
+
+Table~\ref{tab:lean-ledger} provides the exact 1-to-1 correspondence between Theorems~\ref{thm:reptile}--\ref{thm:safety} of this manuscript and the machine-checked Lean~\texttt{v4.36.0} declarations in \texttt{../lean4-companions/}.
+Every listed declaration passes \texttt{lake build}, \texttt{leanchecker}, frozen spec-signature checking (for all six spec-backed suites), and \texttt{\#print axioms} allowlisting (\texttt{[propext, Classical.choice, Quot.sound]}), complemented by sampled and suite-specific opaque-conclusion vacuity probes (Section~\ref{sec:verification}).
+To keep counts strictly apples-to-apples, Table~\ref{tab:lean-ledger} separates our $70$ directly backing headline theorems ($58$ frozen spec theorems + $12$ headline \texttt{NestedLatticeProofs} theorems) from $63$ supporting public \texttt{NestedLatticeProofs} lemmas and $54$ out-of-scope frozen spec theorems residing in the same seven suites (\texttt{BF16RooflineSpec}, Ward--RAHT/Ky Fan in \texttt{KVMemorySpec}, Fibonacci-BPE and \texttt{thm\_6a\_pigeonhole\_topic\_capacity} in \texttt{SparsityBPESpec}, EvoPress/mixed-batch in \texttt{lean4\_hetero\_compiler}, and auxiliary geometry theorems in \texttt{lean4\_quant\_geometry}).
+
+\begin{table}[!htbp]
+  \centering
+  \caption{\textbf{Complete 1-to-1 Lean~4.36 ledger mapping Theorems~\ref{thm:reptile}--\ref{thm:safety} to exact companion files ($70$ directly backing headline theorems + $63$ supporting \texttt{NestedLatticeProofs} lemmas / $187$ cataloged across seven suites).}}
+  \label{tab:lean-ledger}
+  \scriptsize
+  \renewcommand{\arraystretch}{0.89}
+  \setlength{\tabcolsep}{2.5pt}
+  \newcommand{\ub}{\_\allowbreak}
+  \begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.18\linewidth}c>{\raggedright\arraybackslash}p{0.57\linewidth}@{}}
+    \toprule
+    \textbf{Claim} & \textbf{Lean Module(s)} & \textbf{Cnt} & \textbf{Directly Backing Headline Theorem Identifiers \& Scope Notes} \\
+    \midrule
+    Thm.~\ref{thm:reptile} & \texttt{NestedLattice\allowbreak Proofs.lean} & 12/75 & \texttt{zd\ub dyadic\ub voronoi\ub reptile}, \texttt{zd\ub dyadic\ub voronoi\ub reptile\ub disjoint}, \texttt{phi4\ub D4\ub not\ub voronoi\ub reptile}, \texttt{phi8\ub E8\ub not\ub voronoi\ub reptile}, \texttt{D4\ub any\ub sqrt2\ub sim\ub not\ub voronoi\ub reptile}, \texttt{E8\ub any\ub sqrt2\ub sim\ub not\ub voronoi\ub reptile}, \texttt{D4\ub scaled\ub not\ub voronoi\ub reptile}, \texttt{E8\ub scaled\ub not\ub voronoi\ub reptile}, \texttt{d4\ub 4pt\ub variance\ub ge\ub three\ub fourths}, \texttt{e8\ub 16pt\ub variance\ub ge\ub one}, \texttt{phi4\ub D4\ub sharp\ub excess\ub mse}, \texttt{phi8\ub E8\ub sharp\ub excess\ub mse} (+63 supporting public lemmas in the same module). \\
+    \addlinespace[2pt]
+    Thm.~\ref{thm:l5-escape} & \texttt{QuantGeometry\allowbreak \{Core,Convex\}Spec} & 4/24 & \texttt{thm\ub u1\ub 2\ub bw16\ub finite\ub box\ub and\ub truncation}, \texttt{thm\ub u1\ub 2\ub l5\ub mod8\ub and\ub shell\ub count}, \texttt{thm\ub u1\ub 2\ub phi\ub d8\ub quotient\ub single\ub flip}, \texttt{thm\ub u1\ub 2\ub uniform\ub half\ub bit\ub vs\ub two\ub tier\ub crossover}. (20 auxiliary geometry/matrix/convex spec thms out of scope.) \\
+    \addlinespace[2pt]
+    Thm.~\ref{thm:entropy}(i--iii) & \texttt{ECE8Spec.lean} & 13/26 & \texttt{active\ub card\ub le\ub samples}, \texttt{plugin\ub entropy\ub le\ub alphabet\ub ceiling}, \texttt{plugin\ub entropy\ub le\ub log2\ub samples}, \texttt{plugin\ub entropy\ub strict\ub lt\ub of\ub collision}, \texttt{plugin\ub ceiling\ub violates\ub shannon\ub rd\ub 327680}, \texttt{e8\ub shell\ub count\ub exact}, \texttt{e8\ub shell\ub count\ub cubic\ub lower}, \texttt{ec\ub e8\ub net\ub rate\ub exceeds\ub kill\ub gate}, \texttt{pair\ub tans\ub floor\ub waste\ub states}, \texttt{pair\ub tans\ub floor\ub waste}, \texttt{pair\ub tans\ub L512\ub K130\ub qwen35\ub waste\ub gt\ub 0p13}, \texttt{pair\ub tans\ub L512\ub K150\ub waste\ub gt\ub 0p15}, \texttt{optimal\ub pair\ub tans\ub fails\ub gate}. (13 \texttt{BF16RooflineSpec} thms out of scope.) \\
+    \addlinespace[2pt]
+    Thms.~\ref{thm:entropy}(iv), \ref{thm:trellis} & \texttt{XORTrellisSpec.lean} & 12/12 & \texttt{causal\ub rate11\ub filter\ub bijection\ub F2N}, \texttt{causal\ub rate11\ub zero\ub coding\ub gain\ub and\ub 8x\ub state\ub waste} (proves $2^{s+3}{=}8\cdot 2^s$ \texttt{Nat} arithmetic), \texttt{causal\ub delayed\ub filter\ub negctrl}, \texttt{cyclic\ub even\ub weight\ub obstruction}, \texttt{cyclic\ub 1\ub x\ub x2\ub bijection\ub and\ub zero\ub gain\ub for\ub 3q\ub plus\ub 2}, \texttt{cyclic\ub 1\ub x\ub x2\ub div3\ub negctrl} ($N{=}3$ cert), \texttt{xort\ub production\ub masks\ub and\ub ub2\ub uniform\ub occupancy}, \texttt{dram\ub hidden\ub lane\ub cycle\ub ceiling\ub iff}, \texttt{apple\ub silicon\ub m1\ub xort\ub vs\ub cptc\ub roofline\ub separation}, \texttt{nvidia\ub high\ub lc\ub regime\ub negctrl}, \texttt{two\ub level\ub ufp8\ub scale\ub overhead\ub exact}, \texttt{ufp8\ub e4m4\ub vs\ub e8m0\ub relative\ub error\ub separation}. \\
+    \addlinespace[2pt]
+    Thm.~\ref{thm:kv} & \texttt{KVMemorySpec.lean} & 13/24 & \texttt{thm\ub 4b\ub half\ub bit\ub variance\ub impossibility}, \texttt{thm\ub 4b\ub two\ub tier\ub rate\ub impossibility}, \texttt{thm\ub 4b\ub integer\ub tier\ub corollaries}, \texttt{thm\ub 4b\ub linear\ub kl\ub escape\ub threshold}, \texttt{thm\ub 4a\ub softmax\ub tilt\ub bridge}, \texttt{thm\ub 4a\ub softmax\ub psi\ub identity\ub and\ub jensen}, \texttt{thm\ub 4a\ub output\ub decomp\ub and\ub spectral\ub chi2}, \texttt{thm\ub 4a\ub chi2\ub box\ub duality}, \texttt{thm\ub 4a\ub chi2\ub uniform\ub kantorovich}, \texttt{thm\ub 4c2\ub causal\ub zero\ub error\ub converse}, \texttt{thm\ub 4c2\ub causal\ub fano\ub converse}, \texttt{thm\ub 4c2\ub causal\ub fano\ub randomized\ub converse}, \texttt{thm\ub 4c2\ub query\ub first\ub counterexample}. (11 \texttt{5a} Ward--RAHT/Ky Fan thms out of scope.) \\
+    \addlinespace[2pt]
+    Thm.~\ref{thm:sparsity} & \texttt{SparsityBPESpec.lean} & 8/14 & \texttt{thm\ub 6a\ub amdahl\ub requirement}, \texttt{thm\ub 6a\ub gemma4\ub qwen35\ub amdahl\ub gates}, \texttt{thm\ub 6a\ub dram\ub subadditivity\ub wall}, \texttt{thm\ub 6a\ub balanced\ub cluster\ub roofline\ub hierarchy}, \texttt{thm\ub 6a\ub mixed\ub topic\ub threshold\ub and\ub m5\ub max\ub impossibility}, \texttt{thm\ub 5c\ub batch\ub union\ub monotonicity\ub and\ub bounds}, \texttt{thm\ub 5c\ub batch\ub union\ub convexity\ub and\ub exp\ub lower\ub bound}, \texttt{thm\ub 5c\ub batch16\ub collapse\ub and\ub ivf\ub floor}. (\texttt{thm\ub 6a\ub pigeonhole\ub topic\ub capacity} + 5 \texttt{5b} Fibonacci-BPE thms out of scope.) \\
+    \addlinespace[2pt]
+    Thms.~\ref{thm:hetero}--\ref{thm:safety} & \texttt{Hetero\{Cascade,\allowbreak MoESLC,Safety\}Spec} & 8/12 & \texttt{cascaded\ub hessian\ub mse\ub exact\ub identity\ub and\ub envelope}, \texttt{q4\ub to\ub xort2\ub repack\ub kl\ub gate\ub and\ub correlated\ub negctrl}, \texttt{fs\ub b06y\ub dense\ub collinearity\ub corollary}, \texttt{moe\ub inverted\ub myelination\ub iso\ub uma\ub speedup\ub and\ub transfer}, \texttt{moe\ub slc\ub spill\ub monotonicity\ub and\ub crossover}, \texttt{slq\ub ear\ub tv\ub pinsker\ub fisher\ub rao\ub rtaq\ub chain}, \texttt{anti\ub lobotomy\ub anchor\ub weight\ub alpha\ub star\ub and\ub negctrl}, \texttt{domain\ub divergence\ub gm\ub phase\ub boundary} (certifies proportional$\Rightarrow$equality). (4 EvoPress/mixed-batch thms out of scope.) \\
+    \midrule
+    \textbf{Total} & \textbf{7 companion suites} & \textbf{70/187} & \textbf{58 frozen spec + 12 headline \texttt{NestedLatticeProofs} direct (+63 public lemmas; 54 companion spec out of scope).} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}
