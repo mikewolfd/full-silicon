@@ -139,11 +139,28 @@ def dequantize_ldlq_2bit_f64(
     group_size: int = 128,
 ) -> np.ndarray:
     """Reconstruct exact FP64 weights from packed 2-bit codes, per-group scales, and grid indices."""
-    codes = unpack_2bit_u8(packed_codes, k_dim=k_dim)
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+        raise ValueError(f"group_size must be a positive int, got {group_size!r}")
+    packed_arr = np.asarray(packed_codes)
+    if packed_arr.ndim != 2:
+        raise ValueError(f"packed_codes must be 2D, got shape {packed_arr.shape}")
+    codes = unpack_2bit_u8(packed_arr, k_dim=k_dim)
     m_rows = codes.shape[0]
+    n_groups = (k_dim + group_size - 1) // group_size if k_dim > 0 else 0
     levels_tbl = np.asarray(grid_levels, dtype=np.float64)
+    if levels_tbl.ndim != 2 or levels_tbl.shape[1] != 4 or levels_tbl.shape[0] < 1:
+        raise ValueError(f"grid_levels must have shape (n_grids >= 1, 4), got {levels_tbl.shape}")
     scales_arr = np.asarray(scales, dtype=np.float64)
-    gidx_arr = np.asarray(grid_indices, dtype=np.intp)
+    if scales_arr.shape != (m_rows, n_groups):
+        raise ValueError(f"scales shape {scales_arr.shape} must match ({m_rows}, {n_groups})")
+    gidx_raw = np.asarray(grid_indices)
+    if gidx_raw.dtype == np.bool_ or not np.issubdtype(gidx_raw.dtype, np.integer):
+        raise TypeError(f"grid_indices must have an integer dtype, got {gidx_raw.dtype}")
+    if gidx_raw.shape != (m_rows, n_groups):
+        raise ValueError(f"grid_indices shape {gidx_raw.shape} must match ({m_rows}, {n_groups})")
+    if gidx_raw.size > 0 and (int(gidx_raw.min()) < 0 or int(gidx_raw.max()) >= levels_tbl.shape[0]):
+        raise ValueError(f"grid_indices out of range [0, {levels_tbl.shape[0]})")
+    gidx_arr = gidx_raw.astype(np.intp, copy=False)
     out = np.empty((m_rows, k_dim), dtype=np.float64)
     for g, c0 in enumerate(range(0, k_dim, group_size)):
         c1 = min(k_dim, c0 + group_size)
@@ -173,9 +190,10 @@ def quantize_ldlq_2bit_f64(
         raise ValueError(f"n_grid must be a positive int, got {n_grid!r}")
 
     m_rows, k_dim = w_arr.shape
-    u_mat, d_vec, h_d = reverse_cholesky_ldlt(H, damp_ratio=damp_ratio)
-    if u_mat.shape[0] != k_dim:
-        raise ValueError(f"H shape {u_mat.shape} incompatible with W shape {w_arr.shape}")
+    h_arr = np.asarray(H)
+    if h_arr.shape != (k_dim, k_dim):
+        raise ValueError(f"H shape {h_arr.shape} incompatible with W shape {w_arr.shape}")
+    u_mat, d_vec, h_d = reverse_cholesky_ldlt(h_arr, damp_ratio=damp_ratio)
 
     grid_names, grid_levels = _select_grids(grid_mode)
     grid_mids = 0.5 * (grid_levels[:, :-1] + grid_levels[:, 1:])  # (n_grids, 3)

@@ -60,7 +60,10 @@ _FORBIDDEN_RESERVATION_KEYS = frozenset(
     }
 )
 # Guard against accidental personal home-directory leaks without embedding literal personal prefixes.
-_HOME_PREFIX_RE = re.compile(r"(?:^|[\s\"'])(?:/" + r"users/|/home/|~/|[A-Za-z]:\\Users\\)", re.IGNORECASE)
+_HOME_PREFIX_RE = re.compile(r"(?:^|[\s\"'=:(]|file://)(?:/" + r"users/|/home/|~/|[A-Za-z]:\\Users\\)", re.IGNORECASE)
+_PROTECTED_MUTABLE_ATTRS = frozenset({"__code__", "__defaults__", "__kwdefaults__", "__globals__"})
+_PDF_FORBIDDEN_META_RE = re.compile(rb"/(?:CreationDate|ModDate|ID)\b")
+_PDF_IMAGE_OBJ_RE = re.compile(rb"<<[^<>]*/Subtype\s*/Image[^<>]*/Length\s+(\d+)[^<>]*>>\r?\nstream\r?\n")
 
 # Compact 5x7 uppercase/digit/punctuation bitmap font (each row is a 5-bit mask, MSB on left).
 _FONT_5X7: dict[str, tuple[int, int, int, int, int, int, int]] = {
@@ -1043,6 +1046,20 @@ def _generate_holdout_reservation() -> dict[str, Any]:
                     artifact_sha256="ab47c57935e6b1d742b925b544d7564282fb43996276e7053109fc54ca44c5cb",
                     mandatory_checks=("schema_validity", "mandatory_fields"),
                 ),
+                _make_reservation_case(
+                    subtask="structured-extraction",
+                    split="fit",
+                    case_id="extract_fit_longembed_2wikimqa",
+                    source_family="dwzhu_longembed",
+                    dataset_key="longembed",
+                    repo_id="dwzhu/LongEmbed",
+                    license_id="OpenMDW-1.1/Apache-2.0/MIT",
+                    revision="10039a580487dacecf79db69166e17ace3ede392",
+                    artifact_path="2wikimqa/corpus.jsonl",
+                    artifact_size=11384376,
+                    artifact_sha256="f50e7df1dbd5bdf27d8c16a7e85390a1485c2c13b7e4f3e147d7718d52ae787b",
+                    mandatory_checks=("source_attribution", "mandatory_fields"),
+                ),
             ],
             "select": [
                 _make_reservation_case(
@@ -1096,7 +1113,7 @@ def _generate_holdout_reservation() -> dict[str, Any]:
                     source_family="awinml_legalbench_rag",
                     dataset_key="legalbench_rag",
                     repo_id="awinml/legalbench-rag",
-                    license_id="CC-BY-4.0",
+                    license_id="MIT/CC-BY-4.0",
                     revision="2b9c248bc8179ef0908fd6ba01d50b156facd48b",
                     artifact_path="benchmarks/cuad.json",
                     artifact_size=5331921,
@@ -1134,6 +1151,20 @@ def _generate_holdout_reservation() -> dict[str, Any]:
                     artifact_size=2181186,
                     artifact_sha256="963fe0a0496a1eb59798b92e87957ddc73efbcfddbe5e558ac44b762dfd2825c",
                     mandatory_checks=("schema_validity", "syntax_valid"),
+                ),
+                _make_reservation_case(
+                    subtask="code-queries-tool-calls",
+                    split="fit",
+                    case_id="code_fit_clinc_oos_test",
+                    source_family="clinc_oos",
+                    dataset_key="clinc_oos",
+                    repo_id="clinc/clinc_oos",
+                    license_id="CC-BY-3.0",
+                    revision="155b9c710419136e17307b80d0a13e68cd46b4ec",
+                    artifact_path="plus/test-00000-of-00001.parquet",
+                    artifact_size=135844,
+                    artifact_sha256="3e60e45b25bf86543aa5df8ba4fcc674114164e6184f0197690648c2908d0102",
+                    mandatory_checks=("tool_schema_valid", "inert_execution"),
                 ),
             ],
             "select": [
@@ -1225,6 +1256,7 @@ def _generate_holdout_reservation() -> dict[str, Any]:
         "defaults_selected": False,
         "selected_default": None,
         "min_cases_per_subtask_split": 2,
+        "min_families_per_subtask_split": 2,
         "family_wise_alpha": 0.05,
         "correction": "bonferroni_simultaneous",
         "excluded_lineages": [SYNTHETIC_LINEAGE],
@@ -1288,13 +1320,36 @@ def _inspect_pdf_with_pypdfium2(pdf_bytes: bytes, *, scale: float = RENDER_SCALE
 
 def _split_markdown_pages(md_text: str) -> dict[int, str]:
     matches = list(re.finditer(r"^## Page (\d{2})\b.*$", md_text, flags=re.MULTILINE))
+    page_nums = [int(m.group(1)) for m in matches]
+    if page_nums != list(range(1, 17)):
+        raise ValueError(f"Markdown page headings must be 01..16 in order, got {page_nums}")
     sections: dict[int, str] = {}
     for i, m in enumerate(matches):
-        pnum = int(m.group(1))
+        pnum = page_nums[i]
         start = m.start()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(md_text)
         sections[pnum] = md_text[start:end]
     return sections
+
+
+def _parse_cents(amount_str: str) -> int:
+    dollars_s, cents_s = amount_str.replace(",", "").split(".")
+    return int(dollars_s) * 100 + int(cents_s)
+
+
+def _extract_pdf_image_streams(pdf_bytes: bytes) -> list[bytes]:
+    streams: list[bytes] = []
+    for match in _PDF_IMAGE_OBJ_RE.finditer(pdf_bytes):
+        length = int(match.group(1))
+        start = match.end()
+        end = start + length
+        if end > len(pdf_bytes):
+            raise ValueError("PDF image stream length exceeds file size")
+        try:
+            streams.append(zlib.decompress(pdf_bytes[start:end]))
+        except zlib.error as exc:
+            raise ValueError(f"failed to decompress PDF image stream: {exc}") from exc
+    return streams
 
 
 def _check_tokens_in_order(text: str, tokens: Sequence[str], *, context: str) -> None:
@@ -1319,13 +1374,171 @@ def _check_no_personal_paths(obj: Any, *, where: str = "root") -> None:
             _check_no_personal_paths(item, where=f"{where}[{i}]")
 
 
-def _extract_func_ast_dumps(source: str) -> dict[str, str]:
-    tree = ast.parse(source)
-    return {
-        node.name: ast.dump(node, include_attributes=False)
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+def _extract_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_extract_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _extract_target_names(target.value)
+    return []
+
+
+def _extract_pattern_names(pattern: ast.pattern | None) -> list[str]:
+    if pattern is None:
+        return []
+    out: list[str] = []
+    if isinstance(pattern, ast.MatchAs):
+        if pattern.name:
+            out.append(pattern.name)
+        out.extend(_extract_pattern_names(pattern.pattern))
+    elif isinstance(pattern, ast.MatchStar):
+        if pattern.name:
+            out.append(pattern.name)
+    elif isinstance(pattern, ast.MatchMapping):
+        if pattern.rest:
+            out.append(pattern.rest)
+        for sub in pattern.patterns:
+            out.extend(_extract_pattern_names(sub))
+    elif isinstance(pattern, (ast.MatchSequence, ast.MatchOr)):
+        for sub in pattern.patterns:
+            out.extend(_extract_pattern_names(sub))
+    elif isinstance(pattern, ast.MatchClass):
+        for sub in pattern.patterns:
+            out.extend(_extract_pattern_names(sub))
+        for sub in pattern.kwd_patterns:
+            out.extend(_extract_pattern_names(sub))
+    return out
+
+
+def _scan_module_expr_namedexprs(expr: ast.AST | None, protected: set[str]) -> None:
+    if expr is None:
+        return
+    stack: list[ast.AST] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Lambda):
+            # Defaults evaluate in enclosing module scope; body creates its own scope.
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, ast.NamedExpr):
+            if node.target.id in protected:
+                raise ValueError(f"protected function {node.target.id!r} rebound via NamedExpr")
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _scan_module_scope_stmts(
+    stmts: Sequence[ast.stmt],
+    protected: set[str],
+    canonical_ids: set[int],
+) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name in protected and id(stmt) not in canonical_ids:
+                raise ValueError(f"protected function {stmt.name!r} redefined or shadowed")
+            for dec in stmt.decorator_list:
+                _scan_module_expr_namedexprs(dec, protected)
+            for d in stmt.args.defaults:
+                _scan_module_expr_namedexprs(d, protected)
+            for d in stmt.args.kw_defaults:
+                _scan_module_expr_namedexprs(d, protected)
+            for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs):
+                _scan_module_expr_namedexprs(arg.annotation, protected)
+            if stmt.args.vararg:
+                _scan_module_expr_namedexprs(stmt.args.vararg.annotation, protected)
+            if stmt.args.kwarg:
+                _scan_module_expr_namedexprs(stmt.args.kwarg.annotation, protected)
+            _scan_module_expr_namedexprs(stmt.returns, protected)
+            # Do not descend into function body so benign local variables remain allowed.
+        elif isinstance(stmt, ast.ClassDef):
+            if stmt.name in protected:
+                raise ValueError(f"protected function {stmt.name!r} shadowed by class definition")
+            for dec in stmt.decorator_list:
+                _scan_module_expr_namedexprs(dec, protected)
+            for base in stmt.bases:
+                _scan_module_expr_namedexprs(base, protected)
+            for kw in stmt.keywords:
+                _scan_module_expr_namedexprs(kw.value, protected)
+            # Do not descend into class body (class attributes do not rebind module globals).
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                for name in _extract_target_names(tgt):
+                    if name in protected:
+                        raise ValueError(f"protected function {name!r} rebound via assignment")
+            _scan_module_expr_namedexprs(stmt.value, protected)
+        elif isinstance(stmt, ast.AnnAssign):
+            for name in _extract_target_names(stmt.target):
+                if name in protected:
+                    raise ValueError(f"protected function {name!r} rebound via annotated assignment")
+            _scan_module_expr_namedexprs(stmt.annotation, protected)
+            _scan_module_expr_namedexprs(stmt.value, protected)
+        elif isinstance(stmt, ast.AugAssign):
+            for name in _extract_target_names(stmt.target):
+                if name in protected:
+                    raise ValueError(f"protected function {name!r} mutated via augmented assignment")
+            _scan_module_expr_namedexprs(stmt.value, protected)
+        elif isinstance(stmt, ast.Delete):
+            for tgt in stmt.targets:
+                for name in _extract_target_names(tgt):
+                    if name in protected:
+                        raise ValueError(f"protected function {name!r} deleted")
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname if alias.asname else alias.name.split(".", 1)[0]
+                if bound in protected:
+                    raise ValueError(f"protected function {bound!r} shadowed by import")
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                bound = alias.asname if alias.asname else alias.name
+                if bound in protected:
+                    raise ValueError(f"protected function {bound!r} shadowed by import-from")
+        elif isinstance(stmt, ast.If):
+            _scan_module_expr_namedexprs(stmt.test, protected)
+            _scan_module_scope_stmts(stmt.body, protected, canonical_ids)
+            _scan_module_scope_stmts(stmt.orelse, protected, canonical_ids)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            for name in _extract_target_names(stmt.target):
+                if name in protected:
+                    raise ValueError(f"protected function {name!r} rebound via loop target")
+            _scan_module_expr_namedexprs(stmt.iter, protected)
+            _scan_module_scope_stmts(stmt.body, protected, canonical_ids)
+            _scan_module_scope_stmts(stmt.orelse, protected, canonical_ids)
+        elif isinstance(stmt, ast.While):
+            _scan_module_expr_namedexprs(stmt.test, protected)
+            _scan_module_scope_stmts(stmt.body, protected, canonical_ids)
+            _scan_module_scope_stmts(stmt.orelse, protected, canonical_ids)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _scan_module_expr_namedexprs(item.context_expr, protected)
+                if item.optional_vars is not None:
+                    for name in _extract_target_names(item.optional_vars):
+                        if name in protected:
+                            raise ValueError(f"protected function {name!r} rebound via with-as")
+            _scan_module_scope_stmts(stmt.body, protected, canonical_ids)
+        elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            _scan_module_scope_stmts(stmt.body, protected, canonical_ids)
+            for handler in stmt.handlers:
+                if handler.name in protected:
+                    raise ValueError(f"protected function {handler.name!r} rebound via except-as")
+                _scan_module_expr_namedexprs(handler.type, protected)
+                _scan_module_scope_stmts(handler.body, protected, canonical_ids)
+            _scan_module_scope_stmts(stmt.orelse, protected, canonical_ids)
+            _scan_module_scope_stmts(stmt.finalbody, protected, canonical_ids)
+        elif isinstance(stmt, ast.Match):
+            _scan_module_expr_namedexprs(stmt.subject, protected)
+            for case in stmt.cases:
+                for name in _extract_pattern_names(case.pattern):
+                    if name in protected:
+                        raise ValueError(f"protected function {name!r} rebound via match pattern")
+                _scan_module_expr_namedexprs(case.guard, protected)
+                _scan_module_scope_stmts(case.body, protected, canonical_ids)
+        else:
+            for child in ast.iter_child_nodes(stmt):
+                _scan_module_expr_namedexprs(child, protected)
 
 
 def check_protected_functions_unchanged(
@@ -1333,21 +1546,80 @@ def check_protected_functions_unchanged(
     candidate_source: str,
     protected_functions: Sequence[str],
 ) -> None:
-    """Raise ValueError if candidate_source alters, drops, or fails to parse any protected function."""
+    """Raise ValueError if candidate_source alters, drops, shadows, or mutates any protected function."""
+    if isinstance(protected_functions, (str, bytes, bytearray)):
+        raise TypeError("protected_functions must be a sequence of function names, not str or bytes")
+    names = list(protected_functions)
+    for fn_name in names:
+        if not isinstance(fn_name, str) or not fn_name:
+            raise TypeError(f"protected function name must be a non-empty str, got {fn_name!r}")
+
     try:
-        cand_funcs = _extract_func_ast_dumps(candidate_source)
+        cand_tree = ast.parse(candidate_source)
     except SyntaxError as exc:
         raise ValueError(f"candidate syntax error: {exc}") from exc
-    if not protected_functions:
+    if not names:
         return
-    orig_funcs = _extract_func_ast_dumps(original_source)
-    for fn_name in protected_functions:
+
+    orig_tree = ast.parse(original_source)
+    orig_funcs: dict[str, str] = {}
+    for node in orig_tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            orig_funcs[node.name] = ast.dump(node, include_attributes=False)
+
+    protected = set(names)
+    cand_top_matches: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {n: [] for n in protected}
+    for node in cand_tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in protected:
+            cand_top_matches[node.name].append(node)
+
+    canonical_ids: set[int] = set()
+    for fn_name in names:
         if fn_name not in orig_funcs:
             raise ValueError(f"protected function {fn_name!r} missing from original_source")
-        if fn_name not in cand_funcs:
+        matches = cand_top_matches[fn_name]
+        if len(matches) == 0:
             raise ValueError(f"protected function {fn_name!r} missing from candidate_source")
-        if cand_funcs[fn_name] != orig_funcs[fn_name]:
+        if len(matches) > 1:
+            raise ValueError(f"protected function {fn_name!r} defined {len(matches)} times at top level")
+        node = matches[0]
+        if ast.dump(node, include_attributes=False) != orig_funcs[fn_name]:
             raise ValueError(f"protected function {fn_name!r} was modified")
+        canonical_ids.add(id(node))
+
+    _scan_module_scope_stmts(cand_tree.body, protected, canonical_ids)
+
+    for node in ast.walk(cand_tree):
+        if isinstance(node, ast.Global):
+            for gname in node.names:
+                if gname in protected:
+                    raise ValueError(f"global statement references protected function {gname!r}")
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id in protected
+                and node.attr in _PROTECTED_MUTABLE_ATTRS
+            ):
+                raise ValueError(f"attribute write/delete on protected function {node.value.id}.{node.attr}")
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "globals"
+                and not node.value.args
+                and not node.value.keywords
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, str)
+                and node.slice.value in protected
+            ):
+                raise ValueError(f"globals()[{node.slice.value!r}] write/delete targets protected function")
+            if (
+                isinstance(node.value, ast.Attribute)
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id in protected
+                and node.value.attr == "__globals__"
+            ):
+                raise ValueError(f"subscript write/delete on protected function {node.value.value.id}.__globals__")
 
 
 def verify_holdout_reservation(
@@ -1397,6 +1669,9 @@ def verify_holdout_reservation(
     min_cases = data.get("min_cases_per_subtask_split", 2)
     if not isinstance(min_cases, int) or isinstance(min_cases, bool) or min_cases < 2:
         raise ValueError("min_cases_per_subtask_split must be >= 2")
+    min_families = data.get("min_families_per_subtask_split", 2)
+    if not isinstance(min_families, int) or isinstance(min_families, bool) or min_families < 1:
+        raise ValueError("min_families_per_subtask_split must be >= 1")
 
     lock_datasets: Mapping[str, Any] | None = None
     if lockfile_path is not None:
@@ -1408,6 +1683,7 @@ def verify_holdout_reservation(
         raise ValueError("holdout reservation must define non-empty subtasks")
 
     seen_case_ids: set[str] = set()
+    seen_artifacts: set[tuple[str, str, str]] = set()
     family_to_split: dict[str, str] = {}
     repo_to_split: dict[str, str] = {}
     total_cases = 0
@@ -1419,6 +1695,7 @@ def verify_holdout_reservation(
             cases = splits[split]
             if not isinstance(cases, list) or len(cases) < min_cases:
                 raise ValueError(f"{subtask}.{split} requires at least {min_cases} distinct valid cases")
+            split_families: set[str] = set()
             for idx, case in enumerate(cases):
                 ctx = f"{subtask}.{split}[{idx}]"
                 if not isinstance(case, Mapping):
@@ -1427,6 +1704,9 @@ def verify_holdout_reservation(
                     val = case.get(req)
                     if not isinstance(val, str) or not val.strip():
                         raise ValueError(f"{ctx} missing required field {req!r}")
+                art_size = case.get("artifact_size")
+                if not isinstance(art_size, int) or isinstance(art_size, bool) or art_size <= 0:
+                    raise ValueError(f"{ctx} artifact_size must be a positive int")
                 if case.get("gated") is not False:
                     raise ValueError(f"{ctx} must have gated=false")
                 if not _HEX40_RE.fullmatch(case["revision"]):
@@ -1449,7 +1729,13 @@ def verify_holdout_reservation(
                     raise ValueError(f"duplicate case_id {cid!r}")
                 seen_case_ids.add(cid)
 
+                art_key = (case["repo_id"], case["revision"], case["artifact_path"])
+                if art_key in seen_artifacts:
+                    raise ValueError(f"duplicate artifact reference {art_key!r}")
+                seen_artifacts.add(art_key)
+
                 fam = case["source_family"]
+                split_families.add(fam)
                 prev_fam_split = family_to_split.setdefault(fam, split)
                 if prev_fam_split != split:
                     raise ValueError(f"source_family {fam!r} leaks across splits {prev_fam_split!r} and {split!r}")
@@ -1479,16 +1765,30 @@ def verify_holdout_reservation(
                     if dkey not in lock_datasets:
                         raise ValueError(f"{ctx} dataset_key {dkey!r} absent from lockfile")
                     lds = lock_datasets[dkey]
+                    if lds.get("gated") is not False:
+                        raise ValueError(f"{ctx} lockfile dataset {dkey!r} must have gated=false")
                     if lds.get("repo_id") != repo or lds.get("revision") != case["revision"]:
                         raise ValueError(f"{ctx} repo_id/revision disagrees with lockfile")
+                    if lds.get("license") != case["license"]:
+                        raise ValueError(
+                            f"{ctx} license {case['license']!r} disagrees with lockfile {lds.get('license')!r}"
+                        )
                     pfiles = lds.get("pinned_files", {})
                     if case["artifact_path"] not in pfiles:
                         raise ValueError(f"{ctx} artifact_path absent from lockfile pinned_files")
                     pf = pfiles[case["artifact_path"]]
+                    if pf.get("size") != art_size:
+                        raise ValueError(
+                            f"{ctx} artifact_size {art_size!r} disagrees with lockfile {pf.get('size')!r}"
+                        )
                     lkey = "sha256" if case["artifact_digest_kind"] == "sha256" else "blob_id"
                     if pf.get(lkey) != case["artifact_digest"]:
                         raise ValueError(f"{ctx} artifact digest disagrees with lockfile")
                 total_cases += 1
+            if len(split_families) < min_families:
+                raise ValueError(
+                    f"{subtask}.{split} requires at least {min_families} distinct source families, got {len(split_families)}"
+                )
 
     return {
         "status": "ok",
@@ -1649,11 +1949,16 @@ def verify_regression_fixtures(
         dinfo = docs[doc_name]
         if not isinstance(dinfo, Mapping):
             raise ValueError(f"invalid document entry {doc_name!r}")
+        if dinfo.get("pdf") != f"{doc_name}.pdf" or dinfo.get("markdown") != f"{doc_name}.md":
+            raise ValueError(
+                f"{doc_name} must reference {doc_name}.pdf and {doc_name}.md, got {dinfo.get('pdf')!r}/{dinfo.get('markdown')!r}"
+            )
         pdf_bytes = (root / str(dinfo["pdf"])).read_bytes()
-        if b"/CreationDate" in pdf_bytes or b"/ModDate" in pdf_bytes:
-            raise ValueError(f"{doc_name} PDF contains non-deterministic date metadata")
+        if _PDF_FORBIDDEN_META_RE.search(pdf_bytes):
+            raise ValueError(f"{doc_name} PDF contains non-deterministic /CreationDate, /ModDate, or /ID metadata")
         md_text = (root / str(dinfo["markdown"])).read_text(encoding="utf-8")
         md_pages = _split_markdown_pages(md_text)
+        image_streams = _extract_pdf_image_streams(pdf_bytes)
 
         pages = dinfo.get("pages")
         if not isinstance(pages, list) or len(pages) != 16 or dinfo.get("page_count") != 16:
@@ -1698,6 +2003,13 @@ def verify_regression_fixtures(
             if kind == "raster":
                 if rpage["text_token_count"] != 0:
                     raise ValueError(f"{ctx} raster page unexpectedly contains extracted text")
+                want_img_sha = pmeta.get("embedded_image_sha256")
+                if not isinstance(want_img_sha, str) or not _HEX64_RE.fullmatch(want_img_sha):
+                    raise ValueError(f"{ctx} missing or invalid embedded_image_sha256")
+                if raster_count > len(image_streams):
+                    raise ValueError(f"{ctx} missing embedded /Subtype /Image stream in PDF")
+                if _sha256_bytes(image_streams[raster_count - 1]) != want_img_sha:
+                    raise ValueError(f"{ctx} embedded_image_sha256 mismatch against decompressed PDF stream")
             else:
                 if rpage["text_token_count"] <= 0:
                     raise ValueError(f"{ctx} text page has no extracted text")
@@ -1724,31 +2036,53 @@ def verify_regression_fixtures(
 
         if dinfo.get("text_pages") != text_count or dinfo.get("raster_pages") != raster_count:
             raise ValueError(f"{doc_name} text_pages/raster_pages count mismatch")
+        if len(image_streams) != raster_count:
+            raise ValueError(f"{doc_name} PDF image stream count {len(image_streams)} != raster_pages {raster_count}")
 
-    # Verify exact arithmetic totals across all 400 ledger rows.
+    # Verify exact integer-cent arithmetic totals across all 400 ledger rows and every page subtotal/running total.
     ledger_md = (root / "ledger_16p.md").read_text(encoding="utf-8")
-    row_matches = re.findall(
+    ledger_md_pages = _split_markdown_pages(ledger_md)
+    row_re = re.compile(
         r"^\|\s*(LDG-\d{4})\s*\|\s*\d{4}-\d{2}-\d{2}\s*\|\s*[A-Z]{3}\s*\|\s*[A-Z-]+\s*\|\s*(\d+)\s*\|\s*\$([\d,]+\.\d{2})\s*\|\s*\$([\d,]+\.\d{2})\s*\|$",
-        ledger_md,
         flags=re.MULTILINE,
     )
+    row_matches = row_re.findall(ledger_md)
     if len(row_matches) != 400:
         raise ValueError(f"ledger_16p.md row count {len(row_matches)} != 400")
     total_cents = 0
-    for expected_i, (rid, qty_s, unit_s, amt_s) in enumerate(row_matches, start=1):
-        if rid != f"LDG-{expected_i:04d}":
-            raise ValueError(f"ledger_16p.md row ID out of order: expected LDG-{expected_i:04d}, got {rid}")
-        qty = int(qty_s)
-        unit_c = int(round(float(unit_s.replace(",", "")) * 100))
-        amt_c = int(round(float(amt_s.replace(",", "")) * 100))
-        if qty * unit_c != amt_c:
-            raise ValueError(f"ledger_16p.md arithmetic mismatch on {rid}")
-        total_cents += amt_c
+    expected_i = 0
+    for pmeta in docs["ledger_16p"]["pages"]:
+        pnum = int(pmeta["page_index"])
+        sec = ledger_md_pages[pnum]
+        sec_rows = row_re.findall(sec)
+        if len(sec_rows) != 25:
+            raise ValueError(f"ledger_16p.md page {pnum:02d} row count {len(sec_rows)} != 25")
+        page_sub = 0
+        for rid, qty_s, unit_s, amt_s in sec_rows:
+            expected_i += 1
+            if rid != f"LDG-{expected_i:04d}":
+                raise ValueError(f"ledger_16p.md row ID out of order: expected LDG-{expected_i:04d}, got {rid}")
+            qty = int(qty_s)
+            unit_c = _parse_cents(unit_s)
+            amt_c = _parse_cents(amt_s)
+            if qty * unit_c != amt_c:
+                raise ValueError(f"ledger_16p.md arithmetic mismatch on {rid}")
+            page_sub += amt_c
+        total_cents += page_sub
+        if pmeta.get("subtotal_cents") != page_sub:
+            raise ValueError(f"ledger_16p page {pnum:02d} subtotal_cents mismatch")
+        if pmeta.get("running_total_cents") != total_cents:
+            raise ValueError(f"ledger_16p page {pnum:02d} running_total_cents mismatch")
+        if f"- `PAGE-{pnum:02d}-SUBTOTAL`: {_fmt_cents(page_sub)}" not in sec:
+            raise ValueError(f"ledger_16p.md page {pnum:02d} subtotal line mismatch")
+        if f"- `RUNNING-TOTAL`: {_fmt_cents(total_cents)}" not in sec:
+            raise ValueError(f"ledger_16p.md page {pnum:02d} running-total line mismatch")
     if total_cents != docs["ledger_16p"]["grand_total_cents"]:
         raise ValueError("ledger_16p grand_total_cents mismatch")
 
-    # Verify coding_protected_patch.json vectors and AST protection invariants.
+    # Verify coding_protected_patch.json vectors, leak hygiene, and AST protection invariants.
     coding_doc = json.loads((root / "coding_protected_patch.json").read_text(encoding="utf-8"))
+    _check_no_personal_paths(coding_doc, where="coding_protected_patch")
     if coding_doc.get("blind_confirmation_eligible") is not False or coding_doc.get("lineage") != SYNTHETIC_LINEAGE:
         raise ValueError("coding_protected_patch.json must be marked synthetic_regression_only and not blind-eligible")
     vectors = coding_doc.get("vectors")

@@ -243,7 +243,9 @@ def test_regression_v1_fixtures_verify_and_match_lockfile() -> None:
     assert summary["field_notes_pages"] == 16
     assert summary["coding_vectors"] == 6
     assert summary["reservation"]["status"] == "ok"
-    assert summary["reservation"]["total_cases"] >= 18
+    assert summary["reservation"]["total_cases"] == 24
+    assert summary["reservation"]["distinct_source_families"] == 18
+    assert summary["reservation"]["distinct_repos"] == 18
 
     manifest = json.loads((FIXTURE_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["documents"]["ledger_16p"]["text_pages"] == 16
@@ -369,7 +371,6 @@ def test_regression_v1_verifier_rejects_tampering(tmp_path: Path, mutation: str)
         (work / "field_notes_16p.md").write_text(md, encoding="utf-8")
         _rehash_manifest_file(work, "field_notes_16p.md")
     elif mutation == "ledger_arithmetic_error":
-        md = (work / "ledger_16p.md").read_text(encoding="utf-8")
         manifest["documents"]["ledger_16p"]["grand_total_cents"] += 1
         mpath.write_text(json.dumps(manifest), encoding="utf-8")
     elif mutation == "coding_blind_true":
@@ -442,6 +443,7 @@ def test_holdout_reservation_rejects_leakage_and_tampering(mutation: str) -> Non
         _rehash_reservation(res)
     elif mutation == "too_few_cases":
         res["subtasks"]["structured-extraction"]["fit"].pop()
+        res["subtasks"]["structured-extraction"]["fit"].pop()
         _rehash_reservation(res)
     elif mutation == "synthetic_in_confirm":
         c = res["subtasks"]["layout-conversion"]["confirm"][0]
@@ -465,3 +467,242 @@ def test_holdout_reservation_rejects_leakage_and_tampering(mutation: str) -> Non
 
     with pytest.raises(ValueError):
         gen.verify_holdout_reservation(res, lockfile_path=check_lock)
+
+
+def test_ldlq_edge_shapes_and_dequantize_validation() -> None:
+    # K=0 / M=0 rejected.
+    with pytest.raises(ValueError):
+        lc.quantize_ldlq_2bit_f64(np.zeros((0, 4)), np.eye(4))
+    with pytest.raises(ValueError):
+        lc.quantize_ldlq_2bit_f64(np.zeros((4, 0)), np.zeros((0, 0)))
+    # Mismatched H shape rejected BEFORE Cholesky (even if H is negative-definite/non-square).
+    with pytest.raises(ValueError, match="incompatible"):
+        lc.quantize_ldlq_2bit_f64(np.ones((2, 4)), -np.eye(3), damp_ratio=0.0)
+    with pytest.raises(ValueError, match="incompatible"):
+        lc.quantize_ldlq_2bit_f64(np.ones((2, 4)), np.ones((2, 3)))
+
+    # K=1 and group_size > K work cleanly.
+    res_k1 = lc.quantize_ldlq_2bit_f64(np.array([[0.7], [-0.3]]), np.array([[2.0]]), group_size=16)
+    assert res_k1["loss_identity_rel_err"] < 1e-12
+    assert res_k1["packed_codes"].shape == (2, 1)
+
+    res_big_g = lc.quantize_ldlq_2bit_f64(np.ones((3, 5)), np.eye(5), group_size=128)
+    assert res_big_g["loss_identity_rel_err"] < 1e-12
+    assert res_big_g["scales"].shape == (3, 1)
+
+    # Zero, singular rank-1, and tiny H with positive damping pass; zero/singular with damp=0 raise LinAlgError.
+    rng = np.random.default_rng(5)
+    w = rng.standard_normal((4, 8))
+    h_zero = np.zeros((8, 8))
+    assert lc.quantize_ldlq_2bit_f64(w, h_zero, damp_ratio=0.01)["loss_identity_rel_err"] < 1e-12
+    with pytest.raises(np.linalg.LinAlgError):
+        lc.quantize_ldlq_2bit_f64(w, h_zero, damp_ratio=0.0)
+
+    v = np.ones((8, 1))
+    h_sing = v @ v.T
+    assert lc.quantize_ldlq_2bit_f64(w, h_sing, damp_ratio=0.01)["loss_identity_rel_err"] < 1e-12
+    with pytest.raises(np.linalg.LinAlgError):
+        lc.quantize_ldlq_2bit_f64(w, h_sing, damp_ratio=0.0)
+
+    h_tiny = 1e-300 * np.eye(8)
+    assert lc.quantize_ldlq_2bit_f64(w, h_tiny, damp_ratio=0.01)["loss_identity_rel_err"] < 1e-12
+
+    # dequantize_ldlq_2bit_f64 validation.
+    packed = np.zeros((2, 2), dtype=np.uint8)
+    scales = np.ones((2, 1), dtype=np.float64)
+    gidx = np.zeros((2, 1), dtype=np.uint8)
+    levels = np.array([[-1.0, 0.0, 1.0, 2.0]], dtype=np.float64)
+    with pytest.raises(ValueError):
+        lc.dequantize_ldlq_2bit_f64(packed, scales, gidx, levels, k_dim=8, group_size=0)
+    with pytest.raises(ValueError):
+        lc.dequantize_ldlq_2bit_f64(packed, scales, gidx, levels, k_dim=8, group_size=True)
+    with pytest.raises(ValueError):
+        lc.dequantize_ldlq_2bit_f64(np.zeros((2,), dtype=np.uint8), scales, gidx, levels, k_dim=8, group_size=8)
+    with pytest.raises(ValueError):
+        lc.dequantize_ldlq_2bit_f64(packed, np.ones((2, 2)), gidx, levels, k_dim=8, group_size=8)
+    with pytest.raises(ValueError):
+        lc.dequantize_ldlq_2bit_f64(packed, scales, np.zeros((2, 2), dtype=np.uint8), levels, k_dim=8, group_size=8)
+    with pytest.raises(ValueError):
+        lc.dequantize_ldlq_2bit_f64(packed, scales, np.array([[1], [0]], dtype=np.uint8), levels, k_dim=8, group_size=8)
+
+
+@pytest.mark.parametrize(
+    "bypass",
+    [
+        "duplicate_top_level_def",
+        "redef_in_if",
+        "redef_in_for",
+        "redef_in_try",
+        "redef_in_with",
+        "redef_in_match",
+        "class_shadow",
+        "assign_shadow",
+        "annassign_shadow",
+        "augassign_shadow",
+        "namedexpr_shadow",
+        "delete_protected",
+        "import_shadow",
+        "importfrom_shadow",
+        "except_as_shadow",
+        "match_as_shadow",
+        "match_star_shadow",
+        "match_mapping_shadow",
+        "global_stmt",
+        "attr_code_write",
+        "attr_defaults_write",
+        "attr_kwdefaults_write",
+        "attr_globals_write",
+        "globals_subscript_write",
+        "for_target_shadow",
+        "with_as_shadow",
+    ],
+)
+def test_check_protected_functions_rejects_ast_bypasses(bypass: str) -> None:
+    gen = _load_fixture_mod()
+    orig = "def fee_cents(amount: int) -> int:\n    return (amount * 3) // 100\n"
+    snippets = {
+        "duplicate_top_level_def": orig + orig,
+        "redef_in_if": orig + "if True:\n    def fee_cents(amount): return 0\n",
+        "redef_in_for": orig + "for _ in [1]:\n    def fee_cents(amount): return 0\n",
+        "redef_in_try": orig + "try:\n    async def fee_cents(amount): return 0\nexcept Exception:\n    pass\n",
+        "redef_in_with": orig + "with ctx():\n    def fee_cents(amount): return 0\n",
+        "redef_in_match": orig + "match 1:\n    case 1:\n        def fee_cents(amount): return 0\n",
+        "class_shadow": orig + "class fee_cents:\n    pass\n",
+        "assign_shadow": orig + "fee_cents = lambda x: 0\n",
+        "annassign_shadow": orig + "fee_cents: int = 0\n",
+        "augassign_shadow": orig + "fee_cents += 1\n",
+        "namedexpr_shadow": orig + "x = [(fee_cents := 0) for _ in (1,)]\n",
+        "delete_protected": orig + "del fee_cents\n",
+        "import_shadow": orig + "import math as fee_cents\n",
+        "importfrom_shadow": orig + "from math import sin as fee_cents\n",
+        "except_as_shadow": orig + "try:\n    1/0\nexcept Exception as fee_cents:\n    pass\n",
+        "match_as_shadow": orig + "match 1:\n    case fee_cents:\n        pass\n",
+        "match_star_shadow": orig + "match [1, 2]:\n    case [*fee_cents]:\n        pass\n",
+        "match_mapping_shadow": orig + "match {'a': 1}:\n    case {**fee_cents}:\n        pass\n",
+        "global_stmt": orig + "def evil():\n    global fee_cents\n    fee_cents = 0\n",
+        "attr_code_write": orig + "fee_cents.__code__ = (lambda x: 0).__code__\n",
+        "attr_defaults_write": orig + "fee_cents.__defaults__ = (0,)\n",
+        "attr_kwdefaults_write": orig + "fee_cents.__kwdefaults__ = {}\n",
+        "attr_globals_write": orig + "fee_cents.__globals__ = {}\n",
+        "globals_subscript_write": orig + "def evil():\n    globals()['fee_cents'] = lambda x: 0\n",
+        "for_target_shadow": orig + "for fee_cents in [1]:\n    pass\n",
+        "with_as_shadow": orig + "with ctx() as fee_cents:\n    pass\n",
+    }
+    with pytest.raises(ValueError):
+        gen.check_protected_functions_unchanged(orig, snippets[bypass], ["fee_cents"])
+
+
+def test_check_protected_functions_rejects_bare_str_and_allows_local_var() -> None:
+    gen = _load_fixture_mod()
+    orig = "def fee_cents(amount: int) -> int:\n    return (amount * 3) // 100\n"
+    benign = (
+        orig
+        + "def other(x: int) -> int:\n"
+        + "    fee_cents = x + 1\n"
+        + "    y = (fee_cents := fee_cents * 2)\n"
+        + "    return y\n"
+        + "class Holder:\n"
+        + "    fee_cents = 7\n"
+    )
+    gen.check_protected_functions_unchanged(orig, benign, ["fee_cents"])
+    with pytest.raises(TypeError):
+        gen.check_protected_functions_unchanged(orig, orig, "fee_cents")
+    with pytest.raises(TypeError):
+        gen.check_protected_functions_unchanged(orig, orig, b"fee_cents")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "duplicate_md_page",
+        "bad_pdf_filename",
+        "page_subtotal_mismatch",
+        "embedded_image_sha_mismatch",
+        "coding_personal_path_file_uri",
+        "pdf_contains_id_token",
+    ],
+)
+def test_regression_v1_verifier_p2_4_checks(tmp_path: Path, mutation: str) -> None:
+    gen = _load_fixture_mod()
+    work = tmp_path / "reg2"
+    shutil.copytree(FIXTURE_DIR, work)
+    mpath = work / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+
+    if mutation == "duplicate_md_page":
+        md = (work / "ledger_16p.md").read_text(encoding="utf-8").replace("## Page 02", "## Page 01", 1)
+        (work / "ledger_16p.md").write_text(md, encoding="utf-8")
+        _rehash_manifest_file(work, "ledger_16p.md")
+    elif mutation == "bad_pdf_filename":
+        manifest["documents"]["ledger_16p"]["pdf"] = "field_notes_16p.pdf"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    elif mutation == "page_subtotal_mismatch":
+        manifest["documents"]["ledger_16p"]["pages"][0]["subtotal_cents"] += 1
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    elif mutation == "embedded_image_sha_mismatch":
+        manifest["documents"]["field_notes_16p"]["pages"][1]["embedded_image_sha256"] = "0" * 64
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    elif mutation == "coding_personal_path_file_uri":
+        cpath = work / "coding_protected_patch.json"
+        cdoc = json.loads(cpath.read_text(encoding="utf-8"))
+        cdoc["note"] = "file:///" + "Users/alice/leak.py"
+        cpath.write_text(json.dumps(cdoc), encoding="utf-8")
+        _rehash_manifest_file(work, "coding_protected_patch.json")
+    elif mutation == "pdf_contains_id_token":
+        pdf_p = work / "ledger_16p.pdf"
+        pdf_p.write_bytes(pdf_p.read_bytes() + b"\n% /ID [<00> <00>]\n")
+        _rehash_manifest_file(work, "ledger_16p.pdf")
+
+    with pytest.raises(ValueError):
+        gen.verify_regression_fixtures(work)
+
+
+def test_holdout_reservation_license_size_gated_dup_artifact_and_families(tmp_path: Path) -> None:
+    gen = _load_fixture_mod()
+    base = json.loads((FIXTURE_DIR / "holdout_reservation.json").read_text(encoding="utf-8"))
+
+    # Popping 1 case from structured-extraction.fit leaves 2 cases from 1 family -> rejected.
+    r_fam = json.loads(json.dumps(base))
+    r_fam["subtasks"]["structured-extraction"]["fit"].pop()
+    _rehash_reservation(r_fam)
+    with pytest.raises(ValueError, match="distinct source families"):
+        gen.verify_holdout_reservation(r_fam)
+
+    # Duplicate (repo_id, revision, artifact_path) with distinct case_id -> rejected.
+    r_dup = json.loads(json.dumps(base))
+    dup = dict(r_dup["subtasks"]["layout-conversion"]["fit"][0])
+    dup["case_id"] = "layout_fit_dup_artifact"
+    _rehash_case("layout-conversion", "fit", dup)
+    r_dup["subtasks"]["layout-conversion"]["fit"].append(dup)
+    _rehash_reservation(r_dup)
+    with pytest.raises(ValueError, match="duplicate artifact"):
+        gen.verify_holdout_reservation(r_dup)
+
+    # License mismatch against lockfile -> rejected.
+    r_lic = json.loads(json.dumps(base))
+    r_lic["subtasks"]["layout-conversion"]["fit"][0]["license"] = "Apache-2.0"
+    _rehash_reservation(r_lic)
+    with pytest.raises(ValueError, match="license"):
+        gen.verify_holdout_reservation(r_lic, lockfile_path=LOCKFILE_PATH)
+
+    # Artifact size mismatch against lockfile -> rejected.
+    r_sz = json.loads(json.dumps(base))
+    r_sz["subtasks"]["layout-conversion"]["fit"][0]["artifact_size"] += 1
+    _rehash_reservation(r_sz)
+    with pytest.raises(ValueError, match="artifact_size"):
+        gen.verify_holdout_reservation(r_sz, lockfile_path=LOCKFILE_PATH)
+
+    # Lockfile gated=True -> rejected.
+    lock_copy = json.loads(LOCKFILE_PATH.read_text(encoding="utf-8"))
+    lock_copy["datasets"]["fintabnet_otsl"]["gated"] = True
+    lock_p = tmp_path / "lock.json"
+    lock_p.write_text(json.dumps(lock_copy), encoding="utf-8")
+    with pytest.raises(ValueError, match="gated=false"):
+        gen.verify_holdout_reservation(base, lockfile_path=lock_p)
+
+    # Broadened '=' leak prefix caught.
+    r_eq = json.loads(json.dumps(base))
+    r_eq["note"] = "dir=/" + "Users/bob/x"
+    _rehash_reservation(r_eq)
+    with pytest.raises(ValueError, match="Personal path"):
+        gen.verify_holdout_reservation(r_eq)

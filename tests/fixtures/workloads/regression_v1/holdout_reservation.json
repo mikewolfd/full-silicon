@@ -13,6 +13,7 @@
   "defaults_selected": false,
   "selected_default": null,
   "min_cases_per_subtask_split": 2,
+  "min_families_per_subtask_split": 2,
   "family_wise_alpha": 0.05,
   "correction": "bonferroni_simultaneous",
   "excluded_lineages": [
@@ -284,6 +285,27 @@
           ],
           "artifact_sha256": "ab47c57935e6b1d742b925b544d7564282fb43996276e7053109fc54ca44c5cb",
           "case_sha256": "aa30d9546da16ad3c844a934118d9f80014ed4f3305f91f3fa963435f6944ee4"
+        },
+        {
+          "case_id": "extract_fit_longembed_2wikimqa",
+          "source_family": "dwzhu_longembed",
+          "dataset_key": "longembed",
+          "repo_id": "dwzhu/LongEmbed",
+          "license": "OpenMDW-1.1/Apache-2.0/MIT",
+          "gated": false,
+          "revision": "10039a580487dacecf79db69166e17ace3ede392",
+          "artifact_path": "2wikimqa/corpus.jsonl",
+          "artifact_size": 11384376,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "f50e7df1dbd5bdf27d8c16a7e85390a1485c2c13b7e4f3e147d7718d52ae787b",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "source_attribution",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "f50e7df1dbd5bdf27d8c16a7e85390a1485c2c13b7e4f3e147d7718d52ae787b",
+          "case_sha256": "1ff3911f796dedca18384a9d458ebad5e7d4e355f1e3dd6367784ac306ecefa6"
         }
       ],
       "select": [
@@ -358,7 +380,7 @@
           "source_family": "awinml_legalbench_rag",
           "dataset_key": "legalbench_rag",
           "repo_id": "awinml/legalbench-rag",
-          "license": "CC-BY-4.0",
+          "license": "MIT/CC-BY-4.0",
           "gated": false,
           "revision": "2b9c248bc8179ef0908fd6ba01d50b156facd48b",
           "artifact_path": "benchmarks/cuad.json",
@@ -419,6 +441,27 @@
           ],
           "artifact_sha256": "963fe0a0496a1eb59798b92e87957ddc73efbcfddbe5e558ac44b762dfd2825c",
           "case_sha256": "ef5f71c0b7fc9b6552a541922ce1a09ac1ac0080860d82b5e5bd0e0620bae782"
+        },
+        {
+          "case_id": "code_fit_clinc_oos_test",
+          "source_family": "clinc_oos",
+          "dataset_key": "clinc_oos",
+          "repo_id": "clinc/clinc_oos",
+          "license": "CC-BY-3.0",
+          "gated": false,
+          "revision": "155b9c710419136e17307b80d0a13e68cd46b4ec",
+          "artifact_path": "plus/test-00000-of-00001.parquet",
+          "artifact_size": 135844,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "3e60e45b25bf86543aa5df8ba4fcc674114164e6184f0197690648c2908d0102",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "tool_schema_valid",
+            "inert_execution"
+          ],
+          "artifact_sha256": "3e60e45b25bf86543aa5df8ba4fcc674114164e6184f0197690648c2908d0102",
+          "case_sha256": "7e22cd01899141f45fcbb165acd18f4d25484c74bf5420fdcf3e63ebf10555be"
         }
       ],
       "select": [
@@ -532,5 +575,5 @@
       ]
     }
   },
-  "reservation_sha256": "8c286d82a483ea6dcd5ed59ff9f489a996249912fae2e7bd70825ed30c07784e"
+  "reservation_sha256": "fa438c20e3759c64e0ba358ae0284e50a39f81aca8982c3f132c6997396b11f7"
 }

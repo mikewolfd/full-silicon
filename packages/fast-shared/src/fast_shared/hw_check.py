@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import ctypes
 import fnmatch
 import hashlib
@@ -18,6 +19,7 @@ import plistlib
 import posixpath
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -1561,6 +1563,8 @@ _MTLB_SECTION_HASH_CAP: int = 8 * 1024 * 1024
 _DEFAULT_HEADER_BYTE_HASH_CAP: int = 8 * 1024 * 1024
 _EMPTY_SHA256: str = hashlib.sha256(b"").hexdigest()
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_B64_SHA256_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?$")
+_DRIVE_OR_SCHEME_RE = re.compile(r"^(?:[A-Za-z]:|[A-Za-z][A-Za-z0-9+.-]*://)")
 
 _MH_MAGIC = 0xFEEDFACE
 _MH_CIGAM = 0xCEFAEDFE
@@ -1591,10 +1595,13 @@ def _read_macos_version_and_build_fast() -> tuple[str | None, str | None]:
                 ver = raw_ver.strip()
             if isinstance(raw_build, str) and raw_build.strip():
                 build = raw_build.strip()
-    except (OSError, plistlib.InvalidFileException, ValueError):
+    except (OSError, plistlib.InvalidFileException, KeyError, ValueError):
         pass
     if not ver:
-        mv = platform.mac_ver()[0]
+        try:
+            mv = platform.mac_ver()[0]
+        except (OSError, plistlib.InvalidFileException, KeyError, ValueError):
+            mv = ""
         ver = mv.strip() if isinstance(mv, str) and mv.strip() else None
     if not build:
         raw = _run_cmd(["sw_vers", "-buildVersion"])
@@ -1607,29 +1614,34 @@ def _sanitize_record_relpath(raw: str) -> str:
     s = str(raw)
     if (
         s
-        and s[0] not in ("/", ".")
+        and s[0] not in ("/", ".", "~")
         and "\\" not in s
         and "//" not in s
         and "/." not in s
+        and ":" not in s
     ):
         return s
-    raw_posix = s.replace("\\", "/")
-    if raw_posix.startswith("/"):
-        tag = hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
-        base = posixpath.basename(raw_posix) or "entry"
+
+    def _external_key(raw_str: str, posix_str: str) -> str:
+        tag = hashlib.sha256(raw_str.encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
+        base = posixpath.basename(posix_str.rstrip("/"))
+        if base in ("", ".", "..", "~") or ":" in base:
+            base = "entry"
         return f"external/{tag}/{base}"
+
+    raw_posix = s.replace("\\", "/")
+    if raw_posix.startswith(("/", "~")) or _DRIVE_OR_SCHEME_RE.match(raw_posix):
+        return _external_key(s, raw_posix)
     norm = posixpath.normpath(raw_posix)
     while norm.startswith("./"):
         norm = norm[2:]
-    if not norm or norm == "." or norm.startswith("/") or norm == ".." or norm.startswith("../"):
-        tag = hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
-        base = posixpath.basename(raw_posix) or "entry"
-        return f"external/{tag}/{base}"
+    if not norm or norm in (".", "..", "~") or norm.startswith(("/", "../", "~")):
+        return _external_key(s, raw_posix)
     return norm
 
 
 def _decode_record_sha256(raw_hash: Any) -> str | None:
-    """Decode a PEP 376 FileHash (urlsafe base64 sha256) or 64-char hex string into lowercase hex."""
+    """Decode a PEP 376 SHA-256 FileHash or 64-char hex digest strictly into lowercase 64-hex or None."""
     if raw_hash is None:
         return None
     if isinstance(raw_hash, str):
@@ -1638,16 +1650,20 @@ def _decode_record_sha256(raw_hash: Any) -> str | None:
             return None
         if val.startswith("sha256="):
             val = val[7:]
-        low = val.lower()
-        if _HEX64_RE.fullmatch(low):
-            return low
-        try:
-            decoded = base64.urlsafe_b64decode(val + "=" * (-len(val) % 4))
-            if len(decoded) == 32:
-                return decoded.hex()
-        except Exception:
-            pass
-        return val
+        elif "=" in val and not _B64_SHA256_RE.fullmatch(val):
+            return None
+        if len(val) == 64:
+            low = val.lower()
+            if _HEX64_RE.fullmatch(low):
+                return low
+        if _B64_SHA256_RE.fullmatch(val):
+            try:
+                decoded = base64.urlsafe_b64decode(val + "=" * (-len(val) % 4))
+                if len(decoded) == 32:
+                    return decoded.hex()
+            except ValueError:
+                return None
+        return None
     mode = getattr(raw_hash, "mode", None)
     val = getattr(raw_hash, "value", None)
     if str(mode or "").lower() != "sha256" or not isinstance(val, str) or not val:
@@ -1666,11 +1682,17 @@ def _matches_header_glob(relpath: str, header_globs: Sequence[str]) -> bool:
 
 
 def _sha256_file_mmap(path: str, size: int) -> str:
-    """Hash a whole file via zero-copy mmap (handles 0-byte files safely)."""
+    """Hash a whole regular file via zero-copy mmap, refreshing size via fstat after open."""
     if size <= 0:
         return _EMPTY_SHA256
     with open(path, "rb") as fh:
-        with mmap.mmap(fh.fileno(), size, access=mmap.ACCESS_READ) as mm:
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise OSError("not a regular file")
+        cur_size = int(st_fd.st_size)
+        if cur_size <= 0:
+            return _EMPTY_SHA256
+        with mmap.mmap(fh.fileno(), cur_size, access=mmap.ACCESS_READ) as mm:
             return hashlib.sha256(mm).hexdigest()
 
 
@@ -1741,6 +1763,18 @@ def _parse_macho_headers_from_stream(fh: Any, head: bytes, size: int) -> tuple[s
     return hdr_hasher.hexdigest(), sorted(dict.fromkeys(uuids))
 
 
+def _empty_macho_details(*, full: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "header_sha256": _EMPTY_SHA256,
+        "lc_uuids": [],
+        "lc_uuid": None,
+        "sha256": _EMPTY_SHA256,
+    }
+    if full:
+        out["full_sha256"] = _EMPTY_SHA256
+    return out
+
+
 def _inspect_macho_binary(path: str, size: int, *, full: bool) -> dict[str, Any]:
     """Hash Mach-O header/load commands (or full file via mmap in full mode) and extract LC_UUID(s).
 
@@ -1748,22 +1782,23 @@ def _inspect_macho_binary(path: str, size: int, *, full: bool) -> dict[str, Any]
     AMFI/EndpointSecurity `mmap` hook latency spikes (~5-13 ms per Mach-O mapping).
     """
     if size <= 0:
-        out: dict[str, Any] = {
-            "header_sha256": _EMPTY_SHA256,
-            "lc_uuids": [],
-            "lc_uuid": None,
-            "sha256": _EMPTY_SHA256,
-        }
-        if full:
-            out["full_sha256"] = _EMPTY_SHA256
-        return out
+        return _empty_macho_details(full=full)
 
     with open(path, "rb") as fh:
-        head = fh.read(min(size, _DEFAULT_MACHO_HEADER_BYTES))
-        header_sha, uniq_uuids = _parse_macho_headers_from_stream(fh, head, size)
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise OSError("not a regular file")
+        cur_size = int(st_fd.st_size)
+        if cur_size <= 0:
+            return _empty_macho_details(full=full)
+        head = fh.read(min(cur_size, _DEFAULT_MACHO_HEADER_BYTES))
+        header_sha, uniq_uuids = _parse_macho_headers_from_stream(fh, head, cur_size)
         full_sha: str | None = None
         if full:
-            with mmap.mmap(fh.fileno(), size, access=mmap.ACCESS_READ) as mm:
+            map_size = int(os.fstat(fh.fileno()).st_size)
+            if map_size <= 0:
+                return _empty_macho_details(full=full)
+            with mmap.mmap(fh.fileno(), map_size, access=mmap.ACCESS_READ) as mm:
                 full_sha = hashlib.sha256(mm).hexdigest()
 
     out = {
@@ -1777,34 +1812,44 @@ def _inspect_macho_binary(path: str, size: int, *, full: bool) -> dict[str, Any]
     return out
 
 
+def _empty_metallib_details(*, full: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "mtlb_magic": False,
+        "mtlb_file_size": None,
+        "mtlb_sections": {},
+        "mtlb_metadata_sha256": _EMPTY_SHA256,
+        "sha256": _EMPTY_SHA256,
+    }
+    if full:
+        out["full_sha256"] = _EMPTY_SHA256
+    return out
+
+
 def _inspect_metallib_binary(path: str, size: int, *, full: bool) -> dict[str, Any]:
     """Hash MTLB header + bounded function-list/metadata tables (or full file in full mode)."""
     if size <= 0:
-        out: dict[str, Any] = {
-            "mtlb_magic": False,
-            "mtlb_file_size": None,
-            "mtlb_sections": {},
-            "mtlb_metadata_sha256": _EMPTY_SHA256,
-            "sha256": _EMPTY_SHA256,
-        }
-        if full:
-            out["full_sha256"] = _EMPTY_SHA256
-        return out
+        return _empty_metallib_details(full=full)
 
     with open(path, "rb") as fh:
-        hdr = fh.read(min(size, _MTLB_HEADER_BYTES))
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise OSError("not a regular file")
+        cur_size = int(st_fd.st_size)
+        if cur_size <= 0:
+            return _empty_metallib_details(full=full)
+        hdr = fh.read(min(cur_size, _MTLB_HEADER_BYTES))
         is_mtlb = len(hdr) >= _MTLB_HEADER_BYTES and hdr[:4] == b"MTLB"
         mtlb_file_size: int | None = None
         sections: dict[str, list[int]] = {}
         ranges: list[tuple[int, int]] = []
-        max_end = min(size, _DEFAULT_MACHO_HEADER_BYTES) if not is_mtlb else _MTLB_HEADER_BYTES
+        max_end = min(cur_size, _DEFAULT_MACHO_HEADER_BYTES) if not is_mtlb else _MTLB_HEADER_BYTES
         if is_mtlb:
             mtlb_file_size = int(struct.unpack_from("<Q", hdr, 0x10)[0])
             for sec_name, off_pos in (("func_list", 0x18), ("public_meta", 0x28), ("private_meta", 0x38)):
                 sec_off, sec_sz = struct.unpack_from("<QQ", hdr, off_pos)
                 hashed = 0
-                if 0 < sec_sz and sec_off < size:
-                    end = min(size, sec_off + sec_sz)
+                if 0 < sec_sz and sec_off < cur_size:
+                    end = min(cur_size, sec_off + sec_sz)
                     span = end - sec_off
                     if span <= _MTLB_SECTION_HASH_CAP:
                         ranges.append((sec_off, end))
@@ -1813,18 +1858,23 @@ def _inspect_metallib_binary(path: str, size: int, *, full: bool) -> dict[str, A
                             max_end = end
                 sections[sec_name] = [int(sec_off), int(sec_sz), int(hashed)]
 
-        map_len = size if full else max_end
+        live_size = int(os.fstat(fh.fileno()).st_size)
+        if live_size <= 0:
+            return _empty_metallib_details(full=full)
+        map_len = live_size if full else min(live_size, max_end)
         with mmap.mmap(fh.fileno(), map_len, access=mmap.ACCESS_READ) as mm:
             with memoryview(mm) as mv:
+                mv_len = len(mv)
                 meta_hasher = hashlib.sha256()
-                if is_mtlb:
+                if is_mtlb and mv_len >= _MTLB_HEADER_BYTES:
                     with mv[:_MTLB_HEADER_BYTES] as hdr_mv:
                         meta_hasher.update(hdr_mv)
                     for start, end in ranges:
-                        with mv[start:end] as sec_mv:
-                            meta_hasher.update(sec_mv)
+                        if start < mv_len:
+                            with mv[start : min(end, mv_len)] as sec_mv:
+                                meta_hasher.update(sec_mv)
                 else:
-                    with mv[: min(len(mv), _DEFAULT_MACHO_HEADER_BYTES)] as head_mv:
+                    with mv[: min(mv_len, _DEFAULT_MACHO_HEADER_BYTES)] as head_mv:
                         meta_hasher.update(head_mv)
                 meta_sha = meta_hasher.hexdigest()
                 full_sha = hashlib.sha256(mv).hexdigest() if full else None
@@ -1863,48 +1913,60 @@ def _iter_dist_record_entries(dist_obj: Any) -> tuple[str, list[tuple[str, str, 
             entries.append((raw_rel, abs_path, rec_hash))
         return version, entries
 
-    version = str(getattr(dist_obj, "version", "") or "unknown")
+    try:
+        version = str(getattr(dist_obj, "version", "") or "unknown")
+    except (OSError, UnicodeDecodeError, ValueError, csv.Error):
+        version = "unknown"
     meta_path = getattr(dist_obj, "_path", None)
     root = str(meta_path.parent) if meta_path is not None and hasattr(meta_path, "parent") else None
     if meta_path is not None and root is not None:
         rec_path = os.path.join(str(meta_path), "RECORD")
         try:
-            with open(rec_path, "r", encoding="utf-8") as fh:
+            with open(rec_path, "r", encoding="utf-8", newline="") as fh:
                 entries = []
                 sep = os.sep
                 for line in fh:
-                    if not line or line[0] == "\n":
+                    if not line or "\x00" in line:
                         continue
-                    if line[0] == '"':
-                        import csv
-
-                        row = next(csv.reader([line]), None)
+                    line_s = line.rstrip("\r\n")
+                    if not line_s:
+                        continue
+                    if line_s[0] == '"':
+                        row = next(csv.reader([line_s]), None)
                         if not row:
                             continue
                         raw_rel = row[0]
                         raw_h = row[1] if len(row) > 1 else ""
                     else:
-                        raw_rel, _, rest = line.partition(",")
+                        raw_rel, _, rest = line_s.partition(",")
                         raw_h, _, _ = rest.partition(",")
+                    if not raw_rel or "\x00" in raw_rel:
+                        continue
                     rec_hash = _decode_record_sha256(raw_h) if raw_h else None
                     abs_path = f"{root}{sep}{raw_rel}" if not raw_rel.startswith(sep) else raw_rel
                     entries.append((raw_rel, abs_path, rec_hash))
                 return version, entries
-        except OSError:
+        except (OSError, UnicodeDecodeError, ValueError, csv.Error):
             pass
 
     locate = getattr(dist_obj, "locate_file", None)
     entries = []
-    for item in getattr(dist_obj, "files", None) or ():
-        raw_rel = str(item)
-        rec_hash = _decode_record_sha256(getattr(item, "hash", None))
-        if root is not None:
-            abs_path = os.path.join(root, raw_rel)
-        elif callable(locate):
-            abs_path = os.fspath(locate(item))
-        else:
-            abs_path = raw_rel
-        entries.append((raw_rel, abs_path, rec_hash))
+    try:
+        dist_files = getattr(dist_obj, "files", None) or ()
+        for item in dist_files:
+            raw_rel = str(item)
+            if not raw_rel or "\x00" in raw_rel:
+                continue
+            rec_hash = _decode_record_sha256(getattr(item, "hash", None))
+            if root is not None:
+                abs_path = os.path.join(root, raw_rel)
+            elif callable(locate):
+                abs_path = os.fspath(locate(item))
+            else:
+                abs_path = raw_rel
+            entries.append((raw_rel, abs_path, rec_hash))
+    except (OSError, UnicodeDecodeError, ValueError, csv.Error):
+        return version, []
     return version, entries
 
 
@@ -1970,10 +2032,13 @@ def fingerprint_mlx_from_records(
         version, entries = _iter_dist_record_entries(dist_obj)
         packages[str(dist_name)] = version
         for raw_rel, abs_path, rec_sha in entries:
-            if raw_rel.endswith(_BINARY_FINGERPRINT_SUFFIXES):
-                binary_candidates.append((_sanitize_record_relpath(raw_rel), str(dist_name), abs_path, rec_sha))
-            elif header_globs and _matches_header_glob(raw_rel, header_globs):
-                header_candidates.append((_sanitize_record_relpath(raw_rel), str(dist_name), abs_path, rec_sha))
+            if not raw_rel or "\x00" in raw_rel or "\x00" in abs_path:
+                continue
+            rel = _sanitize_record_relpath(raw_rel)
+            if rel.endswith(_BINARY_FINGERPRINT_SUFFIXES):
+                binary_candidates.append((rel, str(dist_name), abs_path, rec_sha))
+            elif header_globs and _matches_header_glob(rel, header_globs):
+                header_candidates.append((rel, str(dist_name), abs_path, rec_sha))
 
     binary_candidates.sort(key=lambda row: (row[0], row[1]))
     header_candidates.sort(key=lambda row: (row[0], row[1]))
@@ -1985,23 +2050,39 @@ def fingerprint_mlx_from_records(
         kind = "metallib" if rel.endswith(".metallib") else "macho"
         try:
             st = os.stat(abs_path)
-        except OSError:
-            binaries[key] = {
+            if not stat.S_ISREG(st.st_mode):
+                binaries[key] = {
+                    "distribution": dist_name,
+                    "kind": kind,
+                    "missing": False,
+                    "unreadable": True,
+                    "record_sha256": rec_sha,
+                    "size": None,
+                    "mtime_ns": None,
+                    "sha256": None,
+                }
+                continue
+            size = int(st.st_size)
+            details = (
+                _inspect_metallib_binary(abs_path, size, full=full)
+                if kind == "metallib"
+                else _inspect_macho_binary(abs_path, size, full=full)
+            )
+        except (OSError, ValueError) as exc:
+            is_missing = isinstance(exc, (FileNotFoundError, NotADirectoryError))
+            rec_err: dict[str, Any] = {
                 "distribution": dist_name,
                 "kind": kind,
-                "missing": True,
+                "missing": is_missing,
                 "record_sha256": rec_sha,
                 "size": None,
                 "mtime_ns": None,
                 "sha256": None,
             }
+            if not is_missing:
+                rec_err["unreadable"] = True
+            binaries[key] = rec_err
             continue
-        size = int(st.st_size)
-        details = (
-            _inspect_metallib_binary(abs_path, size, full=full)
-            if kind == "metallib"
-            else _inspect_macho_binary(abs_path, size, full=full)
-        )
         binaries[key] = {
             "distribution": dist_name,
             "kind": kind,
@@ -2018,6 +2099,8 @@ def fingerprint_mlx_from_records(
         byte_sha: str | None = None
         try:
             st = os.stat(abs_path)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("not a regular file")
             size_val: int | None = int(st.st_size)
             mtime_val: int | None = int(st.st_mtime_ns)
             missing = False
@@ -2026,9 +2109,10 @@ def fingerprint_mlx_from_records(
             elif rec_sha is None and size_val <= remaining_hdr_bytes:
                 byte_sha = _sha256_file_mmap(abs_path, size_val)
                 remaining_hdr_bytes -= size_val
-        except OSError:
+        except (OSError, ValueError):
             size_val = None
             mtime_val = None
+            byte_sha = None
             missing = True
         headers_hasher.update(
             json.dumps([rel, size_val, mtime_val, rec_sha, byte_sha, missing], separators=(",", ":")).encode("utf-8")

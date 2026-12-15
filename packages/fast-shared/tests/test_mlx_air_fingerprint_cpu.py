@@ -332,3 +332,169 @@ def test_live_runtime_zero_mlx_fresh_subprocess_and_strict_embed(monkeypatch: py
     assert "elapsed_ms" not in h1["mlx_runtime_fingerprint"]
     assert h1["mlx_runtime_fingerprint"] == fp_det_1
     assert str(Path.home()) not in json.dumps(h1["mlx_runtime_fingerprint"])
+
+
+def test_decode_record_sha256_strict_and_md5_rejected() -> None:
+    assert _decode_record_sha256("md5=d41d8cd98f00b204e9800998ecf8427e") is None
+    assert _decode_record_sha256("sha512=" + "a" * 86) is None
+    assert _decode_record_sha256("sha256=") is None
+    assert _decode_record_sha256("not_a_valid_digest") is None
+    assert _decode_record_sha256("sha256=short") is None
+    assert _decode_record_sha256("sha256=" + "A" * 42 + "==") is None
+    assert _decode_record_sha256("sha256=" + "!" * 43) is None
+    # Valid 43-char urlsafe base64 (with and without single '=' padding) still decodes.
+    raw = b"strict-b64-check"
+    b64 = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+    assert _decode_record_sha256(b64) == hashlib.sha256(raw).hexdigest()
+    assert _decode_record_sha256(b64.rstrip("=")) == hashlib.sha256(raw).hexdigest()
+    assert _decode_record_sha256(f"sha256={b64}") == hashlib.sha256(raw).hexdigest()
+
+
+def test_md5_record_hash_does_not_disable_editable_header_hashing(tmp_path: Path) -> None:
+    hdr = tmp_path / "mlx" / "include" / "a.h"
+    hdr.parent.mkdir(parents=True)
+    hdr.write_bytes(b"// v1\n")
+    dmap = {
+        "mlx-metal": {
+            "version": "0.32.4",
+            "root": tmp_path,
+            "files": [{"path": "mlx/include/a.h", "hash": "md5=d41d8cd98f00b204e9800998ecf8427e"}],
+        }
+    }
+    fp1 = fingerprint_mlx_from_records(dmap, mode="fast", macos_version="26.6", macos_build="25G")
+    _write_preserve_mtime(hdr, b"// v2\n")
+    fp2 = fingerprint_mlx_from_records(dmap, mode="fast", macos_version="26.6", macos_build="25G")
+    assert fp1["headers_digest_sha256"] != fp2["headers_digest_sha256"]
+
+
+def test_sanitize_relpath_tilde_drive_scheme_dot_and_normalized_glob(tmp_path: Path) -> None:
+    from fast_shared.hw_check import _sanitize_record_relpath
+
+    for raw in ("~", "~/secret/a.h", "C:\\secret\\b.h", "file:///etc/c.h", "foo/..", "..", ".", "///", "a/b/../.."):
+        out = _sanitize_record_relpath(raw)
+        assert out.startswith("external/"), f"{raw!r} -> {out!r}"
+        assert "secret" not in out and "etc" not in out
+    assert _sanitize_record_relpath("foo/..").endswith("/entry")
+    assert _sanitize_record_relpath("///").endswith("/entry")
+    assert _sanitize_record_relpath(".").endswith("/entry")
+
+    # header_globs matches against normalized relpath (leading './' stripped).
+    hdr = tmp_path / "mlx" / "include" / "norm.hpp"
+    hdr.parent.mkdir(parents=True)
+    hdr.write_bytes(b"#pragma once\n")
+    dmap = {
+        "mlx-metal": {
+            "version": "0.32.4",
+            "root": tmp_path,
+            "files": [{"path": "./mlx/include/norm.hpp"}],
+        }
+    }
+    fp = fingerprint_mlx_from_records(dmap, header_globs=("mlx/include/*.hpp",), macos_version="26.6", macos_build="25G")
+    assert fp["header_count"] == 1
+
+
+def test_unhandled_io_corrupt_record_nul_dir_chmod_mmap_shrink_and_plist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fast_shared.hw_check as hc
+
+    # 1. Invalid UTF-8 RECORD file & corrupt METADATA via real PathDistribution-like object.
+    dist_bad_utf8 = tmp_path / "mlx_bad-0.1.dist-info"
+    dist_bad_utf8.mkdir()
+    (dist_bad_utf8 / "METADATA").write_bytes(b"\xff\xfeName: bad\n")
+    (dist_bad_utf8 / "RECORD").write_bytes(b"mlx/lib/\xff\xfe.dylib,sha256=abc,1\n")
+    pd_bad = importlib.metadata.PathDistribution(dist_bad_utf8)
+    fp_utf8 = fingerprint_mlx_from_records({"mlx-bad": pd_bad}, macos_version="26.6", macos_build="25G")
+    assert fp_utf8["status"] == "ok"
+    assert fp_utf8["binaries"] == {}
+
+    # 2. RECORD with NUL byte path, CRLF comma-less line, and valid file.
+    dist_nul = tmp_path / "mlx_nul-0.2.dist-info"
+    dist_nul.mkdir()
+    (dist_nul / "METADATA").write_text("Name: mlx-nul\nVersion: 0.2.0\n", encoding="utf-8")
+    good_hdr = tmp_path / "mlx" / "good.h"
+    good_hdr.parent.mkdir(parents=True, exist_ok=True)
+    good_hdr.write_bytes(b"// ok\n")
+    (dist_nul / "RECORD").write_bytes(
+        b"mlx/bad\x00.dylib,sha256=aaa,10\r\n"
+        b"mlx/good.h\r\n"
+        b"\"mlx/quoted,bad\x00.h\",,1\r\n"
+    )
+    pd_nul = importlib.metadata.PathDistribution(dist_nul)
+    fp_nul = fingerprint_mlx_from_records({"mlx-nul": pd_nul}, macos_version="26.6", macos_build="25G")
+    assert fp_nul["header_count"] == 1
+    assert fp_nul["binaries"] == {}
+
+    # 3. Directory named .dylib, 0000-mode .metallib, and directory named .h.
+    dir_dylib = tmp_path / "mlx" / "lib" / "dir.dylib"
+    dir_dylib.mkdir(parents=True, exist_ok=True)
+    dir_hdr = tmp_path / "mlx" / "include" / "dir.h"
+    dir_hdr.mkdir(parents=True, exist_ok=True)
+    locked_mlib = tmp_path / "mlx" / "lib" / "locked.metallib"
+    locked_mlib.write_bytes(b"MTLB" + b"\x00" * 100)
+    os.chmod(locked_mlib, 0o000)
+    try:
+        dmap_fs = {
+            "mlx-metal": {
+                "version": "0.32.4",
+                "root": tmp_path,
+                "files": [
+                    {"path": "mlx/lib/dir.dylib"},
+                    {"path": "mlx/lib/locked.metallib"},
+                    {"path": "mlx/include/dir.h"},
+                    {"path": "mlx/lib/nul\x00.so"},
+                ],
+            }
+        }
+        fp_fs = fingerprint_mlx_from_records(dmap_fs, mode="fast", macos_version="26.6", macos_build="25G")
+        assert fp_fs["binaries"]["mlx/lib/dir.dylib"]["unreadable"] is True
+        if os.geteuid() != 0:
+            assert fp_fs["binaries"]["mlx/lib/locked.metallib"]["unreadable"] is True
+        assert "mlx/lib/nul\x00.so" not in fp_fs["binaries"]
+        assert fp_fs["header_count"] == 1
+    finally:
+        os.chmod(locked_mlib, 0o644)
+
+    # 4. File shrinks between stat and mmap (both truncate-to-0 and ValueError from mmap.mmap).
+    shrink_mlib = tmp_path / "mlx" / "lib" / "shrink.metallib"
+    shrink_mlib.write_bytes(_make_mtlb(b"A" * 32, b"B" * 16, b"C" * 16, b"D" * 32))
+    shrink_hdr = tmp_path / "mlx" / "include" / "shrink.h"
+    shrink_hdr.write_bytes(b"// hdr\n")
+    dmap_sh = {
+        "mlx-metal": {
+            "version": "0.32.4",
+            "root": tmp_path,
+            "files": [{"path": "mlx/lib/shrink.metallib"}, {"path": "mlx/include/shrink.h"}],
+        }
+    }
+    real_mmap = hc.mmap.mmap
+
+    def _raising_mmap(*args, **kwargs):
+        raise ValueError("mmap length is greater than file size")
+
+    monkeypatch.setattr(hc.mmap, "mmap", _raising_mmap)
+    fp_sh_err = fingerprint_mlx_from_records(dmap_sh, mode="fast", macos_version="26.6", macos_build="25G")
+    assert fp_sh_err["binaries"]["mlx/lib/shrink.metallib"]["unreadable"] is True
+    assert fp_sh_err["header_count"] == 1
+    monkeypatch.setattr(hc.mmap, "mmap", real_mmap)
+
+    # Simulate stale stat reporting 512 bytes after file was truncated to 0.
+    shrink_mlib.write_bytes(b"")
+    details_zero = hc._inspect_metallib_binary(str(shrink_mlib), 512, full=False)
+    assert details_zero["sha256"] == _EMPTY_SHA256
+    assert hc._sha256_file_mmap(str(shrink_mlib), 512) == _EMPTY_SHA256
+
+    # 5. Corrupt SystemVersion.plist + failing platform.mac_ver() falls back without raising.
+    corrupt_plist = tmp_path / "corrupt.plist"
+    corrupt_plist.write_bytes(b"not a plist")
+    real_open = open
+
+    def _fake_open(path, *args, **kwargs):
+        if str(path) == "/System/Library/CoreServices/SystemVersion.plist":
+            return real_open(corrupt_plist, *args, **kwargs)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", _fake_open)
+    monkeypatch.setattr(hc.platform, "mac_ver", lambda: (_ for _ in ()).throw(hc.plistlib.InvalidFileException()))
+    monkeypatch.setattr(hc, "_run_cmd", lambda _argv: "")
+    assert hc._read_macos_version_and_build_fast() == (None, None)
