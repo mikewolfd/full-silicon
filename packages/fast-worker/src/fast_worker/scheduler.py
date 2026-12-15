@@ -528,9 +528,51 @@ class BoPFAgedSJFPolicy:
             )
 
         # 5. Soft thermal / CLTM / swap / VM pressure backpressure.
+        is_gpu = job.workload_class in GPU_WORKLOAD_CLASSES
+        is_gpu_or_strict = is_gpu or is_strict
+        evict_mem_gb = max(0.0, float(getattr(tel, "evictable_server_mem_gb", 0.0) or 0.0))
+        has_evict_servers = bool(getattr(tel, "has_evictable_servers", False))
+        reclaimable_res_gb = 0.0
+        if is_gpu and tel.resident_mem_gb and tel.resident_mem_gb > 0.0:
+            reclaimable_res_gb = float(tel.resident_mem_gb)
+            res_fp = getattr(tel, "resident_footprint_gb", None)
+            if res_fp is not None and float(res_fp) >= 0.0:
+                reclaimable_res_gb = min(reclaimable_res_gb, float(res_fp))
+        total_reclaim_gb = reclaimable_res_gb + evict_mem_gb
         pressured, critical, pressure_reason = self._is_node_pressured(node)
         if critical:
             return AdmissionDecision(False, f"critical_pressure:{pressure_reason}")
+        if (
+            pressured
+            and is_gpu_or_strict
+            and pressure_reason.startswith("uma_over_cap(")
+            and (total_reclaim_gb > 0.0 or has_evict_servers)
+            and tel.free_uma_gb is not None
+            and node.caps.mem_gb > 0.0
+        ):
+            evict_relieves_uma = True
+            if not (has_evict_servers and evict_mem_gb <= 0.0):
+                proj_free = min(float(node.caps.mem_gb), float(tel.free_uma_gb) + total_reclaim_gb)
+                proj_used_frac = (float(node.caps.mem_gb) - proj_free) / float(node.caps.mem_gb)
+                evict_relieves_uma = proj_used_frac <= float(cfg.max_uma_fraction) + 1e-9
+            if evict_relieves_uma:
+                # Re-check only the non-UMA pressure signals ordered after uma_over_cap.
+                swap_disabled_p = tel.swap_total_mib is not None and float(tel.swap_total_mib) <= 0.0
+                swap_delta_p = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
+                if (
+                    not swap_disabled_p
+                    and tel.swap_free_mib is not None
+                    and cfg.min_free_swap_mb > 0.0
+                    and float(tel.swap_free_mib) + 1e-9 < float(cfg.min_free_swap_mb)
+                ):
+                    pressure_reason = (
+                        f"low_free_swap({float(tel.swap_free_mib):.1f}<{float(cfg.min_free_swap_mb):.1f})"
+                    )
+                elif swap_delta_p > cfg.swap_delta_halt_mib:
+                    pressure_reason = f"swap_delta({swap_delta_p:.1f}>{cfg.swap_delta_halt_mib:.1f})"
+                else:
+                    pressured = False
+                    pressure_reason = ""
         cltm_cooldown_reason: str | None = None
         if pressured and job.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED):
             return AdmissionDecision(False, f"pressured_backpressure:{pressure_reason}")
@@ -670,11 +712,32 @@ class BoPFAgedSJFPolicy:
             if tel.free_uma_gb is not None
             else max(0.0, node.caps.mem_gb - active_mem_gb)
         )
-        if effective_free_uma + 1e-9 < job.min_free_mem_gb:
-            return AdmissionDecision(
-                False,
-                f"free_uma_below_floor({effective_free_uma:.1f}<{job.min_free_mem_gb:.1f})",
+        if tel.free_uma_gb is not None and reclaimable_res_gb > 0.0:
+            # Agent synchronously retires or reuses its idle resident GPU worker before launch.
+            # Credit is already capped by measured footprint when available to avoid over-crediting.
+            effective_free_uma = (
+                min(float(node.caps.mem_gb), effective_free_uma + reclaimable_res_gb)
+                if node.caps.mem_gb > 0.0
+                else effective_free_uma + reclaimable_res_gb
             )
+        required_free_uma_gb = max(float(job.min_free_mem_gb), float(job.mem_gb))
+        if effective_free_uma + 1e-9 < required_free_uma_gb:
+            can_evict_to_fit = False
+            if tel.free_uma_gb is not None and is_gpu_or_strict:
+                if evict_mem_gb > 0.0:
+                    projected_free = (
+                        min(float(node.caps.mem_gb), effective_free_uma + evict_mem_gb)
+                        if node.caps.mem_gb > 0.0
+                        else effective_free_uma + evict_mem_gb
+                    )
+                    can_evict_to_fit = projected_free + 1e-9 >= required_free_uma_gb
+                elif has_evict_servers:
+                    can_evict_to_fit = True
+            if not can_evict_to_fit:
+                return AdmissionDecision(
+                    False,
+                    f"free_uma_below_floor({effective_free_uma:.1f}<{required_free_uma_gb:.1f})",
+                )
 
         swap_disabled = tel.swap_total_mib is not None and float(tel.swap_total_mib) <= 0.0
         swap_floor_mib = max(float(cfg.min_free_swap_mb), float(job.min_free_swap_mb))

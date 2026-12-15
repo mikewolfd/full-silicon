@@ -56,6 +56,7 @@ from fast_worker.placement import (
     PlacementBackend,
     PlacementPlan,
     PlacementRequest,
+    _snapshot_procfs_pid_tree,
     apply_darwin_io_policy,
     build_child_env,
     create_placement_backend,
@@ -63,8 +64,15 @@ from fast_worker.placement import (
     list_pgid_pids,
     read_pgid_footprint_mib,
     read_pid_footprint_mib,
+    read_pid_footprint_sample,
     read_pid_lifetime_max_footprint_mib,
 )
+
+_ORIG_READ_PGID_FOOTPRINT_MIB = read_pgid_footprint_mib
+_ORIG_READ_PID_FOOTPRINT_MIB = read_pid_footprint_mib
+_ORIG_READ_PID_LIFETIME_MAX_MIB = read_pid_lifetime_max_footprint_mib
+_ORIG_LIST_PGID_PIDS = list_pgid_pids
+_ORIG_LIST_DESCENDANT_TREE = list_descendant_tree
 
 RECEIPT_SCHEMA_VERSION = "fast-worker.receipt.v1"
 VALID_RECEIPT_STATES: tuple[str, ...] = (
@@ -75,7 +83,7 @@ VALID_RECEIPT_STATES: tuple[str, ...] = (
     "mem_limit_exceeded",
 )
 DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024
-DEFAULT_WATCHDOG_INTERVAL_SEC = 2.0
+DEFAULT_WATCHDOG_INTERVAL_SEC = 0.25
 DEFAULT_LIVENESS_THROTTLE_SEC = 0.5
 DEFAULT_LAUNCH_TIMEOUT_SEC = 15.0
 _MAX_PARTIAL_LINE_BYTES = 4096
@@ -305,6 +313,11 @@ class ExecutionSpec:
         repr=False,
         compare=False,
     )
+    on_before_log_flush: Callable[[], None] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not self.job_id or not isinstance(self.job_id, str):
@@ -396,6 +409,8 @@ class ExecutionSpec:
         object.__setattr__(self, "launch_timeout_sec", float(self.launch_timeout_sec))
         if self.on_output_liveness is not None and not callable(self.on_output_liveness):
             raise ValueError("on_output_liveness must be callable or None")
+        if self.on_before_log_flush is not None and not callable(self.on_before_log_flush):
+            raise ValueError("on_before_log_flush must be callable or None")
 
     def effective_mem_limit_gb(self) -> float | None:
         if self.mem_limit_gb is not None:
@@ -481,6 +496,8 @@ class ExecutionReceipt:
     duration_s: float = 0.0
     peak_pgrp_footprint_mib: float = 0.0
     end_pgrp_footprint_mib: float = 0.0
+    peak_inst_pgrp_footprint_mib: float | None = None
+    max_proc_lifetime_max_footprint_mib: float | None = None
     placement_tier: str = "auto"
     placement_warnings: list[str] = field(default_factory=list)
     legacy_lock_path: str | None = None
@@ -512,6 +529,8 @@ class ExecutionReceipt:
             "duration_s": self.duration_s,
             "peak_pgrp_footprint_mib": self.peak_pgrp_footprint_mib,
             "end_pgrp_footprint_mib": self.end_pgrp_footprint_mib,
+            "peak_inst_pgrp_footprint_mib": self.peak_inst_pgrp_footprint_mib,
+            "max_proc_lifetime_max_footprint_mib": self.max_proc_lifetime_max_footprint_mib,
             "placement_tier": self.placement_tier,
             "placement_warnings": list(self.placement_warnings),
             "legacy_lock_path": self.legacy_lock_path,
@@ -544,6 +563,16 @@ class ExecutionReceipt:
             duration_s=float(data.get("duration_s", 0.0)),
             peak_pgrp_footprint_mib=float(data.get("peak_pgrp_footprint_mib", 0.0)),
             end_pgrp_footprint_mib=float(data.get("end_pgrp_footprint_mib", 0.0)),
+            peak_inst_pgrp_footprint_mib=(
+                float(data["peak_inst_pgrp_footprint_mib"])
+                if data.get("peak_inst_pgrp_footprint_mib") is not None
+                else None
+            ),
+            max_proc_lifetime_max_footprint_mib=(
+                float(data["max_proc_lifetime_max_footprint_mib"])
+                if data.get("max_proc_lifetime_max_footprint_mib") is not None
+                else None
+            ),
             placement_tier=str(data.get("placement_tier", "auto")),
             placement_warnings=[str(w) for w in data.get("placement_warnings", [])],
             legacy_lock_path=(
@@ -1081,6 +1110,9 @@ def _is_pid_live_in_expected_pgid(pid: int, expected_pgid: int) -> bool:
     return True
 
 
+_ORIG_IS_PID_LIVE_IN_EXPECTED_PGID = _is_pid_live_in_expected_pgid
+
+
 def _group_gone(pgid: int) -> bool:
     """An empty process list or an inspection error is not proof of death."""
     try:
@@ -1382,7 +1414,10 @@ class RunningProcessHandle:
         self._paused_count = 0
         self._watchdog_runs = 0
         self._detached_pid_pgid: dict[int, int] = {}
+        self._detached_pid_start: dict[int, int] = {}
         self._detached_pgids: set[int] = set()
+        self._proc_lifetime_max_mib: dict[tuple[int, int], float] = {}
+        self._max_proc_lifetime_max_mib: float = 0.0
         self._receipt: ExecutionReceipt | None = None
 
         self._pause_fifo_dir: str | None = pause_fifo_dir
@@ -1984,23 +2019,61 @@ class RunningProcessHandle:
         if self._lock_guard is not None:
             self._lock_guard.revoke_child_proof()
 
-    def _refresh_detached_descendants(self) -> tuple[dict[int, int], set[int]]:
-        """Discover any ``start_new_session=True`` descendant PIDs/PGIDs and prune dead ones."""
+    def _refresh_detached_descendants_full(
+        self,
+        *,
+        procfs_snapshot: tuple[dict[int, list[int]], dict[int, list[int]], dict[int, int]] | None = None,
+    ) -> tuple[dict[int, int], set[int], list[int]]:
+        """Discover any ``start_new_session=True`` descendant PIDs/PGIDs, returning raw ``tree_pids``."""
         self_pid = os.getpid()
         try:
             self_pgid = os.getpgrp()
         except OSError:
             self_pgid = 0
 
-        tree_pids, tree_pgids = list_descendant_tree(self._pid, self._pgid)
+        if procfs_snapshot is not None and list_descendant_tree is _ORIG_LIST_DESCENDANT_TREE:
+            tree_pids, tree_pgids = list_descendant_tree(
+                self._pid, self._pgid, procfs_snapshot=procfs_snapshot
+            )
+        else:
+            tree_pids, tree_pgids = list_descendant_tree(self._pid, self._pgid)
+        pids_by_pgid = procfs_snapshot[1] if procfs_snapshot is not None else None
+        pgid_by_pid = procfs_snapshot[2] if procfs_snapshot is not None else None
+        use_snap_live = (
+            pgid_by_pid is not None
+            and _is_pid_live_in_expected_pgid is _ORIG_IS_PID_LIVE_IN_EXPECTED_PGID
+        )
+        use_snap_pgid = pids_by_pgid is not None and list_pgid_pids is _ORIG_LIST_PGID_PIDS
+
         with self._state_lock:
             # Prune previously tracked detached PIDs that have exited or changed PGID.
             for old_pid, old_pg in list(self._detached_pid_pgid.items()):
-                if not _is_pid_live_in_expected_pgid(old_pid, old_pg):
+                if use_snap_live:
+                    assert pgid_by_pid is not None
+                    is_live = (
+                        old_pid > 1
+                        and old_pid != self_pid
+                        and (
+                            pgid_by_pid.get(old_pid) == old_pg
+                            if old_pg > 1
+                            else old_pid in pgid_by_pid
+                        )
+                    )
+                else:
+                    is_live = _is_pid_live_in_expected_pgid(old_pid, old_pg)
+                if not is_live:
                     self._detached_pid_pgid.pop(old_pid, None)
+                    self._detached_pid_start.pop(old_pid, None)
             # Prune detached PGIDs that have no live processes left.
             for old_pg in list(self._detached_pgids):
-                if (_group_gone(old_pg) if self._protected else not list_pgid_pids(old_pg)):
+                if self._protected:
+                    gone = _group_gone(old_pg)
+                elif use_snap_pgid:
+                    assert pids_by_pgid is not None
+                    gone = not pids_by_pgid.get(old_pg)
+                else:
+                    gone = not list_pgid_pids(old_pg)
+                if gone:
                     self._detached_pgids.discard(old_pg)
 
             for pg in tree_pgids:
@@ -2009,29 +2082,171 @@ class RunningProcessHandle:
             for p in tree_pids:
                 if p <= 1 or p == self_pid:
                     continue
-                try:
-                    p_pg = os.getpgid(p)
-                except OSError:
-                    continue
+                if pgid_by_pid is not None:
+                    p_pg = pgid_by_pid.get(p, 0)
+                else:
+                    try:
+                        p_pg = os.getpgid(p)
+                    except OSError:
+                        continue
                 if p_pg > 1 and p_pg != self._pgid and p_pg != self_pgid:
                     self._detached_pid_pgid[p] = p_pg
                     self._detached_pgids.add(p_pg)
 
-            return dict(self._detached_pid_pgid), set(self._detached_pgids)
+            return dict(self._detached_pid_pgid), set(self._detached_pgids), list(tree_pids)
+
+    def _refresh_detached_descendants(self) -> tuple[dict[int, int], set[int]]:
+        """Discover any ``start_new_session=True`` descendant PIDs/PGIDs and prune dead ones."""
+        detached_pids, detached_pgids, _tree_pids = self._refresh_detached_descendants_full()
+        return detached_pids, detached_pgids
+
+    def _sample_tree_footprint_mib(
+        self, *, include_leader: bool = True
+    ) -> tuple[float, float, float]:
+        """Sample ``(inst_sum_mib, live_lmax_sum_mib, max_proc_lmax_mib)`` across the full tree.
+
+        Covers ``self._pgid``, recursive ``ppid`` descendants (including detached
+        ``setsid`` child PGIDs), and unreaped zombie PIDs whose ``(pid, start_abstime)``
+        identity still matches a tracked descendant. Per-process lifetime peaks are
+        keyed by ``(pid, start_abstime)`` to avoid PID-reuse aliasing; ``live_lmax_sum``
+        sums only currently-live/active tree processes so sequential exited children are
+        never double-counted.
+        """
+        self_pid = os.getpid()
+        if (
+            read_pgid_footprint_mib is not _ORIG_READ_PGID_FOOTPRINT_MIB
+            or read_pid_footprint_mib is not _ORIG_READ_PID_FOOTPRINT_MIB
+            or read_pid_lifetime_max_footprint_mib is not _ORIG_READ_PID_LIFETIME_MAX_MIB
+        ):
+            pgid_pids = set(list_pgid_pids(self._pgid))
+            total = read_pgid_footprint_mib(self._pgid)
+            detached_pids, detached_pgids = self._refresh_detached_descendants()
+            extra_pids: set[int] = set(detached_pids.keys())
+            for dpg in detached_pgids:
+                extra_pids.update(list_pgid_pids(dpg))
+            for pid in extra_pids - pgid_pids:
+                fp = read_pid_footprint_mib(pid)
+                if fp is not None and fp > 0.0:
+                    total += fp
+            all_pids = pgid_pids | extra_pids
+            if include_leader and self._pid > 1:
+                all_pids.add(self._pid)
+            live_lmax_sum = 0.0
+            local_max = 0.0
+            for pid in sorted(all_pids):
+                if pid <= 1 or pid == self_pid:
+                    continue
+                lmax = read_pid_lifetime_max_footprint_mib(pid)
+                if lmax is not None and lmax > 0.0:
+                    live_lmax_sum += lmax
+                    if lmax > local_max:
+                        local_max = lmax
+            with self._state_lock:
+                if local_max > self._max_proc_lifetime_max_mib:
+                    self._max_proc_lifetime_max_mib = local_max
+                max_proc_out = self._max_proc_lifetime_max_mib
+            return total, max(total, live_lmax_sum), max_proc_out
+
+        with self._state_lock:
+            prev_detached_pids = dict(self._detached_pid_pgid)
+            prev_detached_starts = dict(self._detached_pid_start)
+
+        if (
+            sys.platform.startswith("linux")
+            and list_pgid_pids is _ORIG_LIST_PGID_PIDS
+            and list_descendant_tree is _ORIG_LIST_DESCENDANT_TREE
+        ):
+            linux_snap = _snapshot_procfs_pid_tree()
+            pgid_pids = set(linux_snap[1].get(self._pgid, ()))
+            detached_pids, detached_pgids, tree_pids = self._refresh_detached_descendants_full(
+                procfs_snapshot=linux_snap
+            )
+            tree_pid_set = set(tree_pids)
+            live_pids: set[int] = set(pgid_pids) | tree_pid_set | set(detached_pids.keys())
+            for dpg in detached_pgids:
+                live_pids.update(linux_snap[1].get(dpg, ()))
+        else:
+            pgid_pids = set(list_pgid_pids(self._pgid))
+            detached_pids, detached_pgids, tree_pids = self._refresh_detached_descendants_full()
+            tree_pid_set = set(tree_pids)
+            live_pids = set(pgid_pids) | tree_pid_set | set(detached_pids.keys())
+            for dpg in detached_pgids:
+                live_pids.update(list_pgid_pids(dpg))
+        if include_leader and self._pid > 1:
+            live_pids.add(self._pid)
+
+        prev_only_pids = {
+            pid
+            for pid in prev_detached_pids
+            if pid not in live_pids and prev_detached_starts.get(pid, 0) > 0
+        }
+
+        probed: list[tuple[int, int, float, float]] = []
+        recycled_pids: set[int] = set()
+        new_detached_starts: dict[int, int] = {}
+
+        for pid in sorted(live_pids | prev_only_pids):
+            if pid <= 1 or pid == self_pid:
+                continue
+            sample = read_pid_footprint_sample(pid)
+            if sample is None:
+                continue
+            start_key, cur_mib, lmax_mib = sample
+            prev_start = prev_detached_starts.get(pid, 0)
+            if pid in prev_only_pids:
+                if prev_start <= 0 or start_key != prev_start:
+                    continue
+            elif (
+                prev_start > 0
+                and start_key > 0
+                and start_key != prev_start
+                and pid not in tree_pid_set
+                and pid not in pgid_pids
+            ):
+                # PID was recycled after the tracked detached process exited (e.g. unrelated setsid()).
+                recycled_pids.add(pid)
+                continue
+
+            if pid in detached_pids and start_key > 0:
+                new_detached_starts[pid] = start_key
+            probed.append((pid, start_key, cur_mib, lmax_mib))
+
+        inst_sum = 0.0
+        live_lmax_sum = 0.0
+        active_keys: set[tuple[int, int]] = set()
+        with self._state_lock:
+            for pid in recycled_pids:
+                old_pg = self._detached_pid_pgid.pop(pid, None)
+                self._detached_pid_start.pop(pid, None)
+                if old_pg is not None and (
+                    old_pg == pid or old_pg not in self._detached_pid_pgid.values()
+                ):
+                    self._detached_pgids.discard(old_pg)
+            for pid, start_key, cur_mib, lmax_mib in probed:
+                key = (pid, start_key)
+                eff_lmax = max(self._proc_lifetime_max_mib.get(key, 0.0), lmax_mib, cur_mib)
+                self._proc_lifetime_max_mib[key] = eff_lmax
+                if eff_lmax > self._max_proc_lifetime_max_mib:
+                    self._max_proc_lifetime_max_mib = eff_lmax
+                if pid in live_pids:
+                    active_keys.add(key)
+                    inst_sum += cur_mib
+                    live_lmax_sum += eff_lmax
+            for pid, st in new_detached_starts.items():
+                if pid in self._detached_pid_pgid:
+                    self._detached_pid_start[pid] = st
+            if len(self._proc_lifetime_max_mib) > 4096:
+                self._proc_lifetime_max_mib = {
+                    k: v for k, v in self._proc_lifetime_max_mib.items() if k in active_keys
+                }
+            max_proc_out = self._max_proc_lifetime_max_mib
+
+        return inst_sum, max(inst_sum, live_lmax_sum), max_proc_out
 
     def _read_tree_footprint_mib(self) -> float:
-        """Sum physical footprint across ``self._pgid`` plus any live detached descendants."""
-        pgid_pids = set(list_pgid_pids(self._pgid))
-        total = read_pgid_footprint_mib(self._pgid)
-        detached_pids, detached_pgids = self._refresh_detached_descendants()
-        extra_pids: set[int] = set(detached_pids.keys())
-        for dpg in detached_pgids:
-            extra_pids.update(list_pgid_pids(dpg))
-        for pid in extra_pids - pgid_pids:
-            fp = read_pid_footprint_mib(pid)
-            if fp is not None and fp > 0.0:
-                total += fp
-        return total
+        """Sum instantaneous physical footprint across ``self._pgid`` plus live detached descendants."""
+        inst_mib, _live_lmax_mib, _max_proc_mib = self._sample_tree_footprint_mib()
+        return inst_mib
 
     def _has_live_descendants(self) -> bool:
         if list_pgid_pids(self._pgid):
@@ -2123,10 +2338,26 @@ class RunningProcessHandle:
         next_watchdog_mono = self._started_mono + min(0.05, self._spec.watchdog_interval_sec)
 
         peak_mib = 0.0
+        peak_inst_mib = 0.0
+        max_proc_lmax_mib = 0.0
         end_mib = 0.0
         termination_trigger: str | None = None
         failure_reason: str | None = None
         exit_code: int | None = None
+
+        def _record_tree_sample(*, include_leader: bool = True) -> float:
+            nonlocal peak_mib, peak_inst_mib, max_proc_lmax_mib
+            inst_mib, live_lmax_mib, max_proc_mib = self._sample_tree_footprint_mib(
+                include_leader=include_leader
+            )
+            if inst_mib > peak_inst_mib:
+                peak_inst_mib = inst_mib
+            if max_proc_mib > max_proc_lmax_mib:
+                max_proc_lmax_mib = max_proc_mib
+            candidate = max(inst_mib, live_lmax_mib, max_proc_mib)
+            if candidate > peak_mib:
+                peak_mib = candidate
+            return inst_mib
 
         kq: Any = None
         proc_exit_pending = False
@@ -2186,14 +2417,9 @@ class RunningProcessHandle:
             # 1. Monitor loop: child exit, cancellation, wall timeout, and PGID memory watchdog.
             while True:
                 if _peek_child_exited(self._proc):
-                    # Capture pre-reap lifetime max footprint on Darwin zombie before poll() reaps it.
-                    z_max = read_pid_lifetime_max_footprint_mib(self._pid)
-                    if z_max is not None and z_max > peak_mib:
-                        peak_mib = z_max
-                    fp_mib = read_pgid_footprint_mib(self._pgid)
-                    end_mib = fp_mib
-                    if fp_mib > peak_mib:
-                        peak_mib = fp_mib
+                    # Capture pre-reap lifetime max across the entire tracked tree (leader zombie,
+                    # PGID peers, and surviving/exiting detached descendants) before poll() reaps it.
+                    end_mib = _record_tree_sample(include_leader=True)
                     with self._state_lock:
                         self._terminating = True
                     polled = self._proc.poll()
@@ -2255,12 +2481,10 @@ class RunningProcessHandle:
                 if force_watchdog:
                     self._watchdog_now_event.clear()
                 if force_watchdog or now_mono >= next_watchdog_mono:
-                    fp_mib = self._read_tree_footprint_mib()
+                    fp_mib = _record_tree_sample(include_leader=True)
                     with self._state_lock:
                         self._watchdog_runs += 1
                     end_mib = fp_mib
-                    if fp_mib > peak_mib:
-                        peak_mib = fp_mib
                     next_watchdog_mono = now_mono + self._spec.watchdog_interval_sec
                     if mem_limit_mib is not None and fp_mib > mem_limit_mib:
                         with self._state_lock:
@@ -2327,9 +2551,7 @@ class RunningProcessHandle:
 
             # 2. Teardown: kill full PGID and detached descendants before releasing locks.
             if termination_trigger is not None:
-                fp_before_kill = self._read_tree_footprint_mib()
-                if fp_before_kill > peak_mib:
-                    peak_mib = fp_before_kill
+                fp_before_kill = _record_tree_sample(include_leader=True)
                 if fp_before_kill > 0.0:
                     end_mib = fp_before_kill
                 if not self._protected:
@@ -2347,6 +2569,7 @@ class RunningProcessHandle:
 
                 # Guarantee zero orphan grandchildren survive leader exit before lock release (K1 / fs-917e).
                 if not self._protected and self._has_live_descendants():
+                    _record_tree_sample(include_leader=False)
                     orphan_grace = (
                         self._spec.kill_grace_sec
                         if termination_trigger == "mem_limit_exceeded"
@@ -2382,6 +2605,12 @@ class RunningProcessHandle:
                 kq = None
             self._close_wake_pipe()
             self._close_pause_fifo()
+            before_flush = getattr(self._spec, "on_before_log_flush", None)
+            if callable(before_flush):
+                try:
+                    before_flush()
+                except Exception:
+                    pass
             self._log_writer.join(timeout=5.0)
             try:
                 self._placement.release_plan(self._plan)
@@ -2443,6 +2672,8 @@ class RunningProcessHandle:
                     duration_s=duration_s,
                     peak_pgrp_footprint_mib=round(peak_mib, 3),
                     end_pgrp_footprint_mib=round(end_mib, 3),
+                    peak_inst_pgrp_footprint_mib=round(peak_inst_mib, 3),
+                    max_proc_lifetime_max_footprint_mib=round(max_proc_lmax_mib, 3),
                     placement_tier=self._plan.effective_tier,
                     placement_warnings=list(self._plan.warnings),
                     legacy_lock_path=(

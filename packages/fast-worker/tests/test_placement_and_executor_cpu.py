@@ -1432,19 +1432,24 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
 ) -> None:
     assert SAFE_WIRED_LIMIT_BYTES_ENV == "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
 
-    # compute_safe_wired_limit_bytes uses piecewise 0.72..0.75 curve (Row 93) and honors stricter caps.
-    expected_24g_72 = int(24.0 * 0.72 * (1 << 30))
-    expected_36g_735 = int(36.0 * 0.735 * (1 << 30))
-    expected_48g_75 = int(48.0 * 0.75 * (1 << 30))
+    # compute_safe_wired_limit_bytes enforces the Two-Cap rule (binary 0.72..0.75 wired curve
+    # intersected with the decimal 5-bucket 78..80% cap; fs-yui4 / u7_2_two_cap).
+    expected_24g_72 = int(24.0 * 0.72 * (1 << 30))  # 18_554_258_718 (< 18_720_000_000 dec 78%)
+    expected_36g_dec78 = 28_080_000_000  # 36 GB * 0.78 (< 28_411_208_663 wired 73.5%)
+    expected_36g_735 = int(36.0 * 0.735 * (1 << 30))  # 28_411_208_663 (< 28_800_000_000 dec 80%)
+    expected_48g_dec78 = 37_440_000_000  # 48 GB * 0.78 (< 38_654_705_664 wired 75%)
+    expected_48g_dec80 = 38_400_000_000  # 48 GB * 0.80 (< 38_654_705_664 wired 75%)
     expected_48g_70 = int(48.0 * 0.70 * (1 << 30))
     expected_24g_65 = int(24.0 * 0.65 * (1 << 30))
     assert compute_safe_wired_limit_bytes(16.0) == int(16.0 * 0.72 * (1 << 30))
     assert compute_safe_wired_limit_bytes(24.0) == expected_24g_72
     assert compute_safe_wired_limit_bytes(24.0, max_uma_fraction=0.95) == expected_24g_72
     assert compute_safe_wired_limit_bytes(24.0, max_uma_fraction=0.65) == expected_24g_65
-    assert compute_safe_wired_limit_bytes(36.0) == expected_36g_735
-    assert compute_safe_wired_limit_bytes(48.0) == expected_48g_75
-    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.95) == expected_48g_75
+    assert compute_safe_wired_limit_bytes(36.0) == expected_36g_dec78
+    assert compute_safe_wired_limit_bytes(36.0, max_uma_fraction=0.80) == expected_36g_735
+    assert compute_safe_wired_limit_bytes(48.0) == expected_48g_dec78
+    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.80) == expected_48g_dec80
+    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.95) == expected_48g_dec80
     assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.70) == expected_48g_70
     assert compute_safe_wired_limit_bytes(64.0) == int(64.0 * 0.75 * (1 << 30))
     assert compute_safe_wired_limit_bytes(None) is None
@@ -1462,7 +1467,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
         )
         assert env["TMPDIR"] == "/private/tmp"
         assert env[DVFS_PREWARM_ENV] == "1"
-        assert env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_75)
+        assert env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_dec78)
         assert env["NO_PROXY"] == "127.0.0.1,localhost"
 
     custom_env = build_child_env(
@@ -1508,7 +1513,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
     plan = DarwinTaskpolicyPlacement(m4_caps).plan(PlacementRequest(dvfs_prewarm_hint=True))
     assert plan.env_overrides["TMPDIR"] == "/private/tmp"
     assert plan.env_overrides["NO_PROXY"] == "127.0.0.1,localhost"
-    assert plan.env_overrides[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_75)
+    assert plan.env_overrides[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_dec78)
     assert plan.env_overrides[DVFS_PREWARM_ENV] == "1"
 
     # End-to-end live subprocess verification through JobExecutor.
@@ -1793,7 +1798,7 @@ def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
 ) -> None:
     monkeypatch.delenv(SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
     expected_50 = int(48.0 * 0.50 * (1 << 30))
-    expected_75 = int(48.0 * 0.75 * (1 << 30))
+    expected_48_two_cap = 37_440_000_000
     explicit_kwarg = 16 * (1 << 30)
 
     # Unit precedence: spec_env/base_env > explicit kwarg > plan_wired > fallback curve (0.75 on 48G).
@@ -1835,7 +1840,7 @@ def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
         system="Darwin",
         host_ram_gb=48.0,
     )
-    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_75)
+    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48_two_cap)
 
     # End-to-end: DarwinTaskpolicyPlacement(caps, max_uma_fraction=0.50) through JobExecutor
     # preserves the 0.50 plan_wired limit instead of clobbering it with 0.78.

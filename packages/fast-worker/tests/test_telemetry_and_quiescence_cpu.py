@@ -1930,8 +1930,8 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
     assert sanitize_contender_basename("") is None
 
     # Deep >120-char macOS framework paths must keep their full executable basename
-    # (not truncated at char 120 like "mdworker_s" or "anecompi"), and ANECompilerService
-    # classifies under compiler_toolchain.
+    # (not truncated at char 120 like "mdworker_s" or "mtlcompi"); MTLCompilerService
+    # classifies under compiler_toolchain when idle while ANECompilerService is exempted (fs-yui4).
     deep_mdworker = ProcessInfo(
         pid=11613,
         ppid=1,
@@ -1944,10 +1944,22 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
             "Metadata.framework/Versions/A/Support/mdworker_shared -s mdworker"
         ),
     )
-    deep_ane = ProcessInfo(
+    deep_mtl = ProcessInfo(
         pid=35806,
         ppid=1,
         pgid=35806,
+        cpu_pct=98.6,
+        rss_mib=111.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/"
+            "MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"
+        ),
+    )
+    deep_ane = ProcessInfo(
+        pid=35807,
+        ppid=1,
+        pgid=35807,
         cpu_pct=98.6,
         rss_mib=111.0,
         phys_footprint_mib=None,
@@ -1957,7 +1969,7 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
         ),
     )
     rep_deep = scan_quiescence(
-        processes=[deep_mdworker, deep_ane],
+        processes=[deep_mdworker, deep_mtl, deep_ane],
         exclude_self=False,
         agx_device_util_pct=0.2,
         active_gpu_jobs=0,
@@ -1968,9 +1980,10 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
     assert "os_indexing_or_backup:mdworker_shared(pid=11613,8%)" in deep_summary or (
         "os_indexing_or_backup:mdworker_shared(pid=11613,9%)" in deep_summary
     )
-    assert "compiler_toolchain:anecompilerservice(pid=35806,99%)" in deep_summary
+    assert "compiler_toolchain:mtlcompilerservice(pid=35806,99%)" in deep_summary
+    assert "anecompilerservice" not in deep_summary
     assert "mdworker_s(" not in deep_summary
-    assert "anecompi(" not in deep_summary
+    assert "mtlcompi(" not in deep_summary
 
 
 def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
@@ -2024,8 +2037,18 @@ def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
     assert classify_contender_process(ide_idle) == "ide_helper"
     assert classify_contender_process(vscode_renderer) == "ide_helper"
     assert classify_contender_process(ide_heavy) == "ide_helper"
-    # Non-UI backend servers / compute workers must NOT be downgraded to ide_helper.
-    assert classify_contender_process(lang_server) == "high_cpu_process"
+    # IDE LSP language_server classifies under ide_helper (advisory <= 60%; fs-yui4).
+    assert classify_contender_process(lang_server) == "ide_helper"
+    non_ide_bg = ProcessInfo(
+        pid=84558,
+        ppid=1,
+        pgid=84558,
+        cpu_pct=50.0,
+        rss_mib=200.0,
+        phys_footprint_mib=None,
+        command="/usr/local/bin/ffmpeg -i in.mp4 out.mp4",
+    )
+    assert classify_contender_process(non_ide_bg) == "high_cpu_process"
 
     # 1. IDE helpers <= threshold (default 60%) with AGX < 5% -> advisory & quiescent!
     rep_advisory = scan_quiescence(
@@ -2319,9 +2342,9 @@ def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> Non
     assert classify_contender_process(heavy_ml_phys) == "compute_worker"
     assert classify_contender_process(light_ml) is None
     assert classify_contender_process(heavy_non_ml) is None
-    assert classify_contender_process(lsp_py_low) is None
-    assert classify_contender_process(lsp_bin_low) is None
-    assert classify_contender_process(lsp_high) == "high_cpu_process"
+    assert classify_contender_process(lsp_py_low) == "ide_helper"
+    assert classify_contender_process(lsp_bin_low) == "ide_helper"
+    assert classify_contender_process(lsp_high) == "ide_helper"
 
     # 4. DarwinTelemetryProbe.read_pid_footprint_mib uses shared RUSAGE_INFO_V6 (phys + neural).
     mib = 1 << 20

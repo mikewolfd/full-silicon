@@ -132,17 +132,18 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def discover_registered_evict_urls(
+def discover_registered_evict_servers(
     state_dir: str | os.PathLike[str] | None,
     *,
     prune_dead: bool = True,
-) -> list[str]:
-    """Discover local loopback lifecycle-evictable server URLs from ``<state_dir>/servers/*.json``.
+) -> list[tuple[str, int]]:
+    """Discover local loopback lifecycle-evictable ``(url, pid)`` pairs from ``<state_dir>/servers/*.json``.
 
     Pure-stdlib, zero import coupling with ``fast_shared``:
     - Enforces ``schema == "fast-worker.server.v1"`` and ``lifecycle_evict is True``.
     - Enforces strict loopback-only URLs via ``_is_loopback_url`` (fail-closed anti-SSRF).
-    - Prunes stale registry files whose PID is dead via ``os.kill(pid, 0)``.
+    - Skips stale registry files whose PID is dead via ``os.kill(pid, 0)``, unlinking
+      them when ``prune_dead=True``.
     """
     if not state_dir:
         return []
@@ -154,7 +155,7 @@ def discover_registered_evict_urls(
     except OSError:
         return []
 
-    discovered: list[str] = []
+    discovered: list[tuple[str, int]] = []
     seen: set[str] = set()
     for entry in entries:
         name = entry.name
@@ -200,8 +201,17 @@ def discover_registered_evict_urls(
             continue
         if norm_url not in seen:
             seen.add(norm_url)
-            discovered.append(norm_url)
+            discovered.append((norm_url, raw_pid))
     return discovered
+
+
+def discover_registered_evict_urls(
+    state_dir: str | os.PathLike[str] | None,
+    *,
+    prune_dead: bool = True,
+) -> list[str]:
+    """Discover local loopback lifecycle-evictable server URLs from ``<state_dir>/servers/*.json``."""
+    return [url for url, _pid in discover_registered_evict_servers(state_dir, prune_dead=prune_dead)]
 
 
 def merge_evict_urls(
@@ -376,9 +386,12 @@ class IdleEvictHttpHook:
         *,
         timeout_sec: float = 10.0,
         ignore_unreachable: bool | None = None,
+        wait_if_busy: bool = True,
     ) -> EvictionResult:
         """Evict model weights at ``url`` until ``lifecycle.state == "UNLOADED"`` or timeout.
 
+        When ``wait_if_busy=False``, returns immediately after the first attempt if
+        the server is busy or not yet ``UNLOADED`` (never retrying or sleeping).
         Never raises on connection refused, HTTP errors, or invalid JSON; always
         returns a structured ``EvictionResult``.
         """
@@ -429,7 +442,7 @@ class IdleEvictHttpHook:
                     exc.close()
                 except Exception:
                     pass
-                if code == 503 and time.monotonic() < deadline:
+                if code == 503 and wait_if_busy and time.monotonic() < deadline:
                     sleep_for = min(backoff, max(0.0, deadline - time.monotonic()))
                     if sleep_for > 0.0:
                         time.sleep(sleep_for)
@@ -449,7 +462,7 @@ class IdleEvictHttpHook:
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 last_detail = str(exc)
                 if _is_timeout_error(exc):
-                    if time.monotonic() < deadline:
+                    if wait_if_busy and time.monotonic() < deadline:
                         sleep_for = min(backoff, max(0.0, deadline - time.monotonic()))
                         if sleep_for > 0.0:
                             time.sleep(sleep_for)
@@ -544,7 +557,7 @@ class IdleEvictHttpHook:
                 )
 
             now = time.monotonic()
-            if now >= deadline:
+            if (not wait_if_busy) or now >= deadline:
                 reason = "server_busy" if last_active > 0 else "eviction_incomplete"
                 return EvictionResult(
                     url=base,
@@ -569,9 +582,15 @@ class IdleEvictHttpHook:
         *,
         timeout_sec: float = 10.0,
         ignore_unreachable: bool | None = None,
+        wait_if_busy: bool = True,
     ) -> list[EvictionResult]:
         """Evict each configured server URL sequentially and return all results."""
         return [
-            self.evict(url, timeout_sec=timeout_sec, ignore_unreachable=ignore_unreachable)
+            self.evict(
+                url,
+                timeout_sec=timeout_sec,
+                ignore_unreachable=ignore_unreachable,
+                wait_if_busy=wait_if_busy,
+            )
             for url in urls
         ]

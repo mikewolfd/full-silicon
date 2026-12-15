@@ -163,8 +163,8 @@ PROFILE_PRESETS: dict[Profile, dict[str, Any]] = {
         "quiesce": QuiesceMode.HEADROOM,
         "core_tier": CoreTier.PERF,
         "cpu_cores": 1,
-        "mem_gb": 8.0,
-        "min_free_mem_gb": 6.0,
+        "mem_gb": 5.5,
+        "min_free_mem_gb": 5.5,
         "demotable": False,
         "pausable": False,
         "dvfs_prewarm_hint": True,
@@ -1978,6 +1978,9 @@ class NodeTelemetry:
     sampled_at: float = 0.0
     idle_cpu_cores: float | None = None
     resident_mem_gb: float = 0.0
+    resident_footprint_gb: float | None = None
+    evictable_server_mem_gb: float = 0.0
+    has_evictable_servers: bool = False
 
     def __post_init__(self) -> None:
         self.burden_state = _coerce_enum_soft(BurdenState, self.burden_state)
@@ -2020,6 +2023,13 @@ class NodeTelemetry:
             "active_jobs": int(self.active_jobs),
             "active_mem_gb": float(self.active_mem_gb),
             "resident_mem_gb": float(self.resident_mem_gb),
+            "resident_footprint_gb": (
+                float(self.resident_footprint_gb)
+                if self.resident_footprint_gb is not None
+                else None
+            ),
+            "evictable_server_mem_gb": float(self.evictable_server_mem_gb),
+            "has_evictable_servers": bool(self.has_evictable_servers),
             "active_cpu_cores": int(self.active_cpu_cores),
             "active_gpu_slots": int(self.active_gpu_slots),
             "active_ane_slots": int(self.active_ane_slots),
@@ -2143,6 +2153,23 @@ class NodeTelemetry:
             data.get("external_contender_summary"),
             "external_contender_summary",
         )
+        raw_resident_fp = _parse_float(
+            data.get("resident_footprint_gb"),
+            "resident_footprint_gb",
+            allow_none=True,
+        )
+        raw_evict_mem = _parse_float(
+            data.get("evictable_server_mem_gb", 0.0),
+            "evictable_server_mem_gb",
+            none_default=0.0,
+        )
+        assert raw_evict_mem is not None
+        raw_has_evict = data.get("has_evictable_servers", False)
+        has_evictable_servers = (
+            False
+            if raw_has_evict is None
+            else _parse_strict_bool(raw_has_evict, "has_evictable_servers")
+        )
 
         return cls(
             burden_state=burden_state,
@@ -2173,6 +2200,9 @@ class NodeTelemetry:
             active_jobs=active_jobs,
             active_mem_gb=active_mem_gb,
             resident_mem_gb=_parse_float(data.get("resident_mem_gb", 0.0), "resident_mem_gb"),
+            resident_footprint_gb=(max(0.0, raw_resident_fp) if raw_resident_fp is not None else None),
+            evictable_server_mem_gb=max(0.0, raw_evict_mem),
+            has_evictable_servers=has_evictable_servers,
             active_cpu_cores=active_cpu_cores,
             active_gpu_slots=active_gpu_slots,
             active_ane_slots=active_ane_slots,
@@ -2482,6 +2512,8 @@ class JobReceipt:
     swap_start_mib: float | None = None
     swap_end_mib: float | None = None
     swap_delta_mib: float | None = None
+    vm_swapouts_delta: int | None = None
+    vm_pageouts_delta: int | None = None
     free_uma_start_gb: float | None = None
     free_uma_end_gb: float | None = None
     peak_rss_mib: float | None = None
@@ -2528,6 +2560,8 @@ class JobReceipt:
             "swap_start_mib": self.swap_start_mib,
             "swap_end_mib": self.swap_end_mib,
             "swap_delta_mib": self.swap_delta_mib,
+            "vm_swapouts_delta": self.vm_swapouts_delta,
+            "vm_pageouts_delta": self.vm_pageouts_delta,
             "free_uma_start_gb": self.free_uma_start_gb,
             "free_uma_end_gb": self.free_uma_end_gb,
             "peak_rss_mib": self.peak_rss_mib,
@@ -2637,6 +2671,12 @@ class JobReceipt:
             ),
             swap_delta_mib=_parse_float(
                 data.get("swap_delta_mib"), "swap_delta_mib", allow_none=True
+            ),
+            vm_swapouts_delta=_parse_int(
+                data.get("vm_swapouts_delta"), "vm_swapouts_delta", allow_none=True
+            ),
+            vm_pageouts_delta=_parse_int(
+                data.get("vm_pageouts_delta"), "vm_pageouts_delta", allow_none=True
             ),
             free_uma_start_gb=_parse_float(
                 data.get("free_uma_start_gb"), "free_uma_start_gb", allow_none=True

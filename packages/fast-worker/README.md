@@ -87,7 +87,7 @@ All per-job, per-queue, and per-node knobs are persisted in SQLite WAL and adjus
 
 | Profile | Queue | `workload_class` | `quiesce` | `core_tier` | `mem_gb` / `min_free_mem_gb` | Default Behavior |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`bench`** | `gpu` | `gpu_decode` | `headroom` | `perf` | `8.0` / `6.0` | Reserves the GPU slot and checks measured idle CPU capacity against the requested cores and threads. Enables DVFS prewarm. |
+| **`bench`** | `gpu` | `gpu_decode` | `headroom` | `perf` | `5.5` / `5.5` | Reserves the GPU slot and checks measured idle CPU capacity against the requested cores and threads (fits 8 GB Two-Cap: `5.5 GiB = 5.91 GB <= 6.18 GB` wired / `6.24 GB` decimal 78%). Enables DVFS prewarm. |
 | **`gpu`** | `gpu` | `gpu_decode` | `soft` | `perf` | `6.0` / `4.0` | Exclusive GPU slot + non-blocking legacy `flock`; blocks new CPU/mem-heavy admissions during `gpu_decode`/`gpu_train` (`coexec_cpu_during_gpu_decode=0`), allows bounded `demotable` CPU overlap during `gpu_prefill` (demoted PGID-wide via `taskpolicy -b/-B -p`). |
 | **`express`** | `gpu` | `gpu_decode` | `none` | `perf` | `4.0` / `2.0` | Short GPU unit tests (`est_sec=20s`, hard `60s` wall timeout) that jump ahead via SJF without camping on the GPU. |
 | **`cpu`** | `cpu` | `cpu_compute` | `none` | `auto` | `2.0` / `2.0` | Concurrent core- & UMA-budgeted pool (zero GPU lock); auto-injects `OMP`/`OPENBLAS`/`VECLIB`/`MKL`/`NUMEXPR_NUM_THREADS`; `demotable=True` by default, opt-in `--pausable`. |

@@ -4960,8 +4960,8 @@ def test_profile_bench_quiesce_soft_relaxes_strict_external_contender_blocking_f
         relaxed_spec = JobSpec.from_profile(Profile.BENCH, ["python", "probe.py"], quiesce=q_mode)
         assert relaxed_spec.workload_class == WorkloadClass.GPU_DECODE
         assert relaxed_spec.quiesce == q_mode
-        assert relaxed_spec.mem_gb == 8.0
-        assert relaxed_spec.min_free_mem_gb == 6.0
+        assert relaxed_spec.mem_gb == 5.5
+        assert relaxed_spec.min_free_mem_gb == 5.5
         assert relaxed_spec.dvfs_prewarm_hint is True
         relaxed_job = JobRecord(job_id=f"bench-{q_mode.value}", spec=relaxed_spec)
         dec_relaxed = policy.can_node_admit(contended_node, queues["gpu"], relaxed_job, [])

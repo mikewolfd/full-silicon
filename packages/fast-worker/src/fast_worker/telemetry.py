@@ -29,7 +29,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -247,6 +247,8 @@ class HostBurdenSample:
     swap_total_mib: float | None = None
     swap_free_mib: float | None = None
     swap_delta_10s_mib: float | None = None
+    vm_pageouts: int | None = None
+    vm_swapouts: int | None = None
     vm_pressure: str = "unknown"
     thermal_state: str = "unknown"
     cpu_load_1m: float | None = None
@@ -319,6 +321,8 @@ class HostBurdenSample:
             swap_total_mib=_opt_float("swap_total_mib"),
             swap_free_mib=_opt_float("swap_free_mib"),
             swap_delta_10s_mib=_opt_float("swap_delta_10s_mib"),
+            vm_pageouts=_opt_int("vm_pageouts"),
+            vm_swapouts=_opt_int("vm_swapouts"),
             vm_pressure=str(data.get("vm_pressure") or "unknown"),
             thermal_state=str(data.get("thermal_state") or "unknown"),
             cpu_load_1m=_opt_float("cpu_load_1m"),
@@ -659,6 +663,20 @@ def parse_vm_stat64_bytes(
 
     avail_bytes = (reclaimable_p + credit_p) * int(page_size)
     return round(float(avail_bytes) / _GIB, 3)
+
+
+def parse_vm_stat64_paging(raw: bytes) -> tuple[int, int] | None:
+    """Extract cumulative ``(pageouts, swapouts)`` counters from Mach ``vm_statistics64`` bytes.
+
+    Uses verified Darwin ABI offsets: ``pageouts`` at byte 40 (``uint64``) and
+    ``swapouts`` at byte 120 (``uint64``). Returns ``None`` if ``raw`` is shorter
+    than 128 bytes.
+    """
+    if len(raw) < 128:
+        return None
+    pageouts = int(struct.unpack_from("<Q", raw, 40)[0])
+    swapouts = int(struct.unpack_from("<Q", raw, 120)[0])
+    return pageouts, swapouts
 
 
 def parse_proc_meminfo(text: str) -> dict[str, float | None]:
@@ -1379,11 +1397,15 @@ class DarwinTelemetryProbe:
         enable_ioreport: bool = True,
         weights_dirs: Sequence[str | os.PathLike[str]] | None = None,
         agx_perf_min_interval_sec: float = 0.10,
+        proc_cpu_delta_window_sec: float = 2.0,
     ) -> None:
         self._lock = threading.Lock()
         self._weights_dirs = list(weights_dirs) if weights_dirs else []
         self._enable_ioreport = bool(enable_ioreport)
         self.agx_perf_min_interval_sec: float = max(0.0, float(agx_perf_min_interval_sec))
+        self.proc_cpu_delta_window_sec: float = max(0.05, float(proc_cpu_delta_window_sec))
+        self._proc_cpu_history: dict[int, tuple[str, list[tuple[float, int]]]] = {}
+        self._timebase_ns_per_tick: float | None = None
         self._last_agx_perf_mono: float = 0.0
         self._last_agx_perf_vals: tuple[
             float | None, float | None, float | None, float | None, int | None
@@ -1451,6 +1473,9 @@ class DarwinTelemetryProbe:
                 ctypes.c_size_t,
             ]
             lib.sysctlbyname.restype = ctypes.c_int
+            if hasattr(lib, "mach_timebase_info"):
+                lib.mach_timebase_info.argtypes = [ctypes.c_void_p]
+                lib.mach_timebase_info.restype = ctypes.c_int
             self._libsystem = lib
             mem_bytes = self._sysctl_int(b"hw.memsize")
             if mem_bytes and mem_bytes > 0:
@@ -1727,8 +1752,8 @@ class DarwinTelemetryProbe:
             return "unknown"
         return _DARWIN_VM_PRESSURE_MAP.get(raw, "unknown")
 
-    def _read_free_uma_gb(self, pressure_level: str) -> float | None:
-        lib = self._libsystem
+    def _read_vm_stat64_raw(self) -> tuple[bytes, int] | None:
+        lib = getattr(self, "_libsystem", None)
         if lib is None:
             return None
         host = lib.mach_host_self()
@@ -1736,13 +1761,15 @@ class DarwinTelemetryProbe:
         try:
             ps_c = ctypes.c_size_t(0)
             ps_kr = lib.host_page_size(host, ctypes.byref(ps_c))
-            vm_buf = (ctypes.c_uint32 * _MACH_HOST_VM_INFO64_COUNT)()
+            vm_buf = (ctypes.c_uint64 * (_MACH_HOST_VM_INFO64_COUNT // 2))()
             vm_cnt = ctypes.c_uint32(_MACH_HOST_VM_INFO64_COUNT)
             vm_kr = lib.host_statistics64(host, _MACH_HOST_VM_INFO64, vm_buf, ctypes.byref(vm_cnt))
             if vm_kr != 0:
                 return None
             page_size = int(ps_c.value) if ps_kr == 0 and int(ps_c.value) > 0 else 16384
-            return parse_vm_stat64_bytes(bytes(vm_buf), page_size, pressure_level=pressure_level)
+            raw_all = bytes(vm_buf)
+            n_bytes = min(len(raw_all), max(0, int(vm_cnt.value) * 4))
+            return raw_all[:n_bytes], page_size
         except Exception:
             return None
         finally:
@@ -1750,6 +1777,27 @@ class DarwinTelemetryProbe:
                 lib.mach_port_deallocate(task, host)
             except Exception:
                 pass
+
+    def _read_vm_stat64_metrics(
+        self, pressure_level: str
+    ) -> tuple[float | None, int | None, int | None]:
+        """Read ``(free_uma_gb, pageouts, swapouts)`` from one Mach ``host_statistics64`` call."""
+        res = self._read_vm_stat64_raw()
+        if res is None:
+            return None, None, None
+        raw, page_size = res
+        free_uma = parse_vm_stat64_bytes(raw, page_size, pressure_level=pressure_level)
+        paging = parse_vm_stat64_paging(raw)
+        if paging is None:
+            return free_uma, None, None
+        return free_uma, paging[0], paging[1]
+
+    def _read_free_uma_gb(self, pressure_level: str) -> float | None:
+        res = self._read_vm_stat64_raw()
+        if res is None:
+            return None
+        raw, page_size = res
+        return parse_vm_stat64_bytes(raw, page_size, pressure_level=pressure_level)
 
     def _read_cpu_ticks(self) -> tuple[int, int] | None:
         lib = self._libsystem
@@ -2027,7 +2075,12 @@ class DarwinTelemetryProbe:
         ts = time.time()
         with self._lock:
             vm_pressure = self._read_vm_pressure()
-            free_uma_gb = self._read_free_uma_gb(vm_pressure)
+            if "_read_free_uma_gb" in getattr(self, "__dict__", {}):
+                free_uma_gb = self._read_free_uma_gb(vm_pressure)
+                vm_pageouts: int | None = None
+                vm_swapouts: int | None = None
+            else:
+                free_uma_gb, vm_pageouts, vm_swapouts = self._read_vm_stat64_metrics(vm_pressure)
             swap_used_mib, swap_total_mib, xsu_avail_mib = self._read_swap_usage()
             swap_free_mib: float | None = None
             if swap_total_mib is not None or xsu_avail_mib is not None:
@@ -2121,6 +2174,8 @@ class DarwinTelemetryProbe:
                 swap_total_mib=swap_total_mib,
                 swap_free_mib=swap_free_mib,
                 swap_delta_10s_mib=swap_delta_10s,
+                vm_pageouts=vm_pageouts,
+                vm_swapouts=vm_swapouts,
                 vm_pressure=vm_pressure,
                 thermal_state=thermal_state,
                 cpu_load_1m=cpu_load_1m,
@@ -2226,8 +2281,95 @@ class DarwinTelemetryProbe:
         except Exception:
             return None
 
-    def list_processes(self) -> list[ProcessInfo]:
-        """List host processes (including system daemons like WindowServer/mds) via ``ps -axo``."""
+    def read_agx_device_util_pct(self) -> float | None:
+        """Read AGX device utilization without advancing CPU tick or IOReport deltas.
+
+        Enforces ``agx_perf_min_interval_sec`` under ``_lock`` (matching
+        ``sample_burden()``) so concurrent threads cannot trigger the reset-on-read
+        self-zero race on ``AGXAccelerator.PerformanceStatistics``.
+        """
+        def _read_guarded() -> float | None:
+            min_iv = float(getattr(self, "agx_perf_min_interval_sec", 0.0) or 0.0)
+            last_vals = getattr(self, "_last_agx_perf_vals", None)
+            last_mono = float(getattr(self, "_last_agx_perf_mono", 0.0) or 0.0)
+            if (
+                min_iv > 0.0
+                and last_vals is not None
+                and (time.monotonic() - last_mono) < min_iv
+            ):
+                return last_vals[0]
+            agx_vals = self._read_agx_perf_stats()
+            if any(v is not None for v in agx_vals):
+                self._last_agx_perf_vals = agx_vals
+                self._last_agx_perf_mono = time.monotonic()
+            return agx_vals[0]
+
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return _read_guarded()
+        return _read_guarded()
+
+    def _get_timebase_ns_per_tick(self) -> float | None:
+        cached = getattr(self, "_timebase_ns_per_tick", None)
+        if cached is not None and cached > 0.0:
+            return float(cached)
+        lib = getattr(self, "_libsystem", None)
+        if lib is not None and hasattr(lib, "mach_timebase_info"):
+            try:
+                tb = (ctypes.c_uint32 * 2)(0, 0)
+                if int(lib.mach_timebase_info(ctypes.byref(tb))) == 0:
+                    numer = int(tb[0])
+                    denom = int(tb[1])
+                    if numer > 0 and denom > 0:
+                        ratio = float(numer) / float(denom)
+                        self._timebase_ns_per_tick = ratio
+                        return ratio
+            except Exception:
+                return None
+        return None
+
+    def _safe_read_pid_start_abstime(self, pid: int) -> int:
+        libproc = getattr(self, "_libproc", None)
+        if libproc is None:
+            return 0
+        try:
+            info = read_darwin_pid_rusage(pid, libproc=libproc)
+        except Exception:
+            return 0
+        if not isinstance(info, dict):
+            return 0
+        try:
+            return max(0, int(info.get("proc_start_abstime", 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def _safe_read_task_cpu_ticks(self, pid: int) -> int | None:
+        try:
+            ti = self.read_pid_taskinfo(pid)
+        except Exception:
+            return None
+        if not isinstance(ti, dict):
+            return None
+        try:
+            return int(ti["total_user"]) + int(ti["total_system"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def list_processes(
+        self,
+        *,
+        sample_interval_sec: float | None = None,
+        sleep_fn: Callable[[float], Any] | None = None,
+    ) -> list[ProcessInfo]:
+        """List host processes via ``ps -axo`` with Darwin ``PROC_PIDTASKINFO`` CPU% deltas.
+
+        Replaces macOS ``ps``'s 30–60s EWMA ``%cpu`` with a ``PROC_PIDTASKINFO`` tick
+        delta converted via ``mach_timebase_info`` (rolling ``proc_cpu_delta_window_sec``
+        defaulting to ``2.0s``, or an explicit blocking ``sample_interval_sec`` when
+        requested). Cleanly falls back to ``ps %cpu`` on cold first samples, non-Darwin,
+        or processes where ``proc_pidinfo`` fails (e.g. ``EPERM`` on root daemons).
+        """
         try:
             out = subprocess.check_output(
                 ["ps", "-axo", "pid=,ppid=,pgid=,%cpu=,rss=,pri=,command="],
@@ -2235,9 +2377,165 @@ class DarwinTelemetryProbe:
                 stderr=subprocess.DEVNULL,
                 timeout=2.0,
             )
-            return parse_ps_axo_lines(out)
+            parsed = parse_ps_axo_lines(out)
         except Exception:
             return []
+        if not parsed:
+            return []
+
+        ns_per_tick = self._get_timebase_ns_per_tick()
+        if ns_per_tick is None or ns_per_tick <= 0.0:
+            return parsed
+
+        window = max(0.05, float(getattr(self, "proc_cpu_delta_window_sec", 2.0) or 2.0))
+        interval = 0.0 if sample_interval_sec is None else max(0.0, float(sample_interval_sec))
+
+        def _trim_samples(samples: list[tuple[float, int]], cutoff: float) -> list[tuple[float, int]]:
+            keep_idx = 0
+            for idx in range(len(samples) - 1, -1, -1):
+                if samples[idx][0] <= cutoff:
+                    keep_idx = idx
+                    break
+            return samples[keep_idx:]
+
+        def _get_lock() -> threading.Lock:
+            lk = getattr(self, "_lock", None)
+            if lk is None:
+                lk = threading.Lock()
+                self._lock = lk
+            return lk
+
+        if interval > 0.0:
+            t0 = time.monotonic()
+            ticks0: dict[int, int] = {}
+            start0: dict[int, int] = {}
+            for proc in parsed:
+                t_val = self._safe_read_task_cpu_ticks(proc.pid)
+                if t_val is not None:
+                    ticks0[proc.pid] = t_val
+                    start0[proc.pid] = self._safe_read_pid_start_abstime(proc.pid)
+            if ticks0:
+                if (sleep_fn or time.sleep)(interval) is True:
+                    return parsed
+                t1 = time.monotonic()
+                dt = t1 - t0
+                min_dt = max(0.01, min(0.05, interval * 0.5))
+                if dt < min_dt:
+                    return parsed
+                updated: list[ProcessInfo] = []
+                new_samples: dict[int, tuple[tuple[str, int], int]] = {}
+                for proc in parsed:
+                    t0_val = ticks0.get(proc.pid)
+                    if t0_val is None:
+                        updated.append(proc)
+                        continue
+                    t1_val = self._safe_read_task_cpu_ticks(proc.pid)
+                    if t1_val is None or t1_val < t0_val:
+                        updated.append(proc)
+                        continue
+                    s0 = start0.get(proc.pid, 0)
+                    s1 = self._safe_read_pid_start_abstime(proc.pid)
+                    if s0 > 0 and s1 > 0 and s1 != s0:
+                        updated.append(proc)
+                        continue
+                    identity = (proc.command, s1 if s1 > 0 else s0)
+                    new_samples[proc.pid] = (identity, t1_val)
+                    cpu_sec = (float(t1_val - t0_val) * ns_per_tick) / 1e9
+                    cpu_pct = round(max(0.0, (cpu_sec / dt) * 100.0), 2)
+                    updated.append(dataclasses.replace(proc, cpu_pct=cpu_pct))
+                live_pids = {p.pid for p in parsed}
+                with _get_lock():
+                    hist = getattr(self, "_proc_cpu_history", None)
+                    if hist is None:
+                        hist = {}
+                        self._proc_cpu_history = hist
+                    for pid in list(hist.keys()):
+                        prev = hist.get(pid)
+                        if pid not in live_pids and (not prev or not prev[1] or prev[1][-1][0] <= t1):
+                            hist.pop(pid, None)
+                    cutoff = t1 - window
+                    for pid, (identity, t1_val) in new_samples.items():
+                        prev = hist.get(pid)
+                        if prev is not None and prev[1] and prev[1][-1][0] >= t1:
+                            continue
+                        if prev is not None and prev[0] == identity:
+                            samples = list(prev[1])
+                            if not samples or t0 > samples[-1][0]:
+                                samples.append((t0, ticks0[pid]))
+                            if not samples or t1 > samples[-1][0]:
+                                samples.append((t1, t1_val))
+                            hist[pid] = (identity, _trim_samples(samples, cutoff))
+                        else:
+                            hist[pid] = (identity, [(t0, ticks0[pid]), (t1, t1_val)])
+                return updated
+            return parsed
+
+        now_mono = time.monotonic()
+        cur_ticks: dict[int, int] = {}
+        cur_starts: dict[int, int] = {}
+        for proc in parsed:
+            t_val = self._safe_read_task_cpu_ticks(proc.pid)
+            if t_val is not None:
+                cur_ticks[proc.pid] = t_val
+                cur_starts[proc.pid] = self._safe_read_pid_start_abstime(proc.pid)
+
+        updated = []
+        live_pids = {p.pid for p in parsed}
+        with _get_lock():
+            hist = getattr(self, "_proc_cpu_history", None)
+            if hist is None:
+                hist = {}
+                self._proc_cpu_history = hist
+            for pid in list(hist.keys()):
+                prev = hist.get(pid)
+                if pid not in live_pids and (not prev or not prev[1] or prev[1][-1][0] <= now_mono):
+                    hist.pop(pid, None)
+            cutoff = now_mono - window
+            for proc in parsed:
+                t_now = cur_ticks.get(proc.pid)
+                prev_entry = hist.get(proc.pid)
+                if t_now is None:
+                    if prev_entry is not None and (
+                        not prev_entry[1] or prev_entry[1][-1][0] <= now_mono
+                    ):
+                        hist.pop(proc.pid, None)
+                    updated.append(proc)
+                    continue
+                if prev_entry is not None and prev_entry[1] and now_mono <= prev_entry[1][-1][0]:
+                    # Concurrent caller already recorded a newer monotonic sample; keep it intact.
+                    updated.append(proc)
+                    continue
+                identity = (proc.command, cur_starts.get(proc.pid, 0))
+                anchor: tuple[float, int] | None = None
+                samples: list[tuple[float, int]]
+                if prev_entry is not None and prev_entry[0] == identity:
+                    samples = list(prev_entry[1])
+                    # Prefer the most recent sample at least `window` seconds old; else the
+                    # oldest sample at least 50 ms old so early polls still replace ps EWMA.
+                    for sm_t, sm_ticks in reversed(samples):
+                        if (now_mono - sm_t) >= window - 1e-9:
+                            anchor = (sm_t, sm_ticks)
+                            break
+                    if anchor is None:
+                        for sm_t, sm_ticks in samples:
+                            if (now_mono - sm_t) >= 0.05:
+                                anchor = (sm_t, sm_ticks)
+                                break
+                else:
+                    samples = []
+
+                if anchor is not None and t_now >= anchor[1] and now_mono > anchor[0]:
+                    cpu_sec = (float(t_now - anchor[1]) * ns_per_tick) / 1e9
+                    cpu_pct = round(max(0.0, (cpu_sec / (now_mono - anchor[0])) * 100.0), 2)
+                    updated.append(dataclasses.replace(proc, cpu_pct=cpu_pct))
+                else:
+                    updated.append(proc)
+
+                if not samples or now_mono > samples[-1][0]:
+                    samples.append((now_mono, t_now))
+                # Keep one anchor sample at/before `cutoff` plus all samples after `cutoff`.
+                hist[proc.pid] = (identity, _trim_samples(samples, cutoff))
+        return updated
 
 
 class DarwinKernelEventMonitor:

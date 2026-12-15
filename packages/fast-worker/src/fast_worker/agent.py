@@ -47,6 +47,7 @@ from . import legacy_lock
 from .eviction import (
     EvictionResult,
     IdleEvictHttpHook,
+    discover_registered_evict_servers,
     discover_registered_evict_urls,
     merge_evict_urls,
 )
@@ -97,10 +98,15 @@ from .models import (
 from .placement import (
     PlacementBackend,
     PlacementRequest,
+    _snapshot_procfs_pid_tree,
     build_child_env,
     compute_safe_wired_limit_bytes,
     create_placement_backend,
+    list_descendant_tree,
+    read_pid_footprint_mib,
 )
+
+_ORIG_LIST_DESCENDANT_TREE = list_descendant_tree
 from .protocol import (
     DEFAULT_HEARTBEAT_INTERVAL_SEC,
     DEFAULT_LEASE_TTL_SEC,
@@ -135,6 +141,7 @@ _VALID_SERVICE_ROLES: frozenset[str] = frozenset({"up", "serve", "agent"})
 _VALID_SERVICE_PLATFORMS: frozenset[str] = frozenset({"launchd", "systemd"})
 _EXTERNAL_FLOCK_COOLDOWN_SEC = 5.0
 _STRICT_CONTENDED_COOLDOWN_SEC = 5.0
+_EVICT_BUSY_COOLDOWN_SEC = 10.0
 _LOG_SHIP_CHUNK_BYTES = 256 * 1024
 _FREE_UMA_RECLAIM_WAIT_SEC = 3.0
 _PRESPAWN_TIMED_SETTLE_WAIT_SEC = 5.0
@@ -1418,6 +1425,7 @@ class WorkerAgent:
         self._shutdown_requested: bool = False
         self._external_flock_until: float = 0.0
         self._strict_contended_until: float = 0.0
+        self._evict_busy_until: float = 0.0
         self._policy = BoPFAgedSJFPolicy()
         self._legacy_ticket_bridge = legacy_lock.LegacyQueueTicketBridge(
             node_id=self._node_id,
@@ -1986,12 +1994,16 @@ class WorkerAgent:
         counted_jobs = 0
 
         resident_mem_gb = 0.0
+        resident_footprint_gb: float | None = None
         if self._resident:
             pid, resident_mem_gb = self._resident.snapshot()
             if pid:
                 managed_pids.add(pid)
                 managed_pgids.add(pid)
                 self_holds_lock = True
+            snap_fp_fn = getattr(self._resident, "snapshot_footprint_gb", None)
+            if callable(snap_fp_fn):
+                resident_footprint_gb = snap_fp_fn()
         for entry, handle, uses_legacy_lock, acquiring_legacy_lock in entry_snaps:
             is_resuming_gpu = entry.job.job_id in resuming_ids
             is_paused_gpu = bool(
@@ -2043,6 +2055,7 @@ class WorkerAgent:
             "active_mem": active_mem,
             "active_mem_gb": round(active_mem_gb, 3),
             "resident_mem_gb": resident_mem_gb,
+            "resident_footprint_gb": resident_footprint_gb,
             "active_cpu_cores": active_cpu_cores,
         }
 
@@ -2064,6 +2077,19 @@ class WorkerAgent:
         except OSError:
             return False
 
+    @staticmethod
+    def _apply_confirmed_agx_util(
+        sample: HostBurdenSample,
+        q_report: QuiescenceReport | None,
+    ) -> HostBurdenSample:
+        if (
+            q_report is not None
+            and getattr(q_report, "agx_spike_unconfirmed", False)
+            and q_report.agx_util_pct is not None
+        ):
+            return dataclasses.replace(sample, agx_device_util_pct=q_report.agx_util_pct)
+        return sample
+
     def _run_quiescence_scan(
         self,
         *,
@@ -2074,17 +2100,40 @@ class WorkerAgent:
         lock_path: str | None,
         self_holds_lock: bool,
         external_flock: bool,
+        abort_event: threading.Event | None = None,
+        agx_external_util_threshold_pct: float | None = None,
     ) -> QuiescenceReport:
         with self._state_lock:
             ws_block_cpu = float(self._node_config.window_server_block_cpu_pct)
             browser_block_cpu = float(self._node_config.browser_block_cpu_pct)
             ide_helper_block_cpu = float(self._node_config.ide_helper_block_cpu_pct)
+
+        def _interruptible_sleep(sec: float) -> bool:
+            dur = max(0.0, float(sec))
+            if dur <= 0.0:
+                return bool(
+                    self._stop_event.is_set()
+                    or (abort_event is not None and abort_event.is_set())
+                )
+            if abort_event is None:
+                return bool(self._stop_event.wait(timeout=dur))
+            deadline = time.monotonic() + dur
+            while True:
+                if self._stop_event.is_set() or abort_event.is_set():
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                if abort_event.wait(timeout=min(0.05, rem)):
+                    return True
+
         scan_kwargs: dict[str, Any] = {
             "probe": self._probe,
             "managed_pgids": managed_pgids,
             "managed_pids": managed_pids,
             "agx_device_util_pct": sample.agx_device_util_pct,
             "active_gpu_jobs": active_gpu_jobs,
+            "sleep_fn": _interruptible_sleep,
             "window_server_block_cpu_pct": ws_block_cpu,
             "browser_block_cpu_pct": browser_block_cpu,
             "ide_helper_block_cpu_pct": ide_helper_block_cpu,
@@ -2092,6 +2141,8 @@ class WorkerAgent:
             "legacy_lock_held_by_self": self_holds_lock,
             "external_flock_held": external_flock,
         }
+        if agx_external_util_threshold_pct is not None:
+            scan_kwargs["agx_external_util_threshold_pct"] = float(agx_external_util_threshold_pct)
 
         checker = self._quiescence_checker
         if checker is None:
@@ -2317,6 +2368,8 @@ class WorkerAgent:
                 quota_left = max(0.0, self._hw.cgroup_cpu_limit - snap["active_cpu_cores"])
                 idle_cpu_cores = min(idle_cpu_cores, quota_left)
 
+        has_evict_servers, evict_server_mem_gb = self._snapshot_evictable_servers()
+
         return NodeTelemetry(
             burden_state=state_val,
             idle_cpu_cores=idle_cpu_cores,
@@ -2347,6 +2400,9 @@ class WorkerAgent:
             active_jobs=int(snap["active_jobs"]),
             active_mem_gb=float(snap["active_mem_gb"]),
             resident_mem_gb=snap.get("resident_mem_gb", 0.0),
+            resident_footprint_gb=snap.get("resident_footprint_gb"),
+            evictable_server_mem_gb=evict_server_mem_gb,
+            has_evictable_servers=has_evict_servers,
             active_cpu_cores=int(snap["active_cpu_cores"]),
             active_gpu_slots=int(snap["active_gpu"]),
             active_ane_slots=int(snap["active_ane"]),
@@ -2362,6 +2418,7 @@ class WorkerAgent:
         exclude_paused_from_counts: bool = False,
         reserving_strict_override: bool | None = None,
         allow_flock_holder_probe: bool | None = None,
+        abort_event: threading.Event | None = None,
     ) -> tuple[BurdenAssessment, NodeTelemetry]:
         snap = self._snapshot_managed_state(
             exclude_job_id=exclude_job_id,
@@ -2380,7 +2437,16 @@ class WorkerAgent:
             cached_q = self._cached_quiescence
             cached_age = now_mono - self._cached_quiescence_mono
 
-        if force_quiescence_scan or cached_q is None or cached_age >= cache_ttl:
+        thresholds = self._build_thresholds(min_free_mem_gb=min_free_mem_gb)
+        agx_thresh = float(thresholds.agx_external_util_threshold_pct)
+        agx_spike_uncached = (
+            snap["active_gpu"] == 0
+            and sample.agx_device_util_pct is not None
+            and float(sample.agx_device_util_pct) >= agx_thresh
+            and cached_q is not None
+            and (cached_q.agx_util_pct is None or float(cached_q.agx_util_pct) < agx_thresh)
+        )
+        if force_quiescence_scan or agx_spike_uncached or cached_q is None or cached_age >= cache_ttl:
             q_report = self._run_quiescence_scan(
                 sample=sample,
                 managed_pgids=snap["managed_pgids"],
@@ -2389,7 +2455,10 @@ class WorkerAgent:
                 lock_path=snap["lock_path"],
                 self_holds_lock=snap["self_holds_lock"],
                 external_flock=external_flock,
+                abort_event=abort_event,
+                agx_external_util_threshold_pct=agx_thresh,
             )
+            sample = self._apply_confirmed_agx_util(sample, q_report)
             with self._state_lock:
                 self._cached_quiescence = q_report
                 self._cached_quiescence_mono = now_mono
@@ -2401,7 +2470,6 @@ class WorkerAgent:
             if reserving_strict_override is None
             else reserving_strict_override
         )
-        thresholds = self._build_thresholds(min_free_mem_gb=min_free_mem_gb)
         assessment = assess_host_burden(
             sample,
             quiescence=q_report,
@@ -2467,6 +2535,7 @@ class WorkerAgent:
                 self_holds_lock=snap["self_holds_lock"],
                 external_flock=ext_flock,
             )
+            sample = self._apply_confirmed_agx_util(sample, q_report)
             assessment = assess_host_burden(
                 sample,
                 quiescence=q_report,
@@ -3575,10 +3644,14 @@ class WorkerAgent:
             if not self._stop_event.is_set() and not self._shutdown_requested:
                 self._state_cv.wait(timeout=max(0.01, float(timeout_sec)))
 
+    @staticmethod
+    def _required_free_mem_gb(job: JobRecord) -> float:
+        return max(float(job.min_free_mem_gb), float(job.mem_gb))
+
     def _fetch_job_min_free_mem_gb(self, job_id: str) -> float | None:
         try:
             rec = self._client.get_job(job_id)
-            return float(rec.min_free_mem_gb)
+            return self._required_free_mem_gb(rec)
         except Exception:
             return None
 
@@ -3588,6 +3661,7 @@ class WorkerAgent:
         *,
         timeout_sec: float,
         abort_event: threading.Event | None = None,
+        wait_if_busy: bool = True,
     ) -> tuple[bool, list[str]]:
         if not urls:
             return True, []
@@ -3644,6 +3718,7 @@ class WorkerAgent:
 
         # Prefer per-URL evict() so busy retries honor the shared deadline & wake quickly on abort.
         if hasattr(evictor, "evict") and callable(evictor.evict):
+            all_ok = True
             for url in urls:
                 backoff = 0.05
                 while True:
@@ -3652,11 +3727,23 @@ class WorkerAgent:
                     remaining = max(0.05, deadline - time.monotonic())
                     slice_timeout = min(remaining, 1.0)
                     try:
-                        item = evictor.evict(url, timeout_sec=slice_timeout)
-                    except TypeError:
-                        item = evictor.evict(url)
+                        try:
+                            if not wait_if_busy:
+                                try:
+                                    item = evictor.evict(
+                                        url, timeout_sec=slice_timeout, wait_if_busy=False
+                                    )
+                                except TypeError:
+                                    item = evictor.evict(url, timeout_sec=slice_timeout)
+                            else:
+                                item = evictor.evict(url, timeout_sec=slice_timeout)
+                        except TypeError:
+                            item = evictor.evict(url)
                     except Exception:
                         logger.debug("WorkerAgent(%s) evictor raised", self._node_id, exc_info=True)
+                        if not wait_if_busy:
+                            all_ok = False
+                            break
                         return False, evicted_servers
 
                     status, resolved_url = _classify_item(item, str(url))
@@ -3666,7 +3753,13 @@ class WorkerAgent:
                     if status == "not_running":
                         break
                     if status == "fail":
+                        if not wait_if_busy:
+                            all_ok = False
+                            break
                         return False, evicted_servers
+                    if not wait_if_busy:
+                        all_ok = False
+                        break
                     if _is_aborted():
                         return False, evicted_servers
                     rem_after = deadline - time.monotonic()
@@ -3679,16 +3772,30 @@ class WorkerAgent:
                     else:
                         self._wait_poll(wait_for)
                     backoff = min(0.5, backoff * 1.5)
-            return True, evicted_servers
+            return all_ok, evicted_servers
 
         if _is_aborted():
             return False, []
 
         try:
             if hasattr(evictor, "evict_all") and callable(evictor.evict_all):
-                raw_results = list(
-                    evictor.evict_all(urls, timeout_sec=max(0.05, float(timeout_sec)))
-                )
+                if not wait_if_busy:
+                    try:
+                        raw_results = list(
+                            evictor.evict_all(
+                                urls,
+                                timeout_sec=max(0.05, float(timeout_sec)),
+                                wait_if_busy=False,
+                            )
+                        )
+                    except TypeError:
+                        raw_results = list(
+                            evictor.evict_all(urls, timeout_sec=max(0.05, float(timeout_sec)))
+                        )
+                else:
+                    raw_results = list(
+                        evictor.evict_all(urls, timeout_sec=max(0.05, float(timeout_sec)))
+                    )
             elif callable(evictor):
                 res = evictor(urls)
                 raw_results = list(res) if isinstance(res, (list, tuple)) else [res]
@@ -3698,6 +3805,7 @@ class WorkerAgent:
             logger.debug("WorkerAgent(%s) evictor raised", self._node_id, exc_info=True)
             return False, []
 
+        all_ok = True
         for idx, item in enumerate(raw_results):
             fallback_url = str(urls[idx]) if idx < len(urls) else ""
             status, resolved_url = _classify_item(item, fallback_url)
@@ -3706,8 +3814,11 @@ class WorkerAgent:
             elif status == "not_running":
                 continue
             else:
+                if not wait_if_busy:
+                    all_ok = False
+                    continue
                 return False, evicted_servers
-        return True, evicted_servers
+        return all_ok, evicted_servers
 
     def _is_pure_cltm_cooldown(
         self,
@@ -3873,6 +3984,7 @@ class WorkerAgent:
                 exclude_paused_from_counts=True,
                 reserving_strict_override=True,
                 allow_flock_holder_probe=False,
+                abort_event=abort_event,
             )
             self._last_strict_quiesce_assessment = assessment
             if assessment.allow_strict_bench:
@@ -4091,6 +4203,130 @@ class WorkerAgent:
         discovered_urls = discover_registered_evict_urls(self._config.state_dir)
         return merge_evict_urls(static_urls, discovered_urls)
 
+    def _snapshot_evictable_servers(self) -> tuple[bool, float]:
+        """Return ``(has_evictable_servers, reclaimable_gib)`` with zero HTTP I/O.
+
+        Returns ``(False, 0.0)`` while the busy-eviction anti-thrash cooldown is active.
+        If any configured static ``evict_server_urls`` entry lacks a matching registered
+        PID in ``<state_dir>/servers/*.json``, returns ``(True, 0.0)`` so the scheduler
+        delegates capacity verification to post-claim eviction (bounded by cooldown).
+        """
+        with self._state_lock:
+            if time.monotonic() < float(getattr(self, "_evict_busy_until", 0.0) or 0.0):
+                return False, 0.0
+            static_urls = list(self._node_config.evict_server_urls)
+        state_dir = getattr(getattr(self, "_config", None), "state_dir", None)
+        discovered = discover_registered_evict_servers(state_dir, prune_dead=False)
+        clean_static = [str(u or "").strip().rstrip("/") for u in static_urls if str(u or "").strip()]
+        if not clean_static and not discovered:
+            return False, 0.0
+        discovered_url_set = {u.rstrip("/") for u, _pid in discovered}
+        if any(u not in discovered_url_set for u in clean_static):
+            return True, 0.0
+        linux_snap = (
+            _snapshot_procfs_pid_tree()
+            if (sys.platform.startswith("linux") and list_descendant_tree is _ORIG_LIST_DESCENDANT_TREE)
+            else None
+        )
+        seen_pids: set[int] = set()
+        total_mib = 0.0
+        for _url, pid in discovered:
+            if pid <= 1:
+                continue
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                continue
+            root_pgid = pgid if (pgid == pid and pgid > 1) else 0
+            try:
+                if linux_snap is not None and list_descendant_tree is _ORIG_LIST_DESCENDANT_TREE:
+                    tree_pids, _tree_pgids = list_descendant_tree(
+                        pid, root_pgid, procfs_snapshot=linux_snap
+                    )
+                else:
+                    tree_pids, _tree_pgids = list_descendant_tree(pid, root_pgid)
+            except Exception:
+                tree_pids = []
+            candidate_pids = list(tree_pids)
+            if pid not in candidate_pids:
+                candidate_pids.append(pid)
+            for p in candidate_pids:
+                if p <= 1 or p in seen_pids:
+                    continue
+                seen_pids.add(p)
+                try:
+                    fp_opt = read_pid_footprint_mib(p)
+                    fp = float(fp_opt) if fp_opt is not None else 0.0
+                except Exception:
+                    fp = 0.0
+                if fp > 0.0:
+                    total_mib += fp
+        if total_mib <= 0.0:
+            return False, 0.0
+        return True, max(0.001, round(total_mib / 1024.0, 3))
+
+    def _is_uma_quiescence_failure(
+        self,
+        assessment: BurdenAssessment | None,
+        telemetry: NodeTelemetry | None,
+        min_free_mem_gb: float | None,
+    ) -> bool:
+        """Return True when strict quiescence failed due to low free UMA or UMA-cap pressure."""
+        if assessment is not None and any(
+            r.startswith(("low_free_uma:", "uma_fraction:")) for r in (assessment.reasons or ())
+        ):
+            return True
+        if telemetry is not None and telemetry.free_uma_gb is not None:
+            free_gb = float(telemetry.free_uma_gb)
+            if (
+                min_free_mem_gb is not None
+                and min_free_mem_gb > 0.0
+                and free_gb < float(min_free_mem_gb)
+            ):
+                return True
+            if self._hw.mem_gb > 0.0:
+                with self._state_lock:
+                    max_frac = float(self._node_config.max_uma_fraction)
+                if (
+                    max_frac > 0.0
+                    and ((float(self._hw.mem_gb) - free_gb) / float(self._hw.mem_gb))
+                    > max_frac + 1e-9
+                ):
+                    return True
+        return False
+
+    def _build_job_placement(self, job: JobRecord) -> tuple[str | None, PlacementRequest]:
+        """Build the ``(legacy_lock_path, PlacementRequest)`` pair shared by resident checks and launch."""
+        with self._state_lock:
+            legacy_lock_path = (
+                self._node_config.legacy_gpu_lock_path
+                if job.workload_class in GPU_WORKLOAD_CLASSES
+                else None
+            )
+            node_uma_frac = self._node_config.max_uma_fraction
+        cpu_threads_req = (
+            int(job.cpu_threads)
+            if (job.cpu_threads is not None and int(job.cpu_threads) >= 1)
+            else None
+        )
+        pin_cores_req = list(job.pin_cores) if job.pin_cores else None
+        safe_wired_bytes = compute_safe_wired_limit_bytes(
+            self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
+            max_uma_fraction=node_uma_frac,
+            mem_limit_gb=job.mem_limit_gb,
+        )
+        placement_req = PlacementRequest(
+            core_tier=str(job.core_tier),
+            cpu_cores=max(1, int(job.cpu_cores)),
+            cpu_threads=cpu_threads_req,
+            pin_cores=pin_cores_req,
+            mem_limit_gb=job.mem_limit_gb,
+            prevent_sleep=(job.workload_class in GPU_WORKLOAD_CLASSES),
+            dvfs_prewarm_hint=bool(job.dvfs_prewarm_hint),
+            safe_wired_limit_bytes=safe_wired_bytes,
+        )
+        return legacy_lock_path, placement_req
+
     def _execute_strict_reservation(self, reserved_job_id: str) -> None:
         """Execute two-step reserving_strict protocol: pause/drain -> evict -> quiesce -> re-claim."""
         if self._resident:
@@ -4133,7 +4369,7 @@ class WorkerAgent:
             return not ok
 
         min_free_mem_gb = (
-            float(reserved_job.min_free_mem_gb)
+            self._required_free_mem_gb(reserved_job)
             if reserved_job is not None
             else self._fetch_job_min_free_mem_gb(reserved_job_id)
         )
@@ -4181,6 +4417,8 @@ class WorkerAgent:
             evict_timeout = min(15.0, max(0.2, self._config.strict_quiesce_wait_sec))
             evict_ok, evicted_servers = self._run_eviction(evict_urls, timeout_sec=evict_timeout)
             if not evict_ok:
+                with self._state_lock:
+                    self._evict_busy_until = time.monotonic() + _EVICT_BUSY_COOLDOWN_SEC
                 self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
                 return
 
@@ -4198,10 +4436,25 @@ class WorkerAgent:
                         push_clear_heartbeat=True,
                     )
                     return
+                last_assess = getattr(self, "_last_strict_quiesce_assessment", None)
                 pure_cltm = self._is_pure_cltm_cooldown(
-                    getattr(self, "_last_strict_quiesce_assessment", None),
+                    last_assess,
                     quiet_telemetry,
                 )
+                stopping = (
+                    self._draining
+                    or self._shutdown_requested
+                    or self._drain_event.is_set()
+                    or self._stop_event.is_set()
+                )
+                if (
+                    evict_urls
+                    and not pure_cltm
+                    and not stopping
+                    and self._is_uma_quiescence_failure(last_assess, quiet_telemetry, min_free_mem_gb)
+                ):
+                    with self._state_lock:
+                        self._evict_busy_until = time.monotonic() + _EVICT_BUSY_COOLDOWN_SEC
                 # fs-zk8k: If quiescence wait expired solely because GPU CLTM is still
                 # cooling down (zero external contenders/flock), do NOT push a bogus
                 # CONTENDED_EXTERNAL heartbeat that clears reserved_strict_job_id and lets
@@ -4835,6 +5088,32 @@ class WorkerAgent:
             if (swap_start is not None and swap_end is not None)
             else None
         )
+        pre_swapouts = getattr(pre_sample, "vm_swapouts", None) if pre_sample is not None else None
+        post_swapouts = (
+            getattr(post_sample, "vm_swapouts", None) if post_sample is not None else None
+        )
+        vm_swapouts_delta = (
+            int(post_swapouts) - int(pre_swapouts)
+            if (
+                pre_swapouts is not None
+                and post_swapouts is not None
+                and int(post_swapouts) >= int(pre_swapouts)
+            )
+            else None
+        )
+        pre_pageouts = getattr(pre_sample, "vm_pageouts", None) if pre_sample is not None else None
+        post_pageouts = (
+            getattr(post_sample, "vm_pageouts", None) if post_sample is not None else None
+        )
+        vm_pageouts_delta = (
+            int(post_pageouts) - int(pre_pageouts)
+            if (
+                pre_pageouts is not None
+                and post_pageouts is not None
+                and int(post_pageouts) >= int(pre_pageouts)
+            )
+            else None
+        )
         started_at = exec_receipt.started_at if exec_receipt is not None else time.time()
         finished_at = exec_receipt.finished_at if exec_receipt is not None else started_at
         duration_sec = exec_receipt.duration_s if exec_receipt is not None else 0.0
@@ -4895,6 +5174,12 @@ class WorkerAgent:
                     "placement_warnings": list(exec_receipt.placement_warnings),
                 }
             )
+            peak_inst_fp = getattr(exec_receipt, "peak_inst_pgrp_footprint_mib", None)
+            if peak_inst_fp is not None:
+                merged_extra["peak_inst_pgrp_footprint_mib"] = peak_inst_fp
+            max_proc_lmax_fp = getattr(exec_receipt, "max_proc_lifetime_max_footprint_mib", None)
+            if max_proc_lmax_fp is not None:
+                merged_extra["max_proc_lifetime_max_footprint_mib"] = max_proc_lmax_fp
             if timed_out_while_paused:
                 merged_extra["timed_out_while_paused"] = True
         if (
@@ -4952,6 +5237,8 @@ class WorkerAgent:
             swap_start_mib=swap_start,
             swap_end_mib=swap_end,
             swap_delta_mib=swap_delta,
+            vm_swapouts_delta=vm_swapouts_delta,
+            vm_pageouts_delta=vm_pageouts_delta,
             free_uma_start_gb=pre_sample.free_uma_gb if pre_sample is not None else None,
             free_uma_end_gb=post_sample.free_uma_gb if post_sample is not None else None,
             peak_rss_mib=peak_rss,
@@ -5218,6 +5505,7 @@ class WorkerAgent:
                 pf_safe_wired = compute_safe_wired_limit_bytes(
                     self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
                     max_uma_fraction=pf_uma_frac,
+                    mem_limit_gb=job.mem_limit_gb,
                 )
                 pf_base_env = dict(os.environ)
                 for _stale_lock_key in (
@@ -5246,6 +5534,7 @@ class WorkerAgent:
                     host_ram_gb=self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
                     max_uma_fraction=pf_uma_frac,
                     safe_wired_limit_bytes=pf_safe_wired,
+                    mem_limit_gb=job.mem_limit_gb,
                     clear_m4_lock_env_key=M4_LOCK_HELD_ENV,
                 )
                 for _stale_lock_key in (
@@ -5365,16 +5654,39 @@ class WorkerAgent:
                 )
                 entry.evicted_servers = evicted_servers
                 if not evict_ok:
+                    with self._state_lock:
+                        self._evict_busy_until = time.monotonic() + _EVICT_BUSY_COOLDOWN_SEC
                     self._handle_strict_precheck_failure(entry)
                     return
-                quiesce_ok, _ = self._wait_for_strict_quiescence(
-                    min_free_mem_gb=job.min_free_mem_gb,
+                quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
+                    min_free_mem_gb=self._required_free_mem_gb(job),
                     abort_event=entry.abort_event,
                     exclude_job_id=job.job_id,
                     job=job,
                     entry=entry,
                 )
                 if not quiesce_ok:
+                    last_assess = getattr(self, "_last_strict_quiesce_assessment", None)
+                    pure_cltm = self._is_pure_cltm_cooldown(last_assess, quiet_telemetry)
+                    stopping = (
+                        entry.fencing_aborted
+                        or entry.cancel_requested
+                        or entry.abort_event.is_set()
+                        or self._draining
+                        or self._shutdown_requested
+                        or self._drain_event.is_set()
+                        or self._stop_event.is_set()
+                    )
+                    if (
+                        evict_urls
+                        and not pure_cltm
+                        and not stopping
+                        and self._is_uma_quiescence_failure(
+                            last_assess, quiet_telemetry, self._required_free_mem_gb(job)
+                        )
+                    ):
+                        with self._state_lock:
+                            self._evict_busy_until = time.monotonic() + _EVICT_BUSY_COOLDOWN_SEC
                     self._handle_strict_precheck_failure(entry)
                     return
 
@@ -5434,44 +5746,148 @@ class WorkerAgent:
 
                 entry.git_head, entry.git_dirty = _probe_git_state(workdir)
 
-            # 3. Pre-launch telemetry & free-UMA floor check.
-            pre_sample = self._probe.sample_burden()
-            if (
-                job.min_free_mem_gb > 0.0
-                and pre_sample.free_uma_gb is not None
-                and pre_sample.free_uma_gb < job.min_free_mem_gb
-            ):
-                reclaim_wait = min(
-                    _FREE_UMA_RECLAIM_WAIT_SEC,
-                    max(0.05, self._config.strict_quiesce_wait_sec),
-                )
-                reclaim_deadline = time.monotonic() + reclaim_wait
-                while (
-                    pre_sample.free_uma_gb is not None
-                    and pre_sample.free_uma_gb < job.min_free_mem_gb
-                    and time.monotonic() < reclaim_deadline
-                ):
-                    if (
-                        entry.abort_event.is_set()
-                        or self._stop_event.is_set()
-                        or self._shutdown_requested
-                        or self._drain_event.is_set()
-                    ):
-                        break
-                    entry.abort_event.wait(
-                        timeout=min(0.25, max(0.01, reclaim_deadline - time.monotonic()))
+            # 3. Pre-launch telemetry, best-effort idle-server eviction for non-strict GPU jobs,
+            #    and free-UMA floor check (>= max(min_free_mem_gb, job.mem_gb)).
+            required_free_gb = self._required_free_mem_gb(job)
+            pre_legacy_lock_path: str | None = None
+            pre_placement_req: PlacementRequest | None = None
+            resident_credit_gb = 0.0
+            if self._resident and use_resident:
+                pre_legacy_lock_path, pre_placement_req = self._build_job_placement(job)
+                if not pre_legacy_lock_path:
+                    use_resident = False
+                    self._resident.retire()
+                elif hasattr(self._resident, "check_or_retire_for_key"):
+                    res_key = self._resident.make_key(
+                        list(job.cmd),
+                        str(workdir) if workdir is not None else None,
+                        pre_placement_req,
+                        pre_legacy_lock_path,
+                        job.owner,
+                        job.mem_gb,
+                        job.mem_limit_gb,
                     )
+                    resident_credit_gb = float(self._resident.check_or_retire_for_key(res_key))
+            pre_sample = self._probe.sample_burden()
+            if resident_credit_gb > 0.0 and self._resident is not None:
+                step4_can_reuse = (
+                    pre_sample.free_uma_gb is not None
+                    and pre_sample.vm_pressure == "normal"
+                    and pre_sample.thermal_state != "critical"
+                    and (pre_sample.swap_delta_10s_mib or 0) <= 0
+                )
+                below_min_floor_retire_fits = (
+                    pre_sample.free_uma_gb is not None
+                    and float(job.min_free_mem_gb) > 0.0
+                    and float(pre_sample.free_uma_gb) < float(job.min_free_mem_gb)
+                    and (float(pre_sample.free_uma_gb) + resident_credit_gb) >= required_free_gb
+                )
+                if not step4_can_reuse or below_min_floor_retire_fits:
+                    self._resident.retire()
+                    resident_credit_gb = 0.0
                     pre_sample = self._probe.sample_burden()
 
+            def _free_uma_insufficient(sample: HostBurdenSample | None) -> bool:
+                if sample is None or sample.free_uma_gb is None:
+                    return False
+                free_gb = float(sample.free_uma_gb)
+                min_floor = float(job.min_free_mem_gb)
+                mem_need = float(job.mem_gb)
+                if min_floor > 0.0 and free_gb < min_floor:
+                    return True
+                if mem_need > 0.0 and (free_gb + resident_credit_gb) < mem_need:
+                    return True
+                return False
+
+            with self._state_lock:
+                evict_uma_frac = float(self._node_config.max_uma_fraction)
+
+            def _uma_over_cap(sample: HostBurdenSample | None) -> bool:
+                if sample is None or sample.free_uma_gb is None or sample.total_mem_gb is None:
+                    return False
+                free_gb = float(sample.free_uma_gb)
+                total_gb = float(sample.total_mem_gb)
+                if not (math.isfinite(free_gb) and math.isfinite(total_gb) and total_gb > 0.0):
+                    return False
+                if evict_uma_frac <= 0.0:
+                    return False
+                used_gb = max(0.0, total_gb - (free_gb + resident_credit_gb))
+                return (used_gb / total_gb) > evict_uma_frac + 1e-9
+
+            eviction_attempted = False
+            newly_evicted: list[str] = []
+            if job.workload_class in GPU_WORKLOAD_CLASSES and not _is_strict_job(job):
+                incremental_mem_gb = max(0.0, float(job.mem_gb) - resident_credit_gb)
+                needs_idle_evict = (
+                    _is_timed_non_strict_job(job)
+                    or pre_sample.free_uma_gb is None
+                    or _free_uma_insufficient(pre_sample)
+                    or (
+                        pre_sample.total_mem_gb is not None
+                        and pre_sample.total_mem_gb > 0.0
+                        and (pre_sample.total_mem_gb - pre_sample.free_uma_gb + incremental_mem_gb)
+                        > pre_sample.total_mem_gb * evict_uma_frac
+                    )
+                )
+                if needs_idle_evict:
+                    evict_urls = self._collect_evict_urls()
+                    if evict_urls:
+                        eviction_attempted = True
+                        evict_timeout = min(5.0, max(0.2, self._config.strict_quiesce_wait_sec))
+                        _ev_ok, newly_evicted = self._run_eviction(
+                            evict_urls,
+                            timeout_sec=evict_timeout,
+                            abort_event=entry.abort_event,
+                            wait_if_busy=False,
+                        )
+                        if newly_evicted:
+                            entry.evicted_servers = list(
+                                dict.fromkeys([*entry.evicted_servers, *newly_evicted])
+                            )
+                            pre_sample = self._probe.sample_burden()
+            check_over_cap = eviction_attempted and (
+                job.priority >= 0 or _is_timed_non_strict_job(job)
+            )
+            low_free_now = required_free_gb > 0.0 and _free_uma_insufficient(pre_sample)
+            over_cap_now = check_over_cap and _uma_over_cap(pre_sample)
+            if low_free_now or over_cap_now:
+                if low_free_now or bool(newly_evicted):
+                    reclaim_wait = min(
+                        _FREE_UMA_RECLAIM_WAIT_SEC,
+                        max(0.05, self._config.strict_quiesce_wait_sec),
+                    )
+                    reclaim_deadline = time.monotonic() + reclaim_wait
+                    while (
+                        (
+                            (required_free_gb > 0.0 and _free_uma_insufficient(pre_sample))
+                            or (check_over_cap and bool(newly_evicted) and _uma_over_cap(pre_sample))
+                        )
+                        and time.monotonic() < reclaim_deadline
+                    ):
+                        if (
+                            entry.abort_event.is_set()
+                            or self._stop_event.is_set()
+                            or self._shutdown_requested
+                            or self._drain_event.is_set()
+                        ):
+                            break
+                        entry.abort_event.wait(
+                            timeout=min(0.25, max(0.01, reclaim_deadline - time.monotonic()))
+                        )
+                        pre_sample = self._probe.sample_burden()
+
+                still_low_free = required_free_gb > 0.0 and _free_uma_insufficient(pre_sample)
+                still_over_cap = check_over_cap and _uma_over_cap(pre_sample)
                 if (
-                    pre_sample.free_uma_gb is not None
-                    and pre_sample.free_uma_gb < job.min_free_mem_gb
+                    (still_low_free or still_over_cap)
                     and not entry.fencing_aborted
                     and not entry.cancel_requested
                     and not self._shutdown_requested
                     and not self._drain_event.is_set()
                 ):
                     with self._state_lock:
+                        if eviction_attempted:
+                            self._evict_busy_until = time.monotonic() + _EVICT_BUSY_COOLDOWN_SEC
                         if self._reserving_strict_job_id == job.job_id:
                             self._reserving_strict_job_id = None
                         self._heartbeat_epoch += 1
@@ -5479,7 +5895,8 @@ class WorkerAgent:
                         override_state=BurdenState.PRESSURED,
                         exclude_job_id=job.job_id,
                     )
-                    self._safe_release_job(entry, reason="low_free_uma")
+                    release_reason = "low_free_uma" if still_low_free else "uma_over_cap"
+                    self._safe_release_job(entry, reason=release_reason)
                     return
 
             # Capture pre-launch external contender count and run dynamic pre-spawn
@@ -5496,8 +5913,10 @@ class WorkerAgent:
                     lock_path=snap_pre["lock_path"],
                     self_holds_lock=snap_pre["self_holds_lock"],
                     external_flock=False,
+                    abort_event=entry.abort_event,
                 )
                 pre_contenders = int(pre_q.contender_count)
+                pre_sample = self._apply_confirmed_agx_util(pre_sample, pre_q)
             except Exception:
                 pre_contenders = 0
                 pre_quiescence_error = True
@@ -5536,8 +5955,10 @@ class WorkerAgent:
                                 lock_path=snap_pre["lock_path"],
                                 self_holds_lock=snap_pre["self_holds_lock"],
                                 external_flock=False,
+                                abort_event=entry.abort_event,
                             )
                             pre_contenders = int(pre_q.contender_count)
+                            pre_sample = self._apply_confirmed_agx_util(pre_sample, pre_q)
                             pre_quiescence_error = False
                         except Exception:
                             pre_q = None
@@ -5622,36 +6043,13 @@ class WorkerAgent:
                 return
 
             # 4. Build ExecutionSpec and launch via Wave 1C JobExecutor.
+            if pre_placement_req is not None:
+                legacy_lock_path = pre_legacy_lock_path
+                placement_req = pre_placement_req
+            else:
+                legacy_lock_path, placement_req = self._build_job_placement(job)
             with self._state_lock:
-                legacy_lock_path = (
-                    self._node_config.legacy_gpu_lock_path
-                    if job.workload_class in GPU_WORKLOAD_CLASSES
-                    else None
-                )
                 entry.uses_legacy_lock = bool(legacy_lock_path)
-
-            cpu_threads_req = (
-                int(job.cpu_threads)
-                if (job.cpu_threads is not None and int(job.cpu_threads) >= 1)
-                else None
-            )
-            pin_cores_req = list(job.pin_cores) if job.pin_cores else None
-            with self._state_lock:
-                node_uma_frac = self._node_config.max_uma_fraction
-            safe_wired_bytes = compute_safe_wired_limit_bytes(
-                self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
-                max_uma_fraction=node_uma_frac,
-            )
-            placement_req = PlacementRequest(
-                core_tier=str(job.core_tier),
-                cpu_cores=max(1, int(job.cpu_cores)),
-                cpu_threads=cpu_threads_req,
-                pin_cores=pin_cores_req,
-                mem_limit_gb=job.mem_limit_gb,
-                prevent_sleep=(job.workload_class in GPU_WORKLOAD_CLASSES),
-                dvfs_prewarm_hint=bool(job.dvfs_prewarm_hint),
-                safe_wired_limit_bytes=safe_wired_bytes,
-            )
             exec_env = entry.child_env(self._node_id)
             exec_env["FAST_WORKER_PREEMPT_EXIT_CODE"] = str(PREEMPT_REQUEUE_EXIT_CODE)
             exec_env["FAST_WORKER_QUIESCE_MODE"] = str(job.quiesce)
@@ -5699,8 +6097,20 @@ class WorkerAgent:
                 exec_spec_kwargs["stall_timeout_sec"] = job.stall_timeout_sec
             if "launch_cancel_event" in exec_spec_fields:
                 exec_spec_kwargs["launch_cancel_event"] = entry.abort_event
+            captured_post_sample: list[HostBurdenSample | None] = [None]
+
+            def _on_before_log_flush() -> None:
+                if captured_post_sample[0] is not None:
+                    return
+                try:
+                    captured_post_sample[0] = self._probe.sample_burden()
+                except Exception:
+                    pass
+
             if "on_output_liveness" in exec_spec_fields:
                 exec_spec_kwargs["on_output_liveness"] = _on_exec_liveness
+            if "on_before_log_flush" in exec_spec_fields:
+                exec_spec_kwargs["on_before_log_flush"] = _on_before_log_flush
             exec_spec = ExecutionSpec(**exec_spec_kwargs)
 
             with self._state_lock:
@@ -5744,11 +6154,11 @@ class WorkerAgent:
                 if entry.fencing_aborted:
                     return
                 if entry.cancel_requested:
+                    post_sample = self._probe.sample_burden()
                     self._ship_agent_error_log(
                         entry,
                         f"[fast-worker] launch cancelled before exec on {self._node_id}",
                     )
-                    post_sample = self._probe.sample_burden()
                     receipt = self._assemble_receipt(
                         entry=entry,
                         exec_receipt=None,
@@ -5777,13 +6187,13 @@ class WorkerAgent:
                 with self._state_lock:
                     entry.acquiring_legacy_lock = False
                 failure_reason = f"launch_error:{type(exc).__name__}:{exc}"
+                post_sample = self._probe.sample_burden()
                 self._ship_agent_error_log(
                     entry,
                     f"[fast-worker] launch failed on {self._node_id}: {failure_reason}",
                 )
                 if entry.fencing_aborted:
                     return
-                post_sample = self._probe.sample_burden()
                 receipt = self._assemble_receipt(
                     entry=entry,
                     exec_receipt=None,
@@ -5863,12 +6273,15 @@ class WorkerAgent:
 
             exec_receipt = handle.wait()
 
+            # 6. Capture post-run telemetry BEFORE final log flush so log I/O / HTTP shipping
+            #    cannot skew post-job UMA, swap, or VM paging counters.
+            post_sample = captured_post_sample[0]
+            if post_sample is None:
+                post_sample = self._probe.sample_burden()
+
             # Final log flush BEFORE complete_job (skipped if fencing_aborted).
             log_shipper.stop_and_final_flush()
             log_shipper = None
-
-            # 6. Post-run telemetry, artifacts, receipt assembly, and complete_job.
-            post_sample = self._probe.sample_burden()
             if _is_strict_job(job) or _is_timed_non_strict_job(job) or entry.quiesce_degraded:
                 try:
                     snap_post = self._snapshot_managed_state(exclude_job_id=job.job_id)
@@ -5880,7 +6293,9 @@ class WorkerAgent:
                         lock_path=snap_post["lock_path"],
                         self_holds_lock=snap_post["self_holds_lock"],
                         external_flock=False,
+                        abort_event=entry.abort_event,
                     )
+                    post_sample = self._apply_confirmed_agx_util(post_sample, post_q)
                     if post_q.contender_count > 0 or entry.quiesce_degraded:
                         self._record_contender_sample(
                             entry,
