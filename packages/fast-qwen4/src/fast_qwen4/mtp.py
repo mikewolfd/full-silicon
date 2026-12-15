@@ -509,7 +509,7 @@ def check_mtp_two_cap(
 def mtp_cache_kwargs_from_target(
     target_cache: Any,
     *,
-    indexer_transient_bf16_prefill: bool = False,
+    indexer_transient_bf16_prefill: bool | None = None,
 ) -> dict[str, Any]:
     """Extract resolved QSA KV and indexer kwargs from the first target QSA layer cache."""
     layers = getattr(target_cache, "layers", None)
@@ -524,8 +524,9 @@ def mtp_cache_kwargs_from_target(
                 out["indexer_jensen_beta"] = entry.indexer_jensen_beta
                 out["indexer_seed"] = entry.indexer_seed
                 out["indexer_transient_bf16_prefill"] = bool(
-                    indexer_transient_bf16_prefill
-                    or getattr(entry, "_transient_bf16_prefill_init", False)
+                    getattr(entry, "_transient_bf16_prefill_init", False)
+                    if indexer_transient_bf16_prefill is None
+                    else indexer_transient_bf16_prefill
                 )
             return out
     return {}

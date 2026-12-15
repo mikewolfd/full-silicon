@@ -592,7 +592,10 @@ class BatchQSAKVCache:
         if not sp_has_32b and not any(int(n) > 0 for n in idx32.slot_n_blocks):
             return False
         if not self._use_index_ring:
-            return True
+            return all(
+                int(self._tail_floor[s]) <= int(self.left_padding[s])
+                for s in range(self.b_slots)
+            )
         if (self.cap // self.compress_ratio) >= int(idx32.cal_blocks):
             return False
         if any(idx32.slot_calibrated):

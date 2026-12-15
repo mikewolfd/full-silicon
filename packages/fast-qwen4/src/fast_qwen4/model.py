@@ -2560,15 +2560,21 @@ class Qwen4Cache:
         )
         for layer_idx, entry in enumerate(self.layers):
             if isinstance(entry, DeltaSlotCache):
-                eff_mode = (
-                    entry._eff_state_mode
-                    if entry._eff_state_mode is not None
-                    else resolve_qwen4_gdn_layer_state_mode(
+                if protected_layers is None and entry._eff_state_mode is not None:
+                    eff_mode = entry._eff_state_mode
+                else:
+                    entry_protected = (
+                        getattr(entry, "_gdn_protected_layers", None)
+                        if protected_layers is None
+                        else None
+                    )
+                    eff_mode = resolve_qwen4_gdn_layer_state_mode(
                         layer_idx,
                         entry.state_mode,
-                        protected_layers=eff_protected,
+                        protected_layers=(
+                            eff_protected if entry_protected is None else entry_protected
+                        ),
                     )
-                )
                 entry.flush_replay_ring(eff_mode=eff_mode)
 
     def snapshot_slot(
@@ -3225,7 +3231,7 @@ class Qwen4LanguageModel(nn.Module):
                 entry = DeltaSlotCache(
                     eff_mode,
                     layer_idx=i,
-                    eff_state_mode=eff_mode if eff_protected is not None else None,
+                    eff_state_mode=eff_mode,
                 )
                 if eff_protected is not None:
                     entry._gdn_protected_layers = eff_protected
