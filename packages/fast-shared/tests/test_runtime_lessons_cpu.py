@@ -932,7 +932,7 @@ def test_live_memory_governor_adaptation_hysteresis_and_mlx_hooks_cpu(
     # 6. Stateful hysteresis: critical -> 1 healthy poll stays throttled -> 2nd healthy poll relaxes!
     cache_calls: list[int] = []
     clear_calls: list[int] = []
-    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb: cache_calls.append(int(mb)))
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb, **_kw: cache_calls.append(int(mb)))
     monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda mb: clear_calls.append(int(mb)))
 
     shed_count = [0]

@@ -1647,19 +1647,25 @@ def _enter_mlx_limits(
     *,
     mlx_cache_limit_mb: int | None,
     use_wired_limit: bool,
+    never_raise_existing: bool = True,
 ) -> None:
     if mlx_cache_limit_mb is not None:
+        target_bytes = max(0, int(mlx_cache_limit_mb)) * 1024 * 1024
         prev_limit: int | None = None
         try:
             import mlx.core as mx
 
             set_limit = getattr(mx, "set_cache_limit", None)
             if callable(set_limit):
-                prev = set_limit(max(0, int(mlx_cache_limit_mb)) * 1024 * 1024)
-                if isinstance(prev, int):
-                    prev_limit = prev
+                prev = set_limit(target_bytes)
+                if isinstance(prev, int) and not isinstance(prev, bool):
+                    if never_raise_existing and 0 <= prev <= target_bytes:
+                        if prev < target_bytes:
+                            set_limit(prev)
+                    else:
+                        prev_limit = prev
         except Exception:
-            set_mlx_cache_limit(int(mlx_cache_limit_mb))
+            set_mlx_cache_limit(int(mlx_cache_limit_mb), never_raise_existing=never_raise_existing)
         if prev_limit is not None:
 
             def _restore(val: int = prev_limit) -> None:

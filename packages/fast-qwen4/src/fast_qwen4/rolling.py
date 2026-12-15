@@ -1754,12 +1754,26 @@ class FastQwen4RollingEngine:
         eff_b_slots = min(self.b_slots, n_docs)
         trace = engine_trace(self.engine)
         gov = getattr(self.engine, "_memory_governor", None)
+        base_cache_mb = 256
+        lc = getattr(self.engine, "_memory_lifecycle", None)
+        if lc is not None:
+            lc_bytes = getattr(lc, "effective_cache_limit_bytes", None)
+            if lc_bytes is None:
+                lc_bytes = getattr(lc, "cache_limit_bytes", None)
+            if lc_bytes is not None and not isinstance(lc_bytes, (bool, np.bool_)):
+                base_cache_mb = max(0, int(lc_bytes) >> 20)
+        else:
+            eng_cache_mb = getattr(self.engine, "_mlx_cache_limit_mb", None)
+            if eng_cache_mb is not None and not isinstance(eng_cache_mb, (bool, np.bool_)):
+                base_cache_mb = max(0, int(eng_cache_mb))
         if trace is not None and gov is None:
             trace.error("governor_unavailable")
         elif trace is not None and eff_b_slots >= 1:
             try:
                 # Observe the admission limit without changing process-wide MLX settings.
-                decision = gov.adapt(eff_b_slots, base_cache_limit_mb=256, apply_mlx=False)
+                decision = gov.adapt(
+                    eff_b_slots, base_cache_limit_mb=base_cache_mb, apply_mlx=False
+                )
                 admitted = decision.b_slots
                 if isinstance(admitted, int) and not isinstance(admitted, bool) and 1 <= admitted <= eff_b_slots:
                     eff_b_slots = admitted
@@ -1774,7 +1788,7 @@ class FastQwen4RollingEngine:
                     int(
                         gov.adapt(
                             eff_b_slots,
-                            base_cache_limit_mb=256,
+                            base_cache_limit_mb=base_cache_mb,
                             apply_mlx=True,
                         ).b_slots
                     ),
