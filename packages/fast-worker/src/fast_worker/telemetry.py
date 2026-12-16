@@ -2228,14 +2228,15 @@ class DarwinTelemetryProbe:
             return []
 
     def read_pid_footprint_mib(self, pid: int) -> float:
-        """Read single-PID footprint (MiB) via ``RUSAGE_INFO_V6`` (phys + ANE neural) with V4/taskinfo fallback."""
+        """Read single-PID footprint (MiB) via ``RUSAGE_INFO_V6`` (``ri_phys_footprint``) with V4/taskinfo fallback."""
         if pid <= 0 or self._libproc is None:
             return 0.0
         lp = self._libproc
         try:
             ru = read_darwin_pid_rusage(pid, libproc=lp)
             if ru is not None:
-                total_bytes = ru["phys_footprint_bytes"] + ru["neural_footprint_bytes"]
+                # XNU's ri_neural_footprint overlaps ri_phys_footprint; never double-count.
+                total_bytes = ru["phys_footprint_bytes"]
                 if total_bytes > 0:
                     return float(total_bytes) / _MIB
                 return float(ru["resident_bytes"]) / _MIB

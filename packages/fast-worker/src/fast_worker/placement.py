@@ -1548,9 +1548,10 @@ def read_darwin_pid_rusage(
 def read_pid_footprint_mib(pid: int, *, proc_root: str | Path = "/proc") -> float | None:
     """Read current memory footprint in MiB for a single PID.
 
-    Uses Darwin ``libproc.proc_pid_rusage(RUSAGE_INFO_V6)``
-    (``ri_phys_footprint + ri_neural_footprint``, falling back to ``V4``) on
-    macOS and ``/proc/<pid>/status`` ``VmRSS`` on Linux.
+    Uses Darwin ``libproc.proc_pid_rusage(RUSAGE_INFO_V6)`` (``ri_phys_footprint``,
+    falling back to ``V4``) on macOS and ``/proc/<pid>/status`` ``VmRSS`` on Linux.
+    ``ri_neural_footprint`` overlaps ``ri_phys_footprint`` on XNU (unlike same-process
+    ``task_vm_info.ledger_tag_neural_nofootprint``), so it is not summed on top.
     """
     if pid <= 0:
         return None
@@ -1558,7 +1559,7 @@ def read_pid_footprint_mib(pid: int, *, proc_root: str | Path = "/proc") -> floa
         info = read_darwin_pid_rusage(pid)
         if info is None:
             return None
-        total_bytes = info["phys_footprint_bytes"] + info["neural_footprint_bytes"]
+        total_bytes = info["phys_footprint_bytes"]
         if total_bytes > 0:
             return float(total_bytes) / _MIB
         return float(info["resident_bytes"]) / _MIB
@@ -1602,14 +1603,12 @@ def read_pid_footprint_sample(
         if info is None:
             return None
         start_key = max(0, int(info.get("proc_start_abstime", 0)))
-        cur_bytes = info["phys_footprint_bytes"] + info["neural_footprint_bytes"]
+        # XNU's ri_neural_footprint overlaps ri_phys_footprint; never double-count.
+        cur_bytes = info["phys_footprint_bytes"]
         if cur_bytes <= 0:
             cur_bytes = info["resident_bytes"]
         cur_mib = max(0.0, float(cur_bytes) / _MIB)
-        peak_bytes = (
-            info["lifetime_max_phys_footprint_bytes"]
-            + info["lifetime_max_neural_footprint_bytes"]
-        )
+        peak_bytes = info["lifetime_max_phys_footprint_bytes"]
         peak_mib = max(cur_mib, float(peak_bytes) / _MIB)
         return start_key, cur_mib, peak_mib
     if sys.platform.startswith("linux"):
@@ -1633,10 +1632,8 @@ def read_pid_lifetime_max_footprint_mib(
         info = read_darwin_pid_rusage(pid)
         if info is None:
             return None
-        peak_bytes = (
-            info["lifetime_max_phys_footprint_bytes"]
-            + info["lifetime_max_neural_footprint_bytes"]
-        )
+        # XNU's ri_lifetime_max_neural_footprint overlaps ri_lifetime_max_phys_footprint.
+        peak_bytes = info["lifetime_max_phys_footprint_bytes"]
         return float(peak_bytes) / _MIB
     if sys.platform.startswith("linux"):
         return _read_linux_proc_status_kb(pid, "VmHWM", proc_root=proc_root)

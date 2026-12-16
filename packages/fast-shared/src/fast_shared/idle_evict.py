@@ -2182,17 +2182,39 @@ def _run_worker_main(
     # Optionally wrap supported rolling slot engines (Gemma-4, Qwen4, Qwen3, GPT-OSS)
     # with ContinuousStreamingDispatcher inside the worker subprocess.
     rolling_dispatcher: Any = None
+    qwen_slot_backends: tuple[type, ...] = ()
     engine_lock = threading.Lock()
     tok_lock = threading.Lock()
     if use_rolling:
-        from fast_shared.rolling_server import ContinuousStreamingDispatcher, supports_rolling_slot_backend
-
-        # A Qwen4 native stream owns the model's mixer, grammar and tool parser.
-        # It must execute on the loading thread under the same lock as batch calls.
-        native_qwen = callable(getattr(engine, "generate_chat_stream", None)) and callable(
-            getattr(getattr(engine, "model", None), "forward_streams", None)
+        from fast_shared.rolling_server import (
+            ContinuousStreamingDispatcher,
+            Qwen3RollingSlotBackend,
+            Qwen4RollingSlotBackend,
+            supports_rolling_slot_backend,
         )
-        if not native_qwen and supports_rolling_slot_backend(engine):
+
+        qwen_slot_backends = (Qwen4RollingSlotBackend, Qwen3RollingSlotBackend)
+        # Unlock concurrent Qwen4 SSE streaming via Qwen4RollingSlotBackend when
+        # the model exposes both rolling stream primitives and a real readout
+        # head + tokenizer/encoder. Minimal test doubles that only stub
+        # forward_streams/make_rolling_cache stay on native generate_chat_stream.
+        model_obj = getattr(engine, "model", None)
+        is_qwen4_stream_model = callable(getattr(model_obj, "forward_streams", None)) and callable(
+            getattr(model_obj, "make_rolling_cache", None)
+        )
+        qwen4_slots_ready = not is_qwen4_stream_model or (
+            (
+                callable(getattr(model_obj, "lm_head_argmax", None))
+                or callable(getattr(model_obj, "lm_head_slice", None))
+                or callable(getattr(model_obj, "lm_head", None))
+            )
+            and (
+                getattr(engine, "tokenizer", None) is not None
+                or callable(getattr(engine, "encode_prompts", None))
+                or getattr(engine, "chat_encoder", None) is not None
+            )
+        )
+        if qwen4_slots_ready and supports_rolling_slot_backend(engine):
             rolling_dispatcher = ContinuousStreamingDispatcher(
                 engine,
                 max_concurrent_streams=max_concurrent_streams,
@@ -2271,16 +2293,53 @@ def _run_worker_main(
             cancel_events.pop(req_id, None)
 
     resolve_reasoning = getattr(engine, "resolve_serving_reasoning", None)
+    _slot_native_fallback_non_none = (
+        "tools",
+        "json_schema",
+        "stop",
+        "top_k",
+        "repetition_penalty",
+        "reasoning_budget",
+        "thinking_budget_tokens",
+        "answer_max_tokens",
+        "preserve_thinking",
+        "batch_size",
+        "session_drafter",
+        "fim_suffix",
+    )
 
     def _can_use_slots(req: dict[str, Any]) -> bool:
         if req["cmd"] != "stream" or rolling_dispatcher is None:
             return False
+        raw_kw = req.get("kwargs") or {}
+        backend = getattr(rolling_dispatcher, "backend", None)
+        if qwen_slot_backends and isinstance(backend, qwen_slot_backends) and callable(
+            getattr(engine, "generate_chat_stream", None)
+        ):
+            # Keep native grammar, tool parsing, two-pass thinking, stop-sequence,
+            # speculative/suffix drafting, and PROUD adapter streams on the loading
+            # thread while standard concurrent SSE streams batch in rolling slots.
+            if any(raw_kw.get(k) is not None for k in _slot_native_fallback_non_none):
+                return False
+            # Grammar-only formatting knobs only apply when json_schema is set;
+            # OpenAIChatAdapter sets whitespace_flexible=True by default.
+            eff = raw_kw.get("reasoning_effort")
+            if eff is not None and not (isinstance(eff, str) and eff.strip().lower() in ("off", "none", "skip")):
+                return False
+            for flag_key in ("enable_thinking", "speculative", "suffix_cascade"):
+                flag_val = raw_kw.get(flag_key)
+                if flag_val is not None and flag_val is not False:
+                    return False
+            if raw_kw.get("mode") not in (None, "auto", "gpu"):
+                return False
+            if getattr(engine, "proud_runtime", None) is not None and raw_kw.get("use_proud_adapter", True):
+                return False
         if not callable(resolve_reasoning):
             return True
         try:
             # A two-pass budget or automatic answer reserve needs the native
             # generator on the loading thread, even when the client wants SSE.
-            return resolve_reasoning(req["kwargs"])[1] == 0
+            return resolve_reasoning(raw_kw)[1] == 0
         except (TypeError, ValueError):
             return False  # Surface validation through the normal error frame.
 
@@ -2316,6 +2375,9 @@ def _run_worker_main(
                     if not isinstance(prompts[0], list):
                         raise ValueError("Tool definitions require chat messages")
                     prompts[0] = _inject_openai_tools_into_messages(prompts[0], call_kw.pop("tools"))
+                for _opt_key in ("max_tokens", "temperature", "top_p", "seed"):
+                    if _opt_key in call_kw and call_kw[_opt_key] is None:
+                        call_kw.pop(_opt_key)
             else:
                 route = "generate_chat_stream" if native_stream else "generate_batch"
                 fn = _multimodal_target(engine) if mm else getattr(engine, route, None)
