@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fast-search"
 version = "0.1.0"
-description = "NumPy vector and text retrieval with BM25, MaxSim, hybrid search and native CPU support"
+description = "Cross-platform compressed vector, IVF, MaxSim, BM25, and hybrid search (.vpack v3, OSQ, PQ4D, E8, E8Q) with C++17 SIMD and optional Apple Silicon Metal acceleration"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"

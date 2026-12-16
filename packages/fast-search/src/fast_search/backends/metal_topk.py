@@ -1,4 +1,25 @@
-"""Stable GPU top-k selection for ranking dense scores."""
+"""Bit-exact FP16-bin + FP32-key `Hist11Exact` single-launch Metal Top-K selector (`fs-pxdg`).
+
+Replaces multi-megabyte GPU `mx.argpartition` passes on batched prefill (`T >= 64, N >= 2048`)
+and large batched decode (`B >= 16, N >= 8192`) while keeping `T=1, B=1` decode untouched
+(respecting Dead-End Row 58).
+
+Design invariants:
+- Single kernel launch, 1 threadgroup (256 threads) per row, zero intermediate global buffers,
+  and zero host-device synchronization (preserves full lazy MLX graph construction).
+- Monotonic 11-bit histogram binning (`2048` bins, 32 bins/octave at FP16 resolution in
+  `[-65504, +65504]`, bin `0` for `< -65504`, bin `2047` for `> 65504` / `+inf` / `NaN`)
+  paired with exact 32-bit `ord32(float)` keys for boundary selection.
+- Zero-sync exact overflow handling:
+  1. Constant-score boundary bin (`min_ord32 == max_ord32`, e.g. all-equal adversarial rows):
+     the default kernel emits ties in Pass 2. Stable selection scans from the last index.
+  2. Non-constant boundary overflow (`n_bnd > 1024` and `min_ord32 != max_ord32`, e.g. >1024
+     distinct scores clustered inside one FP16 bin or `> 65504`): runs an inline exact 3-pass
+     11-bit/11-bit/10-bit MSB radix narrowing over `ord32` right inside threadgroup SRAM.
+- FP32 score selection handles `±inf`, `NaN`, `-0.0/+0.0` and causal `-1` padding.
+  The default treats equal scores as interchangeable. Vpack requests `stable_ties`
+  to retain the same document IDs as the tail of a stable ascending sort.
+"""
 
 from __future__ import annotations
 

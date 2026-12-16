@@ -1,0 +1,27 @@
+[package]
+name = "vpack-wasm"
+description = "Safari-safe WebAssembly retrieval engine for .vpack v3, IVF-RSLM shards, FSBM0002, FSSP0002, tokenizers, and TMM+CC fusion."
+readme = "README.md"
+publish = false
+keywords = ["vector-search", "vpack", "bm25", "sparse", "wasm"]
+categories = ["algorithms", "wasm", "web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["sharded", "offline"]
+sharded = []
+offline = []
+starse = ["vpack-core/starse"]
+
+[dependencies]
+vpack-core = { path = "../vpack-core", default-features = false, features = ["wasm-simd"] }
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true
