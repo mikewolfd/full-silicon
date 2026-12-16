@@ -111,8 +111,9 @@ def test_fw1_rusage_start_abstime_and_linux_sample(tmp_path: Path, monkeypatch: 
     assert sample is not None
     start_key, cur_mib, lmax_mib = sample
     assert start_key == 987654321
-    assert cur_mib == pytest.approx(6856.0)
-    assert lmax_mib == pytest.approx(8757.0)
+    # ri_neural_footprint overlaps ri_phys_footprint on XNU and must not be double-counted.
+    assert cur_mib == pytest.approx(6846.0)
+    assert lmax_mib == pytest.approx(8737.0)
 
     # Linux /proc fallback uses VmRSS, VmHWM, and stat field 22 (starttime).
     pdir = tmp_path / "proc" / "555"

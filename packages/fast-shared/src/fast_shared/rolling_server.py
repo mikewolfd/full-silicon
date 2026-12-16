@@ -1678,43 +1678,49 @@ def _encode_messages_for_rolling(
             if batch:
                 return [int(t) for t in batch[0]]
 
+        tpl_msgs = list(msg_list)
+        if system_prompt and (
+            not tpl_msgs or tpl_msgs[0].get("role") not in ("system", "developer")
+        ):
+            tpl_msgs.insert(0, {"role": "system", "content": str(system_prompt)})
+
         chat_enc = getattr(engine, "chat_encoder", None)
         render_fn = getattr(chat_enc, "render_tokens", None) if chat_enc is not None else None
-        if callable(render_fn):
+        if use_chat_template and callable(render_fn):
             try:
                 ids = render_fn(
-                    msg_list,
+                    tpl_msgs,
                     tools=tools,
                     add_generation_prompt=True,
                     enable_thinking=enable_thinking,
                 )
             except TypeError:
-                ids = render_fn(msg_list)
+                ids = render_fn(tpl_msgs)
             return [int(t) for t in ids]
 
         tok = getattr(engine, "tokenizer", None)
         if tok is not None:
             enc_chat = getattr(tok, "encode_chat", None)
-            if callable(enc_chat):
+            if use_chat_template and callable(enc_chat):
                 try:
                     ids = enc_chat(msg_list, system_prompt=system_prompt, enable_thinking=enable_thinking)
                 except TypeError:
-                    ids = enc_chat(msg_list)
+                    ids = enc_chat(tpl_msgs)
                 return [int(t) for t in ids]
             apply_tpl = getattr(tok, "apply_chat_template", None)
-            if callable(apply_tpl):
+            if use_chat_template and callable(apply_tpl):
                 try:
                     ids = apply_tpl(
-                        msg_list,
+                        tpl_msgs,
                         tokenize=True,
                         add_generation_prompt=True,
                         enable_thinking=enable_thinking,
                     )
                 except TypeError:
-                    ids = apply_tpl(msg_list, tokenize=True)
+                    ids = apply_tpl(tpl_msgs, tokenize=True)
                 return [int(t) for t in ids]
             if callable(getattr(tok, "encode", None)):
-                joined = "\n".join(str(m.get("content", "")) for m in msg_list)
+                joined = "\n".join(str(m.get("content") or "") for m in tpl_msgs)
                 return [int(t) for t in tok.encode(joined)]
 
     raise TypeError(f"Engine {type(engine).__name__} exposes no supported tokenizer/encoder")
@@ -2002,6 +2008,10 @@ class Qwen3RollingSlotBackend:
     ) -> PreparedStreamRequest:
         if int(max_tokens) < 0:
             raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
+        if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
+            raise ValueError(f"Invalid temperature={temperature!r}")
+        if not math.isfinite(float(top_p)) or not (0.0 < float(top_p) <= 1.0):
+            raise ValueError(f"Invalid top_p={top_p!r}")
         prompt_ids = _encode_messages_for_rolling(self.engine, messages, kwargs=kwargs, tok_lock=self._tok_lock)
         if not prompt_ids:
             prompt_ids = [self._bos_id]
@@ -2182,11 +2192,24 @@ class Qwen4RollingSlotBackend:
         self._cache: Any = None
         self._slots: dict[int, _GenericSlotState] = {}
         cfg = getattr(self.model, "config", None)
-        eos_id = int(getattr(cfg, "eos_id", 151645) or 151645)
-        raw_stops = getattr(self.tokenizer, "stop_token_ids", None)
-        self._stop_token_ids: frozenset[int] = (
-            frozenset(int(t) for t in raw_stops) if raw_stops else frozenset((eos_id,))
-        )
+        cfg_eos = getattr(cfg, "eos_id", None)
+        eos_id = int(cfg_eos if cfg_eos is not None and not isinstance(cfg_eos, bool) else 151645)
+        stop_ids_set: set[int] = set()
+        for src in (
+            getattr(engine, "stop_ids", None),
+            getattr(self.tokenizer, "stop_token_ids", None),
+        ):
+            if src:
+                stop_ids_set.update(int(t) for t in src if t is not None and not isinstance(t, bool))
+        for attr in ("eos_token_id", "endoftext_id"):
+            val = getattr(self.tokenizer, attr, None)
+            if val is not None and not isinstance(val, bool):
+                stop_ids_set.add(int(val))
+        if not stop_ids_set:
+            stop_ids_set.add(eos_id)
+        elif cfg_eos is not None and not isinstance(cfg_eos, bool):
+            stop_ids_set.add(int(cfg_eos))
+        self._stop_token_ids: frozenset[int] = frozenset(stop_ids_set)
         self._bos_id: int = int(getattr(self.tokenizer, "bos_token_id", eos_id) or eos_id)
 
     @property
@@ -2655,6 +2678,10 @@ class Qwen4RollingSlotBackend:
     ) -> PreparedStreamRequest:
         if int(max_tokens) < 0:
             raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
+        if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
+            raise ValueError(f"Invalid temperature={temperature!r}")
+        if not math.isfinite(float(top_p)) or not (0.0 < float(top_p) <= 1.0):
+            raise ValueError(f"Invalid top_p={top_p!r}")
         prompt_ids = _encode_messages_for_rolling(self.engine, messages, kwargs=kwargs, tok_lock=self._tok_lock)
         if not prompt_ids:
             prompt_ids = [self._bos_id]
@@ -4421,7 +4448,13 @@ class ContinuousStreamingDispatcher:
                 if kwargs.get("json_schema") is not None or kwargs.get("enable_thinking"):
                     raise ValueError("Qwen slot streaming does not support json_schema or thinking")
             if kwargs.get("reasoning_effort") is not None and not isinstance(backend, GptOssRollingSlotBackend):
-                raise ValueError("Rolling stream does not support reasoning_effort")
+                raw_eff = kwargs.get("reasoning_effort")
+                if not (
+                    isinstance(backend, (Qwen3RollingSlotBackend, Qwen4RollingSlotBackend))
+                    and isinstance(raw_eff, str)
+                    and raw_eff.strip().lower() in ("off", "none", "skip")
+                ):
+                    raise ValueError("Rolling stream does not support reasoning_effort")
             if isinstance(backend, GptOssRollingSlotBackend) and kwargs.get("reasoning_effort") not in (
                 None, "skip", "none", "low", "medium", "high"
             ):
@@ -4514,7 +4547,8 @@ class ContinuousStreamingDispatcher:
     def _release_slot(self, sid: int | None, req: _StreamRequest) -> None:
         if sid is not None:
             try:
-                self.backend.release_slot(sid)
+                with self._engine_lock:
+                    self.backend.release_slot(sid)
             except Exception:
                 pass
         req.ticket.release()
@@ -4634,6 +4668,7 @@ class ContinuousStreamingDispatcher:
                 dead_pending: list[_StreamRequest] = []
                 do_reset = False
 
+                do_idle_clear = False
                 with self._cv:
                     while (
                         not self._closed
@@ -4644,14 +4679,15 @@ class ContinuousStreamingDispatcher:
                         if was_busy:
                             was_busy = False
                             if self._clear_arena_on_idle_mib >= 0:
-                                clear_mlx_arena(self._clear_arena_on_idle_mib)
+                                do_idle_clear = True
+                                break
                         self._cv.wait()
 
-                    if self._reset_requested and not self._active:
+                    if not do_idle_clear and self._reset_requested and not self._active:
                         self._reset_requested = False
                         do_reset = True
 
-                    if not do_reset:
+                    if not do_idle_clear and not do_reset:
                         if self._closed and not self._active and not self._pending:
                             return
 
@@ -4742,6 +4778,14 @@ class ContinuousStreamingDispatcher:
                             active_pairs = sorted(self._active.items(), key=lambda kv: kv[0])
                         elif waiting_for_external_producer and not admit_pairs and not self._active and not self._closed:
                             self._cv.wait(timeout=0.005)
+
+                if do_idle_clear:
+                    if self._engine_lock.acquire(blocking=False):
+                        try:
+                            clear_mlx_arena(self._clear_arena_on_idle_mib)
+                        finally:
+                            self._engine_lock.release()
+                    continue
 
                 if do_reset:
                     reset_err: BaseException | None = None

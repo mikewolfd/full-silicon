@@ -2080,8 +2080,9 @@ def test_rusage_v6_neural_footprint_and_v4_fallback_fs_sm9y(
 
     monkeypatch.setattr(placement_mod.sys, "platform", "darwin")
     monkeypatch.setattr(placement_mod, "_get_libproc", lambda: fake_v6)
-    assert placement_mod.read_pid_footprint_mib(12345) == pytest.approx(150.0)
-    assert placement_mod.read_pid_lifetime_max_footprint_mib(12345) == pytest.approx(180.0)
+    # ri_neural_footprint overlaps ri_phys_footprint on XNU and must not be added on top.
+    assert placement_mod.read_pid_footprint_mib(12345) == pytest.approx(100.0)
+    assert placement_mod.read_pid_lifetime_max_footprint_mib(12345) == pytest.approx(120.0)
 
     # 2. Mock libproc where V6 fails and V4 succeeds -> seamless fallback with neural=0.
     class _FakeLibprocV4Only:

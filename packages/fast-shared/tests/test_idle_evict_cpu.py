@@ -213,6 +213,170 @@ class NativeOwnerEngine(OwnerEngine):
         yield {"content":item.text[3:], "finish_reason":item.finish_reason}
 
 
+class RollingQwen4MockEngine(NativeOwnerEngine):
+    """Realistic Qwen4 mock exposing rolling slots + native generate_chat_stream."""
+
+    def __init__(self, *, step_delay_sec: float = 0.03, with_proud: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        import numpy as np
+
+        self._np = np
+        self.model_name = "mock-qwen4-rolling"
+        self.proud_runtime = object() if with_proud else None
+        self.max_batch_seen = 0
+        self.decode_batched_steps = 0
+        self.seen_system_prompt = False
+        self._step_delay_sec = float(step_delay_sec)
+        self._slot_steps: dict[int, int] = {}
+
+        vocab_map = {1: "<bos>", 2: "H", 3: "i", 4: "!", 5: "SYS", 6: "U", 10: "<|im_end|>", 11: "<|endoftext|>"}
+
+        class _Qwen4Tok:
+            eos_token_id = 10
+            endoftext_id = 11
+            bos_token_id = 1
+
+            def encode(self, text: str) -> list[int]:
+                out = [1]
+                if "SYS_TAG" in text:
+                    out.append(5)
+                out.append(6)
+                return out
+
+            def apply_chat_template(
+                self,
+                messages,
+                tools=None,
+                *,
+                tokenize: bool = False,
+                add_generation_prompt: bool = True,
+                **options,
+            ):
+                joined = "|".join(f"{m.get('role')}:{m.get('content')}" for m in messages)
+                if not tokenize:
+                    return joined
+                return self.encode(joined)
+
+            def decode(self, ids, *, skip_special_tokens: bool = False) -> str:
+                skip = {1, 10, 11} if skip_special_tokens else set()
+                return "".join(vocab_map.get(int(t), "") for t in ids if int(t) not in skip)
+
+        self.tokenizer = _Qwen4Tok()
+        self.stop_ids = frozenset((10, 11))
+
+        engine_ref = self
+        # Emit tokens [2 ("H"), 3 ("i"), 4 ("!"), 11 (<|endoftext|>, only in stop_ids/endoftext_id)]
+        seq = (2, 3, 4, 11)
+
+        class _MockCache:
+            _is_numpy_mock = True
+
+            def __init__(self, cap: int, b_slots: int) -> None:
+                self.capacity = int(cap)
+                self.b_slots = int(b_slots)
+
+            def reset_slots(self, sids) -> None:
+                for sid in sids:
+                    engine_ref._slot_steps.pop(int(sid), None)
+
+            def close(self) -> None:
+                pass
+
+        class _MockModel:
+            config = SimpleNamespace(eos_id=10, hidden_size=12, num_hidden_layers=2)
+
+            def make_rolling_cache(self, capacity: int, b_slots: int, **kw):
+                return _MockCache(capacity, b_slots)
+
+            def forward_streams(self, tokens, cache, *, slot_ids=(), valid_lengths=None, **kw):
+                arr = np.asarray(tokens, dtype=np.int32)
+                sids = [int(s) for s in slot_ids]
+                if len(sids) > engine_ref.max_batch_seen:
+                    engine_ref.max_batch_seen = len(sids)
+                if arr.shape[1] == 1 and len(sids) >= 2:
+                    engine_ref.decode_batched_steps += 1
+                if engine_ref._step_delay_sec > 0.0:
+                    time.sleep(engine_ref._step_delay_sec)
+                b, t = arr.shape
+                out = np.zeros((b, t, 12), dtype=np.float32)
+                for r, sid in enumerate(sids):
+                    if 5 in arr[r].tolist():
+                        engine_ref.seen_system_prompt = True
+                    step = engine_ref._slot_steps.get(sid, 0)
+                    tok = seq[min(step, len(seq) - 1)]
+                    engine_ref._slot_steps[sid] = step + 1
+                    pos = int(valid_lengths[r]) - 1 if valid_lengths is not None else t - 1
+                    out[r, pos, tok] = 10.0
+                return out
+
+            def hyper_connection_mixer(self, x):
+                return x
+
+            def lm_head(self, x):
+                return x
+
+        self.model = _MockModel()
+
+    def generate_batch(self, prompts, **kwargs):
+        if prompts == ["__rolling_stats__"]:
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(
+                        text=json.dumps(
+                            {
+                                "max_batch_seen": self.max_batch_seen,
+                                "decode_batched_steps": self.decode_batched_steps,
+                                "seen_system_prompt": self.seen_system_prompt,
+                            }
+                        ),
+                        reasoning=None,
+                        tool_calls=None,
+                        prompt_tokens=1,
+                        completion_tokens=1,
+                        finish_reason="stop",
+                        valid_json=True,
+                        valid_schema=True,
+                        grammar_attached=False,
+                    )
+                ],
+                stats={},
+            )
+        return super().generate_batch(prompts, **kwargs)
+
+    def generate_chat_stream(
+        self,
+        messages,
+        *,
+        json_schema=None,
+        enable_thinking=None,
+        speculative=None,
+        reasoning_effort=None,
+        max_tokens=32,
+        tools=None,
+        use_proud_adapter=True,
+        **_ignored_kwargs,
+    ):
+        if speculative is not None and not isinstance(speculative, bool):
+            raise ValueError(f"speculative must be bool or None, got {speculative!r}")
+        if reasoning_effort is not None:
+            yield {"content": f"NATIVE_EFFORT:{reasoning_effort}", "finish_reason": "stop"}
+            return
+        if speculative:
+            yield {"content": "NATIVE_SPEC", "finish_reason": "stop"}
+            return
+        if self.proud_runtime is not None and use_proud_adapter and not tools and json_schema is None and not enable_thinking:
+            yield {"content": "NATIVE_PROUD", "finish_reason": "stop"}
+            return
+        yield from super().generate_chat_stream(
+            messages,
+            json_schema=json_schema,
+            enable_thinking=enable_thinking,
+            speculative=speculative,
+            max_tokens=max_tokens,
+            tools=tools,
+        )
+
+
 def create_mock_engine(**kwargs: Any) -> TinySubprocMockEngine:
     return TinySubprocMockEngine(**kwargs)
 '''
@@ -1416,3 +1580,141 @@ def test_gateway_preflight_refuses_before_headers_and_preserves_native_tools(moc
                 assert mgr.active_requests == adapter.dispatcher.active_slots == 0
         finally:
             adapter.close()
+
+
+def test_fw7_qwen4_concurrent_rolling_sse_and_native_fallbacks(mock_factory_env):
+    """FW-7: unlock concurrent Qwen4 SSE via ContinuousStreamingDispatcher while preserving native routes."""
+    _, env, _ = mock_factory_env
+    messages = [{"role": "user", "content": "Return BANANA"}]
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+    with SubprocessIdleEngineManager(
+        "_mock_subproc_engine:RollingQwen4MockEngine",
+        env=env,
+        idle_unload_sec=None,
+        max_concurrent_streams=4,
+        factory_kwargs={"step_delay_sec": 0.04},
+    ) as mgr:
+        info = mgr.ensure_loaded()
+        assert info["loaded"] is True
+        pid = mgr.worker_pid
+
+        def _run_slot_stream(idx: int) -> tuple[str, dict[str, Any]]:
+            serving: dict[str, Any] = {}
+            kw: dict[str, Any] = {"max_tokens": 8, "_serving_stats": serving}
+            if idx == 0:
+                kw["seed"] = None
+            elif idx == 1:
+                kw["speculative"] = False
+            else:
+                kw["system_prompt"] = "SYS_TAG"
+            chunks = list(mgr.iter_generate_stream(messages, **kw))
+            text = "".join(str(c.get("content", "")) for c in chunks)
+            return text, {"route": serving.get("route"), "finish_reason": chunks[-1].get("finish_reason")}
+
+        with ThreadPoolExecutor(3) as pool:
+            results = list(pool.map(_run_slot_stream, range(3)))
+
+        for text, meta in results:
+            assert text == "Hi!"
+            assert meta["route"] == "rolling"
+            assert meta["finish_reason"] == "stop"
+
+        stats = json.loads(mgr.generate_batch(["__rolling_stats__"]).items[0].text)
+        assert stats["max_batch_seen"] >= 2, stats
+        assert stats["decode_batched_steps"] >= 1, stats
+        assert stats["seen_system_prompt"] is True, stats
+        assert mgr.worker_pid == pid
+
+        # Plain HTTP SSE through default RollingOpenAIChatAdapter (which injects
+        # default_whitespace_flexible=True) and FastQwen4OpenAIAdapter-style
+        # reasoning_effort="off" MUST use concurrent rolling slots!
+        adapter = RollingOpenAIChatAdapter(mgr, min_free_mem_gib=0, memory_guard=None)
+        try:
+            for plain_req in (
+                {"messages": messages, "stream": True, "max_tokens": 8},
+                {"messages": messages, "stream": True, "max_tokens": 8, "reasoning_effort": "off"},
+            ):
+                status, payload, is_sse = adapter.handle_chat_completion(plain_req)
+                assert (status, is_sse) == (200, True), plain_req
+                events = list(payload)
+                assert events[-1]["serving"]["route"] == "rolling", (plain_req, events[-1]["serving"])
+                joined_plain = "".join(
+                    str(e["choices"][0]["delta"].get("content") or "")
+                    for e in events
+                    if e.get("choices")
+                )
+                assert joined_plain == "Hi!"
+
+            # Native features MUST stay on generate_chat_stream on the same worker.
+            schema = {
+                "type": "object",
+                "properties": {"code": {"enum": ["ok"]}},
+                "required": ["code"],
+                "additionalProperties": False,
+            }
+            for req, expect_sub, expect_route in (
+                ({"messages": messages, "stream": True, "tools": tools}, "lookup", "generate_chat_stream"),
+                (
+                    {
+                        "messages": messages,
+                        "stream": True,
+                        "response_format": {"type": "json_schema", "json_schema": {"strict": True, "schema": schema}},
+                    },
+                    '{"code": "ok"}',
+                    "generate_chat_stream",
+                ),
+                ({"messages": messages, "stream": True, "enable_thinking": True}, "BANANA", "generate_chat_stream"),
+                ({"messages": messages, "stream": True, "speculative": True}, "NATIVE_SPEC", "generate_chat_stream"),
+                (
+                    {"messages": messages, "stream": True, "reasoning_effort": "low"},
+                    "NATIVE_EFFORT:low",
+                    "generate_chat_stream",
+                ),
+            ):
+                status, payload, is_sse = adapter.handle_chat_completion(req)
+                assert (status, is_sse) == (200, True), req
+                events = list(payload)
+                receipt = events[-1]["serving"]
+                assert receipt["route"] == expect_route, (req, receipt)
+                joined_content = "".join(
+                    str(e["choices"][0]["delta"].get("content") or "")
+                    for e in events
+                    if e.get("choices")
+                )
+                assert expect_sub in joined_content or expect_sub in json.dumps(events)
+
+            # Direct worker-side stop, fim_suffix, and falsy-invalid speculative="" fall back to native validation.
+            with pytest.raises(ValueError, match="stop"):
+                list(mgr.iter_generate_stream(messages, max_tokens=8, stop="NANA"))
+            with pytest.raises(ValueError, match="fill-in-the-middle"):
+                list(mgr.iter_generate_stream(messages, max_tokens=8, fim_suffix="TAIL"))
+            with pytest.raises(ValueError, match="speculative"):
+                list(mgr.iter_generate_stream(messages, max_tokens=8, speculative=""))
+
+            assert mgr.worker_pid == pid
+            assert mgr.active_requests == adapter.dispatcher.active_slots == 0
+        finally:
+            adapter.close()
+        assert mgr.evict_now()
+
+    # Active PROUD runtime falls back to native stream unless use_proud_adapter=False.
+    with SubprocessIdleEngineManager(
+        "_mock_subproc_engine:RollingQwen4MockEngine",
+        env=env,
+        idle_unload_sec=None,
+        max_concurrent_streams=2,
+        factory_kwargs={"step_delay_sec": 0.0, "with_proud": True},
+    ) as mgr:
+        s_default: dict[str, Any] = {}
+        chunks_default = list(mgr.iter_generate_stream(messages, max_tokens=8, _serving_stats=s_default))
+        assert s_default["route"] == "generate_chat_stream"
+        assert "".join(str(c.get("content", "")) for c in chunks_default) == "NATIVE_PROUD"
+
+        s_off: dict[str, Any] = {}
+        chunks_off = list(
+            mgr.iter_generate_stream(messages, max_tokens=8, use_proud_adapter=False, _serving_stats=s_off)
+        )
+        assert s_off["route"] == "rolling"
+        assert "".join(str(c.get("content", "")) for c in chunks_off) == "Hi!"
+        assert mgr.evict_now()

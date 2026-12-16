@@ -2348,7 +2348,7 @@ def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> Non
     assert classify_contender_process(lsp_bin_low) == "ide_helper"
     assert classify_contender_process(lsp_high) == "ide_helper"
 
-    # 4. DarwinTelemetryProbe.read_pid_footprint_mib uses shared RUSAGE_INFO_V6 (phys + neural).
+    # 4. DarwinTelemetryProbe.read_pid_footprint_mib uses shared RUSAGE_INFO_V6 (ri_phys_footprint, no neural double-count).
     mib = 1 << 20
 
     class _MockLP:
@@ -2362,7 +2362,7 @@ def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> Non
 
     probe = object.__new__(DarwinTelemetryProbe)
     probe._libproc = _MockLP()
-    assert probe.read_pid_footprint_mib(4242) == pytest.approx(96.0)
+    assert probe.read_pid_footprint_mib(4242) == pytest.approx(64.0)
 
 
 def test_server_registry_auto_discovery_ssrf_and_dead_pid_pruning_fs_dfwu(
