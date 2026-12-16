@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fast-shared"
+version = "0.1.0"
+description = "Full Silicon inference, serving, batching and hardware utilities"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "fast-search>=0.1.0",
+    "mlx>=0.32.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.5",
+    "tokenizers>=0.20.0",
+    "pyarrow>=18.0.0",
+    "huggingface-hub>=0.25.0",
+]
+
+[project.optional-dependencies]
+mlx = [
+    "mlx>=0.32.4",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+llm = [
+    "llguidance>=1.0.0",
+]
+vision = [
+    "pillow>=10.0.0",
+]
+# Cold-cache build headers for Metal 4 placement-sparse KV (`sparse_kv.py`), matching MLX 0.32.x ABI v22.
+sparse = [
+    "nanobind>=3.1.0,<3.2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.scripts]
+full-silicon = "fast_shared.gateway:main"
+full-silicon-serve = "fast_shared.gateway:main_serve"
+full-silicon-hw-check = "fast_shared.hw_check:main"
+full-silicon-bench = "fast_shared.hw_bench_cli:main"
+full-silicon-probe = "fast_shared.roofline:main_probe"
+full-silicon-audit = "fast_shared.roofline:main_audit"
+fast-silicon-hw-check = "fast_shared.hw_check:main"
+fast-silicon-bench = "fast_shared.hw_bench_cli:main"
+fast-silicon-probe = "fast_shared.roofline:main_probe"
+fast-silicon-audit = "fast_shared.roofline:main_audit"
+fast-bench-check = "fast_shared.bench:main"
+fast-ir-guard = "fast_shared.ir_dtype_guard:main"
+fast-gpu-queue = "fast_shared.gpu_queue:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+fast_shared = ["include/*.hpp", "workload_scenarios.json"]

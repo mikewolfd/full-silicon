@@ -1,0 +1,69 @@
+[project]
+name = "full-silicon"
+version = "0.1.0"
+description = "Local inference, document recognition and retrieval for Apple Silicon."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+urls = { Homepage = "https://github.com/mikewolfd/full-silicon", Repository = "https://github.com/mikewolfd/full-silicon", Issues = "https://github.com/mikewolfd/full-silicon/issues" }
+dependencies = [
+    "mlx>=0.32.4",
+    "fast-search",
+    "fast-shared",
+    "fast-bge-small",
+    "fast-embeddinggemma-2",
+    "fast-gemma4",
+    "fast-gpt-oss",
+    "fast-decision-models",
+    "fast-pplx",
+    "fast-qwen3",
+    "fast-qwen4",
+    "fast-ocr",
+    "fast-worker",
+    "fast-agent",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    # test_qwen35_vision_cpu.py writes a toy checkpoint with it; without it `make test-cpu` stops at collection.
+    "safetensors",
+]
+# Structured extraction, JSON Schema validation, Parquet I/O, and postal-address parsing deps
+# so a single workspace `.venv` can run end-to-end extraction pipelines without split environments.
+extract = [
+    "pyarrow>=15",
+    "jsonschema>=4.18,<5",
+    "usaddress==0.5.14",
+    "pycountry==26.2.16",
+    "msgspec-schemaorg==0.2.1",
+    "msgspec==0.21.1",
+]
+# Optional cold-cache build headers for Metal 4 placement-sparse KV (`fast_shared.sparse_kv`),
+# matching MLX 0.32.x nanobind internals ABI v22 (macOS Apple Silicon only; Linux stays free of it).
+sparse = [
+    "nanobind>=3.1.0,<3.2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+fast-search = { workspace = true }
+fast-shared = { workspace = true }
+fast-bge-small = { workspace = true }
+fast-embeddinggemma-2 = { workspace = true }
+fast-gemma4 = { workspace = true }
+fast-gpt-oss = { workspace = true }
+fast-decision-models = { workspace = true }
+fast-pplx = { workspace = true }
+fast-qwen3 = { workspace = true }
+fast-qwen4 = { workspace = true }
+fast-ocr = { workspace = true }
+fast-worker = { workspace = true }
+fast-agent = { workspace = true }
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu_ane: requires real model weights and Apple Silicon GPU/ANE hardware (serialized via lock)",
+]
