@@ -127,6 +127,7 @@ class GenerationItem:
     finish_reason: str
     reasoning: str | None = None
     telemetry: list[dict[str, float]] | None = None
+    cache_read_input_tokens: int | None = None
 
 
 @dataclass
@@ -740,6 +741,22 @@ class FastQwen3Engine:
         finally:
             self._active_stream = False
 
+    @contextmanager
+    def _batch_preexisting_scope(self) -> Iterator[None]:
+        ptree_snap = getattr(self, "prefix_tree", None)
+        if ptree_snap is not None and callable(getattr(ptree_snap, "snapshot_known_keys", None)):
+            self._batch_pre_chunk_keys, _ = ptree_snap.snapshot_known_keys()
+        else:
+            self._batch_pre_chunk_keys = None
+        self._batch_pre_pfx_cache_keys = frozenset(self._prefix_cache.keys())
+        self._batch_pfx_cache_reused: dict[tuple[int, ...], int] = {}
+        try:
+            yield
+        finally:
+            self._batch_pre_chunk_keys = None
+            self._batch_pre_pfx_cache_keys = None
+            self._batch_pfx_cache_reused = {}
+
     def clear_prefix_cache(self, *, clear_disk: bool = False) -> int:
         """Release cached prompt state without unloading model weights."""
         with self._engine_lock():
@@ -1025,6 +1042,8 @@ class FastQwen3Engine:
         ptree = self.prefix_tree
         ct = ptree.chunk_tokens if ptree is not None else 0
         if ptree is None or ct <= 0 or limit < ct:
+            if request_stats is not None:
+                request_stats["cache_read_input_tokens"] = 0
             return self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8), 0
 
         ids_list = [int(t) for t in token_ids]
@@ -1063,22 +1082,34 @@ class FastQwen3Engine:
                     kv_idx += 1
             start_pos = match.reused_tokens
             if request_stats is not None:
-                request_stats["cache_read_input_tokens"] = int(start_pos)
+                pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
+                request_stats["cache_read_input_tokens"] = ptree.preexisting_reused_tokens(match, pre_keys)
             parent_key: str | None = match.keys[-1]
             depth = len(match.keys)
             should_write = bool(ptree.should_write_snapshots()) and n_full_chunks > depth
         else:
             cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8)
             start_pos = 0
+            if request_stats is not None:
+                request_stats["cache_read_input_tokens"] = 0
             parent_key = None
             depth = 0
             if n_full_chunks > 0:
                 admit_fn = getattr(ptree, "admit_prefix", None)
-                should_write = (
-                    bool(admit_fn(ids_list, profile=prefix_profile, sightings=sightings))
-                    if callable(admit_fn)
-                    else bool(ptree.should_write_snapshots())
-                )
+                if callable(admit_fn):
+                    if ds is not None and ds.is_pinned(chain_key(ROOT_KEY, ids_list[:ct])):
+                        should_write = bool(
+                            admit_fn(
+                                ids_list,
+                                profile=prefix_profile,
+                                sightings=sightings,
+                                admission_min_hits=1,
+                            )
+                        )
+                    else:
+                        should_write = bool(admit_fn(ids_list, profile=prefix_profile, sightings=sightings))
+                else:
+                    should_write = bool(ptree.should_write_snapshots())
             else:
                 should_write = False
             ptree.record(
@@ -1152,6 +1183,14 @@ class FastQwen3Engine:
                 return tuple(gdn_snap)
 
             use_fp32_disk = self.prefix_disk_snapshot_precision == "fp32"
+            leaf_exact_fp32 = bool(
+                use_fp32_disk
+                and ds is not None
+                and ds.is_admitted(
+                    first_chunk_key=chain_key(ROOT_KEY, ids_list[:ct]),
+                    total_tokens=total_tok,
+                )
+            )
             uncommitted_keys: list[str] = []
             for d in range(depth + 1, n_full_chunks + 1):
                 c_start = (d - 1) * ct
@@ -1174,7 +1213,7 @@ class FastQwen3Engine:
                     if ptree.demote_snapshot_to_disk(new_key, snapshot=gdn_snap_t, session_tokens=total_tok):
                         uncommitted_keys.clear()
                 elif d in ram_snap_depths:
-                    gdn_snap_t = _capture_gdn_snapshot(exact_fp32=False)
+                    gdn_snap_t = _capture_gdn_snapshot(exact_fp32=leaf_exact_fp32)
                     if not ptree.attach_snapshot(new_key, gdn_snap_t, rollback_keys_on_fail=uncommitted_keys):
                         start_pos = c_end
                         break
@@ -1326,18 +1365,35 @@ class FastQwen3Engine:
 
         return out_h
 
-    def _lookup_or_build_prefix(self, prefix_ids: Sequence[int], *, sightings: int = 1) -> HybridPrefixSnapshot:
+    def _lookup_or_build_prefix(
+        self,
+        prefix_ids: Sequence[int],
+        *,
+        sightings: int = 1,
+        request_stats: dict[str, Any] | None = None,
+    ) -> HybridPrefixSnapshot:
         key = tuple(int(t) for t in prefix_ids)
         if key in self._prefix_cache:
             self._prefix_cache.move_to_end(key)
+            if request_stats is not None:
+                pre_pfx = getattr(self, "_batch_pre_pfx_cache_keys", None)
+                if pre_pfx is None or key in pre_pfx:
+                    request_stats["cache_read_input_tokens"] = len(key)
+                else:
+                    reused_map = getattr(self, "_batch_pfx_cache_reused", None)
+                    request_stats["cache_read_input_tokens"] = int(
+                        reused_map.get(key, 0) if isinstance(reused_map, dict) else 0
+                    )
             return self._prefix_cache[key]
         use_kvi8 = self._resolve_kv_i8(1, max(256, len(key) + 64))
+        local_stats: dict[str, Any] = {} if request_stats is None else request_stats
         c1, start_pos = self._restore_from_tree_and_advance_chunks(
             key,
             kv_alloc=max(256, len(key) + 64),
             use_kvi8=use_kvi8,
-            limit=max(0, len(key) - 1),
+            limit=len(key),
             sightings=sightings,
+            request_stats=local_stats,
         )
         tail = list(key[start_pos:])
         if tail:
@@ -1346,6 +1402,9 @@ class FastQwen3Engine:
         snap = snapshot_hybrid_cache(key, c1, compress_gdn_int8=False)
         if self.max_prefix_cache_entries > 0:
             self._prefix_cache[key] = snap
+            reused_map = getattr(self, "_batch_pfx_cache_reused", None)
+            if isinstance(reused_map, dict):
+                reused_map[key] = int(local_stats.get("cache_read_input_tokens", 0) or 0)
             while len(self._prefix_cache) > self.max_prefix_cache_entries:
                 self._prefix_cache.popitem(last=False)
         return snap
@@ -1852,6 +1911,7 @@ class FastQwen3Engine:
         schema_obj: dict[str, Any] | None,
         telemetry: list[dict[str, float]] | None,
         ignore_eos: bool = False,
+        cache_read_input_tokens: int | None = None,
     ) -> GenerationItem:
         eff_ignore_eos = bool(ignore_eos and schema_obj is None)
         clean_ids = (
@@ -1894,6 +1954,7 @@ class FastQwen3Engine:
             finish_reason=finish_reason,
             reasoning=reasoning_text,
             telemetry=telemetry,
+            cache_read_input_tokens=cache_read_input_tokens,
         )
 
     def _prefill_single_with_caches(
@@ -2013,6 +2074,7 @@ class FastQwen3Engine:
         telemetry: list[dict[str, float]] | None = [] if collect_telemetry else None
         single_mask_fallbacks = 0
         self.last_spec_stats = None
+        eff_req_stats: dict[str, Any] = spec_stats if spec_stats is not None else {}
 
         if eff_max_tokens <= 0:
             yield [], self._finalize_item(
@@ -2090,6 +2152,7 @@ class FastQwen3Engine:
                 )
                 prefill_in.extend(folded_ff)
         else:
+            eff_req_stats = spec_stats if spec_stats is not None else {}
             cache, hidden, prefill_in = self._prefill_single_with_caches(
                 prompt_ids,
                 prefix_snap=prefix_snap,
@@ -2097,7 +2160,7 @@ class FastQwen3Engine:
                 max_tokens=eff_max_tokens,
                 extra_tail_ids=folded_ff,
                 prefix_profile=prefix_profile,
-                request_stats=spec_stats,
+                request_stats=eff_req_stats,
             )
         last_h = hidden[:, -1:, :]
         logits: mx.array | None = None
@@ -2190,6 +2253,7 @@ class FastQwen3Engine:
                     hit_max_tokens=False,
                     schema_obj=schema_obj,
                     telemetry=telemetry,
+                    cache_read_input_tokens=int(eff_req_stats.get("cache_read_input_tokens", 0) or 0),
                 )
                 return
             elif ff0_cap:
@@ -3465,6 +3529,7 @@ class FastQwen3Engine:
             schema_obj=schema_obj,
             telemetry=telemetry,
             ignore_eos=eff_ignore_eos,
+            cache_read_input_tokens=int(eff_req_stats.get("cache_read_input_tokens", 0) or 0),
         )
 
     def _decode_single(
@@ -4001,6 +4066,8 @@ class FastQwen3Engine:
                         "docs": 0,
                         "prompt_tokens": 0,
                         "completion_tokens": 0,
+                        "prefix_reused_tokens": 0,
+                        "prefix_cache_hit": False,
                         "mask_fallbacks": 0,
                         "elapsed_sec": 0.0,
                     },
@@ -4052,7 +4119,7 @@ class FastQwen3Engine:
         if bound_answer_to_total:
             extra_stats["auto_answer_reserve"] = True
             extra_stats["thinking_budget"] = eff_budget
-        with self._engine_lock(), self._no_active_stream_scope("generate_batch"), self._proud_batch_scope(
+        with self._engine_lock(), self._no_active_stream_scope("generate_batch"), self._batch_preexisting_scope(), self._proud_batch_scope(
             enable_thinking=bool(eff_think or use_two_phase),
             use_proud_adapter=bool(use_proud_adapter),
         ):
@@ -4115,6 +4182,7 @@ class FastQwen3Engine:
                 if n_docs == 1 or eff_wave_bs <= 1 or use_two_phase:
                     for idx in range(n_docs):
                         seed_i = (int(seed) + idx) if seed is not None else None
+                        item_req_stats: dict[str, Any] = {}
                         if norm_images[idx]:
                             p_ids, inp_emb, r_trig, r_delta = self._prepare_multimodal_prefill(
                                 prompts[idx],
@@ -4122,7 +4190,7 @@ class FastQwen3Engine:
                                 system_prompt=system_prompt,
                                 enable_thinking=prompt_enable_thinking,
                             )
-                            results[idx] = self._decode_single(
+                            item_i = self._decode_single(
                                 p_ids,
                                 prefix_snap=None,
                                 suffix_ids=[],
@@ -4144,16 +4212,20 @@ class FastQwen3Engine:
                                 session_id=(session_id if n_docs == 1 else None),
                                 allow_ff_jump=bool(allow_ff_jump),
                                 allow_session_suffix=(n_docs == 1),
-                                spec_stats=(extra_stats if n_docs == 1 else None),
+                                spec_stats=item_req_stats,
                                 **cascade_kw,
                             )
+                            item_i.cache_read_input_tokens = int(item_req_stats.get("cache_read_input_tokens", 0) or 0)
+                            if n_docs == 1:
+                                extra_stats.update(item_req_stats)
+                            results[idx] = item_i
                         else:
                             enc_i = self.tokenizer.encode_chat(
                                 prompts[idx],
                                 system_prompt=system_prompt,
                                 enable_thinking=prompt_enable_thinking,
                             )
-                            results[idx] = self._decode_single(
+                            item_i = self._decode_single(
                                 enc_i,
                                 prefix_snap=None,
                                 suffix_ids=enc_i,
@@ -4172,9 +4244,13 @@ class FastQwen3Engine:
                                 session_id=(session_id if n_docs == 1 else None),
                                 allow_ff_jump=bool(allow_ff_jump),
                                 allow_session_suffix=(n_docs == 1),
-                                spec_stats=(extra_stats if n_docs == 1 else None),
+                                spec_stats=item_req_stats,
                                 **cascade_kw,
                             )
+                            item_i.cache_read_input_tokens = int(item_req_stats.get("cache_read_input_tokens", 0) or 0)
+                            if n_docs == 1:
+                                extra_stats.update(item_req_stats)
+                            results[idx] = item_i
                 else:
                     has_any_images = any(bool(xs) for xs in norm_images)
                     vis = self._ensure_vision_model() if has_any_images else None
@@ -4304,17 +4380,35 @@ class FastQwen3Engine:
                     extra_stats["decode_path"] = "static"
 
                 if n_docs == 1 or eff_wave_bs <= 1 or use_two_phase:
+                    eff_disk = (
+                        getattr(self.prefix_tree, "disk_store", None)
+                        if self.prefix_tree is not None
+                        else None
+                    ) or getattr(self, "prefix_disk_store", None)
                     b1_snap: HybridPrefixSnapshot | None = None
+                    b1_snap_reused = 0
+                    prefer_tree_over_sys_snap = bool(
+                        self.prefix_tree is not None
+                        and eff_disk is not None
+                        and any(len(enc) - 1 >= self.prefix_tree.chunk_tokens for enc in encoded)
+                        and (n_docs == 1 or len(sys_prefix_ids) < self.prefix_tree.chunk_tokens)
+                    )
                     if (
-                        (self.max_prefix_cache_entries > 0 or self.prefix_tree is not None)
+                        not prefer_tree_over_sys_snap
+                        and (self.max_prefix_cache_entries > 0 or self.prefix_tree is not None)
                         and len(sys_prefix_ids) >= 32
                         and all(len(enc) > len(sys_prefix_ids) and enc[: len(sys_prefix_ids)] == sys_prefix_ids for enc in encoded)
                     ):
-                        b1_snap = self._lookup_or_build_prefix(sys_prefix_ids)
+                        b1_req_stats: dict[str, Any] = {}
+                        b1_snap = self._lookup_or_build_prefix(
+                            sys_prefix_ids, sightings=n_docs, request_stats=b1_req_stats
+                        )
+                        b1_snap_reused = int(b1_req_stats.get("cache_read_input_tokens", 0) or 0)
                         max_lcp_seen = len(sys_prefix_ids)
                     for idx in range(n_docs):
                         suf_i = encoded[idx][len(sys_prefix_ids) :] if b1_snap is not None else encoded[idx]
-                        results[idx] = self._decode_single(
+                        item_req_stats = {}
+                        item_i = self._decode_single(
                             encoded[idx],
                             # Cache full chunks on the first keystroke. Keep normal disk admission.
                             prefix_profile="interactive" if not use_chat_template and n_docs == 1 else "auto",
@@ -4335,9 +4429,18 @@ class FastQwen3Engine:
                             session_id=(session_id if n_docs == 1 else None),
                             allow_ff_jump=bool(allow_ff_jump),
                             allow_session_suffix=(n_docs == 1),
-                            spec_stats=(extra_stats if n_docs == 1 else None),
+                            spec_stats=item_req_stats,
                             **cascade_kw,
                         )
+                        reused_i = (
+                            b1_snap_reused
+                            if b1_snap is not None
+                            else int(item_req_stats.get("cache_read_input_tokens", 0) or 0)
+                        )
+                        item_i.cache_read_input_tokens = reused_i
+                        if n_docs == 1:
+                            extra_stats.update(item_req_stats)
+                        results[idx] = item_i
                 elif can_roll:
                     ptree = self.prefix_tree
                     ct = ptree.chunk_tokens if ptree is not None else 0
@@ -4347,6 +4450,7 @@ class FastQwen3Engine:
                     )
                     roll_pfx_cache: list[DeltaSlotCache | GrowingKVCache] | None = None
                     roll_pfx_len = 0
+                    roll_snap_reused = 0
                     if (
                         (self.max_prefix_cache_entries > 0 or ptree is not None)
                         and len(roll_pfx_ids) >= 32
@@ -4355,9 +4459,13 @@ class FastQwen3Engine:
                             for enc in encoded
                         )
                     ):
-                        roll_snap = self._lookup_or_build_prefix(roll_pfx_ids, sightings=n_docs)
+                        roll_snap_stats: dict[str, Any] = {}
+                        roll_snap = self._lookup_or_build_prefix(
+                            roll_pfx_ids, sightings=n_docs, request_stats=roll_snap_stats
+                        )
                         if roll_snap is not None:
                             roll_pfx_len = len(roll_pfx_ids)
+                            roll_snap_reused = int(roll_snap_stats.get("cache_read_input_tokens", 0) or 0)
                             max_lcp_seen = max(max_lcp_seen, roll_pfx_len)
                             roll_pfx_cache = restore_hybrid_cache(
                                 roll_snap,
@@ -4389,6 +4497,7 @@ class FastQwen3Engine:
                                 )
 
                     tree_cache_by_leaf: dict[str, list[DeltaSlotCache | GrowingKVCache]] = {}
+                    roll_reused_by_doc: list[int] = [0] * n_docs
 
                     def _materialize_tree_match(match: Any) -> list[DeltaSlotCache | GrowingKVCache]:
                         tc = self._make_model_cache(
@@ -4421,9 +4530,19 @@ class FastQwen3Engine:
                         return tc
 
                     def _roll_prefix_restore(
-                        full_ids: Sequence[int], rcache: RollingHybridCache, slot_id: int
+                        full_ids: Sequence[int],
+                        rcache: RollingHybridCache,
+                        slot_id: int,
+                        *,
+                        doc_idx: int | None = None,
                     ) -> int:
                         nonlocal max_lcp_seen
+                        pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
+                        max_prompt_cap = (
+                            len(encoded[doc_idx])
+                            if doc_idx is not None and 0 <= doc_idx < n_docs
+                            else len(full_ids)
+                        )
                         if ptree is not None and ct > 0 and len(full_ids) - 1 >= ct:
                             ds = ptree.disk_store
                             limit_i = len(full_ids) - 1
@@ -4449,15 +4568,28 @@ class FastQwen3Engine:
                                     tree_c = _materialize_tree_match(match)
                                     tree_cache_by_leaf[leaf_key] = tree_c
                                 max_lcp_seen = max(max_lcp_seen, int(match.reused_tokens))
-                                return rcache.restore_slot_from_hybrid_cache(slot_id, tree_c)
+                                restored_n = rcache.restore_slot_from_hybrid_cache(slot_id, tree_c)
+                                eff_reused = min(
+                                    ptree.preexisting_reused_tokens(match, pre_keys),
+                                    max_prompt_cap,
+                                )
+                                if doc_idx is not None and 0 <= doc_idx < n_docs:
+                                    roll_reused_by_doc[doc_idx] = eff_reused
+                                return restored_n
                         if (
                             roll_pfx_cache is not None
                             and roll_pfx_len > 0
                             and len(full_ids) > roll_pfx_len
                             and list(full_ids[:roll_pfx_len]) == roll_pfx_ids
                         ):
+                            if doc_idx is not None and 0 <= doc_idx < n_docs:
+                                roll_reused_by_doc[doc_idx] = min(roll_snap_reused, max_prompt_cap)
                             return rcache.restore_slot_from_hybrid_cache(slot_id, roll_pfx_cache)
+                        if doc_idx is not None and 0 <= doc_idx < n_docs:
+                            roll_reused_by_doc[doc_idx] = 0
                         return 0
+
+                    _roll_prefix_restore._accepts_doc_idx = True  # type: ignore[attr-defined]
 
                     all_share_roll_pfx = (
                         roll_pfx_cache is not None
@@ -4571,6 +4703,7 @@ class FastQwen3Engine:
                     tree_cache_by_leaf.clear()
                     roll_pfx_cache = None
                     for idx, item in enumerate(roll_items):
+                        item.cache_read_input_tokens = int(roll_reused_by_doc[idx])
                         results[idx] = item
                     extra_stats["rolling"] = True
                     extra_stats["rolling_stats"] = roll_stats
@@ -4609,10 +4742,24 @@ class FastQwen3Engine:
                         cursor += len(chunk_idx)
                         if len(chunk_idx) == 1:
                             i0 = chunk_idx[0]
+                            b1_s_reused = 0
+                            eff_disk_i0 = (
+                                getattr(self.prefix_tree, "disk_store", None)
+                                if self.prefix_tree is not None
+                                else None
+                            ) or getattr(self, "prefix_disk_store", None)
+                            prefer_tree_i0 = bool(
+                                self.prefix_tree is not None
+                                and eff_disk_i0 is not None
+                                and len(encoded[i0]) - 1 >= self.prefix_tree.chunk_tokens
+                                and len(sys_prefix_ids) < self.prefix_tree.chunk_tokens
+                            )
+                            b1_s_stats: dict[str, Any] = {}
                             b1_s = (
-                                self._lookup_or_build_prefix(sys_prefix_ids)
+                                self._lookup_or_build_prefix(sys_prefix_ids, request_stats=b1_s_stats)
                                 if (
-                                    (self.max_prefix_cache_entries > 0 or self.prefix_tree is not None)
+                                    not prefer_tree_i0
+                                    and (self.max_prefix_cache_entries > 0 or self.prefix_tree is not None)
                                     and len(sys_prefix_ids) >= 32
                                     and len(encoded[i0]) > len(sys_prefix_ids)
                                     and encoded[i0][: len(sys_prefix_ids)] == sys_prefix_ids
@@ -4620,8 +4767,10 @@ class FastQwen3Engine:
                                 else None
                             )
                             if b1_s is not None:
+                                b1_s_reused = int(b1_s_stats.get("cache_read_input_tokens", 0) or 0)
                                 max_lcp_seen = max(max_lcp_seen, len(sys_prefix_ids))
-                            results[i0] = self._decode_single(
+                            item_req_stats = {}
+                            item_i0 = self._decode_single(
                                 encoded[i0],
                                 prefix_snap=b1_s,
                                 suffix_ids=encoded[i0][len(sys_prefix_ids) :] if b1_s is not None else encoded[i0],
@@ -4637,16 +4786,27 @@ class FastQwen3Engine:
                                 fallback_counter=fb_counter,
                                 allow_ff_jump=bool(allow_ff_jump),
                                 allow_session_suffix=(n_docs == 1),
+                                spec_stats=item_req_stats,
                                 **cascade_kw,
                             )
+                            item_i0.cache_read_input_tokens = (
+                                b1_s_reused
+                                if b1_s is not None
+                                else int(item_req_stats.get("cache_read_input_tokens", 0) or 0)
+                            )
+                            results[i0] = item_i0
                         else:
                             wave_encs = [encoded[i] for i in chunk_idx]
                             w_lcp, w_sufs = split_lcp_ids(wave_encs, min_lcp=32)
+                            w_req_stats: dict[str, Any] = {}
                             w_snap = (
-                                self._lookup_or_build_prefix(w_lcp, sightings=len(wave_encs))
+                                self._lookup_or_build_prefix(
+                                    w_lcp, sightings=len(wave_encs), request_stats=w_req_stats
+                                )
                                 if (w_lcp and (self.max_prefix_cache_entries > 0 or self.prefix_tree is not None))
                                 else None
                             )
+                            w_reused = int(w_req_stats.get("cache_read_input_tokens", 0) or 0) if w_snap is not None else 0
                             if w_snap is None and w_lcp:
                                 w_sufs = wave_encs
                             elif w_snap is not None:
@@ -4669,6 +4829,7 @@ class FastQwen3Engine:
                                 abort_on_catastrophic_loop=eff_abort_loop,
                             )
                             for i, it in zip(chunk_idx, wave_items):
+                                it.cache_read_input_tokens = w_reused
                                 results[i] = it
                         if cursor < n_docs and hasattr(mx, "clear_cache"):
                             mx.clear_cache()
@@ -4677,10 +4838,13 @@ class FastQwen3Engine:
         final_items = [r for r in results if r is not None]
         total_prompt = sum(it.prompt_tokens for it in final_items)
         total_comp = sum(it.completion_tokens for it in final_items)
+        total_reused = sum(int(it.cache_read_input_tokens or 0) for it in final_items)
         total_mask_fallbacks = fb_counter[0] + int(extra_stats.get("mask_fallbacks", 0) or 0)
         stats: dict[str, Any] = {
             "docs": n_docs,
             "lcp_tokens": max_lcp_seen,
+            "prefix_cache_hit": total_reused > 0,
+            "prefix_reused_tokens": int(total_reused),
             "prefix_tree_reused_tokens": int(self.prefix_tree.reused_tokens) if self.prefix_tree is not None else 0,
             "prompt_tokens": total_prompt,
             "completion_tokens": total_comp,
@@ -4692,7 +4856,11 @@ class FastQwen3Engine:
         }
         if extra_stats:
             stats.update(extra_stats)
-        pds = getattr(self, "prefix_disk_store", None)
+        if n_docs > 1:
+            stats.pop("cache_read_input_tokens", None)
+        pds = (
+            getattr(self.prefix_tree, "disk_store", None) if self.prefix_tree is not None else None
+        ) or getattr(self, "prefix_disk_store", None)
         if pds is not None:
             stats["prefix_disk"] = pds.stats()
         return GenerationBatchResult(items=final_items, stats=stats)

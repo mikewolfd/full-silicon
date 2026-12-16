@@ -20,6 +20,7 @@ import shutil
 import stat
 import sys
 import time
+from typing import Any
 
 from .batch_identity import digest
 from .gpu_queue import acquire_exclusive_fd
@@ -30,8 +31,7 @@ from .batch_templates import DEFAULT_TEMPLATE, WorkerTemplate, resolve_template,
 _ROOT = ".batch-prefix"
 _HASH = re.compile("[0-9a-f]{64}")
 # BatchCache backs a prompt-prefix KV store (`PrefixDiskStore`), never a
-# completion cache. `FastGemma4Engine` (currently the only model with
-# `supports_prefix_cache=True`) and `FastGptOssEngine` do not vary cached prefix
+# completion cache. `FastGemma4Engine` and `FastGptOssEngine` do not vary cached prefix
 # KV precision by `max_tokens` or `seed`, whereas `FastQwen4Engine` and
 # `FastQwen3Engine` switch `bf16 <-> q4_quarot/q8` based on `len(prompt) + max_tokens`
 # under `"auto"` KV mode. Always strip `seed`; strip `max_tokens` only for
@@ -41,28 +41,34 @@ _PREFIX_CACHE_IGNORED_GEN_KWARGS: frozenset[str] = frozenset({"max_tokens", "see
 _MAX_TOKENS_SAFE_PREFIX_MODELS: frozenset[str] = frozenset({"gemma4", "gpt-oss"})
 
 
-def _has_explicit_kv_precision(payload) -> bool:
-    """Return True when `kv_mode` or `kv_i8` is pinned to a non-`'auto'` value."""
-    gen_kw = payload.get("gen_kwargs") if isinstance(payload, dict) else None
-    fac_kw = payload.get("factory_kwargs") if isinstance(payload, dict) else None
-    for key in ("kv_mode", "kv_i8"):
-        for source in (gen_kw, fac_kw):
-            if isinstance(source, dict) and key in source and source[key] is not None:
-                val = source[key]
-                if isinstance(val, bool):
-                    return True
-                if isinstance(val, str) and val.strip().lower() not in ("", "auto"):
-                    return True
-                # Per-call `gen_kwargs` overrides `factory_kwargs` for this key.
-                break
-    return False
+def _is_pinned_mode_str(val: Any) -> bool:
+    return isinstance(val, str) and val.strip().lower() not in ("", "auto")
 
 
 def _can_strip_max_tokens(payload) -> bool:
-    tmpl = template_for_factory(payload.get("factory") if isinstance(payload, dict) else None)
-    if tmpl is not None and tmpl.model_id in _MAX_TOKENS_SAFE_PREFIX_MODELS:
+    """Return True iff cached prefix KV/indexer precision cannot vary with `max_tokens`.
+
+    Scoped strictly by `tmpl.model_id` using `factory_kwargs` only (never `gen_kwargs`
+    and never cross-key `kv_mode`/`kv_i8` OR).
+    """
+    if not isinstance(payload, dict):
+        return False
+    tmpl = template_for_factory(payload.get("factory"))
+    if tmpl is None:
+        return False
+    if tmpl.model_id in _MAX_TOKENS_SAFE_PREFIX_MODELS:
         return True
-    return _has_explicit_kv_precision(payload)
+    fac_kw = payload.get("factory_kwargs")
+    if not isinstance(fac_kw, dict):
+        return False
+    if tmpl.model_id == "qwen3":
+        kv_i8 = fac_kw.get("kv_i8")
+        return isinstance(kv_i8, bool) or _is_pinned_mode_str(kv_i8)
+    if tmpl.model_id == "qwen4":
+        return _is_pinned_mode_str(fac_kw.get("kv_mode")) and _is_pinned_mode_str(
+            fac_kw.get("indexer_mode")
+        )
+    return False
 
 
 def _prefix_gen_kwargs(gen_kwargs, *, strip_max_tokens: bool = True):
@@ -341,8 +347,8 @@ class RestoreTracker:
     """Enable batch checkpoints and report accepted disk restores per model call."""
 
     def __init__(self, engine):
-        self.tree = engine.prefix_tree
-        disk = engine.prefix_disk_store
+        self.tree = getattr(engine, "prefix_tree", None)
+        disk = getattr(engine, "prefix_disk_store", None)
         self.previous = self.tree.disk_restored_tokens if self.tree else 0
         if disk is not None and self.tree is not None:
             ct = self.tree.chunk_tokens

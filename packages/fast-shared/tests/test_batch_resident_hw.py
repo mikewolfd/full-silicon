@@ -63,7 +63,7 @@ def local_agent(root: Path, *, idle_sec=5.0, lease_sec=30.0):
 
 
 @contextmanager
-def gateway(root: Path, lab, *, resident=True, crash=False, width=32, slots=1, chunks=1, extra=(), launcher=__file__):
+def gateway(root: Path, lab, *, models="gemma4", resident=True, crash=False, width=32, slots=1, chunks=1, extra=(), launcher=__file__):
     """Exercise the installed CLI with the scheduled test's local-only HTTP audit."""
     root.mkdir(parents=True, exist_ok=True)
     cli = scheduled.ROOT / ".venv" / "bin" / "full-silicon"
@@ -71,7 +71,7 @@ def gateway(root: Path, lab, *, resident=True, crash=False, width=32, slots=1, c
     log = root / "gateway.log"
     cmd = [
         sys.executable, launcher, lab.worker.base_url, lab.node_id, str(cli), "serve",
-        "--models", "gemma4", "--port", "0", "--batch-storage-dir", str(root.resolve() / "batch"),
+        "--models", models, "--port", "0", "--batch-storage-dir", str(root.resolve() / "batch"),
         "--batch-job-views", "--batch-chunk-size", str(width), "--batch-chunks-per-job", str(chunks),
         "--batch-concurrency", str(slots), "--batch-executor", "fast-worker",
         "--fast-worker-url", lab.worker.base_url, "--fast-worker-state-dir", str(lab.state),
@@ -130,8 +130,8 @@ def results(client, bid, messages):
     return rows
 
 
-def jobs(lab, bid):
-    return sorted(scheduled._matching(lab.worker, f"batch:{bid}:gemma4"), key=lambda job: job.created_at)
+def jobs(lab, bid, *, model="gemma4"):
+    return sorted(scheduled._matching(lab.worker, f"batch:{bid}:{model}"), key=lambda job: job.created_at)
 
 
 def resident_info(lab, job):

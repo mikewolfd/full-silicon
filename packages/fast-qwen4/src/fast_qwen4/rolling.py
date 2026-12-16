@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 import time
@@ -91,6 +92,7 @@ class Qwen4B1State:
     loop_abort: bool
     telemetry: tuple[dict[str, float] | tuple[float, ...], ...] | None
     think_close_id: int | None = None
+    prefix_reused_tokens: int = 0
 
 
 @dataclass
@@ -113,6 +115,7 @@ class _SlotState:
     telemetry: list[dict[str, float]] | list[list[float]] | None = None
     finished: bool = False
     finish_reason: str = "length"
+    prefix_reused_tokens: int = 0
 
 
 @dataclass
@@ -126,6 +129,8 @@ class _ActivePass:
     top_p: float
     loop_abort: bool
     collect_telemetry: bool
+    disk_match_cache: OrderedDict[str, PrefixMatch] = field(default_factory=OrderedDict)
+    shared_disk_recorded: bool = False
 
 
 def _slot_loop_abort(slot: _SlotState, base_loop_abort: bool) -> bool:
@@ -738,7 +743,13 @@ def continue_b1_state(engine: FastQwen4Engine, state: Qwen4B1State) -> Generatio
         if remaining <= 0 and matcher is not None and matcher.is_accepting():
             reason = "stop"
         text = engine.tokenizer.decode(output, skip_special_tokens=True)
-        return GenerationItem(text, output, reason, telemetry)
+        return GenerationItem(
+            text,
+            output,
+            reason,
+            telemetry,
+            cache_read_input_tokens=int(getattr(state, "prefix_reused_tokens", 0)),
+        )
 
 
 class FastQwen4RollingEngine:
@@ -760,6 +771,7 @@ class FastQwen4RollingEngine:
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_codec: str = "auto",
         prefix_disk_store: Any | None = None,
+        prefix_tree: PrefixTree | None = None,
         ple_cache_bytes: int | None = None,
         refill_min: int | None = None,
         max_ff_drain: int = 8,
@@ -877,16 +889,22 @@ class FastQwen4RollingEngine:
                 )
             elif getattr(engine, "prefix_disk_store", None) is not None:
                 self.prefix_disk_store = engine.prefix_disk_store
-        self.prefix_tree: PrefixTree | None = (
-            PrefixTree(
-                chunk_tokens=_PREFIX_CHUNK,
-                byte_budget=eff_prefix_budget,
-                admission_min_hits=2,
-                disk_store=self.prefix_disk_store,
+        if eff_prefix_budget > 0 and prefix_tree is not None:
+            self.prefix_tree = prefix_tree
+            if self.prefix_disk_store is None:
+                self.prefix_disk_store = getattr(prefix_tree, "disk_store", None)
+        else:
+            self.prefix_tree = (
+                PrefixTree(
+                    chunk_tokens=_PREFIX_CHUNK,
+                    byte_budget=eff_prefix_budget,
+                    admission_min_hits=2,
+                    disk_store=self.prefix_disk_store,
+                )
+                if eff_prefix_budget > 0
+                else None
             )
-            if eff_prefix_budget > 0
-            else None
-        )
+        # Bounded 2-hit sighting LRU for multi-chunk RAM prefix boundaries (depths >= 2, fs-xjs9).
         self._seen_chunk_chains: OrderedDict[str, int] = OrderedDict()
         self.ple_packed_caches: dict[int, ZipfianPackedPLECache] = {}
         if eff_ple_budget > 0 and engine.model.ple_embeddings:
@@ -913,11 +931,24 @@ class FastQwen4RollingEngine:
                             )
 
         self._active_pass: _ActivePass | None = None
+        self._batch_pre_chunk_keys: frozenset[str] | None = None
+        # Internal hooks for parity controls and B=1 tail handoff (`fs-5bns` / tests).
         self._enable_mid_ff: bool = True
         self._b1_handoff_fn: (
             Callable[[FastQwen4RollingEngine, int], GenerationItem] | None
         ) = None
         self._after_wave_hook: Callable[[FastQwen4RollingEngine], None] | None = None
+
+    @contextmanager
+    def _batch_preexisting_scope(self) -> Iterator[None]:
+        if self.prefix_tree is not None and callable(getattr(self.prefix_tree, "snapshot_known_keys", None)):
+            self._batch_pre_chunk_keys, _ = self.prefix_tree.snapshot_known_keys()
+        else:
+            self._batch_pre_chunk_keys = None
+        try:
+            yield
+        finally:
+            self._batch_pre_chunk_keys = None
 
     def ple_cache_stats(self) -> dict[int, dict[str, int]]:
         return {
@@ -1380,6 +1411,63 @@ class FastQwen4RollingEngine:
         # Older snapshots did not identify the router that produced their state.
         return isinstance(snapshot, dict) and snapshot.get("router_profile") == self._router_profile
 
+    @staticmethod
+    def _matches_qsa_cache_format(
+        cache: Qwen4Cache, qsa_snaps: Any, snap_payload: Any
+    ) -> bool:
+        """Verify QSA KV/indexer snapshot format matches `cache` so cross-B auto switches miss cleanly."""
+        if (
+            not isinstance(qsa_snaps, dict)
+            and isinstance(snap_payload, dict)
+            and isinstance(snap_payload.get("qsa"), dict)
+        ):
+            qsa_snaps = snap_payload["qsa"]
+        if not isinstance(qsa_snaps, dict):
+            return False
+        for i, layer_cache in enumerate(cache.layers):
+            if not isinstance(layer_cache, BatchQSAKVCache):
+                continue
+            qs = qsa_snaps.get(i)
+            if not isinstance(qs, QSASnapshot):
+                return False
+            if getattr(layer_cache, "_shared_prefix", None) is qs:
+                continue
+            if (
+                qs.kv_mode != layer_cache.kv_mode
+                or qs.group_size != layer_cache.group_size
+                or qs.compress_ratio != layer_cache.compress_ratio
+            ):
+                return False
+            if layer_cache.kv_mode != "bf16":
+                if (
+                    not isinstance(qs.k, tuple)
+                    or not isinstance(qs.v, tuple)
+                    or len(qs.k) != 3
+                    or len(qs.v) != 3
+                ):
+                    return False
+            elif isinstance(qs.k, tuple) or isinstance(qs.v, tuple):
+                return False
+            if not isinstance(qs.positions, mx.array) or qs.positions.ndim not in (2, 3):
+                return False
+            n = int(qs.positions.shape[1])
+            if n < 0 or n > layer_cache.cap:
+                return False
+            complete = n // layer_cache.compress_ratio
+            if complete > 0 and int(qs.pooled_keys.shape[1]) != complete:
+                idx_snap = qs.indexer_32b
+                idx_cache = getattr(layer_cache, "_indexer_32b", None)
+                if (
+                    idx_snap is None
+                    or idx_cache is None
+                    or int(idx_snap.n_blocks) != complete
+                    or idx_snap.mode != layer_cache.indexer_mode
+                    or int(idx_snap.compress_ratio) != int(layer_cache.compress_ratio)
+                    or (layer_cache.b_slots > 1 and int(idx_snap.seed) != int(idx_cache.seed))
+                ):
+                    return False
+        return True
+
     def _restore_prefix_snapshot(
         self,
         cache: Qwen4Cache,
@@ -1512,6 +1600,7 @@ class FastQwen4RollingEngine:
                 else None
             ),
             think_close_id=slot.think_close_id,
+            prefix_reused_tokens=int(slot.prefix_reused_tokens),
         )
         # Release slot from rolling scheduler so source banks cannot alias extracted state.
         run.slots[slot.slot_id] = None
@@ -1583,6 +1672,7 @@ class FastQwen4RollingEngine:
             telemetry=slot.telemetry,
             completion_tokens=n_out,
             answer_tokens=n_out,
+            cache_read_input_tokens=int(slot.prefix_reused_tokens),
         )
         run.slots[slot.slot_id] = None
 
@@ -1900,6 +1990,12 @@ class FastQwen4RollingEngine:
         ):
             self._seen_chunk_chains.clear()
 
+        pass_disk_cache: OrderedDict[str, PrefixMatch] = (
+            self._active_pass.disk_match_cache
+            if self._active_pass is not None
+            else OrderedDict()
+        )
+
         for slot in window_slots:
             orig_ids = orig_prompts[slot.slot_id]
             prefix_elig = prefix_eligible_lens[slot.slot_id]
@@ -1919,14 +2015,48 @@ class FastQwen4RollingEngine:
                 ):
                     # Reuse the single pass-scoped match so all slots share exact `QSASnapshot`
                     # identity (even when loaded from `PrefixDiskStore` or evicted mid-pass).
-                    match = shared_prefix_match
+                    if self._active_pass is not None and self._active_pass.shared_disk_recorded:
+                        match = replace(shared_prefix_match, disk_tokens=0)
+                    else:
+                        match = shared_prefix_match
+                        if self._active_pass is not None:
+                            self._active_pass.shared_disk_recorded = True
                 elif disk_on:
-                    match = self.prefix_tree.match(
-                        orig_ids,
-                        limit=match_limit,
-                        needs_snapshot=True,
-                        restore_deepest_snapshot_from_disk=True,
-                    )
+                    cached_match: PrefixMatch | None = None
+                    if pass_disk_cache and match_limit >= _PREFIX_CHUNK:
+                        max_c = match_limit // _PREFIX_CHUNK
+                        cand_keys: list[str] = []
+                        ck = ROOT_KEY
+                        for c_idx in range(max_c):
+                            ck = chain_key(
+                                ck, orig_ids[c_idx * _PREFIX_CHUNK : (c_idx + 1) * _PREFIX_CHUNK]
+                            )
+                            cand_keys.append(ck)
+                        for idx in range(max_c - 1, -1, -1):
+                            k_hit = cand_keys[idx]
+                            if k_hit in pass_disk_cache:
+                                if not any(
+                                    self.prefix_tree.has_snapshot(cand_keys[j])
+                                    for j in range(idx + 1, max_c)
+                                ):
+                                    pass_disk_cache.move_to_end(k_hit)
+                                    cached_match = replace(pass_disk_cache[k_hit], disk_tokens=0)
+                                break
+                    if cached_match is not None:
+                        match = cached_match
+                    else:
+                        match = self.prefix_tree.match(
+                            orig_ids,
+                            limit=match_limit,
+                            needs_snapshot=True,
+                            restore_deepest_snapshot_from_disk=True,
+                        )
+                        if not match.is_empty and match.disk_tokens > 0 and match.keys:
+                            tip_k = match.keys[-1]
+                            pass_disk_cache[tip_k] = match
+                            pass_disk_cache.move_to_end(tip_k)
+                            while len(pass_disk_cache) > 4:
+                                pass_disk_cache.popitem(last=False)
                 else:
                     match = self.prefix_tree.match(
                         orig_ids, limit=match_limit, needs_snapshot=True
@@ -1937,22 +2067,27 @@ class FastQwen4RollingEngine:
                     and match.reused_tokens >= _PREFIX_CHUNK
                     and match.chunks
                     and self._matches_router_profile(match.snapshot)
+                    and self._matches_qsa_cache_format(cache, match.chunks[-1], match.snapshot)
                 ):
                     reused_len = int(match.reused_tokens)
                     restored_streams = self._restore_prefix_snapshot(
                         cache, slot.slot_id, match.chunks[-1], match.snapshot
                     )
                     slot.next_position = reused_len
+                    pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
+                    eff_reused = self.prefix_tree.preexisting_reused_tokens(match, pre_keys)
+                    slot.prefix_reused_tokens = eff_reused
                     slot.context_ids = list(orig_ids[:reused_len])
                     slot.last_streams = restored_streams
                     self.prefix_tree.record(
                         match, restored=True, count_for_circuit_breaker=False
                     )
                     stats["prefix_hits"] += 1
-                    stats["prefix_reused_tokens"] += reused_len
+                    stats["prefix_reused_tokens"] += eff_reused
                     hit = True
                     d1_admitted = True
                 else:
+                    slot.prefix_reused_tokens = 0
                     d1_admitted = bool(
                         self.prefix_tree.admit_prefix(orig_ids, admission_min_hits=2)
                     )
@@ -1990,6 +2125,40 @@ class FastQwen4RollingEngine:
                                 assume_at_target=True,
                             ),
                         )
+                        batch_force_splits: set[int] = set()
+                        disk_ckpt_chunks = int(
+                            getattr(self.prefix_tree, "disk_checkpoint_chunks", 0) or 0
+                        )
+                        if not oversize_skipped and disk_ckpt_chunks > 0:
+                            ckpt_tok = disk_ckpt_chunks * _PREFIX_CHUNK
+                            batch_floor = max(
+                                ckpt_tok,
+                                int(ds_cur.min_disk_tokens),
+                                reused_len + _PREFIX_CHUNK,
+                            )
+                            if full_limit > batch_floor:
+                                raw_ckpts: list[int] = []
+                                pos_c = ((batch_floor + ckpt_tok - 1) // ckpt_tok) * ckpt_tok
+                                while pos_c < full_limit:
+                                    raw_ckpts.append(pos_c)
+                                    pos_c += ckpt_tok
+                                for b_ckpt in raw_ckpts[-(_MAX_LONG_CONTEXT_DISK_CHECKPOINTS - 1) :]:
+                                    _q_b, _s_b, _qd_b, _sd_b = self._estimate_prefix_snapshot_bytes(
+                                        cache,
+                                        slot_id_cur,
+                                        prefix_len=b_ckpt,
+                                        disk_store=ds_cur,
+                                        assume_at_target=True,
+                                    )
+                                    _put_b = (
+                                        _DISK_PAGE_ALIGN
+                                        + _align_up_disk(b_ckpt * 4 + _qd_b)
+                                        + _align_up_disk(_sd_b)
+                                    )
+                                    if _put_b <= int(ds_cur.disk_byte_budget):
+                                        if b_ckpt not in b_positions:
+                                            b_positions = sorted(set(b_positions) | {b_ckpt})
+                                        batch_force_splits.add(b_ckpt)
                         if oversize_skipped:
                             disk_oversize_slots.add(slot.slot_id)
                             stats["disk_oversize_skips"] = (
@@ -2007,7 +2176,7 @@ class FastQwen4RollingEngine:
                                     ],
                                 )
                                 keys_by_pos[(d_i + 1) * _PREFIX_CHUNK] = cur_k
-                            targets: list[tuple[str, int, bool]] = []
+                            targets: list[tuple[str, int, bool, bool]] = []
                             for pos in b_positions:
                                 if pos <= _PREFIX_CHUNK:
                                     continue
@@ -2017,7 +2186,9 @@ class FastQwen4RollingEngine:
                                     and tk not in in_flight_keys
                                 ):
                                     in_flight_keys.add(tk)
-                                    targets.append((tk, pos, pos == full_limit))
+                                    targets.append(
+                                        (tk, pos, pos == full_limit, pos in batch_force_splits)
+                                    )
                             if targets:
                                 deep_publish_meta[slot.slot_id] = [
                                     targets,
@@ -2157,9 +2328,13 @@ class FastQwen4RollingEngine:
                 rem_w = min(chunk_size, len(suffix_queues[s.slot_id]) - cursors[s.slot_id])
                 dmeta = deep_publish_meta.get(s.slot_id)
                 if dmeta is not None and dmeta[0]:
-                    deep_entry = dmeta[0][-1]
-                    if deep_entry[2] and s.next_position < deep_entry[1]:
-                        rem_w = min(rem_w, deep_entry[1] - s.next_position)
+                    # Split Stage B for the deepest prompt-prefix boundary and any
+                    # opt-in batch disk checkpoint (`disk_checkpoint_chunks > 0`);
+                    # never clamp `prefill_chunk_size` down for ordinary stride checkpoints (`fs-8vbi`).
+                    for target_entry in dmeta[0]:
+                        if (target_entry[2] or target_entry[3]) and s.next_position < target_entry[1]:
+                            rem_w = min(rem_w, target_entry[1] - s.next_position)
+                            break
                 rmeta = ram_deep_publish_meta.get(s.slot_id)
                 if rmeta is not None:
                     r_target = rmeta[1]
@@ -2223,6 +2398,7 @@ class FastQwen4RollingEngine:
                     while (
                         targets_q
                         and not targets_q[0][2]
+                        and not targets_q[0][3]
                         and s.next_position > targets_q[0][1]
                     ):
                         targets_q.pop(0)
@@ -2231,7 +2407,7 @@ class FastQwen4RollingEngine:
                         continue
                     if s.next_position != targets_q[0][1]:
                         continue
-                    deep_k, target_len, is_deepest = targets_q.pop(0)
+                    deep_k, target_len, is_deepest, _force_split = targets_q.pop(0)
                     if not targets_q:
                         deep_publish_meta.pop(s.slot_id, None)
                     if self.prefix_tree.has_snapshot(deep_k):
@@ -2587,7 +2763,11 @@ class FastQwen4RollingEngine:
                 return False
             if self._b1_handoff_fn is not None:
                 doc_idx = sole.doc_index
-                results[doc_idx] = self._b1_handoff_fn(self, sole.slot_id)
+                reused_tok = int(sole.prefix_reused_tokens)
+                handoff_item = self._b1_handoff_fn(self, sole.slot_id)
+                if handoff_item.cache_read_input_tokens is None:
+                    handoff_item.cache_read_input_tokens = reused_tok
+                results[doc_idx] = handoff_item
                 stats["b1_handoffs"] += 1
                 return True
             if (
@@ -2613,7 +2793,7 @@ class FastQwen4RollingEngine:
             eff_suffix_drafter, preserve_sess = (
                 resolve_cascade() if callable(resolve_cascade) else (None, False)
             )
-            results[doc_idx] = run_decode_mtp(
+            mtp_item = run_decode_mtp(
                 self.engine,
                 b1_state,
                 draft_k=draft_k,
@@ -2622,6 +2802,9 @@ class FastQwen4RollingEngine:
                 suffix_drafter=eff_suffix_drafter,
                 preserve_session=preserve_sess,
             )
+            if mtp_item.cache_read_input_tokens is None:
+                mtp_item.cache_read_input_tokens = int(b1_state.prefix_reused_tokens)
+            results[doc_idx] = mtp_item
             stats["b1_handoffs"] += 1
             stats["b1_mtp_handoffs"] += 1
             return True
@@ -3440,6 +3623,7 @@ class FastQwen4RollingEngine:
             "tail_drained_tokens": 0,
             "prefix_hits": 0,
             "prefix_misses": 0,
+            "prefix_cache_hit": False,
             "prefix_reused_tokens": 0,
             "prefix_published": 0,
             "prefix_publish_rejected": 0,
@@ -3457,7 +3641,7 @@ class FastQwen4RollingEngine:
             stats["ple_cache"] = self.ple_cache_stats()
             return GenerationBatchResult(items=[], stats=stats)
 
-        with self.engine._lock:
+        with self.engine._lock, self._batch_preexisting_scope():
             if self.engine._closed:
                 raise RuntimeError("Qwen4 engine is closed")
 
@@ -3597,6 +3781,10 @@ class FastQwen4RollingEngine:
                     )
                 stats["decode_sec"] = round(time.perf_counter() - t_pass0, 6)
                 stats["docs"] = n_docs
+                stats["prefix_reused_tokens"] = sum(
+                    int(it.cache_read_input_tokens or 0) for it in items
+                )
+                stats["prefix_cache_hit"] = stats["prefix_reused_tokens"] > 0
                 stats["prompt_tokens"] = sum(it.prompt_tokens for it in items)
                 stats["completion_tokens"] = sum(it.completion_tokens for it in items)
                 stats["thinking_tokens"] = 0
@@ -3712,6 +3900,7 @@ class FastQwen4RollingEngine:
                         thinking_tokens=len(t_ids),
                         answer_tokens=0,
                         protocol_tokens=0,
+                        cache_read_input_tokens=int(t_item.cache_read_input_tokens or 0),
                     )
                     continue
                 if ans_budget_for_thinking == 0:
@@ -3731,6 +3920,7 @@ class FastQwen4RollingEngine:
                         thinking_tokens=len(t_ids),
                         answer_tokens=0,
                         protocol_tokens=ins_close,
+                        cache_read_input_tokens=int(t_item.cache_read_input_tokens or 0),
                     )
                     continue
                 p2_prompt = encoded_prompts[idx] + t_ids + list(think_close_ids)
@@ -3818,6 +4008,9 @@ class FastQwen4RollingEngine:
                         ans_item.completion_tokens = (
                             len(r_ids) + gen_close + len(ans_item.token_ids)
                         )
+                        ans_item.cache_read_input_tokens = int(
+                            think_result_by_doc[orig_idx].cache_read_input_tokens or 0
+                        )
                         ans_item.message = {
                             "reasoning_content": r_text,
                             "content": ans_item.text or None,
@@ -3842,6 +4035,10 @@ class FastQwen4RollingEngine:
             out_items = [item for item in final_items if item is not None]
             stats["decode_sec"] = round(time.perf_counter() - t_pass0, 6)
             stats["docs"] = n_docs
+            stats["prefix_reused_tokens"] = sum(
+                int(it.cache_read_input_tokens or 0) for it in out_items
+            )
+            stats["prefix_cache_hit"] = stats["prefix_reused_tokens"] > 0
             stats["prompt_tokens"] = sum(it.prompt_tokens for it in out_items)
             stats["completion_tokens"] = sum(it.completion_tokens for it in out_items)
             stats["thinking_tokens"] = sum(it.thinking_tokens for it in out_items)

@@ -239,3 +239,183 @@ def test_fast_qwen3_histate_disk_snapshot_stride2_branch_and_zero_ulp_cpu(tmp_pa
             mx.clear_cache()
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_fs_2uef_qwen3_auto_pin_1hit_per_item_usage_and_strided_edit_cpu(tmp_path: Path) -> None:
+    """fs-2uef AC 1/2/3: auto 2-hit RAM tree honors pinned 1-hit disk admission, emits READ_FIELDS, and restores strided edited tails."""
+    from fast_shared.batch_cache import RestoreTracker
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        tok = _make_tiny_byte_tokenizer(tmp_path)
+        cfg = _small_dense_cfg(vocab_size=tok.vocab_size, tie=True)
+        w = _make_synthetic_qwen3_weights(cfg, seed=61, include_mtp=False)
+        model = FastQwen3Model(cfg, w)
+
+        # >2304 byte tokens (9 full 256-tok chunks): min_disk_tokens=1024 -> stride=4 cuts at d=4, d=8, d=9.
+        prefix_block = "Statutory compliance record alpha-beta-gamma-delta. " * 43
+        p_base = prefix_block + "Question: compute 6 * 7? Answer now."
+        p_edited = prefix_block + "Question: compute 5 * 7? Answer now."
+        p_b2_a = prefix_block + "Question: compute 6 * 7? Answer now. Variant A."
+        p_b2_b = prefix_block + "Question: compute 6 * 7? Answer now. Variant B."
+        disk_dir = tmp_path / "q3_fs_2uef_disk"
+
+        # Cold reference (no prefix cache)
+        eng_cold = FastQwen3Engine(
+            model=model,
+            tokenizer=tok,
+            warmup=False,
+            prefix_cache_mb=0,
+            max_prefix_cache_entries=0,
+            kv_i8="bf16",
+            mlx_cache_limit_mb=64,
+        )
+        try:
+            ref_base = eng_cold.generate_batch([p_base], max_tokens=8, temperature=0.0, speculative=False)
+            ref_edited = eng_cold.generate_batch([p_edited], max_tokens=8, temperature=0.0, speculative=False)
+            ref_sys = eng_cold.generate_batch(
+                [p_base], system_prompt="SYS_CTX_BRIEF", max_tokens=8, temperature=0.0, speculative=False
+            )
+        finally:
+            eng_cold.close()
+
+        # Job 1: default prefix_cache_mb="auto" (admission_min_hits=2) + prefix_disk_pin_sessions=True!
+        eng1 = FastQwen3Engine(
+            model=model,
+            tokenizer=tok,
+            warmup=False,
+            prefix_cache_mb="auto",
+            prefix_disk_dir=disk_dir,
+            prefix_disk_budget_mb=128,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_admission_min_hits=2,
+            prefix_disk_pin_sessions=True,
+            max_prefix_cache_entries=0,
+            kv_i8="bf16",
+            mlx_cache_limit_mb=64,
+        )
+        try:
+            assert eng1.prefix_tree is not None and eng1.prefix_tree.admission_min_hits == 2
+            tr1 = RestoreTracker(eng1)
+            r1 = eng1.generate_batch([p_base], max_tokens=8, temperature=0.0, speculative=False)
+            assert tr1.take() == 0
+            assert r1.items[0].token_ids == ref_base.items[0].token_ids
+            assert r1.items[0].cache_read_input_tokens == 0
+            assert r1.stats["prefix_reused_tokens"] == 0
+            assert r1.stats["prefix_cache_hit"] is False
+        finally:
+            eng1.close()
+
+        # Job 2 (fresh engine): repeated prompt restores full chain, edited tail restores d=8 (2048 tok)!
+        eng2 = FastQwen3Engine(
+            model=model,
+            tokenizer=tok,
+            warmup=False,
+            prefix_cache_mb="auto",
+            prefix_disk_dir=disk_dir,
+            prefix_disk_budget_mb=128,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_admission_min_hits=2,
+            prefix_disk_pin_sessions=True,
+            max_prefix_cache_entries=0,
+            kv_i8="bf16",
+            mlx_cache_limit_mb=64,
+        )
+        try:
+            tr2 = RestoreTracker(eng2)
+            r2 = eng2.generate_batch([p_base], max_tokens=8, temperature=0.0, speculative=False)
+            restored_2 = tr2.take()
+            assert restored_2 >= 2048
+            assert r2.items[0].cache_read_input_tokens == restored_2
+            assert r2.stats["prefix_reused_tokens"] == restored_2
+            assert r2.stats["prefix_cache_hit"] is True
+            assert r2.stats["prefix_disk"]["disk_hits"] >= 1
+            assert r2.items[0].token_ids == ref_base.items[0].token_ids
+
+            # Clear RAM to force pure-SSD strided checkpoint reload on edited tail!
+            eng2.prefix_tree.clear()
+            r3 = eng2.generate_batch([p_edited], max_tokens=8, temperature=0.0, speculative=False)
+            restored_3 = tr2.take()
+            assert restored_3 == 2048
+            assert r3.items[0].cache_read_input_tokens == 2048
+            assert r3.stats["prefix_reused_tokens"] == 2048
+            assert r3.items[0].token_ids == ref_edited.items[0].token_ids
+
+            # B=2 batch emits per-item cache_read_input_tokens and aggregate prefix_reused_tokens.
+            eng2.prefix_tree.clear()
+            r_b2 = eng2.generate_batch(
+                [p_b2_a, p_b2_b], max_tokens=6, temperature=0.0, batch_size=2, speculative=False
+            )
+            assert all(it.cache_read_input_tokens == 2048 for it in r_b2.items)
+            assert r_b2.stats["prefix_reused_tokens"] == 4096
+            assert "cache_read_input_tokens" not in r_b2.stats
+
+            # Cold multi-wave batch MUST NOT count Wave-1 self-published chunks as Wave-2 cache reads!
+            eng2.clear_prefix_cache(clear_disk=True)
+            r_cold_mw = eng2.generate_batch(
+                [p_b2_a, p_b2_b, p_base, p_edited],
+                max_tokens=4,
+                temperature=0.0,
+                batch_size=2,
+                speculative=False,
+            )
+            assert all(it.cache_read_input_tokens == 0 for it in r_cold_mw.items)
+            assert r_cold_mw.stats["prefix_reused_tokens"] == 0
+            assert r_cold_mw.stats["prefix_cache_hit"] is False
+        finally:
+            eng2.close()
+
+        # system_prompt on B=1 still caches long prompt on disk (does not bypass PrefixTree via short b1_snap).
+        sys_dir = tmp_path / "q3_fs_2uef_sys_disk"
+        eng_s1 = FastQwen3Engine(
+            model=model,
+            tokenizer=tok,
+            warmup=False,
+            prefix_cache_mb="auto",
+            prefix_disk_dir=sys_dir,
+            prefix_disk_budget_mb=128,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_pin_sessions=True,
+            max_prefix_cache_entries=4,
+            kv_i8="bf16",
+            mlx_cache_limit_mb=64,
+        )
+        try:
+            RestoreTracker(eng_s1)
+            rs1 = eng_s1.generate_batch(
+                [p_base], system_prompt="SYS_CTX_BRIEF", max_tokens=8, temperature=0.0, speculative=False
+            )
+            assert rs1.items[0].cache_read_input_tokens == 0
+            assert rs1.items[0].token_ids == ref_sys.items[0].token_ids
+        finally:
+            eng_s1.close()
+
+        eng_s2 = FastQwen3Engine(
+            model=model,
+            tokenizer=tok,
+            warmup=False,
+            prefix_cache_mb="auto",
+            prefix_disk_dir=sys_dir,
+            prefix_disk_budget_mb=128,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_pin_sessions=True,
+            max_prefix_cache_entries=4,
+            kv_i8="bf16",
+            mlx_cache_limit_mb=64,
+        )
+        try:
+            tr_s = RestoreTracker(eng_s2)
+            rs2 = eng_s2.generate_batch(
+                [p_base], system_prompt="SYS_CTX_BRIEF", max_tokens=8, temperature=0.0, speculative=False
+            )
+            got_s = tr_s.take()
+            assert got_s >= 2048
+            assert rs2.items[0].cache_read_input_tokens == got_s
+            assert rs2.stats["prefix_reused_tokens"] == got_s
+            assert rs2.items[0].token_ids == ref_sys.items[0].token_ids
+        finally:
+            eng_s2.close()
+            mx.clear_cache()
+    finally:
+        mx.set_default_device(prev_dev)
