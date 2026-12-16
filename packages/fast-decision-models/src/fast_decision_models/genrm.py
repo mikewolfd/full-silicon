@@ -958,8 +958,9 @@ def _rerank_choice_labels(
     include_none: bool,
 ) -> tuple[tuple[str, ...], str | None]:
     """Return strictly uppercase ``A..H`` candidate labels plus optional next uppercase ``None`` label."""
-    if isinstance(num_candidates, bool) or int(num_candidates) < 2 or int(num_candidates) > 8:
-        raise ValueError(f"candidates length must be in [2, 8], got {num_candidates}")
+    minimum = 1 if include_none else 2
+    if isinstance(num_candidates, bool) or not minimum <= int(num_candidates) <= 8:
+        raise ValueError(f"candidates length must be in [{minimum}, 8], got {num_candidates}")
     k = int(num_candidates)
     cand_labels = tuple(chr(ord("A") + i) for i in range(k))
     none_label = chr(ord("A") + k) if include_none else None
@@ -1178,7 +1179,7 @@ def format_rerank_choice_prompt(
 ) -> str:
     'Format a 1-pass listwise choice reranking prompt with uppercase ``A..H`` (+ optional ``None``).'
     if isinstance(candidates, (str, bytes)):
-        raise ValueError("candidates must be a sequence of 2..8 passages, not str/bytes")
+        raise ValueError("candidates must be a sequence of passages, not str/bytes")
     eff_query_chars = _validate_non_bool_int("max_query_chars", max_query_chars, min_value=0)
     eff_passage_budget, total_budget = _resolve_choice_char_budgets(max_cand_chars, passage_budget)
     cand_labels, none_label = _rerank_choice_labels(len(candidates), include_none=include_none)
@@ -1261,7 +1262,8 @@ def format_rerank_choice_prompt(
 
     if none_label is not None:
         parts.append(f"[Option {none_label}]\n{_RERANK_CHOICE_NONE_TEXT}\n[/Option {none_label}]")
-        joined = ", ".join(cand_labels) + f", or {none_label} for None"
+        separator = " or " if len(cand_labels) == 1 else ", or "
+        joined = ", ".join(cand_labels) + separator + f"{none_label} for None"
     else:
         joined = (
             ", ".join(cand_labels[:-1]) + f", or {cand_labels[-1]}"
@@ -3451,7 +3453,11 @@ class GenRMScorer:
         verdict_suffix: str = "Answer:",
         rubric: str | None = None,
     ) -> list[GenRMChoiceRerankResult]:
-        'Rerank 2..8 candidates per query in 1 listwise choice pass (``A..H`` + optional ``None``).'
+        """Rerank up to eight candidates. A single candidate competes with None when enabled.
+
+        Calibrate abstention separately for each candidate count. Equal logits give
+        None probability 1/2 for a singleton and 1/9 for eight candidates.
+        """
         if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
         self._guard_rk3_non_faithfulness("rerank_passages_choice (multi-option choice reranking)")
@@ -3507,34 +3513,13 @@ class GenRMScorer:
                         fwd_rev_top1_agree=True if two_order else None,
                     )
                 continue
-            if k == 1:
-                if include_none:
-                    abst_solo = compute_choice_none_abstention(
-                        (1.0, 0.0),
-                        none_index=-1,
-                        raw_logits=False,
-                        temperature=eff_none_temp,
-                        platt_a=eff_platt_a,
-                        platt_b=eff_platt_b,
-                        abstain_none_tau=eff_abstain_tau,
-                    )
-                    results[qi] = GenRMChoiceRerankResult(
-                        scores=[1.0],
-                        ranked_indices=[0],
-                        none_prob=0.0,
-                        fwd_rev_top1_agree=True if two_order else None,
-                        abstain=abst_solo.abstain,
-                        abstain_reason=abst_solo.abstain_reason,
-                        calibrated_none_prob=abst_solo.none_prob,
-                        none_log_odds=abst_solo.none_log_odds,
-                    )
-                else:
-                    results[qi] = GenRMChoiceRerankResult(
-                        scores=[1.0],
-                        ranked_indices=[0],
-                        none_prob=None,
-                        fwd_rev_top1_agree=True if two_order else None,
-                    )
+            if k == 1 and not include_none:
+                results[qi] = GenRMChoiceRerankResult(
+                    scores=[1.0],
+                    ranked_indices=[0],
+                    none_prob=None,
+                    fwd_rev_top1_agree=True if two_order else None,
+                )
                 continue
             groups_by_k.setdefault(k, []).append((qi, str(raw_q or ""), cands))
 
@@ -3542,6 +3527,7 @@ class GenRMScorer:
             cand_labels, none_label = _rerank_choice_labels(k, include_none=include_none)
             option_labels = (*cand_labels, none_label) if none_label is not None else cand_labels
 
+            reverse_order = two_order and k > 1
             prompts: list[str] = []
             for _qi, q_txt, cands in group_items:
                 prompts.append(
@@ -3556,7 +3542,7 @@ class GenRMScorer:
                         rubric=rubric,
                     )
                 )
-                if two_order:
+                if reverse_order:
                     prompts.append(
                         format_rerank_choice_prompt(
                             q_txt,
@@ -3580,7 +3566,7 @@ class GenRMScorer:
 
             for pos, (qi, _q_txt, _cands) in enumerate(group_items):
                 abst: GenRMNoGoldAbstention | None = None
-                if two_order:
+                if reverse_order:
                     row_fwd = probs_batch[2 * pos]
                     row_rev = probs_batch[2 * pos + 1]
                     fwd_scores = [float(x) for x in row_fwd[:k]]
@@ -3623,7 +3609,7 @@ class GenRMScorer:
                         )
                     else:
                         none_prob = None
-                    agree = None
+                    agree = True if two_order else None
 
                 ranked_indices = [
                     int(idx)

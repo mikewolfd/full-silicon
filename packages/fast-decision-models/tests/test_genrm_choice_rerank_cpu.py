@@ -98,10 +98,12 @@ def test_exports_and_uppercase_label_formatting_prompt_first_prefix() -> None:
     assert "None of the candidates" not in p_no_none
     assert "(A or B)" in p_no_none
 
-    # Bounds enforcement for format_rerank_choice_prompt (strictly 2..8 candidates).
-    for bad_k in (0, 1, 9):
-        with pytest.raises(ValueError, match=r"\[2, 8\]"):
+    # A singleton is a valid binary choice only with the none option.
+    for bad_k in (0, 9):
+        with pytest.raises(ValueError, match=r"\[1, 8\]"):
             format_rerank_choice_prompt("q", [f"c{i}" for i in range(bad_k)])
+    with pytest.raises(ValueError, match=r"\[2, 8\]"):
+        format_rerank_choice_prompt("q", ["solo"], include_none=False)
     with pytest.raises(ValueError, match="not str/bytes"):
         format_rerank_choice_prompt("q", "not_a_list")  # type: ignore[arg-type]
 
@@ -189,7 +191,7 @@ def test_variable_k_include_none_toggle_and_edge_inputs() -> None:
     assert scorer.rerank_passages_choice([], []) == []
     assert seen_option_counts == []
 
-    # Mixed K in {0, 1, 2, 4, 8} with include_none=True -> groups K=2 (3 opts), K=4 (5 opts), K=8 (9 opts).
+    # Mixed K in {0, 1, 2, 4, 8} with include_none=True -> groups K=1 (2 opts), K=2 (3 opts), K=4 (5 opts), K=8 (9 opts).
     queries = ["q_empty", "q_one", "q_two", "q_four", "q_eight", "q_two_b"]
     cand_lists = [
         [],
@@ -201,16 +203,16 @@ def test_variable_k_include_none_toggle_and_edge_inputs() -> None:
     ]
     res_with_none = scorer.rerank_passages_choice(queries, cand_lists, include_none=True, two_order=False)
     assert len(res_with_none) == 6
-    assert seen_option_counts == [3, 5, 9]
+    assert seen_option_counts == [2, 3, 5, 9]
 
     assert res_with_none[0].scores == []
     assert res_with_none[0].ranked_indices == []
     assert res_with_none[0].none_prob == 1.0
     assert res_with_none[0].fwd_rev_top1_agree is None
 
-    assert res_with_none[1].scores == [1.0]
+    assert res_with_none[1].scores == pytest.approx([0.993307149])
     assert res_with_none[1].ranked_indices == [0]
-    assert res_with_none[1].none_prob == 0.0
+    assert res_with_none[1].none_prob == pytest.approx(0.006692851)
 
     for idx, expected_k in ((2, 2), (3, 4), (4, 8), (5, 2)):
         r = res_with_none[idx]
@@ -1042,3 +1044,31 @@ def test_genrm_choice_gc_weakref_callable_variants_fail_closed_abstention_metada
         assert direct_cards[0]["genrmAbstainReason"] == "high_none_prob"
         assert direct_cards[0]["genrmCalibratedNoneProb"] == pytest.approx(0.78)
         assert direct_cards[0]["rerankDecision"] == "abstain"
+
+
+def test_singleton_calibration_and_threshold_across_widths() -> None:
+    seen = []
+
+    def logits(prompts, _sys, _suf, variants):
+        assert len(variants) == 2
+        assert all("(A or B for None)" in prompt for prompt in prompts)
+        seen.append(len(prompts))
+        return [[0.0, 2.0] for _ in prompts]
+
+    scorer = GenRMScorer(logit_scorer=logits, logit_scorer_returns_logits=True)
+
+    def score(width, tau):
+        return scorer.rerank_passages_choice(
+            ["question"] * width, [["solo"]] * width,
+            include_none=True, two_order=True, none_temperature=2.0,
+            none_platt_a=0.5, none_platt_b=-0.25, abstain_none_tau=tau,
+        )
+
+    single = score(1, None)[0]
+    boundary = single.calibrated_none_prob
+    assert boundary is not None and boundary != single.none_prob
+    for result in score(16, boundary):
+        assert result.calibrated_none_prob == boundary
+        assert result.abstain and result.fwd_rev_top1_agree
+    assert not score(1, boundary + 1e-6)[0].abstain
+    assert seen == [1, 16, 1]

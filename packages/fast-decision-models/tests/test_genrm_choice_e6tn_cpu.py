@@ -500,8 +500,11 @@ def test_rerank_passages_choice_calibrated_abstain_two_order_and_edge_cases() ->
     captured_prompts: list[str] = []
 
     def _mock_scorer(prompts, _sys, _suf, option_variants):
-        captured_prompts.extend(prompts)
         n_opts = len(option_variants)
+        if n_opts == 2:
+            assert len(prompts) == 1 and "Solo passage" in prompts[0]
+            return [[0.1, 0.9]]
+        captured_prompts.extend(prompts)
         # Return deterministic probability rows:
         # Query 0 (k=2, two_order): fwd none=0.70, rev none=0.50 -> avg none=0.60 (abstains at tau=0.55)
         # Query 1 (k=2, two_order): fwd none=0.10, rev none=0.20 -> avg none=0.15 (answers at tau=0.55)
@@ -557,12 +560,13 @@ def test_rerank_passages_choice_calibrated_abstain_two_order_and_edge_cases() ->
     assert res_empty_extreme.abstain is True
     assert res_empty_extreme.calibrated_none_prob == 1.0
 
-    # k=1: none_prob=0.0 -> does not abstain at tau=0.55.
-    assert res[1].scores == [1.0]
-    assert res[1].none_prob == 0.0
-    assert res[1].calibrated_none_prob == 0.0
-    assert res[1].abstain is False
-    assert res[1].abstain_reason is None
+    # The only passage can still be unsupported. Reversing it adds no evidence.
+    assert res[1].scores == pytest.approx([0.1])
+    assert res[1].none_prob == pytest.approx(0.9)
+    assert res[1].calibrated_none_prob == pytest.approx(0.9)
+    assert res[1].abstain is True
+    assert res[1].abstain_reason == "high_none_prob"
+    assert res[1].fwd_rev_top1_agree is True
 
     # k=2 Query 2 (No-Gold): avg none_prob = 0.60 >= 0.55 -> abstains!
     assert res[2].none_prob == pytest.approx(0.60, abs=1e-12)
