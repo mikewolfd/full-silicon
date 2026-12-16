@@ -59,8 +59,8 @@ def test_every_builtin_gateway_model_has_exact_worker_template():
             assert tmpl.supports_prefix_cache is False
         else:
             assert tmpl.allowed_kinds == ("chat", "completions")
-            # Only hardware-verified Gemma 4 enables cross-job private prefix disk caching.
-            assert tmpl.supports_prefix_cache is (model_id == "gemma4")
+            # All four hardware-verified chat engines enable private batch prefix disk caching.
+            assert tmpl.supports_prefix_cache is True
 
     assert bt.template_for_model("unknown-custom") is None
     assert bt.template_for_factory("custom_pkg.engine:CustomEngine") is None

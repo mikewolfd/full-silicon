@@ -530,3 +530,122 @@ def test_gpt_oss_cli_prefix_disk_flags_and_serve_startup_log_cpu(
     assert captured_init[-1]["prefix_disk_budget_mb"] == 768
     assert captured_init[-1]["prefix_disk_min_tokens"] == 1024
     assert captured_init[-1]["prefix_disk_pin_sessions"] is True
+
+
+def test_fs_2uef_gpt_oss_per_item_usage_and_strided_edit_cpu(tmp_path: Path) -> None:
+    """fs-2uef AC 2/3: FastGptOssEngine reports exact READ_FIELDS on B=1/B=2 and restores strided SWA edited tails."""
+    from fast_shared.batch_cache import RestoreTracker
+
+    mdir = _build_synthetic_mxfp4_model_dir(tmp_path / "mxfp4_2uef", tmp_path / "tok_2uef")
+    disk_dir = tmp_path / "gpt_oss_2uef_disk"
+
+    ref_eng = FastGptOssEngine(
+        home=tmp_path / "home",
+        model_dir=mdir,
+        vocab_out=276,
+        warmup=False,
+        prefix_cache_mb=0,
+    )
+    try:
+        # 1152 tokens = 9 full 128-tok chunks -> min_disk_tokens=1024 sets stride=8 (cuts at d=8=1024, d=9=1152).
+        shared_1024 = _build_chunk_aligned_prefix(ref_eng.tokenizer, "contract clause", exact_tokens=1024)
+        tail_a = _build_chunk_aligned_prefix(ref_eng.tokenizer, "ending alpha", exact_tokens=140)
+        tail_b = _build_chunk_aligned_prefix(ref_eng.tokenizer, "ending beta", exact_tokens=140)
+        p_base = f"{shared_1024} {tail_a}"
+        p_edited = f"{shared_1024} {tail_b}"
+
+        ref_base = ref_eng.generate_batch([p_base], max_tokens=8, reasoning_effort="skip", use_chat_template=False)
+        ref_edited = ref_eng.generate_batch([p_edited], max_tokens=8, reasoning_effort="skip", use_chat_template=False)
+
+        # Job 1: cold write with prefix_cache_mb="auto" + pin_sessions=True -> MUST report 0 reused!
+        eng1 = FastGptOssEngine(
+            home=tmp_path / "home",
+            model_dir=mdir,
+            vocab_out=276,
+            warmup=False,
+            prefix_cache_mb="auto",
+            prefix_chunk_tokens=128,
+            prefix_disk_dir=disk_dir,
+            prefix_disk_budget_mb=128,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_admission_min_hits=2,
+            prefix_disk_pin_sessions=True,
+        )
+        try:
+            tr1 = RestoreTracker(eng1)
+            r1 = eng1.generate_batch([p_base], max_tokens=8, reasoning_effort="skip", use_chat_template=False)
+            assert tr1.take() == 0
+            assert r1.items[0].cache_read_input_tokens == 0
+            assert r1.stats["prefix_reused_tokens"] == 0
+            assert r1.stats["prefix_cache_hit"] is False
+            assert r1.items[0].token_ids == ref_base.items[0].token_ids
+        finally:
+            eng1.close()
+
+        # Job 2 (fresh engine): repeated prompt restores full chain, edited tail restores d=8 (1024 tok), B=2 emits per-item usage!
+        eng2 = FastGptOssEngine(
+            home=tmp_path / "home",
+            model_dir=mdir,
+            vocab_out=276,
+            warmup=False,
+            prefix_cache_mb="auto",
+            prefix_chunk_tokens=128,
+            prefix_disk_dir=disk_dir,
+            prefix_disk_budget_mb=128,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_admission_min_hits=2,
+            prefix_disk_pin_sessions=True,
+        )
+        try:
+            tr2 = RestoreTracker(eng2)
+            r2 = eng2.generate_batch([p_base], max_tokens=8, reasoning_effort="skip", use_chat_template=False)
+            got_2 = tr2.take()
+            assert got_2 >= 1152
+            assert r2.items[0].cache_read_input_tokens == got_2
+            assert r2.stats["prefix_reused_tokens"] == got_2
+            assert r2.stats["prefix_cache_hit"] is True
+            assert r2.stats["prefix_disk"]["disk_hits"] >= 1
+            assert r2.items[0].token_ids == ref_base.items[0].token_ids
+
+            # Clear RAM to force SSD reload on edited final chunk -> hits d=8 (1024 tok) strided SWA checkpoint!
+            eng2.clear_prefix_cache(clear_disk=False)
+            r3 = eng2.generate_batch([p_edited], max_tokens=8, reasoning_effort="skip", use_chat_template=False)
+            got_3 = tr2.take()
+            assert got_3 == 1024
+            assert r3.items[0].cache_read_input_tokens == 1024
+            assert r3.stats["prefix_reused_tokens"] == 1024
+            assert r3.items[0].token_ids == ref_edited.items[0].token_ids
+
+            # B=2 batched wave emits per-item cache_read_input_tokens and aggregate prefix_reused_tokens.
+            eng2.clear_prefix_cache(clear_disk=False)
+            r_b2 = eng2.generate_batch(
+                [p_base, p_edited],
+                max_tokens=8,
+                reasoning_effort="skip",
+                use_chat_template=False,
+                mode="batched",
+                batch_size=2,
+            )
+            assert all(it.cache_read_input_tokens == 1024 for it in r_b2.items)
+            assert r_b2.stats["prefix_reused_tokens"] == 2048
+            assert r_b2.stats["prefix_cache_hit"] is True
+            assert r_b2.items[0].token_ids == ref_base.items[0].token_ids
+            assert r_b2.items[1].token_ids == ref_edited.items[0].token_ids
+
+            # Cold multi-wave batch MUST report 0 reused (never count Wave-1 self-published chunks in Wave 2).
+            eng2.clear_prefix_cache(clear_disk=True)
+            r_cold_mw = eng2.generate_batch(
+                [p_base, p_edited, p_base, p_edited],
+                max_tokens=4,
+                reasoning_effort="skip",
+                use_chat_template=False,
+                mode="batched",
+                batch_size=2,
+            )
+            assert all(it.cache_read_input_tokens == 0 for it in r_cold_mw.items)
+            assert r_cold_mw.stats["prefix_reused_tokens"] == 0
+            assert r_cold_mw.stats["prefix_cache_hit"] is False
+        finally:
+            eng2.close()
+    finally:
+        ref_eng.close()

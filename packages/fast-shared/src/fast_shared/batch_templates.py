@@ -187,10 +187,7 @@ BUILTIN_WORKER_TEMPLATES: tuple[WorkerTemplate, ...] = (
         env_prefixes=("FAST_QWEN3_", "FAST_SILICON_", "MLX_"),
         supports_protected_placement=True,
         supports_resident=True,
-        # Disabled until FastQwen3Engine honors pinned-session 1-hit admission,
-        # emits per-call/per-item cache usage counters, and PrefixTree supports
-        # strided disk checkpointing for GDN snapshot-bearing prefixes.
-        supports_prefix_cache=False,
+        supports_prefix_cache=True,
         reset_kind="qwen3",
     ),
     WorkerTemplate(
@@ -208,10 +205,7 @@ BUILTIN_WORKER_TEMPLATES: tuple[WorkerTemplate, ...] = (
         env_prefixes=("FAST_QWEN4_", "FAST_SILICON_", "MLX_"),
         supports_protected_placement=True,
         supports_resident=True,
-        # FastQwen4Engine instantiates PrefixTree lazily inside per-batch rolling
-        # schedulers rather than eagerly at load time, so private batch prefix-disk
-        # reuse remains disabled until rolling-tree checkpoint wiring is added.
-        supports_prefix_cache=False,
+        supports_prefix_cache=True,
         reset_kind="qwen4",
     ),
     WorkerTemplate(
@@ -227,10 +221,7 @@ BUILTIN_WORKER_TEMPLATES: tuple[WorkerTemplate, ...] = (
         env_prefixes=("FAST_GPT_OSS_", "FAST_SILICON_", "MLX_"),
         supports_protected_placement=True,
         supports_resident=True,
-        # Disabled until FastGptOssEngine emits per-call/per-item cache usage
-        # counters in cache_usage.READ_FIELDS and PrefixTree supports strided
-        # disk checkpointing for SWA snapshot-bearing prefixes.
-        supports_prefix_cache=False,
+        supports_prefix_cache=True,
         reset_kind="gpt_oss",
     ),
 )
@@ -493,6 +484,8 @@ def reset_engine(engine: Any, template: WorkerTemplate) -> None:
         if engine.prefix_disk_store is not None:
             raise ValueError("Resident execution forbids a disk cache")
         engine.clear_prefix_cache()
+        if hasattr(engine, "_last_prefix_reused_tokens"):
+            engine._last_prefix_reused_tokens = 0
         engine._grammar_cache.clear()
         pc = getattr(engine, "_prefix_cache", None)
         if pc is not None:

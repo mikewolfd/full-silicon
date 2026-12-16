@@ -436,3 +436,184 @@ def test_fast_qwen4_cli_prefix_disk_flags_idle_evict_and_serve_log_cpu(
         assert isinstance(mgr_auto, SubprocessIdleEngineManager)
         assert mgr_auto._prefix_disk_budget_mb == exp_mb
         assert mgr_auto._factory_kwargs["prefix_disk_budget_mb"] == exp_mb
+
+
+def test_fs_2uef_qwen4_eager_tree_restore_tracker_strided_edit_and_format_guard_cpu(
+    tmp_path: Path, toy_dir: Path  # noqa: F811
+) -> None:
+    """fs-2uef AC 2/3: eager FastQwen4Engine.prefix_tree, RestoreTracker, strided batch edit restore, and QSA format guard."""
+    from fast_shared.batch_cache import RestoreTracker
+    from fast_shared.server import attach_prefix_disk_store
+
+    tok = Qwen4Tokenizer(toy_dir)
+    # 1280 tokens = 5 chunks of 256 -> with min_disk_tokens=1024 (stride=4), cuts at d=4 (1024) and d=5 (1280).
+    base_1024 = [((i * 19 + 7) % (tok.mapped_vocab_size - 4)) + 2 for i in range(1024)]
+    tail_a = [((i * 23 + 11) % (tok.mapped_vocab_size - 4)) + 2 for i in range(264)]
+    tail_b = [((i * 29 + 13) % (tok.mapped_vocab_size - 4)) + 2 for i in range(264)]
+    p_base = base_1024 + tail_a
+    p_edited = base_1024 + tail_b
+    disk_dir = tmp_path / "q4_fs_2uef_disk"
+
+    def _fresh_model(tag: str) -> Any:
+        d = tmp_path / tag
+        d.mkdir(parents=True, exist_ok=True)
+        return _build_toy_model(
+            d,
+            tok,
+            layer_types=["linear_attention", "full_attention"],
+            seed=127,
+            with_ple=True,
+        )
+
+    with FastQwen4Engine(
+        model=_fresh_model("m_ref"),
+        tokenizer=tok,
+        prefill_chunk_size=512,
+        gdn_state_mode="int8_blk32",
+        prefix_cache_mb=0,
+    ) as ref_eng:
+        cold_base = ref_eng.generate_batch([p_base], max_tokens=6, use_chat_template=False, loop_abort=False)
+        cold_edited = ref_eng.generate_batch([p_edited], max_tokens=6, use_chat_template=False, loop_abort=False)
+
+    # Verify attach_prefix_disk_store works eagerly BEFORE first generate_batch!
+    with FastQwen4Engine(
+        model=_fresh_model("m_attach"),
+        tokenizer=tok,
+        prefill_chunk_size=512,
+        gdn_state_mode="int8_blk32",
+    ) as eng_attach:
+        assert eng_attach.prefix_tree is not None
+        attached = attach_prefix_disk_store(eng_attach, tmp_path / "attached_disk", prefix_disk_budget_mb=32)
+        assert len(attached) == 1
+        assert eng_attach.prefix_tree.disk_store is attached[0]
+
+    # Job 1: eager prefix_tree + RestoreTracker sets disk_checkpoint_chunks=4 (1024 tok) and forces Stage-B split at 1024!
+    eng1 = FastQwen4Engine(
+        model=_fresh_model("m_e1"),
+        tokenizer=tok,
+        prefill_chunk_size=512,
+        gdn_state_mode="int8_blk32",
+        kv_mode="bf16",
+        indexer_mode="bf16",
+        prefix_disk_dir=disk_dir,
+        prefix_disk_budget_mb=64,
+        prefix_disk_min_tokens=1024,
+        prefix_disk_admission_min_hits=2,
+        prefix_disk_pin_sessions=True,
+    )
+    try:
+        assert eng1.prefix_tree is not None
+        tr1 = RestoreTracker(eng1)
+        assert eng1.prefix_tree.disk_checkpoint_chunks == 4
+        r1 = eng1.generate_batch([p_base], max_tokens=6, use_chat_template=False, loop_abort=False)
+        assert tr1.take() == 0
+        assert r1.items[0].cache_read_input_tokens == 0
+        assert r1.stats["prefix_reused_tokens"] == 0
+        assert r1.items[0].token_ids == cold_base.items[0].token_ids
+    finally:
+        eng1.close()
+
+    # Job 2 (fresh engine): repeated prompt hits d=5 (1280), edited tail hits d=4 (1024), B=2 emits per-item usage!
+    with FastQwen4Engine(
+        model=_fresh_model("m_e2"),
+        tokenizer=tok,
+        prefill_chunk_size=512,
+        gdn_state_mode="int8_blk32",
+        kv_mode="bf16",
+        indexer_mode="bf16",
+        prefix_disk_dir=disk_dir,
+        prefix_disk_budget_mb=64,
+        prefix_disk_min_tokens=1024,
+        prefix_disk_admission_min_hits=2,
+        prefix_disk_pin_sessions=True,
+    ) as eng2:
+        tr2 = RestoreTracker(eng2)
+        r2 = eng2.generate_batch([p_base], max_tokens=6, use_chat_template=False, loop_abort=False)
+        got_2 = tr2.take()
+        b1_disk_hits = int(eng2.prefix_disk_store.disk_hits)
+        assert got_2 == 1280
+        assert r2.items[0].cache_read_input_tokens == 1280
+        assert r2.stats["prefix_reused_tokens"] == 1280
+        assert r2.stats["prefix_cache_hit"] is True
+        assert b1_disk_hits >= 1
+        assert r2.items[0].token_ids == cold_base.items[0].token_ids
+
+        # Clear RAM -> edited tail restores strided d=4 (1024-tok) checkpoint with exact token parity!
+        eng2.clear_prefix_cache(clear_disk=False)
+        r3 = eng2.generate_batch([p_edited], max_tokens=6, use_chat_template=False, loop_abort=False)
+        got_3 = tr2.take()
+        assert got_3 == 1024
+        assert r3.items[0].cache_read_input_tokens == 1024
+        assert r3.stats["prefix_reused_tokens"] == 1024
+        assert r3.items[0].token_ids == cold_edited.items[0].token_ids
+
+        # B=2 batch emits per-item cache_read_input_tokens for each item.
+        eng2.clear_prefix_cache(clear_disk=False)
+        r_b2 = eng2.generate_batch(
+            [p_base, p_edited], max_tokens=6, use_chat_template=False, loop_abort=False
+        )
+        _ = tr2.take()
+        assert r_b2.items[0].cache_read_input_tokens == 1280
+        assert r_b2.items[1].cache_read_input_tokens == 1024
+        assert r_b2.stats["prefix_reused_tokens"] == 2304
+        assert r_b2.stats["prefix_cache_hit"] is True
+
+        # B=4 batch sharing one disk checkpoint MUST read SSD only once (not 4x) via pass disk_match_cache.
+        eng2.clear_prefix_cache(clear_disk=False)
+        hits_before_b4 = int(eng2.prefix_disk_store.disk_hits)
+        r_b4 = eng2.generate_batch(
+            [p_base, p_base, p_base, p_base],
+            max_tokens=4,
+            batch_size=2,
+            use_chat_template=False,
+            loop_abort=False,
+        )
+        got_b4_disk = tr2.take()
+        assert int(eng2.prefix_disk_store.disk_hits) - hits_before_b4 == b1_disk_hits
+        assert got_b4_disk == 1280
+        assert [it.cache_read_input_tokens for it in r_b4.items] == [1280, 1280, 1280, 1280]
+        assert r_b4.stats["prefix_reused_tokens"] == 5120
+        assert r_b4.stats["prefix_cache_hit"] is True
+
+    # Cross-kv_mode mismatch (e.g. q4_quarot disk snapshot vs bf16 cache) MUST degrade cleanly to a cache miss!
+    with FastQwen4Engine(
+        model=_fresh_model("m_mismatch"),
+        tokenizer=tok,
+        prefill_chunk_size=512,
+        gdn_state_mode="int8_blk32",
+        kv_mode="bf16",
+        indexer_mode="bf16",
+        prefix_disk_dir=disk_dir,
+        prefix_disk_budget_mb=64,
+        prefix_disk_min_tokens=1024,
+        prefix_disk_admission_min_hits=2,
+        prefix_disk_pin_sessions=True,
+    ) as eng_mm:
+        orig_match = eng_mm.prefix_tree.match
+
+        def _mismatched_kv_match(*args, **kwargs):
+            m = orig_match(*args, **kwargs)
+            if not m.is_empty and m.chunks and isinstance(m.chunks[-1], dict):
+                from dataclasses import replace
+
+                bad_qsa = {
+                    li: replace(qs, kv_mode="q4_quarot") for li, qs in m.chunks[-1].items()
+                }
+                return replace(m, chunks=tuple(m.chunks[:-1]) + (bad_qsa,))
+            return m
+
+        eng_mm.prefix_tree.match = _mismatched_kv_match  # type: ignore[method-assign]
+        r_mm = eng_mm.generate_batch([p_base], max_tokens=4, use_chat_template=False, loop_abort=False)
+        assert r_mm.items[0].cache_read_input_tokens == 0
+        assert r_mm.stats["prefix_reused_tokens"] == 0
+        assert r_mm.items[0].token_ids == cold_base.items[0].token_ids[:4]
+
+        # Cold multi-window batch (batch_size=1, 2 docs) MUST report 0 reused (never count Window-1 self-publish).
+        eng_mm.prefix_tree.match = orig_match  # type: ignore[method-assign]
+        eng_mm.clear_prefix_cache(clear_disk=True)
+        r_cold_mw = eng_mm.generate_batch(
+            [p_base, p_edited], max_tokens=4, batch_size=1, use_chat_template=False, loop_abort=False
+        )
+        assert all(it.cache_read_input_tokens == 0 for it in r_cold_mw.items)
+        assert r_cold_mw.stats["prefix_reused_tokens"] == 0
+        assert r_cold_mw.stats["prefix_cache_hit"] is False

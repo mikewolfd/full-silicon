@@ -325,6 +325,7 @@ class PrefixTree:
         self._recent_outcomes: deque[bool] = deque(maxlen=self.rolling_window)
         self._seen_first_chunks: OrderedDict[str, int] = OrderedDict()
         self._last_admitted_disk_key: str | None = None
+        self._disk_origin: dict[str, str] = {}
         # Optional session-completion tracking (zero allocation when session_id=None).
         self._session_nodes: dict[str, set[str]] = {}
         self._reclaimable_nodes: set[str] = set()
@@ -1206,6 +1207,10 @@ class PrefixTree:
                         )
                         if assembled is not None:
                             u_keys, u_chunks, u_snap, disk_chunks = assembled
+                            if disk_chunks > 0:
+                                tip_disk_key = u_keys[disk_chunks - 1]
+                                for uk in u_keys[:disk_chunks]:
+                                    self._disk_origin[uk] = tip_disk_key
                             return PrefixMatch(
                                 keys=u_keys,
                                 chunks=u_chunks,
@@ -1231,6 +1236,10 @@ class PrefixTree:
                         )
                         if assembled is not None:
                             u_keys, u_chunks, u_snap, disk_chunks = assembled
+                            if disk_chunks > 0:
+                                tip_disk_key = u_keys[disk_chunks - 1]
+                                for uk in u_keys[:disk_chunks]:
+                                    self._disk_origin[uk] = tip_disk_key
                             return PrefixMatch(
                                 keys=u_keys,
                                 chunks=u_chunks,
@@ -1353,6 +1362,7 @@ class PrefixTree:
             if found_snap_k is not None:
                 target_key = found_snap_k
                 tip_node = self._nodes[target_key]
+                tip_has_disk_snap = bool(tip_node.snapshot_on_disk and ds.peek_snapshot(target_key) is not None)
             elif any(n.snapshot is not None or n.snapshot_on_disk for n in self._nodes.values()):
                 return False
 
@@ -1380,12 +1390,35 @@ class PrefixTree:
             # A leaf-only file cannot match a prompt with an edited final block.
             # Opt-in KV stores publish linked, non-overlapping segments so the
             # unchanged prefix can be reused without duplicating its tensors.
-            stride = self.disk_checkpoint_chunks if snap_obj is None else 0
+            # For snapshot-bearing chains (GDN/SWA/QSA), cut only at nodes that
+            # carry an in-RAM snapshot or an intact `.pfxs` sidecar on disk, and
+            # never leak the tip snapshot onto an intermediate checkpoint.
+            is_snapshot_chain = (
+                (snap_obj is not None)
+                or tip_has_disk_snap
+                or any(nd.snapshot is not None or nd.snapshot_on_disk for _, nd in seg)
+            )
+            stride = self.disk_checkpoint_chunks
+            min_cut_depth = max(1, (ds.min_disk_tokens + self.chunk_tokens - 1) // self.chunk_tokens)
             start = 0
+            last_cut_depth = seg[0][1].depth - 1
             for end, (key, node) in enumerate(seg, 1):
-                if end != len(seg) and (not stride or node.depth % stride):
-                    continue
+                is_last = end == len(seg)
+                if not is_last:
+                    if not stride or node.depth < min_cut_depth:
+                        continue
+                    if not is_snapshot_chain:
+                        if node.depth % stride:
+                            continue
+                    else:
+                        has_snap_here = (node.snapshot is not None) or (
+                            node.snapshot_on_disk and ds.peek_snapshot(key) is not None
+                        )
+                        if not has_snap_here or (node.depth - last_cut_depth) < stride:
+                            continue
                 part = seg[start:end] if stride else seg
+                part_snap = snap_obj if is_last else node.snapshot
+                part_snap_sz = snap_sz if is_last else (node.snapshot_bytes if part_snap is not None else 0)
                 if not ds.put(
                     chain_key=key,
                     parent_chain_key=parent_disk_key,
@@ -1395,13 +1428,14 @@ class PrefixTree:
                     chunk_tokens=self.chunk_tokens,
                     tokens=[nd.tokens for _, nd in part],
                     chunks=[nd.chunk for _, nd in part],
-                    snapshot=snap_obj,
-                    payload_bytes=sum(nd.chunk_bytes for _, nd in part) + snap_sz,
+                    snapshot=part_snap,
+                    payload_bytes=sum(nd.chunk_bytes for _, nd in part) + part_snap_sz,
                     sessions=node.sessions,
                 ):
                     return False
                 parent_disk_key = key
                 start = end
+                last_cut_depth = node.depth
 
         for _, nd in seg:
             nd.spilled_descendant = True
@@ -1650,6 +1684,7 @@ class PrefixTree:
             self._recent_outcomes.clear()
             self._seen_first_chunks.clear()
             self._last_admitted_disk_key = None
+            self._disk_origin.clear()
             freed += self._header_bytes_held
             old_headers = list(self._headers.values())
             self._headers.clear()
@@ -1662,6 +1697,53 @@ class PrefixTree:
             return freed
 
     shed = clear
+
+    def snapshot_known_keys(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Snapshot pre-existing ``(chunk_keys, header_keys)`` across RAM and disk before a batch call.
+
+        Allows batch engines to reuse intra-batch newly published chunks internally while
+        reporting ``cache_read_input_tokens`` only for prefix tokens that existed before the call.
+        """
+        with self._lock:
+            chunk_keys: set[str] = set(self._nodes.keys())
+            header_keys: set[str] = set(self._headers.keys())
+            ds = self.disk_store
+        if ds is not None:
+            ds_lock = getattr(ds, "_lock", None)
+            if ds_lock is not None:
+                with ds_lock:
+                    idx_map = getattr(ds, "_index", None)
+                    if isinstance(idx_map, Mapping):
+                        chunk_keys.update(idx_map.keys())
+                    snap_map = getattr(ds, "_snapshots", None)
+                    if isinstance(snap_map, Mapping):
+                        chunk_keys.update(snap_map.keys())
+            else:
+                idx_map = getattr(ds, "_index", None)
+                if isinstance(idx_map, Mapping):
+                    chunk_keys.update(idx_map.keys())
+                snap_map = getattr(ds, "_snapshots", None)
+                if isinstance(snap_map, Mapping):
+                    chunk_keys.update(snap_map.keys())
+        return frozenset(chunk_keys), frozenset(header_keys)
+
+    def preexisting_reused_tokens(
+        self,
+        match: PrefixMatch,
+        pre_chunk_keys: frozenset[str] | None,
+    ) -> int:
+        """Return how many tokens in ``match`` already existed in ``pre_chunk_keys``."""
+        if match.is_empty or not match.keys:
+            return 0
+        if pre_chunk_keys is None:
+            return int(match.reused_tokens)
+        with self._lock:
+            disk_origin = dict(self._disk_origin)
+        for idx in range(len(match.keys) - 1, -1, -1):
+            k = match.keys[idx]
+            if k in pre_chunk_keys or disk_origin.get(k) in pre_chunk_keys:
+                return min(int(match.reused_tokens), (idx + 1) * self.chunk_tokens)
+        return 0
 
     def match_header(self, token_ids: Sequence[int]) -> Any | None:
         """Look up an exact `<chunk_tokens` (`8 <= L < 256`) shared header payload in the LRU header cache."""

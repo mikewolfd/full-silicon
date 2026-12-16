@@ -90,11 +90,22 @@ def test_restart_private_tickets_and_cold_fallback(cache, tmp_path):
     assert not cache.root.stat().st_mode & 0o077
     for change in [
         {"_batch_cache": None}, {"_batch_cache": {**payload["_batch_cache"], "expires_at": expires + 1}},
-        {"_model_sha256": None}, {"_model_stamp": ""}, {"factory": "fast_qwen4.engine:FastQwen4Engine"},
+        {"_model_sha256": None}, {"_model_stamp": ""}, {"factory": "fast_bge_small.engine:FastBgeSmall"},
         {"kind": "embeddings"},
     ]:
         with bc.open_cache({**payload, **change}, tmp_path) as overrides:
             assert overrides == {}
+    for model_name, factory in (
+        ("qwen3", "fast_qwen3.engine:FastQwen3Engine"),
+        ("qwen4", "fast_qwen4.engine:FastQwen4Engine"),
+        ("gpt-oss", "fast_gpt_oss.engine:FastGptOssEngine"),
+    ):
+        alt_dir = tmp_path / f"admit-{model_name}"
+        alt_cache = bc.BatchCache(alt_dir, _SCOPE, budget_mb=64)
+        alt_payload = {**request(alt_cache), "model_name": model_name, "factory": factory}
+        with bc.open_cache(alt_payload, alt_dir) as overrides:
+            assert overrides["prefix_disk_pin_sessions"] is True
+            assert overrides["prefix_disk_budget_mb"] == 64
     other = tmp_path / "other"
     bc.BatchCache(other, _SCOPE)
     with bc.open_cache(payload, other) as overrides:
@@ -311,3 +322,73 @@ def test_native_tail_checkpoint_is_opt_in_and_stores_each_block_once(tmp_path, b
         assert continued.reused_tokens == 2304 and continued.disk_tokens == 2048
     tokens[0] += 1
     assert reader.match(tokens, needs_snapshot=False).is_empty
+
+
+@pytest.mark.parametrize("layout", ["ram_per_node", "sidecar_pfxs", "sparse_qsa_pfxs"])
+def test_snapshot_aware_strided_disk_checkpoints_cpu(tmp_path, layout):
+    """fs-2uef AC 3: strided disk checkpointing for SWA/GDN/QSA snapshot-bearing PrefixTree chains."""
+    pytest.importorskip("numpy")
+    from fast_shared.prefix_disk import PrefixDiskStore
+    from fast_shared.prefix_tree import PrefixTree
+
+    min_toks = 1024 if layout != "sparse_qsa_pfxs" else 2048
+
+    def reopen():
+        disk = PrefixDiskStore(tmp_path / layout, disk_byte_budget=16 << 20, min_disk_tokens=min_toks, pin_session=True)
+        tree = PrefixTree(chunk_tokens=256, disk_store=disk)
+        bc.RestoreTracker(SimpleNamespace(prefix_tree=tree, prefix_disk_store=disk))
+        return tree
+
+    tokens = list(range(2304))  # 9 chunks of 256
+    writer = reopen()
+    key = None
+    for depth in range(1, 10):
+        tok_slice = tokens[(depth - 1) * 256 : depth * 256]
+        chunk_val = (
+            bytes([depth])
+            if layout != "sparse_qsa_pfxs"
+            else (f"qsa-{depth}".encode() if depth in (8, 9) else ())
+        )
+        key = writer.insert(parent=key, depth=depth, chunk=chunk_val, tokens=tok_slice)
+        assert key
+        if layout == "ram_per_node":
+            assert writer.attach_snapshot(key, f"snap-{depth}".encode())
+        elif layout == "sidecar_pfxs":
+            if depth in (2, 4, 6, 8):
+                assert writer.demote_snapshot_to_disk(key, snapshot=f"snap-{depth}".encode(), session_tokens=len(tokens))
+            elif depth == 9:
+                assert writer.attach_snapshot(key, b"snap-9")
+        else:
+            if depth == 8:
+                assert writer.demote_snapshot_to_disk(key, snapshot=b"snap-8", session_tokens=len(tokens))
+            elif depth == 9:
+                assert writer.attach_snapshot(key, b"snap-9")
+
+    assert writer.flush_to_disk() == 1
+    reader = reopen()
+    meta = reader.disk_store.collect_chain_keys(key)
+    if layout == "sparse_qsa_pfxs":
+        assert [(m.start_depth, m.end_depth) for m in meta] == [(1, 8), (9, 9)]
+        assert meta[0].has_snapshot is False and meta[1].has_snapshot is True
+    else:
+        assert [(m.start_depth, m.end_depth) for m in meta] == [(1, 4), (5, 8), (9, 9)]
+        if layout == "ram_per_node":
+            assert all(m.has_snapshot for m in meta)
+        else:
+            assert [m.has_snapshot for m in meta] == [False, False, True]
+
+    use_sidecar = layout != "ram_per_node"
+    full = reader.match(tokens, needs_snapshot=True, restore_deepest_snapshot_from_disk=use_sidecar)
+    assert full.reused_tokens == 2304 and full.snapshot == b"snap-9"
+
+    edited = list(tokens)
+    edited[-1] += 1
+    part = reader.match(edited, needs_snapshot=True, restore_deepest_snapshot_from_disk=use_sidecar)
+    assert part.reused_tokens == 2048
+    assert part.disk_tokens == 2048
+    # Never leak tip snap-9 onto the intermediate d=8 checkpoint.
+    assert part.snapshot == b"snap-8"
+    if layout == "sparse_qsa_pfxs":
+        assert part.chunks[-1] == b"qsa-8"
+    else:
+        assert list(part.chunks) == [bytes([i]) for i in range(1, 9)]

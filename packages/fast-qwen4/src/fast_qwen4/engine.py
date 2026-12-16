@@ -300,6 +300,7 @@ class GenerationItem:
     thinking_tokens: int = 0
     answer_tokens: int = 0
     protocol_tokens: int = 0
+    cache_read_input_tokens: int | None = None
 
 
 def _stats_to_telemetry_dict(
@@ -828,6 +829,23 @@ class FastQwen4Engine:
                 pin_session=self.prefix_disk_pin_sessions,
                 snapshot_codec=self.prefix_disk_snapshot_codec,
             )
+        self.prefix_tree: Any | None = None
+        if resolved_prefix_budget_bytes != 0:
+            from fast_shared.prefix_tree import PrefixTree
+            from .rolling import _PREFIX_CHUNK, recommended_prefix_budget_bytes
+
+            eff_tree_budget = (
+                recommended_prefix_budget_bytes(host_bytes)
+                if resolved_prefix_budget_bytes is None
+                else int(resolved_prefix_budget_bytes)
+            )
+            if eff_tree_budget > 0:
+                self.prefix_tree = PrefixTree(
+                    chunk_tokens=_PREFIX_CHUNK,
+                    byte_budget=eff_tree_budget,
+                    admission_min_hits=2,
+                    disk_store=self.prefix_disk_store,
+                )
         raw_resident_head = load_options.get("resident_lm_head")
         resident_head_opt = raw_resident_head if isinstance(raw_resident_head, bool) else None
         init_low_mem = _is_low_mem_qwen4_profile(
@@ -1028,6 +1046,21 @@ class FastQwen4Engine:
         with pr_rt.batch_scope(enabled=True) as n_wrapped:
             yield n_wrapped
 
+    def _iter_prefix_trees(self) -> list[Any]:
+        """Return deduplicated `PrefixTree` instances owned by this engine and its rolling caches."""
+        trees: list[Any] = []
+        seen: set[int] = set()
+        own_tree = getattr(self, "prefix_tree", None)
+        if own_tree is not None:
+            seen.add(id(own_tree))
+            trees.append(own_tree)
+        for rolling_obj in list(getattr(self, "_rolling_cache", {}).values()):
+            ptree = getattr(rolling_obj, "prefix_tree", None)
+            if ptree is not None and id(ptree) not in seen:
+                seen.add(id(ptree))
+                trees.append(ptree)
+        return trees
+
     def pin_prefix_session(
         self, token_ids: Sequence[int] | str, *, pinned: bool = True
     ) -> bool:
@@ -1035,9 +1068,8 @@ class FastQwen4Engine:
         with self._lock:
             pds = self.prefix_disk_store
             if pds is None:
-                for rolling_obj in list(self._rolling_cache.values()):
-                    ptree = getattr(rolling_obj, "prefix_tree", None)
-                    if ptree is not None and getattr(ptree, "disk_store", None) is not None:
+                for ptree in self._iter_prefix_trees():
+                    if getattr(ptree, "disk_store", None) is not None:
                         return bool(ptree.pin_session(token_ids, pinned=pinned))
                 return False
             if isinstance(token_ids, str):
@@ -1046,11 +1078,9 @@ class FastQwen4Engine:
                 from fast_shared.prefix_tree import DEFAULT_CHUNK_TOKENS, ROOT_KEY, chain_key
 
                 chunk_tokens = DEFAULT_CHUNK_TOKENS
-                for rolling_obj in list(self._rolling_cache.values()):
-                    ptree = getattr(rolling_obj, "prefix_tree", None)
-                    if ptree is not None:
-                        chunk_tokens = int(ptree.chunk_tokens)
-                        break
+                for ptree in self._iter_prefix_trees():
+                    chunk_tokens = int(ptree.chunk_tokens)
+                    break
                 if len(token_ids) < chunk_tokens:
                     return False
                 fkey = chain_key(ROOT_KEY, token_ids[:chunk_tokens])
@@ -1194,9 +1224,8 @@ class FastQwen4Engine:
         """Flush under the engine lock. Count each shared store only once."""
         flushed = oversize = 0
         own = self.prefix_disk_store
-        for rolling in list(self._rolling_cache.values()):
+        for tree in self._iter_prefix_trees():
             try:
-                tree = getattr(rolling, "prefix_tree", None)
                 store = getattr(tree, "disk_store", None)
                 if store is None:
                     continue
@@ -1225,10 +1254,8 @@ class FastQwen4Engine:
         """Clear all cached `PrefixTree` states across rolling schedulers (and optionally L2 SSD)."""
         with self._lock:
             freed = 0
-            for rolling_obj in list(self._rolling_cache.values()):
-                ptree = getattr(rolling_obj, "prefix_tree", None)
-                if ptree is not None:
-                    freed += int(ptree.clear())
+            for ptree in self._iter_prefix_trees():
+                freed += int(ptree.clear())
             if clear_disk and self.prefix_disk_store is not None:
                 self.prefix_disk_store.clear()
             return freed
@@ -1236,11 +1263,7 @@ class FastQwen4Engine:
     def prefix_tree_stats(self) -> dict[str, Any]:
         """Return aggregated `PrefixTree` stats (plus `prefix_disk` telemetry when enabled)."""
         with self._lock:
-            trees = [
-                getattr(r, "prefix_tree", None)
-                for r in list(self._rolling_cache.values())
-                if getattr(r, "prefix_tree", None) is not None
-            ]
+            trees = self._iter_prefix_trees()
             if not trees:
                 out: dict[str, Any] = {
                     "chunk_tokens": 256,
@@ -1554,9 +1577,8 @@ class FastQwen4Engine:
                     sessions.clear()
                 self._ephemeral_suffix_drafter = None
                 self._clear_mpp_states(skip_active_shared=True)
-            for rolling_obj in list(getattr(self, "_rolling_cache", {}).values()):
-                ptree = getattr(rolling_obj, "prefix_tree", None)
-                if ptree is not None and callable(getattr(ptree, "clear", None)):
+            for ptree in self._iter_prefix_trees():
+                if callable(getattr(ptree, "clear", None)):
                     try:
                         ptree.clear()
                     except Exception:
@@ -1584,6 +1606,11 @@ class FastQwen4Engine:
                         else:
                             lifecycle.unregister_shed_callback(self._on_memory_shed)
                     self._flush_prefix_trees(best_effort=True)
+                    for ptree in self._iter_prefix_trees():
+                        try:
+                            ptree.clear()
+                        except Exception:
+                            pass
                     self._clear_mpp_states()
                 finally:
                     self._rolling_cache.clear()
@@ -3660,6 +3687,7 @@ class FastQwen4Engine:
                     prefix_disk_snapshot_stride=self.prefix_disk_snapshot_stride,
                     prefix_disk_snapshot_codec=self.prefix_disk_snapshot_codec,
                     prefix_disk_store=self.prefix_disk_store,
+                    prefix_tree=self.prefix_tree,
                     speculative=speculative,
                     resident_weight_gib=eff_weight_gib,
                 )

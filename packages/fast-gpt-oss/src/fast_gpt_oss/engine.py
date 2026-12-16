@@ -21,6 +21,7 @@ Combines:
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gc
 import json
@@ -95,6 +96,7 @@ class GenerationItem:
     finish_reason: str
     reasoning: str | None = None
     telemetry: Any | None = None
+    cache_read_input_tokens: int | None = None
 
 
 @dataclass
@@ -646,6 +648,9 @@ class FastGptOssEngine:
                 if tree_budget > 0
                 else None
             )
+            self._last_prefix_reused_tokens: int = 0
+            self._batch_pre_chunk_keys: frozenset[str] | None = None
+            self._batch_pre_header_keys: frozenset[str] | None = None
 
             self._final_channel_seq: tuple[int, ...] = self.tokenizer.final_channel_seq
             self._start_assistant_seq: tuple[int, ...] = tuple(self.tokenizer.encode("<|start|>assistant"))
@@ -900,9 +905,24 @@ class FastGptOssEngine:
             return False
         return bool(ptree.pin_session(token_ids, pinned=pinned))
 
+    @contextmanager
+    def _batch_preexisting_scope(self) -> Iterator[None]:
+        ptree_snap = getattr(self, "prefix_tree", None)
+        if ptree_snap is not None and callable(getattr(ptree_snap, "snapshot_known_keys", None)):
+            self._batch_pre_chunk_keys, self._batch_pre_header_keys = ptree_snap.snapshot_known_keys()
+        else:
+            self._batch_pre_chunk_keys = None
+            self._batch_pre_header_keys = None
+        try:
+            yield
+        finally:
+            self._batch_pre_chunk_keys = None
+            self._batch_pre_header_keys = None
+
     def clear_prefix_cache(self, *, clear_disk: bool = False) -> int:
         """Clear all cached `PrefixTree` KV chunks + SWA snapshots (and optionally L2 disk)."""
         freed = 0
+        self._last_prefix_reused_tokens = 0
         ptree = getattr(self, "prefix_tree", None)
         if ptree is not None:
             freed = int(ptree.clear())
@@ -1336,6 +1356,7 @@ class FastGptOssEngine:
         eff_kv = getattr(self, "kv_mode", "auto") if kv_mode is None else str(kv_mode)
         if not self._can_use_prefix_tree():
             return _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv), 0, False
+        self._last_prefix_reused_tokens = 0
         ptree = self.prefix_tree
         assert ptree is not None
         ct = int(ptree.chunk_tokens)
@@ -1353,6 +1374,8 @@ class FastGptOssEngine:
             except TypeError:
                 c1 = self._restore_b1_cache_from_match(match, max_full_len=max_full_len)
             start_pos = int(match.reused_tokens)
+            pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
+            self._last_prefix_reused_tokens = ptree.preexisting_reused_tokens(match, pre_keys)
             depth = len(match.keys)
             if n_full_chunks > depth and ptree.should_write_snapshots():
                 start_pos = self._publish_chunks_into_tree(
@@ -1398,6 +1421,7 @@ class FastGptOssEngine:
         *,
         sightings: int = 2,
     ) -> tuple[dict[str, Any], float, bool]:
+        self._last_prefix_reused_tokens = 0
         if len(prefix_ids) < self.min_prefix_cache_tokens:
             return self.model.compute_shared_prefix([]), 0.0, False
         if not self._can_use_prefix_tree():
@@ -1412,6 +1436,9 @@ class FastGptOssEngine:
             ids_hdr = [int(t) for t in prefix_ids]
             cached_sp = ptree.match_header(ids_hdr)
             if cached_sp is not None:
+                pre_hdrs = getattr(self, "_batch_pre_header_keys", None)
+                if pre_hdrs is None or chain_key(ROOT_KEY, ids_hdr) in pre_hdrs:
+                    self._last_prefix_reused_tokens = len(ids_hdr)
                 return cached_sp, time.perf_counter() - t0, True
             sp = self.model.compute_shared_prefix(ids_hdr)
             ptree.put_header(ids_hdr, sp)
@@ -1427,6 +1454,8 @@ class FastGptOssEngine:
 
         if not match.is_empty and match.snapshot is not None:
             ptree.record(match, restored=True, count_for_circuit_breaker=True)
+            pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
+            self._last_prefix_reused_tokens = ptree.preexisting_reused_tokens(match, pre_keys)
             if int(match.reused_tokens) == len(ids_list):
                 sp = self._build_sp_from_match(match)
                 return sp, time.perf_counter() - t0, True
@@ -2411,6 +2440,7 @@ class FastGptOssEngine:
         speculative: bool | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        shared_prefix_reused: int = 0,
     ) -> dict[str, Any]:
         import mlx.core as mx
 
@@ -2441,6 +2471,7 @@ class FastGptOssEngine:
         ff0_est = len(self._doc_upfront_ff(eff_grammar, doc_index)) if eff_grammar is not None else 0
         max_out_cap = max(max_tokens, ff0_est) + len(getattr(self, "_trans_ids", ())) + 32
         b1_prefix_hit = False
+        b1_prefix_reused_tokens = 0
         if shared_prefix is not None and prefix_len > 0:
             suf = list(prompt_ids[prefix_len:])
             try:
@@ -2453,12 +2484,16 @@ class FastGptOssEngine:
                 c1 = self.model.clone_b1_cache_from_prefix(
                     shared_prefix, prefix_len + len(suf) + cache_extra_ana + max_out_cap
                 )
-            b1_prefix_hit = True
+            b1_prefix_reused_tokens = max(0, int(shared_prefix_reused))
+            b1_prefix_hit = b1_prefix_reused_tokens > 0
         else:
             c1, prefix_len, b1_prefix_hit = self._prepare_b1_cache_with_tree(
                 prompt_ids,
                 max_full_len=len(prompt_ids) + cache_extra_ana + max_out_cap,
                 sightings=1,
+            )
+            b1_prefix_reused_tokens = (
+                int(getattr(self, "_last_prefix_reused_tokens", 0)) if b1_prefix_hit else 0
             )
             suf = list(prompt_ids[prefix_len:])
 
@@ -2536,6 +2571,9 @@ class FastGptOssEngine:
                     "out_ids": out_ids,
                     "ana_ids": ana_ids,
                     "two_phase_final": True,
+                    "prefix_hit": b1_prefix_hit,
+                    "prefix_reused": int(b1_prefix_reused_tokens),
+                    "prefix_reused_tokens": int(b1_prefix_reused_tokens),
                     "ff_skipped": 0,
                     "mask_hits": 0,
                     "fallbacks": 0,
@@ -2641,6 +2679,9 @@ class FastGptOssEngine:
                 "out_ids": out_ids,
                 "ana_ids": ana_ids,
                 "two_phase_final": True,
+                "prefix_hit": b1_prefix_hit,
+                "prefix_reused": int(b1_prefix_reused_tokens),
+                "prefix_reused_tokens": int(b1_prefix_reused_tokens),
                 "ff_skipped": ff_skipped,
                 "mask_hits": mask_hits,
                 "fallbacks": fallbacks,
@@ -2700,6 +2741,9 @@ class FastGptOssEngine:
             return {
                 "out_ids": out_ids,
                 "ana_ids": ana_ids,
+                "prefix_hit": b1_prefix_hit,
+                "prefix_reused": int(b1_prefix_reused_tokens),
+                "prefix_reused_tokens": int(b1_prefix_reused_tokens),
                 "ff_skipped": ff_ref[0],
                 "mask_hits": mask_hits,
                 "fallbacks": fallbacks,
@@ -2750,7 +2794,8 @@ class FastGptOssEngine:
             "hit_length": bool(unc_res["hit_length"]),
             "loop_aborted": bool(unc_res["loop_aborted"]),
             "prefix_hit": b1_prefix_hit,
-            "prefix_reused": int(prefix_len),
+            "prefix_reused": int(b1_prefix_reused_tokens),
+            "prefix_reused_tokens": int(b1_prefix_reused_tokens),
             "ff_skipped": 0,
             "mask_hits": 0,
             "fallbacks": 0,
@@ -3047,6 +3092,7 @@ class FastGptOssEngine:
 
         prefix_ids, _ = split_lcp_ids(prompt_ids_wave)
         sp, prefix_sec, prefix_hit = self._get_or_compute_prefix(prefix_ids, sightings=b_sz)
+        wave_prefix_reused = int(getattr(self, "_last_prefix_reused_tokens", 0)) if prefix_hit else 0
         l_sys = int(sp["L_sys"])
         suf_lists = [list(ids[l_sys:]) for ids in prompt_ids_wave] if l_sys > 0 else [list(ids) for ids in prompt_ids_wave]
 
@@ -3677,6 +3723,7 @@ class FastGptOssEngine:
             "lcp": l_sys,
             "prefix_sec": prefix_sec,
             "prefix_hit": prefix_hit,
+            "prefix_reused_tokens": int(wave_prefix_reused),
             "prefill_sec": t_pp,
             "decode_sec": t_dec,
             "steps": steps,
@@ -3797,7 +3844,10 @@ class FastGptOssEngine:
                 f"Mismatched per_doc_grammars length={len(per_doc_grammars)} vs prompts={n_docs}"
             )
         if n_docs == 0:
-            return GenerationBatchResult(items=[], stats={"docs": 0})
+            return GenerationBatchResult(
+                items=[],
+                stats={"docs": 0, "prefix_reused_tokens": 0, "prefix_cache_hit": False},
+            )
 
         import mlx.core as mx
 
@@ -3832,7 +3882,7 @@ class FastGptOssEngine:
         auto_answer_reserve_applied = auto_reserve_info is not None
         started_in_final = eff_effort in ("skip", "none")
 
-        with self._lock:
+        with self._lock, self._batch_preexisting_scope():
             mx.reset_peak_memory()
             t_all0 = time.perf_counter()
 
@@ -3885,14 +3935,17 @@ class FastGptOssEngine:
             tot_suffix_draft_accepted = 0
             tot_suffix_draft_steps = 0
             lcp_val = 0
+            per_doc_reused: list[int] = [0] * n_docs
             waves: list[tuple[int, int]] = []
 
             if path_mode == "b1":
                 shared_sp = None
                 shared_len = 0
+                shared_reused = 0
                 if n_docs >= 2:
                     prefix_ids, _ = split_lcp_ids(prompt_ids_list)
-                    shared_sp, prefix_sec, _ = self._get_or_compute_prefix(prefix_ids, sightings=n_docs)
+                    shared_sp, prefix_sec, shared_hit = self._get_or_compute_prefix(prefix_ids, sightings=n_docs)
+                    shared_reused = int(getattr(self, "_last_prefix_reused_tokens", 0)) if shared_hit else 0
                     tot_prefix_sec += prefix_sec
                     shared_len = int(shared_sp["L_sys"])
                     lcp_val = shared_len
@@ -3902,9 +3955,11 @@ class FastGptOssEngine:
                     if n_docs == 1:
                         sp_use = None
                         sp_len = 0
+                        sp_reused = 0
                     else:
                         sp_use = shared_sp
                         sp_len = shared_len
+                        sp_reused = shared_reused
                     res_1 = self._run_b1_single(
                         ids,
                         grammar=doc_grammars[idx],
@@ -3923,6 +3978,7 @@ class FastGptOssEngine:
                         speculative=speculative,
                         collect_telemetry=bool(collect_telemetry),
                         collect_valid_lse=bool(collect_valid_lse),
+                        shared_prefix_reused=sp_reused,
                     )
                     all_out_ids[idx] = res_1["out_ids"]
                     all_ana_ids[idx] = res_1["ana_ids"]
@@ -3933,8 +3989,10 @@ class FastGptOssEngine:
                     all_loop_aborted[idx] = bool(res_1.get("loop_aborted", False))
                     if want_telemetry:
                         all_telemetry_steps[idx] = res_1.get("telemetry_steps") or []
+                    doc_reused = int(res_1.get("prefix_reused_tokens", res_1.get("prefix_reused", 0)))
+                    per_doc_reused[idx] = doc_reused
                     if n_docs == 1:
-                        lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
+                        lcp_val = max(lcp_val, doc_reused)
                     tot_ff += int(res_1["ff_skipped"])
                     tot_mask_hits += int(res_1["mask_hits"])
                     tot_pre_sec += float(res_1["prefill_sec"])
@@ -3991,7 +4049,9 @@ class FastGptOssEngine:
                         all_loop_aborted[orig_0] = bool(res_1.get("loop_aborted", False))
                         if want_telemetry:
                             all_telemetry_steps[orig_0] = res_1.get("telemetry_steps") or []
-                        lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
+                        doc_reused = int(res_1.get("prefix_reused_tokens", res_1.get("prefix_reused", 0)))
+                        per_doc_reused[orig_0] = doc_reused
+                        lcp_val = max(lcp_val, doc_reused)
                         tot_ff += int(res_1["ff_skipped"])
                         tot_mask_hits += int(res_1["mask_hits"])
                         tot_pre_sec += float(res_1["prefill_sec"])
@@ -4034,7 +4094,9 @@ class FastGptOssEngine:
                         w_hit_len_slots = w_res.get("hit_length_slots")
                         w_loop_ab_slots = w_res.get("loop_aborted_slots")
                         w_telem_slots = w_res.get("telemetry_steps")
+                        w_reused = int(w_res.get("prefix_reused_tokens", 0))
                         for loc_i, orig_i in enumerate(wave_orig):
+                            per_doc_reused[orig_i] = w_reused
                             all_out_ids[orig_i] = w_res["out_ids"][loc_i]
                             if w_ana is not None and loc_i < len(w_ana):
                                 all_ana_ids[orig_i] = w_ana[loc_i]
@@ -4147,6 +4209,7 @@ class FastGptOssEngine:
                         finish_reason=finish_reason,
                         reasoning=reasoning,
                         telemetry=item_telem,
+                        cache_read_input_tokens=per_doc_reused[idx],
                     )
                 )
 
@@ -4162,6 +4225,8 @@ class FastGptOssEngine:
                 "docs": n_docs,
                 "waves": len(waves),
                 "lcp": lcp_val,
+                "prefix_cache_hit": any(r > 0 for r in per_doc_reused),
+                "prefix_reused_tokens": int(sum(per_doc_reused)),
                 "prompt_tokens": prompt_tok_tot,
                 "completion_tokens": tot_out_toks,
                 "ff_tokens": tot_ff,

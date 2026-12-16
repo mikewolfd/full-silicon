@@ -3247,8 +3247,12 @@ def run_qwen3_decode_rolling(
         starts: list[int] | None = None
         if prefix_restore_fn is not None:
             starts = []
+            accepts_doc_idx = bool(getattr(prefix_restore_fn, "_accepts_doc_idx", False))
             for d_i, s_i in zip(doc_ids, target_slots):
-                st = int(prefix_restore_fn(prefill_ids_by_doc[d_i], rolling_cache, s_i))
+                if accepts_doc_idx:
+                    st = int(prefix_restore_fn(prefill_ids_by_doc[d_i], rolling_cache, s_i, doc_idx=d_i))
+                else:
+                    st = int(prefix_restore_fn(prefill_ids_by_doc[d_i], rolling_cache, s_i))
                 if st >= len(prefill_ids_by_doc[d_i]):
                     st = max(0, len(prefill_ids_by_doc[d_i]) - 1)
                 starts.append(st)
