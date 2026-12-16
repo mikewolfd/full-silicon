@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests for `Hist11Exact` `_argpartition_topk_fallback` `stable_ties` (`BUG-HIST-1`, ).
+"""Pure-CPU regression tests for `Hist11Exact` `_argpartition_topk_fallback` `stable_ties` (`BUG-HIST-1`, `fs-fz57`).
 
 Runs MLX checks in a child Python process so collecting/running `packages/fast-search/tests/`
 in a single pytest session never pollutes `sys.modules` with `mlx` for MLX-free `fast-search` tests.

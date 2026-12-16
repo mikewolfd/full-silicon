@@ -1,4 +1,4 @@
-"""CPU feature detection and optional Metal acceleration."""
+"""CPU C++17 SIMD (`isa`, `cpu`, `bm25_cpp`, `ivf_native`) and optional Apple Silicon Metal (`ivf_metal`, `metal_topk`, `metal_d8`) backends."""
 
 from __future__ import annotations
 

@@ -668,7 +668,7 @@ class SparseRerankFusion:
 class HybridSparsePipeline:
     """Pure-NumPy 2-way (Dense + Sparse) or 3-way (Dense + BM25 + Sparse) hybrid search pipeline.
 
-    Combines any dense NumPy index (``search_dense`` or ``search``), an optional
+    Combines any dense vpack/compact index (``search_dense`` or ``search``), an optional
     ``BM25Index``, and a ``SparseInvertedIndex`` (e.g. SPARSEUP-v2 ``.fssp``) using ``tmm_cc``
     (min-max score normalization, default M5 FiQA winner: dense=1.0, bm25=0.25, sparse=0.5)
     or ``rrf``. Accepts either precomputed sparse query terms or a live ``sparse_encoder``.
@@ -738,6 +738,16 @@ class HybridSparsePipeline:
         self, q_2d: np.ndarray, *, top_k: int, allow_ids: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
         use_metal = self.dense_use_metal
+        if use_metal is None:
+            min_b = self.dense_metal_min_batch or 8
+            use_metal = q_2d.shape[0] >= min_b
+            if use_metal:
+                try:
+                    from fast_search.vpack import metal_available
+
+                    use_metal = bool(metal_available())
+                except Exception:
+                    use_metal = False
         kw: dict[str, Any] = {}
         if self.dense_rerank_top_r is not None:
             kw["rerank_top_r"] = int(self.dense_rerank_top_r)
@@ -877,7 +887,7 @@ def build_sparse_index(
 
 
 def open_sparse_index(path: str | Path, *, mmap: bool = True) -> Any:
-    """Open a learned-sparse index from a regular file."""
+    """Open a learned-sparse index via magic dispatch (`FSSP0001` or `FSSP0002`)."""
     in_path = Path(path)
     fp, _ = _open_regular_nofollow(in_path)
     try:
@@ -886,6 +896,10 @@ def open_sparse_index(path: str | Path, *, mmap: bool = True) -> Any:
         fp.close()
     if magic == _SPARSE_FILE_MAGIC:
         return SparseInvertedIndex.open(in_path, mmap=mmap)
+    if magic == b"FSSP0002":
+        from .sparse_v2 import open_sparse_index_v2
+
+        return open_sparse_index_v2(in_path, mmap=mmap)
     raise ValueError(f"Invalid sparse index magic in {in_path}: {magic!r}")
 
 

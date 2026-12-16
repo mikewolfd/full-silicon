@@ -1,4 +1,15 @@
-"""Portable Block-Max MaxScore lexical search kernels."""
+"""Portable C++17 JIT Block-Max MaxScore (Lucene 10 Windowed L1-TAAT) BM25 kernels.
+
+Implements the verified Stage-0 winner for ``fs-p12t`` Part A:
+  - Windowed L1-resident TAAT ``MaxScoreBulkScorer`` (``W = 1024`` docs:
+    8 KB ``win_acc[1024]`` + 128 B ``win_mask[16]``)
+  - Zero-duplicate, 100%-exact single-term block threshold priming (``tau_seed``)
+  - Filtered bitset word-skipping across arbitrary ``uint64`` allow bitsets
+  - Multi-window doc-aligned block-max scoring for ``maxsim``, ``hybrid``,
+    ``top2_mean``, and ``mean`` aggregations
+  - Cross-platform threading via ``cpu_kernels._COMMON_RUNTIME_CPP``
+    (macOS GCD ``dispatch_apply_f`` + Linux fork-safe ``std::thread`` pool)
+"""
 
 from __future__ import annotations
 

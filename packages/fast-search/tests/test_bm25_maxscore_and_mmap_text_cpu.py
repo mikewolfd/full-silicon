@@ -1,4 +1,4 @@
-"""Pure-CPU tests for Part A (BM25 MaxScore) and (MmapTextStore)."""
+"""Pure-CPU tests for fs-p12t Part A (BM25 MaxScore) and fs-xa2r (MmapTextStore)."""
 
 from __future__ import annotations
 
@@ -286,7 +286,7 @@ def test_bm25_maxscore_multiwindow_all_aggs_and_filters() -> None:
     bm_t4 = BM25Index(windows, doc_offsets=doc_offsets, cpu_backend="auto", max_threads=4)
     bm_np = BM25Index(windows, doc_offsets=doc_offsets, cpu_backend="numpy")
 
-    # Blocks must be built for multi-window indexes too (Part A)!
+    # Blocks must be built for multi-window indexes too (fs-p12t Part A)!
     assert bm_t1._term_blk_offsets is not None
     assert bm_t1._blk_max_doc is not None
     assert bm_t1._blk_max_score is not None
@@ -726,3 +726,104 @@ def test_hybrid_pipeline_lazy_doc_texts_only_reads_topk(tmp_path: Path) -> None:
             bm25_index=bm25,
             doc_texts=_SizedBadCallable(),
         )
+
+
+def test_mmap_text_store_200k_lookup_latency_and_memory_reduction(tmp_path: Path) -> None:
+    """Report the 100 us lookup target and require at least 90% RAM reduction on 200K docs."""
+    n_docs = 200_000
+    store_path = tmp_path / "corpus_200k.bin"
+    payload_pad = "lorem ipsum dolor sit amet consectetur adipiscing elit " * 8  # ~440 bytes
+
+    MmapTextStore.write(
+        store_path,
+        (f"doc-{i:06d} {payload_pad} tail-{i}" for i in range(n_docs)),
+    )
+
+    # 1. Measure median top-20 random lookup latency from MmapTextStore
+    rng = np.random.default_rng(2026)
+    batches = [rng.integers(0, n_docs, size=20).tolist() for _ in range(100)]
+    with MmapTextStore.open(store_path) as store:
+        assert len(store) == n_docs
+        # Warm up OS page table / interpreter
+        for idx in batches[0]:
+            s = store[idx]
+            assert s.startswith(f"doc-{idx:06d} ")
+        timings_us: list[float] = []
+        for batch in batches:
+            t0 = time.perf_counter()
+            out = [store[idx] for idx in batch]
+            dt_us = (time.perf_counter() - t0) * 1e6
+            assert len(out) == 20
+            timings_us.append(dt_us)
+    med_us = float(np.median(timings_us))
+    if med_us >= 100.0:
+        import warnings
+        warnings.warn(f"Median top-20 lookup took {med_us:.1f} us against the 100 us target", stacklevel=1)
+
+    # 2. Measure RSS & Python heap delta in clean isolated subprocesses (200K docs)
+    probe_script = r"""
+import json, resource, sys, tracemalloc
+from fast_search.hybrid import MmapTextStore
+
+mode = sys.argv[1]
+path = sys.argv[2]
+n_docs = int(sys.argv[3])
+
+def _rss_bytes() -> int:
+    # macOS ru_maxrss is in bytes; Linux ru_maxrss is in KiB
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(ru) if sys.platform == "darwin" else int(ru) * 1024
+
+rss_before = _rss_bytes()
+tracemalloc.start()
+if mode == "eager":
+    with MmapTextStore.open(path) as st:
+        holder = tuple(st[i] for i in range(n_docs))
+    sample = [holder[i] for i in range(0, 20)]
+else:
+    store = MmapTextStore.open(path)
+    sample = [store[i * 9973 % n_docs] for i in range(20)]
+cur_py, peak_py = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+rss_after = _rss_bytes()
+if mode != "eager":
+    store.close()
+print(json.dumps({
+    "mode": mode,
+    "n_sample": len(sample),
+    "cur_py": cur_py,
+    "peak_py": peak_py,
+    "rss_delta": max(0, rss_after - rss_before),
+}))
+"""
+    env = dict(os.environ)
+    env["FAST_SILICON_CPU_ONLY"] = "1"
+    eager_proc = subprocess.run(
+        [sys.executable, "-c", probe_script, "eager", str(store_path), str(n_docs)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    lazy_proc = subprocess.run(
+        [sys.executable, "-c", probe_script, "lazy", str(store_path), str(n_docs)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    eager_stats = json.loads(eager_proc.stdout.strip())
+    lazy_stats = json.loads(lazy_proc.stdout.strip())
+
+    # Eager 200K x ~460B strings should be ~100+ MB Python heap; lazy should be < 1 MB!
+    assert eager_stats["cur_py"] > 80 * 1024 * 1024
+    py_reduction = 1.0 - (lazy_stats["cur_py"] / eager_stats["cur_py"])
+    rss_reduction = 1.0 - (lazy_stats["rss_delta"] / max(1, eager_stats["rss_delta"]))
+    assert py_reduction >= 0.99, (
+        f"Expected >= 99% Python text heap reduction, got {py_reduction * 100:.2f}% "
+        f"(eager={eager_stats['cur_py']}, lazy={lazy_stats['cur_py']})"
+    )
+    assert rss_reduction >= 0.90, (
+        f"Expected >= 90% RSS reduction on 200K docs, got {rss_reduction * 100:.2f}% "
+        f"(eager_rss_delta={eager_stats['rss_delta']}, lazy_rss_delta={lazy_stats['rss_delta']})"
+    )

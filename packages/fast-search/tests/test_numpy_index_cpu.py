@@ -101,3 +101,74 @@ def test_embedding_commands(tmp_path, capsys, monkeypatch):
 
 def _numpy_only(init):
     return lambda self, texts: init(self, texts, cpu_backend="numpy")
+
+
+@pytest.mark.parametrize("mode", ["auto", "float32", "fp16", "int8", "mrl_int8"])
+def test_public_numpy_round_trip_and_query_precision(tmp_path, mode):
+    docs = [[1, -0.01], [1, 0.01]]
+    idx = CompactRetrievalIndex(docs, mode=mode)
+    root = idx.save_mmap(tmp_path / "docs")
+    assert json.loads((root / "manifest.json").read_text())["format"] == "numpy-cosine-v1"
+    with pytest.raises(FileExistsError):
+        idx.save_mmap(root)
+    loaded = CompactRetrievalIndex.load_mmap(root)
+    try:
+        query = [1, 0.001]
+        for index in (idx, loaded):
+            assert index.score_all(query)[1] > index.score_all(query)[0]
+            assert index.search(query, k=1)[0].tolist() == [1]
+            with pytest.raises(ValueError):
+                index.search(query, k=True)
+            with pytest.raises(ValueError):
+                index.search([np.nan, 0])
+        loaded.append([[0, 1]])
+        assert loaded.search([0, 1], k=1)[0].tolist() == [2]
+    finally:
+        loaded.close()
+
+
+def test_public_mrl_keeps_width_and_format(tmp_path):
+    docs = np.eye(2, 768, dtype=np.float32)
+    assert CompactRetrievalIndex(docs, is_mrl_trained=True).dim == 768
+    with pytest.raises(ValueError):
+        CompactRetrievalIndex(docs, mode="mrl_int8", mrl_dim=2)
+    idx = CompactRetrievalIndex(docs, is_mrl_trained=True, mrl_dim=2)
+    root = idx.save_mmap(tmp_path / "docs")
+    assert np.load(root / "vectors.npy").shape == (2, 2)
+    with pytest.raises(FileExistsError):
+        idx.save_mmap(root)
+
+
+def test_hybrid_auto_respects_available_input():
+    from fast_search import HybridRetrievalPipeline
+
+    texts = ["East", "West"]
+    dense = CompactRetrievalIndex(np.eye(2))
+    lexical = BM25Index(texts, cpu_backend="numpy")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("auto should not invoke a reranker")
+
+    pipe = HybridRetrievalPipeline.from_corpus(
+        texts, dense_index=dense, bm25_index=lexical, reranker=unexpected
+    )
+    assert pipe.dense_index is dense and pipe.bm25_index is lexical
+    for q in (None, np.array([0, 1], dtype=np.float32)):
+        assert pipe.search("West", q, k=1)[0].tolist() == [1]
+        assert pipe.search_detailed("West", q, k=1)[0].doc_idx == 1
+
+
+def test_numpy_cli_remains_compatible(tmp_path, capsys):
+    from fast_search import cli
+
+    vectors = tmp_path / "vectors.npy"
+    queries = tmp_path / "queries.npy"
+    output = tmp_path / "index"
+    np.save(vectors, np.eye(2))
+    np.save(queries, [0, 1])
+    assert cli.main(["index", str(vectors), str(output)]) == 0
+    assert json.loads(capsys.readouterr().out)["mode"] == "fp32"
+    assert cli.main(["inspect", str(output)]) == 0
+    assert json.loads(capsys.readouterr().out)["num_docs"] == 2
+    assert cli.main(["search", str(output), str(queries), "-k", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)[0][0]["index"] == 1

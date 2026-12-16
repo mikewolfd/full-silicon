@@ -1,0 +1,24 @@
+[package]
+name = "vpack-py"
+description = "Optional native Python bindings for vpack-core dense search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+readme = "README.md"
+keywords = ["vector-search", "vpack", "python"]
+categories = ["algorithms", "api-bindings"]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+bytemuck.workspace = true
+rayon = "1.12"
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+vpack-core = { path = "../vpack-core", default-features = false, features = ["native-simd"] }
+
+[lints]
+workspace = true

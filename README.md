@@ -26,7 +26,7 @@ Use `--help` on each command for setup, supported inputs and runtime options. Ru
 
 ## Compatibility
 
-The vector index stores normalized float32 vectors in a directory. Rebuild older compressed indexes from original documents or ordinary embeddings. Budget four bytes per dimension plus identifiers and text. Keep your prior indexes until you verify the rebuilt results.
+Fast Search keeps normalized float32 vectors as the default and reads existing NumPy index directories. For smaller indexes, see [compressed search and reranking](packages/fast-search/README.md#compressed-search). Keep the original vectors until you verify retrieval quality for your workload.
 
 Use standard checkpoints supported by the selected engine. If a loader rejects a specialized checkpoint, select a compatible model. Long-context and high-batch requests may have different memory requirements. Confirm headroom and output quality before deploying large workloads.
 
