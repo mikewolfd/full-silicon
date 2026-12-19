@@ -569,7 +569,7 @@ class LayaAneBackend(LayaTokenizerHelper):
         else:
             raise FileNotFoundError(
                 f"Missing ANE bundle {resolved_dir / 'laya_typed_s512_w8.mlmodelc'}. "
-                "Run 'decision-models setup-weights'."
+                "Run 'decision-models setup-weights --build-laya-ane'."
             )
 
         H = int(self._word_f16.shape[1])

@@ -1,3 +1,11 @@
+"""Pure-CPU unit tests for `fs-sl07`:
+- Strict KV-shared architecture gating (`EarlyExit14` on Gemma-4-E2B, `Early23` on Gemma-4-E4B;
+  explicitly fenced out on Gemma-4-26B/31B with 0 KV-shared layers and Qwen3.5-4B hybrid GDN).
+- Prompt/suffix boundary handling & `swa_cap >= l_sys + 16` guard (zero SWA ring wraparound).
+- Algebraic exactness of `Q=1 keep_from_col=L-1` single-pass readout and shared-prefix EarlyExit
+  scoring on synthetic tiny KV-shared transformer weights (both E2B-like `dw_mlp=True, n_kv=1` and
+  E4B-like `dw_mlp=False, n_kv=2`, plus non-KV-shared bypass), strictly on `mx.cpu`.
+"""
 
 from __future__ import annotations
 
@@ -1012,6 +1020,7 @@ def test_decoupled_b_cache_swa_ring_cap_long_prefix_exact_parity_cpu(dw_mlp: boo
 
 
 def test_multi_wave_empty_suffix_and_prefix_kv_l_sys_validation_cpu() -> None:
+    """Verify multi-wave empty-suffix normalization (Wave 0, Wave 1, singleton Wave 2) & `prefix_kv` l_sys validation."""
     with _cpu_patched_kernels():
         model = _build_tiny_gemma4_model(seed=4242, num_kv_shared=2, use_double_wide_mlp=True, window_size=16)
         eng = FastGemma4Engine.__new__(FastGemma4Engine)
@@ -1025,8 +1034,11 @@ def test_multi_wave_empty_suffix_and_prefix_kv_l_sys_validation_cpu() -> None:
         cand_ids = [5, 6, 15, 16]
 
         cases = [
+            # Empty in Wave 0
             [[], [3, 6], [9, 12, 15], [21]],
+            # Empty in Wave 1 (previously crashed when Wave 0 already cached full prefix_kv!)
             [[3, 6], [9, 12], [], [21, 24]],
+            # Empty in trailing singleton Wave 2
             [[3, 6], [9, 12], [15], [18, 21], []],
         ]
         for suf_case in cases:
@@ -1146,6 +1158,7 @@ def test_prefill_suffix_batch_forwards_chunk_sz_and_executes_multichunk_cpu() ->
 
 
 def test_engine_multi_wave_prefix_kv_cache_reuse_including_trailing_singleton_cpu() -> None:
+    """Verify `score_next_token_logprobs` reuses `cached_pkv` on Wave 1 AND trailing singleton Wave 2 (`n=5, bs=2`)."""
     with _cpu_patched_kernels():
         model = _build_tiny_gemma4_model(seed=5555, num_kv_shared=2, use_double_wide_mlp=True, window_size=16)
         eng = FastGemma4Engine.__new__(FastGemma4Engine)
@@ -1154,12 +1167,13 @@ def test_engine_multi_wave_prefix_kv_cache_reuse_including_trailing_singleton_cp
         eng.tokenizer = SimpleNamespace(bos_token_id=2)
 
         prefix = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47, 50, 53, 56, 59]
+        # Wave 0 coincidentally shares 4 extra tokens [9, 9, 9, 9]; Wave 1 and singleton Wave 2 diverge after `prefix`.
         full_seqs = [
             prefix + [9, 9, 9, 9, 3, 6],
             prefix + [9, 9, 9, 9, 4, 7, 10],
             prefix + [12, 13],
             prefix + [15, 18, 21],
-            prefix + [25, 28, 31, 34],
+            prefix + [25, 28, 31, 34],  # Trailing singleton Wave 2!
         ]
         cand_groups = [[10, 11], [20, 21]]
 
@@ -1186,6 +1200,7 @@ def test_engine_multi_wave_prefix_kv_cache_reuse_including_trailing_singleton_cp
             finally:
                 model.prefill_prefix = orig_prefill_prefix  # type: ignore[method-assign]
 
+            # Prefix MUST be prefilled ONCE in Wave 0 and reused across Wave 1 + trailing singleton Wave 2!
             assert nonempty_prefix_calls == [len(prefix)], f"sp_len={sp_len}: got calls={nonempty_prefix_calls}"
             assert np.allclose(probs_ee, probs_off, atol=1e-4)
 

@@ -13,6 +13,7 @@ from time import perf_counter
 
 import numpy as np
 from fast_search.hybrid import BM25Index, ENGLISH_STOPWORDS
+from fast_worker.placement import read_darwin_pid_rusage
 
 ARMS = ("one", "lookup", "rerank", "split")
 NAME = re.compile(r"\b[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*")
@@ -247,8 +248,6 @@ def run(inputs, out, engine=None):
 
 
 def save(out):
-    from fast_worker.placement import read_darwin_pid_rusage
-
     usage = read_darwin_pid_rusage(os.getpid())
     out.update(
         peak=usage["lifetime_max_phys_footprint_bytes"],

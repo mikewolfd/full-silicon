@@ -58,10 +58,10 @@ def test_rmsnorm_gated_matches_fp32(activation, gate) -> None:
 
 def test_resolve_gdn_state_mode_reads_only_selected_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAST_QWEN3_GDN_STATE_MODE", "bf16")
-    monkeypatch.setenv("FAST_QWEN4_GDN_STATE_MODE", "int8_blk32")
+    monkeypatch.setenv("FAST_QWEN4_GDN_STATE_MODE", "int8_ef4")
     assert resolve_gdn_state_mode() == "bf16"
     opts = {"env_var": "FAST_QWEN4_GDN_STATE_MODE", "host_gb": 24.0}
-    assert resolve_gdn_state_mode(**opts) == "int8_blk32"
+    assert resolve_gdn_state_mode(**opts) == "int8_ef4"
     assert resolve_gdn_state_mode("fp32", **opts) == "fp32"
     monkeypatch.delenv("FAST_QWEN4_GDN_STATE_MODE")
     assert resolve_gdn_state_mode(**opts) == "fp32"

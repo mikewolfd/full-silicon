@@ -2146,7 +2146,7 @@ class DarwinTelemetryProbe:
                     # headroom checks do not flap to cpu_headroom_unknown.
                     cpu_util_pct = self._last_cpu_util_pct
 
-
+            # fs-pw8p: macOS AGXAccelerator.PerformanceStatistics resets its kernel
             # "Device Utilization %" delta counter on every IOKit read and returns 0%
             # for ~30-50 ms until the next hardware refresh tick. Re-using the last
             # sample within agx_perf_min_interval_sec prevents back-to-back

@@ -1,10 +1,21 @@
+"""Clean-room Anthropic `/v1/messages` protocol translator, canonical tool-schema serializer,
+incremental SSE generator, `/v1/messages/count_tokens`, and human-outcome wait-saved telemetry.
 
+Designed as a zero-dependency drop-in module for `fast_shared.server` (`make_chat_handler`,
+`make_unified_handler`, `OpenAIChatAdapter`, `UnifiedOpenAIServer`, and all fast-* model servers).
 
+Prior-art anchors (clean-room synthesis — zero external code copied):
+- arXiv:2612.11419v2 ("Residency Is Not Enough"): deterministic canonical tool-schema
+  serialization eliminates tool-order and JSON key-order KV prefix cache invalidations.
+- oMLX human-outcome telemetry framing: surface concrete `ttft_ms` and
+  `estimated_prefill_saved_ms` alongside Anthropic `usage` cache counters.
+"""
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import inspect
@@ -22,6 +33,7 @@ from fast_shared.serving_options import GENERATION_FAILURES, StopBuffer, apply_s
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
+    _fn_has_explicit_kwarg,
     _gen_kwargs,
     _filter_supported_kwargs,
     _preflight_generation,
@@ -131,7 +143,7 @@ def _validate_cache_control(raw: Any, *, field_path: str = "cache_control") -> d
 
 
 # ---------------------------------------------------------------------------
-
+# Deterministic Canonical Tool-Schema Serializer (arXiv:2612.11419v2)
 # ---------------------------------------------------------------------------
 
 
@@ -2131,11 +2143,173 @@ def _extract_anthropic_session_id(
     return None
 
 
+def _pre_pin_tree_first_chunk(
+    pt: Any,
+    fkey: str,
+    added_pins_out: list[tuple[Any, str]] | None,
+) -> None:
+    """Pre-pin `fkey` on `pt`, enqueuing rollback only when pre-pin ownership is verified (`fs-zwdc`)."""
+    pin_sess = getattr(pt, "pin_session", None)
+    if not callable(pin_sess) or not fkey:
+        return
+    is_sub_proxy = bool(getattr(pt, "_is_subprocess_proxy", False))
+    ds = getattr(pt, "disk_store", None)
+    if is_sub_proxy:
+        if getattr(pt, "has_disk_store_hint", None) is False:
+            return
+        state_fn = getattr(pt, "disk_pin_state", None)
+        if not callable(state_fn) and ds is not None:
+            state_fn = getattr(ds, "disk_pin_state", None)
+        if callable(state_fn):
+            st = state_fn(fkey)
+            if st is None or st.get("has_disk_store") is False:
+                # Worker is UNLOADED or has no disk store; zero-spawn no-op.
+                return
+            was_pinned = bool(st.get("is_pinned", False))
+            did_pin = bool(pin_sess(fkey, pinned=True))
+            if did_pin and not was_pinned and added_pins_out is not None:
+                added_pins_out.append((pt, fkey))
+            return
+        is_pinned_fn = getattr(ds, "is_pinned", None) if ds is not None else None
+        if callable(is_pinned_fn):
+            was_pinned = bool(is_pinned_fn(fkey))
+            did_pin = bool(pin_sess(fkey, pinned=True))
+            if did_pin and not was_pinned and added_pins_out is not None:
+                added_pins_out.append((pt, fkey))
+            return
+        # Cannot verify prior pin ownership on this subprocess proxy: send best-effort pin hint
+        # when live/hinted, but NEVER record a blind rollback entry.
+        pin_sess(fkey, pinned=True)
+        return
+    if ds is None:
+        return
+    is_pinned_fn = getattr(ds, "is_pinned", None)
+    was_pinned = bool(callable(is_pinned_fn) and is_pinned_fn(fkey))
+    already_recorded_for_ds = added_pins_out is not None and any(
+        getattr(prev_pt, "disk_store", None) is ds and prev_fk == fkey
+        for prev_pt, prev_fk in added_pins_out
+    )
+    pin_sess(fkey, pinned=True)
+    if (not was_pinned or already_recorded_for_ds) and added_pins_out is not None:
+        added_pins_out.append((pt, fkey))
+
+
+def _tree_has_live_ram_pin_unlocked(tree: Any, first_chunk_key: str) -> bool:
+    """Return True if `tree` holds an unexpired in-RAM pin anchored at `first_chunk_key`."""
+    pinned_entries = getattr(tree, "_pinned_entries", None)
+    if not isinstance(pinned_entries, Mapping) or not pinned_entries:
+        return False
+    nodes = getattr(tree, "_nodes", None)
+    now_fn = getattr(tree, "_now_fn", None)
+    now: float | None = None
+    if callable(now_fn):
+        try:
+            now = float(now_fn())
+        except Exception:
+            now = None
+    for key, entry in pinned_entries.items():
+        if getattr(entry, "first_chunk_key", None) != first_chunk_key:
+            continue
+        if isinstance(nodes, Mapping) and key not in nodes:
+            continue
+        exp = getattr(entry, "expires_at_mono", None)
+        if now is not None and exp is not None and now >= float(exp):
+            continue
+        return True
+    return False
+
+
+def _release_unconsumed_disk_pre_pins(
+    added_pre_pins: Sequence[tuple[Any, str]],
+    *,
+    sibling_trees: Sequence[Any] = (),
+) -> None:
+    """Release newly added pre-generation disk pins when generation errors or yields 0 chunks."""
+    if not added_pre_pins:
+        return
+    ds_groups: dict[tuple[int, str], tuple[Any, list[Any]]] = {}
+    for pt, fkey in added_pre_pins:
+        try:
+            if not fkey:
+                continue
+            is_sub_proxy = bool(getattr(pt, "_is_subprocess_proxy", False))
+            ds = getattr(pt, "disk_store", None)
+            if is_sub_proxy:
+                unpin_fn = getattr(pt, "unpin_if_unconsumed", None)
+                if not callable(unpin_fn) and ds is not None:
+                    unpin_fn = getattr(ds, "unpin_if_unconsumed", None)
+                if callable(unpin_fn):
+                    unpin_fn(fkey)
+                    continue
+                has_intact_fn = (
+                    getattr(ds, "has_intact_chain_for_first_chunk", None)
+                    if ds is not None
+                    else None
+                )
+                if not callable(has_intact_fn):
+                    # Fail closed: never blindly unpin a subprocess proxy without intact-chain verification.
+                    continue
+                if has_intact_fn(fkey):
+                    continue
+                pin_sess = getattr(pt, "pin_session", None)
+                if callable(pin_sess):
+                    pin_sess(fkey, pinned=False)
+                continue
+            if ds is None:
+                continue
+            grp_key = (id(ds), fkey)
+            grp = ds_groups.get(grp_key)
+            if grp is None:
+                ds_groups[grp_key] = (ds, [pt])
+            elif all(t is not pt for t in grp[1]):
+                grp[1].append(pt)
+        except Exception:
+            pass
+
+    for (_, fkey), (ds, group_trees) in ds_groups.items():
+        try:
+            for sib in sibling_trees:
+                if (
+                    sib is not None
+                    and not getattr(sib, "_is_subprocess_proxy", False)
+                    and getattr(sib, "disk_store", None) is ds
+                    and all(t is not sib for t in group_trees)
+                ):
+                    group_trees.append(sib)
+            has_intact_fn = getattr(ds, "has_intact_chain_for_first_chunk", None)
+            ds_pin = getattr(ds, "pin_session", None)
+            locks_by_id: dict[int, Any] = {}
+            for t in group_trees:
+                pt_lock = getattr(t, "_lock", None)
+                if pt_lock is not None:
+                    locks_by_id[id(pt_lock)] = pt_lock
+            fallback_trees: list[Any] = []
+            with contextlib.ExitStack() as lock_stack:
+                for lid in sorted(locks_by_id):
+                    lock_stack.enter_context(locks_by_id[lid])
+                if callable(has_intact_fn) and has_intact_fn(fkey):
+                    continue
+                if any(_tree_has_live_ram_pin_unlocked(t, fkey) for t in group_trees):
+                    continue
+                if callable(ds_pin):
+                    ds_pin(fkey, pinned=False)
+                else:
+                    fallback_trees = [
+                        t for t in group_trees if callable(getattr(t, "pin_session", None))
+                    ]
+            if fallback_trees:
+                fallback_trees[0].pin_session(fkey, pinned=False)
+        except Exception:
+            pass
+
+
 def _pre_pin_disk_sessions(
     engine_or_adapter: Any,
     msgs_for_engine: list[dict[str, Any]],
     kw: Mapping[str, Any],
     translated: TranslatedAnthropicRequest,
+    *,
+    added_pins_out: list[tuple[Any, str]] | None = None,
 ) -> list[int] | None:
     """Best-effort pre-generation L2 `disk_store.pin_session` hint for 1st-turn disk persistence."""
     if not translated.cache_breakpoints:
@@ -2161,11 +2335,15 @@ def _pre_pin_disk_sessions(
     prompt_ids = _encode_engine_prompt_ids(engine, msgs_for_engine, kw)
     if not prompt_ids:
         return None
+    from .prefix_tree import ROOT_KEY, chain_key
+
     for pt in disk_trees:
-        if getattr(pt, "disk_store", None) is None:
-            continue
         try:
-            pt.pin_session(prompt_ids, pinned=True)
+            ct = int(getattr(pt, "chunk_tokens", 0) or 0)
+            if ct <= 0 or len(prompt_ids) < ct:
+                continue
+            fkey = chain_key(ROOT_KEY, tuple(int(t) for t in prompt_ids[:ct]))
+            _pre_pin_tree_first_chunk(pt, fkey, added_pins_out)
         except Exception:
             pass
     return prompt_ids
@@ -2255,6 +2433,7 @@ def _auto_pin_cache_breakpoints(
 def _wrap_stream_with_auto_pin(
     stream: Iterator[Any],
     on_populated: Callable[[], None],
+    on_unconsumed: Callable[[], None] | None = None,
 ) -> Iterator[Any]:
     """Yield every chunk from `stream` untouched, invoking `on_populated()` once after first-token prefill."""
     yielded_any = False
@@ -2263,14 +2442,21 @@ def _wrap_stream_with_auto_pin(
             yielded_any = True
             yield chunk
     finally:
-        close_fn = getattr(stream, "close", None)
-        if callable(close_fn):
-            close_fn()
-        if yielded_any:
-            try:
-                on_populated()
-            except Exception:
-                pass
+        try:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                close_fn()
+        finally:
+            if yielded_any:
+                try:
+                    on_populated()
+                except Exception:
+                    pass
+            elif on_unconsumed is not None:
+                try:
+                    on_unconsumed()
+                except Exception:
+                    pass
 
 
 def dispatch_anthropic_messages(
@@ -2313,8 +2499,26 @@ def dispatch_anthropic_messages(
     is_adapter = hasattr(engine_or_adapter, "batcher") and hasattr(engine_or_adapter, "prepare_chat_kwargs")
     engine = getattr(engine_or_adapter, "engine", engine_or_adapter)
 
+    from .server import _engine_thinking_defaults
+
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", None)
-    kw = _gen_kwargs(openai_req, default_whitespace_flexible=default_ws)
+    det_a, dtb_a, unk_a = _engine_thinking_defaults(engine)
+    try:
+        kw = _gen_kwargs(
+            openai_req,
+            default_whitespace_flexible=default_ws,
+            default_deer_early_exit=getattr(engine_or_adapter, "default_deer_early_exit", False),
+            default_budget_closure=getattr(engine_or_adapter, "default_budget_closure", False),
+            default_enable_thinking=det_a,
+            default_thinking_budget=dtb_a,
+            unknown_delegated_defaults=unk_a,
+        )
+    except ValueError as exc:
+        return AnthropicDispatchResult(
+            status=400,
+            payload=build_anthropic_error(str(exc), error_type="invalid_request_error"),
+            headers={"anthropic-version": anthropic_version, "request-id": req_id},
+        )
     kw["use_chat_template"] = True
     kw.pop("batch_size", None)
 
@@ -2328,69 +2532,80 @@ def dispatch_anthropic_messages(
                 headers={"anthropic-version": anthropic_version, "request-id": req_id},
             )
 
-    # Forward canonical tools cleanly when adapter didn't already attach them.
-    msgs_for_engine = list(translated.messages)
-    if translated.tools and "tools" not in kw:
+    # Resolve target dispatch callable once before tools / cache_control / session_id checks
+    # so RollingOpenAIChatAdapter (`stream=True`) and engines with catch-all `**kwargs` (e.g.
+    # `FastQwen3Engine.generate_batch(..., **_ignored_kwargs)`) never crash or silently drop tools.
+    if (
+        translated.stream
+        and hasattr(engine_or_adapter, "dispatcher")
+        and not getattr(engine, "_delegates_generation", False)
+    ):
+        target_fn = engine_or_adapter.generate_chat_stream
+    else:
         target_fn = (
             getattr(engine, "generate_chat_stream", None)
             if translated.stream and callable(getattr(engine, "generate_chat_stream", None))
             else getattr(engine, "generate_batch", None)
         )
-        if _fn_accepts_kwarg_safe(target_fn, "tools"):
+
+    # Forward canonical tools cleanly when adapter didn't already attach them.
+    msgs_for_engine = list(translated.messages)
+    if translated.tools and "tools" not in kw:
+        if _fn_has_explicit_kwarg(target_fn, "tools") or getattr(engine, "_delegates_generation", False):
             kw["tools"] = translated.tools
         else:
             msgs_for_engine = _inject_tools_into_system(msgs_for_engine, translated.tools)
 
-    # If the engine exposes a `prefix_tree` with a `pin_tokens` or `pin_session` hook and
-    # request carries `cache_control` breakpoints, pass hint only if engine explicitly accepts it.
-
-    target_fn = (
-        getattr(engine, "generate_chat_stream", None)
-        if translated.stream and callable(getattr(engine, "generate_chat_stream", None))
-        else getattr(engine, "generate_batch", None)
-    )
+    # If the engine/adapter exposes explicit `cache_control_breakpoints` / `cache_control` / `pin_session`
+    # parameters and request carries `cache_control` breakpoints, forward them for atomic prefill pinning.
     if translated.cache_breakpoints:
-        if _fn_accepts_kwarg_safe(target_fn, "cache_control_breakpoints"):
-            # Only pass if parameter is explicitly declared (not merely **kwargs) to avoid breaking strict mocks
-            try:
-                sig = inspect.signature(target_fn)
-                if "cache_control_breakpoints" in sig.parameters:
-                    kw["cache_control_breakpoints"] = [
-                        {"scope": b.scope, "index": b.index, "block_index": b.block_index, "ttl": b.ttl}
-                        for b in translated.cache_breakpoints
-                    ]
-            except (TypeError, ValueError):
-                pass
+        if _fn_has_explicit_kwarg(target_fn, "cache_control_breakpoints"):
+            kw["cache_control_breakpoints"] = [
+                {"scope": b.scope, "index": b.index, "block_index": b.block_index, "ttl": b.ttl}
+                for b in translated.cache_breakpoints
+            ]
+        if "cache_control" not in kw and _fn_has_explicit_kwarg(target_fn, "cache_control"):
+            best_ttl = (
+                "1h"
+                if any(str(getattr(b, "ttl", "5m")) == "1h" for b in translated.cache_breakpoints)
+                else str(getattr(translated.cache_breakpoints[-1], "ttl", "5m") or "5m")
+            )
+            kw["cache_control"] = {"type": "ephemeral", "ttl": best_ttl}
+        if "pin_session" not in kw and _fn_has_explicit_kwarg(target_fn, "pin_session"):
+            kw["pin_session"] = True
 
     anth_sid = _extract_anthropic_session_id(translated, kw)
-    if anth_sid and "session_id" not in kw and target_fn is not None:
-        try:
-            sig = inspect.signature(target_fn)
-            p = sig.parameters.get("session_id")
-            if p is not None and p.kind in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            ):
-                kw["session_id"] = anth_sid
-        except (TypeError, ValueError):
-            pass
+    if anth_sid and "session_id" not in kw and _fn_has_explicit_kwarg(target_fn, "session_id"):
+        kw["session_id"] = anth_sid
 
-    if translated.stream and hasattr(engine_or_adapter, "dispatcher") and not getattr(engine, "_delegates_generation", False):
-        target_fn = engine_or_adapter.generate_chat_stream
     kw = _preflight_generation(target_fn, openai_req, kw)
     if not is_adapter or (translated.stream and callable(getattr(engine_or_adapter, "generate_chat_stream", None))):
         kw = _filter_supported_kwargs(target_fn, kw)
     else:
         kw.setdefault("_requested_options", _requested_options(openai_req, kw))
     eng_lock = lock if lock is not None else get_engine_lock(engine)
-    precomputed_prompt_ids = _pre_pin_disk_sessions(engine_or_adapter, msgs_for_engine, kw, translated)
+    added_pre_pins: list[tuple[Any, str]] = []
+    precomputed_prompt_ids = _pre_pin_disk_sessions(
+        engine_or_adapter,
+        msgs_for_engine,
+        kw,
+        translated,
+        added_pins_out=added_pre_pins,
+    )
 
     # Streaming path
     if translated.stream:
         telemetry_box: dict[str, Any] = {}
         stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None)
         if callable(stream_fn):
-            raw_stream = stream_fn(msgs_for_engine, **kw)
+            try:
+                raw_stream = stream_fn(msgs_for_engine, **kw)
+            except BaseException:
+                _release_unconsumed_disk_pre_pins(
+                    added_pre_pins,
+                    sibling_trees=_collect_engine_prefix_trees(engine_or_adapter),
+                )
+                raise
             if translated.cache_breakpoints:
                 raw_stream = _wrap_stream_with_auto_pin(
                     raw_stream,
@@ -2400,6 +2615,16 @@ def dispatch_anthropic_messages(
                         kw,
                         translated,
                         precomputed_prompt_ids=precomputed_prompt_ids,
+                    ),
+                    on_unconsumed=(
+                        (
+                            lambda: _release_unconsumed_disk_pre_pins(
+                                added_pre_pins,
+                                sibling_trees=_collect_engine_prefix_trees(engine_or_adapter),
+                            )
+                        )
+                        if added_pre_pins
+                        else None
                     ),
                 )
             sse_iter = iter_anthropic_sse_events(
@@ -2427,21 +2652,31 @@ def dispatch_anthropic_messages(
         if not is_adapter and callable(getattr(engine, "generate_chat_stream", None)):
             def _locked_stream() -> Iterator[Any]:
                 yielded_any = False
-                with eng_lock:
-                    try:
-                        for chunk in engine.generate_chat_stream(msgs_for_engine, **kw):
-                            yielded_any = True
-                            yield chunk
-                    finally:
-                        clear_mlx_arena(256)
-                if yielded_any and translated.cache_breakpoints:
-                    _auto_pin_cache_breakpoints(
-                        engine_or_adapter,
-                        msgs_for_engine,
-                        kw,
-                        translated,
-                        precomputed_prompt_ids=precomputed_prompt_ids,
-                    )
+                try:
+                    with eng_lock:
+                        try:
+                            for chunk in engine.generate_chat_stream(msgs_for_engine, **kw):
+                                yielded_any = True
+                                yield chunk
+                        finally:
+                            clear_mlx_arena(256)
+                finally:
+                    if yielded_any and translated.cache_breakpoints:
+                        try:
+                            _auto_pin_cache_breakpoints(
+                                engine_or_adapter,
+                                msgs_for_engine,
+                                kw,
+                                translated,
+                                precomputed_prompt_ids=precomputed_prompt_ids,
+                            )
+                        except Exception:
+                            pass
+                    elif not yielded_any and added_pre_pins:
+                        _release_unconsumed_disk_pre_pins(
+                            added_pre_pins,
+                            sibling_trees=_collect_engine_prefix_trees(engine_or_adapter),
+                        )
 
             sse_iter = iter_anthropic_sse_events(
                 translated.model,
@@ -2466,14 +2701,21 @@ def dispatch_anthropic_messages(
             )
 
         # Fallback: non-streaming engine wrapped into Anthropic SSE
-        if is_adapter:
-            item, stats = engine_or_adapter.batcher.submit(msgs_for_engine, **kw)
-        else:
-            with eng_lock:
-                res = engine.generate_batch([msgs_for_engine], **kw)
-                clear_mlx_arena(256)
-            item = res.items[0]
-            stats = dict(getattr(res, "stats", {}) or {})
+        try:
+            if is_adapter:
+                item, stats = engine_or_adapter.batcher.submit(msgs_for_engine, **kw)
+            else:
+                with eng_lock:
+                    res = engine.generate_batch([msgs_for_engine], **kw)
+                    clear_mlx_arena(256)
+                item = res.items[0]
+                stats = dict(getattr(res, "stats", {}) or {})
+        except BaseException:
+            _release_unconsumed_disk_pre_pins(
+                added_pre_pins,
+                sibling_trees=_collect_engine_prefix_trees(engine_or_adapter),
+            )
+            raise
 
         if translated.cache_breakpoints:
             _auto_pin_cache_breakpoints(
@@ -2508,14 +2750,21 @@ def dispatch_anthropic_messages(
         )
 
     # Non-streaming path
-    if is_adapter:
-        item, stats = engine_or_adapter.batcher.submit(msgs_for_engine, **kw)
-    else:
-        with eng_lock:
-            res = engine.generate_batch([msgs_for_engine], **kw)
-            clear_mlx_arena(256)
-        item = res.items[0]
-        stats = dict(getattr(res, "stats", {}) or {})
+    try:
+        if is_adapter:
+            item, stats = engine_or_adapter.batcher.submit(msgs_for_engine, **kw)
+        else:
+            with eng_lock:
+                res = engine.generate_batch([msgs_for_engine], **kw)
+                clear_mlx_arena(256)
+            item = res.items[0]
+            stats = dict(getattr(res, "stats", {}) or {})
+    except BaseException:
+        _release_unconsumed_disk_pre_pins(
+            added_pre_pins,
+            sibling_trees=_collect_engine_prefix_trees(engine_or_adapter),
+        )
+        raise
 
     if translated.cache_breakpoints:
         _auto_pin_cache_breakpoints(

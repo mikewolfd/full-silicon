@@ -204,7 +204,7 @@ def test_confidence_gated_zoom_skips_clean_and_guards_table_overlap_cpu(
     img = Image.new("RGB", (800, 1000), "white")
     vis = _sample_vision_table()
     # Mixed prose+table page (>=15 non-table prose words) so OCR-8/OCR-13 post-decode guard applies
-
+    # (`fs-043a` pre-decode pure-table skip intentionally bypasses prose-free tables).
     prose_intro = (
         "Quarterly department expense reconciliation summary prepared by finance operations "
         "covering operating expenses across regional offices during the reporting period.\n\n"

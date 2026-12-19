@@ -1,4 +1,13 @@
-"""Pure-CPU regression tests for: aligned `k_eq_v` V-only K reconstruction in `prefill_prefix` / `extend_prefix_kv`."""
+"""Pure-CPU regression tests for `fs-ef3o`: aligned `k_eq_v` V-only K reconstruction in `prefill_prefix` / `extend_prefix_kv`.
+
+Verifies on `mx.cpu` (zero GPU lock, zero downloads, `< 1 s`):
+- On `k_eq_v=True` V-only-eligible global layers (`D=512`, `8:1` GQA, `rotary_dims=128`), `prefill_prefix` and
+  incremental `extend_prefix_kv` invoke `reconstruct_k_from_v_norm` for `s0 > 0` chunks (skipping `s0 == 0`)
+  and match `_prefill_early14_slot_group` at 0.0 ULP across all SWA + global V-only KV layers.
+- Negative control: bypassing aligned K reconstruction inside `prefill_prefix` breaks exactness at `s0 >= chunk_sz`.
+- Zero-overhead guard: `reconstruct_k_from_v_norm` is never invoked on `k_eq_v=False` checkpoints (E2B/E4B)
+  or when `FAST_GEMMA4_DISABLE_KEQV_V_ONLY=1`.
+"""
 
 from __future__ import annotations
 
@@ -242,7 +251,7 @@ def test_prefill_prefix_and_extend_align_keqv_v_only_with_slot_path_cpu(
     cpu_keqv_kernels: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """: `prefill_prefix` and `extend_prefix_kv` reconstruct K from stored V for `s0 > 0` on V-only layers."""
+    """`fs-ef3o`: `prefill_prefix` and `extend_prefix_kv` reconstruct K from stored V for `s0 > 0` on V-only layers."""
     prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:

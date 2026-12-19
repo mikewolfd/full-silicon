@@ -10,6 +10,7 @@ import mlx.nn as nn
 from fast_shared.moe_router_metal import (
     moe_gate_logits_fp32 as _shared_moe_gate_logits_fp32,
 )
+from fast_shared.rope_q064 import ROPE_Q064_MSL_HEADER
 
 _TWO_PI_OVER_2P64: float = (2.0 * math.pi) / float(1 << 64)
 
@@ -695,12 +696,9 @@ _QSA_PREP = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 32) {
-        ulong w = ulong(w_u32[2u * tid]) | (ulong(w_u32[2u * tid + 1u]) << 32);
-        ulong pos_u = ulong(long(pos_arr[t]));
-        long ph_s = as_type<long>(pos_u * w);
-        float angle = float(ph_s) * TWO_PI_OVER_2P64;
-        float c;
-        float s = metal::sincos(angle, c);
+        uint2 step_lh = rope_q064_load_step2(w_u32, tid);
+        float c, s;
+        rope_q064_sincos_i32(int(pos_arr[t]), step_lh, c, s);
         float a = float(sh[tid]);
         float z = float(sh[tid + 32]);
         dst[tid] = bfloat(a * c - z * s);
@@ -875,11 +873,12 @@ def _kernel(name):
         ),
     }
     inputs, outputs, source = specs[name]
+    header = _SIGMOID + ROPE_Q064_MSL_HEADER if name == "qsa_prep" else _SIGMOID
     return mx.fast.metal_kernel(
         name=f"qwen4_b1_{name}",
         input_names=inputs,
         output_names=outputs,
-        header=_SIGMOID,
+        header=header,
         source=source,
     )
 
@@ -1093,7 +1092,7 @@ def moe_gate_logits_fp32(x, gate_weight, *, bias=None):
 
 
 def moe_route_fp32(logits_f32, x, sg_weight):
-    """Fused FP32 MoE router softmax + top-8 + norm + shared gate across ALL `M >= 1`."""
+    """Fused FP32 MoE router softmax + top-8 + norm + shared gate across ALL `M >= 1` (`fs-twp1`)."""
     logits_c = mx.contiguous(logits_f32)
     x_c = mx.contiguous(x)
     m = int(x_c.shape[0])

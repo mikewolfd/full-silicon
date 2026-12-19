@@ -73,6 +73,7 @@ def test_gpu_argmax_nan_and_conf_parity_across_dtypes_cpu(dtype: mx.Dtype) -> No
                 float(stats_np[r, 0]),
                 float(stats_np[r, 1]),
                 float(stats_np[r, 2]),
+                float(stats_np[r, 3]),
             )
             ref_lp, ref_margin = _np_logprob_margin(x_np[r], expected_idx)
             assert lp == pytest.approx(ref_lp, abs=1e-4)
@@ -88,6 +89,7 @@ def test_gpu_argmax_nan_and_conf_parity_across_dtypes_cpu(dtype: mx.Dtype) -> No
             float(v1_stats[0, 0].item()),
             float(v1_stats[0, 1].item()),
             float(v1_stats[0, 2].item()),
+            float(v1_stats[0, 3].item()),
         )
         assert lp1 == pytest.approx(0.0, abs=1e-5)
         assert mar1 == 0.0
@@ -168,11 +170,12 @@ def test_verify_draft_sequence_b1_gpu_fn_matches_cpu_fn() -> None:
         def _pick_gpu(
             _i: int,
             top1_idx: int,
-            stats: tuple[float, float, float] | None,
+            stats: tuple[float, float, float, float] | tuple[float, float, float] | None,
             _lazy_fn: Any,
         ) -> int:
             assert stats is not None and top1_idx >= 0
-            seen_gpu_stats.append(stats_to_logprob_margin(stats[0], stats[1], stats[2]))
+            assert len(stats) == 4
+            seen_gpu_stats.append(stats_to_logprob_margin(stats[0], stats[1], stats[2], stats[3]))
             return int(top1_idx)
 
         em_cpu, _, m_cpu = verify_draft_sequence_b1(

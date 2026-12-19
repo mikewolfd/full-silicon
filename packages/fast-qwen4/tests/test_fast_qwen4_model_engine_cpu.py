@@ -134,7 +134,7 @@ def test_config_parsing_and_cached_metadata(cfg):
     assert any(key.endswith("switch_mlp.gate_proj.scales") for key in keys)
 
 
-@pytest.mark.parametrize("mode", ["fp32", "bf16", "int8_blk32"])
+@pytest.mark.parametrize("mode", ["fp32", "bf16", "int8_blk32", "int8_ef4"])
 def test_gdn_reference_and_storage(cfg, mode):
     layer = Qwen4GatedDeltaNet(cfg, layer_idx=2)
     layer.apply(lambda w: w.astype(mx.bfloat16))
@@ -697,6 +697,7 @@ def test_loop_abort_calibration(toy_dir):  # noqa: F811
     assert not _is_repeat_abort(open_ids, Accepting(), tok)
     assert not _is_repeat_abort(open_ids, None, tok)
 
+    # `fs-noar`: non-consecutive structural LaTeX/Markdown/code repetitions MUST NOT abort or penalize
     from fast_shared.grammar import compute_loop_breaker_penalties
 
     class _StrTok:
@@ -934,3 +935,68 @@ def test_switch_glu_contiguous_lhs_matches_indexed(cfg):
     )
     expected = values[mx.argsort(order)].reshape(*ids.shape, cfg.hidden_size)
     closish(switch(x, ids), expected)
+
+
+def test_qwen4_engine_indexer_mode_32b_plumbing_cpu(cfg, toy_dir):
+    """Verify `fs-jmrp`: `Qwen4LanguageModel.make_cache` and `FastQwen4Engine` plumb `indexer_mode` & `mrope` guard."""
+    cfg_128 = replace(cfg, indexer_head_dim=128)
+    model = Qwen4LanguageModel(cfg_128)
+    tok = Qwen4Tokenizer(toy_dir)
+
+    # Default make_cache keeps bf16 indexer with zero 32B sketch state
+    c_def = model.make_cache(64)
+    assert c_def.layers[1].indexer_mode == "bf16"
+    assert c_def.layers[1]._indexer_32b is None
+
+    # Opt-in rb2_112_32b & composed_jensen_32b construct QSAIndexer32BCache
+    c_rb = model.make_cache(64, indexer_mode="rb2_112_32b")
+    assert c_rb.layers[1].indexer_mode == "rb2_112_32b"
+    assert c_rb.layers[1]._indexer_32b is not None
+
+    c_cmp = model.make_cache(64, indexer_mode="composed_jensen_32b", indexer_jensen_beta=0.35)
+    assert c_cmp.layers[1].indexer_mode == "composed_jensen_32b"
+    assert c_cmp.layers[1]._indexer_32b is not None
+    assert c_cmp.layers[1]._indexer_32b.jensen_beta == pytest.approx(0.35)
+
+    # Validation on FastQwen4Engine.__init__
+    with pytest.raises(ValueError, match="indexer_mode"):
+        FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="bad_mode")
+    with pytest.raises(ValueError, match="indexer_jensen_beta"):
+        FastQwen4Engine(
+            model=model,
+            tokenizer=tok,
+            load_mtp=False,
+            indexer_mode="composed_jensen_32b",
+            indexer_jensen_beta=-0.1,
+        )
+
+    # Engine _make_b1_cache preserves rb2_112_32b across MRoPE, downgrades composed_jensen_32b on MRoPE
+    eng_cmp = FastQwen4Engine(
+        model=model,
+        tokenizer=tok,
+        load_mtp=False,
+        indexer_mode="composed_jensen_32b",
+        indexer_jensen_beta=0.25,
+    )
+    try:
+        c_txt = eng_cmp._make_b1_cache(64, mrope=False)
+        assert c_txt.layers[1].indexer_mode == "composed_jensen_32b"
+        assert c_txt.layers[1]._indexer_32b is not None
+        c_vlm = eng_cmp._make_b1_cache(64, mrope=True)
+        assert c_vlm.layers[1].indexer_mode == "bf16"
+        assert c_vlm.layers[1]._indexer_32b is None
+    finally:
+        eng_cmp.close()
+
+    eng_rb = FastQwen4Engine(
+        model=model,
+        tokenizer=tok,
+        load_mtp=False,
+        indexer_mode="rb2_112_32b",
+    )
+    try:
+        c_vlm_rb = eng_rb._make_b1_cache(64, mrope=True)
+        assert c_vlm_rb.layers[1].indexer_mode == "rb2_112_32b"
+        assert c_vlm_rb.layers[1]._indexer_32b is not None
+    finally:
+        eng_rb.close()

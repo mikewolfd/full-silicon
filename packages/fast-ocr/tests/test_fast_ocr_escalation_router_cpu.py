@@ -1,4 +1,4 @@
-"""CPU unit tests for PDF confidence escalation upgrade in `AutoOCRPipeline`."""
+"""CPU unit tests for `fs-iz0d` PDF confidence escalation upgrade in `AutoOCRPipeline`."""
 
 from __future__ import annotations
 

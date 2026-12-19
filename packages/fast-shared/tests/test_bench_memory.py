@@ -369,7 +369,7 @@ def test_collect_daemon_four_bucket_metrics_and_cold_warm_split_cpu() -> None:
 
 
 def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-
+    """Verify `fs-jp3b`: DRAM BW sanity helper catches >1.05x out-of-cache DCE/cache-hit & stays silent otherwise."""
     import numpy as np
     import fast_shared.bench as bench_mod
 
@@ -397,7 +397,7 @@ def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu(monkeypatch
         res_unk = check_roofline_bw_sanity(700.0, 128 * mib, hw={"brand": unknown_brand})
         assert res_unk["ok"] is True and res_unk["suspect"] is False and res_unk["host_peak_dram_gb_s"] is None
 
-
+    # 2. Triggers above 1.05x on out-of-cache working sets (reproducing fs-rl2s M4 Pro DCE cases + numpy scalars).
     dense_dce = check_roofline_bw_sanity(
         np.float32(623.14),
         np.int64(53 * mib),
@@ -592,3 +592,4 @@ def test_interleaved_abba_emits_roofline_bw_sanity_warnings_cpu(monkeypatch: pyt
     assert res_ok["roofline_bw_warnings"] == []
     assert res_cache["roofline_bw_warnings"] == []
     assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+

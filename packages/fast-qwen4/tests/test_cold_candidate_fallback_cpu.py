@@ -1,4 +1,4 @@
-"""CPU regression tests for O(K) cold-head candidate grammar fallback in fast-qwen4."""
+"""CPU regression tests for O(K) cold-head candidate grammar fallback in fast-qwen4 (`fs-9pxn`)."""
 
 from __future__ import annotations
 

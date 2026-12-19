@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests for Part 1 (FW-5, FW-6, FW-8/9, and d105366a residuals)."""
+"""Pure-CPU regression tests for fs-w55c Part 1 (FW-5, FW-6, FW-8/9, and d105366a residuals)."""
 
 from __future__ import annotations
 

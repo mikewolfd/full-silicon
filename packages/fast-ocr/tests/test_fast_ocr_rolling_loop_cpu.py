@@ -263,7 +263,7 @@ def test_detect_catastrophic_token_loop_separator_and_table_guardrails_cpu() -> 
 
 
 def test_detect_catastrophic_token_loop_incrementing_clauses_and_long_tail_cpu() -> None:
-    """Catch incrementing numbered-clause loops without false-flagging diverse numbered lists."""
+    """Catch incrementing numbered-clause loops (fs-kjnd) without false-flagging diverse numbered lists."""
     # Build a token mapping where each numbered GDPR-like clause is ~22 tokens with incrementing numbers.
     vocab: dict[int, str] = {
         1: "\n",
@@ -1194,3 +1194,6 @@ def test_q4_quarot_equal_len_speculative_step_then_diverged_step_and_ragged_rewi
             qc_sh.scatter_decode_and_rewind([16], [1], 16, 1, 1)
     finally:
         mx.set_default_device(prev_dev)
+
+
+

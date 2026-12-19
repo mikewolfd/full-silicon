@@ -1,4 +1,4 @@
-"""Pure-CPU deterministic tests for `fast_shared.moe_router_metal`"""
+"""Pure-CPU deterministic tests for `fast_shared.moe_router_metal` (`fs-n9uj`)."""
 
 from __future__ import annotations
 

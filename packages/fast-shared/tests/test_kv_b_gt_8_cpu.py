@@ -1,4 +1,4 @@
-
+"""Zero-proxy CPU & Metal tests for `fs-iw0g` (B>8 dequant-scratch cap) and `fs-k7w2` (B>=4 D=128, ragged, Hydragen, Sink8+Hot32)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 
 from fast_shared._kv_decode_metal import (
+    _choose_num_splits,
+    can_use_flash_decode_quant_gqa_metal,
+    flash_decode_quant_gqa_metal,
     merge_attention_lse_log2,
 )
 from fast_shared.kv_quant import (
@@ -68,7 +71,7 @@ def _fp32_sdpa_ref(
 
 
 def test_fs_iw0g_batch_and_byte_budget_eval_guard_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-
+    """Verify `fs-iw0g` gates on `B * needed >= 8192` / byte budget & batch-chunks with 0.0 drift."""
     assert DEFAULT_DEQUANT_EVAL_TOKEN_THRESHOLD == 8192
     assert DEFAULT_DEQUANT_EVAL_BYTES_THRESHOLD == 32 * 1024 * 1024
     assert DEFAULT_DEQUANT_BATCH_CHUNK_BYTES >= 64 * 1024 * 1024
@@ -196,6 +199,60 @@ def test_fs_iw0g_batch_and_byte_budget_eval_guard_cpu(monkeypatch: pytest.Monkey
             assert float(np.max(np.abs(got_rw[bi : bi + 1] - ref_bi))) < 2e-2
 
 
+def test_fs_k7w2_d128_batch_dispatch_and_direct_splits_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `fs-k7w2` (a/b/c): D=128 B>=4 flip with sp==1 direct epilogue, B=1 guard, ragged & broadcast gates."""
+    with mx.stream(mx.cpu):
+        # Calibrated Split-K selector: B=4 uses sp==2 (64 TGs, 1.08x on M5), B>=8..32 uses direct sp==1 epilogue (1.25-1.29x)
+        assert _choose_num_splits(4, 4, 1, 4096, n_gqa_tiles=2, head_dim=128) == 2
+        assert _choose_num_splits(8, 4, 1, 4096, n_gqa_tiles=2, head_dim=128) == 1
+        assert _choose_num_splits(16, 4, 1, 4096, n_gqa_tiles=2, head_dim=128) == 1
+        assert _choose_num_splits(32, 4, 1, 4096, n_gqa_tiles=2, head_dim=128) == 1
+
+        # Simulate GPU device to test dispatch gate deterministically on CPU without touching GPU lock
+        monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+        monkeypatch.setattr(mx, "default_device", lambda: mx.Device(mx.DeviceType.gpu, 0))
+
+        # B=1 D=128 L=4096 Q4 (no window, no ragged) remains guarded False (avoids 0.91x regression)
+        q1_128 = mx.zeros((1, 32, 1, 128), dtype=mx.bfloat16)
+        kw1 = mx.zeros((1, 4, 4096, 16), dtype=mx.uint32)
+        ks1 = mx.zeros((1, 4, 4096, 2), dtype=mx.bfloat16)
+        assert not can_use_flash_decode_quant_gqa_metal(
+            q1_128, (kw1, ks1, ks1), (kw1, ks1, ks1), k_bits=4, v_bits=4
+        )
+
+        # B>=4 D=128 L=4096 Q4 enabled!
+        for b_sz in (4, 16, 32):
+            qb = mx.zeros((b_sz, 32, 1, 128), dtype=mx.bfloat16)
+            kwb = mx.zeros((b_sz, 4, 4096, 16), dtype=mx.uint32)
+            ksb = mx.zeros((b_sz, 4, 4096, 2), dtype=mx.bfloat16)
+            assert can_use_flash_decode_quant_gqa_metal(
+                qb, (kwb, ksb, ksb), (kwb, ksb, ksb), k_bits=4, v_bits=4
+            )
+            # Zero-copy [1, H_kv, L_shared, ...] shared-prefix KV broadcast also enabled!
+            assert can_use_flash_decode_quant_gqa_metal(
+                qb, (kw1, ks1, ks1), (kw1, ks1, ks1), k_bits=4, v_bits=4, return_lse=True
+            )
+
+        # 1D ragged seq_lens accepted on both D=128 and D=256 (avoids 4D mask fallback!)
+        q16_128 = mx.zeros((16, 32, 1, 128), dtype=mx.bfloat16)
+        kw16_s = mx.zeros((16, 4, 512, 16), dtype=mx.uint32)
+        ks16_s = mx.zeros((16, 4, 512, 2), dtype=mx.bfloat16)
+        assert can_use_flash_decode_quant_gqa_metal(
+            q16_128, (kw16_s, ks16_s, ks16_s), (kw16_s, ks16_s, ks16_s),
+            k_bits=4, v_bits=4, seq_lens=[64 + i * 16 for i in range(16)],
+        )
+        # Mismatched KV batch dim (neither 1 nor B) or simultaneous seq_lens + row_ends rejected
+        kw2 = mx.zeros((2, 4, 512, 16), dtype=mx.uint32)
+        ks2 = mx.zeros((2, 4, 512, 2), dtype=mx.bfloat16)
+        assert not can_use_flash_decode_quant_gqa_metal(
+            q16_128, (kw2, ks2, ks2), (kw2, ks2, ks2), k_bits=4, v_bits=4
+        )
+        assert not can_use_flash_decode_quant_gqa_metal(
+            q16_128, (kw16_s, ks16_s, ks16_s), (kw16_s, ks16_s, ks16_s),
+            k_bits=4, v_bits=4, seq_lens=[100] * 16, row_ends=[100] * 16,
+        )
+
+
 def test_fs_k7w2_ragged_right_padding_zero_pad_sink_and_hot32_cpu() -> None:
     """Verify right-padded `write_ragged` + `append_ragged` + `attend`: 0 PAD sink corruption, per-slot Hot32, exact parity."""
     with mx.stream(mx.cpu):
@@ -231,7 +288,7 @@ def test_fs_k7w2_ragged_right_padding_zero_pad_sink_and_hot32_cpu() -> None:
                 assert cache.row_hot_lens is not None and cache.row_hot_lens[bi] == h_i
                 assert float(mx.max(mx.abs(cache.k_hot[bi, :, :h_i, :] - k_mx[bi, :, ln - h_i : ln, :])).item()) == 0.0
 
-
+        # 2. Verify decode step (append_ragged via attend) including active_mask (freeze row 0 at 0)
         q_dec = mx.array((rng.standard_normal((b, h_q, 1, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
         kn_dec = mx.array((rng.standard_normal((b, h_kv, 1, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
         vn_dec = mx.array((rng.standard_normal((b, h_kv, 1, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
@@ -239,7 +296,7 @@ def test_fs_k7w2_ragged_right_padding_zero_pad_sink_and_hot32_cpu() -> None:
         out_dec = cache.attend(q_dec, kn_dec, vn_dec, scale=scale, mask="causal", active_mask=active)
         mx.eval(out_dec)
         got = np.array(out_dec.astype(mx.float32))
-        assert float(np.max(np.abs(got[0]))) == 0.0
+        assert float(np.max(np.abs(got[0]))) == 0.0  # empty frozen row 0 -> exact zero, no NaN
         for bi in range(1, b):
             kr, vr = cache.fetch_dequantized_row(bi, out_dtype=mx.float32)
             mx.eval(kr, vr)
@@ -418,3 +475,43 @@ def test_fs_k7w2_sink8_vs_sink4_outlier_protection_cpu() -> None:
         err_s4 = float(mx.max(mx.abs(k4[:, :, 4:8, :] - k_mx[:, :, 4:8, :])).item())
         assert err_s8 == 0.0
         assert err_s4 > 0.05
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Metal GPU required for B>8 FlashDecoding parity check",
+)
+@pytest.mark.parametrize("d,h_q,h_kv,b", [(128, 32, 4, 16), (256, 16, 4, 16)])
+def test_fs_k7w2_b_gt_8_direct_ragged_and_shared_prefix_gpu(d: int, h_q: int, h_kv: int, b: int) -> None:
+    """Metal GPU parity for `sp==1` direct epilogue, ragged right-padding + `Sink8+Hot32`, and zero-copy shared prefix."""
+    rng = np.random.default_rng(9000 + d + b)
+    scale = 1.0 / math.sqrt(d)
+    l_pre, l_suf = 256, 160
+    q_mx = mx.array((rng.standard_normal((b, h_q, 1, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+    k_pre = mx.array((rng.standard_normal((1, h_kv, l_pre, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+    v_pre = mx.array((rng.standard_normal((1, h_kv, l_pre, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+    k_suf = mx.array((rng.standard_normal((b, h_kv, l_suf, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+    v_suf = mx.array((rng.standard_normal((b, h_kv, l_suf, d)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+
+    c_pre = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+    c_pre.write(k_pre, v_pre)
+    c_b = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+    c_b.attach_shared_prefix(c_pre)
+    suf_lens = [0 if i == 0 else min(l_suf - 1, 12 + i * 9) for i in range(b)]
+    c_b.write_ragged(k_suf[:, :, :-1, :], v_suf[:, :, :-1, :], suf_lens)
+    out = c_b.attend(q_mx, k_suf[:, :, -1:, :], v_suf[:, :, -1:, :], scale=scale, mask="causal", active_mask=[ln > 0 for ln in suf_lens])
+    mx.eval(out)
+    got = np.array(out.astype(mx.float32))
+    for bi in range(b):
+        kr, vr = c_b.fetch_dequantized_row(bi, out_dtype=mx.float32)
+        mx.eval(kr, vr)
+        ref_i = _fp32_sdpa_ref(np.array(q_mx[bi : bi + 1].astype(mx.float32)), np.array(kr), np.array(vr), scale=scale)
+        assert float(np.max(np.abs(got[bi : bi + 1] - ref_i))) <= 1.2e-2
+
+    # Direct sp==1 epilogue vs Split-K sp==4 parity
+    qk = mx.quantize(k_suf, group_size=64, bits=4)
+    qv = mx.quantize(v_suf, group_size=64, bits=4)
+    o_sp1 = flash_decode_quant_gqa_metal(q_mx, qk, qv, scale=scale, k_bits=4, v_bits=4, num_splits=1)
+    o_sp4 = flash_decode_quant_gqa_metal(q_mx, qk, qv, scale=scale, k_bits=4, v_bits=4, num_splits=4)
+    mx.eval(o_sp1, o_sp4)
+    assert float(mx.max(mx.abs(o_sp1.astype(mx.float32) - o_sp4.astype(mx.float32))).item()) <= 1e-2

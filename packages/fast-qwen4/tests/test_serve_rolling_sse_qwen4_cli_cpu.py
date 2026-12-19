@@ -1,4 +1,4 @@
-"""Pure-CPU smoke tests for `fast-qwen4 serve --rolling-sse` & `--idle-unload-sec` Part B)."""
+"""Pure-CPU smoke tests for `fast-qwen4 serve --rolling-sse` & `--idle-unload-sec` (`fs-vvwb` Part B)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class _FakeQwen4Model:
     def __init__(self) -> None:
         self.config = SimpleNamespace(num_experts=256, eos_id=151645, linear_key_head_dim=128)
 
-    def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_blk32") -> SimpleNamespace:
+    def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4") -> SimpleNamespace:
         return SimpleNamespace(capacity=capacity, b_slots=b_slots, gdn_state_mode=gdn_state_mode, _is_numpy_mock=True)
 
     def forward_streams(self, *args: Any, **kwargs: Any) -> np.ndarray:

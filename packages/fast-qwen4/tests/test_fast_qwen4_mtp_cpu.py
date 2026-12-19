@@ -1,4 +1,4 @@
-"""CPU unit, parity, and rollback tests for Qwen4 Lightning MTP / `QW4-2b`)."""
+"""CPU unit, parity, and rollback tests for Qwen4 Lightning MTP (`fs-5bns` / `QW4-2b`)."""
 
 from __future__ import annotations
 
@@ -666,8 +666,8 @@ def _install_scripted_mtp(model: _ScriptedMtpModel) -> None:
 
 
 def test_gate_and_lazy_load(tmp_path, monkeypatch, toy_dir):
-    # Hardware table: Apple9 prose=4 / JSON=3; Apple10 NAX 3/3; unknown/M3=0; false NAX != M4.
-    assert recommended_mtp_draft_k(1, has_grammar=False, hw=_apple9_hw()) == 4
+    # Hardware table: Apple9 3/3 (fs-riwi); Apple10 NAX 3/3; unknown/M3=0; false NAX != M4.
+    assert recommended_mtp_draft_k(1, has_grammar=False, hw=_apple9_hw()) == 3
     assert recommended_mtp_draft_k(1, has_grammar=True, hw=_apple9_hw()) == 3
     assert recommended_mtp_draft_k(1, has_grammar=False, hw=_apple10_hw()) == 3
     assert recommended_mtp_draft_k(1, has_grammar=True, hw=_apple10_hw()) == 3
@@ -705,7 +705,7 @@ def test_gate_and_lazy_load(tmp_path, monkeypatch, toy_dir):
     assert probe_calls == []
 
     # Probe is cached once for B == 1.
-    assert recommended_mtp_draft_k(1, has_grammar=False) == 4
+    assert recommended_mtp_draft_k(1, has_grammar=False) == 3
     assert recommended_mtp_draft_k(1, has_grammar=True) == 3
     assert len(probe_calls) == 1
 
@@ -1032,7 +1032,7 @@ def test_drafter_reference_alignment(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("gdn_mode", ["fp32", "int8_blk32"])
+@pytest.mark.parametrize("gdn_mode", ["fp32", "int8_blk32", "int8_ef4"])
 @pytest.mark.parametrize("kv_mode", ["bf16", "q8"])
 @pytest.mark.parametrize("fp32_router", [False, True])
 def test_verify_equals_sequential(tmp_path, gdn_mode, kv_mode, fp32_router):
@@ -1691,8 +1691,8 @@ def test_atomic_rollback_and_tail(tmp_path, monkeypatch, toy_dir):
     cand = [20, 21, 22, 23]
     next_tok = 35
     for keep_c in range(len(cand) + 1):
-        c_ref = model.make_cache(32, gdn_state_mode="int8_blk32", kv_mode="q8")
-        c_tx = model.make_cache(32, gdn_state_mode="int8_blk32", kv_mode="q8")
+        c_ref = model.make_cache(32, gdn_state_mode="int8_ef4", kv_mode="q8")
+        c_tx = model.make_cache(32, gdn_state_mode="int8_ef4", kv_mode="q8")
         for pos, tid in enumerate(prefix):
             arr = np.array([[tid]], dtype=np.int32)
             p_mx = mx.array([[pos]], dtype=mx.int32)
@@ -1748,8 +1748,8 @@ def test_atomic_rollback_and_tail(tmp_path, monkeypatch, toy_dir):
     # C. Injected failures after EVERY mutation stage (_commit_qsa, _commit_gdn, _commit_ple,
     #    mtp_tracker.commit, and mid-acceptance JSON matcher rollback)!
     for fail_stage in ("_commit_gdn", "_commit_ple"):
-        c_fail = model.make_cache(32, gdn_state_mode="int8_blk32", kv_mode="q8")
-        c_clean = model.make_cache(32, gdn_state_mode="int8_blk32", kv_mode="q8")
+        c_fail = model.make_cache(32, gdn_state_mode="int8_ef4", kv_mode="q8")
+        c_clean = model.make_cache(32, gdn_state_mode="int8_ef4", kv_mode="q8")
         for pos, tid in enumerate(prefix):
             arr = np.array([[tid]], dtype=np.int32)
             p_mx = mx.array([[pos]], dtype=mx.int32)
@@ -1787,7 +1787,7 @@ def test_atomic_rollback_and_tail(tmp_path, monkeypatch, toy_dir):
         helper = Qwen4GrammarHelper(tok, schema_rb, eng_rb.new_to_old)
         matcher = helper.new_matcher()
         p_ids = tok.encode("rollback") + list(helper.upfront_ff)
-        c_rb = model.make_cache(64, gdn_state_mode="int8_blk32", kv_mode="q8")
+        c_rb = model.make_cache(64, gdn_state_mode="int8_ef4", kv_mode="q8")
         tr_rb = _MtpDraftTracker(model, 64)
         last_s = eng_rb._prefill_with_streams(p_ids, c_rb, tr_rb)
         pre_target_snap = _b1_cache_snapshot(c_rb)
@@ -1869,7 +1869,7 @@ def test_atomic_rollback_and_tail(tmp_path, monkeypatch, toy_dir):
         com_id = tok.encode(",")[0]
         matcher2.consume_token(dig_id)
         p_ids2 = tok.encode("rb") + list(helper_ff.upfront_ff) + [dig_id]
-        c_rb2 = model.make_cache(64, gdn_state_mode="int8_blk32", kv_mode="q8")
+        c_rb2 = model.make_cache(64, gdn_state_mode="int8_ef4", kv_mode="q8")
         tr_rb2 = _MtpDraftTracker(model, 64)
         last_s2 = eng_rb._prefill_with_streams(p_ids2, c_rb2, tr_rb2)
         pre_target_snap2 = _b1_cache_snapshot(c_rb2)
@@ -1897,7 +1897,7 @@ def test_atomic_rollback_and_tail(tmp_path, monkeypatch, toy_dir):
             m_ref2.consume_token(dig_id)
             m_ref2.consume_token(com_id)
             p_ids2.append(com_id)
-            c_rb2 = model.make_cache(64, gdn_state_mode="int8_blk32", kv_mode="q8")
+            c_rb2 = model.make_cache(64, gdn_state_mode="int8_ef4", kv_mode="q8")
             tr_rb2 = _MtpDraftTracker(model, 64)
             last_s2 = eng_rb._prefill_with_streams(p_ids2, c_rb2, tr_rb2)
             pre_target_snap2 = _b1_cache_snapshot(c_rb2)
@@ -2109,7 +2109,12 @@ def test_atomic_rollback_and_tail(tmp_path, monkeypatch, toy_dir):
 
     with FastQwen4Engine(model=biased_model, tokenizer=tok) as eng_det:
         off_det = FastQwen4RollingEngine(
-            eng_det, b_slots=3, refill_min=1, max_ff_drain=1, speculative=False
+            eng_det,
+            b_slots=3,
+            refill_min=1,
+            max_ff_drain=1,
+            ff_coalesce_max_tokens=1,
+            speculative=False,
         )
         res_det_off = off_det.generate_batch(
             prompts_4,
@@ -2123,7 +2128,12 @@ def test_atomic_rollback_and_tail(tmp_path, monkeypatch, toy_dir):
         saw_b1_with_nonempty_ffq = [False]
 
         on_det = FastQwen4RollingEngine(
-            eng_det, b_slots=3, refill_min=1, max_ff_drain=1, speculative=True
+            eng_det,
+            b_slots=3,
+            refill_min=1,
+            max_ff_drain=1,
+            ff_coalesce_max_tokens=1,
+            speculative=True,
         )
         orig_pw = on_det._prefill_window
         orig_ex = on_det.extract_b1_state

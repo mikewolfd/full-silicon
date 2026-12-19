@@ -212,3 +212,4 @@ def test_fast_gemma4_new_without_mpp_attr_falls_back_cpu() -> None:
         np.testing.assert_allclose(np.asarray(got.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), rtol=0, atol=0)
     finally:
         mx.set_default_device(prev_dev)
+

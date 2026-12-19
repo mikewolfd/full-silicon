@@ -1,4 +1,19 @@
-'Zero-MLX OCR conservation guard helpers (contraction-aware math exemption & optical Nyquist gate).'
+"""Zero-MLX OCR conservation guard helpers (contraction-aware math exemption & optical Nyquist gate).
+
+Provides read-only CPU primitives verified in ``fs-lzrb`` and consumed by ``fs-np6g``:
+  1. Contraction- and part-number-aware Vision-side math exemption (``is_math_exempt_line``)
+     that keeps English contractions/names (``Let's``, ``don't``, ``O'Brien's``) and
+     alphanumeric part numbers (``10D180L``, ``T4789``) intact while preserving trailing math
+     prime notation (``x' + y' = z'``, ``f'(x)``).
+  2. Optical Nyquist pixel-height estimator (``compute_median_line_px_height``) and ANE OOD
+     abstention gate (``evaluate_ane_ood_guard``) with IEEE-754 boundary tolerance
+     (``med_line_px_h < (min_med_px_h - 1e-6)``).
+  3. Read-only composite guard combiner (``evaluate_composite_ocr_guard``) ensuring ANE OOD
+     abstention suppresses ONLY the ANE omission deficit (``D_clust``) and NEVER suppresses
+     ``table_row_alignment_drift`` or ``flagged_truncation`` (``finish_reason == "length"``).
+
+Zero MLX, zero GPU; uses Python stdlib + local ``fast_ocr`` table/type helpers.
+"""
 
 from __future__ import annotations
 

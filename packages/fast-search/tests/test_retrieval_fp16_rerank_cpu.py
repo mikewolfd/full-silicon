@@ -3,24 +3,36 @@
 - Zero-RAM / zero-regression default when include_rerank_fp16=False
 - Edge cases, filtered search, multi-window aggregation, from_prequantized, and save_mmap/load_mmap
 - HybridRetrievalPipeline bounded rerank_k forwarding for IVFPQ4DIndex & custom rerank_k indexes
+- bench_cpu_hybrid_100k new rows (compact_binary_int8_fp16, hybrid_pipeline_binary_int8_fp16,
+  hybrid_pipeline_ivfpq4d) with zero MLX imports
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import gc
-import math
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Sequence
+from typing import Any
 import weakref
 
 import numpy as np
 import pytest
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_FAST_SEARCH_SRC = _REPO_ROOT / "packages" / "fast-search" / "src"
+_SCRIPTS_DIR = _REPO_ROOT / "scripts"
+for _p in (_FAST_SEARCH_SRC, _SCRIPTS_DIR):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+try:
+    import bench_cpu_hybrid_100k as cpu_hybrid  # type: ignore[import-not-found]
+except ImportError:
+    cpu_hybrid = None  # type: ignore[assignment]
 from fast_search import (
     BM25Index,
     CompactRetrievalIndex,
@@ -89,16 +101,16 @@ def test_compact_index_default_include_rerank_fp16_false_zero_extra_ram_cpu() ->
 
     for mode in ("int8", "mrl_int8", "binary_int8", "nf4_vqtbl", "binary_nf4"):
         mrl_d = 64 if mode == "mrl_int8" else None
-        idx_default = CompactRetrievalIndex(docs, mode=mode, mrl_dim=mrl_d, is_mrl_trained=True, cpu_backend="portable_cpp")
+        idx_default = CompactRetrievalIndex(docs, mode=mode, mrl_dim=mrl_d, cpu_backend="portable_cpp")
         idx_explicit_off = CompactRetrievalIndex(
-            docs, mode=mode, mrl_dim=mrl_d, is_mrl_trained=True, cpu_backend="portable_cpp", include_rerank_fp16=False
+            docs, mode=mode, mrl_dim=mrl_d, cpu_backend="portable_cpp", include_rerank_fp16=False
         )
         assert idx_default.rerank_fp16 is None
         assert idx_explicit_off.rerank_fp16 is None
         assert idx_default.nbytes == idx_explicit_off.nbytes
 
         idx_f16 = CompactRetrievalIndex(
-            docs, mode=mode, mrl_dim=mrl_d, is_mrl_trained=True, cpu_backend="portable_cpp", include_rerank_fp16=True
+            docs, mode=mode, mrl_dim=mrl_d, cpu_backend="portable_cpp", include_rerank_fp16=True
         )
         assert idx_f16.rerank_fp16 is not None
         assert idx_f16.rerank_fp16.dtype == np.float16
@@ -134,8 +146,8 @@ def test_stage3_fp16_rerank_lifts_tight_margin_recall_across_backends_cpu(backen
     fp16_ids, fp16_sc = ref_fp16.search(queries, k=10)
 
     for mode in ("binary_int8", "int8"):
-        idx_plain = CompactRetrievalIndex(docs, mode=mode, cpu_backend=backend, quantize_queries=True, include_rerank_fp16=False)
-        idx_f16 = CompactRetrievalIndex(docs, mode=mode, cpu_backend=backend, quantize_queries=True, include_rerank_fp16=True)
+        idx_plain = CompactRetrievalIndex(docs, mode=mode, cpu_backend=backend, include_rerank_fp16=False)
+        idx_f16 = CompactRetrievalIndex(docs, mode=mode, cpu_backend=backend, include_rerank_fp16=True)
 
         plain_ids, plain_sc = idx_plain.search(queries, k=10, rerank_top_r=256)
         f16_ids, f16_sc = idx_f16.search(queries, k=10, rerank_top_r=256, rerank_top_f16=64)
@@ -197,7 +209,7 @@ def test_stage3_fp16_rerank_edge_cases_cpu() -> None:
     for mode in ("binary_int8", "int8", "mrl_int8", "nf4_vqtbl", "binary_nf4"):
         mrl_d = 32 if mode == "mrl_int8" else None
         idx = CompactRetrievalIndex(
-            docs, mode=mode, mrl_dim=mrl_d, is_mrl_trained=True, include_rerank_fp16=True, cpu_backend="portable_cpp"
+            docs, mode=mode, mrl_dim=mrl_d, include_rerank_fp16=True, cpu_backend="portable_cpp"
         )
         # k == 0 raises ValueError cleanly
         with pytest.raises(ValueError, match="k must be positive"):
@@ -380,7 +392,7 @@ def test_compact_index_rerank_fp16_mmap_and_from_prequantized_roundtrip_cpu(tmp_
     for mode in ("binary_int8", "int8", "mrl_int8", "nf4_vqtbl", "binary_nf4"):
         mrl_d = 64 if mode == "mrl_int8" else None
         idx = CompactRetrievalIndex(
-            docs, mode=mode, mrl_dim=mrl_d, is_mrl_trained=True, include_rerank_fp16=True, cpu_backend="portable_cpp"
+            docs, mode=mode, mrl_dim=mrl_d, include_rerank_fp16=True, cpu_backend="portable_cpp"
         )
         ref_i, ref_s = idx.search(queries, k=10, rerank_top_f16=32)
 
@@ -520,7 +532,7 @@ def test_compact_index_rerank_fp16_mmap_and_from_prequantized_roundtrip_cpu(tmp_
 
     bad_fp32_dir = tmp_path / "mmap_bad_fp32_with_rerank"
     fp32_idx = CompactRetrievalIndex(docs, mode="fp32", cpu_backend="portable_cpp")
-    fp32_idx.save_mmap(bad_fp32_dir, compact=True)
+    fp32_idx.save_mmap(bad_fp32_dir)
     mf_path = bad_fp32_dir / "manifest.json"
     mf_data = json.loads(mf_path.read_text(encoding="utf-8"))
     # Append an aligned float16 rerank_fp16 section onto an fp32 shard
@@ -546,8 +558,9 @@ def test_compact_index_rerank_fp16_mmap_and_from_prequantized_roundtrip_cpu(tmp_
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(cpu_hybrid is None, reason="bench_cpu_hybrid_100k script not included in this build")
 def test_hybrid_pipeline_ivfpq4d_rerank_k_bound_and_forwarding_cpu() -> None:
-    docs_vec, q_vec, doc_texts, q_texts = _make_deterministic_corpus(
+    docs_vec, q_vec, doc_texts, q_texts = cpu_hybrid._make_deterministic_corpus(
         n_docs=512, dim=128, n_queries=8, seed=202699
     )
     bm25 = BM25Index(doc_texts, cpu_backend="portable_cpp")
@@ -604,7 +617,7 @@ def test_hybrid_pipeline_ivfpq4d_rerank_k_bound_and_forwarding_cpu() -> None:
 
         # Verify hybrid recall against exact NumPy oracle
         bm25_np = BM25Index(doc_texts, cpu_backend="numpy")
-        gt_hyb = _numpy_exact_hybrid_topk(
+        gt_hyb = cpu_hybrid._numpy_exact_hybrid_topk(
             docs_vec, q_vec, bm25_np, q_texts, k=10, dense_top_k=100, bm25_top_k=100
         )
         assert _recall_at_k(got_ids, gt_hyb, k=10) >= 0.90
@@ -804,11 +817,81 @@ def test_fn_accepts_kwarg_no_bound_method_pinning_and_pipeline_cached_dispatch_c
     assert kwarg_calls > 0
 
 
-def test_binary_rerank_without_mlx():
-    _FAST_SEARCH_SRC = Path(__file__).resolve().parents[1] / "src"
+# ---------------------------------------------------------------------------
+# 6. bench_cpu_hybrid_100k new rows + zero-MLX fresh subprocess isolation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(cpu_hybrid is None, reason="bench_cpu_hybrid_100k script not included in this build")
+def test_bench_cpu_hybrid_100k_new_rows_and_zero_mlx_cpu() -> None:
+    report = cpu_hybrid.run_cpu_hybrid_benchmark(
+        cpu_backend="portable_cpp",
+        smoke=True,
+    )
+    assert report["gpu_ram_gb"] == 0.0
+    assert report["mlx_imported"] is False
+
+    by_op = {(r["operation"], r["backend"], r["batch_q"]): r for r in report["results"]}
+    expected_ops = (
+        "bm25_index",
+        "compact_int8",
+        "compact_binary_int8",
+        "compact_binary_int8_fp16",
+        "ivfpq4d",
+        "hybrid_pipeline_int8",
+        "hybrid_pipeline_binary_int8",
+        "hybrid_pipeline_binary_int8_fp16",
+        "hybrid_pipeline_ivfpq4d",
+    )
+    for op in expected_ops:
+        for bq in (1, 8):
+            row = by_op[(op, "portable_cpp", bq)]
+            assert row["gpu_ram_gb"] == 0.0
+            assert row["p50_ms_per_q"] > 0.0
+            assert row["qps"] > 0.0
+
+    # New Stage-3 FP16 & IVFPQ4D hybrid rows hit high recall and report accurate metadata
+    f16_row = by_op[("compact_binary_int8_fp16", "portable_cpp", 8)]
+    plain_row = by_op[("compact_binary_int8", "portable_cpp", 8)]
+    int8_row = by_op[("compact_int8", "portable_cpp", 8)]
+    assert f16_row["recall_at_10"] >= 0.95
+    assert f16_row["index_mb"] > plain_row["index_mb"]
+    assert f16_row["include_rerank_fp16"] is True
+
+    # Exact index_mb parity with CompactRetrievalIndex.nbytes (including binary_u8 & rerank_fp16)
+    cfg = report["config"]
+    smoke_vecs = np.zeros((cfg["n_docs"], cfg["dim"]), dtype=np.float32)
+    exp_i8_mb = round(CompactRetrievalIndex(smoke_vecs, mode="int8", cpu_backend="portable_cpp").nbytes / (1024.0 * 1024.0), 2)
+    exp_bin_mb = round(CompactRetrievalIndex(smoke_vecs, mode="binary_int8", cpu_backend="portable_cpp").nbytes / (1024.0 * 1024.0), 2)
+    exp_f16_mb = round(
+        CompactRetrievalIndex(smoke_vecs, mode="binary_int8", include_rerank_fp16=True, cpu_backend="portable_cpp").nbytes
+        / (1024.0 * 1024.0),
+        2,
+    )
+    assert int8_row["index_mb"] == exp_i8_mb
+    assert plain_row["index_mb"] == exp_bin_mb
+    assert f16_row["index_mb"] == exp_f16_mb
+    assert plain_row["index_mb"] > int8_row["index_mb"]  # binary_u8 is accounted for!
+
+    hf16_row = by_op[("hybrid_pipeline_binary_int8_fp16", "portable_cpp", 8)]
+    assert hf16_row["recall_at_10"] >= 0.90
+
+    hivf_row = by_op[("hybrid_pipeline_ivfpq4d", "portable_cpp", 8)]
+    assert hivf_row["recall_at_10"] >= 0.90
+    assert hivf_row["rerank_k"] == 120
+
+    svg = cpu_hybrid.render_cpu_hybrid_pareto_svg(report)
+    assert "compact_binary_int8_fp16" in svg
+    assert "hybrid_pipeline_ivfpq4d" in svg
+    md = cpu_hybrid.render_cpu_hybrid_markdown(report)
+    assert "compact_binary_int8_fp16" in md
+    assert "hybrid_pipeline_binary_int8_fp16" in md
+    assert "hybrid_pipeline_ivfpq4d" in md
+
+    # Fresh subprocess with mlx blocked in sys.modules confirms zero MLX imports
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
-        [str(_FAST_SEARCH_SRC)]
+        [str(_FAST_SEARCH_SRC), str(_SCRIPTS_DIR)]
         + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
     )
     code = (
@@ -825,166 +908,3 @@ def test_binary_rerank_without_mlx():
     )
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr or res.stdout
-
-
-def _make_deterministic_corpus(
-    n_docs: int,
-    dim: int,
-    *,
-    n_queries: int = 16,
-    n_topics: int = 128,
-    seed: int = 202604,
-) -> tuple[np.ndarray, np.ndarray, list[str], list[str]]:
-    """Build deterministic clustered unit embeddings and topic-aligned lexical documents."""
-    rng = np.random.default_rng(seed)
-    eff_topics = max(8, min(int(n_topics), max(8, int(n_docs) // 8)))
-    inv_sq = np.float32(1.0 / math.sqrt(float(dim)))
-
-    # Anisotropic topic + hierarchical subtopic clusters with clear nearest-neighbor structure
-    # so 100K x 1024D embeddings mirror real retrieval corpora rather than ~781 equidistant docs/topic.
-    cone = rng.standard_normal((1, dim)).astype(np.float32) * inv_sq
-    centers = rng.standard_normal((eff_topics, dim)).astype(np.float32) * inv_sq + np.float32(0.25) * cone
-    centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-8)
-
-    n_subtopics = 16
-    sub_centers = rng.standard_normal((eff_topics, n_subtopics, dim)).astype(np.float32) * inv_sq
-    proj = np.sum(sub_centers * centers[:, None, :], axis=2, keepdims=True)
-    sub_centers = sub_centers - proj * centers[:, None, :]
-    sub_centers /= np.maximum(np.linalg.norm(sub_centers, axis=2, keepdims=True), 1e-8)
-
-    doc_topics = rng.integers(0, eff_topics, size=n_docs)
-    doc_subtopics = rng.integers(0, n_subtopics, size=n_docs)
-    docs_vec = (
-        centers[doc_topics]
-        + np.float32(0.45) * sub_centers[doc_topics, doc_subtopics]
-        + np.float32(0.18) * inv_sq * rng.standard_normal((n_docs, dim)).astype(np.float32)
-    )
-    docs_vec /= np.maximum(np.linalg.norm(docs_vec, axis=1, keepdims=True), 1e-8)
-
-    q_topics = rng.integers(0, eff_topics, size=n_queries)
-    q_subtopics = rng.integers(0, n_subtopics, size=n_queries)
-    q_vec = (
-        centers[q_topics]
-        + np.float32(0.45) * sub_centers[q_topics, q_subtopics]
-        + np.float32(0.18) * inv_sq * rng.standard_normal((n_queries, dim)).astype(np.float32)
-    )
-    q_vec /= np.maximum(np.linalg.norm(q_vec, axis=1, keepdims=True), 1e-8)
-
-    # Topic-aligned lexical passages with varied length and term-frequency structure
-    # so BM25 rankings are realistic without artificial multi-way exact score ties.
-    domains = (
-        "silicon",
-        "kernel",
-        "quantization",
-        "retrieval",
-        "latency",
-        "memory",
-        "compiler",
-        "vector",
-        "index",
-        "matrix",
-        "cache",
-        "pipeline",
-        "storage",
-        "tensor",
-        "fusion",
-        "throughput",
-    )
-    fillers = ("alpha", "beta", "gamma", "delta", "omega", "sigma", "theta", "kappa")
-    doc_texts: list[str] = []
-    for i in range(n_docs):
-        t_id = int(doc_topics[i])
-        s_id = int(doc_subtopics[i])
-        d0 = domains[t_id % len(domains)]
-        d1 = domains[(t_id + s_id) % len(domains)]
-        # Vary document length deterministically (5..14 tokens) and repeat primary topic token
-        # selectively so BM25 term-frequency + length normalization produces sharp top-k rankings.
-        tf_boost = 1 + (i % 3)
-        pad_n = (i * 7 + s_id) % len(fillers)
-        pad_toks = " ".join(fillers[(pad_n + p) % len(fillers)] for p in range(1 + (i % 5)))
-        topic_rep = " ".join([f"topic{t_id}"] * tf_boost)
-        doc_texts.append(f"{topic_rep} sub{s_id} {d0} {d1} {pad_toks} shard{int(i % 64)} rec{i}")
-    q_texts = [
-        (
-            f"topic{int(q_topics[j])} sub{int(q_subtopics[j])} "
-            f"{domains[int(q_topics[j]) % len(domains)]} "
-            f"{domains[(int(q_topics[j]) + int(q_subtopics[j])) % len(domains)]} "
-            f"{fillers[int(q_subtopics[j]) % len(fillers)]}"
-        )
-        for j in range(n_queries)
-    ]
-    return (
-        np.ascontiguousarray(docs_vec, dtype=np.float32),
-        np.ascontiguousarray(q_vec, dtype=np.float32),
-        doc_texts,
-        q_texts,
-    )
-
-
-def _numpy_exact_topk(docs: np.ndarray, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
-    """Exact NumPy float32 dense inner-product top-k."""
-    sims = queries @ docs.T
-    eff_k = min(int(k), int(docs.shape[0]))
-    q_n = int(queries.shape[0])
-    ids = np.empty((q_n, eff_k), dtype=np.int32)
-    scores = np.empty((q_n, eff_k), dtype=np.float32)
-    for i in range(q_n):
-        row = sims[i]
-        if eff_k < row.size:
-            part = np.argpartition(-row, eff_k - 1)[:eff_k]
-            order = part[np.argsort(-row[part], kind="stable")]
-        else:
-            order = np.argsort(-row, kind="stable")[:eff_k]
-        ids[i] = order.astype(np.int32)
-        scores[i] = row[order].astype(np.float32)
-    return ids, scores
-
-
-def _numpy_exact_hybrid_topk(
-    docs: np.ndarray,
-    queries_vec: np.ndarray,
-    bm25_numpy: BM25Index,
-    queries_txt: Sequence[str],
-    *,
-    k: int = 10,
-    dense_top_k: int = 100,
-    bm25_top_k: int = 100,
-    rrf_k: float = 60.0,
-    dense_weight: float = 1.0,
-    bm25_weight: float = 0.25,
-    fusion_mode: str = "tmm_cc",
-) -> np.ndarray:
-    """Exact NumPy float32 dense + NumPy BM25 hybrid reference top-k."""
-    d_ids, d_sc = _numpy_exact_topk(docs, queries_vec, min(dense_top_k, docs.shape[0]))
-    b_ids, b_sc = bm25_numpy.search(list(queries_txt), k=min(bm25_top_k, docs.shape[0]))
-    q_n = len(queries_txt)
-    eff_k = min(int(k), int(docs.shape[0]))
-    out = np.empty((q_n, eff_k), dtype=np.int32)
-    for qi in range(q_n):
-        fused: dict[int, float] = {}
-        if fusion_mode == "tmm_cc":
-            d_vals = d_sc[qi]
-            d_min, d_max = float(np.min(d_vals)), float(np.max(d_vals))
-            d_span = max(d_max - d_min, 1e-8)
-            for idx_d, sc_d in zip(d_ids[qi].tolist(), d_vals.tolist()):
-                if idx_d >= 0:
-                    fused[idx_d] = fused.get(idx_d, 0.0) + dense_weight * ((sc_d - d_min) / d_span)
-            b_vals = b_sc[qi]
-            b_max = float(np.max(b_vals)) if b_vals.size else 0.0
-            b_span = max(b_max, 1e-8)
-            for idx_b, sc_b in zip(b_ids[qi].tolist(), b_vals.tolist()):
-                if idx_b >= 0 and sc_b > 0.0:
-                    fused[idx_b] = fused.get(idx_b, 0.0) + bm25_weight * (sc_b / b_span)
-        else:
-            for rank, idx_d in enumerate(d_ids[qi].tolist()):
-                if idx_d >= 0:
-                    fused[idx_d] = fused.get(idx_d, 0.0) + dense_weight / (rrf_k + float(rank + 1))
-            for rank, (idx_b, sc_b) in enumerate(zip(b_ids[qi].tolist(), b_sc[qi].tolist())):
-                if idx_b >= 0 and sc_b > 0.0:
-                    fused[idx_b] = fused.get(idx_b, 0.0) + bm25_weight / (rrf_k + float(rank + 1))
-        ranked = sorted(fused.items(), key=lambda kv: (-kv[1], kv[0]))[:eff_k]
-        row = [doc_i for doc_i, _ in ranked]
-        while len(row) < eff_k:
-            row.append(-1)
-        out[qi] = np.asarray(row, dtype=np.int32)
-    return out

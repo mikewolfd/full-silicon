@@ -1,4 +1,4 @@
-"""Pure-CPU tests for fast-qwen3 linked-worktree primary-root path discovery."""
+"""Pure-CPU tests for fast-qwen3 linked-worktree primary-root path discovery (`fs-x9ar`)."""
 
 from __future__ import annotations
 

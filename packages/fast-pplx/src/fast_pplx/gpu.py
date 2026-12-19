@@ -40,10 +40,10 @@ from fast_shared.embeddings import (
     truncate_and_normalize,
 )
 from fast_shared.gdn_kernels import (
-    dequantize_gdn_state,
+    dequantize_gdn_state_ef4,
     gdn_chunkwise_wy_prefill,
     normalize_gdn_chunkwise_wy_mode,
-    quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
     resolve_gdn_chunkwise_wy,
 )
 from fast_shared.hf import resolve_hf_model_dir
@@ -856,8 +856,8 @@ def _make_conv_silu_qknorm_kernel():
             c0 = c1;
             c1 = c2;
             c2 = xt;
-            float sig = 1.0f / (1.0f + exp(-acc));
-            val = acc * sig;
+            bool acc_ord = (as_type<uint>(acc) & 0x7fffffffu) <= 0x7f800000u;
+            val = (acc_ord && (acc < -80.0f)) ? 0.0f : (acc / (1.0f + metal::precise::exp(-acc)));
           }
           if (is_qk) {
             float sq = val * val;
@@ -982,8 +982,8 @@ def _make_gated_rms_norm_kernel():
         for (int i = 0; i < kVec; ++i) {
           uint d = uint(i) * 32u + tid;
           float zv = zreg[i];
-          float sig = 1.0f / (1.0f + exp(-zv));
-          float silu_z = zv * sig;
+          bool z_ord = (as_type<uint>(zv) & 0x7fffffffu) <= 0x7f800000u;
+          float silu_z = (z_ord && (zv < -80.0f)) ? 0.0f : (zv / (1.0f + metal::precise::exp(-zv)));
           out[base + d] = static_cast<T>(xreg[i] * inv_rms * wreg[i] * silu_z);
         }
     """
@@ -1017,10 +1017,14 @@ def _make_swiglu_split_kernel():
         float u3 = static_cast<float>(gate_up[base + H + 3u]);
 
         uint obase = row * H + col4 * 4u;
-        out[obase + 0u] = static_cast<T>((g0 / (1.0f + exp(-g0))) * u0);
-        out[obase + 1u] = static_cast<T>((g1 / (1.0f + exp(-g1))) * u1);
-        out[obase + 2u] = static_cast<T>((g2 / (1.0f + exp(-g2))) * u2);
-        out[obase + 3u] = static_cast<T>((g3 / (1.0f + exp(-g3))) * u3);
+        float s0 = (((as_type<uint>(g0) & 0x7fffffffu) <= 0x7f800000u) && (g0 < -80.0f)) ? 0.0f : (g0 / (1.0f + metal::precise::exp(-g0)));
+        float s1 = (((as_type<uint>(g1) & 0x7fffffffu) <= 0x7f800000u) && (g1 < -80.0f)) ? 0.0f : (g1 / (1.0f + metal::precise::exp(-g1)));
+        float s2 = (((as_type<uint>(g2) & 0x7fffffffu) <= 0x7f800000u) && (g2 < -80.0f)) ? 0.0f : (g2 / (1.0f + metal::precise::exp(-g2)));
+        float s3 = (((as_type<uint>(g3) & 0x7fffffffu) <= 0x7f800000u) && (g3 < -80.0f)) ? 0.0f : (g3 / (1.0f + metal::precise::exp(-g3)));
+        out[obase + 0u] = static_cast<T>(s0 * u0);
+        out[obase + 1u] = static_cast<T>(s1 * u1);
+        out[obase + 2u] = static_cast<T>(s2 * u2);
+        out[obase + 3u] = static_cast<T>(s3 * u3);
     """
     return mx.fast.metal_kernel(
         name="pplx_swiglu_split_x4",
@@ -1352,7 +1356,7 @@ def gated_delta_update(
     )
     is_seg = eff_flags is not None
 
-    # 0. Zero-spill Associative Chunkwise WY GDN prefill, with algebraic
+    # 0. Zero-spill Associative Chunkwise WY GDN prefill (`fs-3b5m` / `fs-r4vz`), with algebraic
     #    `seg_flags`/`mask` reset (`seg==2 -> g_eff=0.0` hitting `-1000.0f` reset sentinel;
     #    `seg==0 -> g_eff=1.0, beta_eff=0.0`, post-zeroing `y[pad]`). Auto stays fail-closed on
     #    Apple9 (`gdn_chunkwise_wy_should_auto`) and unlocks automatically once Apple10 NAX is calibrated.
@@ -2102,9 +2106,10 @@ class PplxGatedDeltaNet(nn.Module):
             )
             return out
 
-        # Keep the sliced recurrent state in the standard block format.
-        compact = self.state_dtype == "int8" and self.head_k_dim % 32 == 0
-        step_dtype = "float32" if compact else self.state_dtype
+        # Carry INT8 codes plus a packed 4-bit rounding residual between slices.
+        # Small errors in the carried state propagate through the remaining model layers.
+        compensated = self.state_dtype == "int8" and self.head_k_dim % 32 == 0
+        step_dtype = "float32" if compensated else self.state_dtype
         init_dtype = mx.bfloat16 if step_dtype == "bfloat16" else mx.float32
         rec_state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=init_dtype)
         conv_state = mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=mx.float32)
@@ -2123,10 +2128,10 @@ class PplxGatedDeltaNet(nn.Module):
             )
             if s1 == S:
                 mx.async_eval(y_slice)
-            elif compact:
-                packed = quantize_gdn_state_blk32(rec_state)
+            elif compensated:
+                packed = quantize_gdn_state_ef4(rec_state)
                 mx.async_eval(y_slice, conv_state, *packed)
-                rec_state = dequantize_gdn_state(packed, dtype=mx.float32)
+                rec_state = dequantize_gdn_state_ef4(*packed)
             else:
                 mx.async_eval(y_slice, conv_state, rec_state)
             outs.append(y_slice)

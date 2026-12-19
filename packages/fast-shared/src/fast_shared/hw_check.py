@@ -29,6 +29,8 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
+# SKU-invariant logic-cycles-per-weight ceiling (`243 / 50 = 4.86`, `XORTrellisSpec.lean:160`).
+DEFAULT_ELL_MAX_LC_PER_W: float = 243.0 / 50.0
 
 TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
     "system": "Darwin",
@@ -43,9 +45,12 @@ TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
     "gpu_cores": 20,
     "ane_cores": 16,
     "slc_mib": 24,
+    "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
 }
 
 # Validated M4 (Apple9), M5 (Apple10 / NAX), & M6 (Apple11) capability matrix.
+# Sources: references/m4-m5-capability-matrix.md, references/m4-vs-m5-architecture.md,
+# and Xcode 27.2 SDK Metal/Clang headers.
 SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
     "Apple M4": {
         "chip_family": "M4",
@@ -61,6 +66,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 95.0,
         "has_eff_cores": True,
         "slc_mib": 8,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M4 Pro": {
         "chip_family": "M4 Pro",
@@ -76,6 +82,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 200.0,
         "has_eff_cores": True,
         "slc_mib": 24,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M4 Max": {
         "chip_family": "M4 Max",
@@ -91,6 +98,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 420.0,
         "has_eff_cores": True,
         "slc_mib": 48,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5": {
         "chip_family": "M5",
@@ -106,6 +114,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 123.4,
         "has_eff_cores": True,
         "slc_mib": 16,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Pro": {
         "chip_family": "M5 Pro",
@@ -121,6 +130,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 245.0,
         "has_eff_cores": False,
         "slc_mib": 24,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Max": {
         "chip_family": "M5 Max",
@@ -136,6 +146,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 490.0,
         "has_eff_cores": False,
         "slc_mib": 48,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Ultra": {
         "chip_family": "M5 Ultra",
@@ -151,6 +162,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 980.0,
         "has_eff_cores": False,
         "slc_mib": 96,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M6": {
         "chip_family": "M6",
@@ -166,6 +178,7 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 144.0,
         "has_eff_cores": True,
         "slc_mib": 16,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
 }
 
@@ -785,6 +798,7 @@ def probe_host_hardware() -> dict[str, Any]:
         "ane_arch": str(ane_arch) if ane_arch else None,
         "thunderbolt": thunderbolt,
         "slc_mib": profile["slc_mib"] if profile else None,
+        "ell_max_lc_per_w": profile["ell_max_lc_per_w"] if profile else None,
         "macos_version": macos_version or None,
         "macos_version_tuple": list(parse_version_tuple(macos_version)),
         "macos_build": macos_build or None,
@@ -1147,9 +1161,19 @@ def should_force_fused_d256_sdpa(
     dtype: Any = None,
     is_gpu: bool | None = None,
 ) -> bool:
-    """Unified two-regime Apple10 (M5+) `D=256` SDPA `force_fused=True` predicate."""
+    """Unified two-regime Apple10 (M5+) `D=256` SDPA `force_fused=True` predicate (`fs-jkxx`).
 
-
+    Returns ``True`` strictly when:
+    - ``head_dim == 256`` (strictly excludes ``D=512``, ``D=128``, etc.)
+    - ``q_len > 0`` and ``gqa > 0``
+    - ``(q_len * gqa <= 32) or (q_len >= 128)`` (unlocks Apple10 NAX FlashAttention for
+      ``L_q >= 128`` while guarding the ``q_len * gqa > 32 and q_len < 128`` MLX
+      vector-SDPA crash/slowdown band)
+    - ``dtype`` (when provided) is BF16 or FP16 (excludes FP32)
+    - ``is_gpu`` (when provided) is ``True`` (excludes CPU execution)
+    - ``device_gen`` identifies Apple10+ / M5+ (strictly false on Apple9 / M4 and unknown
+      hosts; ``None`` delegates to ``detect_apple10_d256_force_fused()``).
+    """
     if isinstance(head_dim, bool) or int(head_dim) != 256:
         return False
     if isinstance(q_len, bool) or isinstance(gqa, bool):

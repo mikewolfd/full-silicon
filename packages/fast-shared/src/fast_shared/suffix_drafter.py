@@ -1,5 +1,20 @@
-"""Zero-VRAM bounded-LRU Session+Dynamic Suffix-Tree Drafter & Grammar-Safe Tree Pruner."""
+"""Zero-VRAM bounded-LRU Session+Dynamic Suffix-Tree Drafter & Grammar-Safe Tree Pruner.
 
+Clean-room synthesis for B=1 dense speculative verification (ticket `fs-da1y`):
+  - Bounded `<= 4 MiB` fixed-capacity flat `array('i')` ring buffer + multi-order (2/3/4-gram)
+    hash chains. Memory stays strictly constant O(1) even after 1,000,000+ streamed tokens.
+  - Strict monotonic logical addressing with deferred indexing (n-grams ending at `p` are only
+    indexed once `p + 1` exists and is non-sentinel), eliminating EOF self-match bugs and
+    stale ring-wrap reads by construction.
+  - Empirical frequency-weighted greedy tree builder emitting coherent observed continuations
+    (0 chimeras) in topological order `(tokens, parent_ids, depths, causal_mask)` for
+    `T_tree in {6, 8, 12}` (or any `budget >= 1`).
+  - Grammar-safe node pruning via zero-clone `try_consume_tokens`/`rollback` (with automatic
+    `LLMatcher.deep_copy()` fallback for minimal mocks) without violating `compute_ff_tokens()`
+    boundaries, supporting both integrated grammar-guided expansion and standalone tree pruning.
+  - Adaptive confidence gate with online acceptance-rate hysteresis falling back cleanly to
+    linear / `K=0` (`T_tree=1`) on non-repetitive cold prose.
+"""
 
 from __future__ import annotations
 
@@ -21,8 +36,10 @@ from .grammar import (
     _guarded_vocab_limit,
     _resolve_vocab_limit,
     consume_tokens_non_poisoning,
+    grammar_is_clean_stop,
     matcher_has_any_pruned_token as _matcher_has_any_pruned_token,
     preserve_whitespace_guards,
+    resolve_grammar_termination,
     rollback_matcher_exact,
     supports_deep_copy,
     supports_zero_clone_rollback,
@@ -47,6 +64,12 @@ class DraftTree:
     Nodes are strictly topologically ordered (`parent_ids[j] < j` for all `j >= 1`).
     `causal_mask` is a `[T_tree, T_tree]` boolean ancestor matrix where `causal_mask[q, k]` is
     True iff node `k` is an ancestor of node `q` (including `k == q`).
+
+    `top_share` is the root first-token consensus share in `[0.0, 1.0]` over legal matched
+    occurrences (`0.0` when no match exists). `path_shares` holds per-draft-node conditional
+    continuation shares aligned 1-to-1 with `tokens[1:]` (empty `()` for singleton trees or
+    legacy manually constructed trees); for `linear_only=True` chains, `path_shares[d]` is
+    depth-aligned to step `d + 1` and passes directly into `OnlineSurvivalTable.predict_survival`.
     """
 
     tokens: tuple[int, ...]
@@ -58,6 +81,8 @@ class DraftTree:
     hit_count: int
     is_linear: bool
     mode: str  # "tree" | "linear" | "fallback_k0"
+    top_share: float = 0.0
+    path_shares: tuple[float, ...] = ()
 
     @property
     def size(self) -> int:
@@ -177,10 +202,12 @@ def prune_tree_with_grammar(
         return tree
 
     root_tok = int(tree.tokens[0])
+    has_path_shares = len(tree.path_shares) == tree.num_drafts
     if matcher is None:
         kept_toks: list[int] = [root_tok]
         kept_parents: list[int] = [-1]
         kept_depths: list[int] = [0]
+        kept_shares: list[float] | None = [] if has_path_shares else None
         old_to_kept: dict[int, int] = {0: 0}
         for j in range(1, tree.size):
             p_old = int(tree.parent_ids[j])
@@ -195,11 +222,15 @@ def prune_tree_with_grammar(
             kept_toks.append(dt)
             kept_parents.append(p_new)
             kept_depths.append(kept_depths[p_new] + 1)
-        return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths)
+            if kept_shares is not None:
+                kept_shares.append(float(tree.path_shares[j - 1]))
+        return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths, kept_shares=kept_shares)
 
     eff_vocab_size = _resolve_eff_vocab_size(vocab_size, json_gram)
     if matcher.is_stopped() or not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
-        return _singleton_tree(root_tok, match_len=tree.match_len, hit_count=tree.hit_count)
+        return _singleton_tree(
+            root_tok, match_len=tree.match_len, hit_count=tree.hit_count, top_share=tree.top_share
+        )
 
     max_d = tree.max_depth
     use_zc = supports_zero_clone_rollback(matcher, max_d)
@@ -207,7 +238,9 @@ def prune_tree_with_grammar(
     if not use_zc and not supports_deep_copy(matcher):
         rb_cap = _effective_rollback_cap(matcher, max_d)
         if rb_cap <= 0 or not supports_zero_clone_rollback(matcher, rb_cap):
-            return _singleton_tree(root_tok, match_len=tree.match_len, hit_count=tree.hit_count)
+            return _singleton_tree(
+                root_tok, match_len=tree.match_len, hit_count=tree.hit_count, top_share=tree.top_share
+            )
         eff_max_d = rb_cap
         use_zc = True
 
@@ -260,6 +293,7 @@ def prune_tree_with_grammar(
         kept_toks = [root_tok]
         kept_parents = [-1]
         kept_depths = [0]
+        kept_shares = [] if has_path_shares else None
         old_to_kept = {0: 0}
         for j in range(1, tree.size):
             if j not in survived:
@@ -270,11 +304,14 @@ def prune_tree_with_grammar(
             kept_toks.append(int(tree.tokens[j]))
             kept_parents.append(p_new)
             kept_depths.append(kept_depths[p_new] + 1)
-        return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths)
+            if kept_shares is not None:
+                kept_shares.append(float(tree.path_shares[j - 1]))
+        return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths, kept_shares=kept_shares)
 
     kept_toks = [root_tok]
     kept_parents = [-1]
     kept_depths = [0]
+    kept_shares = [] if has_path_shares else None
     old_to_kept = {0: 0}
     # Legacy fallback for minimal mocks lacking `try_consume_tokens`/`rollback` or exceeding rollback cap.
     sim_states: dict[int, Any] = {0: matcher.deep_copy()}
@@ -324,12 +361,20 @@ def prune_tree_with_grammar(
         kept_toks.append(dt)
         kept_parents.append(p_new)
         kept_depths.append(kept_depths[p_new] + 1)
+        if kept_shares is not None:
+            kept_shares.append(float(tree.path_shares[j - 1]))
         sim_states[new_idx] = None if is_terminal else sim_child
 
-    return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths)
+    return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths, kept_shares=kept_shares)
 
 
-def _singleton_tree(root_tok: int, *, match_len: int = 0, hit_count: int = 0) -> DraftTree:
+def _singleton_tree(
+    root_tok: int,
+    *,
+    match_len: int = 0,
+    hit_count: int = 0,
+    top_share: float = 0.0,
+) -> DraftTree:
     return DraftTree(
         tokens=(int(root_tok),),
         parent_ids=(-1,),
@@ -340,6 +385,8 @@ def _singleton_tree(root_tok: int, *, match_len: int = 0, hit_count: int = 0) ->
         hit_count=int(hit_count),
         is_linear=True,
         mode="fallback_k0",
+        top_share=float(top_share),
+        path_shares=(),
     )
 
 
@@ -348,9 +395,16 @@ def _rebuild_tree(
     kept_toks: list[int],
     kept_parents: list[int],
     kept_depths: list[int],
+    *,
+    kept_shares: Sequence[float] | None = None,
 ) -> DraftTree:
     if len(kept_toks) <= 1:
-        return _singleton_tree(kept_toks[0], match_len=orig.match_len, hit_count=orig.hit_count)
+        return _singleton_tree(
+            kept_toks[0],
+            match_len=orig.match_len,
+            hit_count=orig.hit_count,
+            top_share=orig.top_share,
+        )
     is_lin = _is_linear_parents(kept_parents)
     mode = "linear" if is_lin else "tree"
     return DraftTree(
@@ -363,6 +417,8 @@ def _rebuild_tree(
         hit_count=orig.hit_count,
         is_linear=is_lin,
         mode=mode,
+        top_share=orig.top_share,
+        path_shares=tuple(kept_shares) if kept_shares is not None else (),
     )
 
 
@@ -479,6 +535,8 @@ class SessionSuffixTree:
         self._write_pos: int = 0
         self._run_len: int = 0  # non-sentinel consecutive tokens ending at `_write_pos - 1`
         self._turns_ingested: int = 0
+        self._session_generation: int = 0
+        self._survival_table: OnlineSurvivalTable | None = None
 
         # Active request tracking for incremental O(delta) `draft_tree(context)` sync.
         self._req_start_pos: int = 0
@@ -500,6 +558,83 @@ class SessionSuffixTree:
     def total_tokens_streamed(self) -> int:
         return self._write_pos
 
+    @property
+    def survival_table(self) -> OnlineSurvivalTable | None:
+        """Return the lazily attached `OnlineSurvivalTable`, or `None` if never created."""
+        return self._survival_table
+
+    def get_or_create_survival_table(
+        self,
+        *,
+        max_d: int | None = None,
+        decay: float | None = None,
+        prior_strength: float | None = None,
+        q_thresh: float | None = None,
+        share_beta: float | None = None,
+    ) -> OnlineSurvivalTable:
+        """Lazily allocate and return this session's `OnlineSurvivalTable` (`784 B` default).
+
+        Zero extra RAM is allocated until first requested; `None` kwargs inherit
+        `OnlineSurvivalTable`'s defaults as the single source of truth. Repeat calls with
+        all kwargs omitted (`None`) return the existing instance in O(1); repeat calls
+        passing explicit non-`None` kwargs validate types (rejecting `bool`/`np.bool_`)
+        and raise `ValueError` if any value disagrees with the existing table's config.
+        `reset_session()` automatically resets the attached table's decayed accumulators
+        while preserving instance identity.
+        """
+        tbl = self._survival_table
+        if tbl is None:
+            kw: dict[str, Any] = {}
+            if max_d is not None:
+                kw["max_d"] = max_d
+            if decay is not None:
+                kw["decay"] = decay
+            if prior_strength is not None:
+                kw["prior_strength"] = prior_strength
+            if q_thresh is not None:
+                kw["q_thresh"] = q_thresh
+            if share_beta is not None:
+                kw["share_beta"] = share_beta
+            tbl = OnlineSurvivalTable(**kw)
+            self._survival_table = tbl
+            return tbl
+
+        if (
+            max_d is None
+            and decay is None
+            and prior_strength is None
+            and q_thresh is None
+            and share_beta is None
+        ):
+            return tbl
+
+        if max_d is not None:
+            _reject_bool_numeric(max_d, "max_d")
+            if not isinstance(max_d, (int, np.integer)):
+                raise ValueError(f"max_d must be an integer, got {max_d!r}")
+            if int(max_d) != tbl.max_d:
+                raise ValueError(
+                    f"Existing survival_table has max_d={tbl.max_d}, got conflicting max_d={max_d!r}"
+                )
+        for name, raw_val, existing_val in (
+            ("decay", decay, tbl.decay),
+            ("prior_strength", prior_strength, tbl.prior_strength),
+            ("q_thresh", q_thresh, tbl.q_thresh),
+            ("share_beta", share_beta, tbl.share_beta),
+        ):
+            if raw_val is None:
+                continue
+            _reject_bool_numeric(raw_val, name)
+            try:
+                eff_val = float(raw_val)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be a finite float, got {raw_val!r}") from exc
+            if not math.isfinite(eff_val) or eff_val != existing_val:
+                raise ValueError(
+                    f"Existing survival_table has {name}={existing_val!r}, got conflicting {name}={raw_val!r}"
+                )
+        return tbl
+
     def memory_bytes(self) -> int:
         """Exact resident byte size of all flat index buffers."""
         return (
@@ -513,7 +648,7 @@ class SessionSuffixTree:
         ) * self._ring.itemsize
 
     def reset_session(self) -> None:
-        """Clear all session history, active request state, and adaptive gate stats."""
+        """Clear all session history, active request state, adaptive gate stats, and any lazily attached `OnlineSurvivalTable`."""
         cap = self._ring_cap
         hs = self._hash_size
         self._ring = array("i", [_SENTINEL]) * cap
@@ -526,6 +661,9 @@ class SessionSuffixTree:
         self._write_pos = 0
         self._run_len = 0
         self._turns_ingested = 0
+        self._session_generation += 1
+        if self._survival_table is not None:
+            self._survival_table.reset()
         self.reset_request_state()
 
     def reset_request_state(self) -> None:
@@ -799,6 +937,8 @@ class SessionSuffixTree:
         hit_count: int,
         top_share: float,
         has_recent_hit: bool,
+        *,
+        linear_only: bool = True,
     ) -> int:
         """Adaptive confidence gate: return `1` (`K=0`) on low-confidence cold prose."""
         if budget <= 1 or hit_count <= 0:
@@ -810,6 +950,15 @@ class SessionSuffixTree:
         ema = self._ema_accept
 
         if max_mlen >= 4:
+            if linear_only and top_share < 0.75:
+                if cm >= 3 or (cm >= 2 and top_share < 0.50):
+                    return 1
+                if top_share < 0.40 and (cm >= 1 or (ema < 0.8 and not has_recent_hit)):
+                    return 1
+                if cm >= 1 or ema < 0.8 or top_share < 0.40:
+                    return min(budget, 4)
+                if max_mlen == 4 and not has_recent_hit:
+                    return min(budget, 6)
             if cm >= 6 and max_mlen == 4 and hit_count == 1:
                 return min(budget, 4)
             return budget
@@ -905,7 +1054,7 @@ class SessionSuffixTree:
             return _singleton_tree(root_tok)
 
         # Pre-mask candidate root mass to active grammar set A_t BEFORE computing top_share,
-
+        # _effective_budget, trie construction, and confidence (fs-idrn / W3-5B thm_W3_5B_1).
         eff_vocab_size = _resolve_eff_vocab_size(vocab_size, json_gram)
         if matcher is not None:
             eff_vocab_size = _resolve_vocab_limit(matcher, eff_vocab_size)
@@ -951,11 +1100,18 @@ class SessionSuffixTree:
 
         top_share = max(first_tok_weights.values()) / total_w
         eff_budget = self._effective_budget(
-            eff_req_budget, max_mlen, len(weighted_hits), top_share, has_recent
+            eff_req_budget,
+            max_mlen,
+            len(weighted_hits),
+            top_share,
+            has_recent,
+            linear_only=linear_only,
         )
         if eff_budget <= 1:
             self._k0_fallbacks += 1
-            return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
+            return _singleton_tree(
+                root_tok, match_len=max_mlen, hit_count=len(weighted_hits), top_share=top_share
+            )
 
         max_depth = eff_budget - 1
         use_zc_matcher = False
@@ -966,7 +1122,9 @@ class SessionSuffixTree:
                 rb_cap = _effective_rollback_cap(matcher, max_depth)
                 if rb_cap <= 0 or not supports_zero_clone_rollback(matcher, rb_cap):
                     self._k0_fallbacks += 1
-                    return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
+                    return _singleton_tree(
+                        root_tok, match_len=max_mlen, hit_count=len(weighted_hits), top_share=top_share
+                    )
                 max_depth = rb_cap
                 use_zc_matcher = True
             if not use_zc_matcher:
@@ -1002,6 +1160,7 @@ class SessionSuffixTree:
         out_tokens: list[int] = [root_tok]
         out_parents: list[int] = [-1]
         out_depths: list[int] = [0]
+        out_shares: list[float] = []
         sim_by_out: list[Any] = [root_sim]
         gamma = self.depth_discount
         gamma_pow = [gamma**d for d in range(max_depth + 2)]
@@ -1016,6 +1175,7 @@ class SessionSuffixTree:
                             ch_map = trie_children[cur_trie]
                             if not ch_map:
                                 break
+                            parent_cont_w = sum(trie_w[cnid] for cnid in ch_map.values())
                             # Timsort is stable: preserves exact insertion-order tie-breaking of `cw > best_w`.
                             ordered_ch = sorted(ch_map.items(), key=lambda kv: -trie_w[kv[1]])
                             best_child = -1
@@ -1051,6 +1211,8 @@ class SessionSuffixTree:
                             out_tokens.append(trie_tok[best_child])
                             out_parents.append(cur_out - 1)
                             out_depths.append(out_depths[-1] + 1)
+                            step_sh = (trie_w[best_child] / parent_cont_w) if parent_cont_w > 0.0 else 0.0
+                            out_shares.append(min(1.0, max(0.0, step_sh)))
                             if best_terminal:
                                 break
                             cur_trie = best_child
@@ -1069,8 +1231,10 @@ class SessionSuffixTree:
                     best_w = -1.0
                     best_sim = None
                     best_terminal = False
+                    parent_cont_w = 0.0
                     for tok, cnid in ch_map.items():
                         cw = trie_w[cnid]
+                        parent_cont_w += cw
                         if cw <= best_w:
                             continue
                         if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
@@ -1102,6 +1266,8 @@ class SessionSuffixTree:
                     out_tokens.append(trie_tok[best_child])
                     out_parents.append(cur_out - 1)
                     out_depths.append(out_depths[-1] + 1)
+                    step_sh = (best_w / parent_cont_w) if parent_cont_w > 0.0 else 0.0
+                    out_shares.append(min(1.0, max(0.0, step_sh)))
                     sim_by_out.append(best_sim)
                     if best_terminal:
                         break
@@ -1109,6 +1275,7 @@ class SessionSuffixTree:
         else:
             # Max-heap entries: (-score, depth, tie_seq, trie_nid, parent_out_id)
             heap: list[tuple[float, int, int, int, int]] = []
+            out_trie_cont_w: list[float] = [total_w]
             tie_seq = 0
             for tok, cnid in trie_children[0].items():
                 score = (trie_w[cnid] / total_w) * gamma_pow[1]
@@ -1171,18 +1338,26 @@ class SessionSuffixTree:
                             out_tokens.append(tok)
                             out_parents.append(parent_out)
                             out_depths.append(depth)
+                            p_cont_w = out_trie_cont_w[parent_out]
+                            step_sh = (trie_w[cnid] / p_cont_w) if p_cont_w > 0.0 else 0.0
+                            out_shares.append(min(1.0, max(0.0, step_sh)))
                             out_paths.append(target_path + (tok,))
                             out_can_expand.append(can_expand)
 
-                            if can_expand and depth < max_depth:
-                                ch_map = trie_children[cnid]
-                                if ch_map:
-                                    nd = depth + 1
-                                    gp = gamma_pow[nd]
-                                    for _ctok, grand_nid in ch_map.items():
-                                        sc = (trie_w[grand_nid] / total_w) * gp
-                                        tie_seq += 1
-                                        heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
+                            ch_map = trie_children[cnid] if (can_expand and depth < max_depth) else None
+                            if ch_map:
+                                ch_tot = 0.0
+                                nd = depth + 1
+                                gp = gamma_pow[nd]
+                                for _ctok, grand_nid in ch_map.items():
+                                    w_gn = trie_w[grand_nid]
+                                    ch_tot += w_gn
+                                    sc = (w_gn / total_w) * gp
+                                    tie_seq += 1
+                                    heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
+                                out_trie_cont_w.append(ch_tot)
+                            else:
+                                out_trie_cont_w.append(0.0)
                     finally:
                         if cur_path:
                             rollback_matcher_exact(matcher, len(cur_path))
@@ -1219,21 +1394,31 @@ class SessionSuffixTree:
                     out_tokens.append(tok)
                     out_parents.append(parent_out)
                     out_depths.append(depth)
+                    p_cont_w = out_trie_cont_w[parent_out]
+                    step_sh = (trie_w[cnid] / p_cont_w) if p_cont_w > 0.0 else 0.0
+                    out_shares.append(min(1.0, max(0.0, step_sh)))
                     sim_by_out.append(child_sim)
 
-                    if can_expand and depth < max_depth:
-                        ch_map = trie_children[cnid]
-                        if ch_map:
-                            nd = depth + 1
-                            gp = gamma_pow[nd]
-                            for _ctok, grand_nid in ch_map.items():
-                                sc = (trie_w[grand_nid] / total_w) * gp
-                                tie_seq += 1
-                                heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
+                    ch_map = trie_children[cnid] if (can_expand and depth < max_depth) else None
+                    if ch_map:
+                        ch_tot = 0.0
+                        nd = depth + 1
+                        gp = gamma_pow[nd]
+                        for _ctok, grand_nid in ch_map.items():
+                            w_gn = trie_w[grand_nid]
+                            ch_tot += w_gn
+                            sc = (w_gn / total_w) * gp
+                            tie_seq += 1
+                            heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
+                        out_trie_cont_w.append(ch_tot)
+                    else:
+                        out_trie_cont_w.append(0.0)
 
         if len(out_tokens) <= 1:
             self._k0_fallbacks += 1
-            return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
+            return _singleton_tree(
+                root_tok, match_len=max_mlen, hit_count=len(weighted_hits), top_share=top_share
+            )
 
         is_lin = _is_linear_parents(out_parents)
         mode = "linear" if is_lin else "tree"
@@ -1248,12 +1433,14 @@ class SessionSuffixTree:
             hit_count=len(weighted_hits),
             is_linear=is_lin,
             mode=mode,
+            top_share=top_share,
+            path_shares=tuple(out_shares),
         )
 
 
 # Measured Qwen4-35B-A3B 256-expert MoE relative target verify cost C_tgt(w) for w drafted tokens
-
-
+# (L_q = w + 1 tokens verified in parallel). Shared across fs-e6uu (Suffix -> MTP Cascade) and
+# fs-3c4l (HybridSpec draft-side Dinkelbach dynamic length selector).
 MOE_C_TGT: Mapping[int, float] = MappingProxyType(
     {
         0: 1.00,
@@ -1266,12 +1453,28 @@ MOE_C_TGT: Mapping[int, float] = MappingProxyType(
         7: 2.55,
     }
 )
+_MOE_C_TGT_TUPLE: tuple[float, ...] = tuple(MOE_C_TGT[i] for i in range(len(MOE_C_TGT)))
 MOE_SUFFIX_MAX_DRAFT_K: int = 3  # L_q <= 4 default cap on 256E MoE (avoids L_q=5 expert-union cliff)
 MOE_SUFFIX_MIN_MATCH_LEN: int = 3
 MOE_CPU_SUFFIX_COST: float = 0.002  # ~0.047 ms CPU lookup vs ~22 ms target MoE verify step
 
+# Calibrated per-step neural MTP draft cost presets relative to 1-token R1 target decode cost
+# (forensic sharpening from `fs-dwdf`: never hardcode `0.06`, which overstates `R_mtp` by +15-20%
+# and makes zero-cost `SessionSuffixTree` yield prematurely to expensive MTP):
+#   - `oQ4e-mtp` argmax on M4 Pro: ~0.14-0.16x R1 per step (`K=3` -> `1.73 + 3*0.15 = 2.18x R1`).
+#   - Constrained JSON topk16 adds ~+0.03x R1 per step (~0.18x R1/step).
+#   - Lower post-`fs-76wu`/`fs-fyim` fast-B1 MTP; higher on lower-bpw `oMX`/`xort3` targets.
+MTP_DEFAULT_STEP_COST_OQ4E: float = 0.15
+MTP_CONSTRAINED_TOPK16_STEP_DELTA: float = 0.03
+
+
+_INF: float = math.inf
+
 
 def _reject_bool_numeric(val: Any, name: str) -> None:
+    tv = type(val)
+    if tv is float or tv is int:
+        return
     if isinstance(val, (bool, np.bool_)):
         raise ValueError(f"{name} must be a numeric value, not bool; got {val!r}")
 
@@ -1376,9 +1579,709 @@ def select_dinkelbach_draft_len(
     return best_w
 
 
+def _extract_cost_curve_entry(
+    curve: Any,
+    idx: int,
+    *,
+    is_mapping: bool,
+    curve_len: int,
+) -> tuple[bool, float | None]:
+    """Return `(present, finite_positive_float_or_None)` for `curve[idx]`, rejecting bools."""
+    if is_mapping:
+        if idx not in curve:
+            return False, None
+        raw = curve[idx]
+    else:
+        if idx < 0 or idx >= curve_len:
+            return False, None
+        raw = curve[idx]
+    tr = type(raw)
+    if tr is float:
+        val = raw
+    elif tr is int:
+        val = float(raw)
+    else:
+        _reject_bool_numeric(raw, f"cost_curve[{idx}]")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return True, None
+    if not math.isfinite(val) or val <= 0.0:
+        return True, None
+    return True, val
+
+
+def select_dinkelbach_survival_len(
+    survival_probs: Sequence[float],
+    max_avail: int,
+    *,
+    cost_curve: Mapping[int, float] | Sequence[float] | None = None,
+    max_w: int = 7,
+    base_rows: int = 1,
+    draft_overhead_per_tok: float = 0.0,
+    fixed_overhead: float = 0.0,
+    min_rate: float | None = None,
+) -> int:
+    """Select global-argmax non-geometric Dinkelbach draft length (`fs-926r`, Theorem 5B.3).
+
+    Given marginal survival probabilities `S_1, S_2, ..., S_W` (`1 >= S_1 >= S_2 >= ... >= S_W >= 0`,
+    where `S_j = P(accept >= j tokens)`), verifying `w` drafted tokens on top of `base_rows >= 1`
+    pending anchor rows (`L_q = base_rows + w`) emits expected
+    `E[tok(w)] = 1.0 + sum_{j=0}^{w-1} survival_probs[j]` new tokens at relative cost
+    `cost_curve[(base_rows - 1) + w] + fixed_overhead + w * draft_overhead_per_tok`.
+
+    MANDATORY GLOBAL ARGMAX over `w = 1..cap` (`cap = min(max_avail, max_w, len(survival_probs))`):
+    never exits early on a local first-order decrease because shipped `MOE_C_TGT` is non-convex
+    and admits strict non-global local maxima (e.g., at `K=3` vs `K=4..7`).
+
+    `fixed_overhead` defaults to `0.0` for pure cost-curve comparisons; production Part B callers
+    accounting for CPU suffix-tree lookup cost should pass `fixed_overhead=MOE_CPU_SUFFIX_COST`.
+
+    Fail-closed contract:
+      - Raises `ValueError` on any `bool` / `np.bool_` numeric argument or accessed entry.
+      - Returns `0` on `max_avail <= 0`, `max_w <= 0`, `base_rows < 1`, negative/non-finite
+        overheads, `min_rate=NaN/+inf`, missing/non-positive/non-finite `cost_curve` entries,
+        out-of-range (`not 0 <= S_j <= 1`) or strictly non-monotone (`S_j > S_{j-1} + 1e-12`)
+        survival probabilities, or when no `w >= 1` strictly beats both baseline `w = 0`
+        (`1.0 / cost_curve[base_rows - 1]`) and `min_rate`.
+    """
+    inf = _INF
+    if type(max_avail) is int:
+        eff_max_avail = max_avail
+    else:
+        _reject_bool_numeric(max_avail, "max_avail")
+        try:
+            eff_max_avail = int(max_avail)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    if type(max_w) is int:
+        eff_max_w = max_w
+    else:
+        _reject_bool_numeric(max_w, "max_w")
+        try:
+            eff_max_w = int(max_w)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    if type(base_rows) is int:
+        eff_base_rows = base_rows
+    else:
+        _reject_bool_numeric(base_rows, "base_rows")
+        try:
+            eff_base_rows = int(base_rows)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    if type(draft_overhead_per_tok) is float:
+        per_tok_oh = draft_overhead_per_tok
+    else:
+        _reject_bool_numeric(draft_overhead_per_tok, "draft_overhead_per_tok")
+        try:
+            per_tok_oh = float(draft_overhead_per_tok)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    if type(fixed_overhead) is float:
+        fix_oh = fixed_overhead
+    else:
+        _reject_bool_numeric(fixed_overhead, "fixed_overhead")
+        try:
+            fix_oh = float(fixed_overhead)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    if min_rate is not None and type(min_rate) is not float:
+        _reject_bool_numeric(min_rate, "min_rate")
+
+    tsurv = type(survival_probs)
+    if tsurv is list or tsurv is tuple:
+        n_surv = len(survival_probs)
+    elif isinstance(survival_probs, (bool, np.bool_)):
+        raise ValueError(
+            f"survival_probs must be a sequence of floats, not bool; got {survival_probs!r}"
+        )
+    elif isinstance(survival_probs, (str, bytes, bytearray)):
+        return 0
+    elif isinstance(survival_probs, np.ndarray):
+        if survival_probs.ndim != 1:
+            return 0
+        n_surv = int(survival_probs.shape[0])
+    elif isinstance(survival_probs, Sequence):
+        n_surv = len(survival_probs)
+    else:
+        return 0
+
+    if eff_max_avail <= 0 or eff_max_w <= 0 or eff_base_rows < 1:
+        return 0
+    if not (0.0 <= per_tok_oh < inf) or not (0.0 <= fix_oh < inf):
+        return 0
+
+    cap = eff_max_avail if eff_max_avail < eff_max_w else eff_max_w
+    if n_surv < cap:
+        cap = n_surv
+    if cap <= 0:
+        return 0
+
+    if cost_curve is None or cost_curve is MOE_C_TGT:
+        base_idx = eff_base_rows - 1
+        moe_len = len(_MOE_C_TGT_TUPLE)
+        if base_idx >= moe_len:
+            return 0
+        best_w = 0
+        best_rate = 1.0 / _MOE_C_TGT_TUPLE[base_idx]
+        if min_rate is not None:
+            if type(min_rate) is float:
+                mr_val = min_rate
+            else:
+                try:
+                    mr_val = float(min_rate)
+                except (TypeError, ValueError, OverflowError):
+                    return 0
+            if mr_val != mr_val or mr_val == inf:
+                return 0
+            if mr_val > best_rate:
+                best_rate = mr_val
+        lim = cap
+        avail_c = moe_len - 1 - base_idx
+        if avail_c < lim:
+            lim = avail_c
+        exp_tok = 1.0
+        prev_s = 1.0
+        moe_tup = _MOE_C_TGT_TUPLE
+        if per_tok_oh == 0.0:
+            for w in range(1, lim + 1):
+                s_raw = survival_probs[w - 1]
+                if type(s_raw) is float:
+                    s_val = s_raw
+                elif type(s_raw) is int:
+                    s_val = float(s_raw)
+                else:
+                    _reject_bool_numeric(s_raw, f"survival_probs[{w - 1}]")
+                    try:
+                        s_val = float(s_raw)
+                    except (TypeError, ValueError, OverflowError):
+                        return 0
+                if not (0.0 <= s_val <= 1.0):
+                    return 0
+                if s_val > prev_s:
+                    if s_val - prev_s > 1e-12:
+                        return 0
+                    s_val = prev_s
+                prev_s = s_val
+                exp_tok += s_val
+                total_cost = moe_tup[base_idx + w] + fix_oh
+                if not (0.0 < total_cost < inf):
+                    return 0
+                rate = exp_tok / total_cost
+                if rate > best_rate:
+                    best_rate = rate
+                    best_w = w
+        else:
+            for w in range(1, lim + 1):
+                s_raw = survival_probs[w - 1]
+                if type(s_raw) is float:
+                    s_val = s_raw
+                elif type(s_raw) is int:
+                    s_val = float(s_raw)
+                else:
+                    _reject_bool_numeric(s_raw, f"survival_probs[{w - 1}]")
+                    try:
+                        s_val = float(s_raw)
+                    except (TypeError, ValueError, OverflowError):
+                        return 0
+                if not (0.0 <= s_val <= 1.0):
+                    return 0
+                if s_val > prev_s:
+                    if s_val - prev_s > 1e-12:
+                        return 0
+                    s_val = prev_s
+                prev_s = s_val
+                exp_tok += s_val
+                total_cost = moe_tup[base_idx + w] + fix_oh + w * per_tok_oh
+                if not (0.0 < total_cost < inf):
+                    return 0
+                rate = exp_tok / total_cost
+                if rate > best_rate:
+                    best_rate = rate
+                    best_w = w
+        return best_w
+
+    curve: Any = cost_curve
+    tcur = type(curve)
+    if tcur is MappingProxyType or tcur is dict:
+        is_mapping = True
+        curve_len = 0
+    elif tcur is list or tcur is tuple:
+        is_mapping = False
+        curve_len = len(curve)
+    elif isinstance(curve, Mapping):
+        is_mapping = True
+        curve_len = 0
+    elif isinstance(curve, (str, bytes, bytearray)):
+        return 0
+    elif isinstance(curve, np.ndarray):
+        if curve.ndim != 1:
+            return 0
+        is_mapping = False
+        curve_len = int(curve.shape[0])
+    elif isinstance(curve, Sequence):
+        is_mapping = False
+        curve_len = len(curve)
+    else:
+        return 0
+
+    base_idx = eff_base_rows - 1
+    if is_mapping:
+        _curve_get = curve.get
+        base_raw = _curve_get(base_idx)
+        if base_raw is None:
+            return 0
+    else:
+        _curve_get = None
+        if base_idx >= curve_len:
+            return 0
+        base_raw = curve[base_idx]
+    tb = type(base_raw)
+    if tb is float:
+        base_cost_f = base_raw
+    elif tb is int:
+        base_cost_f = float(base_raw)
+    else:
+        _reject_bool_numeric(base_raw, f"cost_curve[{base_idx}]")
+        try:
+            base_cost_f = float(base_raw)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    if not (0.0 < base_cost_f < inf):
+        return 0
+
+    best_w = 0
+    best_rate = 1.0 / base_cost_f
+    if min_rate is not None:
+        if type(min_rate) is float:
+            mr_val = min_rate
+        else:
+            try:
+                mr_val = float(min_rate)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+        if mr_val != mr_val or mr_val == inf:
+            return 0
+        if mr_val > best_rate:
+            best_rate = mr_val
+
+    exp_tok = 1.0
+    prev_s = 1.0
+    has_per_tok = per_tok_oh != 0.0
+    if is_mapping:
+        for w in range(1, cap + 1):
+            c_idx = base_idx + w
+            c_raw = _curve_get(c_idx)  # type: ignore[misc]
+            if c_raw is None:
+                if c_idx not in curve:
+                    break
+                return 0
+            tc = type(c_raw)
+            if tc is float:
+                c_val = c_raw
+            elif tc is int:
+                c_val = float(c_raw)
+            else:
+                _reject_bool_numeric(c_raw, f"cost_curve[{c_idx}]")
+                try:
+                    c_val = float(c_raw)
+                except (TypeError, ValueError, OverflowError):
+                    return 0
+            if not (0.0 < c_val < inf):
+                return 0
+
+            s_raw = survival_probs[w - 1]
+            ts = type(s_raw)
+            if ts is float:
+                s_val = s_raw
+            elif ts is int:
+                s_val = float(s_raw)
+            else:
+                _reject_bool_numeric(s_raw, f"survival_probs[{w - 1}]")
+                try:
+                    s_val = float(s_raw)
+                except (TypeError, ValueError, OverflowError):
+                    return 0
+            if not (0.0 <= s_val <= 1.0):
+                return 0
+            if s_val > prev_s:
+                if s_val - prev_s > 1e-12:
+                    return 0
+                s_val = prev_s
+            prev_s = s_val
+
+            exp_tok += s_val
+            total_cost = (c_val + fix_oh + w * per_tok_oh) if has_per_tok else (c_val + fix_oh)
+            if not (0.0 < total_cost < inf):
+                return 0
+            rate = exp_tok / total_cost
+            if rate > best_rate:
+                best_rate = rate
+                best_w = w
+    else:
+        lim = cap
+        avail_c = curve_len - 1 - base_idx
+        if avail_c < lim:
+            lim = avail_c
+        for w in range(1, lim + 1):
+            c_idx = base_idx + w
+            c_raw = curve[c_idx]
+            tc = type(c_raw)
+            if tc is float:
+                c_val = c_raw
+            elif tc is int:
+                c_val = float(c_raw)
+            else:
+                _reject_bool_numeric(c_raw, f"cost_curve[{c_idx}]")
+                try:
+                    c_val = float(c_raw)
+                except (TypeError, ValueError, OverflowError):
+                    return 0
+            if not (0.0 < c_val < inf):
+                return 0
+
+            s_raw = survival_probs[w - 1]
+            ts = type(s_raw)
+            if ts is float:
+                s_val = s_raw
+            elif ts is int:
+                s_val = float(s_raw)
+            else:
+                _reject_bool_numeric(s_raw, f"survival_probs[{w - 1}]")
+                try:
+                    s_val = float(s_raw)
+                except (TypeError, ValueError, OverflowError):
+                    return 0
+            if not (0.0 <= s_val <= 1.0):
+                return 0
+            if s_val > prev_s:
+                if s_val - prev_s > 1e-12:
+                    return 0
+                s_val = prev_s
+            prev_s = s_val
+
+            exp_tok += s_val
+            total_cost = (c_val + fix_oh + w * per_tok_oh) if has_per_tok else (c_val + fix_oh)
+            if not (0.0 < total_cost < inf):
+                return 0
+            rate = exp_tok / total_cost
+            if rate > best_rate:
+                best_rate = rate
+                best_w = w
+    return best_w
+
+
+class OnlineSurvivalTable:
+    """Compact (`784 B <= 1 KiB`) right-censored Kaplan-Meier `(m_bucket, high_share)` survival table (`fs-926r`).
+
+    Tracks conditional continuation hazards `h_d = P(accept >= d + 1 | accept >= d)` across:
+      - `NUM_M = 7` suffix match-length buckets: `m in {<=2, 3, 4, 5, 6, 7, >=8}`
+      - `NUM_Q = 2` root consensus buckets: `high_share = (top_share >= q_thresh)` (`q_thresh = 0.75`)
+      - `max_d = 7` depths (compact per Wave-3 W4a: `7 * 2 * 7 * 2 = 196` `float32` = `784 B`)
+
+    Right-censoring unbiasedness (Kaplan-Meier product-limit estimator):
+      - Given a round that drafted `w` tokens and accepted `a` (`0 <= a <= w`), depths
+        `d = 0 .. min(a, w, max_d) - 1` succeeded (`hits = decay*hits + 1`, `trials = decay*trials + 1`).
+      - If `a < min(w, max_d)`, depth `d = a` was observed rejected (`hits = decay*hits`,
+        `trials = decay*trials + 1`).
+      - Depths `d > a` (unreached) and `d >= w` (right-censored when `a == w`) are NOT updated.
+      - Marginal survival `S_k = prod_{d=0}^{k-1} h_d` is automatically monotone non-increasing
+        in `[0, 1]` and asymptotically unbiased under variable censoring lengths `w`.
+    """
+
+    NUM_M: int = 7
+    NUM_Q: int = 2
+    DEFAULT_MAX_D: int = 7
+
+    _PRIOR_H_HIGH: tuple[float, ...] = (0.35, 0.45, 0.55, 0.62, 0.68, 0.73, 0.78)
+    _PRIOR_H_LOW: tuple[float, ...] = (0.12, 0.15, 0.20, 0.24, 0.28, 0.30, 0.34)
+    _PRIOR_CONT_BOOST: tuple[float, ...] = (0.00, 0.12, 0.18, 0.22, 0.24, 0.25, 0.26)
+
+    def __init__(
+        self,
+        *,
+        max_d: int = DEFAULT_MAX_D,
+        decay: float = 0.992,
+        prior_strength: float = 4.0,
+        q_thresh: float = 0.75,
+        share_beta: float = 0.35,
+    ) -> None:
+        _reject_bool_numeric(max_d, "max_d")
+        _reject_bool_numeric(decay, "decay")
+        _reject_bool_numeric(prior_strength, "prior_strength")
+        _reject_bool_numeric(q_thresh, "q_thresh")
+        _reject_bool_numeric(share_beta, "share_beta")
+
+        eff_max_d = int(max_d)
+        if eff_max_d < 1:
+            raise ValueError(f"max_d must be >= 1, got {max_d!r}")
+        eff_decay = float(decay)
+        if not math.isfinite(eff_decay) or not (0.0 < eff_decay <= 1.0):
+            raise ValueError(f"decay must be finite in (0, 1], got {decay!r}")
+        eff_ps = float(prior_strength)
+        if not math.isfinite(eff_ps) or eff_ps < 0.0:
+            raise ValueError(f"prior_strength must be finite >= 0, got {prior_strength!r}")
+        eff_qt = float(q_thresh)
+        if not math.isfinite(eff_qt) or not (0.0 <= eff_qt <= 1.0):
+            raise ValueError(f"q_thresh must be finite in [0, 1], got {q_thresh!r}")
+        eff_beta = float(share_beta)
+        if not math.isfinite(eff_beta) or not (0.0 <= eff_beta <= 1.0):
+            raise ValueError(f"share_beta must be finite in [0, 1], got {share_beta!r}")
+
+        self.max_d: int = eff_max_d
+        self.decay: float = eff_decay
+        self.prior_strength: float = eff_ps
+        self.q_thresh: float = eff_qt
+        self.share_beta: float = eff_beta
+        self._stride: int = eff_max_d * 2
+
+        cont_boost = [
+            self._PRIOR_CONT_BOOST[d] if d < len(self._PRIOR_CONT_BOOST) else self._PRIOR_CONT_BOOST[-1]
+            for d in range(eff_max_d)
+        ]
+        self._prior_h: tuple[tuple[tuple[float, ...], ...], ...] = tuple(
+            tuple(
+                tuple(
+                    min(
+                        0.95,
+                        (self._PRIOR_H_HIGH[mb] if qh == 1 else self._PRIOR_H_LOW[mb])
+                        + (cont_boost[d] if qh == 1 else 0.5 * cont_boost[d]),
+                    )
+                    for d in range(eff_max_d)
+                )
+                for qh in range(self.NUM_Q)
+            )
+            for mb in range(self.NUM_M)
+        )
+        self._prior_hits: tuple[tuple[tuple[float, ...], ...], ...] = tuple(
+            tuple(
+                tuple(eff_ps * h for h in self._prior_h[mb][qh])
+                for qh in range(self.NUM_Q)
+            )
+            for mb in range(self.NUM_M)
+        )
+        self._buf: array = array("f", [0.0]) * (self.NUM_M * self.NUM_Q * self._stride)
+
+    def state_bytes(self) -> int:
+        """Exact resident byte size of the flat float32 survival accumulator buffer."""
+        return len(self._buf) * self._buf.itemsize
+
+    @property
+    def nbytes(self) -> int:
+        return self.state_bytes()
+
+    def reset(self) -> None:
+        """Reset all decayed hit/trial accumulators to zero (preserving prior & hyperparameters)."""
+        self._buf = array("f", [0.0]) * len(self._buf)
+
+    @staticmethod
+    def _m_bucket(match_len: int) -> int:
+        if match_len <= 2:
+            return 0
+        if match_len >= 8:
+            return 6
+        return match_len - 2
+
+    def predict_survival(
+        self,
+        match_len: int,
+        top_share: float,
+        max_len: int,
+        path_shares: Sequence[float] | None = None,
+        *,
+        share_beta: float | None = None,
+    ) -> list[float]:
+        """Return monotone non-increasing marginal survival vector `[S_1, ..., S_n]` in `[0, 1]`.
+
+        When `path_shares` is supplied (1D sequence of per-depth conditional continuation shares
+        aligned with `DraftTree.path_shares` on a `linear_only=True` chain), depths
+        `d < min(len(path_shares), n)` attenuate conditional hazard `h_d` by
+        `1 - share_beta * (1 - sh_d)`, while deeper steps `d >= len(path_shares)` remain
+        unattenuated. For low-consensus roots (`top_share < q_thresh`, i.e. `qh == 0`), finite
+        `path_shares[0] >= 0.0` (matching the clamp-to-`1.0` semantics for `sh >= 1.0`) does not
+        re-attenuate depth `d == 0` because the `qh == 0` bucket already conditions on root
+        branching (`path_shares[0] == top_share`), avoiding double-attenuation while retaining
+        full attenuation for deeper splits `d >= 1`. Non-finite or negative entries attenuate
+        conservatively (`sh_d -> 0.0`); non-sequence / `str` / `bytes` / non-1D / `bool` inputs
+        raise `ValueError`.
+        """
+        inf = _INF
+        if type(match_len) is int:
+            ml = match_len
+        else:
+            _reject_bool_numeric(match_len, "match_len")
+            ml = int(match_len)
+        if type(top_share) is float:
+            ts = top_share
+        else:
+            _reject_bool_numeric(top_share, "top_share")
+            ts = float(top_share)
+        if type(max_len) is int:
+            n = max_len
+        else:
+            _reject_bool_numeric(max_len, "max_len")
+            n = int(max_len)
+        if share_beta is None:
+            eff_beta = self.share_beta
+        else:
+            _reject_bool_numeric(share_beta, "share_beta")
+            eff_beta = float(share_beta)
+            if not (0.0 <= eff_beta <= 1.0):
+                raise ValueError(f"share_beta must be finite in [0, 1], got {share_beta!r}")
+
+        n_sh = 0
+        if path_shares is not None:
+            tps = type(path_shares)
+            if tps is tuple or tps is list:
+                n_sh = len(path_shares)
+            elif isinstance(path_shares, (bool, np.bool_)):
+                raise ValueError(
+                    f"path_shares must be a sequence of floats or None, not bool; got {path_shares!r}"
+                )
+            elif isinstance(path_shares, (str, bytes, bytearray)):
+                raise ValueError(
+                    f"path_shares must be a sequence of floats or None, not {tps.__name__}"
+                )
+            elif isinstance(path_shares, np.ndarray):
+                if path_shares.ndim != 1:
+                    raise ValueError(
+                        f"path_shares ndarray must be 1D, got shape {path_shares.shape}"
+                    )
+                n_sh = int(path_shares.shape[0])
+            elif isinstance(path_shares, Sequence):
+                n_sh = len(path_shares)
+            else:
+                raise ValueError(
+                    f"path_shares must be a 1D sequence of floats or None, got {tps.__name__}"
+                )
+
+        if n <= 0:
+            return []
+        max_d = self.max_d
+        if n > max_d:
+            n = max_d
+
+        mb = 0 if ml <= 2 else (6 if ml >= 8 else ml - 2)
+        qh = 1 if (self.q_thresh <= ts < inf) else 0
+
+        phits = self._prior_hits[mb][qh]
+        buf = self._buf
+        ps = self.prior_strength
+        idx = (mb * 2 + qh) * self._stride
+        out: list[float] = [0.0] * n
+        s_cum = 1.0
+
+        if path_shares is None:
+            if ps > 0.0:
+                for d in range(n):
+                    s_cum *= (buf[idx] + phits[d]) / (buf[idx + 1] + ps)
+                    out[d] = s_cum
+                    idx += 2
+            else:
+                ph_row = self._prior_h[mb][qh]
+                for d in range(n):
+                    den = buf[idx + 1]
+                    s_cum *= (buf[idx] / den) if den > 0.0 else ph_row[d]
+                    out[d] = s_cum
+                    idx += 2
+        else:
+            n_att = n if n <= n_sh else n_sh
+            one_minus_beta = 1.0 - eff_beta
+            if ps > 0.0:
+                for d in range(n_att):
+                    h = (buf[idx] + phits[d]) / (buf[idx + 1] + ps)
+                    sh_raw = path_shares[d]
+                    if type(sh_raw) is float:
+                        sh = sh_raw
+                    else:
+                        _reject_bool_numeric(sh_raw, f"path_shares[{d}]")
+                        sh = float(sh_raw)
+                    if not (qh == 0 and d == 0 and 0.0 <= sh < inf):
+                        if 0.0 <= sh < 1.0:
+                            h *= one_minus_beta + eff_beta * sh
+                        elif not (1.0 <= sh < inf):
+                            h *= one_minus_beta
+                    s_cum *= h
+                    out[d] = s_cum
+                    idx += 2
+                for d in range(n_att, n):
+                    s_cum *= (buf[idx] + phits[d]) / (buf[idx + 1] + ps)
+                    out[d] = s_cum
+                    idx += 2
+            else:
+                ph_row = self._prior_h[mb][qh]
+                for d in range(n_att):
+                    den = buf[idx + 1]
+                    h = (buf[idx] / den) if den > 0.0 else ph_row[d]
+                    sh_raw = path_shares[d]
+                    if type(sh_raw) is float:
+                        sh = sh_raw
+                    else:
+                        _reject_bool_numeric(sh_raw, f"path_shares[{d}]")
+                        sh = float(sh_raw)
+                    if not (qh == 0 and d == 0 and 0.0 <= sh < inf):
+                        if 0.0 <= sh < 1.0:
+                            h *= one_minus_beta + eff_beta * sh
+                        elif not (1.0 <= sh < inf):
+                            h *= one_minus_beta
+                    s_cum *= h
+                    out[d] = s_cum
+                    idx += 2
+                for d in range(n_att, n):
+                    den = buf[idx + 1]
+                    s_cum *= (buf[idx] / den) if den > 0.0 else ph_row[d]
+                    out[d] = s_cum
+                    idx += 2
+        return out
+
+    def update(
+        self,
+        match_len: int,
+        top_share: float,
+        drafted_k: int,
+        accepted: int,
+    ) -> None:
+        """Apply exact right-censored Kaplan-Meier exponential-decay update for one verified round."""
+        _reject_bool_numeric(match_len, "match_len")
+        _reject_bool_numeric(top_share, "top_share")
+        _reject_bool_numeric(drafted_k, "drafted_k")
+        _reject_bool_numeric(accepted, "accepted")
+
+        dk = int(drafted_k)
+        acc = int(accepted)
+        if dk < 0:
+            raise ValueError(f"drafted_k must be >= 0, got {drafted_k!r}")
+        if acc < 0 or acc > dk:
+            raise ValueError(f"accepted ({acc}) must be in [0, drafted_k={dk}]")
+        if dk == 0:
+            return
+        ts = top_share if type(top_share) is float else float(top_share)
+        if not math.isfinite(ts):
+            return
+
+        ml = int(match_len)
+        mb = 0 if ml <= 2 else (6 if ml >= 8 else ml - 2)
+        qh = 1 if ts >= self.q_thresh else 0
+        buf = self._buf
+        dec = self.decay
+        base_off = (mb * 2 + qh) * self._stride
+
+        n_obs = dk if dk < self.max_d else self.max_d
+        n_hit = acc if acc < n_obs else n_obs
+        for d in range(n_hit):
+            p = base_off + (d << 1)
+            buf[p] = buf[p] * dec + 1.0
+            buf[p + 1] = buf[p + 1] * dec + 1.0
+        if acc < n_obs:
+            p = base_off + (acc << 1)
+            buf[p] = buf[p] * dec
+            buf[p + 1] = buf[p + 1] * dec + 1.0
+
+
 @dataclass(frozen=True)
 class PendingMtpPair:
-    """One deferred `(token_id, prev_hidden, rope_pos)` input for stateful MTP KV catch-up."""
+    """One deferred `(token_id, prev_hidden, rope_pos)` input for stateful MTP KV catch-up (`fs-306e` / `fs-e6uu`)."""
 
     token_id: int
     prev_hidden: Any
@@ -1421,8 +2324,20 @@ def _concat_hidden_axis1(arrays: Sequence[Any]) -> Any:
 
 
 class LazyMtpCatchupTracker:
-    """Bounded lazy batched KV catch-up buffer (`<= 64` tail tokens) for stateful neural MTP drafters."""
+    """Bounded lazy batched KV catch-up buffer (`<= 64` tail tokens) for stateful neural MTP drafters (`fs-306e` / `fs-e6uu`).
 
+    During `SessionSuffixTree` streaks, accepted `(token_id, prev_hidden, rope_pos)` pairs are queued
+    with `0` MTP forward passes. On a `suffix -> MTP` transition, `flush()` runs ONE batched catch-up
+    pass.
+
+    Overflow semantics:
+      - When `auto_flush_fn` is provided (either on `__init__` or on `enqueue`/`enqueue_many`), hitting
+        `max_pending` automatically flushes the full `<= max_pending` chunk in ONE batched pass so
+        stateful MTP KV stays `0.0 ULP` exact with zero truncation and `cache_resets == 0` across
+        arbitrary-length verbatim streaks (`>= 128` tokens).
+      - When `auto_flush_fn` is `None`, the buffer keeps the most recent `max_pending` pairs and sets
+        `overflowed=True` so the next `flush()` signals `reset_cache=True`.
+    """
 
     def __init__(
         self,
@@ -1512,20 +2427,81 @@ class LazyMtpCatchupTracker:
         self.overflowed = False
 
 
+def _geometric_expected_tokens_real(p: float, k: float) -> float:
+    """Closed-form geometric expected tokens `E[tok | p, k] = (1 - p^(k + 1)) / (1 - p)` for real `k > 0`."""
+    if p <= 0.0 or k <= 0.0:
+        return 1.0
+    if p >= 1.0:
+        return 1.0 + k
+    if p < 1.0 - 1e-12:
+        try:
+            return (1.0 - (p ** (k + 1.0))) / (1.0 - p)
+        except (OverflowError, ZeroDivisionError):
+            return 1.0 / (1.0 - p)
+    delta = 1.0 - p
+    try:
+        return -math.expm1(math.log1p(-delta) * (k + 1.0)) / delta
+    except (OverflowError, ZeroDivisionError):
+        return 1.0 + k
+
+
+def _project_mtp_tokens_to_horizon(
+    obs_tokens: float,
+    obs_k: float,
+    target_k: float,
+) -> float:
+    """Project observed `obs_tokens` at horizon `obs_k` to `target_k` via exact geometric inversion.
+
+    Solves `(1 - p^(obs_k + 1)) / (1 - p) = obs_tokens` for `p in [0, 1]` and evaluates
+    `(1 - p^(target_k + 1)) / (1 - p)`, clamped to the physical bounds `[1.0, 1.0 + target_k]`.
+    """
+    max_target = 1.0 + target_k
+    if obs_tokens <= 1.0 or target_k <= 0.0:
+        return 1.0
+    if obs_k <= 0.0:
+        return min(max(1.0, obs_tokens), max_target)
+    if abs(target_k - obs_k) <= 1e-9:
+        return min(max(1.0, obs_tokens), max_target)
+    max_obs = 1.0 + obs_k
+    if obs_tokens >= max_obs - 1e-12:
+        return max_target
+    lo, hi = 0.0, 1.0
+    for _ in range(56):
+        mid = 0.5 * (lo + hi)
+        if _geometric_expected_tokens_real(mid, obs_k) < obs_tokens:
+            lo = mid
+        else:
+            hi = mid
+    proj = _geometric_expected_tokens_real(0.5 * (lo + hi), target_k)
+    return min(max(1.0, proj), max_target)
+
+
 class CascadeRouterState:
-    """Cost-calibrated `SessionSuffixTree -> MTP -> L_q=1` per-step route & telemetry controller."""
+    """Cost-calibrated `SessionSuffixTree -> MTP -> L_q=1` per-step route & telemetry controller (`fs-306e` / `fs-e6uu`)."""
 
     def __init__(
         self,
         *,
         hysteresis_k0: int = 1,
         mtp_breaker: MtpCircuitBreaker | Any | None = None,
+        mtp_ema_alpha: float = 0.25,
+        min_mtp_rounds: int = 2,
     ) -> None:
         _reject_bool_numeric(hysteresis_k0, "hysteresis_k0")
+        _reject_bool_numeric(mtp_ema_alpha, "mtp_ema_alpha")
+        _reject_bool_numeric(min_mtp_rounds, "min_mtp_rounds")
         if int(hysteresis_k0) < 1:
             raise ValueError(f"hysteresis_k0 must be >= 1, got {hysteresis_k0}")
+        eff_alpha = float(mtp_ema_alpha)
+        if not math.isfinite(eff_alpha) or not (0.0 < eff_alpha <= 1.0):
+            raise ValueError(f"mtp_ema_alpha must be finite in (0, 1], got {mtp_ema_alpha!r}")
+        eff_min_mtp = int(min_mtp_rounds)
+        if eff_min_mtp < 1:
+            raise ValueError(f"min_mtp_rounds must be >= 1, got {min_mtp_rounds!r}")
         self.hysteresis_k0: int = int(hysteresis_k0)
         self.mtp_breaker: MtpCircuitBreaker | Any | None = mtp_breaker
+        self.mtp_ema_alpha: float = eff_alpha
+        self.min_mtp_rounds: int = eff_min_mtp
         self.consec_suffix_misses: int = 0
         self.suffix_verify_calls: int = 0
         self.mtp_verify_calls: int = 0
@@ -1537,6 +2513,9 @@ class CascadeRouterState:
         self.mtp_accepted: int = 0
         self.transitions_suffix_to_mtp: int = 0
         self.transitions_mtp_to_suffix: int = 0
+        self.mtp_ema_tokens_per_round: float | None = None
+        self.mtp_ema_proposed: float | None = None
+        self._mtp_ema_rounds: int = 0
         self._last_spec_route: str | None = None
 
     def choose_route(
@@ -1579,12 +2558,209 @@ class CascadeRouterState:
         if drafter is not None:
             drafter.record_outcome(int(n_proposed), int(n_accepted))
 
-    def record_mtp(self, n_proposed: int, n_accepted: int, *, observe_breaker: bool = True) -> None:
+    def record_mtp(
+        self,
+        n_proposed: int,
+        n_accepted: int,
+        *,
+        observe_breaker: bool = True,
+        k_cfg: int | None = None,
+    ) -> None:
+        _reject_bool_numeric(n_proposed, "n_proposed")
+        _reject_bool_numeric(n_accepted, "n_accepted")
+        if k_cfg is not None:
+            _reject_bool_numeric(k_cfg, "k_cfg")
+        if not isinstance(observe_breaker, (bool, np.bool_)):
+            raise ValueError(f"observe_breaker must be a bool; got {observe_breaker!r}")
+
+        prop = int(n_proposed)
+        acc = int(n_accepted)
+        if prop < 0:
+            raise ValueError(f"n_proposed must be >= 0; got {n_proposed!r}")
+        if acc < 0 or acc > prop:
+            raise ValueError(f"n_accepted ({acc}) must be in [0, n_proposed={prop}]")
+        eff_k_cfg: int | None = None
+        if k_cfg is not None:
+            eff_k_cfg = int(k_cfg)
+            if eff_k_cfg < 1:
+                raise ValueError(f"k_cfg must be >= 1 or None; got {k_cfg!r}")
+
+        breaker = self.mtp_breaker
+        pre_state = getattr(breaker, "state", None) if breaker is not None else None
+        pre_open = (
+            (pre_state == "open" or bool(getattr(breaker, "tripped", False)))
+            if breaker is not None
+            else False
+        )
+        pre_half_open = (
+            (pre_state == "half_open" or bool(getattr(breaker, "is_half_open", False)))
+            if breaker is not None
+            else False
+        )
+
+        # Observe breaker BEFORE mutating counters or EMA so any breaker exception is atomic.
+        if bool(observe_breaker) and breaker is not None:
+            if eff_k_cfg is not None:
+                try:
+                    breaker.observe(prop, acc, k_cfg=eff_k_cfg)
+                except TypeError:
+                    breaker.observe(prop, acc)
+            else:
+                breaker.observe(prop, acc)
+
         self.mtp_verify_calls += 1
-        self.mtp_proposed += int(n_proposed)
-        self.mtp_accepted += int(n_accepted)
-        if observe_breaker and self.mtp_breaker is not None:
-            self.mtp_breaker.observe(int(n_proposed), int(n_accepted))
+        self.mtp_proposed += prop
+        self.mtp_accepted += acc
+
+        if prop <= 0 or pre_open:
+            return
+
+        cfg_exp_k = (
+            getattr(getattr(breaker, "config", None), "expected_draft_k", None)
+            if breaker is not None
+            else None
+        )
+        exp_k: int | None = (
+            eff_k_cfg if eff_k_cfg is not None else (int(cfg_exp_k) if cfg_exp_k is not None else None)
+        )
+        # Skip EMA updates when a half_open probe runs at a reduced draft horizon (`prop < exp_k`).
+        if pre_half_open and exp_k is not None and prop < exp_k:
+            return
+        # Mirror MtpCircuitBreaker's right-censoring guard so boundary-truncated rounds where all
+        # drafted tokens accepted do not pull down the steady-state MTP EMA.
+        if exp_k is not None and prop < exp_k and acc == prop:
+            return
+
+        toks_round = 1.0 + float(acc)
+        if (
+            self._mtp_ema_rounds == 0
+            or self.mtp_ema_tokens_per_round is None
+            or self.mtp_ema_proposed is None
+        ):
+            self.mtp_ema_tokens_per_round = toks_round
+            self.mtp_ema_proposed = float(prop)
+        else:
+            a = self.mtp_ema_alpha
+            om = 1.0 - a
+            self.mtp_ema_tokens_per_round = om * self.mtp_ema_tokens_per_round + a * toks_round
+            self.mtp_ema_proposed = om * self.mtp_ema_proposed + a * float(prop)
+        self._mtp_ema_rounds += 1
+
+    def live_mtp_rate(
+        self,
+        cost_curve: Mapping[int, float] | Sequence[float] | None = None,
+        *,
+        draft_step_cost: float | None = None,
+        draft_oh: float | None = None,
+        k_mtp: int | None = None,
+        base_rows: int = 1,
+        fixed_overhead: float = 0.0,
+        min_rounds: int | None = None,
+    ) -> float | None:
+        """Compute live observed MTP rate `R_mtp = E[tok_mtp | k_mtp] / (C_tgt(base_rows + k_mtp) + overhead)`.
+
+        Pass either per-step `draft_step_cost` (multiplied by `k_mtp`; defaults to
+        `MTP_DEFAULT_STEP_COST_OQ4E = 0.15`, reflecting measured ~0.14-0.16x R1 on `oQ4e-mtp`
+        argmax; add `MTP_CONSTRAINED_TOPK16_STEP_DELTA = +0.03` for topk16 constrained JSON, and
+        parameterize lower post-`fs-76wu`/`fs-fyim` or higher on lower-bpw `oMX`/`xort3`) OR
+        pre-multiplied total per-round `draft_oh` (mutually exclusive).
+
+        When target `k_mtp` differs from observed `mtp_ema_proposed` (including mixed-horizon
+        fractional EMAs), projects expected tokens to horizon `k_mtp` via exact geometric
+        inversion and clamps to `[1.0, 1.0 + k_mtp]` so rates remain physically bounded.
+
+        Returns `None` when MTP is tripped/half-open, has fewer than `min_rounds` observations,
+        or has invalid/missing cost inputs so zero-cost `SessionSuffixTree` never yields to
+        uncalibrated or tripped MTP.
+        """
+        if draft_step_cost is not None and draft_oh is not None:
+            raise ValueError("Pass at most one of draft_step_cost (per-step) or draft_oh (per-round)")
+        if draft_step_cost is not None:
+            _reject_bool_numeric(draft_step_cost, "draft_step_cost")
+        if draft_oh is not None:
+            _reject_bool_numeric(draft_oh, "draft_oh")
+        if k_mtp is not None:
+            _reject_bool_numeric(k_mtp, "k_mtp")
+        _reject_bool_numeric(base_rows, "base_rows")
+        _reject_bool_numeric(fixed_overhead, "fixed_overhead")
+        if min_rounds is not None:
+            _reject_bool_numeric(min_rounds, "min_rounds")
+
+        try:
+            eff_base_rows = int(base_rows)
+            fix_oh = float(fixed_overhead)
+            eff_min_rounds = self.min_mtp_rounds if min_rounds is None else int(min_rounds)
+            eff_k_arg = None if k_mtp is None else int(k_mtp)
+            eff_step_cost = (
+                MTP_DEFAULT_STEP_COST_OQ4E if draft_step_cost is None else float(draft_step_cost)
+            )
+            eff_draft_oh = None if draft_oh is None else float(draft_oh)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        if eff_base_rows < 1 or eff_min_rounds < 1:
+            return None
+        if not math.isfinite(fix_oh) or fix_oh < 0.0:
+            return None
+        if eff_draft_oh is not None:
+            if not math.isfinite(eff_draft_oh) or eff_draft_oh < 0.0:
+                return None
+        elif not math.isfinite(eff_step_cost) or eff_step_cost < 0.0:
+            return None
+
+        if self.mtp_breaker is not None and (
+            bool(getattr(self.mtp_breaker, "tripped", False))
+            or bool(getattr(self.mtp_breaker, "is_half_open", False))
+        ):
+            return None
+        if (
+            self._mtp_ema_rounds < eff_min_rounds
+            or self.mtp_ema_tokens_per_round is None
+            or self.mtp_ema_proposed is None
+        ):
+            return None
+
+        eff_k = max(1, int(round(self.mtp_ema_proposed))) if eff_k_arg is None else eff_k_arg
+        if eff_k <= 0:
+            return None
+        try:
+            eff_k_f = float(eff_k)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(eff_k_f) or eff_k_f <= 0.0:
+            return None
+
+        curve: Any = MOE_C_TGT if cost_curve is None else cost_curve
+        is_mapping = isinstance(curve, Mapping)
+        if is_mapping:
+            curve_len = 0
+        elif isinstance(curve, (str, bytes, bytearray)):
+            return None
+        elif isinstance(curve, np.ndarray):
+            if curve.ndim != 1:
+                return None
+            curve_len = int(curve.shape[0])
+        elif isinstance(curve, Sequence):
+            curve_len = len(curve)
+        else:
+            return None
+
+        c_idx = (eff_base_rows - 1) + eff_k
+        present, c_tgt = _extract_cost_curve_entry(
+            curve, c_idx, is_mapping=is_mapping, curve_len=curve_len
+        )
+        if not present or c_tgt is None:
+            return None
+
+        total_draft_oh = eff_draft_oh if eff_draft_oh is not None else eff_k_f * eff_step_cost
+        denom = c_tgt + total_draft_oh + fix_oh
+        if not math.isfinite(denom) or denom <= 0.0:
+            return None
+        eff_toks = _project_mtp_tokens_to_horizon(
+            self.mtp_ema_tokens_per_round, self.mtp_ema_proposed, eff_k_f
+        )
+        rate = eff_toks / denom
+        return rate if (math.isfinite(rate) and rate > 0.0) else None
 
 
 def build_prompt_ngrams(
@@ -1676,9 +2852,7 @@ class ConstrainedMtpWalker:
                 taken = [int(t) for t in ff[:n_ff]]
                 ctx.extend(taken)
                 try:
-                    accepting = bool(
-                        self.matcher.is_stopped() and self.matcher.is_accepting()
-                    )
+                    accepting = grammar_is_clean_stop(self.matcher)
                     if accepting or n_ff >= slots_rem:
                         return taken, accepting
                     tail, tail_acc = self._walk(
@@ -1737,9 +2911,7 @@ class ConstrainedMtpWalker:
             tried += 1
             ctx.append(tok)
             try:
-                accepting = bool(
-                    self.matcher.is_stopped() and self.matcher.is_accepting()
-                )
+                accepting = grammar_is_clean_stop(self.matcher)
                 if accepting or slots_rem == 1:
                     cand_path, cand_acc = [tok], accepting
                 else:
@@ -1776,9 +2948,7 @@ class ConstrainedMtpWalker:
         max_draft: int,
     ) -> list[int]:
         eff_max = min(int(max_draft), _effective_rollback_cap(self.matcher, int(max_draft)))
-        if eff_max <= 0 or (
-            self.matcher.is_stopped() and self.matcher.is_accepting()
-        ):
+        if eff_max <= 0 or grammar_is_clean_stop(self.matcher):
             return []
         with preserve_whitespace_guards(self.matcher):
             path, _ = self._walk(
@@ -1795,8 +2965,12 @@ def resolve_mtp_ff_splice(
     default_greedy: bool = True,
     strict_greedy: bool = True,
 ) -> bool:
+    """Resolve GaaD FF-splicing policy for constrained MTP (`arXiv:2605.07698v1`, Row 192/64).
 
-
+    When `strict_greedy=True` (default), unconditionally disabled when `temperature > 0`
+    (Row 192/64 exactness invariant). At greedy `temperature <= 0`, defaults off when per-token
+    telemetry auditing is active, and may be overridden explicitly via `ff_splice=True/False`.
+    """
     if strict_greedy and float(temperature) > 0.0:
         return False
     if ff_splice is not None:
@@ -1844,7 +3018,12 @@ def verify_constrained_mtp_round(
             "next_pending": [],
             "next_seed_row": m_pend - 1,
             "done": True,
-            "reason": "stop",
+            "reason": resolve_grammar_termination(
+                matcher,
+                emitted_len=0,
+                max_tokens=rem_cap,
+                hit_eos=False,
+            ),
             "matcher_consumed": 0,
             "ff_bypassed": 0,
             "ff_spliced": 0,
@@ -1858,7 +3037,7 @@ def verify_constrained_mtp_round(
             "next_pending": [],
             "next_seed_row": m_pend - 1,
             "done": True,
-            "reason": "stop" if matcher.is_accepting() else "length",
+            "reason": "stop" if grammar_is_clean_stop(matcher) else "length",
             "matcher_consumed": 0,
             "ff_bypassed": 0,
             "ff_spliced": 0,
@@ -1911,12 +3090,17 @@ def verify_constrained_mtp_round(
                 target_pending.clear()
                 break
             if matcher.is_stopped():
-                staged_reason = "stop"
+                staged_reason = resolve_grammar_termination(
+                    matcher,
+                    emitted_len=len(staged_output),
+                    max_tokens=rem_cap,
+                    hit_eos=False,
+                )
                 done = True
                 target_pending.clear()
                 break
             if rem_cap - len(staged_output) <= 0:
-                staged_reason = "stop" if matcher.is_accepting() else "length"
+                staged_reason = "stop" if grammar_is_clean_stop(matcher) else "length"
                 done = True
                 target_pending.clear()
                 break
@@ -1925,7 +3109,12 @@ def verify_constrained_mtp_round(
         j = 0
         while j <= k_len:
             if matcher.is_stopped():
-                staged_reason = "stop"
+                staged_reason = resolve_grammar_termination(
+                    matcher,
+                    emitted_len=len(staged_output),
+                    max_tokens=rem_cap,
+                    hit_eos=False,
+                )
                 done = True
                 break
 
@@ -1950,12 +3139,17 @@ def verify_constrained_mtp_round(
                                 done = True
                                 break
                             if matcher.is_stopped():
-                                staged_reason = "stop"
+                                staged_reason = resolve_grammar_termination(
+                                    matcher,
+                                    emitted_len=len(staged_output),
+                                    max_tokens=rem_cap,
+                                    hit_eos=False,
+                                )
                                 done = True
                                 break
                             if rem_cap - len(staged_output) <= 0:
                                 staged_reason = (
-                                    "stop" if matcher.is_accepting() else "length"
+                                    "stop" if grammar_is_clean_stop(matcher) else "length"
                                 )
                                 done = True
                                 break
@@ -1987,7 +3181,17 @@ def verify_constrained_mtp_round(
                 done = True
                 break
             if picked in stop_ids:
-                staged_reason = stop_reason_fn(picked)
+                raw_stop = stop_reason_fn(picked)
+                staged_reason = (
+                    resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(staged_output),
+                        max_tokens=rem_cap,
+                        hit_eos=True,
+                    )
+                    if raw_stop == "stop"
+                    else raw_stop
+                )
                 done = True
                 break
             if not consume_tokens_non_poisoning(
@@ -2002,11 +3206,16 @@ def verify_constrained_mtp_round(
                 done = True
                 break
             if matcher.is_stopped():
-                staged_reason = "stop"
+                staged_reason = resolve_grammar_termination(
+                    matcher,
+                    emitted_len=len(staged_output),
+                    max_tokens=rem_cap,
+                    hit_eos=False,
+                )
                 done = True
                 break
             if rem_cap - len(staged_output) <= 0:
-                staged_reason = "stop" if matcher.is_accepting() else "length"
+                staged_reason = "stop" if grammar_is_clean_stop(matcher) else "length"
                 done = True
                 break
             if j < k_len and picked == draft_toks[j]:
@@ -2070,6 +3279,9 @@ __all__ = [
     "MOE_C_TGT",
     "MOE_SUFFIX_MAX_DRAFT_K",
     "MOE_SUFFIX_MIN_MATCH_LEN",
+    "MTP_CONSTRAINED_TOPK16_STEP_DELTA",
+    "MTP_DEFAULT_STEP_COST_OQ4E",
+    "OnlineSurvivalTable",
     "PendingMtpPair",
     "SessionSuffixTree",
     "build_causal_mask",
@@ -2078,6 +3290,7 @@ __all__ = [
     "prune_tree_with_grammar",
     "resolve_mtp_ff_splice",
     "select_dinkelbach_draft_len",
+    "select_dinkelbach_survival_len",
     "verify_constrained_mtp_round",
     "verify_tree_greedy",
 ]

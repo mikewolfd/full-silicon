@@ -176,7 +176,7 @@ def fit_min_similarity(
 #   tier-1 0.647 against 0.655 for the shared floor (McNemar 8 vs 12, p = 0.50), so one floor serves both deciders.
 # - `embedder_mode` is the EmbeddingGemma-2 execution mode ("gpu", "ane", "hetero"); "ane" loads no GPU weights.
 #   The profile default stays "gpu"; the benchmark's `laya-ane` backend asks for "ane" (owner decision 2026-11-28,
-
+#   accepting a throughput miss the lossless gate would reject). Repo ABBA, gpu vs ane: S_obj 0.6271 vs 0.6279,
 #   EOT 0.996x (setup 2.34 vs 2.78 s), peak 3.39 -> 2.10 GB counting ANE memory, no MLX memory. Dev-A refit floors
 #   are 0.7074 (gpu) and 0.7085 (ane): one floor serves both modes.
 CLINC150_RETRIEVE8_PROFILE: dict[str, Any] = {

@@ -1,4 +1,4 @@
-"""CPU unit tests for zero-copy UmaCandidateHeadView."""
+"""CPU unit tests for zero-copy UmaCandidateHeadView (`fs-9pxn`)."""
 
 from __future__ import annotations
 
@@ -138,7 +138,7 @@ def test_uma_candidate_head_boundaries_and_fallback_guards() -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# fs-3mg8: O(K) Native Candidate Slicing & Single-Pass `@mx.custom_function` Chunked Head
 # ---------------------------------------------------------------------------
 
 
@@ -414,7 +414,7 @@ def test_chunked_ce_loss_forward_backward_and_finite_diff_parity_cpu() -> None:
 
         _, g_ana = mx.value_and_grad(_fd_loss)(h_f32)
         mx.eval(g_ana)
-        coords = [(0, 0), (1, 7), (14, 31), (40, 63)]
+        coords = [(0, 0), (1, 7), (14, 31), (40, 63)]  # includes ignored row 0 and cross-chunk rows
         fd_vals = _finite_diff_grad(_fd_loss, h_f32, eps=5e-3, coords=coords)
         g_ana_np = np.asarray(g_ana, dtype=np.float32)
         for (r, c), fd_v in zip(coords, fd_vals, strict=True):
@@ -555,7 +555,7 @@ def test_chunked_forward_kl_loss_all_modes_and_finite_diff_cpu() -> None:
 
 
 def test_chunked_dynamic_kl_loss_onq_parity_and_finite_diff_cpu() -> None:
-
+    """Verify exact OnQ (`arXiv:2610.29378` Eq. 3) forward, autograd, and finite-diff parity across modes."""
     from fast_shared.chunked_head import chunked_dynamic_kl_loss
 
     def _run() -> None:
@@ -703,6 +703,7 @@ def test_chunked_head_analytical_and_live_peak_memory_reduction_cpu() -> None:
     """Verify analytical `32x` and live MLX `>= 10x` transient logit RAM cut for CE and Forward KL."""
     from fast_shared.chunked_head import chunked_ce_loss, chunked_forward_kl_loss
 
+    # 1. Analytical check matching probe_t2_analytical.json (B*T=2048, V=248,320, chunk_size=64 -> 32.0x)
     bt, v_qwen, cs = 2048, 248320, 64
     full_single_fp32_bytes = bt * v_qwen * 4
     chunk_single_fp32_bytes = cs * v_qwen * 4
@@ -1193,3 +1194,5 @@ def test_review_p1_all_zero_topk_non_unit_cotangent_and_lora_head_guard_cpu() ->
         assert float(mx.max(mx.abs(g_lr["lora_b"] - g_la["lora_b"])).item()) <= 1e-5
 
     _with_cpu_device(_run)
+
+

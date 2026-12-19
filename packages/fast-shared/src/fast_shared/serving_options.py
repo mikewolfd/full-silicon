@@ -68,8 +68,9 @@ GENERATION_FAILURES = frozenset({"no_valid_token", "invalid_logits", "loop", "lo
 _SCALARS = {
     "max_tokens", "temperature", "top_p", "top_k", "seed", "repetition_penalty",
     "enable_thinking", "reasoning_budget", "thinking_budget_tokens", "answer_max_tokens",
-    "speculative", "use_chat_template", "whitespace_flexible", "compact", "max_soft_tokens",
-    "preserve_thinking", "batch_size",
+    "speculative", "use_chat_template", "whitespace_flexible", "unordered_object_keys",
+    "deer_early_exit", "budget_closure",
+    "compact", "max_soft_tokens", "preserve_thinking", "batch_size",
 }
 _ENUMS = {
     "mode": {"gpu", "ane", "auto", "hetero", "cpu", "b1", "batched"},
@@ -100,6 +101,18 @@ def check_requirements(kw: Mapping[str, Any]) -> None:
     enabled = kw.get("enable_thinking")
     if enabled is not None and not isinstance(enabled, bool):
         raise ValueError("enable_thinking must be boolean")
+    unordered_keys = kw.get("unordered_object_keys")
+    if unordered_keys is not None and not isinstance(unordered_keys, bool):
+        raise ValueError("unordered_object_keys must be boolean")
+    deer_early_exit = kw.get("deer_early_exit")
+    if deer_early_exit is not None and not isinstance(deer_early_exit, bool):
+        raise ValueError("deer_early_exit must be boolean")
+    budget_closure = kw.get("budget_closure")
+    if budget_closure is not None and not isinstance(budget_closure, bool):
+        raise ValueError("budget_closure must be boolean")
+    max_tokens_val = kw.get("max_tokens")
+    if isinstance(max_tokens_val, bool):
+        raise ValueError("max_tokens must be an integer")
     effort = kw.get("reasoning_effort")
     if effort is not None and (not isinstance(effort, str) or not effort.strip()):
         raise ValueError("reasoning_effort must be a nonempty string")

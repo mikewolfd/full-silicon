@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for Gemma-4 KV-shared EarlyExit gating & scoring in `fast_decision_models.genrm`."""
+"""Pure-CPU unit tests for `fs-sl07` Gemma-4 KV-shared EarlyExit gating & scoring in `fast_decision_models.genrm`."""
 
 from __future__ import annotations
 

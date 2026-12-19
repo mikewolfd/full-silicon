@@ -1,4 +1,4 @@
-"""CPU unit tests for opt-in `prefix_disk_dir` wiring in `FastQwen4RollingEngine`."""
+"""CPU unit tests for opt-in `prefix_disk_dir` wiring in `FastQwen4RollingEngine` (`fs-maqx`)."""
 
 from __future__ import annotations
 
@@ -42,13 +42,13 @@ def test_fast_qwen4_rolling_prefix_disk_spill_reload_and_zero_drift_cpu(
     turn2 = prefix_1024 + [7, 8, 9, 10]
 
     with FastQwen4Engine(
-        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="int8_blk32"
+        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="int8_ef4"
     ) as engine:
         # 1. Default `prefix_disk_dir=None` keeps disk store disabled.
         ram_only = FastQwen4RollingEngine(
             engine,
             b_slots=2,
-            gdn_state_mode="int8_blk32",
+            gdn_state_mode="int8_ef4",
             prefix_budget_bytes=0,
             ple_cache_bytes=0,
         )
@@ -61,7 +61,7 @@ def test_fast_qwen4_rolling_prefix_disk_spill_reload_and_zero_drift_cpu(
         disk_eng = FastQwen4RollingEngine(
             engine,
             b_slots=2,
-            gdn_state_mode="int8_blk32",
+            gdn_state_mode="int8_ef4",
             prefix_budget_bytes=16 << 20,
             prefix_disk_dir=disk_dir,
             prefix_disk_budget_bytes=64 << 20,
@@ -97,7 +97,7 @@ def test_fast_qwen4_rolling_prefix_disk_spill_reload_and_zero_drift_cpu(
         tiny_eng = FastQwen4RollingEngine(
             engine,
             b_slots=2,
-            gdn_state_mode="int8_blk32",
+            gdn_state_mode="int8_ef4",
             prefix_budget_bytes=1024,
             prefix_disk_dir=tiny_dir,
             prefix_disk_budget_bytes=64 << 20,
@@ -133,12 +133,12 @@ def test_fast_qwen4_rolling_histate_disk_snapshot_stride2_branch_cpu(
     branch_1536 = trunk_2048[:1536] + [11, 12, 13, 14]
 
     with FastQwen4Engine(
-        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="int8_blk32"
+        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="int8_ef4"
     ) as engine:
         cold_eng = FastQwen4RollingEngine(
             engine,
             b_slots=2,
-            gdn_state_mode="int8_blk32",
+            gdn_state_mode="int8_ef4",
             prefix_budget_bytes=0,
             ple_cache_bytes=0,
         )
@@ -149,7 +149,7 @@ def test_fast_qwen4_rolling_histate_disk_snapshot_stride2_branch_cpu(
         disk_eng = FastQwen4RollingEngine(
             engine,
             b_slots=2,
-            gdn_state_mode="int8_blk32",
+            gdn_state_mode="int8_ef4",
             prefix_budget_bytes=16 << 20,
             prefix_disk_dir=disk_dir,
             prefix_disk_budget_bytes=64 << 20,

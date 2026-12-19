@@ -1,5 +1,9 @@
-
-
+"""Pure-CPU tests for `fs-vvwb`:
+- Part A: `PrefixTree` (RAM + L2 `PrefixDiskStore`) composition inside `Gemma4RollingSlotBackend`
+- Part B Core: `RadixFlow` (`arXiv:2610.18143v1`) state-ready queue traversal
+- Part B Core: `Qwen3`/`Qwen4`/`GPT-OSS`/fallback rolling slot backends & SALT 2-4 stream caps
+- Invariants: 0 cross-client corruption, 0 leaked slots, <= 5% B=1 overhead, 0 eager MLX imports.
+"""
 
 from __future__ import annotations
 
@@ -470,7 +474,7 @@ def test_gemma4_rolling_prefix_tree_l2_disk_store_restore(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
-
+# 2. Part B Core — RadixFlow (`arXiv:2610.18143v1`) State-Ready Queue Traversal
 # ---------------------------------------------------------------------------
 
 def test_radixflow_unit_hol_skip_and_anti_starvation() -> None:
@@ -813,7 +817,7 @@ class _MockQwen4Model:
         )()
         self.caches: list[_MockQwen4Cache] = []
 
-    def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_blk32") -> _MockQwen4Cache:
+    def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4") -> _MockQwen4Cache:
         c = _MockQwen4Cache(capacity=capacity, b_slots=b_slots, gdn_state_mode=gdn_state_mode)
         self.caches.append(c)
         return c
@@ -1500,3 +1504,4 @@ def test_radixflow_explicit_disable_and_idle_evict_supports_multi_engine() -> No
     assert supports_rolling_slot_backend(_MockQwen4Engine()) is True
     assert supports_rolling_slot_backend(_MockGptOssEngine()) is True
     assert supports_rolling_slot_backend(_MockFallbackStreamEngine()) is False
+

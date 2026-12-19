@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests for exact `-inf` attention masks in `fast-decision-models`."""
+"""Pure-CPU regression tests for `fs-4b1t` exact `-inf` attention masks in `fast-decision-models`."""
 
 from __future__ import annotations
 

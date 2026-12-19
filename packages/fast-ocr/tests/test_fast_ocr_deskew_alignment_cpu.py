@@ -1421,3 +1421,6 @@ def test_audit_unpriced_subtotals_single_row_and_grand_totals_with_zero_fp_contr
     )
     rep_rhf = audit_table_alignment(repeated_hdr_and_footnote_html)
     assert rep_rhf.ok is True and rep_rhf.issues == () and rep_rhf.subtotals_verified == 1
+
+
+

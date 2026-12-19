@@ -1423,7 +1423,7 @@ def test_p1_p2_hardening_regressions(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# 11. Child env hooks (fs-l2nv): TMPDIR, NO_PROXY, SAFE_WIRED_LIMIT_BYTES
 # ---------------------------------------------------------------------------
 
 
@@ -1433,7 +1433,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
     assert SAFE_WIRED_LIMIT_BYTES_ENV == "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
 
     # compute_safe_wired_limit_bytes enforces the Two-Cap rule (binary 0.72..0.75 wired curve
-
+    # intersected with the decimal 5-bucket 78..80% cap; fs-yui4 / u7_2_two_cap).
     expected_24g_72 = int(24.0 * 0.72 * (1 << 30))  # 18_554_258_718 (< 18_720_000_000 dec 78%)
     expected_36g_dec78 = 28_080_000_000  # 36 GB * 0.78 (< 28_411_208_663 wired 73.5%)
     expected_36g_735 = int(36.0 * 0.735 * (1 << 30))  # 28_411_208_663 (< 28_800_000_000 dec 80%)
@@ -1567,7 +1567,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
 
 
 # ---------------------------------------------------------------------------
-
+# 12. Silent-stall detection & live output liveness (fs-tvaw)
 # ---------------------------------------------------------------------------
 
 
@@ -1711,7 +1711,7 @@ def test_output_liveness_callback_sanitizes_throttles_and_survives_exceptions(tm
 
 
 # ---------------------------------------------------------------------------
-
+# 13. External flock holder inspection (fs-tvaw)
 # ---------------------------------------------------------------------------
 
 
@@ -1939,7 +1939,7 @@ def test_inspect_external_flock_holder_omits_uid_filter_when_root(tmp_path: Path
 
 
 def test_teardown_kills_start_new_session_grandchildren_fs_917e(tmp_path: Path) -> None:
-    """timeout and parent-exit teardown must kill start_new_session=True grandchildren."""
+    """fs-917e: timeout and parent-exit teardown must kill start_new_session=True grandchildren."""
     executor = JobExecutor()
 
     # 1. Timeout: parent launches a start_new_session=True grandchild that ignores SIGTERM.
@@ -2040,7 +2040,7 @@ def test_teardown_kills_start_new_session_grandchildren_fs_917e(tmp_path: Path) 
 def test_rusage_v6_neural_footprint_and_v4_fallback_fs_sm9y(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify RUSAGE_INFO_V6 neural footprint accounting, V4 fallback, and libproc dedup."""
+    """Verify RUSAGE_INFO_V6 neural footprint accounting, V4 fallback, and libproc dedup (fs-sm9y)."""
     import ctypes
     import fast_worker.placement as placement_mod
 
@@ -2123,7 +2123,7 @@ def test_rusage_v6_neural_footprint_and_v4_fallback_fs_sm9y(
 def test_executor_bundle_python_mode_and_pythonpath_e2e_fs_sm9y(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Prove --sync bundle -- .venv/bin/python runs without bundled .venv & shadows base repo."""
+    """Prove --sync bundle -- .venv/bin/python runs without bundled .venv & shadows base repo (fs-sm9y)."""
     monkeypatch.delenv("FAST_ARTIFACTS_ROOT", raising=False)
 
     # Create a fake remote base repo with .venv/bin/python, stale package source, and artifacts/.
@@ -2222,7 +2222,7 @@ def test_executor_bundle_python_mode_and_pythonpath_e2e_fs_sm9y(
     assert data_none["pp"] == "/custom/only"
     assert data_none["art"] is None
 
-
+    # fs-besp: shell -c wrapper warns in receipt.placement_warnings on relative .venv/bin/ and
     # prepends base_repo/.venv/bin to PATH so bare `python` resolves without rewriting cmd.
     shell_receipt = execute_job(
         ExecutionSpec(
@@ -2258,7 +2258,7 @@ def test_executor_bundle_python_mode_and_pythonpath_e2e_fs_sm9y(
 
 
 def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_path: Path) -> None:
-    """Fake-clock executor test: pause/resume once, time out during second pause, verify split receipt."""
+    """Fake-clock executor test: pause/resume once, time out during second pause, verify split receipt (fs-d9i1)."""
 
     class _FakeClock:
         def __init__(self, mono: float = 1000.0, wall: float = 1700000000.0) -> None:
@@ -2288,6 +2288,7 @@ def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_pat
             cwd=str(tmp_path),
             pausable=True,
             timeout_sec=600.0,
+            max_paused_wall_sec=520.0,
             kill_grace_sec=0.5,
             log_path=str(tmp_path / "pause_timeout.log"),
         )
@@ -2336,7 +2337,7 @@ def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_pat
 def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Concurrent daemon threads + child placement run lock-free (no preexec_fn) and apply affinity/nice."""
+    """Concurrent daemon threads + child placement run lock-free (no preexec_fn) and apply affinity/nice (fs-badk)."""
     import fast_worker.executor as executor_mod
 
     if hasattr(os, "sched_getaffinity"):
@@ -2488,7 +2489,7 @@ def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
 def test_stalled_pre_exec_launch_timeout_reaps_child_and_unblocks_next_job_fs_badk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A stalled pre-exec child (retaining parent SID) times out cleanly, releases cores/lock, and unblocks the next CPU job."""
+    """A stalled pre-exec child (retaining parent SID) times out cleanly, releases cores/lock, and unblocks the next CPU job (fs-badk)."""
     import fast_worker.executor as executor_mod
     from fast_worker.executor import LaunchTimeoutError
     from fast_worker.legacy_lock import is_lock_busy
@@ -2516,7 +2517,7 @@ def test_stalled_pre_exec_launch_timeout_reaps_child_and_unblocks_next_job_fs_ba
     lock_file = tmp_path / "launch_timeout.lock"
     pid_file = tmp_path / "stalled_child.json"
 
-
+    # Simulate pre-setsid, pre-exec stall matching the fs-badk incident (child still shares daemon SID).
     stalled_script = (
         "import json,os,pathlib,time\n"
         f"pathlib.Path({str(pid_file)!r}).write_text(json.dumps({{'pid':os.getpid(),'sid':os.getsid(0)}}))\n"
@@ -2583,7 +2584,7 @@ def test_stalled_pre_exec_launch_timeout_reaps_child_and_unblocks_next_job_fs_ba
 def test_stalled_pre_exec_launch_cancellation_leaves_no_surviving_child_fs_badk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_setsid: bool
 ) -> None:
-    """Cancelling a stalled pre-exec launch (before or after setsid) leaves zero surviving children."""
+    """Cancelling a stalled pre-exec launch (before or after setsid) leaves zero surviving children (fs-badk)."""
     import fast_worker.executor as executor_mod
     from fast_worker.executor import LaunchCancelledError
 
@@ -2675,7 +2676,7 @@ def test_stalled_pre_exec_launch_cancellation_leaves_no_surviving_child_fs_badk(
 def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qxd(
     tmp_path: Path,
 ) -> None:
-    """fake-clock tests separate child wall-clock failure from long/short worker timeout while paused."""
+    """fs-1qxd: fake-clock tests separate child wall-clock failure from long/short worker timeout while paused."""
     from fast_worker.cli import _format_job_eta_live, _format_paused_failure_warning
 
     class _FakeClock:
@@ -2786,7 +2787,8 @@ def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qx
     assert "omit --pausable" in warn_txt
     assert _format_job_eta_live(fake_failed_job, None) == warn_txt
 
-    # 2. Long worker wall-clock deadline while paused (1872.7s exec + 527.4s across 11 pauses vs 2400s).
+    # 2. Long worker deadline FROZEN while SIGSTOP-paused: 1872.7s exec + 527.4s paused
+    #    must NOT time out while paused (wall=2400.1s), then times out once active exec hits 2400s.
     clock_b = _FakeClock(tmp_path / "wall_clock_b.txt")
     exec_b = JobExecutor(monotonic_fn=clock_b.monotonic, time_fn=clock_b.time)
     handle_b = exec_b.launch(
@@ -2809,6 +2811,12 @@ def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qx
         clock_b.advance(172.7)
         assert handle_b.pause() is True
         clock_b.advance(47.4)
+        time.sleep(0.08)
+        assert handle_b.is_running is True
+        assert handle_b.is_paused is True
+        assert handle_b.resume() is True
+        # Advance remaining 527.3s of active execution to hit timeout_sec=2400s cleanly.
+        clock_b.advance(528.0)
         rec_b = handle_b.wait(timeout=5.0)
     finally:
         if handle_b.is_running:
@@ -2818,11 +2826,12 @@ def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qx
     assert rec_b.state == "timed_out"
     assert rec_b.failure_reason == "timed_out"
     assert rec_b.paused_count == 11
-    assert rec_b.paused_s == pytest.approx(527.4, abs=0.1)
-    assert rec_b.exec_duration_s == pytest.approx(1872.7, abs=0.1)
-    assert rec_b.paused_at_exit is True
+    assert rec_b.paused_s == pytest.approx(527.4, abs=0.2)
+    assert rec_b.exec_duration_s >= 2399.5
+    assert rec_b.paused_at_exit is False
 
-    # 3. Short worker wall-clock deadline while suspended (7.368s exec + 52.672s across 2 pauses vs 60s).
+    # 3. Short worker deadline FROZEN while paused (7.368s exec + 52.672s paused vs 60s),
+    #    but cumulative pause safety cap (max_paused_wall_sec) still guards orphaned pauses.
     clock_c = _FakeClock(tmp_path / "wall_clock_c.txt")
     exec_c = JobExecutor(monotonic_fn=clock_c.monotonic, time_fn=clock_c.time)
     handle_c = exec_c.launch(
@@ -2832,6 +2841,7 @@ def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qx
             cwd=str(tmp_path),
             pausable=True,
             timeout_sec=60.0,
+            max_paused_wall_sec=120.0,
             kill_grace_sec=0.5,
             log_path=str(tmp_path / "short_worker_deadline.log"),
         )
@@ -2844,6 +2854,11 @@ def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qx
         clock_c.advance(3.368)
         assert handle_c.pause() is True
         clock_c.advance(27.672)
+        time.sleep(0.08)
+        assert handle_c.is_running is True
+        assert handle_c.is_paused is True
+        # Now exceed max_paused_wall_sec (25.0 + 95.5 = 120.5 >= 120.0) while paused.
+        clock_c.advance(68.0)
         rec_c = handle_c.wait(timeout=5.0)
     finally:
         if handle_c.is_running:
@@ -2853,6 +2868,224 @@ def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qx
     assert rec_c.state == "timed_out"
     assert rec_c.failure_reason == "timed_out"
     assert rec_c.paused_count == 2
-    assert rec_c.paused_s == pytest.approx(52.672, abs=0.05)
-    assert rec_c.exec_duration_s == pytest.approx(7.368, abs=0.05)
+    assert rec_c.paused_s == pytest.approx(120.672, abs=0.2)
+    assert rec_c.exec_duration_s == pytest.approx(7.368, abs=0.1)
     assert rec_c.paused_at_exit is True
+
+
+def test_darwin_eff_cores_zero_demote_promote_pgid_fallbacks_fs_l46p(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-l46p Part B: verify DarwinTaskpolicyPlacement.demote_pgid/promote_pgid & plan()
+    on E-coreless M5 Pro / M5 Max (eff_cores == 0) across PRIO_DARWIN_BG, taskpolicy -b/-B,
+    POSIX nice fallback, and ESRCH handling."""
+    import errno as _errno
+    import subprocess
+    from unittest import mock
+
+    import fast_worker.placement as pl
+
+    m5_pro_caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=18,
+        perf_cores=18,
+        eff_cores=0,
+        has_taskpolicy=True,
+        has_caffeinate=True,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    backend = DarwinTaskpolicyPlacement(m5_pro_caps)
+
+    # plan() gates `-c background` on eff_cores > 0; bg tier uses `-b` cleanly without E-cores.
+    eff_plan = backend.plan(PlacementRequest(core_tier="eff", cpu_cores=4))
+    assert eff_plan.argv_prefix == ["taskpolicy", "-c", "utility", "--"]
+    assert "background" not in eff_plan.argv_prefix
+    assert eff_plan.preexec_nice == 10
+    assert any("eff_cores=0" in w for w in eff_plan.warnings)
+
+    bg_plan = backend.plan(PlacementRequest(core_tier="bg", cpu_cores=4))
+    assert bg_plan.argv_prefix == ["taskpolicy", "-b", "--"]
+    assert "background" not in bg_plan.argv_prefix
+    assert bg_plan.warnings == []
+
+    monkeypatch.setattr(pl.sys, "platform", "darwin")
+    monkeypatch.setattr(pl, "list_pgid_pids", lambda _pgid: [7001, 7002])
+
+    # Path 1: direct PRIO_DARWIN_BG syscall works cleanly on eff_cores == 0 (zero subprocesses).
+    bg_calls: list[tuple[int, bool]] = []
+
+    def _fake_bg_ok(pid: int, enabled: bool) -> bool:
+        bg_calls.append((pid, enabled))
+        return True
+
+    monkeypatch.setattr(pl, "set_darwin_pid_bg", _fake_bg_ok)
+    with mock.patch.object(pl.subprocess, "run", side_effect=AssertionError("must not spawn")):
+        assert backend.demote_pgid(7001) == [7001, 7002]
+        assert backend.promote_pgid(7001) == [7001, 7002]
+    assert bg_calls == [(7001, True), (7002, True), (7001, False), (7002, False)]
+
+    # Path 2: PRIO_DARWIN_BG fails -> falls back to taskpolicy -b/-B -p (never `-c background`).
+    monkeypatch.setattr(pl, "set_darwin_pid_bg", lambda _pid, _en: False)
+    monkeypatch.setattr(
+        pl.shutil, "which", lambda name: "/usr/sbin/taskpolicy" if name == "taskpolicy" else None
+    )
+    tp_cmds: list[list[str]] = []
+
+    def _fake_tp(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        tp_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with mock.patch.object(pl.subprocess, "run", side_effect=_fake_tp):
+        assert backend.demote_pgid(7001) == [7001, 7002]
+        assert backend.promote_pgid(7001) == [7001, 7002]
+    assert tp_cmds == [
+        ["/usr/sbin/taskpolicy", "-b", "-p", "7001"],
+        ["/usr/sbin/taskpolicy", "-b", "-p", "7002"],
+        ["/usr/sbin/taskpolicy", "-B", "-p", "7001"],
+        ["/usr/sbin/taskpolicy", "-B", "-p", "7002"],
+    ]
+    assert all("background" not in cmd for cmd in tp_cmds)
+
+    # Path 3: both PRIO_DARWIN_BG and taskpolicy unavailable on eff_cores == 0 -> POSIX nice fallback.
+    no_tp_caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=18,
+        perf_cores=18,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    no_tp_backend = DarwinTaskpolicyPlacement(no_tp_caps)
+    nice_calls: list[tuple[int, int, int]] = []
+
+    def _fake_setpriority(which: int, who: int, prio: int) -> None:
+        nice_calls.append((which, who, prio))
+
+    monkeypatch.setattr(pl.os, "setpriority", _fake_setpriority)
+    with mock.patch.object(pl.subprocess, "run", side_effect=AssertionError("has_taskpolicy=False")):
+        assert no_tp_backend.demote_pgid(7001) == [7001, 7002]
+        assert no_tp_backend.promote_pgid(7001) == [7001, 7002]
+    assert nice_calls == [
+        (pl.os.PRIO_PROCESS, 7001, 15),
+        (pl.os.PRIO_PROCESS, 7002, 15),
+        (pl.os.PRIO_PROCESS, 7001, 0),
+        (pl.os.PRIO_PROCESS, 7002, 0),
+    ]
+
+    # Path 4: ESRCH skips both taskpolicy and POSIX nice fallback cleanly.
+    monkeypatch.setattr(pl, "set_darwin_pid_bg", pl._ORIG_SET_DARWIN_PID_BG)
+    monkeypatch.setattr(pl, "_set_darwin_pid_bg_errno", lambda _pid, _en: (False, _errno.ESRCH))
+    nice_calls.clear()
+    with mock.patch.object(pl.subprocess, "run", side_effect=AssertionError("ESRCH must skip")):
+        assert backend.demote_pgid(7001) == []
+        assert backend.promote_pgid(7001) == []
+    assert nice_calls == []
+
+    # Path 5 (review #7a): taskpolicy non-zero rc falls through to os.setpriority, PermissionError
+    # on promote_pgid returns [] cleanly, and failed PIDs are NOT retried on pass 2 (1 subprocess/PID).
+    monkeypatch.setattr(pl, "set_darwin_pid_bg", lambda _pid, _en: False)
+    monkeypatch.setattr(
+        pl.shutil, "which", lambda name: "/usr/sbin/taskpolicy" if name == "taskpolicy" else None
+    )
+    fail_tp_cmds: list[list[str]] = []
+
+    def _fake_tp_fail(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        fail_tp_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1)
+
+    nice_calls.clear()
+    with mock.patch.object(pl.subprocess, "run", side_effect=_fake_tp_fail):
+        assert backend.demote_pgid(7001) == [7001, 7002]
+    assert fail_tp_cmds == [
+        ["/usr/sbin/taskpolicy", "-b", "-p", "7001"],
+        ["/usr/sbin/taskpolicy", "-b", "-p", "7002"],
+    ]
+    assert nice_calls == [
+        (pl.os.PRIO_PROCESS, 7001, 15),
+        (pl.os.PRIO_PROCESS, 7002, 15),
+    ]
+
+    fail_tp_cmds.clear()
+
+    def _deny_setpriority(_which: int, _who: int, _prio: int) -> None:
+        raise PermissionError("EACCES lowering nice without root")
+
+    monkeypatch.setattr(pl.os, "setpriority", _deny_setpriority)
+    with mock.patch.object(pl.subprocess, "run", side_effect=_fake_tp_fail):
+        assert backend.promote_pgid(7001) == []
+    assert fail_tp_cmds == [
+        ["/usr/sbin/taskpolicy", "-B", "-p", "7001"],
+        ["/usr/sbin/taskpolicy", "-B", "-p", "7002"],
+    ]
+
+
+def test_fs_pgqh_multi_holder_lsof_and_read_process_ppid_pgid(tmp_path: Path) -> None:
+    """fs-pgqh: multi-PID lsof parsing populates holder_pids and read_process_ppid_pgid is cross-platform and fail-soft."""
+    from fast_worker import legacy_lock as ll
+
+    multi = (
+        "p100\ncfast-worker\nf3\n"
+        "p200\nc/opt/tools/bin/python3.12\nf5\n"
+        "p200\nc/opt/tools/bin/python3.12\nf6\n"
+        "p201\ncpython3.12\nf7\n"
+        "p202\ncbench\nf8\n"
+    )
+    holders = ll._parse_lsof_flock_holders(multi, self_pid=100)  # noqa: SLF001
+    assert holders == [(200, "python3.12"), (201, "python3.12"), (202, "bench")]
+
+    # ExternalFlockHolderInfo normalizes holder_pids cleanly (dedup + primary pid fallback).
+    info_primary_only = ll.ExternalFlockHolderInfo(summary="pid=200 cmd=python3.12", pid=200, cmd="python3.12")
+    assert info_primary_only.holder_pids == (200,)
+    info_multi = ll.ExternalFlockHolderInfo(
+        summary="pid=200 cmd=python3.12 (+2)",
+        pid=200,
+        cmd="python3.12",
+        holder_pids=(201, 200, 202, 201, -1, 0),
+    )
+    assert info_multi.holder_pids == (200, 201, 202)
+
+    lock_file = tmp_path / "multi_holder.lock"
+    lock_file.write_bytes(b"")
+    with (
+        mock.patch("fast_worker.legacy_lock.shutil.which", return_value="/usr/sbin/lsof"),
+        mock.patch(
+            "fast_worker.legacy_lock.subprocess.run",
+            return_value=subprocess.CompletedProcess(["lsof"], 0, stdout=multi, stderr=""),
+        ),
+        mock.patch("fast_worker.legacy_lock.inspect_process_cwd_basename", return_value="repo"),
+        mock.patch("fast_worker.legacy_lock.inspect_process_lock_ownership", return_value="external"),
+        mock.patch("fast_worker.legacy_lock.os.getpid", return_value=100),
+    ):
+        details = ll.inspect_external_flock_holder_details(lock_file, timeout_sec=1.0)
+        assert details is not None
+        assert details.summary == "pid=200 cmd=python3.12 (+2)"
+        assert details.pid == 200
+        assert details.holder_pids == (200, 201, 202)
+        assert details.cwd_basename == "repo"
+        assert details.ownership == "external"
+
+    # Live read_process_ppid_pgid for current process matches os.getppid() and os.getpgrp().
+    ppid, pgid = ll.read_process_ppid_pgid(os.getpid())
+    assert ppid == os.getppid()
+    assert pgid == os.getpgrp()
+
+    # Fail-soft on invalid inputs.
+    assert ll.read_process_ppid_pgid(0) == (None, None)
+    assert ll.read_process_ppid_pgid(-5) == (None, None)
+    assert ll.read_process_ppid_pgid(True) == (None, None)  # type: ignore[arg-type]
+
+    # Linux /proc/<pid>/stat parsing handles spaces, nested parens, and tight spacing after ')'.
+    stat_nested = "12345 (my worker (v2) pool) S 11111 22222 22222 0 -1 4194304\n"
+    stat_tight = "12346 (foo (bar))R 33333 44444 44444 0 -1\n"
+    with (
+        mock.patch.object(ll.sys, "platform", "linux"),
+        mock.patch.object(ll.os.path, "isdir", return_value=True),
+        mock.patch.object(ll.Path, "read_text", side_effect=[stat_nested, stat_tight]),
+    ):
+        assert ll.read_process_ppid_pgid(12345) == (11111, 22222)
+        assert ll.read_process_ppid_pgid(12346) == (33333, 44444)

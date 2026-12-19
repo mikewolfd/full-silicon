@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
+import math
+from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -11,7 +14,12 @@ import numpy as np
 from fast_shared.grammar import detect_catastrophic_token_loop, safe_argmax_1d
 from fast_shared.kv_quant import KVMode
 from fast_shared.qwen35_vision import compute_mrope_positions, precompute_mrope_trig
-from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_inputs, load_image
+from fast_shared.vision_preprocess import (
+    QwenVisionInputs,
+    build_qwen_vision_inputs,
+    load_image,
+    smart_resize_qwen,
+)
 
 from .gdn_kernels import (
     GDN_BLK32_STATE_MODES,
@@ -61,6 +69,8 @@ def scatter_kv_and_rewind(
                 to_eval.extend(
                     qc.scatter_decode_and_rewind(slot_kv_len, n_acc, kv_prev, l_q, cur_b)
                 )
+                if entry._sketch is not None and new_max_kv < entry._sketch.offset:
+                    entry._sketch.rewind_to(new_max_kv)
             else:
                 assert entry.keys is not None and entry.values is not None
                 h_3d = mx.arange(int(entry.keys.shape[1]), dtype=mx.int32)[None, :, None]
@@ -164,6 +174,7 @@ def rollback_gdn_batched(
                     exact_order=False,
                 )
             else:
+                # fs-9sq4: keep per-slot ragged ring_lengths[B] without forcing eager uniform_acc=False flushes!
                 new_base, flushed = entry._replay_ring.append_and_maybe_flush_ragged(
                     entry._raw_rec_base(),
                     k_all[:, :max_acc],
@@ -299,6 +310,381 @@ def scatter_single_item_cache_into_slot(
         mx.eval(*to_eval)  # guard: allow-eval
 
 
+_DEFAULT_LOAD_IMAGE = load_image
+
+
+def _reuse_or_load_pil_image(
+    im: Any,
+    *,
+    load_image_fn: Callable[[Any], Any] = load_image,
+) -> tuple[Any, bool]:
+    """Return `(pil_im, owned)` reusing an already-normalized RGB `PIL.Image` without copying."""
+    if load_image_fn is _DEFAULT_LOAD_IMAGE:
+        from PIL import Image as _PILImage
+
+        if isinstance(im, _PILImage.Image) and im.mode == "RGB" and "transparency" not in (im.info or {}):
+            try:
+                orient = int(im.getexif().get(0x0112, 1))
+            except Exception:
+                orient = 2
+            if orient not in (2, 3, 4, 5, 6, 7, 8):
+                return im, False
+    loaded = load_image_fn(im)
+    return loaded, (loaded is not im)
+
+
+def _estimate_qwen_grid_thw(
+    im: Any,
+    *,
+    patch_size: int,
+    merge_size: int,
+    min_pixels: int,
+    max_pixels: int,
+) -> tuple[int, int, int] | None:
+    """Estimate `(1, grid_h, grid_w)` from image metadata without allocating pixel buffers."""
+    from PIL import Image as _PILImage
+
+    w = h = 0
+    if isinstance(im, _PILImage.Image):
+        w, h = im.size
+        try:
+            orient = int(im.getexif().get(0x0112, 1))
+        except Exception:
+            orient = 1
+        if orient in (5, 6, 7, 8):
+            w, h = h, w
+    elif isinstance(im, np.ndarray) and im.ndim >= 2:
+        h, w = int(im.shape[0]), int(im.shape[1])
+    elif isinstance(im, (str, Path)):
+        try:
+            with _PILImage.open(Path(im).expanduser()) as opened:
+                w, h = opened.size
+                try:
+                    orient = int(opened.getexif().get(0x0112, 1))
+                except Exception:
+                    orient = 1
+                if orient in (5, 6, 7, 8):
+                    w, h = h, w
+        except Exception:
+            return None
+    else:
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    try:
+        target_h, target_w = smart_resize_qwen(
+            h,
+            w,
+            factor=patch_size * merge_size,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
+        )
+    except Exception:
+        return None
+    return (1, target_h // patch_size, target_w // patch_size)
+
+
+def _clear_image_slot(
+    images_per_item: Sequence[Sequence[Any] | None],
+    item_i: int,
+    img_j: int,
+) -> None:
+    """Drop caller-owned transient PIL reference in `images_per_item[item_i][img_j]` once encoded."""
+    slot_imgs = images_per_item[item_i]
+    if isinstance(slot_imgs, list) and 0 <= img_j < len(slot_imgs):
+        slot_imgs[img_j] = None
+
+
+def _encode_multimodal_vision_inputs(
+    *,
+    images_per_item: Sequence[Sequence[Any] | None],
+    vision_model: Any | None,
+    batch_size: int,
+    host_mem_gb: float,
+    patch_sz: int,
+    tps: int,
+    merge_sz: int,
+    min_pixels: int,
+    max_pixels: int,
+    min_pixels_per_item: Sequence[int | None] | None = None,
+    max_pixels_per_item: Sequence[int | None] | None = None,
+    drop_white_patches: bool = False,
+    keep_mask_fn: Callable[..., np.ndarray] | None = None,
+    release_images_post_vit: bool = False,
+    load_image_fn: Callable[[Any], Any] = load_image,
+    build_vision_inputs_fn: Callable[..., QwenVisionInputs] = build_qwen_vision_inputs,
+) -> tuple[
+    list[list[mx.array | None]],
+    list[list[tuple[int, tuple[int, int, int]]]],
+    list[list[np.ndarray | None]] | None,
+    float,
+    int,
+]:
+    """Grid-bucket and run ViT in bounded sub-batches, releasing float32 `pixel_values` immediately post-ViT.
+
+    Returns `(vis_feats, item_vis_meta, item_keep_masks, total_vit_ms, total_vis_toks)` where
+    `item_vis_meta[i][j] = (num_visual_tokens, grid_thw)` holds zero pixel buffers.
+    """
+    n_items = len(images_per_item)
+    block_sz = patch_sz * merge_sz
+    item_vis_meta: list[list[tuple[int, tuple[int, int, int]]]] = [[] for _ in range(n_items)]
+    vis_feats: list[list[mx.array | None]] = [[] for _ in range(n_items)]
+    item_keep_masks: list[list[np.ndarray | None]] | None = (
+        [[] for _ in range(n_items)] if keep_mask_fn is not None else None
+    )
+
+    slot_groups: dict[tuple[int, int, int] | None, list[tuple[int, int, Any, int, int] | None]] = {}
+    has_slots = False
+    for i, imgs in enumerate(images_per_item):
+        if not imgs:
+            continue
+        n_im_i = len(imgs)
+        item_vis_meta[i] = [(0, (1, 0, 0))] * n_im_i
+        vis_feats[i] = [None] * n_im_i
+        if item_keep_masks is not None:
+            item_keep_masks[i] = [None] * n_im_i
+        item_min_px = (
+            int(min_pixels_per_item[i])
+            if (min_pixels_per_item is not None and min_pixels_per_item[i] is not None)
+            else int(min_pixels)
+        )
+        item_max_px = (
+            int(max_pixels_per_item[i])
+            if (max_pixels_per_item is not None and max_pixels_per_item[i] is not None)
+            else int(max_pixels)
+        )
+        for j, im in enumerate(imgs):
+            est_grid = _estimate_qwen_grid_thw(
+                im,
+                patch_size=patch_sz,
+                merge_size=merge_sz,
+                min_pixels=item_min_px,
+                max_pixels=item_max_px,
+            )
+            slot_groups.setdefault(est_grid, []).append((i, j, im, item_min_px, item_max_px))
+            has_slots = True
+
+    if not has_slots:
+        return vis_feats, item_vis_meta, item_keep_masks, 0.0, 1
+
+    if vision_model is None:
+        raise ValueError("vision_model is required when images are provided")
+
+    def _compute_keep_mask(pil_im: Any, vi: QwenVisionInputs) -> np.ndarray | None:
+        if (
+            not drop_white_patches
+            or keep_mask_fn is None
+            or block_sz <= 0
+            or vi.resized_height <= 0
+            or vi.resized_width <= 0
+            or (vi.resized_height % block_sz) != 0
+            or (vi.resized_width % block_sz) != 0
+            or ((vi.resized_height // block_sz) * (vi.resized_width // block_sz)) != vi.num_visual_tokens
+        ):
+            return None
+        km = keep_mask_fn(
+            pil_im,
+            vi.resized_height,
+            vi.resized_width,
+            patch_size=patch_sz,
+            merge_size=merge_sz,
+        )
+        return km if int(km.sum()) < vi.num_visual_tokens else None
+
+    vit_cap_max = 4 if float(host_mem_gb) <= 28.0 else 16
+    vit_sub_cap = max(1, min(int(batch_size), vit_cap_max))
+    vit_elapsed_s = 0.0
+    total_vis_toks_acc = 0
+    sub_batches_run = 0
+
+    for recs in slot_groups.values():
+        n_recs = len(recs)
+        for s in range(0, n_recs, vit_sub_cap):
+            sub_specs = recs[s : s + vit_sub_cap]
+            recs[s : s + vit_sub_cap] = [None] * len(sub_specs)
+            n_sub = len(sub_specs)
+
+            if n_sub == 1:
+                spec0 = sub_specs[0]
+                assert spec0 is not None
+                it_i, im_j, im_src, it_min_px, it_max_px = spec0
+                del sub_specs, spec0
+                pil_im, owned_pil = _reuse_or_load_pil_image(im_src, load_image_fn=load_image_fn)
+                del im_src
+                try:
+                    vi = build_vision_inputs_fn(
+                        pil_im,
+                        patch_size=patch_sz,
+                        temporal_patch_size=tps,
+                        merge_size=merge_sz,
+                        min_pixels=it_min_px,
+                        max_pixels=it_max_px,
+                    )
+                    if item_keep_masks is not None:
+                        item_keep_masks[it_i][im_j] = _compute_keep_mask(pil_im, vi)
+                finally:
+                    if owned_pil and hasattr(pil_im, "close"):
+                        pil_im.close()
+                    del pil_im
+                if release_images_post_vit:
+                    _clear_image_slot(images_per_item, it_i, im_j)
+                actual_grid = vi.grid_thw
+                nv = int(vi.num_visual_tokens)
+                item_vis_meta[it_i][im_j] = (nv, actual_grid)
+                total_vis_toks_acc += nv
+                t_v0 = time.perf_counter()
+                px_cat = mx.array(vi.pixel_values)
+                del vi
+                vf = vision_model(px_cat, [actual_grid])
+                del px_cat
+                mx.eval(vf)  # guard: allow-eval
+                vis_feats[it_i][im_j] = vf
+                del vf
+                vit_elapsed_s += time.perf_counter() - t_v0
+                sub_batches_run += 1
+            else:
+                packed_grid: tuple[int, int, int] | None = None
+                packed_rows_per = 0
+                packed_buf: np.ndarray | None = None
+                packed_targets: list[tuple[int, int, int]] = []
+                overflow_by_grid: dict[tuple[int, int, int], list[tuple[int, int, int, np.ndarray]]] = {}
+
+                for k_idx in range(n_sub):
+                    spec_k = sub_specs[k_idx]
+                    assert spec_k is not None
+                    sub_specs[k_idx] = None
+                    it_i, im_j, im_src, it_min_px, it_max_px = spec_k
+                    del spec_k
+                    pil_im, owned_pil = _reuse_or_load_pil_image(im_src, load_image_fn=load_image_fn)
+                    del im_src
+                    try:
+                        vi = build_vision_inputs_fn(
+                            pil_im,
+                            patch_size=patch_sz,
+                            temporal_patch_size=tps,
+                            merge_size=merge_sz,
+                            min_pixels=it_min_px,
+                            max_pixels=it_max_px,
+                        )
+                        if item_keep_masks is not None:
+                            item_keep_masks[it_i][im_j] = _compute_keep_mask(pil_im, vi)
+                    finally:
+                        if owned_pil and hasattr(pil_im, "close"):
+                            pil_im.close()
+                        del pil_im
+                    if release_images_post_vit:
+                        _clear_image_slot(images_per_item, it_i, im_j)
+                    g_thw = vi.grid_thw
+                    nv = int(vi.num_visual_tokens)
+                    item_vis_meta[it_i][im_j] = (nv, g_thw)
+                    total_vis_toks_acc += nv
+                    pv = vi.pixel_values
+                    del vi
+                    if packed_buf is None and pv.ndim == 2:
+                        packed_grid = g_thw
+                        packed_rows_per = int(pv.shape[0])
+                        packed_buf = np.empty((n_sub * packed_rows_per, int(pv.shape[1])), dtype=pv.dtype)
+                        packed_buf[0:packed_rows_per] = pv
+                        packed_targets.append((it_i, im_j, nv))
+                    elif (
+                        packed_buf is not None
+                        and g_thw == packed_grid
+                        and pv.ndim == 2
+                        and int(pv.shape[0]) == packed_rows_per
+                        and int(pv.shape[1]) == int(packed_buf.shape[1])
+                        and pv.dtype == packed_buf.dtype
+                    ):
+                        r0 = len(packed_targets) * packed_rows_per
+                        packed_buf[r0 : r0 + packed_rows_per] = pv
+                        packed_targets.append((it_i, im_j, nv))
+                    else:
+                        overflow_by_grid.setdefault(g_thw, []).append((it_i, im_j, nv, pv))
+                    del pv
+                del sub_specs
+
+                if packed_buf is not None and packed_targets:
+                    assert packed_grid is not None
+                    t_v0 = time.perf_counter()
+                    n_packed = len(packed_targets)
+                    px_view = packed_buf if n_packed == n_sub else packed_buf[: n_packed * packed_rows_per]
+                    px_cat = mx.array(px_view)
+                    del px_view, packed_buf
+                    vf = vision_model(px_cat, [packed_grid] * n_packed)
+                    del px_cat
+                    if n_packed == 1:
+                        mx.eval(vf)  # guard: allow-eval
+                        it_i, im_j, _nv = packed_targets[0]
+                        vis_feats[it_i][im_j] = vf
+                    else:
+                        sub_slices: list[mx.array] = []
+                        cursor = 0
+                        for it_i, im_j, nv in packed_targets:
+                            sl = mx.contiguous(vf[cursor : cursor + nv, :])
+                            vis_feats[it_i][im_j] = sl
+                            sub_slices.append(sl)
+                            cursor += nv
+                        mx.eval(*sub_slices)  # guard: allow-eval
+                        del sub_slices
+                    del vf, packed_targets
+                    vit_elapsed_s += time.perf_counter() - t_v0
+                    sub_batches_run += 1
+                else:
+                    packed_buf = None
+
+                for ov_grid, ov_recs in overflow_by_grid.items():
+                    t_v0 = time.perf_counter()
+                    if len(ov_recs) == 1:
+                        it_i, im_j, _nv, pv = ov_recs[0]
+                        ov_recs.clear()
+                        px_cat = mx.array(pv)
+                        del pv
+                        vf = vision_model(px_cat, [ov_grid])
+                        del px_cat
+                        mx.eval(vf)  # guard: allow-eval
+                        vis_feats[it_i][im_j] = vf
+                        del vf
+                    else:
+                        px_np = np.concatenate([r[3] for r in ov_recs], axis=0)
+                        ov_targets = [(r[0], r[1], r[2]) for r in ov_recs]
+                        ov_recs.clear()
+                        px_cat = mx.array(px_np)
+                        del px_np
+                        vf = vision_model(px_cat, [ov_grid] * len(ov_targets))
+                        del px_cat
+                        sub_slices = []
+                        cursor = 0
+                        for it_i, im_j, nv in ov_targets:
+                            sl = mx.contiguous(vf[cursor : cursor + nv, :])
+                            vis_feats[it_i][im_j] = sl
+                            sub_slices.append(sl)
+                            cursor += nv
+                        mx.eval(*sub_slices)  # guard: allow-eval
+                        del sub_slices, vf, ov_targets
+                    vit_elapsed_s += time.perf_counter() - t_v0
+                    sub_batches_run += 1
+                overflow_by_grid.clear()
+                del overflow_by_grid
+
+            if float(host_mem_gb) <= 28.0 and sub_batches_run > 1 and hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+
+    slot_groups.clear()
+    del slot_groups
+    t_sync0 = time.perf_counter()
+    mx.synchronize()
+    vit_elapsed_s += time.perf_counter() - t_sync0
+    if hasattr(mx, "clear_cache"):
+        mx.clear_cache()
+
+    return (
+        vis_feats,
+        item_vis_meta,
+        item_keep_masks,
+        vit_elapsed_s * 1000.0,
+        max(1, total_vis_toks_acc),
+    )
+
+
 def rolling_multimodal_generate(
     *,
     lm: Any,
@@ -333,6 +719,11 @@ def rolling_multimodal_generate(
     collect_telemetry: bool = False,
     detect_loops: bool | Sequence[bool] = False,
     loop_check_interval: int = 64,
+    release_images_post_vit: bool = False,
+    script_slice_eligible: Sequence[bool] | None = None,
+    script_head_k: int | None = None,
+    script_fallback_margin: float = 4.0,
+    script_byte_fallback_ids: AbstractSet[int] = frozenset(),
 ) -> tuple[list[BatchedMMItemResult], dict[str, Any]]:
     """Continuous rolling multimodal decode with immediate finished-slot admission and batched speculative PLD."""
     from .multimodal_batch import (
@@ -356,70 +747,53 @@ def rolling_multimodal_generate(
             "prefill_ms": 0.0,
             "decode_ms": 0.0,
             "dropped_visual_tokens": 0,
+            "script_slice_steps": 0,
+            "script_full_steps": 0,
+            "script_slice_fallback_calls": 0,
+            "script_slice_fallback_rows": 0,
+            "script_slice_tail_latches": 0,
         }
 
     if min_pixels_per_item is not None and len(min_pixels_per_item) != n_items:
         raise ValueError(f"Expected {n_items} min_pixels_per_item entries, got {len(min_pixels_per_item)}")
     if max_pixels_per_item is not None and len(max_pixels_per_item) != n_items:
         raise ValueError(f"Expected {n_items} max_pixels_per_item entries, got {len(max_pixels_per_item)}")
+    if script_slice_eligible is not None and len(script_slice_eligible) != n_items:
+        raise ValueError(f"Expected {n_items} script_slice_eligible entries, got {len(script_slice_eligible)}")
 
     patch_sz = int(getattr(getattr(vision_model, "cfg", None), "patch_size", 16))
     tps = int(getattr(getattr(vision_model, "cfg", None), "temporal_patch_size", 2))
     merge_sz = int(getattr(getattr(vision_model, "cfg", None), "spatial_merge_size", 2))
 
-    # 1. Preprocess images and run grid-bucketed ViT
-    flat_slots: list[tuple[int, int, QwenVisionInputs]] = []
-    item_vins: list[list[QwenVisionInputs]] = [[] for _ in range(n_items)]
-    for i, imgs in enumerate(images_per_item):
-        if not imgs:
-            continue
-        item_min_px = (
-            int(min_pixels_per_item[i])
-            if (min_pixels_per_item is not None and min_pixels_per_item[i] is not None)
-            else int(min_pixels)
-        )
-        item_max_px = (
-            int(max_pixels_per_item[i])
-            if (max_pixels_per_item is not None and max_pixels_per_item[i] is not None)
-            else int(max_pixels)
-        )
-        for j, im in enumerate(imgs):
-            pil_im = load_image(im)
-            vi = build_qwen_vision_inputs(
-                pil_im,
-                patch_size=patch_sz,
-                temporal_patch_size=tps,
-                merge_size=merge_sz,
-                min_pixels=item_min_px,
-                max_pixels=item_max_px,
-            )
-            item_vins[i].append(vi)
-            flat_slots.append((i, j, vi))
+    if host_mem_gb is not None:
+        eff_host_gb = float(host_mem_gb)
+    else:
+        try:
+            from fast_shared.hw_check import probe_host_hardware
 
-    t_vit0 = time.perf_counter()
-    vis_feats: list[list[mx.array | None]] = [[None] * len(item_vins[i]) for i in range(n_items)]
-    if flat_slots:
-        if vision_model is None:
-            raise ValueError("vision_model is required when images are provided")
-        groups: dict[tuple[int, int, int], list[tuple[int, int, QwenVisionInputs]]] = {}
-        for rec in flat_slots:
-            groups.setdefault(rec[2].grid_thw, []).append(rec)
-        vit_sub_cap = max(1, min(int(batch_size), 16))
-        for recs in groups.values():
-            for s in range(0, len(recs), vit_sub_cap):
-                sub = recs[s : s + vit_sub_cap]
-                px_cat = mx.array(np.concatenate([r[2].pixel_values for r in sub], axis=0))
-                grids = [r[2].grid_thw for r in sub]
-                vf = vision_model(px_cat, grids)
-                mx.eval(vf)  # guard: allow-eval
-                cursor = 0
-                for it_i, im_j, vi in sub:
-                    nv = vi.num_visual_tokens
-                    vis_feats[it_i][im_j] = vf[cursor : cursor + nv, :]
-                    cursor += nv
-        mx.synchronize()
-    total_vit_ms = (time.perf_counter() - t_vit0) * 1000.0
-    total_vis_toks = max(1, sum(vi.num_visual_tokens for _, _, vi in flat_slots))
+            eff_host_gb = float(probe_host_hardware().get("mem_gb") or 24.0)
+        except Exception:
+            eff_host_gb = 24.0
+
+    # 1. Grid-bucketed ViT with bounded sub-batches and immediate post-ViT pixel_values release
+    vis_feats, item_vis_meta, _keep_masks, total_vit_ms, total_vis_toks = _encode_multimodal_vision_inputs(
+        images_per_item=images_per_item,
+        vision_model=vision_model,
+        batch_size=batch_size,
+        host_mem_gb=eff_host_gb,
+        patch_sz=patch_sz,
+        tps=tps,
+        merge_sz=merge_sz,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+        min_pixels_per_item=min_pixels_per_item,
+        max_pixels_per_item=max_pixels_per_item,
+        drop_white_patches=False,
+        keep_mask_fn=None,
+        release_images_post_vit=release_images_post_vit,
+        load_image_fn=load_image,
+        build_vision_inputs_fn=build_qwen_vision_inputs,
+    )
 
     # 2. Build prompt metadata preserving caller submission order
     pending_meta: list[tuple[int, list[int], list[tuple[int, int]], int, mx.array, mx.array]] = []
@@ -427,12 +801,12 @@ def rolling_multimodal_generate(
     default_mrope = getattr(lm.cfg, "mrope_section", (11, 11, 10))
     eff_mrope = mrope_section if mrope_section is not None else default_mrope
     for i in range(n_items):
-        counts_i = [vi.num_visual_tokens for vi in item_vins[i]]
+        counts_i = [nv for nv, _grid in item_vis_meta[i]]
         p_ids, v_spans = prompt_builder(i, counts_i)
         prompt_len_raw[i] = len(p_ids)
         pos_3d, rope_delta = compute_mrope_positions(
             p_ids,
-            image_grid_thw=[vi.grid_thw for vi in item_vins[i]],
+            image_grid_thw=[grid for _nv, grid in item_vis_meta[i]],
             image_token_id=int(image_token_id),
             spatial_merge_size=merge_sz,
         )
@@ -478,18 +852,44 @@ def rolling_multimodal_generate(
     chunk_sz = max(64, int(prefill_chunk_size))
     conv_k = int(lm.cfg.linear_conv_kernel_dim)
 
-    if host_mem_gb is not None:
-        eff_host_gb = float(host_mem_gb)
-    else:
-        try:
-            from fast_shared.hw_check import probe_host_hardware
+    lm_lead_k = getattr(lm, "leading_vocab_k", -1)
+    can_use_script_slice = bool(
+        script_slice_eligible is not None
+        and script_head_k is not None
+        and 0 < int(script_head_k) < vocab_n
+        and vocab_remap is None
+        and getattr(lm, "lm_head", None) is None
+        and hasattr(lm, "set_leading_vocab_slice")
+        and lm_lead_k is not None
+        and (lm_lead_k == -1 or int(lm_lead_k) == int(script_head_k))
+    )
+    eff_script_head_k = int(script_head_k) if (can_use_script_slice and script_head_k is not None) else 0
+    eff_script_margin = float(script_fallback_margin)
+    eff_byte_fb_ids: AbstractSet[int] = script_byte_fallback_ids if script_byte_fallback_ids else frozenset()
+    item_slice_active: list[bool] = [
+        bool(script_slice_eligible[i]) if (can_use_script_slice and script_slice_eligible is not None) else False
+        for i in range(n_items)
+    ]
+    script_slice_steps = 0
+    script_full_steps = 0
+    script_slice_fallback_calls = 0
+    script_slice_fallback_rows = 0
+    script_slice_tail_latches = 0
+    cur_slice_on = False
 
-            eff_host_gb = float(probe_host_hardware().get("mem_gb") or 24.0)
-        except Exception:
-            eff_host_gb = 24.0
+    def _set_lm_slice(enabled: bool) -> None:
+        nonlocal cur_slice_on
+        want = bool(enabled) and can_use_script_slice
+        if want != cur_slice_on:
+            lm.set_leading_vocab_slice(want)
+            cur_slice_on = want
+
+    if hasattr(lm, "set_leading_vocab_slice"):
+        lm.set_leading_vocab_slice(False)
+
     lm_hidden = int(getattr(getattr(lm, "cfg", None), "hidden_size", 1024))
 
-    vis_tok_counts = [sum(vi.num_visual_tokens for vi in item_vins[i]) for i in range(n_items)]
+    vis_tok_counts = [sum(nv for nv, _grid in item_vis_meta[i]) for i in range(n_items)]
     vis_thresh = int(long_page_single_threshold_vis_tok)
     if vis_thresh > 0 and n_items > 1:
         norm_rows = [r for r in pending_meta if vis_tok_counts[r[0]] < vis_thresh]
@@ -524,6 +924,8 @@ def rolling_multimodal_generate(
     def _run_pool(pool_rows: list[Any], req_max_slots: int) -> None:
         nonlocal pf_ms_total, dec_ms_acc, total_decode_steps, slot_step_capacity
         nonlocal active_slot_steps, replacements, compactions, loop_evictions, first_b_slots
+        nonlocal script_slice_steps, script_full_steps, script_slice_fallback_calls
+        nonlocal script_slice_fallback_rows, script_slice_tail_latches
         if not pool_rows:
             return
         pool_n = len(pool_rows)
@@ -567,7 +969,7 @@ def rolling_multimodal_generate(
             slot_r: int,
             meta_row: tuple[int, list[int], list[tuple[int, int]], int, mx.array, mx.array],
         ) -> None:
-            nonlocal pf_ms_total
+            nonlocal pf_ms_total, script_slice_fallback_calls, script_slice_fallback_rows, script_slice_tail_latches
             orig_i, p_ids, v_spans, rope_delta_i, c_i, s_i = meta_row
             l_i = len(p_ids)
             t_p0 = time.perf_counter()
@@ -617,25 +1019,95 @@ def rolling_multimodal_generate(
                 mx.eval(ch)  # guard: allow-eval
                 last_h = ch[:, -1:, :]
             assert last_h is not None
+            pf_slice_on = bool(can_use_script_slice and item_slice_active[orig_i])
+            _set_lm_slice(pf_slice_on)
             logits0 = lm.project_logits(last_h)[:, 0, :]
             if vocab_remap is None and int(logits0.shape[-1]) > vocab_n:
                 logits0 = logits0[:, :vocab_n]
+            slice_n0 = int(logits0.shape[-1])
             first_tel: dict[str, float] | None = None
-            if collect_telemetry:
+            if collect_telemetry or pf_slice_on:
                 idx0_mx, stats0_mx = gpu_argmax_conf(logits0)
-                mx.eval(idx0_mx, stats0_mx)  # guard: allow-eval
+                if pf_slice_on:
+                    mx.eval(last_h, idx0_mx, stats0_mx)  # guard: allow-eval
+                else:
+                    mx.eval(idx0_mx, stats0_mx)  # guard: allow-eval
                 idx0 = int(idx0_mx.tolist()[0])  # guard: allow-sync
                 s0_row = stats0_mx.tolist()[0]  # guard: allow-sync
-                if 0 <= idx0 < vocab_n:
+                pf_suspect = False
+                if pf_slice_on:
+                    v1_0, v2_0 = float(s0_row[0]), float(s0_row[1])
+                    pf_suspect = (
+                        idx0 < 0
+                        or idx0 >= slice_n0
+                        or not math.isfinite(v1_0)
+                        or not math.isfinite(v2_0)
+                        or not ((v1_0 - v2_0) >= eff_script_margin)
+                        or idx0 in eff_byte_fb_ids
+                    )
+                if pf_slice_on and pf_suspect:
+                    script_slice_fallback_calls += 1
+                    script_slice_fallback_rows += 1
+                    full_l0 = lm.project_logits(last_h, full_vocab=True)[:, 0, :]
+                    if vocab_remap is None and int(full_l0.shape[-1]) > vocab_n:
+                        full_l0 = full_l0[:, :vocab_n]
+                    if collect_telemetry:
+                        f_idx0_mx, f_stats0_mx = gpu_argmax_conf(full_l0)
+                        mx.eval(f_idx0_mx, f_stats0_mx)  # guard: allow-eval
+                        idx0 = int(f_idx0_mx.tolist()[0])  # guard: allow-sync
+                        s0_row = f_stats0_mx.tolist()[0]  # guard: allow-sync
+                    else:
+                        f_idx0_mx = gpu_argmax_nan(full_l0)
+                        mx.eval(f_idx0_mx)  # guard: allow-eval
+                        idx0 = int(f_idx0_mx.tolist()[0])  # guard: allow-sync
+                    if 0 <= idx0 < vocab_n:
+                        first_tok = int(new_to_old[idx0])
+                        if collect_telemetry:
+                            first_tel = _stats_to_telemetry(
+                                s0_row[0],
+                                s0_row[1],
+                                s0_row[2],
+                                s0_row[3] if len(s0_row) > 3 else None,
+                            )
+                    else:
+                        row_f32 = full_l0[0].astype(mx.float32)  # guard: allow-fp32
+                        mx.eval(row_f32)  # guard: allow-eval
+                        row_np = np.asarray(row_f32)  # guard: allow-sync
+                        idx0 = safe_argmax_1d(row_np)
+                        if 0 <= idx0 < vocab_n:
+                            first_tok = int(new_to_old[idx0])
+                            if collect_telemetry:
+                                first_tel = compute_step_telemetry(row_np, idx0)
+                        else:
+                            first_tok = -1
+                            first_tel = None
+                    if idx0 >= eff_script_head_k and item_slice_active[orig_i]:
+                        item_slice_active[orig_i] = False
+                        script_slice_tail_latches += 1
+                elif 0 <= idx0 < vocab_n:
                     first_tok = int(new_to_old[idx0])
-                    first_tel = _stats_to_telemetry(s0_row[0], s0_row[1], s0_row[2])
+                    if collect_telemetry:
+                        first_tel = _stats_to_telemetry(
+                            s0_row[0],
+                            s0_row[1],
+                            s0_row[2],
+                            s0_row[3] if len(s0_row) > 3 else None,
+                        )
+                    if can_use_script_slice and idx0 >= eff_script_head_k and item_slice_active[orig_i]:
+                        item_slice_active[orig_i] = False
+                        script_slice_tail_latches += 1
                 else:
                     row_f32 = logits0[0].astype(mx.float32)  # guard: allow-fp32
                     mx.eval(row_f32)  # guard: allow-eval
                     row_np = np.asarray(row_f32)  # guard: allow-sync
                     fb_idx = safe_argmax_1d(row_np)
-                    first_tok = int(new_to_old[fb_idx])
-                    first_tel = compute_step_telemetry(row_np, fb_idx)
+                    if 0 <= fb_idx < vocab_n:
+                        first_tok = int(new_to_old[fb_idx])
+                        if collect_telemetry:
+                            first_tel = compute_step_telemetry(row_np, fb_idx)
+                    else:
+                        first_tok = -1
+                        first_tel = None
             else:
                 idx0_mx = gpu_argmax_nan(logits0)
                 mx.eval(idx0_mx)  # guard: allow-eval
@@ -645,7 +1117,8 @@ def rolling_multimodal_generate(
                 else:
                     row_f32 = logits0[0].astype(mx.float32)  # guard: allow-fp32
                     mx.eval(row_f32)  # guard: allow-eval
-                    first_tok = int(new_to_old[safe_argmax_1d(np.asarray(row_f32))])  # guard: allow-sync
+                    fb_idx = safe_argmax_1d(np.asarray(row_f32))  # guard: allow-sync
+                    first_tok = int(new_to_old[fb_idx]) if 0 <= fb_idx < vocab_n else -1
 
             scatter_single_item_cache_into_slot(
                 active_cache,
@@ -666,8 +1139,8 @@ def rolling_multimodal_generate(
 
             slot_orig_idx[slot_r] = orig_i
             slot_true_pos[slot_r] = l_i + rope_delta_i
-            if first_tok in stop_ids:
-                hit_eos_all[orig_i] = True
+            if first_tok < 0 or first_tok in stop_ids:
+                hit_eos_all[orig_i] = first_tok in stop_ids
                 slot_done[slot_r] = True
                 slot_pending[slot_r] = []
                 slot_kv_len[slot_r] = 0
@@ -711,8 +1184,10 @@ def rolling_multimodal_generate(
             if not alive_r:
                 break
 
-            if compact_tail and queue_idx >= pool_n and cur_b >= 4 and len(alive_r) < cur_b:
-                if len(alive_r) <= (cur_b * 5) // 8 or (cur_b - len(alive_r)) >= 4:
+            if compact_tail and queue_idx >= pool_n and len(alive_r) < cur_b:
+                if (cur_b >= 2 and len(alive_r) == 1) or (
+                    cur_b >= 4 and (len(alive_r) <= (cur_b * 5) // 8 or (cur_b - len(alive_r)) >= 4)
+                ):
                     compact_hybrid_cache(active_cache, alive_r)
                     slot_orig_idx = [slot_orig_idx[r] for r in alive_r]
                     slot_done = [slot_done[r] for r in alive_r]
@@ -802,13 +1277,28 @@ def rolling_multimodal_generate(
                 attn_mask=d_mask_s,
                 rope_trig=r_trig_s,
             )
+            step_slice_on = bool(
+                can_use_script_slice
+                and alive_r
+                and all(item_slice_active[slot_orig_idx[r]] for r in alive_r)
+            )
+            _set_lm_slice(step_slice_on)
+            if step_slice_on:
+                script_slice_steps += 1
+            else:
+                script_full_steps += 1
+
             logits_step = lm.project_logits(sh)
             if vocab_remap is None and int(logits_step.shape[-1]) > vocab_n:
                 logits_step = logits_step[:, :, :vocab_n]
-            flat_logits = logits_step.reshape(cur_b * l_q, int(logits_step.shape[-1]))
-            if collect_telemetry:
+            step_v_dim = int(logits_step.shape[-1])
+            flat_logits = logits_step.reshape(cur_b * l_q, step_v_dim)
+            if collect_telemetry or step_slice_on:
                 flat_idx_mx, flat_stats_mx = gpu_argmax_conf(flat_logits)
-                mx.eval(flat_idx_mx, flat_stats_mx)  # guard: allow-eval
+                if step_slice_on:
+                    mx.eval(sh, flat_idx_mx, flat_stats_mx)  # guard: allow-eval
+                else:
+                    mx.eval(flat_idx_mx, flat_stats_mx)  # guard: allow-eval
                 flat_idxs = flat_idx_mx.tolist()  # guard: allow-sync
                 flat_stats: list[list[float]] | None = flat_stats_mx.tolist()  # guard: allow-sync
             else:
@@ -817,23 +1307,131 @@ def rolling_multimodal_generate(
                 flat_idxs = flat_idx_mx.tolist()  # guard: allow-sync
                 flat_stats = None
 
-            tok_step_np = np.empty((cur_b, l_q), dtype=np.int32)
             fb_tel_map: dict[tuple[int, int], dict[str, float]] = {}
+            fb_nan_coords: set[tuple[int, int]] = set()
+            reach_lim = list(step_valid_lens)
+            if step_slice_on and flat_stats is not None:
+                # Walk each live slot left-to-right (matching B=1 verify_draft_sequence_b1)
+                # so rejected speculative draft positions past the first mismatch/EOS never
+                # trigger wasted full-vocab fallback projections.
+                scan_pos = [0 if not slot_done[r_i] else step_valid_lens[r_i] for r_i in range(cur_b)]
+                flat_sh_cached: mx.array | None = None
+                while True:
+                    suspect_coords: list[tuple[int, int]] = []
+                    for r_i in range(cur_b):
+                        lim_q = step_valid_lens[r_i]
+                        d_r = drafts_r[r_i] if k_max > 0 else ()
+                        k_r = len(d_r)
+                        q_i = scan_pos[r_i]
+                        while q_i < lim_q:
+                            fk = r_i * l_q + q_i
+                            top1_s = int(flat_idxs[fk])
+                            s_row = flat_stats[fk]
+                            v1_s, v2_s = float(s_row[0]), float(s_row[1])
+                            if (
+                                top1_s < 0
+                                or top1_s >= step_v_dim
+                                or not math.isfinite(v1_s)
+                                or not math.isfinite(v2_s)
+                                or not ((v1_s - v2_s) >= eff_script_margin)
+                                or top1_s in eff_byte_fb_ids
+                            ):
+                                suspect_coords.append((r_i, q_i))
+                                scan_pos[r_i] = q_i
+                                break
+                            tok_q = int(new_to_old[top1_s])
+                            if q_i < k_r and tok_q == int(d_r[q_i]) and tok_q not in stop_ids:
+                                q_i += 1
+                            else:
+                                reach_lim[r_i] = q_i + 1
+                                scan_pos[r_i] = lim_q
+                                break
+                        else:
+                            scan_pos[r_i] = lim_q
+                    if not suspect_coords:
+                        break
+                    script_slice_fallback_calls += 1
+                    script_slice_fallback_rows += len(suspect_coords)
+                    if flat_sh_cached is None:
+                        flat_sh_cached = sh.reshape(cur_b * l_q, int(sh.shape[-1]))
+                    fb_pos_mx = mx.array([r_i * l_q + q_i for r_i, q_i in suspect_coords], dtype=mx.int32)
+                    h_fb = mx.take(flat_sh_cached, fb_pos_mx, axis=0)[None, :, :]
+                    full_fb_mx = lm.project_logits(h_fb, full_vocab=True)[0]
+                    if vocab_remap is None and int(full_fb_mx.shape[-1]) > vocab_n:
+                        full_fb_mx = full_fb_mx[:, :vocab_n]
+                    if collect_telemetry:
+                        fb_idx_mx, fb_stats_mx = gpu_argmax_conf(full_fb_mx)
+                        mx.eval(fb_idx_mx, fb_stats_mx)  # guard: allow-eval
+                        fb_idxs = fb_idx_mx.tolist()  # guard: allow-sync
+                        fb_stats_rows: list[list[float]] | None = fb_stats_mx.tolist()  # guard: allow-sync
+                    else:
+                        fb_idx_mx = gpu_argmax_nan(full_fb_mx)
+                        mx.eval(fb_idx_mx)  # guard: allow-eval
+                        fb_idxs = fb_idx_mx.tolist()  # guard: allow-sync
+                        fb_stats_rows = None
+                    for fb_k, (r_i, q_i) in enumerate(suspect_coords):
+                        fk = r_i * l_q + q_i
+                        f_idx = int(fb_idxs[fb_k])
+                        if 0 <= f_idx < vocab_n:
+                            flat_idxs[fk] = f_idx
+                            if fb_stats_rows is not None:
+                                flat_stats[fk] = fb_stats_rows[fb_k]
+                            resolved_tok = int(new_to_old[f_idx])
+                        else:
+                            row_f32 = full_fb_mx[fb_k].astype(mx.float32)  # guard: allow-fp32
+                            mx.eval(row_f32)  # guard: allow-eval
+                            row_np = np.asarray(row_f32)  # guard: allow-sync
+                            safe_idx = safe_argmax_1d(row_np)
+                            if 0 <= safe_idx < vocab_n:
+                                flat_idxs[fk] = safe_idx
+                                resolved_tok = int(new_to_old[safe_idx])
+                                if collect_telemetry:
+                                    fb_tel_map[(r_i, q_i)] = compute_step_telemetry(row_np, safe_idx)
+                            else:
+                                flat_idxs[fk] = -1
+                                fb_nan_coords.add((r_i, q_i))
+                                resolved_tok = -1
+                        d_r = drafts_r[r_i] if k_max > 0 else ()
+                        k_r = len(d_r)
+                        if (
+                            resolved_tok >= 0
+                            and q_i < k_r
+                            and resolved_tok == int(d_r[q_i])
+                            and resolved_tok not in stop_ids
+                        ):
+                            scan_pos[r_i] = q_i + 1
+                        else:
+                            reach_lim[r_i] = q_i + 1
+                            scan_pos[r_i] = step_valid_lens[r_i]
+
+            tok_step_np = np.full((cur_b, l_q), -1, dtype=np.int32)
+            raw_idx_step: list[list[int]] = [[-1] * l_q for _ in range(cur_b)]
             for r_i in range(cur_b):
                 if slot_done[r_i]:
                     continue
-                for q_i in range(l_q):
+                lim_q = reach_lim[r_i]
+                for q_i in range(lim_q):
+                    if (r_i, q_i) in fb_nan_coords:
+                        raw_idx_step[r_i][q_i] = -1
+                        tok_step_np[r_i, q_i] = -1
+                        continue
                     top1 = int(flat_idxs[r_i * l_q + q_i])
                     if 0 <= top1 < vocab_n:
+                        raw_idx_step[r_i][q_i] = top1
                         tok_step_np[r_i, q_i] = int(new_to_old[top1])
                     else:
                         row_f32 = logits_step[r_i, q_i].astype(mx.float32)  # guard: allow-fp32
                         mx.eval(row_f32)  # guard: allow-eval
                         row_np = np.asarray(row_f32)  # guard: allow-sync
                         fb_idx = safe_argmax_1d(row_np)
-                        tok_step_np[r_i, q_i] = int(new_to_old[fb_idx])
-                        if collect_telemetry:
-                            fb_tel_map[(r_i, q_i)] = compute_step_telemetry(row_np, fb_idx)
+                        if 0 <= fb_idx < vocab_n:
+                            raw_idx_step[r_i][q_i] = fb_idx
+                            tok_step_np[r_i, q_i] = int(new_to_old[fb_idx])
+                            if collect_telemetry:
+                                fb_tel_map[(r_i, q_i)] = compute_step_telemetry(row_np, fb_idx)
+                        else:
+                            raw_idx_step[r_i][q_i] = -1
+                            tok_step_np[r_i, q_i] = -1
 
             def _step_tel(r_i: int, q_i: int) -> dict[str, float]:
                 fb = fb_tel_map.get((r_i, q_i))
@@ -841,7 +1439,12 @@ def rolling_multimodal_generate(
                     return fb
                 assert flat_stats is not None
                 s_row = flat_stats[r_i * l_q + q_i]
-                return _stats_to_telemetry(s_row[0], s_row[1], s_row[2])
+                return _stats_to_telemetry(
+                    s_row[0],
+                    s_row[1],
+                    s_row[2],
+                    s_row[3] if len(s_row) > 3 else None,
+                )
 
             n_acc = [0] * cur_b
             if k_max > 0:
@@ -860,7 +1463,7 @@ def rolling_multimodal_generate(
                     for idx_d in range(k_r):
                         target_tok = int(tok_step_np[r, idx_d])
                         consumed_r = idx_d + 1
-                        if target_tok == int(d_r[idx_d]):
+                        if target_tok >= 0 and target_tok == int(d_r[idx_d]):
                             emitted_r.append((target_tok, idx_d))
                             if target_tok in stop_ids:
                                 break
@@ -877,6 +1480,12 @@ def rolling_multimodal_generate(
 
                     next_pending: list[int] = []
                     for etok, q_pos in emitted_r:
+                        if can_use_script_slice and raw_idx_step[r][q_pos] >= eff_script_head_k and item_slice_active[orig_i]:
+                            item_slice_active[orig_i] = False
+                            script_slice_tail_latches += 1
+                        if etok < 0:
+                            slot_done[r] = True
+                            break
                         if etok in stop_ids:
                             hit_eos_all[orig_i] = True
                             slot_done[r] = True
@@ -919,9 +1528,12 @@ def rolling_multimodal_generate(
                         n_acc[r] = 0
                         continue
                     orig_i = slot_orig_idx[r]
+                    if can_use_script_slice and raw_idx_step[r][0] >= eff_script_head_k and item_slice_active[orig_i]:
+                        item_slice_active[orig_i] = False
+                        script_slice_tail_latches += 1
                     nxt_tok = int(tok_step_np[r, 0])
-                    if nxt_tok in stop_ids:
-                        hit_eos_all[orig_i] = True
+                    if nxt_tok < 0 or nxt_tok in stop_ids:
+                        hit_eos_all[orig_i] = nxt_tok in stop_ids
                         slot_done[r] = True
                         slot_pending[r] = []
                         slot_kv_len[r] = 0
@@ -957,10 +1569,15 @@ def rolling_multimodal_generate(
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
 
-    if norm_rows:
-        _run_pool(norm_rows, rolling_max_batch_size)
-    for lr in long_rows:
-        _run_pool([lr], 1)
+    try:
+        if norm_rows:
+            _run_pool(norm_rows, rolling_max_batch_size)
+        for lr in long_rows:
+            _run_pool([lr], 1)
+    finally:
+        if hasattr(lm, "set_leading_vocab_slice"):
+            lm.set_leading_vocab_slice(False)
+            cur_slice_on = False
 
     b_slots = first_b_slots or max(1, min(int(batch_size), max(1, int(rolling_max_batch_size)), n_items))
     dec_ms_total = dec_ms_acc
@@ -974,13 +1591,13 @@ def rolling_multimodal_generate(
             hit_eos=hit_eos_all[i],
             hit_max_tokens=hit_max_all[i],
             vit_ms=(
-                total_vit_ms * (sum(vi.num_visual_tokens for vi in item_vins[i]) / total_vis_toks)
-                if item_vins[i]
+                total_vit_ms * (sum(nv for nv, _grid in item_vis_meta[i]) / total_vis_toks)
+                if item_vis_meta[i]
                 else 0.0
             ),
             prefill_ms=pf_ms_item[i],
             decode_ms=dec_ms_item[i],
-            image_grids=[vi.grid_thw for vi in item_vins[i]],
+            image_grids=[grid for _nv, grid in item_vis_meta[i]],
             telemetry=tels_all[i],
             dropped_visual_tokens=0,
             drafted_tokens=drafted_all[i],
@@ -1015,6 +1632,11 @@ def rolling_multimodal_generate(
         "drafted_tokens": int(sum(drafted_all)),
         "accepted_draft_tokens": int(sum(accepted_all)),
         "verify_passes": int(sum(verify_passes_all)),
+        "script_slice_steps": script_slice_steps,
+        "script_full_steps": script_full_steps,
+        "script_slice_fallback_calls": script_slice_fallback_calls,
+        "script_slice_fallback_rows": script_slice_fallback_rows,
+        "script_slice_tail_latches": script_slice_tail_latches,
     }
 
 

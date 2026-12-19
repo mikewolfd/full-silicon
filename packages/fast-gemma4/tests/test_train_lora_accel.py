@@ -977,6 +977,19 @@ def test_find_shared_prefix_len_and_grouping_boundaries() -> None:
     assert sum(len(g) for g in groups) == len(items)
 
 
+def test_train_lora_cli_exposes_accel_flags() -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_lora.py"
+    out = subprocess.check_output([sys.executable, str(script), "--help"], text=True)
+    for flag in (
+        "--pack-tokens",
+        "--loss-norm",
+        "--qlora-8bit",
+        "--shared-sys-kv",
+        "--no-compile",
+    ):
+        assert flag in out, f"Missing CLI flag {flag} in train_lora.py --help"
+
+
 def test_compiled_optimizer_default_false_and_single_mask_parity_cpu() -> None:
     """Verify `CompiledOptimizerStep` defaults `compiled=False` with real updates and single-mask gradient parity."""
     from fast_gemma4.lora_accel import (

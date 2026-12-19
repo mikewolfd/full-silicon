@@ -1,4 +1,26 @@
-"""Scoped SWA-proof Playbook-to-Weights compiler & runtime gate for Gemma-4."""
+"""Scoped SWA-proof Playbook-to-Weights compiler & runtime gate for Gemma-4 (`fs-6d0m`).
+
+Compiles long domain rubrics/playbooks (1.5K-4K tokens) that would otherwise be evicted
+from Gemma-4's sliding-window attention layers (80% SWA `W=512/1024`, even under warm
+`PrefixTree`) into a compact `r=16` nullspace-projected LoRA adapter restricted strictly
+to KV-shared upper layers (`L15..34` on E2B, `L24..41` on E4B):
+
+  - **Zero KV-storing layer mutation:** Layers `0..first_kv_shared-1` stay 100% frozen
+    bit-identical, preserving all `PrefixTree` KV caches across adapter toggles.
+  - **Per-module FP64/FP32 clean-anchor nullspace projection (`fs-c3tf`):** Every adapted
+    module (`q_proj`, `o_proj`, `gate_up_proj`; zero unprojected `down_proj`) confines
+    `lora_a` strictly to `P_perp = I - U_k U_k^T` (`leak <= 1e-6`), combined with
+    symmetric `O(r^2)` norm clamping (`delta_rms <= 0.15 * base_rms`).
+  - **Context Distillation (`arXiv:2602.16093`) + RoDeL (`arXiv:2611.37263`):** Distills
+    in-context teacher top-K distributions into a 0-rubric-token student alongside
+    balanced `50/50` clean-anchor KL self-distillation replay using
+    `CompiledOptimizerStep(..., compiled=False)` (`lora_accel.py:170` guard).
+  - **Hard Runtime Safety Gate (`PlaybookAdapterRuntimeGate`):** Hard-bypasses (`active=False`,
+    `0.00 pp` perturbation) whenever `enable_thinking=True` or `playbook_id != loaded_playbook_id`,
+    enforcing the long-CoT (`MMLU-60 think=512`) safety boundary verified in `receipt_fs_6d0m.json`.
+  - **Batch Linear Merge/Unmerge:** Supports exact 0-ULP reversible in-place linear merging
+    for `B=1..32` same-playbook non-thinking batches to eliminate unmerged LoRA decode overhead.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +33,7 @@ import os
 from pathlib import Path
 import random
 import time
-from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -58,6 +80,7 @@ __all__ = [
     "compile_playbook_adapter",
     "compute_lora_delta_rms",
     "compute_module_nullspace_projector",
+    "compute_sentinel_f_from_sparse_topk",
     "extract_teacher_topk_logits",
     "load_playbook_runtime_gate",
     "plan_playbook_htreeverse_schedule",
@@ -700,7 +723,20 @@ class GateDecision:
 
 
 class PlaybookAdapterRuntimeGate:
-    """Hard runtime safety gate for scoped playbook adapters."""
+    """Hard runtime safety gate for scoped playbook adapters (`fs-6d0m`).
+
+    Enforces two non-negotiable invariants proven in `receipt_fs_6d0m.json`:
+      1. **Hard-bypass on `enable_thinking=True`:** Forces `active=False` (and unmerges
+         any active batch weights back to exact 0-ULP frozen base weights) so long-CoT
+         reasoning suffers `0.00 pp` drift.
+      2. **Hard-bypass on off-playbook requests (`playbook_id != loaded_playbook_id` or `None`):**
+         Guarantees `0.00 pp` OOD perturbation on general tasks.
+      3. **Exact reversible batch linear merge (`merge_for_batch` / `unmerge_after_batch`):**
+         Folds `scale * (lora_a @ lora_b)^T` directly into `model.layers[idx][key]` during
+         `B=1..32` same-playbook `nothink` batches (0% LoRA decode matmul overhead) and restores
+         the exact 0-ULP original modules/weights on unmerge without touching KV-storing layers
+         `0..first_kv_shared-1`.
+    """
 
     def __init__(
         self,
@@ -999,6 +1035,45 @@ def _lm_head_softcap_logits_f32(model: Any, h_ans_2d: mx.array) -> mx.array:
     return x
 
 
+def _barron_target_nll_per_token(logits: mx.array, y_arr: mx.array) -> mx.array:
+    """Compute collapse-free target-excluded per-token NLL for 2D FP32 logits `[C, V]`.
+
+    Uses target-excluded `log1p(S_other)` for `y == argmax` and shifted log-sum-exp for
+    `y != argmax`, preserving single-valid `-inf` rows (`NLL = 0.0`, zero NaN).
+    """
+    zero_f = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
+    neg_inf = mx.array(-mx.inf, dtype=mx.float32)  # guard: allow-fp32
+    pos_inf = mx.array(mx.inf, dtype=mx.float32)  # guard: allow-fp32
+    nan_f = mx.array(float("nan"), dtype=mx.float32)  # guard: allow-fp32
+    v_dim = int(logits.shape[-1])
+    y_i32 = y_arr.astype(mx.int32)
+
+    has_nan = mx.any(mx.isnan(logits), axis=-1)
+    has_pos_inf = mx.any(logits == pos_inf, axis=-1)
+    is_y = mx.arange(v_dim, dtype=mx.int32)[None, :] == y_i32[:, None]
+    y_logits = mx.take_along_axis(logits, y_i32[:, None], axis=-1)
+    y_pos_inf = (y_logits[:, 0] == pos_inf)
+    y_fin = mx.isfinite(y_logits)
+    other_fin = (~is_y) & mx.isfinite(logits)
+    has_other = mx.any(other_fin, axis=-1)
+
+    shifted_other = mx.where(other_fin & y_fin, logits - y_logits, neg_inf)
+    om = mx.where(has_other & y_fin[:, 0], mx.max(shifted_other, axis=-1), zero_f)
+    exp_rel = mx.where(
+        other_fin & y_fin,
+        mx.exp(mx.where(other_fin & y_fin, shifted_other - om[:, None], zero_f)),
+        zero_f,
+    )
+    s_scaled = mx.sum(exp_rel, axis=-1)
+
+    om_pos = om > zero_f
+    nll_pos = om + mx.log(mx.exp(-mx.maximum(om, zero_f)) + s_scaled)
+    nll_nonpos = mx.log1p(s_scaled * mx.exp(mx.minimum(om, zero_f)))
+    nll_fin = mx.where(has_other, mx.where(om_pos, nll_pos, nll_nonpos), zero_f)
+    nll_no_nan = mx.where(has_pos_inf | (~y_fin[:, 0]), pos_inf, nll_fin)
+    return mx.where(has_nan | y_pos_inf, nan_f, nll_no_nan)
+
+
 def extract_teacher_topk_logits(
     model: Any,
     full_ids: Sequence[int],
@@ -1032,7 +1107,6 @@ def extract_teacher_topk_logits(
         k_eff = min(int(top_k), int(logits.shape[-1]))
         if float(temperature) != 1.0:
             logits = logits * (1.0 / float(temperature))
-        lse = mx.logsumexp(logits, axis=-1, keepdims=True)
         n_rows_c = int(logits.shape[0])
         v_dim_c = int(logits.shape[-1])
         if (
@@ -1047,13 +1121,37 @@ def extract_teacher_topk_logits(
         ord_k = mx.argsort(-part_vals, axis=-1)
         top_idx = mx.take_along_axis(part_idx, ord_k, axis=-1).astype(mx.int32)
         top_vals = mx.take_along_axis(part_vals, ord_k, axis=-1)
-        raw_probs = mx.exp(top_vals - lse)
+
+        zero_f = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
+        neg_inf = mx.array(-mx.inf, dtype=mx.float32)  # guard: allow-fp32
+        nan_f = mx.array(float("nan"), dtype=mx.float32)  # guard: allow-fp32
+        has_nan = mx.any(mx.isnan(logits), axis=-1, keepdims=True)
+        i_max = top_idx[:, 0]
+        z_max = top_vals[:, :1]
+        z_max_fin = mx.isfinite(z_max)
+        is_max = mx.arange(v_dim_c, dtype=mx.int32)[None, :] == i_max[:, None]
+        other_fin = (~is_max) & mx.isfinite(logits)
+        has_other = mx.any(other_fin, axis=-1, keepdims=True)
+        om = mx.where(has_other, mx.max(mx.where(other_fin, logits, neg_inf), axis=-1, keepdims=True), zero_f)
+        exp_rel = mx.where(other_fin, mx.exp(mx.where(other_fin, logits - om, zero_f)), zero_f)
+        os_sum = mx.sum(exp_rel, axis=-1, keepdims=True)
+        use_other = z_max_fin & has_other
+        s_other = os_sum * mx.where(use_other, mx.exp(mx.where(use_other, om - z_max, zero_f)), zero_f)
+        lse_shift = mx.where(has_nan, nan_f, mx.log1p(s_other))
+        raw_probs = mx.where(
+            has_nan,
+            nan_f,
+            mx.exp(mx.where(z_max_fin, top_vals - z_max, neg_inf) - lse_shift),
+        )
         mass_c = mx.sum(raw_probs, axis=-1)
-        norm_probs = raw_probs / mx.maximum(mass_c[:, None], mx.array(1e-12, dtype=mx.float32))  # guard: allow-fp32
+        norm_probs = mx.where(
+            has_nan,
+            nan_f,
+            raw_probs / mx.maximum(mass_c[:, None], mx.array(1e-12, dtype=mx.float32)),  # guard: allow-fp32
+        )
 
         y_arr = mx.array(y_true[c0:c1], dtype=mx.int32)
-        y_logits = mx.take_along_axis(logits, y_arr[:, None], axis=-1)[:, 0]
-        nll_c = mx.sum(lse[:, 0] - y_logits)
+        nll_c = mx.sum(_barron_target_nll_per_token(logits, y_arr))
         hits_c = mx.sum((top_idx[:, 0] == y_arr).astype(mx.int32))
         mx.eval(top_idx, norm_probs, nll_c, hits_c, mass_c)  # guard: allow-eval (bound chunked 262K-vocab logit RAM)
 
@@ -1089,15 +1187,14 @@ def _collect_per_module_projectors_from_model(
     first_l = int(bundle.first_lora_layer)
     eps = float(model.eps)
 
+    # fs-xzgh: auto-detect shared leading prefix tokens across clean_sequences so repeated system
+    # prompts in B=16..32 batches do not collapse CleanAnchorCovarianceCollector / PROUD subspace rank.
     valid_seqs = [list(seq[:-1]) for seq in clean_sequences if len(seq) >= 2]
     detected_pfx = 0
     if len(valid_seqs) >= 2:
-        for column in zip(*valid_seqs):
-            if len(set(column)) != 1:
-                break
-            detected_pfx += 1
-        if detected_pfx < 8:
-            detected_pfx = 0
+        from fast_shared.mixed_bit_calibrator import detect_shared_prefix_len
+
+        detected_pfx = int(detect_shared_prefix_len(valid_seqs))
 
     for seq in clean_sequences:
         if len(seq) < 2:
@@ -1465,6 +1562,159 @@ def _compute_distill_loss(
     )
 
 
+def compute_sentinel_f_from_sparse_topk(
+    cand_logits: np.ndarray | Sequence[np.ndarray],
+    teacher_topk_ids: np.ndarray,
+    teacher_topk_probs: np.ndarray,
+    *,
+    ref_logit_std: float | None = None,
+    ref_logits: np.ndarray | Sequence[np.ndarray] | None = None,
+    ref_entropy_nats: float | None = None,
+    chunk_size: int = 128,
+    max_iter: int = 12,
+    tau_min: float = 1e-3,
+    tau_max: float = 1e3,
+    tol: float = 1e-9,
+    renormalize_topk: bool = True,
+) -> dict[str, Any]:
+    """Post-compile chunked pure-NumPy FP64 Sentinel (f) diagnostic against sparse teacher top-K (`fs-86xn`).
+
+    Runs strictly outside `_compute_distill_loss` autograd (zero training-step overhead, zero
+    `chunked_head.py` mutation, and bounded `O(chunk_size * V)` scratch memory so full
+    `[N_tok, 262144]` FP64 logits are never materialized at once). Token IDs within each row of
+    `teacher_topk_ids` must be strictly unique; when `renormalize_topk=False` and top-K mass `M < 1`,
+    uses the exact non-negative `(K+1)`-bin grouped-tail KL lower bound.
+    """
+    from fast_shared.outcome_eval.parity import (
+        _compute_logit_std_ratio,
+        _row_std_f64,
+        evaluate_sentinel_f_alert,
+        fit_scalar_temperature_kl_floor_sparse_topk_f64,
+    )
+
+    if isinstance(chunk_size, (bool, np.bool_)) or not isinstance(chunk_size, (int, np.integer)) or int(chunk_size) <= 0:
+        raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}")
+
+    eff_ref_std: float | None = None
+    if ref_logit_std is not None:
+        if isinstance(ref_logit_std, (bool, np.bool_)):
+            raise TypeError("ref_logit_std must be a finite float or None, not bool")
+        eff_ref_std = float(ref_logit_std)
+        if (not math.isfinite(eff_ref_std)) or eff_ref_std < 0.0:
+            raise ValueError(f"ref_logit_std must be finite and >= 0, got {ref_logit_std!r}")
+
+    eff_ref_ent: float | None = None
+    if ref_entropy_nats is not None:
+        if isinstance(ref_entropy_nats, (bool, np.bool_)):
+            raise TypeError("ref_entropy_nats must be a finite float or None, not bool")
+        eff_ref_ent = float(ref_entropy_nats)
+        if (not math.isfinite(eff_ref_ent)) or eff_ref_ent < 0.0:
+            raise ValueError(f"ref_entropy_nats must be finite and >= 0, got {ref_entropy_nats!r}")
+
+    ref_n_tok: int | None = None
+    ref_vocab: int | None = None
+    if ref_logits is not None:
+        step = int(chunk_size)
+        ref_chunks: list[np.ndarray] = []
+        if isinstance(ref_logits, np.ndarray):
+            if ref_logits.ndim != 2 or ref_logits.shape[0] == 0 or ref_logits.shape[1] == 0:
+                raise ValueError(f"Expected non-empty 2D ref_logits [N_tok, V], got shape {ref_logits.shape}")
+            ref_vocab = int(ref_logits.shape[1])
+            ref_n_tok = int(ref_logits.shape[0])
+            for s0 in range(0, ref_n_tok, step):
+                ref_chunks.append(ref_logits[s0 : min(ref_n_tok, s0 + step)])
+        else:
+            ref_n_tok = 0
+            for raw_ch in ref_logits:
+                ch = np.asarray(raw_ch)
+                if ch.ndim != 2 or ch.shape[0] == 0 or ch.shape[1] == 0:
+                    raise ValueError(f"Each ref_logits chunk must be non-empty 2D [n_c, V], got {ch.shape}")
+                if ref_vocab is None:
+                    ref_vocab = int(ch.shape[1])
+                elif int(ch.shape[1]) != ref_vocab:
+                    raise ValueError(f"Mismatched vocab dimension across ref_logits chunks: {ch.shape[1]} vs {ref_vocab}")
+                n_c = int(ch.shape[0])
+                for c0 in range(0, n_c, step):
+                    ref_chunks.append(ch[c0 : min(n_c, c0 + step)])
+                ref_n_tok += n_c
+            if ref_n_tok == 0 or ref_vocab is None:
+                raise ValueError("ref_logits sequence must be non-empty")
+
+        r_std_sum = 0.0
+        r_ent_sum = 0.0
+        for ch_view in ref_chunks:
+            r_c = np.asarray(ch_view, dtype=np.float64)
+            if not bool(np.all(np.isfinite(r_c))):
+                raise ValueError("ref_logits must contain only finite values")
+            r_std_sum += float(np.sum(_row_std_f64(r_c)))
+            if eff_ref_ent is None:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    r_shift = r_c - np.max(r_c, axis=-1, keepdims=True)
+                    log_p = r_shift - np.log(np.sum(np.exp(r_shift), axis=-1, keepdims=True))
+                    p = np.exp(log_p)
+                    ent_c = np.maximum(0.0, -np.sum(np.where(p > 0.0, p * log_p, 0.0), axis=-1))
+                if not bool(np.all(np.isfinite(ent_c))):
+                    raise ValueError("Logit range overflowed float64 while computing ref_logits entropy")
+                r_ent_sum += float(np.sum(ent_c))
+        if eff_ref_std is None:
+            eff_ref_std = r_std_sum / float(ref_n_tok)
+        if eff_ref_ent is None:
+            eff_ref_ent = r_ent_sum / float(ref_n_tok)
+
+    fit = fit_scalar_temperature_kl_floor_sparse_topk_f64(
+        cand_logits,
+        teacher_topk_ids,
+        teacher_topk_probs,
+        max_iter=max_iter,
+        chunk_size=chunk_size,
+        tau_min=tau_min,
+        tau_max=tau_max,
+        tol=tol,
+        renormalize_topk=renormalize_topk,
+        ref_logit_std=eff_ref_std,
+    )
+    if ref_n_tok is not None and (ref_n_tok != fit["n_tokens"] or ref_vocab != fit["vocab_size"]):
+        raise ValueError(
+            f"ref_logits shape ({ref_n_tok}, {ref_vocab}) != cand_logits shape ({fit['n_tokens']}, {fit['vocab_size']})"
+        )
+
+    cand_std = float(fit["cand_logit_std"])
+    logit_std_ratio: float | None = (
+        _compute_logit_std_ratio(eff_ref_std, cand_std) if eff_ref_std is not None else None
+    )
+    alert_ref_ent = eff_ref_ent if eff_ref_ent is not None else float(fit["teacher_topk_entropy_nats"])
+    alert = evaluate_sentinel_f_alert(
+        kl_mnats=float(fit["kl_mnats"]),
+        temp_recoverable_frac=float(fit["temp_recoverable_frac"]),
+        logit_std_ratio=logit_std_ratio,
+        ref_logit_std=eff_ref_std,
+        cand_entropy_nats=float(fit["cand_entropy_nats"]),
+        ref_entropy_nats=alert_ref_ent,
+    )
+
+    return {
+        "n_tokens": int(fit["n_tokens"]),
+        "vocab_size": int(fit["vocab_size"]),
+        "top_k": int(fit["top_k"]),
+        "mean_topk_mass": float(fit["mean_topk_mass"]),
+        "kl_mnats": float(fit["kl_mnats"]),
+        "cand_entropy": float(fit["cand_entropy"]),
+        "cand_entropy_nats": float(fit["cand_entropy_nats"]),
+        "teacher_topk_entropy_nats": float(fit["teacher_topk_entropy_nats"]),
+        "ref_entropy_nats": eff_ref_ent,
+        "ref_logit_std": eff_ref_std,
+        "cand_logit_std": cand_std,
+        "logit_std_ratio": logit_std_ratio,
+        "tau_star": float(fit["tau_star"]),
+        "kl_temp_floor_mnats": float(fit["kl_temp_floor_mnats"]),
+        "temp_recoverable_frac": float(fit["temp_recoverable_frac"]),
+        "sentinel_f_alert": alert,
+        "temp_softening_warning": alert,
+        "n_iter": int(fit["n_iter"]),
+        "grad_at_tau_star": float(fit["grad_at_tau_star"]),
+    }
+
+
 @dataclass
 class PlaybookCompileResult:
     """Outputs and audit receipts from `compile_playbook_adapter(...)`."""
@@ -1780,7 +2030,7 @@ def load_playbook_runtime_gate(
     *,
     playbook_id: str | None = None,
 ) -> PlaybookAdapterRuntimeGate:
-    """Load a persisted `playbook_*.safetensors` + `.meta.json` into a safe `PlaybookAdapterRuntimeGate`."""
+    """Load a persisted `playbook_*.safetensors` + `.meta.json` into a safe `PlaybookAdapterRuntimeGate` (`fs-bdfx`)."""
     src = Path(adapter_path).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Playbook adapter file not found: {src}")

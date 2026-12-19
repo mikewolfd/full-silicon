@@ -1,8 +1,11 @@
 """Portable C++17 JIT Block-Max MaxScore (Lucene 10 Windowed L1-TAAT) BM25 kernels.
 
-Implements the verified Stage-0 winner for ``fs-p12t`` Part A:
-  - Windowed L1-resident TAAT ``MaxScoreBulkScorer`` (``W = 1024`` docs:
-    8 KB ``win_acc[1024]`` + 128 B ``win_mask[16]``)
+Implements the verified Stage-0 winner for ``fs-p12t`` Part A and ``fs-s2ho`` Part A:
+  - L1D-sized Windowed TAAT ``MaxScoreBulkScorer`` (``W = 4096`` on ARM64 /
+    ``W = 2048`` on x86_64 & portable)
+  - Density-gated zero-mask exact ``double[W]`` scatter + 4-vector SIMD scan
+    (NEON ``vcgeq_f64`` / AVX2 ``_mm256_cmp_pd``) with sparse ``win_mask`` fallback
+    and scatter-cost-matched ``part_thr`` floor tuning
   - Zero-duplicate, 100%-exact single-term block threshold priming (``tau_seed``)
   - Filtered bitset word-skipping across arbitrary ``uint64`` allow bitsets
   - Multi-window doc-aligned block-max scoring for ``maxsim``, ``hybrid``,
@@ -42,6 +45,20 @@ _BM25_MAXSCORE_CPP_HEAD = r"""
 #include <functional>
 #include <numeric>
 #include <vector>
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && ((defined(FS_ENABLE_DOTPROD) && FS_ENABLE_DOTPROD) || (!defined(FS_ENABLE_DOTPROD) && defined(__ARM_NEON)))
+#include <arm_neon.h>
+#define FS_BM25_USE_NEON 1
+#else
+#define FS_BM25_USE_NEON 0
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && ((defined(FS_ENABLE_AVX2) && FS_ENABLE_AVX2) || (!defined(FS_ENABLE_AVX2) && defined(__AVX2__)))
+#include <immintrin.h>
+#define FS_BM25_USE_AVX2 1
+#else
+#define FS_BM25_USE_AVX2 0
+#endif
 """
 
 _BM25_MAXSCORE_CPP_BODY = r"""
@@ -128,6 +145,13 @@ static inline void bm25_ms_finalize_topk(
     }
 }
 
+// alpha * max + (1 - alpha) * mean with one rounding for the alpha * max product, as
+// ARM builds produced by contracting this expression. Spelled as std::fma so every
+// build (including x86 without -mfma) returns the same hybrid scores.
+static inline float bm25_ms_hybrid_mix(float alpha, float mx, float sum, int32_t nw) {
+    return std::fma(alpha, mx, (1.0f - alpha) * (sum / static_cast<float>(nw)));
+}
+
 static inline float bm25_ms_reduce_windows_stamped(
     const float* __restrict__ acc,
     const uint32_t* __restrict__ stamp,
@@ -163,7 +187,7 @@ static inline float bm25_ms_reduce_windows_stamped(
             if (v > mx) mx = v;
             sum += v;
         }
-        return hybrid_alpha * mx + (1.0f - hybrid_alpha) * (sum / static_cast<float>(nw));
+        return bm25_ms_hybrid_mix(hybrid_alpha, mx, sum, nw);
     }
     if (nw == 1) return val_at(w0);
     float m1 = val_at(w0), m2 = val_at(w0 + 1);
@@ -354,7 +378,11 @@ static inline float lookup_posting_score(
 // Thread-local scratch buffer
 // ---------------------------------------------------------------------------
 struct Bm25MsTlsScratch {
-    static constexpr int32_t kWinSize = 1024;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr int32_t kWinSize = 4096;  // 32 KiB double[4096] (25% of Apple Silicon 128 KiB L1D)
+#else
+    static constexpr int32_t kWinSize = 2048;  // 16 KiB double[2048] (50% of 32 KiB x86 L1D)
+#endif
     static constexpr int32_t kWinWords = kWinSize / 64;
     std::vector<float> acc;
     std::vector<uint32_t> stamp;
@@ -370,7 +398,9 @@ struct Bm25MsTlsScratch {
     std::vector<int32_t> win_ord;
     std::vector<float> seed_buf;
     std::vector<float> win_tmp;
-    double win_acc[kWinSize] = {0.0};
+    alignas(32) double win_acc[kWinSize] = {0.0};
+    uint64_t win_mask[kWinWords] = {0ULL};
+    uint64_t mask_prev[kWinWords] = {0ULL};
 
     inline uint32_t next_win_gen(size_t n_win) {
         if (stamp.size() < n_win) {
@@ -417,6 +447,136 @@ struct Bm25MsTlsScratch {
 static inline Bm25MsTlsScratch& get_bm25_ms_tls_scratch() {
     thread_local Bm25MsTlsScratch scratch;
     return scratch;
+}
+
+// ---------------------------------------------------------------------------
+// Window scatter of one essential term (fs-en0f)
+// ---------------------------------------------------------------------------
+// Returns v when keep != 0, else +0.0, without a data-dependent branch.
+static inline double bm25_ms_keep_or_zero(double v, uint64_t keep) {
+    uint64_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    u &= (keep != 0ULL) ? ~0ULL : 0ULL;
+    double r;
+    std::memcpy(&r, &u, sizeof(r));
+    return r;
+}
+
+// Scatters postings in [pos, w1) into sc.win_acc / sc.win_mask and returns the first
+// unconsumed position. Leaves both exactly as `prev = (mask & bit) ? acc : 0.0;
+// mask |= bit; acc = prev + double(tf * score)` would (kFirst: assignment into a zeroed
+// mask), but keeps the current 64-doc mask word in a register and reads the pre-term
+// mask from sc.mask_prev. Dense windows then neither mispredict on "already touched?"
+// nor wait on the previous posting's mask store. kFilter: 0 none, 1 doc bitset,
+// 2 window_to_doc bitset. Requires ascending doc ids, like every cursor here.
+template <int kFilter, bool kFirst>
+static inline int32_t bm25_ms_scatter_term(
+    const int32_t* __restrict__ edocs,
+    const float* __restrict__ escores,
+    int32_t pos,
+    int32_t len,
+    float e_tf,
+    int32_t w0,
+    int32_t w1,
+    int32_t active_words,
+    Bm25MsTlsScratch& sc,
+    const uint64_t* __restrict__ allow_bitset,
+    int bitset_words,
+    const int32_t* __restrict__ window_to_doc
+) {
+    if (pos >= len || edocs[pos] >= w1) return pos;
+    double* const win_acc = sc.win_acc;
+    uint64_t* const win_mask = sc.win_mask;
+    const uint64_t* const mask_prev = sc.mask_prev;
+    if constexpr (!kFirst) {
+        std::memcpy(sc.mask_prev, sc.win_mask, static_cast<size_t>(active_words) * sizeof(uint64_t));
+    } else {
+        (void)active_words;
+        (void)mask_prev;
+    }
+    if constexpr (kFilter == 0) {
+        (void)allow_bitset;
+        (void)bitset_words;
+        (void)window_to_doc;
+    } else if constexpr (kFilter == 1) {
+        (void)window_to_doc;
+    }
+    int32_t run_w = -1;
+    uint64_t run_bits = 0ULL;
+    while (pos < len) {
+        const int32_t cd = edocs[pos];
+        if (cd >= w1) break;
+        if constexpr (kFilter != 0) {
+            const int32_t chk = (kFilter == 1) ? cd : window_to_doc[cd];
+            if (!bm25_ms_bitset_allows_doc(allow_bitset, bitset_words, chk)) {
+                ++pos;
+                continue;
+            }
+        }
+        const int32_t off = cd - w0;
+        const int32_t wi = off >> 6;
+        const uint64_t bit = 1ULL << (off & 63);
+        const uint64_t same = 0ULL - static_cast<uint64_t>(wi == run_w);
+        const float prod_f = e_tf * escores[pos];
+        const double prod = static_cast<double>(prod_f);
+        if constexpr (kFirst) {
+            run_bits = (run_bits & same) | bit;
+            win_acc[off] = prod;
+        } else {
+            const uint64_t cur = (run_bits & same) | (mask_prev[wi] & ~same);
+            run_bits = cur | bit;
+            win_acc[off] = bm25_ms_keep_or_zero(win_acc[off], cur & bit) + prod;
+        }
+        run_w = wi;
+        win_mask[wi] = run_bits;
+        ++pos;
+    }
+    return pos;
+}
+
+// Zero-mask exact double[W] scatter for dense windows (fs-s2ho Part A).
+// Relies on win_acc[0..w1-w0) zeroed to +0.0 before the first essential term;
+// IEEE-754 binary64 guarantees +0.0 + x == x bit-identically with zero re-scoring.
+template <int kFilter, bool kFirst>
+static inline int32_t bm25_ms_scatter_term_zm(
+    const int32_t* __restrict__ edocs,
+    const float* __restrict__ escores,
+    int32_t pos,
+    int32_t len,
+    float e_tf,
+    int32_t w0,
+    int32_t w1,
+    double* __restrict__ win_acc,
+    const uint64_t* __restrict__ allow_bitset,
+    int bitset_words,
+    const int32_t* __restrict__ window_to_doc
+) {
+    if constexpr (kFilter == 0) {
+        (void)allow_bitset;
+        (void)bitset_words;
+        (void)window_to_doc;
+    } else if constexpr (kFilter == 1) {
+        (void)window_to_doc;
+    }
+    while (pos < len) {
+        const int32_t cd = edocs[pos];
+        if (cd >= w1) break;
+        if constexpr (kFilter != 0) {
+            const int32_t chk = (kFilter == 1) ? cd : window_to_doc[cd];
+            if (!bm25_ms_bitset_allows_doc(allow_bitset, bitset_words, chk)) {
+                ++pos;
+                continue;
+            }
+        }
+        const float prod_f = e_tf * escores[pos];
+        if constexpr (kFirst) {
+            win_acc[cd - w0] = static_cast<double>(prod_f);
+        } else {
+            win_acc[cd - w0] += static_cast<double>(prod_f);
+        }
+        ++pos;
+    }
+    return pos;
 }
 
 // ---------------------------------------------------------------------------
@@ -844,7 +1004,7 @@ static void solve_one_query_bmms(
                         if (v > mx) mx = v;
                         sum += v;
                     }
-                    doc_sc = hybrid_alpha * mx + (1.0f - hybrid_alpha) * (sum / static_cast<float>(nw));
+                    doc_sc = bm25_ms_hybrid_mix(hybrid_alpha, mx, sum, nw);
                 } else {
                     if (nw == 1) {
                         doc_sc = wtmp[0];
@@ -873,12 +1033,11 @@ static void solve_one_query_bmms(
 
         // -------------------------------------------------------------------
         // Windowed L1-TAAT Block-Max MaxScore (Lucene 10 MaxScoreBulkScorer)
-        // W = 1024 docs: win_acc[1024] = 8 KB L1D, win_mask[16] = 128 B
+        // W = 4096 on ARM64 (32 KiB L1D) / W = 2048 on x86_64 & portable (16 KiB L1D)
         // -------------------------------------------------------------------
         static constexpr int32_t kWinSize = Bm25MsTlsScratch::kWinSize;
-        static constexpr int32_t kWinWords = Bm25MsTlsScratch::kWinWords;
         double* const win_acc = sc.win_acc;
-        uint64_t win_mask[kWinWords];
+        uint64_t* const win_mask = sc.win_mask;
 
         int32_t w0 = 0;
         while (first_essential < m && w0 < sentinel) {
@@ -926,6 +1085,7 @@ static void solve_one_query_bmms(
 
             // Step B: Compute tight window-local block-max upper bounds u_win[i] over [w0, w1)
             double sum_all_win = 0.0;
+            int64_t sum_active_len = 0;
             int n_active = 0;
             for (int i = 0; i < m; ++i) {
                 BmmsCursor& c = cursors[static_cast<size_t>(i)];
@@ -983,6 +1143,7 @@ static void solve_one_query_bmms(
                 u_win[static_cast<size_t>(i)] = ub_i;
                 if (ub_i > 0.0) {
                     sum_all_win += ub_i;
+                    sum_active_len += static_cast<int64_t>(c.len);
                     win_ord[static_cast<size_t>(n_active++)] = i;
                 }
             }
@@ -1005,12 +1166,31 @@ static void solve_one_query_bmms(
                 win_ord[static_cast<size_t>(b + 1)] = key;
             }
 
+            // Lowered partition bound (fs-en0f + fs-s2ho Part A): with 4+ active terms,
+            // partition against tau = thr * clamp(thr / window_bound + offset, floor, 1).
+            // Any tau <= thr preserves exact MaxScore semantics (survivors are checked
+            // against thr). On dense windows eligible for zero-mask double[W] scatter,
+            // lower scatter cost shifts (floor, offset) from (0.40, 0.25) to (0.20, 0.15)
+            // to replace expensive random-access non-essential probes while keeping sparse
+            // windows on the conservative (0.40, 0.25) schedule.
+            const bool dense_active = (
+                allow_bitset == nullptr
+                && threshold > 0.0f
+                && n_active >= 4
+                && (sum_active_len * 10 >= static_cast<int64_t>(num_windows))
+            );
+            double part_thr = static_cast<double>(threshold);
+            if (n_active >= 4) {
+                const double p_floor = dense_active ? 0.20 : 0.40;
+                const double p_off = dense_active ? 0.15 : 0.25;
+                part_thr *= std::min(1.0, std::max(p_floor, part_thr / sum_all_win + p_off));
+            }
             int win_fe = 0;
             double ne_win_sum = 0.0;
             if (threshold > 0.0f) {
                 while (win_fe < n_active
                        && ne_win_sum + u_win[static_cast<size_t>(win_ord[static_cast<size_t>(win_fe)])] + cur_eps
-                              < static_cast<double>(threshold)) {
+                              < part_thr) {
                     ne_win_sum += u_win[static_cast<size_t>(win_ord[static_cast<size_t>(win_fe)])];
                     ++win_fe;
                 }
@@ -1068,101 +1248,87 @@ static void solve_one_query_bmms(
                 ec.pos = pos;
                 sync_cursor_from_pos(ec, block_size, sentinel);
             } else {
-                // L1-resident bulk scatter of window-local essential terms
-                std::memset(win_mask, 0, sizeof(win_mask));
-                for (int ei = win_fe; ei < n_active; ++ei) {
-                    BmmsCursor& ec = cursors[static_cast<size_t>(win_ord[static_cast<size_t>(ei)])];
-                    if (ec.cur_doc < w0) next_geq(ec, w0, block_size, sentinel);
-                    const float e_tf = ec.tf_weight;
-                    const int32_t* const edocs = ec.docs;
-                    const float* const escores = ec.scores;
-                    int32_t pos = ec.pos;
-                    const int32_t len = ec.len;
-                    const bool is_first = (ei == win_fe);
-                    if (allow_bitset == nullptr) {
-                        if (is_first) {
-                            while (pos < len) {
-                                const int32_t cd = edocs[pos];
-                                if (cd >= w1) break;
-                                const int32_t off = cd - w0;
-                                win_mask[off >> 6] |= (1ULL << (off & 63));
-                                win_acc[off] = static_cast<double>(e_tf * escores[pos]);
-                                ++pos;
-                            }
-                        } else {
-                            while (pos < len) {
-                                const int32_t cd = edocs[pos];
-                                if (cd >= w1) break;
-                                const int32_t off = cd - w0;
-                                const uint64_t bit = 1ULL << (off & 63);
-                                uint64_t& mw = win_mask[off >> 6];
-                                const double prev = ((mw & bit) != 0ULL) ? win_acc[off] : 0.0;
-                                mw |= bit;
-                                win_acc[off] = prev + static_cast<double>(e_tf * escores[pos]);
-                                ++pos;
-                            }
-                        }
-                    } else if (doc_offsets == nullptr) {
-                        if (is_first) {
-                            while (pos < len) {
-                                const int32_t cd = edocs[pos];
-                                if (cd >= w1) break;
-                                const int bw_i = cd >> 6;
-                                if (bw_i >= 0 && bw_i < bitset_words
-                                    && ((allow_bitset[bw_i] >> (cd & 63)) & 1ULL) != 0ULL) {
-                                    const int32_t off = cd - w0;
-                                    win_mask[off >> 6] |= (1ULL << (off & 63));
-                                    win_acc[off] = static_cast<double>(e_tf * escores[pos]);
-                                }
-                                ++pos;
-                            }
-                        } else {
-                            while (pos < len) {
-                                const int32_t cd = edocs[pos];
-                                if (cd >= w1) break;
-                                const int bw_i = cd >> 6;
-                                if (bw_i >= 0 && bw_i < bitset_words
-                                    && ((allow_bitset[bw_i] >> (cd & 63)) & 1ULL) != 0ULL) {
-                                    const int32_t off = cd - w0;
-                                    const uint64_t bit = 1ULL << (off & 63);
-                                    uint64_t& mw = win_mask[off >> 6];
-                                    const double prev = ((mw & bit) != 0ULL) ? win_acc[off] : 0.0;
-                                    mw |= bit;
-                                    win_acc[off] = prev + static_cast<double>(e_tf * escores[pos]);
-                                }
-                                ++pos;
-                            }
-                        }
-                    } else {
-                        while (pos < len) {
-                            const int32_t cd = edocs[pos];
-                            if (cd >= w1) break;
-                            const int32_t chk_doc = window_to_doc[cd];
-                            if (bm25_ms_bitset_allows_doc(allow_bitset, bitset_words, chk_doc)) {
-                                const int32_t off = cd - w0;
-                                const uint64_t bit = 1ULL << (off & 63);
-                                uint64_t& mw = win_mask[off >> 6];
-                                const double prev = ((mw & bit) != 0ULL) ? win_acc[off] : 0.0;
-                                mw |= bit;
-                                win_acc[off] = prev + static_cast<double>(e_tf * escores[pos]);
-                            }
-                            ++pos;
-                        }
+                const int32_t win_len = w1 - w0;
+                const int32_t active_words = (win_len + 63) >> 6;
+                // Safe zero-false-negative lower bound for 1-compare SIMD prefilter in zero-mask
+                // mode. Requiring t_vec > 0.0 guarantees untouched +0.0 slots are never visited,
+                // while 16*u*thr_d margin guarantees every doc passing exact scalar check passes
+                // win_acc[off] >= t_vec. Rare hits always run the exact scalar check below.
+                constexpr double kFp64Eps = 1.1102230246251565e-16;
+                const double thr_d = static_cast<double>(threshold);
+                double t_vec = (threshold > 0.0f)
+                    ? ((thr_d - (ne_win_sum + cur_eps)) - 16.0 * kFp64Eps * thr_d)
+                    : 0.0;
+                bool use_zm = (t_vec > 0.0);
+                if (use_zm) {
+                    int64_t sum_ess_len = 0;
+                    for (int ei = win_fe; ei < n_active; ++ei) {
+                        sum_ess_len += static_cast<int64_t>(
+                            cursors[static_cast<size_t>(win_ord[static_cast<size_t>(ei)])].len
+                        );
                     }
-                    ec.pos = pos;
-                    sync_cursor_from_pos(ec, block_size, sentinel);
+                    // O(1) expected window posting density gate: keeps sparse windows
+                    // (e.g. Zipf ~3.5% density) on win_mask while routing dense windows
+                    // (>= 10% postings/doc) to zero-mask exact double[W] + 4-vector SIMD scan.
+                    if (allow_bitset == nullptr) {
+                        use_zm = (sum_ess_len * 10 >= static_cast<int64_t>(num_windows));
+                    } else if (doc_offsets == nullptr) {
+                        const int32_t bw0 = w0 >> 6;
+                        const int32_t bw1 = std::min(bitset_words, ((w1 - 1) >> 6) + 1);
+                        int32_t allowed_in_win = 0;
+                        for (int32_t bw = bw0; bw < bw1; ++bw) {
+                            allowed_in_win += __builtin_popcountll(allow_bitset[bw]);
+                        }
+                        use_zm = (
+                            sum_ess_len * static_cast<int64_t>(allowed_in_win) * 10
+                            >= static_cast<int64_t>(num_windows) * static_cast<int64_t>(win_len)
+                        );
+                    } else {
+                        use_zm = (sum_ess_len * 4 >= static_cast<int64_t>(num_windows));
+                    }
                 }
 
-                // Scan set bits of win_mask[16] in strictly ascending doc/window order
-                for (int wi = 0; wi < kWinWords; ++wi) {
-                    uint64_t bits = win_mask[wi];
-                    while (bits != 0ULL) {
-                        const int b = __builtin_ctzll(bits);
-                        bits &= (bits - 1ULL);
-                        const int32_t off = (wi << 6) + b;
+                if (use_zm) {
+                    std::memset(win_acc, 0, static_cast<size_t>(win_len) * sizeof(double));
+                    for (int ei = win_fe; ei < n_active; ++ei) {
+                        BmmsCursor& ec = cursors[static_cast<size_t>(win_ord[static_cast<size_t>(ei)])];
+                        if (ec.cur_doc < w0) next_geq(ec, w0, block_size, sentinel);
+                        const bool first = (ei == win_fe);
+                        int32_t pos;
+                        if (allow_bitset == nullptr) {
+                            pos = first
+                                ? bm25_ms_scatter_term_zm<0, true>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      win_acc, nullptr, 0, nullptr)
+                                : bm25_ms_scatter_term_zm<0, false>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      win_acc, nullptr, 0, nullptr);
+                        } else if (doc_offsets == nullptr) {
+                            pos = first
+                                ? bm25_ms_scatter_term_zm<1, true>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      win_acc, allow_bitset, bitset_words, nullptr)
+                                : bm25_ms_scatter_term_zm<1, false>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      win_acc, allow_bitset, bitset_words, nullptr);
+                        } else {
+                            pos = first
+                                ? bm25_ms_scatter_term_zm<2, true>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      win_acc, allow_bitset, bitset_words, window_to_doc)
+                                : bm25_ms_scatter_term_zm<2, false>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      win_acc, allow_bitset, bitset_words, window_to_doc);
+                        }
+                        ec.pos = pos;
+                        sync_cursor_from_pos(ec, block_size, sentinel);
+                    }
+
+                    float cur_scan_thr = threshold;
+                    auto handle_zm_cand = [&](int32_t off) -> bool {
                         const double ess_sc = win_acc[off];
-                        if (threshold > 0.0f && ess_sc + ne_win_sum + cur_eps < static_cast<double>(threshold)) {
-                            continue;
+                        if (ess_sc + ne_win_sum + cur_eps < static_cast<double>(threshold)) {
+                            return false;
                         }
                         const int32_t cd = w0 + off;
                         double exact_sc = ess_sc;
@@ -1174,7 +1340,8 @@ static void solve_one_query_bmms(
                             BmmsCursor& nc = cursors[static_cast<size_t>(cj)];
                             if (nc.cur_doc < cd) next_geq(nc, cd, block_size, sentinel);
                             if (nc.cur_doc == cd) {
-                                exact_sc += static_cast<double>(nc.tf_weight * nc.scores[nc.pos]);
+                                const float n_prod = nc.tf_weight * nc.scores[nc.pos];
+                                exact_sc += static_cast<double>(n_prod);
                             }
                             if (threshold > 0.0f && exact_sc + rem_ub + cur_eps < static_cast<double>(threshold)) {
                                 survived = false;
@@ -1183,10 +1350,161 @@ static void solve_one_query_bmms(
                         }
                         if (survived) {
                             emit_window_hit(cd, static_cast<float>(exact_sc));
-                            if (first_essential >= m) break;
+                            if (first_essential >= m) return true;
+                        }
+                        return false;
+                    };
+
+                    auto tighten_t_vec = [&]() -> bool {
+                        if (threshold > cur_scan_thr) {
+                            cur_scan_thr = threshold;
+                            const double nt = static_cast<double>(threshold);
+                            const double cand_t = (nt - (ne_win_sum + cur_eps)) - 16.0 * kFp64Eps * nt;
+                            if (cand_t > t_vec) {
+                                t_vec = cand_t;
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+#if FS_BM25_USE_NEON
+                    float64x2_t vt = vdupq_n_f64(t_vec);
+                    int32_t off = 0;
+                    for (; off + 8 <= win_len; off += 8) {
+                        const uint64x2_t m0 = vcgeq_f64(vld1q_f64(win_acc + off + 0), vt);
+                        const uint64x2_t m1 = vcgeq_f64(vld1q_f64(win_acc + off + 2), vt);
+                        const uint64x2_t m2 = vcgeq_f64(vld1q_f64(win_acc + off + 4), vt);
+                        const uint64x2_t m3 = vcgeq_f64(vld1q_f64(win_acc + off + 6), vt);
+                        const uint64x2_t any = vorrq_u64(vorrq_u64(m0, m1), vorrq_u64(m2, m3));
+                        if (vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0u) {
+                            bool stop = false;
+                            for (int32_t u = 0; u < 8; ++u) {
+                                if (win_acc[off + u] >= t_vec) {
+                                    if (handle_zm_cand(off + u)) { stop = true; break; }
+                                }
+                            }
+                            if (stop) break;
+                            if (tighten_t_vec()) vt = vdupq_n_f64(t_vec);
                         }
                     }
-                    if (first_essential >= m) break;
+                    if (first_essential < m) {
+                        for (; off < win_len; ++off) {
+                            if (win_acc[off] >= t_vec) {
+                                if (handle_zm_cand(off)) break;
+                                tighten_t_vec();
+                            }
+                        }
+                    }
+#elif FS_BM25_USE_AVX2
+                    __m256d vt = _mm256_set1_pd(t_vec);
+                    int32_t off = 0;
+                    for (; off + 16 <= win_len; off += 16) {
+                        const __m256d m0 = _mm256_cmp_pd(_mm256_loadu_pd(win_acc + off + 0), vt, _CMP_GE_OQ);
+                        const __m256d m1 = _mm256_cmp_pd(_mm256_loadu_pd(win_acc + off + 4), vt, _CMP_GE_OQ);
+                        const __m256d m2 = _mm256_cmp_pd(_mm256_loadu_pd(win_acc + off + 8), vt, _CMP_GE_OQ);
+                        const __m256d m3 = _mm256_cmp_pd(_mm256_loadu_pd(win_acc + off + 12), vt, _CMP_GE_OQ);
+                        const __m256d any = _mm256_or_pd(_mm256_or_pd(m0, m1), _mm256_or_pd(m2, m3));
+                        if (_mm256_movemask_pd(any) != 0) {
+                            bool stop = false;
+                            for (int32_t u = 0; u < 16; ++u) {
+                                if (win_acc[off + u] >= t_vec) {
+                                    if (handle_zm_cand(off + u)) { stop = true; break; }
+                                }
+                            }
+                            if (stop) break;
+                            if (tighten_t_vec()) vt = _mm256_set1_pd(t_vec);
+                        }
+                    }
+                    if (first_essential < m) {
+                        for (; off < win_len; ++off) {
+                            if (win_acc[off] >= t_vec) {
+                                if (handle_zm_cand(off)) break;
+                                tighten_t_vec();
+                            }
+                        }
+                    }
+#else
+                    for (int32_t off = 0; off < win_len; ++off) {
+                        if (win_acc[off] >= t_vec) {
+                            if (handle_zm_cand(off)) break;
+                            tighten_t_vec();
+                        }
+                    }
+#endif
+                } else {
+                    // Sparse / zero-threshold fallback: L1-resident bulk scatter with win_mask
+                    std::memset(win_mask, 0, static_cast<size_t>(active_words) * sizeof(uint64_t));
+                    for (int ei = win_fe; ei < n_active; ++ei) {
+                        BmmsCursor& ec = cursors[static_cast<size_t>(win_ord[static_cast<size_t>(ei)])];
+                        if (ec.cur_doc < w0) next_geq(ec, w0, block_size, sentinel);
+                        const bool first = (ei == win_fe);
+                        int32_t pos;
+                        if (allow_bitset == nullptr) {
+                            pos = first
+                                ? bm25_ms_scatter_term<0, true>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      active_words, sc, nullptr, 0, nullptr)
+                                : bm25_ms_scatter_term<0, false>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      active_words, sc, nullptr, 0, nullptr);
+                        } else if (doc_offsets == nullptr) {
+                            pos = first
+                                ? bm25_ms_scatter_term<1, true>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      active_words, sc, allow_bitset, bitset_words, nullptr)
+                                : bm25_ms_scatter_term<1, false>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      active_words, sc, allow_bitset, bitset_words, nullptr);
+                        } else {
+                            pos = first
+                                ? bm25_ms_scatter_term<2, true>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      active_words, sc, allow_bitset, bitset_words, window_to_doc)
+                                : bm25_ms_scatter_term<2, false>(
+                                      ec.docs, ec.scores, ec.pos, ec.len, ec.tf_weight, w0, w1,
+                                      active_words, sc, allow_bitset, bitset_words, window_to_doc);
+                        }
+                        ec.pos = pos;
+                        sync_cursor_from_pos(ec, block_size, sentinel);
+                    }
+
+                    // Scan set bits of win_mask[0..active_words) in strictly ascending doc/window order
+                    for (int wi = 0; wi < active_words; ++wi) {
+                        uint64_t bits = win_mask[wi];
+                        while (bits != 0ULL) {
+                            const int b = __builtin_ctzll(bits);
+                            bits &= (bits - 1ULL);
+                            const int32_t off = (wi << 6) + b;
+                            const double ess_sc = win_acc[off];
+                            if (threshold > 0.0f && ess_sc + ne_win_sum + cur_eps < static_cast<double>(threshold)) {
+                                continue;
+                            }
+                            const int32_t cd = w0 + off;
+                            double exact_sc = ess_sc;
+                            double rem_ub = ne_win_sum;
+                            bool survived = true;
+                            for (int j = win_fe - 1; j >= 0; --j) {
+                                const int32_t cj = win_ord[static_cast<size_t>(j)];
+                                rem_ub -= u_win[static_cast<size_t>(cj)];
+                                BmmsCursor& nc = cursors[static_cast<size_t>(cj)];
+                                if (nc.cur_doc < cd) next_geq(nc, cd, block_size, sentinel);
+                                if (nc.cur_doc == cd) {
+                                    const float n_prod = nc.tf_weight * nc.scores[nc.pos];
+                                    exact_sc += static_cast<double>(n_prod);
+                                }
+                                if (threshold > 0.0f && exact_sc + rem_ub + cur_eps < static_cast<double>(threshold)) {
+                                    survived = false;
+                                    break;
+                                }
+                            }
+                            if (survived) {
+                                emit_window_hit(cd, static_cast<float>(exact_sc));
+                                if (first_essential >= m) break;
+                            }
+                        }
+                        if (first_essential >= m) break;
+                    }
                 }
             }
 
@@ -1216,14 +1534,12 @@ static void solve_one_query_bmms(
             if (allow_bitset != nullptr && doc_offsets == nullptr) {
                 if (!bm25_ms_bitset_allows_doc(allow_bitset, bitset_words, wid)) continue;
             }
+            // Rounded float32 multiply then add, like score_all: the kernel is built with
+            // -ffp-contract=off, so FMA-capable builds cannot fuse this into one rounding.
             if (stamp_ptr[wid] != gen) {
                 stamp_ptr[wid] = gen;
                 touched.push_back(wid);
                 acc_ptr[wid] = w * posting_scores[idx];
-            } else if (allow_bitset != nullptr && doc_offsets == nullptr && w != 1.0f) {
-                // Match score_all's float32 multiply then add, even on FMA-capable CPUs.
-                const volatile float weighted = w * posting_scores[idx];
-                acc_ptr[wid] += weighted;
             } else {
                 acc_ptr[wid] += w * posting_scores[idx];
             }
@@ -1442,6 +1758,11 @@ void fast_cpu_bm25_maxscore_topk(
 _BM25_MAXSCORE_CPP_SOURCE = (
     _BM25_MAXSCORE_CPP_HEAD + _COMMON_RUNTIME_CPP + _BM25_MAXSCORE_CPP_BODY
 )
+# No implicit contraction: FMA-capable builds (ARM64, x86 -mfma) used to fuse whatever
+# multiply-adds the compiler chose (e.g. the fallback accumulate), so scores and tie
+# order depended on the ISA and the fallback disagreed with score_all. Deliberate
+# fusion is spelled std::fma (bm25_ms_hybrid_mix), which rounds the same everywhere.
+_BM25_MAXSCORE_CXX_FLAGS = ("-ffp-contract=off",)
 
 
 def _bind_bm25_maxscore_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
@@ -1541,6 +1862,7 @@ def get_bm25_maxscore_lib(
                 _BM25_MAXSCORE_CPP_SOURCE,
                 cand,
                 isa_info=isa_info,
+                extra_flags=_BM25_MAXSCORE_CXX_FLAGS,
             )
             bound = _bind_bm25_maxscore_argtypes(lib) if lib is not None else None
         except Exception:

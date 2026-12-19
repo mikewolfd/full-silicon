@@ -1,4 +1,4 @@
-"""Pure-CPU tests for fast-gpt-oss catastrophic token-loop early abort."""
+"""Pure-CPU tests for fast-gpt-oss catastrophic token-loop early abort (`fs-88os`)."""
 
 from __future__ import annotations
 

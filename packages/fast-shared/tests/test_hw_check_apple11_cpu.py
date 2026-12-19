@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for Apple11 (M6), M5 Ultra, tri-cluster perflevel2, Dual-ANE, and ARM optional features."""
+"""Pure-CPU unit tests for Apple11 (M6), M5 Ultra, tri-cluster perflevel2, Dual-ANE, and ARM optional features (`fs-u3h6`)."""
 
 from __future__ import annotations
 

@@ -23,12 +23,15 @@ from fast_qwen3 import (
 )
 from fast_qwen3.gdn_kernels import (
     dequantize_gdn_state,
+    dequantize_gdn_state_ef4,
     gated_delta_update_fallback,
     gdn_delta_update,
     gdn_delta_update_slot_indexed,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
 )
 from test_fast_qwen3_gdn_state_cpu import make_gdn_trace, rel_err, rollout_gdn
+
 
 
 def _find_cached_qwen35_checkpoints() -> list[tuple[str, Path]]:
@@ -274,6 +277,97 @@ def _same_bits(a: tuple[mx.array, ...], b: tuple[mx.array, ...]) -> bool:
     return len(a) == len(b) and all(np.array_equal(_bits(x), _bits(y)) for x, y in zip(a, b))
 
 
+@needs_metal
+def test_int8_ef4_metal_kernels_match_reference_and_production_int8_hw() -> None:
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        rng = np.random.default_rng(2026)
+        hv, dv, dk = 4, 32, 64
+        st0 = quantize_gdn_state_ef4(mx.array(rng.normal(0.0, 0.35, (3, hv, dv, dk)).astype(np.float32)))
+
+        # 1. Fused kernel vs pure-MLX reference: decode (T=1) and prefill tiles (T=16, 19), from empty and live state.
+        for b_sz, t_len in ((1, 1), (3, 1), (3, 16), (2, 19)):
+            q, k, v, g, beta = _gdn_inputs(rng, b_sz, t_len)
+            for init in (None, tuple(a[:b_sz] for a in st0)):
+                y_m, s_m = gdn_delta_update(q, k, v, g, beta, init, state_mode="int8_ef4")
+                y_r, s_r = gated_delta_update_fallback(q, k, v, g, beta, init, state_mode="int8_ef4")
+                mx.eval(y_m, *s_m, y_r, *s_r)
+                assert len(s_m) == 3 and s_m[2].dtype == mx.uint16 and s_m[2].shape == (b_sz, hv, dv, dk // 4)
+                label = f"B={b_sz} T={t_len} init={'state' if init else 'none'}"
+                y_diff = float(mx.max(mx.abs(y_m.astype(mx.float32) - y_r.astype(mx.float32))).item())
+                s_diff = float(mx.max(mx.abs(dequantize_gdn_state(s_m) - dequantize_gdn_state(s_r))).item())
+                # Measured max 1.2e-4 (y) / 2.3e-4 (state) on M4 Pro; only the recurrence's sum order differs.
+                assert y_diff < 2e-3 and s_diff < 2e-3, (label, y_diff, s_diff)
+                assert float(mx.mean((s_m[0] == s_r[0]).astype(mx.float32)).item()) > 0.999, label
+
+        # 2. With a zero residual the EF4 kernel is bit-identical to the production int8_blk32 kernel.
+        c8, s8 = quantize_gdn_state_blk32(dequantize_gdn_state(st0))
+        for t_len in (1, 16):
+            q, k, v, g, beta = _gdn_inputs(rng, 3, t_len)
+            y8, st8 = gdn_delta_update(q, k, v, g, beta, (c8, s8), state_mode="int8_blk32")
+            ye, ste = gdn_delta_update(q, k, v, g, beta, (c8, s8), state_mode="int8_ef4")
+            mx.eval(y8, *st8, ye, *ste)
+            assert _same_bits((y8, *st8), (ye, ste[0], ste[1])), f"T={t_len}"
+
+        # 3. A no-op step (g=1, beta=0) re-encodes the state exactly as the Python codec does.
+        q, k, v, g, beta = _gdn_inputs(rng, 3, 1)
+        _, s_noop = gdn_delta_update(q, k, v, mx.ones_like(g), mx.zeros_like(beta), st0, state_mode="int8_ef4")
+        ref = quantize_gdn_state_ef4(dequantize_gdn_state_ef4(*st0))
+        mx.eval(*s_noop, *ref)
+        assert _same_bits(s_noop, ref)
+
+        # 4. Slot-indexed decode reads the pool rows it is given and matches the in-place kernel bit for bit.
+        pool = quantize_gdn_state_ef4(mx.array(rng.normal(0.0, 0.35, (6, hv, dv, dk)).astype(np.float32)))
+        sid = mx.array([4, 1, 5], dtype=mx.int32)
+        y_s, s_s = gdn_delta_update_slot_indexed(
+            q, k, v, g, beta, sid, codes_pool=pool[0], scales_pool=pool[1], ef_pool=pool[2], state_mode="int8_ef4"
+        )
+        y_i, s_i = gdn_delta_update(q, k, v, g, beta, tuple(mx.take(a, sid, axis=0) for a in pool), state_mode="int8_ef4")
+        mx.eval(y_s, *s_s, y_i, *s_i)
+        assert _same_bits((y_s, *s_s), (y_i, *s_i))
+
+        # 5. A NaN block keeps the 0x7FC0 scale and an empty residual; other heads stay finite.
+        bad = np.zeros((1, hv, dv, dk), dtype=np.float32)
+        bad[0, 1, 3, 40] = np.nan
+        _, s_bad = gdn_delta_update(
+            q[:1], k[:1], v[:1], g[:1], beta[:1], quantize_gdn_state_ef4(mx.array(bad)), state_mode="int8_ef4"
+        )
+        mx.eval(*s_bad)
+        assert _bits(s_bad[1])[0, 1, 3, 1] == 0x7FC0
+        assert np.all(np.asarray(s_bad[2])[0, 1, 3, 8:16] == 0)
+        assert np.all(np.isfinite(np.asarray(s_bad[1][:, 0].astype(mx.float32))))
+
+        # 6. Segmented (per-row freeze) masks match the reference.
+        q, k, v, g, beta = _gdn_inputs(rng, 3, 6)
+        mask_np = np.ones((3, 6), dtype=np.uint8)
+        mask_np[0, 3:] = 0
+        mask_np[2, 5] = 0
+        y_ms, s_ms = gdn_delta_update(q, k, v, g, beta, st0, mx.array(mask_np), state_mode="int8_ef4")
+        y_rs, s_rs = gated_delta_update_fallback(q, k, v, g, beta, st0, mx.array(mask_np), state_mode="int8_ef4")
+        mx.eval(y_ms, *s_ms, y_rs, *s_rs)
+        assert float(mx.max(mx.abs(y_ms.astype(mx.float32) - y_rs.astype(mx.float32))).item()) < 2e-3
+        assert float(mx.max(mx.abs(dequantize_gdn_state(s_ms) - dequantize_gdn_state(s_rs))).item()) < 2e-3
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+@needs_metal
+def test_int8_ef4_metal_200_step_drift_below_bf16_and_int8_hw() -> None:
+    """Metal kernels: 32-token prefill + 200 decode steps; EF4 drifts from FP32 less than BF16 state, far less than int8."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        trace = make_gdn_trace(seed=2026, hk=4, hv=8, dk=128, dv=64, t_len=232)
+        y_ref, s_ref = rollout_gdn(trace, "fp32")
+        drift = {m: (rel_err(y, y_ref), rel_err(s, s_ref)) for m in ("bf16", "int8_blk32", "int8_ef4") for y, s in [rollout_gdn(trace, m)]}
+        (dy_bf, ds_bf), (dy_i8, ds_i8), (dy_ef, ds_ef) = drift["bf16"], drift["int8_blk32"], drift["int8_ef4"]
+        assert dy_ef < 0.15 * dy_i8 and ds_ef < 0.15 * ds_i8, drift
+        assert dy_ef < dy_bf and ds_ef < ds_bf, drift
+    finally:
+        mx.set_default_device(prev_dev)
+
+
 def _make_synthetic_moe_block_weights(
     cfg: Any,
     *,
@@ -316,7 +410,15 @@ def _make_synthetic_moe_block_weights(
 def test_sparse_moe_fp32_router_metal_end_to_end_zero_ulp_parity_hw(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Zero-checkpoint Metal GPU parity test for (`SparseMoeBlock` hoisted FP32 router)."""
+    """Zero-checkpoint Metal GPU parity test for `fs-2xvd` (`SparseMoeBlock` hoisted FP32 router).
+
+    Verifies on Metal GPU:
+      1. `B=1` vs `B=16` vs `B=32` `0.0 ULP` `uint32` bit-equality on BOTH `gate` (aligned + non-multiple-of-64 `H`
+         tail) AND `shared_expert_gate` (`E=1`, `<= 4 KiB` constant promotion) with `bias=False` and `bias=True`.
+      2. `NaN`/`+Inf`/`-Inf`/`0.0`/`1e4` peer-row isolation inside the SAME `simdgroup_float8x8` tile (`rows 0..7`).
+      3. CPU-vs-GPU and FP64 parity (`< 1e-5`) and zero top-k flips on adversarial sub-BF16-ULP tie-heavy weights.
+      4. `nn.QuantizedLinear` fallback, `3D [B, T, H]` + `T=0` inputs, and `fp32_router=False` legacy bypass.
+    """
     import fast_qwen3.model as q3_model_mod
     from fast_qwen3.model import Qwen3Config, SparseMoeBlock
 
@@ -594,3 +696,5 @@ def test_sparse_moe_fp32_router_metal_end_to_end_zero_ulp_parity_hw(
     finally:
         mx.clear_cache()
         mx.set_default_device(prev_dev)
+
+

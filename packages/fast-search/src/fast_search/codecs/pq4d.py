@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import math
+import os
 from typing import Any, Literal
 
 import numpy as np
@@ -12,6 +13,7 @@ from fast_search.codecs.common import (
     _METAL_COMMON_HEADER,
     DEFAULT_FWHT_SEED,
     _cached_fwht_signs,
+    _pad_query_batch_mx,
     _resolve_use_metal,
     fwht128x2,
     fwht128x2_mlx,
@@ -559,6 +561,11 @@ def _nibble_scan_layout(dim: int) -> tuple[int, int, int]:
     return dim // 4, words, lanes
 
 
+def _pq4d_dense_vecs_per_tg(dim: int, batch_iters: int = 16) -> int:
+    """Vectors one Q-tiled dense threadgroup scans: 4 simdgroups x (32 / lanes) vectors x `batch_iters`."""
+    return 4 * (32 // _nibble_scan_layout(dim)[2]) * batch_iters
+
+
 @lru_cache(maxsize=32)
 def _build_pq4d_c16_dense_kernel(
     dim: int, batch_iters: int = 16, use_scale_bias: bool = False
@@ -703,8 +710,13 @@ def _build_pq4d_c16_dense_qtiled_kernel(
     use_fp16_sram: bool = True,
     batch_iters: int = 16,
     use_scale_bias: bool = False,
+    flat_grid: bool = False,
 ) -> tuple[Any, int]:
-    """2D Q-tiled `pq4d_c16` Dense Metal kernel with `<= 16 KiB` TG SRAM LUT (`fs-7v2y`, `fs-nwnd`)."""
+    """2D Q-tiled `pq4d_c16` Dense Metal kernel with `<= 16 KiB` TG SRAM LUT (`fs-7v2y`, `fs-nwnd`).
+
+    With `flat_grid=True` the launch is 1D (`grid.x = n_tg_x * 128 * n_tg_y`) and consecutive
+    threadgroups scan every vector block for one query tile before the next (`fs-6pnc`).
+    """
     mx = _resolve_use_metal(True)
     assert mx is not None
     g, n_words, lanes = _nibble_scan_layout(dim)
@@ -791,7 +803,11 @@ def _build_pq4d_c16_dense_qtiled_kernel(
     const uint sub_v = lane / LANES;
     const uint lane_k = lane % LANES;
 
-    const uint q_base = threadgroup_position_in_grid.y * Q_TILE;
+    constexpr bool FLAT_GRID = {str(flat_grid).lower()};
+    const uint n_tg_x = (N + VECS_PER_TG_ITER * BATCH_ITERS - 1u) / (VECS_PER_TG_ITER * BATCH_ITERS);
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint x_blk = FLAT_GRID ? tile % n_tg_x : tile;
+    const uint q_base = (FLAT_GRID ? tile / n_tg_x : threadgroup_position_in_grid.y) * Q_TILE;
     if (q_base >= Q_TOT) return;
     const uint q_cnt = min(Q_TILE, Q_TOT - q_base);
 {lut_prep}
@@ -801,7 +817,7 @@ def _build_pq4d_c16_dense_qtiled_kernel(
         q_c[qt] = (qt < q_cnt) ? q_const[q_base + qt] : 0.0f;
     }}
 
-    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+    const uint tg_base = x_blk * (VECS_PER_TG_ITER * BATCH_ITERS);
     for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
@@ -828,13 +844,56 @@ def _build_pq4d_c16_dense_qtiled_kernel(
     }}
     """
     kern = mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_c16_dense{k_suffix}_qt{q_tile}_f16s{int(use_fp16_sram)}_sr{int(use_sram)}_d{dim}_b{batch_iters}",
+        name=f"vpack_v3_pq4d_c16_dense{k_suffix}_qt{q_tile}_f16s{int(use_fp16_sram)}_sr{int(use_sram)}_d{dim}_b{batch_iters}{'_flat' if flat_grid else ''}",
         input_names=in_names,
         output_names=["scores"],
         header=_METAL_COMMON_HEADER,
         source=src,
     )
-    return kern, vecs_per_tg_iter * batch_iters
+    return kern, _pq4d_dense_vecs_per_tg(dim, batch_iters)
+
+
+_PQ4D_Q8_FLAT_GRID_DEVICES: tuple[str, ...] = ("Apple M4 Pro", "Apple M5")
+_PQ4D_FLAT_GRID_DEVICES: tuple[str, ...] = ("Apple M5",)
+_PQ4D_FLAT_GRID_M4PRO_ENV: str = "FAST_SILICON_PQ4D_FLAT_GRID_M4PRO"
+
+
+def _pq4d_m4pro_flat_grid_optin() -> bool:
+    val = os.environ.get(_PQ4D_FLAT_GRID_M4PRO_ENV)
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _pq4d_flat_grid_device(mx: Any, *, include_m4pro_default: bool = False) -> bool:
+    # Query-serial grid wins are measured per chip. Architecture IDs also match untested variants.
+    # q8 short-query flat grid is paired-certified on both M4 Pro and Base M5; q16 and dense_qtiled
+    # D > 1024 default to Base M5 only until M4 Pro gets a quiet paired_valid=True certification
+    # (M4 Pro can opt in explicitly via FAST_SILICON_PQ4D_FLAT_GRID_M4PRO=1).
+    try:
+        name = mx.device_info().get("device_name")
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+    if include_m4pro_default:
+        return name in _PQ4D_Q8_FLAT_GRID_DEVICES
+    if name in _PQ4D_FLAT_GRID_DEVICES:
+        return True
+    return name == "Apple M4 Pro" and _pq4d_m4pro_flat_grid_optin()
+
+
+def _pq4d_dense_flat_grid(mx: Any, dim: int, n_q: int, n_tg_x: int) -> bool:
+    """Route `pq4d_c16_dense_batch_score_metal` to the 1D query-serial grid (`fs-6pnc`).
+
+    Only the `D > 1024` branch reads its per-query LUT from device memory. Paired Base M5 screens
+    (`paired_valid=True`) measured 1.10x-1.18x at 8 queries and 1.36x-2.87x at 16-64, versus
+    0.99x-1.02x at 2-4 queries, over 256 or more vector blocks (65,536+ rows). M4 Pro stays opt-in
+    via `FAST_SILICON_PQ4D_FLAT_GRID_M4PRO=1` until quiet M4 Pro paired certification completes.
+    """
+    if dim <= 1024 or n_q < 8 or n_tg_x < 256:
+        return False
+    if n_tg_x * ((n_q + 3) // 4) * 128 >= 2**31:
+        return False
+    return _pq4d_flat_grid_device(mx)
 
 
 def pq4d_c16_dense_batch_score_metal(
@@ -868,11 +927,13 @@ def pq4d_c16_dense_batch_score_metal(
         q_tile, use_fp16_sram = 2, True
     else:
         q_tile, use_fp16_sram = 4, False
-    kern, vecs_per_tg = _build_pq4d_c16_dense_qtiled_kernel(
-        dim, q_tile=q_tile, use_fp16_sram=use_fp16_sram, use_scale_bias=use_sb
-    )
+    vecs_per_tg = _pq4d_dense_vecs_per_tg(dim)
     n_tg_x = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
     n_tg_y = (n_q + q_tile - 1) // q_tile
+    flat_grid = _pq4d_dense_flat_grid(mx, dim, n_q, n_tg_x)
+    kern, _ = _build_pq4d_c16_dense_qtiled_kernel(
+        dim, q_tile=q_tile, use_fp16_sram=use_fp16_sram, use_scale_bias=use_sb, flat_grid=flat_grid
+    )
     k_inputs = [mx.contiguous(t_lut), mx.contiguous(q_const), codes_packed_u32]
     if use_sb:
         k_inputs.append(scale_bias_f16)
@@ -880,7 +941,7 @@ def pq4d_c16_dense_batch_score_metal(
         inputs=k_inputs,
         output_shapes=[(n_q, n_vecs)],
         output_dtypes=[mx.float32],
-        grid=(n_tg_x * 128, n_tg_y, 1),
+        grid=(n_tg_x * 128 * n_tg_y, 1, 1) if flat_grid else (n_tg_x * 128, n_tg_y, 1),
         threadgroup=(128, 1, 1),
     )
     return scores
@@ -957,6 +1018,78 @@ def pq4d_c16_dequant_f16_metal(
     return out_f16
 
 
+def _pq4d_float32_to_ord32_desc_np(scores: np.ndarray) -> np.ndarray:
+    """Order-reversing float32 -> uint32 bijection (`+inf` smallest, `-0.0 == +0.0`, `NaN -> 0xFFFFFFFF`)."""
+    fb = np.ascontiguousarray(scores, dtype=np.float32).view(np.uint32)
+    is_nan = (fb & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    fb_norm = np.where(fb == np.uint32(0x80000000), np.uint32(0), fb)
+    is_neg = (fb_norm & np.uint32(0x80000000)) != np.uint32(0)
+    ord_desc = np.where(is_neg, fb_norm, fb_norm ^ np.uint32(0x7FFFFFFF))
+    return np.where(is_nan, np.uint32(0xFFFFFFFF), ord_desc)
+
+
+def _pq4d_select_topk_desc_asc_id_np(
+    scores_f32: np.ndarray,
+    ids_u32: np.ndarray,
+    eff_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select top-`eff_k` `(ids_u32, scores_f32)` by exact descending score and ascending `doc_id`."""
+    sc = np.asarray(scores_f32, dtype=np.float32)
+    ids = np.asarray(ids_u32, dtype=np.uint32)
+    n_cand = int(sc.shape[-1])
+    k = min(max(0, int(eff_k)), n_cand)
+    if k == 0 or int(sc.shape[0]) == 0:
+        return np.zeros((int(sc.shape[0]), k), dtype=np.uint32), np.zeros((int(sc.shape[0]), k), dtype=np.float32)
+    ord_desc = _pq4d_float32_to_ord32_desc_np(sc)
+    key = (ord_desc.astype(np.uint64) << np.uint64(32)) | ids.astype(np.uint64)
+    if n_cand > k:
+        top_loc = np.argpartition(key, kth=k - 1, axis=-1)[:, :k]
+        top_key = np.take_along_axis(key, top_loc, axis=-1)
+        order = np.argsort(top_key, axis=-1, kind="mergesort")
+        final_loc = np.take_along_axis(top_loc, order, axis=-1)
+    else:
+        final_loc = np.argsort(key, axis=-1, kind="mergesort")
+    return np.take_along_axis(ids, final_loc, axis=-1), np.take_along_axis(sc, final_loc, axis=-1)
+
+
+def _pq4d_float32_to_ord32_desc_mlx(mx: Any, scores: Any) -> Any:
+    """MLX order-reversing float32 -> uint32 bijection (`+inf` smallest, `-0.0 == +0.0`, `NaN -> 0xFFFFFFFF`)."""
+    fb = mx.contiguous(scores.astype(mx.float32)).view(mx.uint32)  # guard: allow-fp32
+    sign_bit = mx.array(0x80000000, dtype=mx.uint32)
+    abs_mask = mx.array(0x7FFFFFFF, dtype=mx.uint32)
+    inf_bits = mx.array(0x7F800000, dtype=mx.uint32)
+    max_u32 = mx.array(0xFFFFFFFF, dtype=mx.uint32)
+    zero_u32 = mx.array(0, dtype=mx.uint32)
+    is_nan = (fb & abs_mask) > inf_bits
+    fb_norm = mx.where(fb == sign_bit, zero_u32, fb)
+    is_neg = (fb_norm & sign_bit) != zero_u32
+    ord_desc = mx.where(is_neg, fb_norm, fb_norm ^ abs_mask)
+    return mx.where(is_nan, max_u32, ord_desc)
+
+
+def _pq4d_select_topk_desc_asc_id_mlx(
+    mx: Any,
+    scores_f32: Any,
+    ids_u32: Any,
+    eff_k: int,
+) -> tuple[Any, Any]:
+    """Select top-`eff_k` `(ids_u32, scores_f32)` by exact descending score and ascending `doc_id` (`fs-yme4`)."""
+    ord_desc = _pq4d_float32_to_ord32_desc_mlx(mx, scores_f32)
+    key = (ord_desc.astype(mx.uint64) << mx.array(32, dtype=mx.uint64)) | ids_u32.astype(mx.uint64)
+    n_cand = int(key.shape[-1])
+    if n_cand > eff_k:
+        top_loc = mx.argpartition(key, kth=eff_k - 1, axis=-1)[:, :eff_k]
+        top_key = mx.take_along_axis(key, top_loc, axis=-1)
+        order = mx.argsort(top_key, axis=-1)
+        final_loc = mx.take_along_axis(top_loc, order, axis=-1)
+    else:
+        final_loc = mx.argsort(key, axis=-1)
+    return (
+        mx.take_along_axis(ids_u32, final_loc, axis=-1),
+        mx.take_along_axis(scores_f32, final_loc, axis=-1),
+    )
+
+
 def pq4d_c16_dense_mma_topk_metal(
     q_c_rot: Any,
     q_const: Any,
@@ -1010,31 +1143,24 @@ def pq4d_c16_dense_mma_topk_metal(
         if cn <= eff_k:
             loc_id = mx.broadcast_to(mx.arange(st, ed, dtype=mx.uint32)[None, :], (n_q, cn))
             loc_sc = sc
-        else:
-            if should_use_hist11_topk_metal(n_q, cn, eff_k) or (n_q >= 16 and cn >= 2048):
-                loc = hist11_fp16bin_topk_f32_metal(
-                    sc, k=eff_k, force_metal=True, stable_ties=True
-                ).astype(mx.uint32)
-            else:
-                loc = mx.argpartition(sc, kth=-eff_k, axis=-1)[:, -eff_k:].astype(mx.uint32)
+        elif should_use_hist11_topk_metal(n_q, cn, eff_k) or (n_q >= 16 and cn >= 2048):
+            loc = hist11_fp16bin_topk_f32_metal(
+                sc, k=eff_k, force_metal=True, stable_ties=True
+            ).astype(mx.uint32)
             loc_sc = mx.take_along_axis(sc, loc, axis=-1)
             loc_id = loc + mx.array(st, dtype=mx.uint32)
+        else:
+            chunk_ids = mx.broadcast_to(mx.arange(st, ed, dtype=mx.uint32)[None, :], (n_q, cn))
+            loc_id, loc_sc = _pq4d_select_topk_desc_asc_id_mlx(mx, sc, chunk_ids, eff_k)
         best_sc_chunks.append(loc_sc)
         best_id_chunks.append(loc_id)
 
     if len(best_sc_chunks) == 1:
-        return best_id_chunks[0], best_sc_chunks[0]
+        return _pq4d_select_topk_desc_asc_id_mlx(mx, best_sc_chunks[0], best_id_chunks[0], eff_k)
 
     all_sc = mx.concatenate(best_sc_chunks, axis=-1)
     all_id = mx.concatenate(best_id_chunks, axis=-1)
-    n_cand = int(all_sc.shape[-1])
-    if n_cand <= eff_k:
-        return all_id, all_sc
-    final_loc = mx.argpartition(all_sc, kth=-eff_k, axis=-1)[:, -eff_k:]
-    return (
-        mx.take_along_axis(all_id, final_loc, axis=-1),
-        mx.take_along_axis(all_sc, final_loc, axis=-1),
-    )
+    return _pq4d_select_topk_desc_asc_id_mlx(mx, all_sc, all_id, eff_k)
 
 
 @lru_cache(maxsize=32)
@@ -1102,17 +1228,23 @@ def _build_pq4d_c16_maxsim_lut_kernel(dim: int, subtract_cb_half_n2: bool = Fals
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=128)
 def _build_pq4d_c16_maxsim_q8_kernel(
-    dim: int, use_scale_bias: bool, agg_max: bool, *, flat_grid: bool = False
+    dim: int, use_scale_bias: bool, agg_max: bool, *, flat_grid: bool = False, candidates: bool = False
 ) -> Any:
-    """One SIMD group scores four document tokens against eight query tokens at a time."""
+    """One SIMD group scores four document tokens against eight query tokens at a time.
+
+    `candidates=True` scores only `cand[B, C]` internal doc IDs per query (`-1` pads a slot and
+    yields `-inf`) and writes `[B, C]`, so routed MaxSim candidates never touch other documents.
+    """
     mx = _resolve_use_metal(True)
     assert mx is not None
     d = validate_v3_dim(dim)
     if d > 1024:
         raise ValueError(f"Metal pq4d_c16 MaxSim supports dim <= 1024, got {d}")
-    inputs = ["T_t", "q_const", "codes", "doc_offsets", "q_toks_param"]
+    if candidates and flat_grid:
+        raise ValueError("candidate MaxSim scoring uses the 2D grid")
+    inputs = ["T_t", "q_const", "codes", "doc_offsets", *(["cand"] if candidates else []), "q_toks_param"]
     scale = ""
     if use_scale_bias:
         inputs.append("scale_bias")
@@ -1123,10 +1255,21 @@ def _build_pq4d_c16_maxsim_q8_kernel(
         """
     neutral = "-INFINITY" if agg_max else "0.0f"
     combine = "(isnan(v) || isnan(peer)) ? NAN : max(v, peer)" if agg_max else "v + peer"
-    src = f"""
-        constexpr uint WORDS = {d // 32}u;
-        const uint lane = thread_index_in_simdgroup;
-        const uint n_docs = uint(doc_offsets_shape[0]) - 1u;
+    if candidates:
+        select = """
+        const uint n_cand = uint(cand_shape[1]);
+        const uint batch = threadgroup_position_in_grid.y;
+        const uint slot = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+        if (slot >= n_cand) return;
+        const size_t out = (size_t)batch * n_cand + slot;
+        const int doc = cand[out];
+        if (doc < 0 || uint(doc) >= n_docs) {
+            if (lane == 0u) doc_scores[out] = -INFINITY;
+            return;
+        }
+        const int start = doc_offsets[doc], end = doc_offsets[doc + 1];"""
+    else:
+        select = f"""
         const uint tile = threadgroup_position_in_grid.x;
         constexpr bool flat_grid = {str(flat_grid).lower()};
         // Consecutive groups scan all document slabs for one query before the next.
@@ -1136,8 +1279,12 @@ def _build_pq4d_c16_maxsim_q8_kernel(
         const uint doc = slab * 4u + simdgroup_index_in_threadgroup;
         if (doc >= n_docs) return;
         const int start = doc_offsets[doc], end = doc_offsets[doc + 1u];
-        const size_t out = (size_t)batch * n_docs + doc;
-        if (start == end) {{
+        const size_t out = (size_t)batch * n_docs + doc;"""
+    src = f"""
+        constexpr uint WORDS = {d // 32}u;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n_docs = uint(doc_offsets_shape[0]) - 1u;{select}
+        if (end <= start) {{
             if (lane == 0u) doc_scores[out] = -1e30f;
             return;
         }}
@@ -1172,7 +1319,8 @@ def _build_pq4d_c16_maxsim_q8_kernel(
         if (lane == 0u) doc_scores[out] = v;
     """
     return mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_maxsim_q8_sb{int(use_scale_bias)}_max{int(agg_max)}_d{d}{'_flat' if flat_grid else ''}",
+        name=f"vpack_v3_pq4d_maxsim_q8_sb{int(use_scale_bias)}_max{int(agg_max)}_d{d}{'_flat' if flat_grid else ''}"
+        + ("_cand" if candidates else ""),
         input_names=inputs,
         output_names=["doc_scores"],
         header=_METAL_COMMON_HEADER,
@@ -1180,13 +1328,119 @@ def _build_pq4d_c16_maxsim_q8_kernel(
     )
 
 
+def pq4d_c16_maxsim_score_candidates_metal(
+    q_c_rot: Any,
+    q_const: Any,
+    codebook_f32: Any,
+    codes_packed_u32: Any,
+    doc_offsets_i32: Any,
+    cand_i32: Any,
+    scale_bias_f16: Any,
+) -> Any:
+    """Exact FP32-LUT `pq4d_c16` MaxSim (sum) of routed candidates: `[B, Q_toks, D]` x `cand[B, C]` -> `[B, C]`.
+
+    Matches the full-corpus `pq4d_c16_maxsim_score_metal(..., agg="sum")` per document: empty
+    documents score `-1e30`; `-1` padding slots and out-of-range IDs score `-inf`.
+    """
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    if (
+        q_c_rot is None
+        or q_const is None
+        or codebook_f32 is None
+        or codes_packed_u32 is None
+        or doc_offsets_i32 is None
+        or cand_i32 is None
+        or scale_bias_f16 is None
+    ):
+        raise ValueError("candidate MaxSim scoring requires non-None query, codebook, codes, offsets, cand, and scale_bias")
+    if len(q_c_rot.shape) != 3 or len(cand_i32.shape) != 2:
+        raise ValueError(f"expected q_c_rot [B, Q, D] and cand [B, C], got {q_c_rot.shape} and {cand_i32.shape}")
+    if len(doc_offsets_i32.shape) != 1:
+        raise ValueError(f"expected 1D doc_offsets_i32, got shape {doc_offsets_i32.shape}")
+    if q_c_rot.dtype != mx.float32 or q_const.dtype != mx.float32:
+        raise ValueError(f"expected float32 q_c_rot/q_const, got {q_c_rot.dtype} and {q_const.dtype}")
+    if cand_i32.dtype != mx.int32 or doc_offsets_i32.dtype != mx.int32:
+        raise ValueError(f"expected int32 cand/doc_offsets, got {cand_i32.dtype} and {doc_offsets_i32.dtype}")
+    n_q, total_q, dim = (int(v) for v in q_c_rot.shape)
+    n_cand = int(cand_i32.shape[1])
+    if tuple(q_const.shape) != (n_q, total_q) or int(cand_i32.shape[0]) != n_q:
+        raise ValueError(f"q_const {q_const.shape} / cand {cand_i32.shape} do not match q_c_rot {q_c_rot.shape}")
+    n_docs = int(doc_offsets_i32.shape[0]) - 1
+    if n_q == 0 or n_cand == 0 or total_q == 0 or n_docs <= 0:
+        raise ValueError("candidate MaxSim scoring needs queries, query tokens, candidate slots and documents")
+    d = validate_v3_dim(dim)
+    if codebook_f32.dtype != mx.float32 or tuple(codebook_f32.shape) != (16, 4):
+        raise ValueError(f"expected float32 codebook_f32 [16, 4], got {codebook_f32.dtype} {codebook_f32.shape}")
+    if (
+        codes_packed_u32.dtype != mx.uint32
+        or len(codes_packed_u32.shape) != 2
+        or int(codes_packed_u32.shape[1]) != d // 32
+    ):
+        raise ValueError(
+            f"expected uint32 codes_packed_u32 [N_toks, {d // 32}], got {codes_packed_u32.dtype} {codes_packed_u32.shape}"
+        )
+    n_toks = int(codes_packed_u32.shape[0])
+    if scale_bias_f16.dtype != mx.float16 or tuple(scale_bias_f16.shape) != (n_toks, 2):
+        raise ValueError(
+            f"expected float16 scale_bias_f16 [{n_toks}, 2], got {scale_bias_f16.dtype} {scale_bias_f16.shape}"
+        )
+    codebook_f32 = mx.contiguous(codebook_f32)
+    codes_packed_u32 = mx.contiguous(codes_packed_u32)
+    doc_offsets_i32 = mx.contiguous(doc_offsets_i32)
+    scale_bias_f16 = mx.contiguous(scale_bias_f16)
+    g = d // 4
+    lut_kern = _build_pq4d_c16_maxsim_lut_kernel(dim, subtract_cb_half_n2=False, q_tile=8)
+    kern = _build_pq4d_c16_maxsim_q8_kernel(dim, True, False, candidates=True)
+    lut_grid_x = ((g * 8 + 255) // 256) * 256
+    out_chunks: list[Any] = []
+    for q0 in range(0, n_q, 64):  # bounds the [b_q, G, 16, 8] FP32 LUT to 8 MiB at D=1024
+        q1 = min(q0 + 64, n_q)
+        cand = mx.contiguous(cand_i32[q0:q1])
+        acc: Any | None = None
+        for st in range(0, total_q, 8):
+            q_pad, qt = _pad_query_batch_mx(mx, q_c_rot[q0:q1, st : st + 8, :], 8)
+            qc_pad, _ = _pad_query_batch_mx(mx, q_const[q0:q1, st : st + 8], 8)
+            (t_t,) = lut_kern(  # guard: allow-fp32
+                inputs=[q_pad, codebook_f32],
+                output_shapes=[(q1 - q0, g, 16, 8)],
+                output_dtypes=[mx.float32],
+                grid=(lut_grid_x, q1 - q0, 1),
+                threadgroup=(256, 1, 1),
+            )
+            (part,) = kern(  # guard: allow-fp32
+                inputs=[t_t, qc_pad, codes_packed_u32, doc_offsets_i32, cand, mx.array([qt], dtype=mx.uint32), scale_bias_f16],
+                output_shapes=[(q1 - q0, n_cand)],
+                output_dtypes=[mx.float32],
+                grid=(((n_cand + 3) // 4) * 128, q1 - q0, 1),
+                threadgroup=(128, 1, 1),
+            )
+            acc = part if acc is None else acc + part
+        assert acc is not None
+        if total_q > 8:
+            # Summing tiles turns an empty document's -1e30 into -k * 1e30; restore both sentinels
+            # from the candidate IDs and offsets rather than from the summed values.
+            oob = (cand < 0) | (cand >= n_docs)
+            safe = mx.clip(cand, 0, max(n_docs - 1, 0))
+            empty = mx.take(doc_offsets_i32, safe + 1) <= mx.take(doc_offsets_i32, safe)
+            acc = mx.where(empty, mx.array(-1e30, dtype=mx.float32), acc)  # guard: allow-fp32
+            acc = mx.where(oob, mx.array(-float("inf"), dtype=mx.float32), acc)  # guard: allow-fp32
+        out_chunks.append(acc)
+    return out_chunks[0] if len(out_chunks) == 1 else mx.concatenate(out_chunks, axis=0)
+
+
 @lru_cache(maxsize=64)
-def _build_pq4d_c16_maxsim_kernel(dim: int, use_scale_bias: bool = False, agg_max: bool = False) -> Any:
+def _build_pq4d_c16_maxsim_kernel(
+    dim: int, use_scale_bias: bool = False, agg_max: bool = False, *, flat_grid: bool = False
+) -> Any:
     """Cache-tiled `Q_CHUNK=16`, 2-token/simdgroup FP32-LUT `pq4d_c16` MaxSim kernel (supports 2D `grid.y = B_q`).
 
     Uses a `[B_q, G, 16, 16]` FP32 LUT (`<= 256 KiB` per query at `D=1024`) and per-simdgroup
     `codes_sh[4][16][N_WORDS]` (`<= 8 KiB` TG SRAM) with zero cross-simdgroup barriers, keeping every
     16-token doc tile resident in L1/mid-level cache while preserving exact IEEE-754 FP32 parity across all `Q >= 1`.
+    With `flat_grid=True` the launch is 1D (`grid.x = slabs * 128 * B_q`) and consecutive threadgroups
+    scan every document slab for one query before the next, so one query's LUT stays cache-resident
+    instead of all `B_q` LUTs competing at once (`fs-6pnc`). Scores are identical.
     """
     mx = _resolve_use_metal(True)
     assert mx is not None
@@ -1268,14 +1522,18 @@ def _build_pq4d_c16_maxsim_kernel(dim: int, use_scale_bias: bool = False, agg_ma
     constexpr uint J_TILE = 16u;
     constexpr uint TG_SIMDS = 4u;
 
+    constexpr bool FLAT_GRID = {str(flat_grid).lower()};
+
     const uint N_DOCS = (uint)doc_offsets_shape[0] - 1u;
     const uint Q_TOKS = q_toks_param[0];
-    const uint qy = threadgroup_position_in_grid.y;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint slabs = (N_DOCS + TG_SIMDS - 1u) / TG_SIMDS;
+    const uint qy = FLAT_GRID ? tile / slabs : threadgroup_position_in_grid.y;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint h_id = lane >> 4;
     const uint ql = lane & 15u;
-    const uint d = threadgroup_position_in_grid.x * TG_SIMDS + sg;
+    const uint d = (FLAT_GRID ? tile % slabs : tile) * TG_SIMDS + sg;
     if (d >= N_DOCS) return;
 
     const int j0 = doc_offsets[d];
@@ -1344,7 +1602,7 @@ def _build_pq4d_c16_maxsim_kernel(dim: int, use_scale_bias: bool = False, agg_ma
 {reduce_tail}
     """
     return mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_c16_maxsim_q16{k_suffix}_d{d}",
+        name=f"vpack_v3_pq4d_c16_maxsim_q16{k_suffix}_d{d}{'_flat' if flat_grid else ''}",
         input_names=in_names,
         output_names=["doc_scores"],
         header=_METAL_COMMON_HEADER,

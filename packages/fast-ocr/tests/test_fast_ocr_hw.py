@@ -233,3 +233,4 @@ def test_ovis_batched_ocr_images_and_parallel_apple_vision_hw(tmp_path: Path) ->
             assert res.metadata["speculative_mode"] == "batched"
             assert "1,250.00" in res.text
             assert "3,400.50" in res.text
+

@@ -69,6 +69,7 @@ from fast_shared.server import (
     _UNSET,
     _before_adapter_dispatch,
     _filter_supported_kwargs,
+    _fn_has_explicit_kwarg,
     _completion_kwargs,
     _gen_kwargs,
     _preflight_generation,
@@ -1856,8 +1857,19 @@ class BatchManager:
                 continue
 
             try:
+                from .server import _engine_thinking_defaults
+
                 default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
-                kw = _gen_kwargs(body, default_whitespace_flexible=default_ws)
+                det_b, dtb_b, unk_b = _engine_thinking_defaults(engine)
+                kw = _gen_kwargs(
+                    body,
+                    default_whitespace_flexible=default_ws,
+                    default_deer_early_exit=getattr(obj, "default_deer_early_exit", False),
+                    default_budget_closure=getattr(obj, "default_budget_closure", False),
+                    default_enable_thinking=det_b,
+                    default_thinking_budget=dtb_b,
+                    unknown_delegated_defaults=unk_b,
+                )
                 kw.pop("max_soft_tokens", None)
                 kw["use_chat_template"] = bool(extract_request_param(body, "use_chat_template", True))
                 norm_msgs, images = parse_openai_multimodal_messages(
@@ -2000,7 +2012,13 @@ class BatchManager:
                 try:
                     default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                     # The saved payload digest includes the original batch_size.
-                    kw = _completion_kwargs(body, engine, default_ws)
+                    kw = _completion_kwargs(
+                        body,
+                        engine,
+                        default_ws,
+                        default_deer_early_exit=getattr(obj, "default_deer_early_exit", False),
+                        default_budget_closure=getattr(obj, "default_budget_closure", False),
+                    )
                     kw = _preflight_generation(gen_batch_fn, body, kw)
                     eff_kw = _batch_kwargs(gen_batch_fn, body, kw)
                     sig = _kwarg_signature(eff_kw)
@@ -2138,8 +2156,19 @@ class BatchManager:
                 continue
 
             try:
+                from .server import _engine_thinking_defaults
+
                 default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
-                kw = _gen_kwargs(translated.openai_req, default_whitespace_flexible=default_ws)
+                det_r, dtb_r, unk_r = _engine_thinking_defaults(engine)
+                kw = _gen_kwargs(
+                    translated.openai_req,
+                    default_whitespace_flexible=default_ws,
+                    default_deer_early_exit=getattr(obj, "default_deer_early_exit", False),
+                    default_budget_closure=getattr(obj, "default_budget_closure", False),
+                    default_enable_thinking=det_r,
+                    default_thinking_budget=dtb_r,
+                    unknown_delegated_defaults=unk_r,
+                )
                 kw.pop("max_soft_tokens", None)
                 kw["use_chat_template"] = True
                 eff_msgs, kw, _ = _prepare_openai_chat_request(
@@ -2306,9 +2335,20 @@ class BatchManager:
                 continue
 
             try:
+                from .server import _engine_thinking_defaults
+
                 default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                 oai_req = translated.to_openai_request()
-                kw = _gen_kwargs(oai_req, default_whitespace_flexible=default_ws)
+                det_an, dtb_an, unk_an = _engine_thinking_defaults(engine)
+                kw = _gen_kwargs(
+                    oai_req,
+                    default_whitespace_flexible=default_ws,
+                    default_deer_early_exit=getattr(obj, "default_deer_early_exit", False),
+                    default_budget_closure=getattr(obj, "default_budget_closure", False),
+                    default_enable_thinking=det_an,
+                    default_thinking_budget=dtb_an,
+                    unknown_delegated_defaults=unk_an,
+                )
                 kw.pop("max_soft_tokens", None)
                 kw["use_chat_template"] = True
                 # Anthropic stop sequences are applied to the final message

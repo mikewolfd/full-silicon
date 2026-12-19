@@ -557,19 +557,19 @@ def test_gpu_block32_int8_state_codec_and_end_to_end_parity(monkeypatch: pytest.
 
         with FastPplxGPU(model_dir=snap, dtype="float16", state_dtype="float32", use_mapped_embedding=True, local_files_only=True) as g_f32:
             v_f32 = embed(g_f32)
-        pack = gpu_mod.quantize_gdn_state_blk32
+        pack = gpu_mod.quantize_gdn_state_ef4
         packed_sizes = []
 
         def record_packed(state):
             arrays = pack(state)
-            packed_sizes.append((arrays[0].size, arrays[1].size, state.size))
+            packed_sizes.append((sum(arr.nbytes for arr in arrays), state.size))
             return arrays
 
-        monkeypatch.setattr(gpu_mod, "quantize_gdn_state_blk32", record_packed)
+        monkeypatch.setattr(gpu_mod, "quantize_gdn_state_ef4", record_packed)
         with FastPplxGPU(model_dir=snap, dtype="float16", state_dtype="int8", use_mapped_embedding=True, local_files_only=True) as g_i8:
             assert g_i8.state_dtype_name == "int8"
             v_i8 = embed(g_i8)
-        assert packed_sizes and all(codes == elements and scales * 32 == elements for codes, scales, elements in packed_sizes)
+        assert packed_sizes and all(nbytes * 32 == nvalues * 50 for nbytes, nvalues in packed_sizes)
         cos_e2e = np.sum(v_f32 * v_i8, axis=-1)
         assert float(np.min(cos_e2e)) >= 0.9999, f"End-to-end int8 vs float32 state drift: {cos_e2e}"
 

@@ -52,6 +52,8 @@ from .bm25_wire import (
     validate_doc_id_perm,
     write_sectioned_container,
 )
+from .archive_seal import ArchiveAdmission, ArchiveInputError, ArchiveIntegrityError, coerce_public_texts
+from .codecs.adaptive_rescore import close_handles
 from .codecs.common import (
     DEFAULT_FWHT_SEED,
     QUANT_MODE_ECSQ_4B,
@@ -116,6 +118,21 @@ RslmCodec = Literal["osq_2b", "osq_4b", "pq4d_c16"]
 SparseLegKind = Literal["fsbm0002", "fssp0002"]
 
 _POPCNT_U8_LUT: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.int32)
+
+
+def _query_int(value: Any, name: str) -> int:
+    """Strict int query argument; a bad value is the caller's fault (`ArchiveInputError`, still a ValueError)."""
+    try:
+        return require_strict_int(value, name)
+    except ValueError as exc:
+        raise ArchiveInputError(str(exc)) from exc
+
+
+def _sealed_entry(admission: ArchiveAdmission, name: str) -> tuple[str, int]:
+    try:
+        return admission.files[name]
+    except KeyError:
+        raise ArchiveIntegrityError(f"{name!r} is not part of the sealed archive {admission.root.name}") from None
 
 
 def _read_regular_bytes_nofollow(path: str | Path) -> bytes:
@@ -999,7 +1016,7 @@ def project_149m_cold_start_bytes(
 
 def pack_range_bundle(
     vectors: np.ndarray,
-    texts: Sequence[str],
+    texts: Sequence[str] | Sequence[Mapping[str, Any]],
     out_dir: str | Path,
     *,
     bundle_id: str = "fast-silicon-range-v1",
@@ -1033,8 +1050,17 @@ def pack_range_bundle(
     max_parallel_ranges: int = DEFAULT_MAX_PARALLEL_RANGES,
     extra_assets: Mapping[str, tuple[Path | str, dict[str, Any]]] | None = None,
     max_workers: int = 4,
+    allowed_public_columns: Sequence[str] | None = None,
+    private_enclave: bool = False,
 ) -> RangeBundleBuildStats:
-    """Pack a complete static-CDN Range bundle + canonical `range_manifest.json` (§5.3)."""
+    """Pack a complete static-CDN Range bundle + canonical `range_manifest.json` (§5.3).
+
+    `texts` may be records (mappings): only `allowed_public_columns` are published, PII-like columns
+    are refused unless `private_enclave`, and the projection is recorded as `publicProjection`.
+    """
+    texts, public_projection = coerce_public_texts(
+        texts, allowed_public_columns=allowed_public_columns, private_enclave=private_enclave
+    )
     bundle_path = Path(out_dir).expanduser().resolve()
     bundle_path.mkdir(parents=True, exist_ok=True)
     num_docs = int(np.asarray(vectors).shape[0])
@@ -1224,6 +1250,8 @@ def pack_range_bundle(
         },
         "assets": assets,
     }
+    if public_projection is not None:
+        manifest["publicProjection"] = public_projection
 
     manifest_path = bundle_path / "range_manifest.json"
     raw_man = json.dumps(manifest, indent=2, sort_keys=False).encode("utf-8") + b"\n"
@@ -1404,14 +1432,10 @@ class _SplitRangeSparseReader:
             raise
 
     def close(self) -> None:
-        self._postings_mv.release()
+        """Close view, mapping and file; idempotent, and safe to retry after an interrupted close."""
+        close_handles(self._postings_mv, self._postings_mm, self._postings_fp)
         self._postings_mv = memoryview(b"")
-        if self._postings_mm is not None:
-            self._postings_mm.close()
-            self._postings_mm = None
-        if self._postings_fp is not None:
-            self._postings_fp.close()
-            self._postings_fp = None
+        self._postings_mm = self._postings_fp = None
 
     def plan_bm25_query(
         self,
@@ -1523,7 +1547,12 @@ class _SplitRangeSparseReader:
 class RangeBundleReader:
     """Static-CDN `Range` bundle verifier & end-to-end hybrid query engine."""
 
-    def __init__(self, bundle_dir: str | Path, *, verify_etags: bool = True) -> None:
+    def __init__(
+        self, bundle_dir: str | Path, *, verify_etags: bool = True, admission: ArchiveAdmission | None = None
+    ) -> None:
+        """Open a bundle. With an `admission` from `archive_seal.admit_archive` for this directory, the
+        manifest and every asset are checked against the sealed digests instead of being re-hashed;
+        a mismatch raises `ArchiveIntegrityError`. Query argument errors raise `ArchiveInputError`."""
         self.bundle_dir = Path(bundle_dir).expanduser().resolve()
         self.manifest_path = self.bundle_dir / "range_manifest.json"
         self._clusters_fp: Any | None = None
@@ -1533,11 +1562,21 @@ class RangeBundleReader:
         self.sparse: _SplitRangeSparseReader | None = None
         self.text: SeekableTextStore | None = None
         try:
+            if admission is not None and (
+                not isinstance(admission, ArchiveAdmission) or admission.root.resolve() != self.bundle_dir
+            ):
+                raise ArchiveInputError(f"admission does not belong to bundle {self.bundle_dir}")
             try:
                 manifest_raw = _read_regular_bytes_nofollow(self.manifest_path)
             except FileNotFoundError as exc:
                 raise ValueError(f"Missing range_manifest.json in {self.bundle_dir}") from exc
+            if admission is not None:
+                sealed_manifest, _ = _sealed_entry(admission, self.manifest_path.name)
+                if hashlib.sha256(manifest_raw).hexdigest() != sealed_manifest:
+                    raise ArchiveIntegrityError(f"range_manifest.json changed since {self.bundle_dir.name} was admitted")
             self.manifest: dict[str, Any] = json.loads(manifest_raw.decode("utf-8"))
+            if not isinstance(self.manifest, dict):
+                raise ValueError(f"Expected JSON object in range_manifest.json, got {type(self.manifest).__name__}")
             if self.manifest.get("schemaVersion") != RANGE_MANIFEST_SCHEMA_VERSION:
                 raise ValueError(f"Unsupported range_manifest schemaVersion={self.manifest.get('schemaVersion')!r}")
 
@@ -1549,7 +1588,11 @@ class RangeBundleReader:
             for key, a in self.assets.items():
                 p = _resolve_local_bundle_file(self.bundle_dir, a.get("url"), key)
                 resolved_paths[key] = p
-                if verify_etags:
+                if admission is not None:
+                    digest, nb = _sealed_entry(admission, p.name)
+                    if nb != int(a["nbytes"]) or f'"sha256:{digest}"' != str(a["etag"]):
+                        raise ArchiveIntegrityError(f"manifest asset {key!r} disagrees with the archive seal")
+                elif verify_etags:
                     try:
                         etag, nb = sha256_strong_etag(p)
                     except FileNotFoundError as exc:
@@ -1666,25 +1709,22 @@ class RangeBundleReader:
                 frames_path=resolved_paths["textFrames"],
                 mmap=True,
             )
-        except BaseException:
+        except BaseException as exc:
             self.close()
+            if (
+                admission is not None
+                and isinstance(exc, (ValueError, OSError, KeyError, TypeError, AttributeError))
+                and not isinstance(exc, ArchiveInputError)
+            ):
+                # Under a sealed admission anything that stops the bundle opening is a pack fault (503).
+                raise ArchiveIntegrityError(f"sealed bundle {self.bundle_dir.name} failed to open: {exc}") from exc
             raise
 
     def close(self) -> None:
-        self._clusters_mv.release()
+        """Close cluster view/mapping/file and child readers; idempotent, and safe to retry."""
+        close_handles(self._clusters_mv, self._clusters_mm, self._clusters_fp, self.sparse, self.text)
         self._clusters_mv = memoryview(b"")
-        if self._clusters_mm is not None:
-            self._clusters_mm.close()
-            self._clusters_mm = None
-        if self._clusters_fp is not None:
-            self._clusters_fp.close()
-            self._clusters_fp = None
-        if self.sparse is not None:
-            self.sparse.close()
-            self.sparse = None
-        if self.text is not None:
-            self.text.close()
-            self.text = None
+        self._clusters_mm = self._clusters_fp = self.sparse = self.text = None
 
     def __enter__(self) -> RangeBundleReader:
         return self
@@ -1702,7 +1742,7 @@ class RangeBundleReader:
             return l2_normalize_f32(qp[None, :])[0] if self.pca_l2_normalize else qp.astype(np.float32)
         if q.size == self.dim:
             return l2_normalize_f32(q[None, :])[0]
-        raise ValueError(f"Query vector dim {q.size} matches neither inputDim={self.input_dim} nor dim={self.dim}")
+        raise ArchiveInputError(f"Query vector dim {q.size} matches neither inputDim={self.input_dim} nor dim={self.dim}")
 
     def select_probes(
         self,
@@ -1713,20 +1753,20 @@ class RangeBundleReader:
         max_nprobe: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(probed_cids, coarse_sims_probed, q_proj_unit)` matching Wave 2A `selectProbes`."""
-        k_int = require_strict_int(top_k, "top_k")
+        k_int = _query_int(top_k, "top_k")
         if k_int <= 0:
-            raise ValueError(f"top_k must be a positive integer, got {top_k!r}")
+            raise ArchiveInputError(f"top_k must be a positive integer, got {top_k!r}")
         if isinstance(nprobe, str):
             if nprobe != "auto":
-                raise ValueError(f"nprobe must be a positive int or 'auto', got {nprobe!r}")
+                raise ArchiveInputError(f"nprobe must be a positive int or 'auto', got {nprobe!r}")
         else:
-            np_int = require_strict_int(nprobe, "nprobe")
+            np_int = _query_int(nprobe, "nprobe")
             if np_int <= 0:
-                raise ValueError(f"nprobe must be a positive int or 'auto', got {nprobe!r}")
+                raise ArchiveInputError(f"nprobe must be a positive int or 'auto', got {nprobe!r}")
         q_proj = self._project_query(query_vec)
         if self.nlist == 0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32), q_proj
-        eff_cap = int(self.search_defaults.get("maxNprobe", self.nlist)) if max_nprobe is None else require_strict_int(max_nprobe, "max_nprobe")
+        eff_cap = int(self.search_defaults.get("maxNprobe", self.nlist)) if max_nprobe is None else _query_int(max_nprobe, "max_nprobe")
         if nprobe == "auto":
             coeff = float(self.search_defaults.get("autoNprobeCoeff", _AUTO_NPROBE_COEFF))
             eff_np = compute_auto_nprobe(self.nlist, k_int, coeff=coeff, max_nprobe=eff_cap)
@@ -1752,9 +1792,9 @@ class RangeBundleReader:
         max_ranges: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, RangeQueryTelemetry]:
         """Execute simulated static-CDN Range dense search over `ivf_rslm.clusters.bin`."""
-        k_int = require_strict_int(top_k, "top_k")
+        k_int = _query_int(top_k, "top_k")
         if k_int <= 0:
-            raise ValueError(f"top_k must be a positive integer, got {top_k!r}")
+            raise ArchiveInputError(f"top_k must be a positive integer, got {top_k!r}")
         gap_b = int(self.cache_policy.get("rangeGapMergeBytes", DEFAULT_RANGE_GAP_MERGE_BYTES)) if gap_merge_bytes is None else int(gap_merge_bytes)
         max_r = int(self.cache_policy.get("maxParallelRanges", DEFAULT_MAX_PARALLEL_RANGES)) if max_ranges is None else int(max_ranges)
         probed_cids, coarse_sims, q_proj = self.select_probes(
@@ -1872,9 +1912,9 @@ class RangeBundleReader:
         fetch_texts: bool = True,
     ) -> RangeQueryResult:
         """Execute end-to-end RTT #1 (Dense + Sparse Range) -> TMM+CC Fusion -> RTT #2 (FSTX0001 v2 Text Range)."""
-        k_int = require_strict_int(top_k, "top_k")
+        k_int = _query_int(top_k, "top_k")
         if k_int <= 0:
-            raise ValueError(f"top_k must be a positive integer, got {top_k!r}")
+            raise ArchiveInputError(f"top_k must be a positive integer, got {top_k!r}")
         assert self.sparse is not None and self.text is not None
         gap_b = int(self.cache_policy.get("rangeGapMergeBytes", DEFAULT_RANGE_GAP_MERGE_BYTES))
         max_r = int(self.cache_policy.get("maxParallelRanges", DEFAULT_MAX_PARALLEL_RANGES))

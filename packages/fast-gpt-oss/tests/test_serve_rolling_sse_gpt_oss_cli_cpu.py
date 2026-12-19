@@ -1,4 +1,4 @@
-"""Pure-CPU smoke tests for `fast-gpt-oss serve --rolling-sse` & `--idle-unload-sec` Part B)."""
+"""Pure-CPU smoke tests for `fast-gpt-oss serve --rolling-sse` & `--idle-unload-sec` (`fs-vvwb` Part B)."""
 
 from __future__ import annotations
 

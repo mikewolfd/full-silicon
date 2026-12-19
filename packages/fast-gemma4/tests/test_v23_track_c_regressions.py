@@ -842,3 +842,4 @@ def test_speculative_loop_breaker_decode_fn_spares_structural_and_breaks_loops_c
             assert alt_tok in res_roll["gen_toks"][0], f"run_decode_rolling missed loop {name}"
     finally:
         mx.set_default_device(prev_dev)
+

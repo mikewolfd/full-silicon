@@ -20,6 +20,7 @@ from fast_shared.sparse_kv import (
     DEFAULT_SLAB_PAGES,
     SPARSE_PAGE_SIZE_BYTES,
     SPARSE_SCATTER_MSL_SOURCE,
+    SparseKvCapabilities,
     SparseKvPagePool,
     SparseKvSlotBuffer,
     SparsePrefixPagesChunk,
@@ -689,10 +690,13 @@ def test_thread_affinity_and_dispatcher_worker_thread_reset_cpu() -> None:
     assert all(tid == worker_tid for tid in reset_threads)
 
 
-def test_validate_use_placement_sparse_and_fail_closed_backends_cpu() -> None:
+def test_validate_use_placement_sparse_and_fail_closed_backends_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fast_shared.rolling_server import (
         ContinuousStreamingDispatcher,
         Qwen3RollingSlotBackend,
+        Qwen4RollingSlotBackend,
         build_rolling_slot_backend,
     )
 
@@ -715,11 +719,37 @@ def test_validate_use_placement_sparse_and_fail_closed_backends_cpu() -> None:
     with pytest.raises(RuntimeError, match="Gemma4RollingSlotBackend"):
         build_rolling_slot_backend(gemma_eng, max_slots=2, use_placement_sparse=True)
 
+    # Qwen4RollingSlotBackend supports placement-sparse (`fs-kbvx`), so it fails closed
+    # when Metal 4 Placement Sparse is unavailable and constructs cleanly when available.
     qwen4_eng = SimpleNamespace(
         model=SimpleNamespace(make_rolling_cache=lambda *a, **k: None, forward_streams=lambda *a, **k: None)
     )
+    unavail_caps = SparseKvCapabilities(
+        available=False,
+        platform="darwin/arm64",
+        supports_placement_sparse=False,
+        same_as_default_device=False,
+        page_size_bytes=SPARSE_PAGE_SIZE_BYTES,
+        mlx_version=None,
+        reason="test_unavailable",
+    )
+    avail_caps = SparseKvCapabilities(
+        available=True,
+        platform="darwin/arm64",
+        supports_placement_sparse=True,
+        same_as_default_device=True,
+        page_size_bytes=SPARSE_PAGE_SIZE_BYTES,
+        mlx_version="0.31.1",
+        reason="ok",
+    )
+    monkeypatch.setattr("fast_shared.rolling_server.probe_sparse_kv_capabilities", lambda: unavail_caps)
     with pytest.raises(RuntimeError, match="Qwen4RollingSlotBackend"):
         build_rolling_slot_backend(qwen4_eng, max_slots=2, use_placement_sparse=True)
+
+    monkeypatch.setattr("fast_shared.rolling_server.probe_sparse_kv_capabilities", lambda: avail_caps)
+    q4_be = build_rolling_slot_backend(qwen4_eng, max_slots=2, use_placement_sparse=True)
+    assert isinstance(q4_be, Qwen4RollingSlotBackend)
+    assert q4_be._use_placement_sparse is True
 
     gpt_eng = SimpleNamespace(
         model=SimpleNamespace(make_b1_cache=lambda *a, **k: None, forward_b1=lambda *a, **k: None)
@@ -789,8 +819,10 @@ def test_uma_bucket_fit_estimator_and_budget_recommendation() -> None:
     assert rec % SPARSE_PAGE_SIZE_BYTES == 0
     assert rec <= 8 * (1 << 30)
 
-    # Tight UMA headroom MUST NOT be overridden by any artificial floor (`[MAJOR] #3`).
+    # Tight UMA headroom MUST NOT be overridden by any artificial floor (`[MAJOR] #3`, `fs-mqw5` Two-Cap).
     uma_16_cap = 16 * 1_000_000_000 * 78 // 100
+    wired_16_cap = ((16 << 30) * 72) // 100
+    two_cap_16 = min(uma_16_cap, wired_16_cap)
     rec_tight = recommended_sparse_kv_budget_bytes(
         n_full_layers=8,
         b_slots=16,
@@ -798,9 +830,21 @@ def test_uma_bucket_fit_estimator_and_budget_recommendation() -> None:
         n_kv=4,
         head_dim=256,
         host_ram_bytes=16 * (1 << 30),
-        model_and_runtime_bytes=uma_16_cap - 64 * 1024 * 1024,
+        model_and_runtime_bytes=two_cap_16 - 64 * 1024 * 1024,
     )
     assert rec_tight <= 64 * 1024 * 1024
+
+    # Resident footprint above `wiredPolicyBytes` (even below decimal 78% cap) MUST fail closed.
+    with pytest.raises(MemoryError, match="Insufficient UMA headroom"):
+        recommended_sparse_kv_budget_bytes(
+            n_full_layers=8,
+            b_slots=16,
+            cap=16384,
+            n_kv=4,
+            head_dim=256,
+            host_ram_bytes=16 * (1 << 30),
+            model_and_runtime_bytes=uma_16_cap - 64 * 1024 * 1024,
+        )
 
     with pytest.raises(MemoryError, match="Insufficient UMA headroom"):
         recommended_sparse_kv_budget_bytes(
@@ -880,7 +924,9 @@ def test_qwen3_rolling_slot_backend_sparse_forwarding_cpu() -> None:
     assert closed_caches == [True]
 
 
-def test_qwen4_rolling_engine_sparse_plan_and_fail_closed_cpu() -> None:
+def test_qwen4_rolling_engine_sparse_plan_and_fail_closed_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     try:
         from fast_qwen4.rolling import FastQwen4RollingEngine
     except Exception as exc:
@@ -901,6 +947,27 @@ def test_qwen4_rolling_engine_sparse_plan_and_fail_closed_cpu() -> None:
     with pytest.raises(ValueError, match="use_placement_sparse"):
         FastQwen4RollingEngine(fake_engine, b_slots=4, use_placement_sparse="yes", resident_weight_gib=4.0)  # type: ignore[arg-type]
 
+    unavail_caps = SparseKvCapabilities(
+        available=False,
+        platform="darwin/arm64",
+        supports_placement_sparse=False,
+        same_as_default_device=False,
+        page_size_bytes=SPARSE_PAGE_SIZE_BYTES,
+        mlx_version=None,
+        reason="test_unavailable",
+    )
+    avail_caps = SparseKvCapabilities(
+        available=True,
+        platform="darwin/arm64",
+        supports_placement_sparse=True,
+        same_as_default_device=True,
+        page_size_bytes=SPARSE_PAGE_SIZE_BYTES,
+        mlx_version="0.31.1",
+        reason="ok",
+    )
+
+    # Unavailable hardware MUST fail closed when use_placement_sparse=True and report inactive under "auto".
+    monkeypatch.setattr("fast_qwen4.rolling.probe_sparse_kv_capabilities", lambda: unavail_caps)
     with pytest.raises(RuntimeError, match="BatchQSAKVCache"):
         FastQwen4RollingEngine(fake_engine, b_slots=4, use_placement_sparse=True, resident_weight_gib=4.0)
 
@@ -909,11 +976,24 @@ def test_qwen4_rolling_engine_sparse_plan_and_fail_closed_cpu() -> None:
     )
     plan = re.sparse_kv_uma_plan(avg_seq_len=1024, shared_prefix_len=512)
     assert plan["active"] is False
-    assert plan["scope"] == "bf16_kv_banks_only"
+    assert plan["hardware_available"] is False
+    assert plan["scope"] == "qsa_kv_banks"
+    assert plan["uma_fit"]["scope"] == "bf16_kv_banks_only"
     assert plan["n_full_layers"] == 8
     assert plan["n_kv_heads"] == 4
     assert plan["uma_fit"]["sparse_kv_reduction_pct"] == 87.5
     assert plan["uma_fit"]["sparse_aliased_kv_reduction_pct"] > 90.0
+
+    # Available hardware activates QSA placement-sparse cleanly when explicitly requested or under "auto".
+    monkeypatch.setattr("fast_qwen4.rolling.probe_sparse_kv_capabilities", lambda: avail_caps)
+    re_on = FastQwen4RollingEngine(
+        fake_engine, b_slots=4, capacity=8192, use_placement_sparse=True, resident_weight_gib=4.0
+    )
+    plan_on = re_on.sparse_kv_uma_plan(avg_seq_len=1024, shared_prefix_len=512)
+    assert plan_on["active"] is True
+    assert plan_on["hardware_available"] is True
+    assert plan_on["scope"] == "qsa_kv_banks"
+    assert plan_on["uma_fit"]["scope"] == "bf16_kv_banks_only"
 
     # Zero full-attention layers must report truthful 0 KV bytes rather than clamping to 1 layer.
     linear_only_model = SimpleNamespace(

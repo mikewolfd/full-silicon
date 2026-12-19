@@ -29,6 +29,7 @@ from .extractconf import ExtractConfCalibrator, compute_extractconf_risk, parse_
 from .parquet_pipeline import (
     DEFAULT_TEXT_COLUMNS,
     resolve_input_files,
+    resolve_parquet_use_threads,
     resolve_text_column,
     slice_ocr_pages_utf8,
 )
@@ -41,7 +42,7 @@ from .runtime_lessons import (
 )
 from .suffix_drafter import compute_safe_spec_swa_ring_cap
 
-DEFAULT_MAX_SOFT_TOKENS = 280
+DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
 DEFAULT_PIPELINE_MAX_IMAGE_BYTES = 32 * 1024 * 1024  # 32 MiB encoded image cap
 DEFAULT_PIPELINE_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb ceiling
 _PIPELINE_ALLOWED_IMAGE_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
@@ -103,7 +104,7 @@ def slice_first_pages_utf8(text: str, page_offsets: list[int] | None, max_pages:
         return text
     raw = text.encode("utf-8")
     end_b = int(page_offsets[max_pages])
-    if 0 < end_b < len(raw):
+    if 0 <= end_b < len(raw):
         return raw[:end_b].decode("utf-8", errors="ignore")
     return text
 
@@ -482,18 +483,34 @@ def _update_item_finish_reason(item: Any, finish_reason: str) -> Any:
         )
 
 
+def _require_non_bool_int_pipeline(val: Any, name: str) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {val!r}")
+    return int(val)
+
+
 def _normalize_batch_finish_reasons(
     engine: Any,
     items: Sequence[Any],
     *,
     max_tokens: int,
     entry_schemas: Sequence[str | dict[str, Any] | None],
+    whitespace_flexible: bool | None = None,
+    unordered_object_keys: bool = False,
+    budget_closure: bool = False,
 ) -> list[Any]:
+    max_tokens = _require_non_bool_int_pipeline(max_tokens, "max_tokens")
+    if not isinstance(unordered_object_keys, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+    if not isinstance(budget_closure, bool):
+        raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
     if max_tokens <= 0 or not items:
         return list(items)
     stop_ids = _resolve_stop_token_ids(getattr(engine, "tokenizer", None))
     upfront_cache: dict[str | None, tuple[int, ...]] = {}
     has_get_grammar = callable(getattr(engine, "get_grammar", None))
+    eff_uok = unordered_object_keys
+    eff_bc = budget_closure
 
     def _upfront_for(spec: str | dict[str, Any] | None) -> tuple[int, ...]:
         if spec is None or not has_get_grammar:
@@ -504,7 +521,22 @@ def _normalize_batch_finish_reasons(
             return cached
         up: tuple[int, ...] = ()
         try:
-            gh = engine.get_grammar(spec)
+            g_kw: dict[str, Any] = {}
+            if whitespace_flexible is not None:
+                g_kw["whitespace_flexible"] = whitespace_flexible
+            if eff_uok:
+                g_kw["unordered_object_keys"] = True
+            if eff_bc:
+                g_kw["max_tokens"] = int(max_tokens)
+            try:
+                gh = engine.get_grammar(spec, **g_kw) if g_kw else engine.get_grammar(spec)
+            except TypeError:
+                fb_kw: dict[str, Any] = {}
+                if eff_uok:
+                    fb_kw["unordered_object_keys"] = True
+                if eff_bc:
+                    fb_kw["max_tokens"] = int(max_tokens)
+                gh = engine.get_grammar(spec, **fb_kw) if fb_kw else engine.get_grammar(spec)
             raw_up = getattr(gh, "upfront_ff", ())
             if raw_up:
                 up = tuple(int(t) for t in raw_up)
@@ -653,24 +685,89 @@ def _execute_rolling_batch(
     enable_thinking: bool,
 ) -> tuple[Any, list[int]]:
     """Run pre-tokenized, per-doc-schema rolling decode directly via `engine.run_rolling`."""
+    max_tokens = _require_non_bool_int_pipeline(max_tokens, "max_tokens")
+    raw_uok = clean_extra.get("unordered_object_keys", False)
+    if not isinstance(raw_uok, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_uok!r}")
+    eff_uok = raw_uok
+    raw_bc = clean_extra.get("budget_closure", False)
+    if not isinstance(raw_bc, bool):
+        raise ValueError(f"budget_closure must be a bool, got {raw_bc!r}")
+    eff_bc = raw_bc
+    if eff_bc:
+        _validate_pipeline_engine_option(engine, "budget_closure", allow_rolling_grammar=True)
+    raw_deer = clean_extra.get("deer_early_exit", False)
+    if not isinstance(raw_deer, bool):
+        raise ValueError(f"deer_early_exit must be a bool, got {raw_deer!r}")
+    if raw_deer and enable_thinking:
+        raise ValueError(
+            "Rolling pipeline path does not support deer_early_exit with enable_thinking=True; pass use_rolling=False"
+        )
     n_docs = len(prompts)
     if n_docs == 0:
         return SimpleNamespace(items=[], stats={"docs": 0, "decode_sec": 0.0}), []
 
     def _get_gh(spec: str | dict[str, Any]) -> Any:
         s_key = spec if isinstance(spec, str) else json.dumps(spec, sort_keys=True, ensure_ascii=False)
-        ck = (id(engine), s_key, whitespace_flexible, max_whitespace_run)
+        base_ck: tuple[Any, ...] = (id(engine), s_key, whitespace_flexible, max_whitespace_run, eff_uok)
+        ck: tuple[Any, ...] = (*base_ck, int(max_tokens)) if eff_bc else base_ck
         hit = grammar_cache.get(ck)
         if hit is not None:
             return hit
-        try:
-            gh_obj = engine.get_grammar(
-                spec,
-                whitespace_flexible=whitespace_flexible,
-                max_whitespace_run=max_whitespace_run,
-            )
-        except TypeError:
-            gh_obj = engine.get_grammar(spec, whitespace_flexible=whitespace_flexible)
+        if eff_uok:
+            full_kw: dict[str, Any] = {
+                "whitespace_flexible": whitespace_flexible,
+                "max_whitespace_run": max_whitespace_run,
+                "unordered_object_keys": True,
+            }
+            if eff_bc:
+                full_kw["max_tokens"] = int(max_tokens)
+            try:
+                gh_obj = engine.get_grammar(spec, **full_kw)
+            except TypeError:
+                fb_kw: dict[str, Any] = {
+                    "whitespace_flexible": whitespace_flexible,
+                    "unordered_object_keys": True,
+                }
+                if eff_bc:
+                    fb_kw["max_tokens"] = int(max_tokens)
+                try:
+                    gh_obj = engine.get_grammar(spec, **fb_kw)
+                except TypeError as exc:
+                    msg = (
+                        "Rolling pipeline engine does not support unordered_object_keys / budget_closure (max_tokens)"
+                        if eff_bc
+                        else "Rolling pipeline engine does not support unordered_object_keys"
+                    )
+                    raise ValueError(msg) from exc
+        elif eff_bc:
+            try:
+                gh_obj = engine.get_grammar(
+                    spec,
+                    whitespace_flexible=whitespace_flexible,
+                    max_whitespace_run=max_whitespace_run,
+                    max_tokens=int(max_tokens),
+                )
+            except TypeError:
+                try:
+                    gh_obj = engine.get_grammar(
+                        spec,
+                        whitespace_flexible=whitespace_flexible,
+                        max_tokens=int(max_tokens),
+                    )
+                except TypeError as exc:
+                    raise ValueError(
+                        "Rolling pipeline engine does not support budget_closure (max_tokens)"
+                    ) from exc
+        else:
+            try:
+                gh_obj = engine.get_grammar(
+                    spec,
+                    whitespace_flexible=whitespace_flexible,
+                    max_whitespace_run=max_whitespace_run,
+                )
+            except TypeError:
+                gh_obj = engine.get_grammar(spec, whitespace_flexible=whitespace_flexible)
         if len(grammar_cache) > 128:
             grammar_cache.clear()
         grammar_cache[ck] = gh_obj
@@ -869,12 +966,33 @@ def _generate_batch_with_schema_fallback(
     distinct_specs = {_schema_key(s): s for s in entry_schemas}
     single_schema = next(iter(distinct_specs.values())) if len(distinct_specs) == 1 else fallback_schema
     kw = dict(base_gen_kw)
-    eff_max_tokens = int(kw.get("max_tokens", 0) or 0)
+    raw_mt = kw.get("max_tokens")
+    eff_max_tokens = 0 if raw_mt is None else _require_non_bool_int_pipeline(raw_mt, "max_tokens")
+    eff_ws_norm = kw.get("whitespace_flexible")
+    raw_uok_norm = kw.get("unordered_object_keys", False)
+    if not isinstance(raw_uok_norm, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_uok_norm!r}")
+    raw_bc_norm = kw.get("budget_closure", False)
+    if not isinstance(raw_bc_norm, bool):
+        raise ValueError(f"budget_closure must be a bool, got {raw_bc_norm!r}")
+    raw_deer_norm = kw.get("deer_early_exit", False)
+    if not isinstance(raw_deer_norm, bool):
+        raise ValueError(f"deer_early_exit must be a bool, got {raw_deer_norm!r}")
+    if raw_bc_norm:
+        _validate_pipeline_engine_option(engine, "budget_closure", allow_rolling_grammar=False)
+    if raw_deer_norm:
+        _validate_pipeline_engine_option(engine, "deer_early_exit", allow_rolling_grammar=False)
     if len(distinct_specs) <= 1:
         kw["json_schema"] = single_schema
         raw_res = engine.generate_batch(prompts, **kw)
         norm_items = _normalize_batch_finish_reasons(
-            engine, raw_res.items, max_tokens=eff_max_tokens, entry_schemas=entry_schemas
+            engine,
+            raw_res.items,
+            max_tokens=eff_max_tokens,
+            entry_schemas=entry_schemas,
+            whitespace_flexible=eff_ws_norm,
+            unordered_object_keys=raw_uok_norm,
+            budget_closure=raw_bc_norm,
         )
         return SimpleNamespace(items=norm_items, stats=getattr(raw_res, "stats", {}) or {})
     if accepts_per_doc:
@@ -882,7 +1000,13 @@ def _generate_batch_with_schema_fallback(
         kw["per_doc_grammars"] = list(entry_schemas)
         raw_res = engine.generate_batch(prompts, **kw)
         norm_items = _normalize_batch_finish_reasons(
-            engine, raw_res.items, max_tokens=eff_max_tokens, entry_schemas=entry_schemas
+            engine,
+            raw_res.items,
+            max_tokens=eff_max_tokens,
+            entry_schemas=entry_schemas,
+            whitespace_flexible=eff_ws_norm,
+            unordered_object_keys=raw_uok_norm,
+            budget_closure=raw_bc_norm,
         )
         return SimpleNamespace(items=norm_items, stats=getattr(raw_res, "stats", {}) or {})
 
@@ -906,7 +1030,13 @@ def _generate_batch_with_schema_fallback(
         sub_schemas = [entry_schemas[k] for k in idx_list]
         sub_res = engine.generate_batch([prompts[k] for k in idx_list], **g_kw)
         norm_sub_items = _normalize_batch_finish_reasons(
-            engine, sub_res.items, max_tokens=eff_max_tokens, entry_schemas=sub_schemas
+            engine,
+            sub_res.items,
+            max_tokens=eff_max_tokens,
+            entry_schemas=sub_schemas,
+            whitespace_flexible=eff_ws_norm,
+            unordered_object_keys=raw_uok_norm,
+            budget_closure=raw_bc_norm,
         )
         for pos_sub, orig_e in enumerate(idx_list):
             combined_items[orig_e] = norm_sub_items[pos_sub]
@@ -957,6 +1087,77 @@ def _fn_accepts_explicit_kwarg(fn: Any, kwarg_name: str) -> bool:
 
 def _engine_accepts_explicit_kwarg(engine: Any, kwarg_name: str) -> bool:
     return _fn_accepts_explicit_kwarg(getattr(engine, "generate_batch", None), kwarg_name)
+
+
+def _fn_supports_pipeline_option(engine: Any, fn: Any, option_name: str) -> bool:
+    if _fn_accepts_explicit_kwarg(fn, option_name) or getattr(engine, "_delegates_generation", False):
+        return True
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw and "_ignored_kwargs" not in params:
+        return option_name in getattr(engine, "supported_generation_options", ())
+    return False
+
+
+def _is_rolling_grammar_eligible(
+    engine: Any,
+    *,
+    use_rolling: bool | str,
+    mode: str | None,
+    has_multimodal: bool,
+    has_schema: bool,
+    clean_extra: Mapping[str, Any],
+) -> bool:
+    if has_multimodal or not _engine_supports_rolling(engine):
+        return False
+    if use_rolling is False:
+        return False
+    if use_rolling is True:
+        return True
+    if str(use_rolling).strip().lower() != "auto":
+        return False
+    eff_mode = str(mode or getattr(engine, "default_mode", "auto") or "auto").lower()
+    if eff_mode == "hetero":
+        return False
+    eff_thinking = _resolve_effective_thinking(
+        enable_thinking=bool(clean_extra.get("enable_thinking", False)),
+        has_schema=has_schema,
+        clean_extra=clean_extra,
+    )
+    return not eff_thinking
+
+
+def _validate_pipeline_engine_option(
+    engine: Any,
+    option_name: str,
+    *,
+    allow_rolling_grammar: bool = False,
+) -> None:
+    supported_opts = getattr(engine, "supported_generation_options", ())
+    if allow_rolling_grammar and option_name == "budget_closure" and _engine_supports_rolling(engine):
+        get_g = getattr(engine, "get_grammar", None)
+        if callable(get_g):
+            if _fn_accepts_explicit_kwarg(get_g, "max_tokens") or getattr(engine, "_delegates_generation", False):
+                return
+            try:
+                g_params = inspect.signature(get_g).parameters
+            except (TypeError, ValueError):
+                g_params = {}
+            if (
+                any(p.kind == inspect.Parameter.VAR_KEYWORD for p in g_params.values())
+                and "_ignored" not in g_params
+                and "_ignored_kwargs" not in g_params
+                and ("budget_closure" in supported_opts or "max_tokens" in supported_opts)
+            ):
+                return
+    if _fn_supports_pipeline_option(engine, getattr(engine, "generate_batch", None), option_name):
+        return
+    raise ValueError(f"Pipeline engine does not support {option_name}")
 
 
 def _should_auto_collect_telemetry(
@@ -1190,12 +1391,27 @@ def _generate_multimodal_batch_with_schema_fallback(
             "(missing `generate_multimodal_batch` or `generate(..., images=...)`)"
         )
 
-    eff_max_tokens = int(base_gen_kw.get("max_tokens", 0) or 0)
+    raw_mt = base_gen_kw.get("max_tokens")
+    eff_max_tokens = 0 if raw_mt is None else _require_non_bool_int_pipeline(raw_mt, "max_tokens")
     chunk_sz = max(1, int(eff_b_slots))
     accepts_per_doc = dispatch_kind != "generate_single" and _fn_accepts_explicit_kwarg(target_fn, "per_doc_grammars")
     norm_base_kw = dict(base_gen_kw)
     if "kv_i8" in norm_base_kw and not isinstance(norm_base_kw["kv_i8"], bool):
         norm_base_kw["kv_i8"] = None
+    eff_mm_ws = norm_base_kw.get("whitespace_flexible")
+    raw_mm_uok = norm_base_kw.get("unordered_object_keys", False)
+    if not isinstance(raw_mm_uok, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_mm_uok!r}")
+    raw_mm_bc = norm_base_kw.get("budget_closure", False)
+    if not isinstance(raw_mm_bc, bool):
+        raise ValueError(f"budget_closure must be a bool, got {raw_mm_bc!r}")
+    raw_mm_deer = norm_base_kw.get("deer_early_exit", False)
+    if not isinstance(raw_mm_deer, bool):
+        raise ValueError(f"deer_early_exit must be a bool, got {raw_mm_deer!r}")
+    if raw_mm_bc and not _fn_supports_pipeline_option(engine, target_fn, "budget_closure"):
+        raise ValueError("Pipeline engine does not support budget_closure")
+    if raw_mm_deer and not _fn_supports_pipeline_option(engine, target_fn, "deer_early_exit"):
+        raise ValueError("Pipeline engine does not support deer_early_exit")
 
     def _run_chunk(
         sub_prompts: list[str],
@@ -1209,6 +1425,9 @@ def _generate_multimodal_batch_with_schema_fallback(
         if dispatch_kind == "generate_single":
             t0 = time.perf_counter()
             base_kw = _filter_pipeline_callable_kwargs(target_fn, {**norm_base_kw, "max_soft_tokens": eff_soft})
+            for req_flag, enabled in (("deer_early_exit", raw_mm_deer), ("budget_closure", raw_mm_bc)):
+                if enabled and req_flag not in base_kw:
+                    raise ValueError(f"Multimodal pipeline target does not support {req_flag}")
             base_kw.pop("batch_size", None)
             base_kw.pop("per_doc_grammars", None)
             items_single: list[Any] = []
@@ -1217,7 +1436,13 @@ def _generate_multimodal_batch_with_schema_fallback(
                 call_kw["json_schema"] = sc_i
                 items_single.append(target_fn(p_i, images=imgs_i, **call_kw))
             norm_items = _normalize_batch_finish_reasons(
-                engine, items_single, max_tokens=eff_max_tokens, entry_schemas=sub_schemas
+                engine,
+                items_single,
+                max_tokens=eff_max_tokens,
+                entry_schemas=sub_schemas,
+                whitespace_flexible=eff_mm_ws,
+                unordered_object_keys=raw_mm_uok,
+                budget_closure=raw_mm_bc,
             )
             elapsed = time.perf_counter() - t0
             return norm_items, {
@@ -1239,12 +1464,21 @@ def _generate_multimodal_batch_with_schema_fallback(
         else:
             kw.pop("per_doc_grammars", None)
         call_kw = _filter_pipeline_callable_kwargs(target_fn, kw)
+        for req_flag, enabled in (("deer_early_exit", raw_mm_deer), ("budget_closure", raw_mm_bc)):
+            if enabled and req_flag not in call_kw:
+                raise ValueError(f"Multimodal pipeline target does not support {req_flag}")
         if dispatch_kind == "multimodal_batch":
             raw_res = target_fn(sub_prompts, mat_imgs, **call_kw)
         else:
             raw_res = target_fn(sub_prompts, images_list=mat_imgs, **call_kw)
         norm_items = _normalize_batch_finish_reasons(
-            engine, raw_res.items, max_tokens=eff_max_tokens, entry_schemas=sub_schemas
+            engine,
+            raw_res.items,
+            max_tokens=eff_max_tokens,
+            entry_schemas=sub_schemas,
+            whitespace_flexible=eff_mm_ws,
+            unordered_object_keys=raw_mm_uok,
+            budget_closure=raw_mm_bc,
         )
         return norm_items, dict(getattr(raw_res, "stats", {}) or {})
 
@@ -1406,15 +1640,42 @@ def run_deferred_retries(
     on_retry_complete: Callable[[list[dict[str, Any]]], Any] | None = None,
     clear_cache_mb: int = 256,
     grammar_cache: dict[tuple[Any, ...], Any] | None = None,
+    deer_early_exit: bool = False,
+    budget_closure: bool = False,
     **extra_gen_kwargs: Any,
 ) -> list[dict[str, Any]]:
     """Execute deferred extraction retries sequentially/batched on the single already-loaded `engine`."""
+    if not isinstance(deer_early_exit, bool):
+        raise ValueError(f"deer_early_exit must be a bool, got {deer_early_exit!r}")
+    if not isinstance(budget_closure, bool):
+        raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+    if retry_max_tokens is not None:
+        retry_max_tokens = _require_non_bool_int_pipeline(retry_max_tokens, "retry_max_tokens")
+    raw_uok = extra_gen_kwargs.get("unordered_object_keys")
+    if raw_uok is not None and not isinstance(raw_uok, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_uok!r}")
     if not requests:
         return []
 
     req_list = list(requests)
     eff_ws = resolve_engine_whitespace_flexible(engine, whitespace_flexible)
     clean_extra = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
+    if deer_early_exit:
+        _validate_pipeline_engine_option(engine, "deer_early_exit")
+        clean_extra["deer_early_exit"] = True
+    if budget_closure:
+        has_mm_reqs = any(bool(r.images) for r in req_list)
+        has_schema_reqs = any(r.json_schema is not None for r in req_list)
+        allow_roll_bc = _is_rolling_grammar_eligible(
+            engine,
+            use_rolling=use_rolling,
+            mode=mode,
+            has_multimodal=has_mm_reqs,
+            has_schema=has_schema_reqs,
+            clean_extra=clean_extra,
+        )
+        _validate_pipeline_engine_option(engine, "budget_closure", allow_rolling_grammar=allow_roll_bc)
+        clean_extra["budget_closure"] = True
     if max_whitespace_run is not None and _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
         clean_extra.setdefault("max_whitespace_run", int(max_whitespace_run))
     if "collect_telemetry" not in clean_extra and _should_auto_collect_telemetry(
@@ -1435,10 +1696,11 @@ def run_deferred_retries(
     groups: dict[tuple[str, int], list[int]] = {}
     for idx_r, req in enumerate(req_list):
         sys_p = req.system_prompt if system_prompt is None else system_prompt
+        req_mt = _require_non_bool_int_pipeline(req.max_tokens, "max_tokens")
         budget = (
             int(retry_max_tokens)
             if retry_max_tokens is not None
-            else max(int(req.max_tokens) * 2, 256)
+            else max(req_mt * 2, 256)
         )
         groups.setdefault((sys_p, budget), []).append(idx_r)
 
@@ -1791,8 +2053,10 @@ def _iter_filtered_batches(
     resume_key_col: str | None,
     filter_ocr: bool,
     file_row_offset: int = 0,
+    use_threads: bool | None = None,
 ) -> Iterator[tuple[pa.RecordBatch, list[int]]]:
     """Yield `(RecordBatch, orig_row_indices)` slices, pre-checking ID/OCR columns per row group before decompressing text."""
+    eff_use_threads = resolve_parquet_use_threads(use_threads)
     avail = set(pf.schema_arrow.names)
     kcol: str | None = None
     if done_ids:
@@ -1808,7 +2072,7 @@ def _iter_filtered_batches(
 
     global_row = int(file_row_offset)
     if kcol is None and not (has_iso or has_op):
-        for rb in pf.iter_batches(batch_size=batch_size, columns=read_cols):
+        for rb in pf.iter_batches(batch_size=batch_size, columns=read_cols, use_threads=eff_use_threads):
             n_rb = rb.num_rows
             orig_idxs = list(range(global_row, global_row + n_rb))
             global_row += n_rb
@@ -1824,7 +2088,7 @@ def _iter_filtered_batches(
         pre_cols.append("ocr_pages")
 
     for rg_idx in range(pf.num_row_groups):
-        pre_tbl = pf.read_row_group(rg_idx, columns=pre_cols)
+        pre_tbl = pf.read_row_group(rg_idx, columns=pre_cols, use_threads=eff_use_threads)
         n_rg = pre_tbl.num_rows
         if n_rg == 0:
             continue
@@ -1853,7 +2117,12 @@ def _iter_filtered_batches(
             continue
 
         offset = 0
-        for rb in pf.iter_batches(batch_size=batch_size, row_groups=[rg_idx], columns=read_cols):
+        for rb in pf.iter_batches(
+            batch_size=batch_size,
+            row_groups=[rg_idx],
+            columns=read_cols,
+            use_threads=eff_use_threads,
+        ):
             sub_flags = keep_flags[offset : offset + rb.num_rows]
             batch_start = rg_start + offset
             offset += rb.num_rows
@@ -1911,6 +2180,7 @@ def extract_parquet(
     memory_governor: LiveMemoryGovernor | bool | None = True,
     uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
     use_nocache: bool = False,
+    use_threads: bool | None = None,
     max_retries: int = 0,
     retry_max_tokens: int | None = None,
     retry_on: Sequence[str] | str = DEFAULT_RETRY_REASONS,
@@ -1921,14 +2191,40 @@ def extract_parquet(
     deferred_retries: list[ExtractRetryRequest] | None = None,
     retry_hook: Callable[[ExtractRetryRequest], Any] | None = None,
     async_retry_hook: Callable[[ExtractRetryRequest], Any] | None = None,
+    deer_early_exit: bool = False,
+    budget_closure: bool = False,
     **extra_gen_kwargs: Any,
 ) -> ParquetExtractSummary:
     """Stream-extract structured JSON from Parquet input(s) with overlapped reader/GPU/writer threads."""
+    max_tokens = _require_non_bool_int_pipeline(max_tokens, "max_tokens")
+    if retry_max_tokens is not None:
+        retry_max_tokens = _require_non_bool_int_pipeline(retry_max_tokens, "retry_max_tokens")
+    if not isinstance(deer_early_exit, bool):
+        raise ValueError(f"deer_early_exit must be a bool, got {deer_early_exit!r}")
+    if not isinstance(budget_closure, bool):
+        raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+    raw_uok_early = extra_gen_kwargs.get("unordered_object_keys")
+    if raw_uok_early is not None and not isinstance(raw_uok_early, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_uok_early!r}")
+    if deer_early_exit:
+        _validate_pipeline_engine_option(engine, "deer_early_exit")
+    if budget_closure:
+        clean_extra_pq = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
+        allow_roll_pq = _is_rolling_grammar_eligible(
+            engine,
+            use_rolling=use_rolling,
+            mode=mode,
+            has_multimodal=(image_col is not None),
+            has_schema=(json_schema is not None or schema_col is not None or per_doc_grammars is not None),
+            clean_extra=clean_extra_pq,
+        )
+        _validate_pipeline_engine_option(engine, "budget_closure", allow_rolling_grammar=allow_roll_pq)
     validated_soft_tokens = _validate_max_soft_tokens(max_soft_tokens)
     eff_max_soft_tokens = (
         validated_soft_tokens if validated_soft_tokens is not None else DEFAULT_MAX_SOFT_TOKENS
     )
     in_files = resolve_input_files(input_path)
+    eff_use_threads = resolve_parquet_use_threads(use_threads)
     out = Path(output_path)
     sharded = out.suffix.lower() != ".parquet"
     if sharded:
@@ -1980,6 +2276,10 @@ def extract_parquet(
     )
     eff_schema = schema_resolver.default_spec
     eff_schema_dict = schema_resolver.default_dict
+    raw_uok = extra_gen_kwargs.get("unordered_object_keys")
+    if raw_uok is not None and not isinstance(raw_uok, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_uok!r}")
+    eff_unordered_object_keys = bool(raw_uok)
     eff_mode = str(mode or getattr(engine, "default_mode", "auto") or "auto").lower()
     extract_fingerprint: dict[str, Any] = {
         "system_prompt": str(system_prompt),
@@ -1991,6 +2291,13 @@ def extract_parquet(
         "model": _extract_engine_model_fingerprint(engine),
         "input_files": [[f.name, int(f.stat().st_size), int(f.stat().st_mtime_ns)] for f in in_files],
     }
+    if eff_unordered_object_keys:
+        extract_fingerprint["unordered_object_keys"] = True
+    if deer_early_exit:
+        extract_fingerprint["deer_early_exit"] = True
+    if budget_closure:
+        extract_fingerprint["budget_closure"] = True
+        extract_fingerprint["budget_closure_max_tokens"] = int(max_tokens)
     if image_col is not None:
         extract_fingerprint["image_col"] = image_col
         extract_fingerprint["max_soft_tokens"] = eff_max_soft_tokens
@@ -2000,6 +2307,10 @@ def extract_parquet(
                 f"Extract resume manifest mismatch at {manifest_path}: prompt, schema, model, or inputs changed"
             )
     clean_extra = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
+    if deer_early_exit:
+        clean_extra["deer_early_exit"] = True
+    if budget_closure:
+        clean_extra["budget_closure"] = True
     if max_whitespace_run is not None:
         clean_extra.setdefault("max_whitespace_run", int(max_whitespace_run))
     if "collect_telemetry" not in clean_extra and _should_auto_collect_telemetry(
@@ -2145,6 +2456,7 @@ def extract_parquet(
                         resume_key_col=resume_key_col,
                         filter_ocr=filter_ocr,
                         file_row_offset=file_row_cursor,
+                        use_threads=eff_use_threads,
                     ):
                         if reader_stop.is_set():
                             return
@@ -2853,6 +3165,11 @@ def extract_parquet(
                                     )
                             if not round_reqs:
                                 break
+                            retry_extra = {
+                                k: v
+                                for k, v in clean_extra.items()
+                                if k not in ("deer_early_exit", "budget_closure")
+                            }
                             retry_results = run_deferred_retries(
                                 engine,
                                 round_reqs,
@@ -2870,7 +3187,9 @@ def extract_parquet(
                                 retry_prompt_builder=retry_prompt_builder,
                                 clear_cache_mb=clear_thresh_mb,
                                 grammar_cache=grammar_cache,
-                                **clean_extra,
+                                deer_early_exit=deer_early_exit,
+                                budget_closure=budget_closure,
+                                **retry_extra,
                             )
                             for s_idx, cand in zip(retry_state_indices, retry_results):
                                 st = entry_states[s_idx]
@@ -3026,9 +3345,34 @@ def extract_jsonl(
     deferred_retries: list[ExtractRetryRequest] | None = None,
     retry_hook: Callable[[ExtractRetryRequest], Any] | None = None,
     async_retry_hook: Callable[[ExtractRetryRequest], Any] | None = None,
+    deer_early_exit: bool = False,
+    budget_closure: bool = False,
     **extra_gen_kwargs: Any,
 ) -> dict[str, Any]:
     """Batch-extract structured JSON from a JSON or JSONL file into JSONL."""
+    max_tokens = _require_non_bool_int_pipeline(max_tokens, "max_tokens")
+    if retry_max_tokens is not None:
+        retry_max_tokens = _require_non_bool_int_pipeline(retry_max_tokens, "retry_max_tokens")
+    if not isinstance(deer_early_exit, bool):
+        raise ValueError(f"deer_early_exit must be a bool, got {deer_early_exit!r}")
+    if not isinstance(budget_closure, bool):
+        raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+    raw_uok_early = extra_gen_kwargs.get("unordered_object_keys")
+    if raw_uok_early is not None and not isinstance(raw_uok_early, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_uok_early!r}")
+    if deer_early_exit:
+        _validate_pipeline_engine_option(engine, "deer_early_exit")
+    if budget_closure:
+        clean_extra_jl = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
+        allow_roll_jl = _is_rolling_grammar_eligible(
+            engine,
+            use_rolling=use_rolling,
+            mode=mode,
+            has_multimodal=(image_key is not None),
+            has_schema=(json_schema is not None or schema_key is not None or per_doc_grammars is not None),
+            clean_extra=clean_extra_jl,
+        )
+        _validate_pipeline_engine_option(engine, "budget_closure", allow_rolling_grammar=allow_roll_jl)
     validated_soft_tokens = _validate_max_soft_tokens(max_soft_tokens)
     eff_max_soft_tokens = (
         validated_soft_tokens if validated_soft_tokens is not None else DEFAULT_MAX_SOFT_TOKENS
@@ -3097,7 +3441,14 @@ def extract_jsonl(
         entry_schema_dicts.append(ed)
         entry_keys.append(ek)
 
+    raw_uok = extra_gen_kwargs.get("unordered_object_keys")
+    if raw_uok is not None and not isinstance(raw_uok, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {raw_uok!r}")
     clean_extra = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
+    if deer_early_exit:
+        clean_extra["deer_early_exit"] = True
+    if budget_closure:
+        clean_extra["budget_closure"] = True
     if max_whitespace_run is not None and _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
         clean_extra.setdefault("max_whitespace_run", int(max_whitespace_run))
     if "collect_telemetry" not in clean_extra and _should_auto_collect_telemetry(
@@ -3453,6 +3804,11 @@ def extract_jsonl(
             ]
             if not round_reqs:
                 break
+            retry_extra_j = {
+                k: v
+                for k, v in clean_extra.items()
+                if k not in ("deer_early_exit", "budget_closure")
+            }
             retry_results = run_deferred_retries(
                 engine,
                 round_reqs,
@@ -3470,7 +3826,9 @@ def extract_jsonl(
                 retry_prompt_builder=retry_prompt_builder,
                 clear_cache_mb=clear_thresh_mb,
                 grammar_cache=g_cache_retry,
-                **clean_extra,
+                deer_early_exit=deer_early_exit,
+                budget_closure=budget_closure,
+                **retry_extra_j,
             )
             for cand in retry_results:
                 idx_r = int(cand["row_index"])

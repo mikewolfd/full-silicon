@@ -17,7 +17,7 @@ Provides:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 import math
 from typing import Any, Literal
@@ -37,6 +37,7 @@ from fast_search.codecs.gw1b import _ORD32_METAL_HELPER
 from fast_search.codecs.pq4d import _pq4d_build_lut_mlx
 from fast_search.backends.cpu import (
     CpuBackendMode,
+    exact_topk_rows,
     pack_pq4d_c16_fastscan_blocks,
     rerank_dense_fp16_candidates_fast,
 )
@@ -46,6 +47,7 @@ from fast_search.vpack import (
     _q_center_fwht_4bq_metal,
     _q_center_fwht_rotate_metal,
     _resolve_rerank_on_cpu,
+    final_topk_metal,
     rerank_dense_fp16_batch_metal,
 )
 
@@ -53,6 +55,244 @@ METAL_IVF_SMALL_N_THRESHOLD: int = 250_000
 METAL_IVF_SMALL_N_MIN_BATCH: int = 4
 _PAD_BIAS_F16: np.float16 = np.float16(-65504.0)
 _INVALID_U32: int = 0xFFFFFFFF
+_POPCOUNT_U8_LUT: np.ndarray = np.unpackbits(
+    np.arange(256, dtype=np.uint8)[:, None], axis=1
+).sum(axis=1, dtype=np.int32)
+
+
+def _float32_to_ord32_np(scores: np.ndarray) -> np.ndarray:
+    """Bit-exact NumPy mirror of Metal `vpack_float_to_ord32` (`NaN -> 0xFFFFFFFF`, `-0.0 == +0.0`)."""
+    fb = np.ascontiguousarray(scores, dtype=np.float32).view(np.uint32)
+    is_nan = (fb & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    fb_norm = np.where(fb == np.uint32(0x80000000), np.uint32(0), fb)
+    is_neg = (fb_norm & np.uint32(0x80000000)) != np.uint32(0)
+    ord32 = np.where(is_neg, fb_norm ^ np.uint32(0xFFFFFFFF), fb_norm | np.uint32(0x80000000))
+    return np.where(is_nan, np.uint32(0xFFFFFFFF), ord32)
+
+
+def _pack_ivf_keys_u64(scores_f32: np.ndarray, doc_ids_u32: np.ndarray) -> np.ndarray:
+    """Pack `(score_f32, doc_id_u32)` into Metal IVF's descending-score / ascending-ID `uint64` key."""
+    ord32 = _float32_to_ord32_np(scores_f32).astype(np.uint64)
+    inv_id = (np.uint32(0xFFFFFFFF) - np.asarray(doc_ids_u32, dtype=np.uint32)).astype(np.uint64)
+    return (ord32 << np.uint64(32)) | inv_id
+
+
+def _pack_ivf_keys_u64_mlx(mx: Any, scores_f32: Any, ids_i64: Any) -> Any:
+    """Device twin of `_pack_ivf_keys_u64` for `final_topk_metal(..., out_i64=True)` outputs."""
+    u32 = mx.uint32
+    u64 = mx.uint64
+    fb = scores_f32.view(u32)
+    is_nan = (fb & mx.array(0x7FFFFFFF, dtype=u32)) > mx.array(0x7F800000, dtype=u32)
+    fb_norm = mx.where(fb == mx.array(0x80000000, dtype=u32), mx.array(0, dtype=u32), fb)
+    is_neg = (fb_norm & mx.array(0x80000000, dtype=u32)) != mx.array(0, dtype=u32)
+    ord32 = mx.where(
+        is_neg,
+        fb_norm ^ mx.array(0xFFFFFFFF, dtype=u32),
+        fb_norm | mx.array(0x80000000, dtype=u32),
+    )
+    ord32 = mx.where(is_nan, mx.array(0xFFFFFFFF, dtype=u32), ord32)
+    valid = ids_i64 >= mx.array(0, dtype=mx.int64)
+    safe_ids_u32 = mx.where(valid, ids_i64, mx.array(0, dtype=mx.int64)).astype(u32)
+    inv_id = mx.array(0xFFFFFFFF, dtype=u32) - safe_ids_u32
+    keys = (ord32.astype(u64) << mx.array(32, dtype=u64)) | inv_id.astype(u64)
+    return mx.where(valid, keys, mx.array(0, dtype=u64))
+
+
+def _device_topk_result(
+    mx: Any,
+    dev: tuple[Any, Any],
+    q_n: int,
+    top_k: int,
+    was_1d: bool,
+    *,
+    eval_dev: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Host `(scores, ids)` from `final_topk_metal(..., out_i64=True)` output, padded like `exact_topk_rows`."""
+    if eval_dev:
+        mx.eval(*dev)  # guard: allow-eval
+    out_id = np.array(dev[0], dtype=np.int64, copy=True)
+    out_sc = np.array(dev[1], dtype=np.float32, copy=True)
+    width = int(out_id.shape[1])
+    if width < top_k:
+        pad_id = np.full((q_n, top_k), -1, dtype=np.int64)
+        pad_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
+        pad_id[:, :width] = out_id
+        pad_sc[:, :width] = out_sc
+        out_id, out_sc = pad_id, pad_sc
+    return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
+
+
+def _find_saturated_ivf_groups(
+    cand_keys_raw: np.ndarray,
+    m_per_subwarp: int,
+    stage1_k: int,
+) -> np.ndarray:
+    """Return `[Q, G]` bool mask of subwarp groups whose entire local Top-M survived global Top-K.
+
+    Dr. Top-k Rule-3 delegate certificate (`fs-rtmi` Part C): every valid key is strictly positive
+    and unique across a non-SOAR index, so if a group has any slot strictly below the global
+    `stage1_k`-th key (or any unfilled `0` slot), none of its discarded entries can enter Top-K.
+    Only groups with `min_slot_key > 0` and `min_slot_key >= tau_k` can have dropped a winner.
+    """
+    keys = np.asarray(cand_keys_raw, dtype=np.uint64)
+    if keys.ndim != 2:
+        raise ValueError(f"cand_keys_raw must be 2D [Q, G*M], got shape {keys.shape}")
+    m = int(m_per_subwarp)
+    k = int(stage1_k)
+    q_n, n_raw = int(keys.shape[0]), int(keys.shape[1])
+    if m <= 0 or n_raw % m != 0:
+        raise ValueError(f"n_cand_raw={n_raw} must be a positive multiple of m_per_subwarp={m}")
+    n_groups = n_raw // m
+    if q_n == 0 or n_groups == 0 or k <= 0:
+        return np.zeros((q_n, n_groups), dtype=np.bool_)
+
+    group_min = keys.reshape(q_n, n_groups, m).min(axis=-1)
+    if n_raw > k:
+        tau_k = np.partition(keys, n_raw - k, axis=-1)[:, n_raw - k : n_raw - k + 1]
+    else:
+        tau_k = np.zeros((q_n, 1), dtype=np.uint64)
+    return (group_min > np.uint64(0)) & (group_min >= tau_k)
+
+
+def _collect_ivf_group_positions(
+    probed_lists_1d: np.ndarray,
+    list_offsets: np.ndarray,
+    group_id: int,
+    n_groups: int,
+    *,
+    radial: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(positions_i64, list_ids_i64)` visited by subwarp `group_id` in Metal IVF order."""
+    pos_chunks: list[np.ndarray] = []
+    lid_chunks: list[np.ndarray] = []
+    offset = int(group_id)
+    stride = int(n_groups)
+    for lid_raw in probed_lists_1d:
+        lid = int(lid_raw)
+        start = int(list_offsets[lid])
+        end = int(list_offsets[lid + 1])
+        length = end - start
+        if length <= 0:
+            continue
+        if radial:
+            if offset < length:
+                rel = np.arange(offset, length, stride, dtype=np.int64)
+                pos_chunks.append(start + rel)
+                lid_chunks.append(np.full(rel.size, lid, dtype=np.int64))
+                offset = offset + int(rel.size) * stride - length
+            else:
+                offset -= length
+        elif group_id < length:
+            rel = np.arange(group_id, length, stride, dtype=np.int64)
+            pos_chunks.append(start + rel)
+            lid_chunks.append(np.full(rel.size, lid, dtype=np.int64))
+    if not pos_chunks:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    return np.concatenate(pos_chunks), np.concatenate(lid_chunks)
+
+
+def certify_and_recover_ivf_shortlist(
+    cand_keys_raw: np.ndarray,
+    cand_sc_raw: np.ndarray,
+    cand_id_raw: np.ndarray,
+    *,
+    m_per_subwarp: int,
+    stage1_k: int,
+    rescore_group_fn: Callable[[int, int], tuple[np.ndarray, np.ndarray, np.ndarray] | None],
+) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+    """Certify a Metal IVF per-subwarp shortlist and rescan ONLY saturated partitions (`fs-rtmi` Part C).
+
+    `rescore_group_fn(qi, group_id)` returns `(keys_u64, scores_f32, ids_u32)` for ALL positions
+    assigned to `group_id` in query `qi`, or `None` when that group visited `<= m_per_subwarp`
+    rows (proving no candidates were evicted). Replacing only saturated groups' partial top-M
+    slices with their exhaustive rescored rows produces the exact Stage-1 top-`stage1_k` shortlist
+    with zero omitted or duplicated candidates in a single pass.
+    """
+    keys = np.asarray(cand_keys_raw, dtype=np.uint64)
+    scs = np.asarray(cand_sc_raw, dtype=np.float32)
+    ids = np.asarray(cand_id_raw, dtype=np.uint32)
+    if keys.ndim != 2 or scs.shape != keys.shape or ids.shape != keys.shape:
+        raise ValueError(
+            f"Expected matching 2D [Q, G*M] arrays, got {keys.shape}, {scs.shape}, {ids.shape}"
+        )
+    q_n, n_raw = int(keys.shape[0]), int(keys.shape[1])
+    m = int(m_per_subwarp)
+    k = int(stage1_k)
+    if m <= 0 or n_raw % m != 0:
+        raise ValueError(f"n_cand_raw={n_raw} must be a positive multiple of m_per_subwarp={m}")
+    if k <= 0:
+        raise ValueError(f"stage1_k must be positive, got {stage1_k}")
+    n_groups = n_raw // m
+
+    sat_mask = _find_saturated_ivf_groups(keys, m, k)
+    out_ids = np.full((q_n, k), np.uint32(_INVALID_U32), dtype=np.uint32)
+    out_sc = np.full((q_n, k), np.float32(-1e30), dtype=np.float32)
+    stats = {
+        "saturated_groups": int(sat_mask.sum()),
+        "rescored_groups": 0,
+        "rescored_rows": 0,
+        "queries_recovered": 0,
+    }
+
+    for qi in range(q_n):
+        sat_groups = np.flatnonzero(sat_mask[qi])
+        if sat_groups.size == 0:
+            valid = (keys[qi] > np.uint64(0)) & (ids[qi] != np.uint32(_INVALID_U32))
+            pool_k = keys[qi, valid]
+            pool_s = scs[qi, valid]
+            pool_i = ids[qi, valid]
+        else:
+            keep_groups = np.ones(n_groups, dtype=np.bool_)
+            keep_groups[sat_groups] = False
+            rec_k: list[np.ndarray] = []
+            rec_s: list[np.ndarray] = []
+            rec_i: list[np.ndarray] = []
+            rescored_any = False
+            for g_raw in sat_groups:
+                g = int(g_raw)
+                rescored = rescore_group_fn(qi, g)
+                if rescored is None:
+                    keep_groups[g] = True
+                    continue
+                rk, rs, ri = rescored
+                rk_a = np.asarray(rk, dtype=np.uint64)
+                rs_a = np.asarray(rs, dtype=np.float32)
+                ri_a = np.asarray(ri, dtype=np.uint32)
+                rescored_any = True
+                stats["rescored_groups"] += 1
+                stats["rescored_rows"] += int(ri_a.size)
+                if ri_a.size > 0:
+                    rec_k.append(rk_a)
+                    rec_s.append(rs_a)
+                    rec_i.append(ri_a)
+            if rescored_any:
+                stats["queries_recovered"] += 1
+            kept_mask = (
+                np.repeat(keep_groups, m)
+                & (keys[qi] > np.uint64(0))
+                & (ids[qi] != np.uint32(_INVALID_U32))
+            )
+            k_parts = [keys[qi, kept_mask], *rec_k]
+            s_parts = [scs[qi, kept_mask], *rec_s]
+            i_parts = [ids[qi, kept_mask], *rec_i]
+            pool_k = np.concatenate(k_parts) if k_parts else np.empty(0, dtype=np.uint64)
+            pool_s = np.concatenate(s_parts) if s_parts else np.empty(0, dtype=np.float32)
+            pool_i = np.concatenate(i_parts) if i_parts else np.empty(0, dtype=np.uint32)
+
+        n_pool = int(pool_k.size)
+        if n_pool == 0:
+            continue
+        take = min(k, n_pool)
+        inv_k = ~pool_k
+        if n_pool > take:
+            top_loc = np.argpartition(inv_k, take - 1)[:take]
+            order = top_loc[np.argsort(inv_k[top_loc], kind="mergesort")]
+        else:
+            order = np.argsort(inv_k, kind="mergesort")
+        out_ids[qi, :take] = pool_i[order]
+        out_sc[qi, :take] = pool_s[order]
+
+    return out_ids, out_sc, stats
 
 MetalIVFCodec = Literal["pq4d_c16", "gw1b_fwht", "both"]
 
@@ -428,6 +668,51 @@ def _build_ivf_pq4d_fused_topk_kernel(
     return kern, vecs_per_tg
 
 
+# fast-search leaves MLX's free-buffer cache uncapped, so a bulk Metal IVF build keeps its freed
+# chunk intermediates cached afterwards (0.90 GB at 250K x 1024 on M5, `fs-ej2j`) and the CPU
+# packing and searches that follow stack on top. Builders return it once; query paths never do.
+_BUILD_CACHE_RELEASE_BYTES: int = 256 << 20
+
+
+def _release_mlx_build_cache(mx: Any) -> None:
+    """Return MLX's cached free buffers after a bulk build once they exceed 256 MiB."""
+    get_cache = getattr(mx, "get_cache_memory", None)
+    clear = getattr(mx, "clear_cache", None)
+    if callable(get_cache) and callable(clear) and int(get_cache()) > _BUILD_CACHE_RELEASE_BYTES:
+        clear()
+
+
+def _resolve_ivf_fused_topk_schedule(
+    q_n: int, n_vecs: int, nlist: int, stage1_k: int, vecs_per_tg: int
+) -> tuple[int, int]:
+    """Return `(p_split, m_sw)` for the fused IVF kernels.
+
+    - Cap `p_split` to `ceil(avg_list / vecs_per_tg)` so high-nlist / small-N indexes
+      do not launch empty splits that waste active subwarp slots.
+    - Use `M >= 4` across all batch widths (`M=2` suffers `O(lambda^2 / 2)` Poisson
+      per-subwarp register-TopK eviction, whereas `M=4` drops to `O(lambda^4 / 24)`
+      and `M=8` to `O(lambda^8 / 40320)`), guaranteeing `>= 4x` Stage-1 oversampling.
+    """
+    avg_list = max(1, n_vecs // max(1, nlist))
+    max_useful_p = max(1, (avg_list + vecs_per_tg - 1) // vecs_per_tg)
+    target_cand = max(stage1_k * 4, 512)
+    if q_n <= 4:
+        m_sw = 4
+        p_split = min(32 if n_vecs >= 500_000 else 16, max_useful_p)
+    elif q_n <= 16:
+        m_sw = 4
+        p_split = min(16 if n_vecs >= 500_000 else 8, max_useful_p)
+    else:
+        m_sw = 8
+        p_split = min(8 if n_vecs >= 500_000 else 4, max_useful_p)
+
+    if p_split * vecs_per_tg * m_sw < target_cand and m_sw < 8:
+        m_sw = 8
+    if p_split * vecs_per_tg * m_sw < target_cand:
+        p_split = (target_cand + vecs_per_tg * m_sw - 1) // (vecs_per_tg * m_sw)
+    return p_split, m_sw
+
+
 # ---------------------------------------------------------------------------
 # Streaming 8K-Chunk Metal GPU IVF Build Core
 # ---------------------------------------------------------------------------
@@ -768,19 +1053,23 @@ def build_ivfpq4d_metal(
     eff_vs = validate_vector_space(vector_space, dim=dim)
     doc_ids_i64, is_identity = _validate_doc_ids_for_insert(doc_ids, n_vecs, 0)
 
-    built = _streaming_ivf_build_metal_arrays(
-        vecs,
-        nlist=int(nlist),
-        fwht_seed=int(fwht_seed),
-        kmeans_iters=int(kmeans_iters),
-        pq_iters=int(pq_iters),
-        max_train_samples=int(max_train_samples),
-        chunk_rows=int(chunk_rows),
-        include_rerank_fp16=include_rerank_fp16,
-        build_pq4d=True,
-        build_gw1b=False,
-        mx=mx,
-    )
+    try:
+        built = _streaming_ivf_build_metal_arrays(
+            vecs,
+            nlist=int(nlist),
+            fwht_seed=int(fwht_seed),
+            kmeans_iters=int(kmeans_iters),
+            pq_iters=int(pq_iters),
+            max_train_samples=int(max_train_samples),
+            chunk_rows=int(chunk_rows),
+            include_rerank_fp16=include_rerank_fp16,
+            build_pq4d=True,
+            build_gw1b=False,
+            mx=mx,
+        )
+    finally:
+        # The builder's chunk temporaries are freed on return; hand them back before CPU packing.
+        _release_mlx_build_cache(mx)
 
     eff_nlist = int(built["nlist"])
     order = built["order"]
@@ -1027,19 +1316,22 @@ class MetalIVFIndex:
 
         mx = _resolve_use_metal(True)
         assert mx is not None
-        built = _streaming_ivf_build_metal_arrays(
-            vecs,
-            nlist=int(nlist),
-            fwht_seed=int(fwht_seed),
-            kmeans_iters=int(kmeans_iters),
-            pq_iters=int(pq_iters),
-            max_train_samples=int(max_train_samples),
-            chunk_rows=int(chunk_rows),
-            include_rerank_fp16=include_rerank_fp16,
-            build_pq4d=want_pq,
-            build_gw1b=want_gw,
-            mx=mx,
-        )
+        try:
+            built = _streaming_ivf_build_metal_arrays(
+                vecs,
+                nlist=int(nlist),
+                fwht_seed=int(fwht_seed),
+                kmeans_iters=int(kmeans_iters),
+                pq_iters=int(pq_iters),
+                max_train_samples=int(max_train_samples),
+                chunk_rows=int(chunk_rows),
+                include_rerank_fp16=include_rerank_fp16,
+                build_pq4d=want_pq,
+                build_gw1b=want_gw,
+                mx=mx,
+            )
+        finally:
+            _release_mlx_build_cache(mx)
         order = built["order"]
         ivf_pq_codes = (
             np.ascontiguousarray(built["pq_codes"][order], dtype=np.uint32)
@@ -1194,6 +1486,93 @@ class MetalIVFIndex:
             mx.eval(c["rerank_fp16"])  # guard: allow-eval
         return c
 
+    def _rescore_stage1_positions_cpu(
+        self,
+        positions: np.ndarray,
+        list_ids: np.ndarray,
+        *,
+        codec: Literal["pq4d_c16", "gw1b_fwht"],
+        radial: bool,
+        t_lut_qi: np.ndarray | None = None,
+        q_const_qi: float = 0.0,
+        coarse_qi: np.ndarray | None = None,
+        q_planes_qi: np.ndarray | None = None,
+        q_delta_qi: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Score exact Stage-1 list positions on CPU matching the fused Metal IVF kernel arithmetic."""
+        if positions.size == 0:
+            return (
+                np.empty(0, dtype=np.uint64),
+                np.empty(0, dtype=np.float32),
+                np.empty(0, dtype=np.uint32),
+            )
+        dids = self.list_vec_idx[positions].astype(np.uint32, copy=False)
+        if codec == "gw1b_fwht":
+            assert self.ivf_gw_bits is not None and self.ivf_gw_norms is not None
+            assert q_planes_qi is not None
+            scale_c = math.sqrt(math.pi / 2.0) / math.sqrt(float(self.dim))
+            q_sc = np.float32(np.float32(q_delta_qi) * np.float32(scale_c))
+            q_c = np.float32(q_const_qi)
+            db = self.ivf_gw_bits[positions]
+            dim_i32 = np.int32(self.dim)
+            h_vals: list[np.ndarray] = []
+            for plane_idx in range(4):
+                x = np.bitwise_xor(db, q_planes_qi[plane_idx][None, :])
+                xb = np.ascontiguousarray(x, dtype=np.uint32).view(np.uint8)
+                h_vals.append(_POPCOUNT_U8_LUT[xb].sum(axis=1, dtype=np.int32))
+            acc = (
+                (dim_i32 - np.int32(2) * h_vals[0])
+                + np.int32(2) * (dim_i32 - np.int32(2) * h_vals[1])
+                + np.int32(4) * (dim_i32 - np.int32(2) * h_vals[2])
+                + np.int32(8) * (dim_i32 - np.int32(2) * h_vals[3])
+            )
+            rd = self.ivf_gw_norms[positions].astype(np.float32)
+            zero_val = (
+                np.float32(np.nan)
+                if (math.isnan(float(q_c)) or math.isnan(float(q_sc)))
+                else np.float32(0.0)
+            )
+            sc = np.where(
+                rd < np.float32(0.0),
+                zero_val,
+                q_c + (q_sc * rd) * acc.astype(np.float32) - np.float32(0.5) * rd * rd,
+            ).astype(np.float32)
+        else:
+            assert self.ivf_pq_codes is not None and self.ivf_pq_sb is not None
+            assert t_lut_qi is not None
+            g_cnt = self.dim // 4
+            t_f16 = np.asarray(t_lut_qi, dtype=np.float32).reshape(g_cnt, 16).astype(np.float16).astype(np.float32)
+            code_u8 = np.ascontiguousarray(self.ivf_pq_codes[positions], dtype=np.uint32).view(np.uint8)
+            nibs = np.empty((positions.size, g_cnt), dtype=np.uint8)
+            nibs[:, 0::2] = code_u8 & np.uint8(0x0F)
+            nibs[:, 1::2] = code_u8 >> np.uint8(4)
+            acc = t_f16[np.arange(g_cnt, dtype=np.intp)[None, :], nibs].sum(axis=1, dtype=np.float32)
+            sb = self.ivf_pq_sb[positions].astype(np.float32)
+            sd = sb[:, 0]
+            bd = sb[:, 1]
+            if radial:
+                assert coarse_qi is not None and self.radial_norms is not None
+                qdc = coarse_qi[list_ids].astype(np.float32, copy=False)
+                list_bias = qdc * self.radial_norms[list_ids].astype(np.float32, copy=False)
+                sc = np.where(
+                    bd >= np.float32(4.0),
+                    np.float32(0.0),
+                    acc * sd + (qdc * bd + list_bias),
+                ).astype(np.float32)
+            else:
+                q_c = np.float32(q_const_qi)
+                zero_val = np.where(
+                    np.isnan(q_c) | np.isnan(acc),
+                    np.float32(np.nan),
+                    np.float32(0.0),
+                )
+                sc = np.where(
+                    bd > np.float32(0.0),
+                    zero_val,
+                    acc * sd + (q_c + bd),
+                ).astype(np.float32)
+        return _pack_ivf_keys_u64(sc, dids), sc, dids
+
     def search(
         self,
         queries: np.ndarray,
@@ -1282,32 +1661,7 @@ class MetalIVFIndex:
         n_words = self.dim // 32
         lanes = 8 if (n_words % 8 == 0) else 4
         vecs_per_tg = 4 * (32 // lanes)
-
-        # Adaptive P_SPLIT & M schedule:
-        #   - Cap P_SPLIT to ceil(avg_list / vecs_per_tg) so high-nlist / small-N indexes
-        #     do not launch empty splits that waste active subwarp slots.
-        #   - Use M >= 4 across all batch widths (M=2 suffers O(lambda^2 / 2) Poisson
-        #     per-subwarp register-TopK eviction, whereas M=4 drops to O(lambda^4 / 24)
-        #     and M=8 to O(lambda^8 / 40320)), guaranteeing >= 4x Stage-1 oversampling
-        #     and recall parity across B=1..256.
-        avg_list = max(1, n_vecs // max(1, self.nlist))
-        max_useful_p = max(1, (avg_list + vecs_per_tg - 1) // vecs_per_tg)
-        target_cand = max(stage1_k * 4, 512)
-        if q_n <= 4:
-            m_sw = 4
-            p_split = min(32 if n_vecs >= 500_000 else 16, max_useful_p)
-        elif q_n <= 16:
-            m_sw = 4
-            p_split = min(16 if n_vecs >= 500_000 else 8, max_useful_p)
-        else:
-            m_sw = 8
-            p_split = min(8 if n_vecs >= 500_000 else 4, max_useful_p)
-
-        if p_split * vecs_per_tg * m_sw < target_cand and m_sw < 8:
-            m_sw = 8
-        if p_split * vecs_per_tg * m_sw < target_cand:
-            p_split = (target_cand + vecs_per_tg * m_sw - 1) // (vecs_per_tg * m_sw)
-
+        p_split, m_sw = _resolve_ivf_fused_topk_schedule(q_n, n_vecs, self.nlist, stage1_k, vecs_per_tg)
         n_cand_raw = p_split * vecs_per_tg * m_sw
         cfg = mx.array([p_split], dtype=mx.uint32)
 
@@ -1356,21 +1710,139 @@ class MetalIVFIndex:
                 threadgroup=(128, 1, 1),
             )
 
+        n_groups = p_split * vecs_per_tg
+        group_min_mx = mx.min(cand_keys_raw.reshape(q_n, n_groups, m_sw), axis=-1)
+
+        def _recover_saturated_queries(
+            cid_u32_arr: np.ndarray,
+            csc_f32_arr: np.ndarray | None,
+            sat_mask_src: Any,
+        ) -> np.ndarray:
+            """Rescan ONLY saturated partitions for affected queries and patch their shortlists in-place."""
+            if eff_codec == "gw1b_fwht":
+                mx.eval(
+                    sat_mask_src, probed, cand_keys_raw, cand_sc_raw, cand_id_raw, q_planes, q_delta, q_const
+                )  # guard: allow-eval
+                qp_np = np.asarray(q_planes, dtype=np.uint32)
+                qd_np = np.asarray(q_delta, dtype=np.float32)
+                qc_np = np.asarray(q_const, dtype=np.float32)
+                tl_np = None
+                coarse_np = None
+            else:
+                eval_list: list[Any] = [
+                    sat_mask_src, probed, cand_keys_raw, cand_sc_raw, cand_id_raw, t_lut
+                ]
+                if radial:
+                    eval_list.append(coarse)
+                else:
+                    eval_list.append(q_const)
+                mx.eval(*eval_list)  # guard: allow-eval
+                tl_np = np.asarray(t_lut, dtype=np.float32)
+                coarse_np = np.asarray(coarse, dtype=np.float32) if radial else None
+                qc_np = None if radial else np.asarray(q_const, dtype=np.float32)
+                qp_np = None
+                qd_np = None
+
+            sat_np = np.asarray(sat_mask_src, dtype=np.bool_)
+            sat_qis = np.flatnonzero(sat_np.any(axis=1))
+            if sat_qis.size == 0:
+                return sat_qis
+            probed_np = np.asarray(probed, dtype=np.uint32)
+            raw_keys_np = np.asarray(cand_keys_raw, dtype=np.uint64)
+            raw_sc_np = np.asarray(cand_sc_raw, dtype=np.float32)
+            raw_id_np = np.asarray(cand_id_raw, dtype=np.uint32)
+
+            def _rescore_sub(local_qi: int, group_id: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+                orig_qi = int(sat_qis[local_qi])
+                pos, lids = _collect_ivf_group_positions(
+                    probed_np[orig_qi],
+                    self.list_offsets,
+                    group_id,
+                    n_groups,
+                    radial=radial,
+                )
+                if pos.size <= m_sw:
+                    return None
+                return self._rescore_stage1_positions_cpu(
+                    pos,
+                    lids,
+                    codec=eff_codec,
+                    radial=radial,
+                    t_lut_qi=(tl_np[orig_qi] if tl_np is not None else None),
+                    q_const_qi=(float(qc_np[orig_qi]) if qc_np is not None else 0.0),
+                    coarse_qi=(coarse_np[orig_qi] if coarse_np is not None else None),
+                    q_planes_qi=(qp_np[orig_qi] if qp_np is not None else None),
+                    q_delta_qi=(float(qd_np[orig_qi]) if qd_np is not None else 0.0),
+                )
+
+            rec_ids, rec_sc, _ = certify_and_recover_ivf_shortlist(
+                raw_keys_np[sat_qis],
+                raw_sc_np[sat_qis],
+                raw_id_np[sat_qis],
+                m_per_subwarp=m_sw,
+                stage1_k=stage1_k,
+                rescore_group_fn=_rescore_sub,
+            )
+            cid_u32_arr[sat_qis] = rec_ids
+            if csc_f32_arr is not None:
+                csc_f32_arr[sat_qis] = rec_sc
+            return sat_qis
+
+        if not do_rerank and self._identity_doc_ids and stage1_k <= 16:
+            # Part C (`fs-n7un`) composed with Dr. Top-k Rule-3 saturation check (`fs-rtmi`):
+            # order Stage-1 entries on device and fuse the 1-scalar saturation flag into the
+            # same GPU sync (0 extra syncs on the unsaturated fast path).
+            dev = final_topk_metal(
+                mx,
+                cand_sc_raw,
+                cand_id_raw,
+                int(top_k),
+                drop_invalid=True,
+                stage1_nan_first=True,
+                out_i64=True,
+            )
+            if dev is not None:
+                if n_cand_raw > stage1_k:
+                    tau_k_dev = mx.min(_pack_ivf_keys_u64_mlx(mx, dev[1], dev[0]), axis=-1, keepdims=True)
+                else:
+                    tau_k_dev = mx.zeros((q_n, 1), dtype=mx.uint64)
+                sat_mask_dev = (group_min_mx > mx.array(0, dtype=mx.uint64)) & (group_min_mx >= tau_k_dev)
+                any_sat_dev = mx.any(sat_mask_dev)
+                mx.eval(*dev, any_sat_dev)  # guard: allow-eval
+                out_sc, out_id = _device_topk_result(mx, dev, q_n, int(top_k), False, eval_dev=False)
+                if bool(any_sat_dev):
+                    rec_ids_all = np.full((q_n, stage1_k), np.uint32(_INVALID_U32), dtype=np.uint32)
+                    rec_sc_all = np.full((q_n, stage1_k), -1e30, dtype=np.float32)
+                    sat_qis = _recover_saturated_queries(rec_ids_all, rec_sc_all, sat_mask_dev)
+                    if sat_qis.size > 0:
+                        r_ids = rec_ids_all[sat_qis]
+                        r_sc = rec_sc_all[sat_qis]
+                        s_id, s_sc = exact_topk_rows(
+                            r_sc, r_ids, int(top_k), valid=(r_ids != np.uint32(_INVALID_U32)), id_dtype=np.int64
+                        )
+                        out_id[sat_qis] = s_id
+                        out_sc[sat_qis] = s_sc
+                return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
+
         if n_cand_raw > stage1_k:
             top_loc = mx.argpartition(cand_keys_raw, kth=-stage1_k, axis=-1)[:, -stage1_k:]
+            cand_keys_mx = mx.take_along_axis(cand_keys_raw, top_loc, axis=-1)
             cand_ids_mx = mx.take_along_axis(cand_id_raw, top_loc, axis=-1)
             cand_sc_mx = mx.take_along_axis(cand_sc_raw, top_loc, axis=-1)
+            tau_k_mx = mx.min(cand_keys_mx, axis=-1, keepdims=True)
         else:
             cand_ids_mx = cand_id_raw
             cand_sc_mx = cand_sc_raw
-
-        out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
-        out_id = np.full((q_n, top_k), -1, dtype=np.int64)
+            tau_k_mx = mx.zeros((q_n, 1), dtype=mx.uint64)
+        sat_mask_mx = (group_min_mx > mx.array(0, dtype=mx.uint64)) & (group_min_mx >= tau_k_mx)
+        any_sat_mx = mx.any(sat_mask_mx)
 
         if do_rerank and use_cpu_rerank:
             assert self.rerank_fp16 is not None
-            mx.eval(cand_ids_mx)  # guard: allow-eval
-            cid_u32 = np.asarray(cand_ids_mx, dtype=np.uint32)
+            mx.eval(cand_ids_mx, any_sat_mx)  # guard: allow-eval
+            cid_u32 = np.array(cand_ids_mx, dtype=np.uint32, copy=True)
+            if bool(any_sat_mx):
+                _recover_saturated_queries(cid_u32, None, sat_mask_mx)
             valid_mask = cid_u32 != np.uint32(_INVALID_U32)
             cand_i32 = np.where(valid_mask, cid_u32.astype(np.int32), np.int32(-1)).astype(
                 np.int32, copy=False
@@ -1385,6 +1857,8 @@ class MetalIVFIndex:
                     cpu_backend=cpu_backend,
                     max_threads=int(max_threads),
                 )
+                out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
+                out_id = np.full((q_n, top_k), -1, dtype=np.int64)
                 out_id[:, :top_k] = rr_i.astype(np.int64, copy=False)
                 out_sc[:, :top_k] = rr_s
                 return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
@@ -1396,17 +1870,10 @@ class MetalIVFIndex:
                 cpu_backend=cpu_backend,
                 max_threads=int(max_threads),
             )
-            for qi in range(q_n):
-                vm = valid_mask[qi]
-                if not bool(np.any(vm)):
-                    continue
-                vidx = cand_i32[qi, vm]
-                dids = self.doc_ids_i64[vidx]
-                scs = cand_scores[qi, vm]
-                take = min(int(top_k), int(dids.size))
-                order = np.lexsort((dids, -scs))[:take]
-                out_sc[qi, :take] = scs[order]
-                out_id[qi, :take] = dids[order]
+            dids = self.doc_ids_i64[np.where(valid_mask, cand_i32, 0)]
+            out_id, out_sc = exact_topk_rows(
+                cand_scores, dids, int(top_k), valid=valid_mask, id_dtype=np.int64
+            )
             return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
         if do_rerank:
@@ -1417,23 +1884,57 @@ class MetalIVFIndex:
             cand_sc_mx = mx.where(
                 valid_mx, rr_raw, mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
             )
+            if self._identity_doc_ids:
+                # Part B (`fs-n7un`) composed with Dr. Top-k Rule-3 saturation recovery (`fs-rtmi`):
+                dev = final_topk_metal(
+                    mx, cand_sc_mx, cand_ids_mx, int(top_k), drop_invalid=True, out_i64=True
+                )
+                if dev is not None:
+                    mx.eval(*dev, any_sat_mx)  # guard: allow-eval
+                    out_sc, out_id = _device_topk_result(mx, dev, q_n, int(top_k), False, eval_dev=False)
+                    if bool(any_sat_mx):
+                        rec_ids_all = np.full((q_n, stage1_k), np.uint32(_INVALID_U32), dtype=np.uint32)
+                        sat_qis = _recover_saturated_queries(rec_ids_all, None, sat_mask_mx)
+                        if sat_qis.size > 0:
+                            r_ids = rec_ids_all[sat_qis]
+                            rec_ids_mx = mx.array(r_ids, dtype=mx.uint32)
+                            valid_rec_mx = rec_ids_mx != mx.array(_INVALID_U32, dtype=mx.uint32)
+                            safe_rec_ids = mx.where(valid_rec_mx, rec_ids_mx, mx.array(0, dtype=mx.uint32))
+                            q_sat_mx = mx.array(q_norm[sat_qis], dtype=mx.float16)
+                            rr_sat = rerank_dense_fp16_batch_metal(q_sat_mx, rr_mx, safe_rec_ids, self.dim)
+                            rr_sat_masked = mx.where(
+                                valid_rec_mx, rr_sat, mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+                            )
+                            mx.eval(rr_sat_masked)  # guard: allow-eval
+                            r_sc = np.asarray(rr_sat_masked, dtype=np.float32)
+                            s_id, s_sc = exact_topk_rows(
+                                r_sc, r_ids, int(top_k), valid=(r_ids != np.uint32(_INVALID_U32)), id_dtype=np.int64
+                            )
+                            out_id[sat_qis] = s_id
+                            out_sc[sat_qis] = s_sc
+                    return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
-        mx.eval(cand_ids_mx, cand_sc_mx)  # guard: allow-eval
-        cid_u32 = np.asarray(cand_ids_mx, dtype=np.uint32)
-        csc_f32 = np.asarray(cand_sc_mx, dtype=np.float32)
+        mx.eval(cand_ids_mx, cand_sc_mx, any_sat_mx)  # guard: allow-eval
+        cid_u32 = np.array(cand_ids_mx, dtype=np.uint32, copy=True)
+        csc_f32 = np.array(cand_sc_mx, dtype=np.float32, copy=True)
+        if bool(any_sat_mx):
+            sat_qis = _recover_saturated_queries(cid_u32, None if do_rerank else csc_f32, sat_mask_mx)
+            if do_rerank and sat_qis.size > 0:
+                rr_mx = bufs["rerank_fp16"]
+                rec_ids_mx = mx.array(cid_u32[sat_qis], dtype=mx.uint32)
+                valid_rec_mx = rec_ids_mx != mx.array(_INVALID_U32, dtype=mx.uint32)
+                safe_rec_ids = mx.where(valid_rec_mx, rec_ids_mx, mx.array(0, dtype=mx.uint32))
+                q_sat_mx = mx.array(q_norm[sat_qis], dtype=mx.float16)
+                rr_sat = rerank_dense_fp16_batch_metal(q_sat_mx, rr_mx, safe_rec_ids, self.dim)
+                rr_sat_masked = mx.where(
+                    valid_rec_mx, rr_sat, mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+                )
+                mx.eval(rr_sat_masked)  # guard: allow-eval
+                csc_f32[sat_qis] = np.asarray(rr_sat_masked, dtype=np.float32)
 
-        for qi in range(q_n):
-            vm = cid_u32[qi] != np.uint32(_INVALID_U32)
-            if not bool(np.any(vm)):
-                continue
-            vidx = cid_u32[qi, vm].astype(np.int64)
-            dids = vidx if self._identity_doc_ids else self.doc_ids_i64[vidx]
-            scs = csc_f32[qi, vm]
-            take = min(int(top_k), int(dids.size))
-            order = np.lexsort((dids, -scs))[:take]
-            out_sc[qi, :take] = scs[order]
-            out_id[qi, :take] = dids[order]
-
+        valid = cid_u32 != np.uint32(_INVALID_U32)
+        dids = cid_u32 if self._identity_doc_ids else self.doc_ids_i64[np.where(valid, cid_u32, 0)]
+        out_id, out_sc = exact_topk_rows(csc_f32, dids, int(top_k), valid=valid, id_dtype=np.int64)
         return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
 
@@ -1548,6 +2049,7 @@ __all__ = [
     "MetalIVFCodec",
     "MetalIVFIndex",
     "build_ivfpq4d_metal",
+    "certify_and_recover_ivf_shortlist",
     "search_ivfpq4d_metal",
     "should_use_metal_ivf",
 ]

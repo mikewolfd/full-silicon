@@ -1,4 +1,4 @@
-
+"""Pure-CPU / MLX-CPU unit tests for `fs-6n66` Part A: `UmaCandidateHeadView` & `score_candidate_rows_1d`."""
 
 from __future__ import annotations
 

@@ -757,3 +757,5 @@ def test_prefix_tree_two_hit_admission_and_kev_auto_routing_cpu() -> None:
     assert tree_b2.misses == 1 and tree_b2.hits == 1 and tree_b2.reused_tokens == 8
     _ = kev_b2.score_multi_states([(shared + [5, 6], q1)], batch_docs=8)
     assert tree_b2.hits == 2 and tree_b2.reused_tokens == 16
+
+

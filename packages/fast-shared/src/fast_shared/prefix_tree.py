@@ -24,11 +24,27 @@ DEFAULT_ADMISSION_MIN_HITS: int = 1
 DEFAULT_ADMISSION_WINDOW: int = 4096
 DEFAULT_MAX_PINNED_RATIO: float = 0.50
 HARD_MAX_PINNED_RATIO: float = 0.50
+DEFAULT_MESSAGE_BOUNDARY_MIN_PREFIX: int = 8192
+DEFAULT_MESSAGE_BOUNDARY_MAX_TAIL: int = 1024
+DEFAULT_SHORT_PREFIX_MAX_TOKENS: int = 1024
+DEFAULT_MAX_SINGLE_STATE_FRACTION: float = 0.01
+DEFAULT_MAX_DENSE_STATE_FRACTION: float = 0.05
+DEFAULT_SPARSE_RAM_SNAPSHOT_STRIDE: int = 8
 CACHE_CONTROL_TTL_SECONDS: dict[str, float] = {
     "5m": 300.0,
     "1h": 3600.0,
 }
+AUTHORITY_TIER_RANK: dict[str, int] = {
+    "demoted": 0,
+    "normal": 1,
+    "protected": 2,
+}
+_AUTHORITY_RANK_NAME: tuple[str, str, str] = ("demoted", "normal", "protected")
+_AUTHORITY_PIN_SLOT: str = "__authority__"
+DEFAULT_AUTHORITY_PIN_TTL_SECONDS: float = 3600.0
 _MIB = 1 << 20
+# Upper bound on the SplitZip L1 shrink (D=512 pages peak at 1.3262x); used only for a lazy-factory fast reject.
+_L1_MAX_SHRINK = 1.4
 _GIB = 1 << 30
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
@@ -63,6 +79,7 @@ class _PinEntry:
     expires_at_mono: float
     ttl_seconds: float
     anonymous_pinned: bool = True
+    authority_anonymous_pinned: bool = False
     session_slots: set[tuple[str, str]] = field(default_factory=set)
 
 
@@ -96,7 +113,7 @@ def parse_cache_control(raw: Any) -> CacheControlDirective | None:
 
 
 def validate_max_pinned_ratio(ratio: float) -> float:
-    """Enforce SALT bounded pinning ratio in `[0.0, 0.50]`"""
+    """Enforce SALT bounded pinning ratio in `[0.0, 0.50]` (arXiv:2612.11196v1)."""
     if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
         raise ValueError(f"max_pinned_ratio must be a float in [0.0, 0.50], got {ratio!r}")
     val = float(ratio)
@@ -109,10 +126,12 @@ def validate_max_pinned_ratio(ratio: float) -> float:
 
 
 def recommended_prefix_budget_bytes(host_ram_bytes: int) -> int:
-    """Return conservative hard RAM budget for hybrid KV+GDN prefix caching (`128 MiB` on `<=24 GiB`, `512 MiB` on `>=48 GiB`)."""
+    """Return conservative hard RAM budget for hybrid KV+GDN prefix caching (`32 MiB` on `<=10 GiB`, `128 MiB` on `<=24 GiB`, `256 MiB` on `<=36 GiB`, `512 MiB` on `>=48 GiB`)."""
     ram = int(host_ram_bytes)
     if ram <= 0:
         return 128 * _MIB
+    if ram <= 10 * _GIB:
+        return 32 * _MIB
     if ram <= 24 * _GIB:
         return 128 * _MIB
     if ram <= 36 * _GIB:
@@ -121,7 +140,7 @@ def recommended_prefix_budget_bytes(host_ram_bytes: int) -> int:
 
 
 def quantize_gdn_state_block32(state_f32: Any) -> tuple[Any, Any]:
-    """Compress `[B, Hv, Dv, Dk]` `FP32` GatedDeltaNet state into block-32 symmetric `INT8` + `BF16` scales."""
+    """Compress `[B, Hv, Dv, Dk]` `FP32` GatedDeltaNet state `3.76x` into block-32 symmetric `INT8` + `BF16` scales."""
     import mlx.core as mx
 
     st = state_f32.astype(mx.float32)
@@ -194,6 +213,23 @@ def _release_payload(obj: Any) -> None:
             _release_payload(val)
 
 
+def _release_new_leaves(stored: Any, original: Any) -> None:
+    """Release only newly created compressed leaves in `stored`, leaving untouched `original` objects alone."""
+    if stored is original or stored is None:
+        return
+    rel = getattr(stored, "release", None)
+    if callable(rel):
+        rel()
+        return
+    if type(stored) in (tuple, list) and type(stored) is type(original) and len(stored) == len(original):
+        for s_item, o_item in zip(stored, original):
+            _release_new_leaves(s_item, o_item)
+    elif type(stored) is dict and type(original) is dict:
+        for k, s_val in stored.items():
+            if k in original:
+                _release_new_leaves(s_val, original[k])
+
+
 def chain_key(parent_key: str, tokens: Sequence[int]) -> str:
     """Compute chained SHA-256 hex digest extending `parent_key` with one chunk of `int32` token IDs."""
     h = hashlib.sha256()
@@ -231,6 +267,289 @@ def snapshot_boundaries(
     return out
 
 
+def near_tail_checkpoint_pos(
+    prompt_len: int,
+    chunk_size: int,
+    chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+    *,
+    start_pos: int = 0,
+) -> int:
+    """Return exact chunk-aligned near-tail checkpoint position (`lean4_tiered_serving_quant` Thm 7).
+
+    Computes `((L - C) // C) * C` aligned to `C = lcm(chunk_size, chunk_tokens)` (shifted by
+    `start_pos` when prefill advances from a non-zero offset such as Qwen4 Stage B), guaranteeing
+    zero chunk-split numerical drift (`(ckpt - start_pos) % chunk_size == 0`, `ckpt % chunk_tokens == 0`)
+    and worst-case final-chunk reread `<= 2 * C - 1`. Returns `0` when `L < 2 * C` or no valid
+    interior boundary exists strictly above `start_pos`.
+    """
+    l_i = int(prompt_len)
+    c_i = int(chunk_size)
+    ct_i = int(chunk_tokens)
+    s_i = max(0, int(start_pos))
+    if l_i <= 0 or c_i <= 0 or ct_i <= 0:
+        return 0
+    eff_c = math.lcm(c_i, ct_i)
+    if l_i < 2 * eff_c:
+        return 0
+    if s_i == 0 or (s_i % eff_c) == 0:
+        ckpt = ((l_i - eff_c) // eff_c) * eff_c
+        return ckpt if ckpt > s_i else 0
+    if (s_i % ct_i) != 0:
+        return 0
+    if l_i - eff_c < s_i + eff_c:
+        return 0
+    ckpt = s_i + ((l_i - eff_c - s_i) // eff_c) * eff_c
+    return ckpt if (ckpt > s_i and ckpt <= l_i - eff_c) else 0
+
+
+def select_message_boundary_pos(
+    prompt_len: int,
+    turn_boundary_pos: int | None,
+    chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+    *,
+    min_prefix: int = DEFAULT_MESSAGE_BOUNDARY_MIN_PREFIX,
+    max_tail: int = DEFAULT_MESSAGE_BOUNDARY_MAX_TAIL,
+    snap_to_chunk: bool = True,
+) -> int | None:
+    """Internal/deferred helper (`fs-hxci`, unexported; not wired in production serving paths).
+
+    Selects an opt-in anticipatory turn-boundary checkpoint requiring `turn_boundary_pos >= min_prefix`
+    (default `8,192`) and `0 < prompt_len - turn_boundary_pos <= max_tail` (default `1,024`). When
+    `snap_to_chunk=True`, snaps downward to a `chunk_tokens` (`256`) multiple without crossing into the
+    final turn; returns `None` when any guard fails.
+    """
+    if turn_boundary_pos is None:
+        return None
+    l_i = int(prompt_len)
+    tb = int(turn_boundary_pos)
+    ct_i = int(chunk_tokens)
+    min_p = int(min_prefix)
+    max_t = int(max_tail)
+    if l_i <= 0 or ct_i <= 0 or min_p <= 0 or max_t <= 0:
+        return None
+    tail = l_i - tb
+    if tb < min_p or tail <= 0 or tail > max_t:
+        return None
+    if not snap_to_chunk:
+        return tb
+    snapped = (tb // ct_i) * ct_i
+    if snapped <= 0 or snapped < min_p:
+        return None
+    return snapped
+
+
+def find_last_user_turn_boundary(
+    token_ids: Sequence[int],
+    turn_start_ids: Sequence[int],
+) -> int | None:
+    """Internal/deferred helper (`fs-hxci`, unexported; not wired in production serving paths).
+
+    Return the token index of the final `turn_start_ids` occurrence (e.g. `<|im_start|>user\\n`), or `None`.
+    """
+    pat_len = len(turn_start_ids)
+    n_tok = len(token_ids)
+    if pat_len <= 0 or n_tok < pat_len:
+        return None
+    pat = tuple(int(x) for x in turn_start_ids)
+    first_tok = pat[0]
+    for idx in range(n_tok - pat_len, -1, -1):
+        if int(token_ids[idx]) != first_tok:
+            continue
+        if pat_len == 1 or all(int(token_ids[idx + j]) == pat[j] for j in range(1, pat_len)):
+            return idx
+    return None
+
+
+def _validate_non_bool_int(name: str, value: Any, *, min_value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int >= {min_value}, got {value!r}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    return int(value)
+
+
+def _validate_unit_fraction(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    if isinstance(value, int) and not (0 <= value <= 1):
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    return val
+
+
+def _fraction_to_ratio(fraction: float) -> tuple[int, int]:
+    """Convert a validated float in `[0.0, 1.0]` to an exact integer `(num, den)` from its decimal form."""
+    if fraction <= 0.0:
+        return 0, 1
+    if fraction >= 1.0:
+        return 1, 1
+    s = repr(float(fraction))
+    if "e" in s or "E" in s:
+        mant, exp_s = s.lower().split("e", 1)
+        exp = int(exp_s)
+    else:
+        mant, exp = s, 0
+    if "." in mant:
+        whole, frac = mant.split(".", 1)
+        digits = whole + frac
+        exp -= len(frac)
+    else:
+        digits = mant
+    num = int(digits)
+    if exp >= 0:
+        return num * (10**exp), 1
+    return num, 10 ** (-exp)
+
+
+def _within_budget_fraction(cost_bytes: int, budget_bytes: int, fraction: float) -> bool:
+    if cost_bytes <= 0:
+        return True
+    if budget_bytes <= 0 or fraction <= 0.0:
+        return False
+    num, den = _fraction_to_ratio(fraction)
+    return (cost_bytes * den) <= (budget_bytes * num)
+
+
+def allow_dense_short_ram_snapshots(
+    *,
+    est_state_bytes_per_snapshot: int | None,
+    prefix_budget_bytes: int,
+    total_chunks: int,
+    chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+    start_chunks: int = 0,
+    short_prefix_max_tokens: int = DEFAULT_SHORT_PREFIX_MAX_TOKENS,
+    max_dense_state_fraction: float = DEFAULT_MAX_DENSE_STATE_FRACTION,
+    max_single_state_fraction: float | None = DEFAULT_MAX_SINGLE_STATE_FRACTION,
+) -> bool:
+    """Return True iff dense per-chunk RAM snapshots (`stride=1`) fit safely for a short prefix.
+
+    Invariants (`fs-hjug`, `fs-j8im`):
+    - Verified `est_state_bytes_per_snapshot == 0` (pure full-attention / non-GDN model):
+      dense `<= short_prefix_max_tokens` partial-prefix snapshots stay allowed (`0 B` state cost)
+      whenever `prefix_budget_bytes > 0`.
+    - Unknown / unreadable config (`est_state_bytes_per_snapshot is None`):
+      fails safe (`False`) so callers fall back to sparse / leaf-only snapshots.
+    - Non-zero GDN state (`est_state_bytes_per_snapshot > 0`):
+      allowed only when `total_chunks * chunk_tokens <= short_prefix_max_tokens`,
+      `(total_chunks - start_chunks) * est_state_bytes_per_snapshot <= max_dense_state_fraction * prefix_budget_bytes`,
+      and (when provided) `est_state_bytes_per_snapshot <= max_single_state_fraction * prefix_budget_bytes`.
+    """
+    est_bytes = (
+        _validate_non_bool_int("est_state_bytes_per_snapshot", est_state_bytes_per_snapshot, min_value=0)
+        if est_state_bytes_per_snapshot is not None
+        else None
+    )
+    budget = _validate_non_bool_int("prefix_budget_bytes", prefix_budget_bytes, min_value=0)
+    tot_chunks = _validate_non_bool_int("total_chunks", total_chunks, min_value=0)
+    ct = _validate_non_bool_int("chunk_tokens", chunk_tokens, min_value=1)
+    st_chunks = _validate_non_bool_int("start_chunks", start_chunks, min_value=0)
+    short_max = _validate_non_bool_int("short_prefix_max_tokens", short_prefix_max_tokens, min_value=0)
+    dense_frac = _validate_unit_fraction("max_dense_state_fraction", max_dense_state_fraction)
+    single_frac = (
+        _validate_unit_fraction("max_single_state_fraction", max_single_state_fraction)
+        if max_single_state_fraction is not None
+        else None
+    )
+
+    new_chunks = tot_chunks - st_chunks
+    total_tokens = tot_chunks * ct
+    if new_chunks <= 0 or budget <= 0 or total_tokens > short_max:
+        return False
+    if est_bytes is None:
+        return False
+    if est_bytes == 0:
+        return True
+    if single_frac is not None and not _within_budget_fraction(est_bytes, budget, single_frac):
+        return False
+    return _within_budget_fraction(new_chunks * est_bytes, budget, dense_frac)
+
+
+def choose_ram_snapshot_stride(
+    *,
+    est_state_bytes_per_snapshot: int | None,
+    prefix_budget_bytes: int,
+    total_chunks: int,
+    chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+    base_stride: int = DEFAULT_SPARSE_RAM_SNAPSHOT_STRIDE,
+    start_chunks: int = 0,
+    short_prefix_max_tokens: int = DEFAULT_SHORT_PREFIX_MAX_TOKENS,
+    max_dense_state_fraction: float = DEFAULT_MAX_DENSE_STATE_FRACTION,
+    max_single_state_fraction: float | None = DEFAULT_MAX_SINGLE_STATE_FRACTION,
+) -> int:
+    """Choose a budget-aware RAM snapshot stride without the `<= 1024`-tok hybrid GDN RAM cliff.
+
+    - Returns `1` when `allow_dense_short_ram_snapshots(...)` is True (verified `0 B`
+      pure full-attention models or negligible GDN state within `max_dense_state_fraction`).
+    - When `est_state_bytes_per_snapshot == 0` and `prefix_budget_bytes > 0`, returns `base_stride`
+      directly (`0 B` state overhead).
+    - Otherwise (heavy GDN state, unknown/`None` config, or zero budget):
+      returns `base_stride` when `base_stride > 1`, or promotes `base_stride == 1` to a sparse
+      stride covering at least `max(2048, short_prefix_max_tokens)` tokens (`>= 8` chunks) so
+      short prefixes write only a single deepest leaf snapshot and RAM stays monotone in length.
+    """
+    stride = _validate_non_bool_int("base_stride", base_stride, min_value=1)
+    dense_ok = allow_dense_short_ram_snapshots(
+        est_state_bytes_per_snapshot=est_state_bytes_per_snapshot,
+        prefix_budget_bytes=prefix_budget_bytes,
+        total_chunks=total_chunks,
+        chunk_tokens=chunk_tokens,
+        start_chunks=start_chunks,
+        short_prefix_max_tokens=short_prefix_max_tokens,
+        max_dense_state_fraction=max_dense_state_fraction,
+        max_single_state_fraction=max_single_state_fraction,
+    )
+    if dense_ok:
+        return 1
+    if est_state_bytes_per_snapshot == 0 and prefix_budget_bytes > 0:
+        return stride
+    if stride > 1:
+        return stride
+    sparse_tokens = max(2048, short_prefix_max_tokens)
+    sparse_chunks = (sparse_tokens + chunk_tokens - 1) // chunk_tokens
+    return max(DEFAULT_SPARSE_RAM_SNAPSHOT_STRIDE, sparse_chunks)
+
+
+def choose_ram_snapshot_depths(
+    *,
+    est_state_bytes_per_snapshot: int | None,
+    prefix_budget_bytes: int,
+    total_chunks: int,
+    chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+    base_stride: int = DEFAULT_SPARSE_RAM_SNAPSHOT_STRIDE,
+    start_chunks: int = 0,
+    short_prefix_max_tokens: int = DEFAULT_SHORT_PREFIX_MAX_TOKENS,
+    max_dense_state_fraction: float = DEFAULT_MAX_DENSE_STATE_FRACTION,
+    max_single_state_fraction: float | None = DEFAULT_MAX_SINGLE_STATE_FRACTION,
+    include_deepest: bool = True,
+) -> set[int]:
+    """Return 1-based chunk depths in `(start_chunks, total_chunks]` for budget-aware RAM snapshots."""
+    if not isinstance(include_deepest, bool):
+        raise ValueError(f"include_deepest must be a bool, got {include_deepest!r}")
+    stride = choose_ram_snapshot_stride(
+        est_state_bytes_per_snapshot=est_state_bytes_per_snapshot,
+        prefix_budget_bytes=prefix_budget_bytes,
+        total_chunks=total_chunks,
+        chunk_tokens=chunk_tokens,
+        base_stride=base_stride,
+        start_chunks=start_chunks,
+        short_prefix_max_tokens=short_prefix_max_tokens,
+        max_dense_state_fraction=max_dense_state_fraction,
+        max_single_state_fraction=max_single_state_fraction,
+    )
+    if start_chunks >= total_chunks:
+        return set()
+    snap_pos = snapshot_boundaries(
+        start_chunks * chunk_tokens,
+        total_chunks * chunk_tokens,
+        chunk_tokens=chunk_tokens,
+        snapshot_stride=stride,
+        include_deepest=include_deepest,
+    )
+    return {p // chunk_tokens for p in snap_pos}
+
+
 @dataclass(frozen=True)
 class PrefixMatch:
     """Result of walking a token sequence down a `PrefixTree` without mutating LRU counters."""
@@ -263,6 +582,8 @@ class _PrefixNode:
     snapshot_on_disk: bool = False
     sessions: set[str] | None = None
     reclaimable: bool = False
+    is_tail_checkpoint: bool = False
+    tail_session_id: str | None = None
 
     @property
     def total_bytes(self) -> int:
@@ -286,8 +607,10 @@ class PrefixTree:
         max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
         min_header_tokens: int = DEFAULT_MIN_HEADER_TOKENS,
         disk_store: Any | None = None,
+        disk_tail_chunk_size: int = 0,
         max_pinned_ratio: float = DEFAULT_MAX_PINNED_RATIO,
         now_fn: Callable[[], float] | None = None,
+        l1_bf16_codec: str | None = None,
     ) -> None:
         if int(chunk_tokens) <= 0:
             raise ValueError(f"chunk_tokens must be positive, got {chunk_tokens}")
@@ -315,22 +638,38 @@ class PrefixTree:
         self.min_header_tokens = max(1, int(min_header_tokens))
         self.disk_store: Any | None = disk_store
         self.disk_checkpoint_chunks = 0  # By default, only the complete leaf is persisted.
+        if isinstance(disk_tail_chunk_size, bool) or int(disk_tail_chunk_size) < 0:
+            raise ValueError(f"disk_tail_chunk_size must be non-negative, got {disk_tail_chunk_size}")
+        self.disk_tail_chunk_size: int = int(disk_tail_chunk_size)
         self.max_pinned_ratio: float = validate_max_pinned_ratio(max_pinned_ratio)
         self._now_fn: Callable[[], float] = now_fn if now_fn is not None else time.monotonic
+        if l1_bf16_codec not in (None, "splitzip"):
+            raise ValueError(f"l1_bf16_codec must be None or 'splitzip', got {l1_bf16_codec!r}")
+        # Opt-in lossless BF16 compression of >= 512 KiB leaves held in L1 RAM (fs-hgqz); `None` is zero-overhead.
+        self._l1_codec: Any | None = None
+        self._l1_sz: Any | None = None
+        if l1_bf16_codec == "splitzip":
+            from . import splitzip
+
+            self._l1_sz = splitzip
+            self._l1_codec = splitzip.SplitZipCodec()
 
         self._lock = threading.RLock()
         self._nodes: dict[str, _PrefixNode] = {}
+        # Exact count of live RAM children whose `.parent` is currently absent from `_nodes` (e.g. spilled to disk).
+        self._detached_child_counts: dict[str, int] = {}
         self._clock: int = 0
         self._bytes_held: int = 0
         self._recent_outcomes: deque[bool] = deque(maxlen=self.rolling_window)
         self._seen_first_chunks: OrderedDict[str, int] = OrderedDict()
         self._last_admitted_disk_key: str | None = None
         self._disk_origin: dict[str, str] = {}
+        self._disk_origin_sweep_at: int = 4096
         # Optional session-completion tracking (zero allocation when session_id=None).
         self._session_nodes: dict[str, set[str]] = {}
         self._reclaimable_nodes: set[str] = set()
 
-
+        # SALT-bounded `cache_control` breakpoint pins (arXiv:2612.11196v1 + plain LRU arXiv:2609.28870v3).
         self._pinned_entries: dict[str, _PinEntry] = {}
         self._session_pin_keys: dict[tuple[str, str], str] = {}
         self.pin_admissions: int = 0
@@ -339,7 +678,23 @@ class PrefixTree:
         self.pin_expirations: int = 0
         self.pin_supersessions: int = 0
 
+        # Opt-in 3-tier provenance eviction state (AuthorityKV, fs-34pk Part A).
+        # Stays inactive with zero bucket maintenance when `authority_tier=None`.
+        self._authority_tiers: dict[str, int] = {}
+        self._tier_nodes: tuple[dict[str, _PrefixNode], dict[str, _PrefixNode], dict[str, _PrefixNode]] = (
+            {},
+            {},
+            {},
+        )
+        self._tiered_active: bool = False
+        self._in_make_room_tiered_depth: int = 0
+        self.authority_evictions_by_tier: dict[str, int] = {
+            "demoted": 0,
+            "normal": 0,
+            "protected": 0,
+        }
 
+        # Bounded <=4-entry, <chunk_tokens (<256-tok), <8 MiB LRU header cache (fs-xzgh).
         self._headers: OrderedDict[str, tuple[int, Any, int]] = OrderedDict()
         self._header_bytes_held: int = 0
         self.header_hits: int = 0
@@ -353,6 +708,18 @@ class PrefixTree:
         self.matched_but_replayed_tokens: int = 0
         self.evicted_nodes: int = 0
         self.demoted_snapshots: int = 0
+
+        # Evict-first near-tail / turn-boundary checkpoint state (`fs-n20i`, <= 1 tail per chain).
+        self._tail_snapshot_keys: set[str] = set()
+        self.tail_snapshots_attached: int = 0
+        self.tail_snapshots_evicted: int = 0
+        self.tail_snapshots_superseded: int = 0
+        self.tail_snapshots_rejected: int = 0
+
+        if self.disk_store is not None:
+            prune_snaps_fn = getattr(self.disk_store, "prune_orphan_snapshots", None)
+            if callable(prune_snaps_fn):
+                prune_snaps_fn()
         self.reclaimed_nodes: int = 0
 
     @property
@@ -461,8 +828,76 @@ class PrefixTree:
                 closure.update(self._ancestors(k))
         return closure
 
-    def _closure_bytes_unlocked(self, closure: set[str]) -> int:
-        return sum(self._nodes[k].total_bytes for k in closure if k in self._nodes)
+    def _closure_bytes_unlocked(
+        self,
+        closure: set[str],
+        *,
+        exclude_evictable_tails: bool = False,
+        keep_tail_key: str | None = None,
+    ) -> int:
+        if not exclude_evictable_tails:
+            return sum(self._nodes[k].total_bytes for k in closure if k in self._nodes)
+        total = 0
+        for k in closure:
+            node = self._nodes.get(k)
+            if node is None:
+                continue
+            if (
+                k != keep_tail_key
+                and k not in self._pinned_entries
+                and node.is_tail_checkpoint
+                and node.snapshot is not None
+            ):
+                total += node.chunk_bytes
+            else:
+                total += node.total_bytes
+        return total
+
+    def _live_tail_nodes_unlocked(self) -> list[tuple[str, _PrefixNode]]:
+        """Return live evict-first tail `(key, node)` pairs in O(|tails|), pruning stale tracking keys."""
+        if not self._tail_snapshot_keys:
+            return []
+        live: list[tuple[str, _PrefixNode]] = []
+        stale: list[str] = []
+        for tk in self._tail_snapshot_keys:
+            tnode = self._nodes.get(tk)
+            if tnode is None or not tnode.is_tail_checkpoint or tnode.snapshot is None:
+                stale.append(tk)
+                continue
+            if tk in self._pinned_entries:
+                tnode.is_tail_checkpoint = False
+                tnode.tail_session_id = None
+                stale.append(tk)
+                continue
+            live.append((tk, tnode))
+        for tk in stale:
+            self._tail_snapshot_keys.discard(tk)
+        return live
+
+    def _evict_closure_tail_snapshots_unlocked(
+        self,
+        closure: set[str],
+        *,
+        budget: int,
+        extra_bytes: int = 0,
+        keep_tail_key: str | None = None,
+    ) -> int:
+        """Drop evict-first tail snapshots on unpinned ancestors in `closure` until `closure_bytes + extra_bytes <= budget`."""
+        cur_bytes = self._closure_bytes_unlocked(closure)
+        if cur_bytes + extra_bytes <= budget or not self._tail_snapshot_keys:
+            return cur_bytes
+        anc_tails = [
+            (tnode.last_used, tk)
+            for tk, tnode in self._live_tail_nodes_unlocked()
+            if tk in closure and tk != keep_tail_key
+        ]
+        anc_tails.sort(key=lambda item: (item[0], item[1]))
+        for _, tk in anc_tails:
+            if cur_bytes + extra_bytes <= budget:
+                break
+            self._drop_tail_snapshot_unlocked(tk, protected=closure, count_evicted=True)
+            cur_bytes = self._closure_bytes_unlocked(closure)
+        return cur_bytes
 
     def _active_pinned_closure_unlocked(self) -> set[str]:
         if not self._pinned_entries:
@@ -483,6 +918,131 @@ class PrefixTree:
         with self._lock:
             closure = self._active_pinned_closure_unlocked()
             return self._closure_bytes_unlocked(closure)
+
+    @property
+    def reclaimable_bytes(self) -> int:
+        """Non-pinned RAM bytes (tree nodes + headers) reclaimable by elastic/governor shedding (`fs-d1e7`).
+
+        Distinct from ``stats()["reclaimable_bytes"]``, which retains backward-compatible
+        session-reclaimable bytes (``_reclaimable_nodes``) for ``idle_evict.py``; the matching
+        non-pinned figure is also exposed in ``stats()["non_pinned_reclaimable_bytes"]``.
+        """
+        with self._lock:
+            pinned = (
+                self._closure_bytes_unlocked(self._active_pinned_closure_unlocked())
+                if self._pinned_entries
+                else 0
+            )
+            return max(0, (self._bytes_held + self._header_bytes_held) - pinned)
+
+    def authority_tier_of(self, key: str) -> str | None:
+        """Return explicit provenance authority tier for `key`, or `None` if untiered/absent."""
+        with self._lock:
+            rank = self._authority_tiers.get(key)
+            return _AUTHORITY_RANK_NAME[rank] if rank is not None else None
+
+    def _activate_tiered_unlocked(self) -> None:
+        if not self._tiered_active:
+            self._tiered_active = True
+            t0, t1, t2 = self._tier_nodes
+            for k, n in self._nodes.items():
+                if k not in t0 and k not in t1 and k not in t2:
+                    t1[k] = n
+
+    def _deactivate_tiered_unlocked(self) -> None:
+        if self._tiered_active:
+            self._tiered_active = False
+            self._tier_nodes[0].clear()
+            self._tier_nodes[1].clear()
+            self._tier_nodes[2].clear()
+
+    def _apply_authority_tier_unlocked(
+        self,
+        key: str,
+        node: _PrefixNode,
+        authority_tier: str | None,
+        *,
+        session_id: str | None,
+        pin_ttl_seconds: float,
+    ) -> None:
+        if authority_tier is not None:
+            rank = AUTHORITY_TIER_RANK[authority_tier]
+            eff_sid = (str(session_id).strip() or None) if session_id is not None else None
+            if rank == 2:
+                if not self._tiered_active:
+                    self._activate_tiered_unlocked()
+                prev_rank = self._authority_tiers.get(key)
+                if prev_rank is not None and prev_rank != 2:
+                    self._tier_nodes[prev_rank].pop(key, None)
+                elif prev_rank is None:
+                    self._tier_nodes[1].pop(key, None)
+                self._authority_tiers[key] = 2
+                self._tier_nodes[2][key] = node
+                ttl_f = float(pin_ttl_seconds)
+                if eff_sid is not None:
+                    # Prune expired pins before checking whether a deeper pin still covers `key`.
+                    if self._pinned_entries:
+                        self._prune_expired_pins_unlocked()
+                    # Use a dedicated authority pin_slot so authority pins never collide with
+                    # caller `cache_control` slots, and never shrink a deeper active pin whose
+                    # ancestor closure already covers `key`.
+                    auth_slot_ref = (eff_sid, _AUTHORITY_PIN_SLOT)
+                    existing_pin_key = self._session_pin_keys.get(auth_slot_ref)
+                    if (
+                        existing_pin_key is not None
+                        and existing_pin_key != key
+                        and existing_pin_key in self._pinned_entries
+                        and existing_pin_key in self._nodes
+                        and key in self._ancestors(existing_pin_key)
+                    ):
+                        self.pin_key(
+                            existing_pin_key,
+                            ttl_seconds=ttl_f,
+                            session_id=eff_sid,
+                            pin_slot=_AUTHORITY_PIN_SLOT,
+                        )
+                    else:
+                        self.pin_key(
+                            key,
+                            ttl_seconds=ttl_f,
+                            session_id=eff_sid,
+                            pin_slot=_AUTHORITY_PIN_SLOT,
+                        )
+                else:
+                    self.pin_key(key, ttl_seconds=ttl_f, session_id=None, pin_slot=_AUTHORITY_PIN_SLOT)
+            else:
+                # 1. Prune expired pins before checking active pin ownership.
+                if self._pinned_entries:
+                    self._prune_expired_pins_unlocked()
+                # 2. Detach ONLY the caller's authority pin slot (session-scoped or anonymous) so
+                #    explicit caller `cache_control` pins are never silently cleared by a downgrade.
+                if eff_sid is not None:
+                    self.unpin_key(key, session_id=eff_sid, pin_slot=_AUTHORITY_PIN_SLOT)
+                else:
+                    self.unpin_key(key, session_id=None, pin_slot=_AUTHORITY_PIN_SLOT)
+                # 3. Refuse downgrade if `key` remains protected by ANY active pin closure
+                #    (including multi-chunk descendants `k1 -> k2` pinned by another session).
+                active_pinned = self._active_pinned_closure_unlocked() if self._pinned_entries else set()
+                if key not in active_pinned:
+                    if not self._tiered_active:
+                        self._activate_tiered_unlocked()
+                    prev_rank = self._authority_tiers.get(key)
+                    if prev_rank is not None and prev_rank != rank:
+                        self._tier_nodes[prev_rank].pop(key, None)
+                    elif prev_rank is None:
+                        self._tier_nodes[1].pop(key, None)
+                    self._authority_tiers[key] = rank
+                    self._tier_nodes[rank][key] = node
+                elif self._tiered_active:
+                    # Keep newly re-inserted RAM nodes (e.g., a spilled ancestor re-inserted while
+                    # a descendant is pinned) tracked in `_tier_nodes` so they never become ghost nodes.
+                    t0, t1, t2 = self._tier_nodes
+                    if key not in t0 and key not in t1 and key not in t2:
+                        self._tier_nodes[self._authority_tiers.get(key, 1)][key] = node
+        elif self._tiered_active:
+            t0, t1, t2 = self._tier_nodes
+            if key not in t0 and key not in t1 and key not in t2:
+                self._tier_nodes[self._authority_tiers.get(key, 1)][key] = node
 
     def _lru_demotion_order_unlocked(self, *, exclude: set[str] = frozenset()) -> list[str]:
         """Order pinned keys from least-recently-used to most-recently-used (plain LRU)."""
@@ -522,12 +1082,36 @@ class PrefixTree:
         eff_sid = (str(session_id).strip() or None) if session_id is not None else None
         eff_slot = (str(pin_slot).strip() or "default") if pin_slot is not None else "default"
         slot_ref: tuple[str, str] | None = (eff_sid, eff_slot) if eff_sid is not None else None
+        is_anon_authority = slot_ref is None and eff_slot == _AUTHORITY_PIN_SLOT
+        is_anon_caller = slot_ref is None and not is_anon_authority
 
         with self._lock:
             self._prune_expired_pins_unlocked()
             budget = self.pin_byte_budget
             node = self._nodes.get(key)
             if node is None:
+                ds = self.disk_store
+                is_intact_fn = getattr(ds, "is_chain_intact", None) if ds is not None else None
+                disk_chain_intact = bool(callable(is_intact_fn) and is_intact_fn(key))
+                if not disk_chain_intact:
+                    has_intact_fc_fn = (
+                        getattr(ds, "has_intact_chain_for_first_chunk", None) if ds is not None else None
+                    )
+                    if not (callable(has_intact_fc_fn) and has_intact_fc_fn(key)):
+                        self._sync_disk_unpin_unlocked(key)
+                    if ds is not None:
+                        peek_fn = getattr(ds, "peek", None)
+                        pmeta = peek_fn(key) if callable(peek_fn) else None
+                        if pmeta is None:
+                            peek_snap_fn = getattr(ds, "peek_snapshot", None)
+                            pmeta = peek_snap_fn(key) if callable(peek_snap_fn) else None
+                        if (
+                            pmeta is not None
+                            and getattr(pmeta, "first_chunk_key", None)
+                            and pmeta.first_chunk_key != key
+                            and not (callable(has_intact_fc_fn) and has_intact_fc_fn(pmeta.first_chunk_key))
+                        ):
+                            self._sync_disk_unpin_unlocked(pmeta.first_chunk_key)
                 self.pin_rejections += 1
                 return PinOutcome(
                     admitted=False,
@@ -536,10 +1120,35 @@ class PrefixTree:
                     pin_byte_budget=budget,
                     reason="missing_key",
                 )
+            ds = self.disk_store
+            has_intact_fc_fn = (
+                getattr(ds, "has_intact_chain_for_first_chunk", None) if ds is not None else None
+            )
+            if node.snapshot_on_disk and ds is not None and ds.peek_snapshot(key) is None:
+                node.snapshot_on_disk = False
+            if self._is_empty_ram_placeholder(node):
+                fkey_ph = node.first_chunk_key or key
+                if not (callable(has_intact_fc_fn) and has_intact_fc_fn(fkey_ph)):
+                    self._sync_disk_unpin_unlocked(fkey_ph)
+                self.pin_rejections += 1
+                return PinOutcome(
+                    admitted=False,
+                    key=key,
+                    pinned_bytes_held=self._closure_bytes_unlocked(self._active_pinned_closure_unlocked()),
+                    pin_byte_budget=budget,
+                    reason="empty_placeholder",
+                )
 
             chain = self._ancestors(key)
-            chain_bytes = self._closure_bytes_unlocked(chain)
-            if budget <= 0 or chain_bytes > budget:
+            durable_chain_bytes = self._closure_bytes_unlocked(
+                chain,
+                exclude_evictable_tails=True,
+                keep_tail_key=key,
+            )
+            if budget <= 0 or durable_chain_bytes > budget:
+                fkey_ov = node.first_chunk_key or key
+                if not (callable(has_intact_fc_fn) and has_intact_fc_fn(fkey_ov)):
+                    self._sync_disk_unpin_unlocked(fkey_ov)
                 self.pin_rejections += 1
                 return PinOutcome(
                     admitted=False,
@@ -565,7 +1174,11 @@ class PrefixTree:
                     old_entry = self._pinned_entries.get(old_key)
                     if old_entry is not None:
                         old_entry.session_slots.discard(slot_ref)
-                        if not old_entry.anonymous_pinned and not old_entry.session_slots:
+                        if (
+                            not old_entry.anonymous_pinned
+                            and not old_entry.authority_anonymous_pinned
+                            and not old_entry.session_slots
+                        ):
                             old_entry_removed = self._pinned_entries.pop(old_key, None)
                             self.pin_supersessions += 1
                             superseded_disk_fkey = old_entry.first_chunk_key
@@ -575,10 +1188,18 @@ class PrefixTree:
             if key in self._pinned_entries:
                 existing = self._pinned_entries[key]
                 if slot_ref is None:
-                    other_held = bool(existing.session_slots)
-                    existing.anonymous_pinned = True
+                    if is_anon_authority:
+                        other_held = existing.anonymous_pinned or bool(existing.session_slots)
+                        existing.authority_anonymous_pinned = True
+                    else:
+                        other_held = existing.authority_anonymous_pinned or bool(existing.session_slots)
+                        existing.anonymous_pinned = True
                 else:
-                    other_held = existing.anonymous_pinned or any(s != slot_ref for s in existing.session_slots)
+                    other_held = (
+                        existing.anonymous_pinned
+                        or existing.authority_anonymous_pinned
+                        or any(s != slot_ref for s in existing.session_slots)
+                    )
                     existing.session_slots.add(slot_ref)
                     self._session_pin_keys[slot_ref] = key
                 existing.pinned_clock = self._clock
@@ -598,7 +1219,12 @@ class PrefixTree:
 
             demoted: list[str] = []
             projected_keys = list(self._pinned_entries.keys()) + [key]
-            projected_bytes = self._closure_bytes_unlocked(self._closure_for_keys_unlocked(projected_keys))
+            projected_closure = self._closure_for_keys_unlocked(projected_keys)
+            projected_bytes = self._evict_closure_tail_snapshots_unlocked(
+                projected_closure,
+                budget=budget,
+                keep_tail_key=key,
+            )
             if projected_bytes > budget:
                 for vic_key in self._lru_demotion_order_unlocked():
                     if projected_bytes <= budget:
@@ -609,7 +1235,8 @@ class PrefixTree:
                         self.pin_demotions += 1
                         self._sync_disk_unpin_unlocked(vic_entry.first_chunk_key)
                     projected_keys = list(self._pinned_entries.keys()) + [key]
-                    projected_bytes = self._closure_bytes_unlocked(self._closure_for_keys_unlocked(projected_keys))
+                    projected_closure = self._closure_for_keys_unlocked(projected_keys)
+                    projected_bytes = self._closure_bytes_unlocked(projected_closure)
 
             if projected_bytes > budget:
                 if slot_ref is not None and old_key is not None and old_key != key:
@@ -621,6 +1248,8 @@ class PrefixTree:
                     elif old_entry_shared is not None:
                         old_entry_shared.session_slots.add(slot_ref)
                         self._session_pin_keys[slot_ref] = old_key
+                if not (callable(has_intact_fc_fn) and has_intact_fc_fn(fkey)):
+                    self._sync_disk_unpin_unlocked(fkey)
                 self.pin_rejections += 1
                 return PinOutcome(
                     admitted=False,
@@ -637,9 +1266,12 @@ class PrefixTree:
                 pinned_clock=self._clock,
                 expires_at_mono=now + eff_ttl,
                 ttl_seconds=eff_ttl,
-                anonymous_pinned=(slot_ref is None),
+                anonymous_pinned=is_anon_caller,
+                authority_anonymous_pinned=is_anon_authority,
                 session_slots=({slot_ref} if slot_ref is not None else set()),
             )
+            if node.is_tail_checkpoint:
+                self._unregister_tail_key_unlocked(key, node)
             if slot_ref is not None:
                 self._session_pin_keys[slot_ref] = key
             self.pin_admissions += 1
@@ -667,6 +1299,15 @@ class PrefixTree:
         """Explicitly unpin `key` (or detach a single `(session_id, pin_slot)` reference)."""
         with self._lock:
             if session_id is None:
+                if pin_slot is not None and str(pin_slot).strip() == _AUTHORITY_PIN_SLOT:
+                    entry = self._pinned_entries.get(key)
+                    if entry is None or not entry.authority_anonymous_pinned:
+                        return False
+                    entry.authority_anonymous_pinned = False
+                    if not entry.anonymous_pinned and not entry.session_slots:
+                        self._remove_pin_entry_unlocked(key)
+                        self._sync_disk_unpin_unlocked(entry.first_chunk_key)
+                    return True
                 entry = self._remove_pin_entry_unlocked(key)
                 if entry is None:
                     return False
@@ -683,7 +1324,11 @@ class PrefixTree:
             entry.session_slots.discard(slot_ref)
             if self._session_pin_keys.get(slot_ref) == key:
                 self._session_pin_keys.pop(slot_ref, None)
-            if not entry.anonymous_pinned and not entry.session_slots:
+            if (
+                not entry.anonymous_pinned
+                and not entry.authority_anonymous_pinned
+                and not entry.session_slots
+            ):
                 self._pinned_entries.pop(key, None)
                 self._sync_disk_unpin_unlocked(entry.first_chunk_key)
             return True
@@ -708,7 +1353,16 @@ class PrefixTree:
             ct = self.chunk_tokens
             eff_len = len(tokens) if breakpoint_tokens is None else min(len(tokens), int(breakpoint_tokens))
             max_chunks = eff_len // ct
+            ds = self.disk_store
             if max_chunks <= 0:
+                if ct > 0 and len(tokens) >= ct:
+                    first_toks = tuple(int(t) for t in tokens[:ct])
+                    first_key = chain_key(ROOT_KEY, first_toks)
+                    has_intact_fc_fn = (
+                        getattr(ds, "has_intact_chain_for_first_chunk", None) if ds is not None else None
+                    )
+                    if not (callable(has_intact_fc_fn) and has_intact_fc_fn(first_key)):
+                        self._sync_disk_unpin_unlocked(first_key)
                 self.pin_rejections += 1
                 return PinOutcome(
                     admitted=False,
@@ -725,9 +1379,38 @@ class PrefixTree:
                 node = self._nodes.get(cur_key)
                 if node is None or node.tokens != chunk_tup:
                     break
-                deepest_key = cur_key
+                if (
+                    node.snapshot is None
+                    and node.snapshot_on_disk
+                    and ds is not None
+                    and ds.peek_snapshot(cur_key) is None
+                ):
+                    node.snapshot_on_disk = False
+                if not self._is_empty_ram_placeholder(node):
+                    deepest_key = cur_key
 
             if deepest_key is None:
+                first_toks = tuple(int(t) for t in tokens[:ct])
+                first_key = chain_key(ROOT_KEY, first_toks)
+                has_intact_disk_chain = False
+                if ds is not None:
+                    has_intact_fc_fn = getattr(ds, "has_intact_chain_for_first_chunk", None)
+                    if callable(has_intact_fc_fn) and has_intact_fc_fn(first_key):
+                        has_intact_disk_chain = True
+                    else:
+                        is_intact_fn = getattr(ds, "is_chain_intact", None)
+                        if callable(is_intact_fn):
+                            ck_walk = ROOT_KEY
+                            for d_idx in range(len(tokens) // ct):
+                                ck_walk = chain_key(
+                                    ck_walk,
+                                    tuple(int(t) for t in tokens[d_idx * ct : (d_idx + 1) * ct]),
+                                )
+                                if is_intact_fn(ck_walk):
+                                    has_intact_disk_chain = True
+                                    break
+                if not has_intact_disk_chain:
+                    self._sync_disk_unpin_unlocked(first_key)
                 self.pin_rejections += 1
                 return PinOutcome(
                     admitted=False,
@@ -836,9 +1519,289 @@ class PrefixTree:
             if node.reclaimable:
                 node.reclaimable = False
                 self._reclaimable_nodes.discard(cur)
-            if node.snapshot_on_disk and ds is not None:
+            if ds is not None and (
+                node.snapshot_on_disk
+                or ds.peek(cur) is not None
+                or ds.peek_snapshot(cur) is not None
+            ):
                 ds.tag_session(cur, sid)
             cur = node.parent
+
+    def _untag_node_and_ancestors_unlocked(self, key: str) -> bool:
+        """Upgrade `key` and its RAM+disk ancestors to shared untagged ownership (`sessions=None`)."""
+        ds = self.disk_store
+        untag_disk_fn = getattr(ds, "untag_session", None) if ds is not None else None
+        tag_disk_fn = getattr(ds, "tag_session", None) if ds is not None else None
+
+        def _untag_disk(ck: str) -> None:
+            if callable(untag_disk_fn):
+                untag_disk_fn(ck)
+            elif callable(tag_disk_fn):
+                tag_disk_fn(ck, None)
+
+        cur: str | None = key
+        seen: set[str] = set()
+        touched = False
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            node = self._nodes.get(cur)
+            if node is None:
+                if ds is not None:
+                    _untag_disk(cur)
+                break
+            touched = True
+            if node.sessions is not None or node.reclaimable:
+                self._untag_node_unlocked(cur, node)
+            if ds is not None:
+                _untag_disk(cur)
+            cur = node.parent
+        return touched
+
+    def tag_key_session(self, key: str, session_id: str | None) -> bool:
+        """Attach `session_id` (or upgrade to shared untagged ownership when `None`) on `key` and its ancestors."""
+        with self._lock:
+            ds = self.disk_store
+            if session_id is None:
+                touched = self._untag_node_and_ancestors_unlocked(key)
+                if touched:
+                    return True
+                if ds is not None:
+                    return bool(
+                        (callable(getattr(ds, "contains", None)) and ds.contains(key))
+                        or (callable(getattr(ds, "peek_snapshot", None)) and ds.peek_snapshot(key) is not None)
+                    )
+                return False
+            sid = str(session_id)
+            self._tag_node_and_ancestors_unlocked(key, sid)
+            if ds is not None and callable(getattr(ds, "tag_session", None)):
+                ds.tag_session(key, sid)
+            if key in self._nodes:
+                return True
+            if ds is not None:
+                return bool(
+                    (callable(getattr(ds, "contains", None)) and ds.contains(key))
+                    or (callable(getattr(ds, "peek_snapshot", None)) and ds.peek_snapshot(key) is not None)
+                )
+            return False
+
+    def _unregister_tail_key_unlocked(self, key: str, node: _PrefixNode) -> None:
+        """Clear `is_tail_checkpoint` and remove `key` from `_tail_snapshot_keys` if tracked."""
+        if node.is_tail_checkpoint:
+            node.is_tail_checkpoint = False
+        node.tail_session_id = None
+        self._tail_snapshot_keys.discard(key)
+
+    def _drop_tail_snapshot_unlocked(
+        self,
+        key: str,
+        *,
+        protected: set[str] | None = None,
+        count_evicted: bool = False,
+        count_superseded: bool = False,
+    ) -> int:
+        """Drop an evict-first tail snapshot payload while keeping interior `node.chunk` and descendants intact."""
+        node = self._nodes.get(key)
+        if key in self._pinned_entries:
+            if node is not None and node.is_tail_checkpoint:
+                node.is_tail_checkpoint = False
+            self._tail_snapshot_keys.discard(key)
+            return 0
+        if node is None or not node.is_tail_checkpoint:
+            self._tail_snapshot_keys.discard(key)
+            return 0
+        freed = 0
+        old_snap = node.snapshot
+        if old_snap is not None:
+            freed = int(node.snapshot_bytes)
+            self._bytes_held = max(0, self._bytes_held - freed)
+            node.snapshot = None
+            node.snapshot_bytes = 0
+            _release_payload(old_snap)
+        self._unregister_tail_key_unlocked(key, node)
+        if count_evicted:
+            self.tail_snapshots_evicted += 1
+        if count_superseded:
+            self.tail_snapshots_superseded += 1
+        prot = protected if protected is not None else set()
+        if key not in prot and node.children == 0 and self._is_empty_ram_placeholder(node):
+            pruned_rank = self._authority_tiers.get(key, 1) if self._in_make_room_tiered_depth > 0 else None
+            self._nodes.pop(key, None)
+            self._untag_node_unlocked(key, node)
+            self._unlink_ram_node_unlocked(key, node)
+            self._prune_disk_origin_key_unlocked(key)
+            self._prune_orphaned_snapshot_unlocked(key)
+            self.evicted_nodes += 1
+            if pruned_rank is not None:
+                self.authority_evictions_by_tier[_AUTHORITY_RANK_NAME[pruned_rank]] += 1
+            self._prune_orphan_empty_parents_unlocked(node.parent, prot)
+        return freed
+
+    def promote_tail_snapshot(self, key: str) -> bool:
+        """Promote an evict-first tail snapshot at `key` into a regular durable snapshot."""
+        with self._lock:
+            node = self._nodes.get(key)
+            if node is None or not node.is_tail_checkpoint or node.snapshot is None:
+                return False
+            self._unregister_tail_key_unlocked(key, node)
+            return True
+
+    def _unlink_ram_node_unlocked(self, key: str, node: _PrefixNode) -> None:
+        """Reconcile parent, detached-child, tail-key, and optional 3-tier bucket state after popping `key` from `self._nodes`."""
+        self._unregister_tail_key_unlocked(key, node)
+        if node.children > 0:
+            self._detached_child_counts[key] = self._detached_child_counts.get(key, 0) + node.children
+        parent = node.parent
+        if parent is not None:
+            pnode = self._nodes.get(parent)
+            if pnode is not None:
+                pnode.children = max(0, pnode.children - 1)
+            elif self._detached_child_counts:
+                rem = self._detached_child_counts.get(parent, 0) - 1
+                if rem > 0:
+                    self._detached_child_counts[parent] = rem
+                else:
+                    self._detached_child_counts.pop(parent, None)
+        if self._tiered_active:
+            old_rank = self._authority_tiers.pop(key, None)
+            if old_rank is not None:
+                self._tier_nodes[old_rank].pop(key, None)
+            else:
+                self._tier_nodes[1].pop(key, None)
+            # Defer deactivation while inside `_make_room_tiered` so untiered nodes in `_tier_nodes[1]`
+            # remain visible for subsequent eviction iterations (prevents mixed-tier admission deadlock).
+            if not self._authority_tiers and self._in_make_room_tiered_depth == 0:
+                self._deactivate_tiered_unlocked()
+
+    def _prune_disk_origin_key_unlocked(self, key: str) -> None:
+        """Drop `key` from `_disk_origin` when its backing disk tip is no longer resident on disk."""
+        if not self._disk_origin:
+            return
+        tip = self._disk_origin.get(key)
+        if tip is None:
+            return
+        ds = self.disk_store
+        contains_fn = getattr(ds, "contains", None) if ds is not None else None
+        if not callable(contains_fn) or not contains_fn(tip):
+            self._disk_origin.pop(key, None)
+
+    def _prune_orphaned_snapshot_unlocked(self, key: str) -> bool:
+        """Unlink a stale `.pfxs` sidecar at `key` when `key` is absent from RAM and lacks an intact disk chain."""
+        ds = self.disk_store
+        if ds is None or key in self._nodes:
+            return False
+        peek_snap_fn = getattr(ds, "peek_snapshot", None)
+        is_intact_fn = getattr(ds, "is_chain_intact", None)
+        delete_snap_fn = getattr(ds, "delete_snapshot", None)
+        if (
+            callable(peek_snap_fn)
+            and callable(delete_snap_fn)
+            and peek_snap_fn(key) is not None
+            and (not callable(is_intact_fn) or not is_intact_fn(key))
+        ):
+            return bool(delete_snap_fn(key))
+        return False
+
+    def _prune_stale_unowned_snapshot_unlocked(self, key: str, node: _PrefixNode) -> bool:
+        """Unlink a stale `.pfxs` sidecar at `key` when `node` does not own it and no intact `.pfxd` backs it."""
+        ds = self.disk_store
+        if ds is None or node.snapshot_on_disk:
+            return False
+        peek_snap_fn = getattr(ds, "peek_snapshot", None)
+        is_intact_fn = getattr(ds, "is_chain_intact", None)
+        delete_snap_fn = getattr(ds, "delete_snapshot", None)
+        if (
+            callable(peek_snap_fn)
+            and callable(delete_snap_fn)
+            and peek_snap_fn(key) is not None
+            and (not callable(is_intact_fn) or not is_intact_fn(key))
+        ):
+            return bool(delete_snap_fn(key))
+        return False
+
+    def _prune_orphaned_ram_descendants_unlocked(self, root_key: str) -> int:
+        """Prune stale RAM descendants hanging off absent `root_key` when its disk chain is no longer intact."""
+        if root_key not in self._detached_child_counts:
+            self._prune_orphaned_snapshot_unlocked(root_key)
+            return 0
+        children_by_parent: dict[str, list[str]] = {}
+        for nk, nd in self._nodes.items():
+            if nd.parent is not None:
+                children_by_parent.setdefault(nd.parent, []).append(nk)
+
+        descendants: list[str] = []
+        stack = list(children_by_parent.get(root_key, ()))
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            descendants.append(cur)
+            kids = children_by_parent.get(cur)
+            if kids:
+                stack.extend(kids)
+
+        # Pop deepest descendants first so children always unlink before their parents.
+        descendants.sort(key=lambda dk: self._nodes[dk].depth, reverse=True)
+        pruned = 0
+        for dk in descendants:
+            node = self._nodes.pop(dk, None)
+            if node is None:
+                continue
+            self._untag_node_unlocked(dk, node)
+            self._unlink_ram_node_unlocked(dk, node)
+            self._prune_disk_origin_key_unlocked(dk)
+            entry = self._remove_pin_entry_unlocked(dk)
+            if entry is not None:
+                self._sync_disk_unpin_unlocked(entry.first_chunk_key)
+            self._bytes_held = max(0, self._bytes_held - node.total_bytes)
+            self.evicted_nodes += 1
+            self._prune_orphaned_snapshot_unlocked(dk)
+            _release_payload(node.chunk)
+            _release_payload(node.snapshot)
+            pruned += 1
+        self._detached_child_counts.pop(root_key, None)
+        self._prune_orphaned_snapshot_unlocked(root_key)
+        return pruned
+
+    def _prune_orphan_empty_parents_unlocked(
+        self,
+        parent_key: str | None,
+        protected: set[str],
+        *,
+        count_reclaimed: bool = False,
+    ) -> int:
+        """Cascade-prune newly childless, unprotected empty RAM placeholder ancestors in O(D)."""
+        pruned = 0
+        ds = self.disk_store
+        cur = parent_key
+        seen: set[str] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            if cur in protected:
+                break
+            pnode = self._nodes.get(cur)
+            if pnode is None or pnode.children != 0:
+                break
+            if pnode.snapshot_on_disk and ds is not None and ds.peek_snapshot(cur) is None:
+                pnode.snapshot_on_disk = False
+            if not self._is_empty_ram_placeholder(pnode):
+                break
+            is_reclaimable = pnode.reclaimable
+            pruned_rank = self._authority_tiers.get(cur, 1) if self._in_make_room_tiered_depth > 0 else None
+            self._nodes.pop(cur)
+            self._untag_node_unlocked(cur, pnode)
+            self._unlink_ram_node_unlocked(cur, pnode)
+            self._prune_disk_origin_key_unlocked(cur)
+            self._prune_orphaned_snapshot_unlocked(cur)
+            self.evicted_nodes += 1
+            if pruned_rank is not None:
+                self.authority_evictions_by_tier[_AUTHORITY_RANK_NAME[pruned_rank]] += 1
+            if count_reclaimed and is_reclaimable:
+                self.reclaimed_nodes += 1
+            pruned += 1
+            cur = pnode.parent
+        return pruned
 
     def _untag_node_unlocked(self, key: str, node: _PrefixNode) -> None:
         if node.reclaimable:
@@ -874,28 +1837,39 @@ class PrefixTree:
             reclaimed_ram = 0
             if evict and self._reclaimable_nodes:
                 pinned_closure = self._active_pinned_closure_unlocked() if self._pinned_entries else set()
-                changed = True
-                while changed and self._reclaimable_nodes:
-                    changed = False
-                    for k in list(self._reclaimable_nodes):
-                        if k in pinned_closure:
-                            continue
-                        node = self._nodes.get(k)
-                        if node is None:
-                            self._reclaimable_nodes.discard(k)
-                            continue
-                        if node.children == 0 and node.reclaimable:
-                            self._nodes.pop(k)
-                            self._reclaimable_nodes.discard(k)
-                            if node.parent is not None and node.parent in self._nodes:
-                                self._nodes[node.parent].children = max(0, self._nodes[node.parent].children - 1)
-                            self._bytes_held = max(0, self._bytes_held - node.total_bytes)
-                            self.evicted_nodes += 1
-                            self.reclaimed_nodes += 1
-                            reclaimed_ram += 1
-                            _release_payload(node.chunk)
-                            _release_payload(node.snapshot)
-                            changed = True
+                ready: list[str] = []
+                for k in list(self._reclaimable_nodes):
+                    node = self._nodes.get(k)
+                    if node is None:
+                        self._reclaimable_nodes.discard(k)
+                        continue
+                    if k not in pinned_closure and node.children == 0 and node.reclaimable:
+                        ready.append(k)
+                while ready:
+                    k = ready.pop()
+                    if k in pinned_closure:
+                        continue
+                    node = self._nodes.get(k)
+                    if node is None:
+                        self._reclaimable_nodes.discard(k)
+                        continue
+                    if node.children == 0 and node.reclaimable:
+                        self._nodes.pop(k)
+                        self._reclaimable_nodes.discard(k)
+                        self._unlink_ram_node_unlocked(k, node)
+                        self._prune_disk_origin_key_unlocked(k)
+                        self._prune_orphaned_snapshot_unlocked(k)
+                        self._bytes_held = max(0, self._bytes_held - node.total_bytes)
+                        self.evicted_nodes += 1
+                        self.reclaimed_nodes += 1
+                        reclaimed_ram += 1
+                        _release_payload(node.chunk)
+                        _release_payload(node.snapshot)
+                        pk = node.parent
+                        if pk is not None and pk not in pinned_closure:
+                            pnode = self._nodes.get(pk)
+                            if pnode is not None and pnode.children == 0 and pnode.reclaimable:
+                                ready.append(pk)
             ds = self.disk_store
             disk_count = int(ds.release_session(sid, evict=evict)) if ds is not None else 0
             return (reclaimed_ram if evict else marked) + disk_count
@@ -918,7 +1892,11 @@ class PrefixTree:
 
         if snapshot is None:
             if node.snapshot is None:
-                return bool(node.snapshot_on_disk and ds.peek_snapshot(node_key) is not None)
+                if node.snapshot_on_disk:
+                    if ds.peek_snapshot(node_key) is not None:
+                        return True
+                    node.snapshot_on_disk = False
+                return False
             snap_obj = node.snapshot
             snap_sz = node.snapshot_bytes
             clear_ram = True
@@ -932,6 +1910,7 @@ class PrefixTree:
             snap_obj = snapshot
             clear_ram = node.snapshot is not None
 
+        self._prune_stale_unowned_snapshot_unlocked(node_key, node)
         wrote = ds.put_snapshot(
             chain_key=node_key,
             first_chunk_key=node.first_chunk_key or node_key,
@@ -951,6 +1930,7 @@ class PrefixTree:
             self._bytes_held = max(0, self._bytes_held - node.snapshot_bytes)
             node.snapshot = None
             node.snapshot_bytes = 0
+            self._unregister_tail_key_unlocked(node_key, node)
             _release_payload(old_snap)
         node.snapshot_on_disk = True
         self.demoted_snapshots += 1
@@ -979,37 +1959,64 @@ class PrefixTree:
         cur: str | None = key
         seen: set[str] = set()
         ds = self.disk_store
+        expected_depth: int | None = None
         while cur is not None:
             if cur in seen:
                 return False
             seen.add(cur)
             node = self._nodes.get(cur)
             if node is not None:
+                if expected_depth is not None and node.depth != expected_depth:
+                    return False
                 if node.parent is None:
                     return node.depth == 1
+                expected_depth = node.depth - 1
                 cur = node.parent
                 continue
             if ds is None:
                 return False
+            pmeta = ds.peek(cur)
+            if pmeta is None:
+                return False
+            if expected_depth is not None and pmeta.end_depth != expected_depth:
+                return False
             return bool(ds.is_chain_intact(cur))
         return False
+
+    @staticmethod
+    def _is_empty_ram_placeholder(node: _PrefixNode) -> bool:
+        """Return True for structural RAM placeholders (`chunk == ()`, zero bytes, no RAM/sidecar snapshot)."""
+        return (
+            node.chunk_bytes == 0
+            and isinstance(node.chunk, tuple)
+            and len(node.chunk) == 0
+            and node.snapshot is None
+            and not node.snapshot_on_disk
+        )
 
     def has_snapshot(self, key: str) -> bool:
         with self._lock:
             node = self._nodes.get(key)
-            if node is not None and node.snapshot is not None:
-                return True
             ds = self.disk_store
+            if node is not None and node.snapshot is not None:
+                if ds is not None and node.parent is not None:
+                    return self._ram_or_disk_chain_intact_unlocked(key)
+                return True
             if ds is None:
                 return False
-            if node is not None and ds.has_snapshot(key):
-                return self._ram_or_disk_chain_intact_unlocked(key)
+            if node is not None:
+                if node.snapshot_on_disk:
+                    if ds.peek_snapshot(key) is not None:
+                        return self._ram_or_disk_chain_intact_unlocked(key)
+                    node.snapshot_on_disk = False
+                if not self._is_empty_ram_placeholder(node):
+                    return False
             meta = ds.peek(key)
             if meta is not None and (meta.has_snapshot or ds.peek_snapshot(key) is not None):
                 return bool(ds.is_chain_intact(key))
             return False
 
-    def _assemble_chain_from_ram_or_disk(
+    def _assemble_disk_chain_unlocked(
         self,
         tip_key: str,
         cand_tokens: list[tuple[int, ...]],
@@ -1018,75 +2025,9 @@ class PrefixTree:
         needs_snapshot: bool,
         restore_deepest_snapshot_from_disk: bool = True,
     ) -> tuple[tuple[str, ...], tuple[Any, ...], Any, int] | None:
-        """Return verified keys, chunks, snapshot and number of chunks loaded from disk."""
+        """Assemble a complete chain strictly from `PrefixDiskStore` segments ending at `tip_key`."""
         ds = self.disk_store
         assert ds is not None
-        # Walk RAM nodes backward from tip_key
-        ram_nodes: list[_PrefixNode] = []
-        cur: str | None = tip_key
-        seen: set[str] = set()
-        while cur is not None:
-            if cur in seen:
-                return None
-            seen.add(cur)
-            node = self._nodes.get(cur)
-            if node is None:
-                break
-            d_idx = node.depth - 1
-            if d_idx < 0 or d_idx >= len(cand_tokens) or node.tokens != cand_tokens[d_idx]:
-                return None
-            ram_nodes.append(node)
-            cur = node.parent
-
-        ram_nodes.reverse()
-        if ram_nodes:
-            # Verify endpoint snapshot availability (in-RAM OR O(1) single-snapshot SSD reload)
-            tip_node = ram_nodes[-1]
-            load_snap_from_disk = False
-            if needs_snapshot and tip_node.snapshot is None:
-                if not restore_deepest_snapshot_from_disk or not ds.has_snapshot(tip_key):
-                    return None
-                load_snap_from_disk = True
-            disk_tail_key = cur  # None if RAM reaches root, else disk parent key
-            if disk_tail_key is None:
-                if ram_nodes[0].depth != 1:
-                    return None
-                all_chunks = tuple(n.chunk for n in ram_nodes)
-                depth = tip_node.depth
-            else:
-                seg_metas = ds.collect_chain_keys(disk_tail_key)
-                if not seg_metas or seg_metas[-1].end_depth != ram_nodes[0].depth - 1:
-                    return None
-                disk_chunks: list[Any] = []
-                for sm in seg_metas:
-                    seg = ds.get(sm.chain_key, load_snapshot=False)
-                    if seg is None:
-                        return None
-                    expected_toks = tuple(cand_tokens[sm.start_depth - 1 : sm.end_depth])
-                    if seg.tokens != expected_toks:
-                        return None
-                    disk_chunks.extend(seg.chunks)
-                all_chunks = tuple(disk_chunks) + tuple(n.chunk for n in ram_nodes)
-                depth = tip_node.depth
-                if len(all_chunks) != depth:
-                    return None
-            if needs_snapshot:
-                if load_snap_from_disk:
-                    snap_val = ds.get_snapshot(
-                        tip_key,
-                        expected_depth=depth,
-                        expected_tokens=cand_tokens[depth - 1],
-                    )
-                    if snap_val is None:
-                        tip_node.snapshot_on_disk = False
-                        return None
-                else:
-                    snap_val = tip_node.snapshot
-            else:
-                snap_val = None
-            return (tuple(cand_keys[:depth]), all_chunks, snap_val, depth - len(ram_nodes))
-
-        # Entire chain lives on disk ending at tip_key
         seg_metas = ds.collect_chain_keys(tip_key)
         if not seg_metas:
             return None
@@ -1096,8 +2037,8 @@ class PrefixTree:
             if not restore_deepest_snapshot_from_disk or ds.peek_snapshot(tip_key) is None:
                 return None
             snap_in_sidecar = True
-        disk_chunks = []
-        snap_val = None
+        disk_chunks: list[Any] = []
+        snap_val: Any = None
         for i, sm in enumerate(seg_metas):
             is_last = i == len(seg_metas) - 1
             seg = ds.get(sm.chain_key, load_snapshot=(needs_snapshot and is_last and not snap_in_sidecar))
@@ -1121,6 +2062,135 @@ class PrefixTree:
             if snap_val is None:
                 return None
         return (tuple(cand_keys[:depth]), tuple(disk_chunks), snap_val, depth)
+
+    def _assemble_chain_from_ram_or_disk(
+        self,
+        tip_key: str,
+        cand_tokens: list[tuple[int, ...]],
+        cand_keys: list[str],
+        *,
+        needs_snapshot: bool,
+        restore_deepest_snapshot_from_disk: bool = True,
+    ) -> tuple[tuple[str, ...], tuple[Any, ...], Any, int] | None:
+        """Return verified keys, chunks, snapshot and number of chunks loaded from disk."""
+        ds = self.disk_store
+        assert ds is not None
+
+        tip_ram = self._nodes.get(tip_key)
+        if (
+            tip_ram is not None
+            and tip_ram.snapshot is None
+            and tip_ram.snapshot_on_disk
+            and ds.peek_snapshot(tip_key) is None
+        ):
+            tip_ram.snapshot_on_disk = False
+
+        if tip_ram is not None and self._is_empty_ram_placeholder(tip_ram):
+            d_idx = tip_ram.depth - 1
+            if d_idx < 0 or d_idx >= len(cand_tokens) or tip_ram.tokens != cand_tokens[d_idx]:
+                return None
+            # Empty RAM placeholder (`chunk == ()`, no RAM/sidecar snapshot) prefers an intact
+            # disk `.pfxd` segment. For `needs_snapshot=True`, never serve an empty RAM tip; for
+            # `needs_snapshot=False`, consistently fall back to the structural RAM chain whether
+            # disk had no `.pfxd`, a broken parent chain, or a corrupt `.pfxd` (just unlinked).
+            disk_res = self._assemble_disk_chain_unlocked(
+                tip_key,
+                cand_tokens,
+                cand_keys,
+                needs_snapshot=needs_snapshot,
+                restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
+            )
+            if disk_res is not None or needs_snapshot:
+                return disk_res
+
+        # Walk RAM nodes backward from tip_key
+        ram_nodes: list[_PrefixNode] = []
+        cur: str | None = tip_key
+        seen: set[str] = set()
+        while cur is not None:
+            if cur in seen:
+                return None
+            seen.add(cur)
+            node = self._nodes.get(cur)
+            if node is None:
+                break
+            d_idx = node.depth - 1
+            if d_idx < 0 or d_idx >= len(cand_tokens) or node.tokens != cand_tokens[d_idx]:
+                return None
+            ram_nodes.append(node)
+            cur = node.parent
+
+        ram_nodes.reverse()
+        if ram_nodes:
+            # Verify endpoint snapshot availability (in-RAM OR O(1) demoted `.pfxs` sidecar reload).
+            # Require a `.pfxs` sidecar (`snapshot_on_disk` + `ds.peek_snapshot`) rather than bare
+            # `ds.has_snapshot` so non-empty RAM chunks (e.g., `q4` `uint32`) never mix with an
+            # unrelated disk `.pfxd` segment's embedded snapshot (e.g., `bf16`).
+            tip_node = ram_nodes[-1]
+            load_snap_from_disk = False
+            if needs_snapshot and tip_node.snapshot is None:
+                if not restore_deepest_snapshot_from_disk or not tip_node.snapshot_on_disk:
+                    return None
+                if ds.peek_snapshot(tip_key) is None:
+                    tip_node.snapshot_on_disk = False
+                    return None
+                load_snap_from_disk = True
+            disk_tail_key = cur  # None if RAM reaches root, else disk parent key
+            if disk_tail_key is None:
+                if ram_nodes[0].depth != 1:
+                    return None
+                all_chunks = (
+                    tuple(n.chunk for n in ram_nodes)
+                    if self._l1_codec is None
+                    else tuple(self._l1_hydrate(n.chunk) for n in ram_nodes)
+                )
+                depth = tip_node.depth
+            else:
+                seg_metas = ds.collect_chain_keys(disk_tail_key)
+                if not seg_metas or seg_metas[-1].end_depth != ram_nodes[0].depth - 1:
+                    return None
+                disk_chunks: list[Any] = []
+                for sm in seg_metas:
+                    seg = ds.get(sm.chain_key, load_snapshot=False)
+                    if seg is None:
+                        return None
+                    expected_toks = tuple(cand_tokens[sm.start_depth - 1 : sm.end_depth])
+                    if seg.tokens != expected_toks:
+                        return None
+                    disk_chunks.extend(seg.chunks)
+                ram_chunks = (
+                    tuple(n.chunk for n in ram_nodes)
+                    if self._l1_codec is None
+                    else tuple(self._l1_hydrate(n.chunk) for n in ram_nodes)
+                )
+                all_chunks = tuple(disk_chunks) + ram_chunks
+                depth = tip_node.depth
+                if len(all_chunks) != depth:
+                    return None
+            if needs_snapshot:
+                if load_snap_from_disk:
+                    snap_val = ds.get_snapshot(
+                        tip_key,
+                        expected_depth=depth,
+                        expected_tokens=cand_tokens[depth - 1],
+                    )
+                    if snap_val is None:
+                        tip_node.snapshot_on_disk = False
+                        return None
+                else:
+                    snap_val = tip_node.snapshot
+            else:
+                snap_val = None
+            return (tuple(cand_keys[:depth]), all_chunks, snap_val, depth - len(ram_nodes))
+
+        # Entire chain lives on disk ending at tip_key
+        return self._assemble_disk_chain_unlocked(
+            tip_key,
+            cand_tokens,
+            cand_keys,
+            needs_snapshot=needs_snapshot,
+            restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
+        )
 
     def match(
         self,
@@ -1158,7 +2228,11 @@ class PrefixTree:
                     return PrefixMatch(replayed_tokens=len(path) * ct)
 
                 usable_keys = tuple(path[:usable_depth])
-                usable_chunks = tuple(self._nodes[k].chunk for k in usable_keys)
+                usable_chunks = (
+                    tuple(self._nodes[k].chunk for k in usable_keys)
+                    if self._l1_codec is None
+                    else tuple(self._l1_hydrate(self._nodes[k].chunk) for k in usable_keys)
+                )
                 snap = self._nodes[usable_keys[-1]].snapshot if needs_snapshot else None
                 return PrefixMatch(
                     keys=usable_keys,
@@ -1189,65 +2263,80 @@ class PrefixTree:
                 k = cand_keys[idx]
                 d = idx + 1
                 n = self._nodes.get(k)
-                if n is not None and n.depth == d and n.tokens == cand_tokens[idx]:
+                ram_match = n is not None and n.depth == d and n.tokens == cand_tokens[idx]
+                assembled: tuple[tuple[str, ...], tuple[Any, ...], Any, int] | None = None
+                if ram_match and n is not None:
                     if deepest_any_depth == 0:
                         deepest_any_depth = d
-                    can_use_snap = (
-                        (not needs_snapshot)
-                        or (n.snapshot is not None)
-                        or (restore_deepest_snapshot_from_disk and ds.has_snapshot(k))
-                    )
-                    if can_use_snap:
+                    if n.snapshot is None and n.snapshot_on_disk and ds.peek_snapshot(k) is None:
+                        n.snapshot_on_disk = False
+                    if not self._is_empty_ram_placeholder(n):
+                        can_use_snap = (
+                            (not needs_snapshot)
+                            or (n.snapshot is not None)
+                            or (restore_deepest_snapshot_from_disk and n.snapshot_on_disk)
+                        )
+                        if can_use_snap:
+                            assembled = self._assemble_chain_from_ram_or_disk(
+                                k,
+                                cand_tokens,
+                                cand_keys,
+                                needs_snapshot=needs_snapshot,
+                                restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
+                            )
+                        if assembled is None and not self._is_empty_ram_placeholder(n):
+                            continue
+                if assembled is None:
+                    meta = ds.peek(k)
+                    if meta is not None and meta.end_depth == d:
+                        if deepest_any_depth == 0 and ds.is_chain_intact(k):
+                            deepest_any_depth = d
+                        disk_snap_ok = meta.has_snapshot or (
+                            restore_deepest_snapshot_from_disk and ds.peek_snapshot(k) is not None
+                        )
+                        if (not needs_snapshot) or disk_snap_ok:
+                            assembled = self._assemble_chain_from_ram_or_disk(
+                                k,
+                                cand_tokens,
+                                cand_keys,
+                                needs_snapshot=needs_snapshot,
+                                restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
+                            )
+                    elif ram_match and not needs_snapshot:
                         assembled = self._assemble_chain_from_ram_or_disk(
                             k,
                             cand_tokens,
                             cand_keys,
-                            needs_snapshot=needs_snapshot,
+                            needs_snapshot=False,
                             restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
                         )
-                        if assembled is not None:
-                            u_keys, u_chunks, u_snap, disk_chunks = assembled
-                            if disk_chunks > 0:
-                                tip_disk_key = u_keys[disk_chunks - 1]
-                                for uk in u_keys[:disk_chunks]:
-                                    self._disk_origin[uk] = tip_disk_key
-                            return PrefixMatch(
-                                keys=u_keys,
-                                chunks=u_chunks,
-                                snapshot=u_snap,
-                                reused_tokens=d * ct,
-                                disk_tokens=disk_chunks * ct,
-                                replayed_tokens=max(0, deepest_any_depth - d) * ct,
-                            )
-                meta = ds.peek(k)
-                if meta is not None and meta.end_depth == d:
-                    if deepest_any_depth == 0 and ds.is_chain_intact(k):
-                        deepest_any_depth = d
-                    disk_snap_ok = meta.has_snapshot or (
-                        restore_deepest_snapshot_from_disk and ds.peek_snapshot(k) is not None
+                if assembled is not None:
+                    u_keys, u_chunks, u_snap, disk_chunks = assembled
+                    if disk_chunks > 0:
+                        tip_disk_key = u_keys[disk_chunks - 1]
+                        for uk in u_keys[:disk_chunks]:
+                            self._disk_origin[uk] = tip_disk_key
+                        if len(self._disk_origin) > self._disk_origin_sweep_at:
+                            contains_fn = getattr(ds, "contains", None)
+                            tip_alive: dict[str, bool] = {}
+                            for ok, otip in list(self._disk_origin.items()):
+                                if ok in self._nodes:
+                                    continue
+                                alive = tip_alive.get(otip)
+                                if alive is None:
+                                    alive = bool(contains_fn(otip)) if callable(contains_fn) else False
+                                    tip_alive[otip] = alive
+                                if not alive:
+                                    self._disk_origin.pop(ok, None)
+                            self._disk_origin_sweep_at = max(4096, 2 * len(self._disk_origin))
+                    return PrefixMatch(
+                        keys=u_keys,
+                        chunks=u_chunks,
+                        snapshot=u_snap,
+                        reused_tokens=d * ct,
+                        disk_tokens=disk_chunks * ct,
+                        replayed_tokens=max(0, deepest_any_depth - d) * ct,
                     )
-                    if (not needs_snapshot) or disk_snap_ok:
-                        assembled = self._assemble_chain_from_ram_or_disk(
-                            k,
-                            cand_tokens,
-                            cand_keys,
-                            needs_snapshot=needs_snapshot,
-                            restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
-                        )
-                        if assembled is not None:
-                            u_keys, u_chunks, u_snap, disk_chunks = assembled
-                            if disk_chunks > 0:
-                                tip_disk_key = u_keys[disk_chunks - 1]
-                                for uk in u_keys[:disk_chunks]:
-                                    self._disk_origin[uk] = tip_disk_key
-                            return PrefixMatch(
-                                keys=u_keys,
-                                chunks=u_chunks,
-                                snapshot=u_snap,
-                                reused_tokens=d * ct,
-                                disk_tokens=disk_chunks * ct,
-                                replayed_tokens=max(0, deepest_any_depth - d) * ct,
-                            )
 
             return PrefixMatch(replayed_tokens=deepest_any_depth * ct)
 
@@ -1274,6 +2363,17 @@ class PrefixTree:
                     if ds is not None:
                         for k in match.keys:
                             ds.tag_session(k, session_id)
+                elif restored:
+                    self._untag_node_and_ancestors_unlocked(match.keys[-1])
+                    ds = self.disk_store
+                    if ds is not None:
+                        untag_disk_fn = getattr(ds, "untag_session", None)
+                        tag_disk_fn = getattr(ds, "tag_session", None)
+                        for k in match.keys:
+                            if callable(untag_disk_fn):
+                                untag_disk_fn(k)
+                            elif callable(tag_disk_fn):
+                                tag_disk_fn(k, None)
             if restored:
                 self.hits += 1
                 self.reused_tokens += match.reused_tokens
@@ -1340,6 +2440,8 @@ class PrefixTree:
         if tip_node is None:
             return False
         tip_has_disk_snap = bool(tip_node.snapshot_on_disk and ds.peek_snapshot(target_key) is not None)
+        if tip_node.snapshot_on_disk and not tip_has_disk_snap:
+            tip_node.snapshot_on_disk = False
         if (
             override_snapshot is None
             and tip_node.snapshot is None
@@ -1355,7 +2457,9 @@ class PrefixTree:
                 anc = self._nodes.get(cur_k)
                 if anc is None:
                     break
-                if anc.snapshot is not None or (anc.snapshot_on_disk and ds.peek_snapshot(cur_k) is not None):
+                if anc.snapshot_on_disk and ds.peek_snapshot(cur_k) is None:
+                    anc.snapshot_on_disk = False
+                if anc.snapshot is not None or anc.snapshot_on_disk:
                     found_snap_k = cur_k
                     break
                 cur_k = anc.parent
@@ -1363,8 +2467,24 @@ class PrefixTree:
                 target_key = found_snap_k
                 tip_node = self._nodes[target_key]
                 tip_has_disk_snap = bool(tip_node.snapshot_on_disk and ds.peek_snapshot(target_key) is not None)
-            elif any(n.snapshot is not None or n.snapshot_on_disk for n in self._nodes.values()):
-                return False
+                if tip_node.snapshot_on_disk and not tip_has_disk_snap:
+                    tip_node.snapshot_on_disk = False
+            else:
+                tree_has_snapshot = False
+                for nk, nv in self._nodes.items():
+                    if nv.snapshot is not None:
+                        tree_has_snapshot = True
+                        break
+                    if nv.snapshot_on_disk:
+                        if ds.peek_snapshot(nk) is not None:
+                            tree_has_snapshot = True
+                            break
+                        nv.snapshot_on_disk = False
+                if tree_has_snapshot:
+                    return False
+
+        if override_snapshot is None and self._is_empty_ram_placeholder(tip_node):
+            return False
 
         if tip_node.spilled_descendant and not evict_from_ram:
             return False
@@ -1373,6 +2493,11 @@ class PrefixTree:
         if collected is None:
             return False
         seg, parent_disk_key = collected
+        for sk, nd in seg:
+            if nd.snapshot_on_disk and ds.peek_snapshot(sk) is None:
+                nd.snapshot_on_disk = False
+        if override_snapshot is None and all(self._is_empty_ram_placeholder(nd) for _, nd in seg):
+            return False
         if any(getattr(nd.chunk, "_is_ephemeral_gpu_pages", False) for _, nd in seg):
             return False
         if evict_from_ram:
@@ -1382,6 +2507,10 @@ class PrefixTree:
                     return False
             if seg[-1][1].children > 1:
                 return False
+            if self._pinned_entries:
+                pinned_closure = self._active_pinned_closure_unlocked()
+                if any(k in pinned_closure for k, _ in seg):
+                    return False
 
         fkey = seg[-1][1].first_chunk_key or seg[0][0]
         snap_obj = override_snapshot if override_snapshot is not None else seg[-1][1].snapshot
@@ -1400,25 +2529,45 @@ class PrefixTree:
             )
             stride = self.disk_checkpoint_chunks
             min_cut_depth = max(1, (ds.min_disk_tokens + self.chunk_tokens - 1) // self.chunk_tokens)
+            tail_cut_depth = 0
+            if not is_snapshot_chain and self.disk_tail_chunk_size > 0:
+                leaf_tok = seg[-1][1].depth * self.chunk_tokens
+                tail_pos = near_tail_checkpoint_pos(
+                    leaf_tok,
+                    self.disk_tail_chunk_size,
+                    self.chunk_tokens,
+                )
+                if tail_pos > 0:
+                    cand_d = tail_pos // self.chunk_tokens
+                    if cand_d >= min_cut_depth and seg[0][1].depth <= cand_d < seg[-1][1].depth:
+                        tail_cut_depth = cand_d
             start = 0
             last_cut_depth = seg[0][1].depth - 1
             for end, (key, node) in enumerate(seg, 1):
                 is_last = end == len(seg)
                 if not is_last:
-                    if not stride or node.depth < min_cut_depth:
-                        continue
-                    if not is_snapshot_chain:
-                        if node.depth % stride:
+                    is_tail_cut = tail_cut_depth > 0 and node.depth == tail_cut_depth
+                    if not is_tail_cut:
+                        if not stride or node.depth < min_cut_depth:
                             continue
-                    else:
-                        has_snap_here = (node.snapshot is not None) or (
-                            node.snapshot_on_disk and ds.peek_snapshot(key) is not None
-                        )
-                        if not has_snap_here or (node.depth - last_cut_depth) < stride:
-                            continue
-                part = seg[start:end] if stride else seg
+                        if not is_snapshot_chain:
+                            if node.depth % stride:
+                                continue
+                        else:
+                            has_snap_here = (node.snapshot is not None) or (
+                                node.snapshot_on_disk and ds.peek_snapshot(key) is not None
+                            )
+                            if not has_snap_here or (node.depth - last_cut_depth) < stride:
+                                continue
+                part = seg[start:end] if (stride or tail_cut_depth) else seg
                 part_snap = snap_obj if is_last else node.snapshot
                 part_snap_sz = snap_sz if is_last else (node.snapshot_bytes if part_snap is not None else 0)
+                if self._l1_codec is None:
+                    part_chunks = [nd.chunk for _, nd in part]
+                    part_chunk_bytes = sum(nd.chunk_bytes for _, nd in part)
+                else:
+                    part_chunks = [self._l1_hydrate(nd.chunk) for _, nd in part]
+                    part_chunk_bytes = sum(payload_nbytes(ch) for ch in part_chunks)
                 if not ds.put(
                     chain_key=key,
                     parent_chain_key=parent_disk_key,
@@ -1427,27 +2576,53 @@ class PrefixTree:
                     end_depth=node.depth,
                     chunk_tokens=self.chunk_tokens,
                     tokens=[nd.tokens for _, nd in part],
-                    chunks=[nd.chunk for _, nd in part],
+                    chunks=part_chunks,
                     snapshot=part_snap,
-                    payload_bytes=sum(nd.chunk_bytes for _, nd in part) + part_snap_sz,
+                    payload_bytes=part_chunk_bytes + part_snap_sz,
                     sessions=node.sessions,
                 ):
                     return False
                 parent_disk_key = key
                 start = end
                 last_cut_depth = node.depth
+        else:
+            if not ds.is_chain_intact(target_key):
+                return False
+            if snap_obj is not None and not ds.has_snapshot(target_key):
+                tip = seg[-1][1]
+                if not ds.put_snapshot(
+                    chain_key=target_key,
+                    first_chunk_key=fkey,
+                    depth=tip.depth,
+                    chunk_tokens=self.chunk_tokens,
+                    tokens=tip.tokens,
+                    snapshot=snap_obj,
+                    payload_bytes=snap_sz,
+                    total_tokens=tip.depth * self.chunk_tokens,
+                    sessions=tip.sessions,
+                ):
+                    return False
+                if not ds.is_chain_intact(target_key):
+                    del_snap_fn = getattr(ds, "delete_snapshot", None)
+                    if callable(del_snap_fn):
+                        del_snap_fn(target_key)
+                    return False
+                tip.snapshot_on_disk = True
 
         for _, nd in seg:
             nd.spilled_descendant = True
 
         if evict_from_ram:
-            for k, nd in seg:
+            for k, nd in reversed(seg):
                 self._untag_node_unlocked(k, nd)
-                self._nodes.pop(k, None)
-                self._bytes_held = max(0, self._bytes_held - nd.total_bytes)
-                self.evicted_nodes += 1
-                _release_payload(nd.chunk)
-                _release_payload(nd.snapshot)
+                popped = self._nodes.pop(k, None)
+                if popped is not None:
+                    self._unlink_ram_node_unlocked(k, popped)
+                    self._prune_disk_origin_key_unlocked(k)
+                    self._bytes_held = max(0, self._bytes_held - popped.total_bytes)
+                    self.evicted_nodes += 1
+                    _release_payload(popped.chunk)
+                    _release_payload(popped.snapshot)
         return True
 
     def flush_to_disk(self) -> int:
@@ -1462,6 +2637,10 @@ class PrefixTree:
                     wrote += 1
             return wrote
 
+    def _l1_hydrate(self, chunk: Any) -> Any:
+        """Expand compressed L1 leaves back to BF16 arrays (identity when the codec is off or nothing is compressed)."""
+        return chunk if self._l1_codec is None else self._l1_sz.hydrate_payload(chunk)
+
     def insert(
         self,
         *,
@@ -1471,7 +2650,19 @@ class PrefixTree:
         chunk: Any | Callable[[], Any],
         byte_size: int | None = None,
         session_id: str | None = None,
+        authority_tier: str | None = None,
+        pin_ttl_seconds: float = DEFAULT_AUTHORITY_PIN_TTL_SECONDS,
     ) -> str | None:
+        if authority_tier is not None:
+            if not isinstance(authority_tier, str) or authority_tier not in AUTHORITY_TIER_RANK:
+                raise ValueError(
+                    f"authority_tier must be None or one of ('protected', 'normal', 'demoted'), got {authority_tier!r}"
+                )
+            if authority_tier == "protected":
+                if isinstance(pin_ttl_seconds, bool) or not isinstance(pin_ttl_seconds, (int, float)):
+                    raise ValueError(f"pin_ttl_seconds must be positive and finite, got {pin_ttl_seconds!r}")
+                if not math.isfinite(float(pin_ttl_seconds)) or float(pin_ttl_seconds) <= 0.0:
+                    raise ValueError(f"pin_ttl_seconds must be positive and finite, got {pin_ttl_seconds!r}")
         with self._lock:
             if depth <= 0 or len(tokens) != self.chunk_tokens:
                 return None
@@ -1509,24 +2700,76 @@ class PrefixTree:
             if existing is not None:
                 if existing.tokens != tok_tup:
                     return None
+                self._prune_stale_unowned_snapshot_unlocked(key, existing)
                 if not callable(chunk) and chunk is not existing.chunk:
                     _release_payload(chunk)
                 self._clock += 1
                 existing.last_used = self._clock
                 if session_id is not None:
                     self._tag_node_and_ancestors_unlocked(key, session_id)
-                elif existing.sessions is not None:
-                    self._untag_node_unlocked(key, existing)
+                else:
+                    self._untag_node_and_ancestors_unlocked(key)
+                if authority_tier is not None or self._tiered_active:
+                    self._apply_authority_tier_unlocked(
+                        key,
+                        existing,
+                        authority_tier,
+                        session_id=session_id,
+                        pin_ttl_seconds=pin_ttl_seconds,
+                    )
                 return key
 
             def _ensure_room(req_bytes: int) -> bool:
+                if req_bytes > self.byte_budget:
+                    return False
+                if self._bytes_held + req_bytes <= self.byte_budget:
+                    return True
                 if self._make_room(req_bytes, self._ancestors(parent)):
                     return True
                 if ds is not None and parent is not None and parent in self._nodes:
+                    pinned_closure = self._active_pinned_closure_unlocked() if self._pinned_entries else set()
+                    anc = self._ancestors(parent)
+                    if anc & pinned_closure:
+                        return False
+                    pinned_floor = self._closure_bytes_unlocked(pinned_closure, exclude_evictable_tails=True)
+                    if pinned_floor + req_bytes > self.byte_budget:
+                        return False
                     # Over-RAM-budget single chain: spill RAM ancestor segment to disk and evict from RAM.
                     if self._spill_segment_unlocked(parent, evict_from_ram=True):
+                        if self._bytes_held + req_bytes <= self.byte_budget:
+                            return True
                         return self._make_room(req_bytes, self._ancestors(parent))
                 return False
+
+            def _can_fit_lower_bound(min_req_bytes: int) -> bool:
+                """Non-destructive lower-bound room check matching `_ensure_room` floors without evicting."""
+                if min_req_bytes > self.byte_budget:
+                    return False
+                if self._bytes_held + min_req_bytes <= self.byte_budget:
+                    return True
+                pinned_closure = self._active_pinned_closure_unlocked() if self._pinned_entries else set()
+                anc = self._ancestors(parent)
+                if ds is None:
+                    floor = self._closure_bytes_unlocked(anc | pinned_closure, exclude_evictable_tails=True)
+                elif parent is not None and parent in self._nodes and not (anc & pinned_closure):
+                    # Over-budget single chain may spill `parent` to disk, leaving only pinned closure in RAM.
+                    floor = self._closure_bytes_unlocked(pinned_closure, exclude_evictable_tails=True)
+                else:
+                    # Non-pinned ancestors may demote snapshots to disk, keeping at least `chunk_bytes`.
+                    floor = 0
+                    for pk in anc | pinned_closure:
+                        pnd = self._nodes.get(pk)
+                        if pnd is None:
+                            continue
+                        if pk not in pinned_closure or (
+                            pk not in self._pinned_entries
+                            and pnd.is_tail_checkpoint
+                            and pnd.snapshot is not None
+                        ):
+                            floor += pnd.chunk_bytes
+                        else:
+                            floor += pnd.total_bytes
+                return (floor + min_req_bytes) <= self.byte_budget
 
             if callable(chunk):
                 if byte_size is None:
@@ -1534,12 +2777,44 @@ class PrefixTree:
                 size = int(byte_size)
                 if size < 0:
                     raise ValueError(f"byte_size must be non-negative, got {size}")
-                if not _ensure_room(size):
-                    return None
-                payload = chunk()
-                actual = payload_nbytes(payload)
-                if actual != size:
-                    raise ValueError(f"Chunk byte_size mismatch: declared {size}, actual {actual}")
+                if key in self._detached_child_counts and (ds is None or not ds.is_chain_intact(key)):
+                    self._prune_orphaned_ram_descendants_unlocked(key)
+                self._prune_orphaned_snapshot_unlocked(key)
+                use_l1 = self._l1_codec is not None and size >= self._l1_sz.MIN_ARRAY_BYTES
+                if use_l1:
+                    # Non-destructive lower-bound check so an uncompressible factory product never causes
+                    # premature eviction of healthy live nodes or parent disk spill before rejection.
+                    if not _can_fit_lower_bound(int(size / _L1_MAX_SHRINK)):
+                        return None
+                    payload = chunk()
+                    stored: Any = payload
+                    try:
+                        actual = payload_nbytes(payload)
+                        if actual != size:
+                            raise ValueError(f"Chunk byte_size mismatch: declared {size}, actual {actual}")
+                        stored = self._l1_sz.compress_payload(payload, self._l1_codec)
+                        stored_size = size if stored is payload else payload_nbytes(stored)
+                        if not _ensure_room(stored_size):
+                            _release_new_leaves(stored, payload)
+                            _release_payload(payload)  # the tree owns factory products; free them on failure
+                            return None
+                    except BaseException:
+                        _release_new_leaves(stored, payload)
+                        _release_payload(payload)
+                        raise
+                    size = stored_size
+                    payload = stored
+                else:
+                    if not _ensure_room(size):
+                        return None
+                    payload = chunk()
+                    try:
+                        actual = payload_nbytes(payload)
+                        if actual != size:
+                            raise ValueError(f"Chunk byte_size mismatch: declared {size}, actual {actual}")
+                    except BaseException:
+                        _release_payload(payload)
+                        raise
             else:
                 payload = chunk
                 actual = payload_nbytes(payload)
@@ -1548,29 +2823,70 @@ class PrefixTree:
                     raise ValueError(f"byte_size must be non-negative, got {size}")
                 if size != actual:
                     raise ValueError(f"Chunk byte_size mismatch: declared {size}, actual {actual}")
-                if not _ensure_room(size):
+                if key in self._detached_child_counts and (ds is None or not ds.is_chain_intact(key)):
+                    self._prune_orphaned_ram_descendants_unlocked(key)
+                self._prune_orphaned_snapshot_unlocked(key)
+                if self._l1_codec is not None and size >= self._l1_sz.MIN_ARRAY_BYTES:
+                    if not _can_fit_lower_bound(int(size / _L1_MAX_SHRINK)):
+                        return None
+                    stored = self._l1_sz.compress_payload(payload, self._l1_codec)
+                    try:
+                        stored_size = size if stored is payload else payload_nbytes(stored)
+                        if not _ensure_room(stored_size):
+                            # Caller keeps raw `payload` leaves; release only newly created compressed leaves.
+                            _release_new_leaves(stored, payload)
+                            return None
+                    except BaseException:
+                        _release_new_leaves(stored, payload)
+                        raise
+                    size = stored_size
+                    payload = stored
+                elif not _ensure_room(size):
                     return None
+
+            if key in self._detached_child_counts and (ds is None or not ds.is_chain_intact(key)):
+                self._prune_orphaned_ram_descendants_unlocked(key)
+            self._prune_orphaned_snapshot_unlocked(key)
 
             self._clock += 1
             node_sessions = {str(session_id)} if session_id is not None else None
-            self._nodes[key] = _PrefixNode(
+            init_children = self._detached_child_counts.pop(key, 0) if self._detached_child_counts else 0
+            node = _PrefixNode(
                 depth=depth,
                 parent=parent,
                 tokens=tok_tup,
                 chunk=payload,
                 chunk_bytes=size,
+                children=init_children,
                 last_used=self._clock,
                 first_chunk_key=first_chunk_key,
                 sessions=node_sessions,
             )
+            self._nodes[key] = node
             self._bytes_held += size
-            if parent is not None and parent in self._nodes:
-                self._nodes[parent].children += 1
+            if parent is not None:
+                pnode = self._nodes.get(parent)
+                if pnode is not None:
+                    pnode.children += 1
+                else:
+                    self._detached_child_counts[parent] = self._detached_child_counts.get(parent, 0) + 1
             if session_id is not None:
                 sid = str(session_id)
                 self._session_nodes.setdefault(sid, set()).add(key)
+                if ds is not None and (ds.peek(key) is not None or ds.peek_snapshot(key) is not None):
+                    ds.tag_session(key, sid)
                 if parent is not None:
                     self._tag_node_and_ancestors_unlocked(parent, sid)
+            else:
+                self._untag_node_and_ancestors_unlocked(key)
+            if authority_tier is not None or self._tiered_active:
+                self._apply_authority_tier_unlocked(
+                    key,
+                    node,
+                    authority_tier,
+                    session_id=session_id,
+                    pin_ttl_seconds=pin_ttl_seconds,
+                )
             return key
 
     def rollback_keys(self, keys: Sequence[str]) -> int:
@@ -1583,12 +2899,13 @@ class PrefixTree:
                     continue
                 self._untag_node_unlocked(key, node)
                 self._nodes.pop(key)
+                self._unlink_ram_node_unlocked(key, node)
+                self._prune_disk_origin_key_unlocked(key)
+                self._prune_orphaned_snapshot_unlocked(key)
                 entry = self._remove_pin_entry_unlocked(key)
                 if entry is not None:
                     self._sync_disk_unpin_unlocked(entry.first_chunk_key)
                 self._bytes_held = max(0, self._bytes_held - node.total_bytes)
-                if node.parent is not None and node.parent in self._nodes:
-                    self._nodes[node.parent].children = max(0, self._nodes[node.parent].children - 1)
                 _release_payload(node.chunk)
                 _release_payload(node.snapshot)
                 removed += 1
@@ -1603,6 +2920,7 @@ class PrefixTree:
         byte_size: int | None = None,
         rollback_keys_on_fail: Sequence[str] = (),
         session_id: str | None = None,
+        is_tail_checkpoint: bool = False,
     ) -> bool:
         with self._lock:
             node = self._nodes.get(key)
@@ -1615,11 +2933,123 @@ class PrefixTree:
             if size != actual:
                 raise ValueError(f"Snapshot byte_size mismatch: declared {size}, actual {actual}")
 
+            if is_tail_checkpoint:
+                # Never mark or overwrite a pinned node or an already-persisted SSD snapshot node as an evict-first tail.
+                if key in self._pinned_entries:
+                    self.tail_snapshots_rejected += 1
+                    return False
+                ds_tail = self.disk_store
+                if node.snapshot_on_disk:
+                    if ds_tail is not None and ds_tail.peek_snapshot(key) is not None:
+                        self.tail_snapshots_rejected += 1
+                        return False
+                    node.snapshot_on_disk = False
+                pinned_closure = self._active_pinned_closure_unlocked() if self._pinned_entries else set()
+                ancestors_of_key = self._ancestors(key)
+                # Supersede only tail checkpoints on the same chain lineage (ancestor/descendant)
+                # or the same single-session conversation — NEVER unrelated sibling sessions
+                # that merely share a system prompt (`first_chunk_key`).
+                superseded_tail_keys: list[str] = []
+                for tk, tnode in self._live_tail_nodes_unlocked():
+                    if tk == key:
+                        continue
+                    same_lineage = (tk in ancestors_of_key) or (key in self._ancestors(tk))
+                    sid_str = str(session_id) if session_id is not None else None
+                    same_single_session = sid_str is not None and (
+                        tnode.tail_session_id == sid_str
+                        or (bool(tnode.sessions) and tnode.sessions == {sid_str})
+                    )
+                    if same_lineage or same_single_session:
+                        superseded_tail_keys.append(tk)
+
+                if pinned_closure and key in pinned_closure:
+                    old_in_closure = sum(
+                        self._nodes[tk].snapshot_bytes
+                        for tk in superseded_tail_keys
+                        if tk in pinned_closure and tk in self._nodes
+                    )
+                    if self._closure_bytes_unlocked(pinned_closure) - old_in_closure + size > self.pin_byte_budget:
+                        self.tail_snapshots_rejected += 1
+                        return False
+
+                protected = ancestors_of_key | self._ancestors(keeping_chain_to) | pinned_closure
+                if self._bytes_held + size > self.byte_budget:
+                    rec_keys = (
+                        {
+                            k
+                            for k in self._reclaimable_nodes
+                            if k in self._nodes and k not in protected
+                        }
+                        if self._reclaimable_nodes
+                        else set()
+                    )
+                    max_rec = sum(self._nodes[k].total_bytes for k in rec_keys)
+                    avail_tails = sum(
+                        tnode.snapshot_bytes
+                        for tk, tnode in self._live_tail_nodes_unlocked()
+                        if tk not in rec_keys
+                    )
+                    if self._bytes_held - max_rec - avail_tails + size > self.byte_budget:
+                        self.tail_snapshots_rejected += 1
+                        return False
+                    # Reclaim dead completed-session leaves first (Priority 1 only; NEVER Priority 2 or 3).
+                    if self._reclaimable_nodes:
+                        self._evict_reclaimable_leaves_unlocked(size, protected)
+                    avail_tails = sum(tnode.snapshot_bytes for _, tnode in self._live_tail_nodes_unlocked())
+                    if self._bytes_held - avail_tails + size > self.byte_budget:
+                        self.tail_snapshots_rejected += 1
+                        return False
+
+                # Enforce <= 1 tail snapshot per chain lineage / single session (supersede prior tail first).
+                for old_tail_k in superseded_tail_keys:
+                    self._drop_tail_snapshot_unlocked(
+                        old_tail_k,
+                        protected=protected,
+                        count_superseded=True,
+                    )
+                if self._bytes_held + size > self.byte_budget:
+                    tail_cands = [
+                        (tnode.last_used, tk)
+                        for tk, tnode in self._live_tail_nodes_unlocked()
+                    ]
+                    tail_cands.sort(key=lambda item: (item[0], item[1]))
+                    for _, tk in tail_cands:
+                        if self._bytes_held + size <= self.byte_budget:
+                            break
+                        self._drop_tail_snapshot_unlocked(
+                            tk,
+                            protected=protected,
+                            count_evicted=True,
+                        )
+                if self._bytes_held + size > self.byte_budget:
+                    self.tail_snapshots_rejected += 1
+                    return False
+
+                if session_id is not None:
+                    self._tag_node_and_ancestors_unlocked(key, session_id)
+                self._clock += 1
+                node.snapshot = snapshot
+                node.snapshot_bytes = size
+                node.is_tail_checkpoint = True
+                node.tail_session_id = str(session_id) if session_id is not None else None
+                node.spilled_descendant = False
+                node.last_used = self._clock
+                self._bytes_held += size
+                self._tail_snapshot_keys.add(key)
+                self.tail_snapshots_attached += 1
+                return True
+
             # Ensure attaching `size` bytes to a pinned node never breaches `max_pinned_ratio`.
             if self._pinned_entries:
                 closure = self._active_pinned_closure_unlocked()
                 if key in closure:
                     budget = self.pin_byte_budget
+                    self._evict_closure_tail_snapshots_unlocked(
+                        closure,
+                        budget=budget,
+                        extra_bytes=size,
+                        keep_tail_key=key,
+                    )
                     while self._closure_bytes_unlocked(closure) + size > budget and self._pinned_entries:
                         lru_order = self._lru_demotion_order_unlocked()
                         other_lru = [pk for pk in lru_order if key not in self._ancestors(pk)]
@@ -1663,6 +3093,7 @@ class PrefixTree:
             self._clock += 1
             node.snapshot = snapshot
             node.snapshot_bytes = size
+            node.spilled_descendant = False
             node.last_used = self._clock
             self._bytes_held += size
             return True
@@ -1674,17 +3105,22 @@ class PrefixTree:
                     self.pin_session(entry.first_chunk_key, pinned=False)
             self._pinned_entries.clear()
             self._session_pin_keys.clear()
+            self._authority_tiers.clear()
+            self._deactivate_tiered_unlocked()
             freed = self._bytes_held
             self.evicted_nodes += len(self._nodes)
             old_nodes = list(self._nodes.values())
             self._nodes.clear()
+            self._detached_child_counts.clear()
             self._session_nodes.clear()
             self._reclaimable_nodes.clear()
+            self._tail_snapshot_keys.clear()
             self._bytes_held = 0
             self._recent_outcomes.clear()
             self._seen_first_chunks.clear()
             self._last_admitted_disk_key = None
             self._disk_origin.clear()
+            self._disk_origin_sweep_at = 4096
             freed += self._header_bytes_held
             old_headers = list(self._headers.values())
             self._headers.clear()
@@ -1694,6 +3130,11 @@ class PrefixTree:
                 _release_payload(nd.snapshot)
             for _, hdr_payload, _ in old_headers:
                 _release_payload(hdr_payload)
+            ds = self.disk_store
+            if ds is not None:
+                prune_fn = getattr(ds, "prune_orphan_snapshots", None)
+                if callable(prune_fn):
+                    prune_fn()
             return freed
 
     shed = clear
@@ -1705,9 +3146,15 @@ class PrefixTree:
         reporting ``cache_read_input_tokens`` only for prefix tokens that existed before the call.
         """
         with self._lock:
-            chunk_keys: set[str] = set(self._nodes.keys())
-            header_keys: set[str] = set(self._headers.keys())
             ds = self.disk_store
+            peek_snap_fn = getattr(ds, "peek_snapshot", None) if ds is not None else None
+            chunk_keys: set[str] = set()
+            for k, n in self._nodes.items():
+                if n.snapshot is None and n.snapshot_on_disk and callable(peek_snap_fn) and peek_snap_fn(k) is None:
+                    n.snapshot_on_disk = False
+                if not self._is_empty_ram_placeholder(n):
+                    chunk_keys.add(k)
+            header_keys: set[str] = set(self._headers.keys())
         if ds is not None:
             ds_lock = getattr(ds, "_lock", None)
             if ds_lock is not None:
@@ -1836,9 +3283,19 @@ class PrefixTree:
             }
 
     def stats(self) -> dict[str, int | float | bool]:
+        """Return cache statistics.
+
+        Note: ``reclaimable_bytes`` preserves backward-compatible session-reclaimable bytes
+        (``_reclaimable_nodes``) for ``idle_evict.py``; ``non_pinned_reclaimable_bytes`` matches
+        ``PrefixTree.reclaimable_bytes`` (``max(0, (bytes_held + header_bytes_held) - pinned_bytes_held)``).
+        """
         with self._lock:
             reqs = self.hits + self.misses
             hit_rate = (self.hits / reqs) if reqs > 0 else 0.0
+            pin_st = self.pin_stats()
+            non_pinned_reclaimable = max(
+                0, (self._bytes_held + self._header_bytes_held) - int(pin_st["pinned_bytes_held"])
+            )
             out: dict[str, int | float | bool] = {
                 "chunk_tokens": self.chunk_tokens,
                 "node_count": len(self._nodes),
@@ -1859,6 +3316,11 @@ class PrefixTree:
                 "matched_but_replayed_tokens": self.matched_but_replayed_tokens,
                 "evicted_nodes": self.evicted_nodes,
                 "demoted_snapshots": self.demoted_snapshots,
+                "tail_snapshot_count": len(self._live_tail_nodes_unlocked()),
+                "tail_snapshots_attached": self.tail_snapshots_attached,
+                "tail_snapshots_evicted": self.tail_snapshots_evicted,
+                "tail_snapshots_superseded": self.tail_snapshots_superseded,
+                "tail_snapshots_rejected": self.tail_snapshots_rejected,
                 "reclaimed_nodes": self.reclaimed_nodes,
                 "reclaimable_nodes": len(self._reclaimable_nodes),
                 "reclaimable_bytes": (
@@ -1866,10 +3328,19 @@ class PrefixTree:
                     if self._reclaimable_nodes
                     else 0
                 ),
+                "non_pinned_reclaimable_bytes": non_pinned_reclaimable,
                 "seen_first_chunks": len(self._seen_first_chunks),
                 "admission_min_hits": self.admission_min_hits,
+                "authority_tiered_active": self._tiered_active,
+                "authority_evicted_demoted": self.authority_evictions_by_tier["demoted"],
+                "authority_evicted_normal": self.authority_evictions_by_tier["normal"],
+                "authority_evicted_protected": self.authority_evictions_by_tier["protected"],
             }
-            out.update(self.pin_stats())
+            out.update(pin_st)
+            if self._l1_codec is not None:
+                snap_fn = getattr(self._l1_codec, "stats_snapshot", None)
+                l1_stats = snap_fn() if callable(snap_fn) else self._l1_codec.stats
+                out.update({f"l1_splitzip_{k}": int(v) for k, v in l1_stats.items()})
             ds = self.disk_store
             if ds is not None:
                 dst = ds.stats()
@@ -1891,6 +3362,11 @@ class PrefixTree:
                         "disk_session_reclaimed": int(dst.get("disk_session_reclaimed", 0)),
                         "written_bytes": int(dst["written_bytes"]),
                         "read_bytes": int(dst["read_bytes"]),
+                        "statetier_encoded_tensors": int(dst.get("statetier_encoded_tensors", 0)),
+                        "statetier_decoded_tensors": int(dst.get("statetier_decoded_tensors", 0)),
+                        "statetier_raw_bytes": int(dst.get("statetier_raw_bytes", 0)),
+                        "statetier_compressed_bytes": int(dst.get("statetier_compressed_bytes", 0)),
+                        "statetier_bytes_saved": int(dst.get("statetier_bytes_saved", 0)),
                     }
                 )
             return out
@@ -1926,7 +3402,235 @@ class PrefixTree:
             cur = node.parent
         return out
 
+    def _evict_reclaimable_leaves_unlocked(self, needed_bytes: int, protected: set[str]) -> None:
+        """Priority 1: Evict completed single-session reclaimable leaves until `needed_bytes` fits."""
+        if not self._reclaimable_nodes:
+            return
+        for _ in range(len(self._nodes) + 1):
+            if self._bytes_held + needed_bytes <= self.byte_budget:
+                return
+            tiered_now = self._tiered_active
+            tiers_map = self._authority_tiers
+            rec_key: str | None = None
+            rec_rank = 99
+            rec_used = 0
+            for k in self._reclaimable_nodes:
+                n = self._nodes.get(k)
+                if n is not None and n.children == 0 and k not in protected and n.reclaimable:
+                    tr = tiers_map.get(k, 1) if tiered_now else 1
+                    if (
+                        rec_key is None
+                        or tr < rec_rank
+                        or (
+                            tr == rec_rank
+                            and (n.last_used < rec_used or (n.last_used == rec_used and k < rec_key))
+                        )
+                    ):
+                        rec_key = k
+                        rec_rank = tr
+                        rec_used = n.last_used
+            if rec_key is None:
+                return
+            victim = self._nodes.pop(rec_key)
+            self._untag_node_unlocked(rec_key, victim)
+            self._unlink_ram_node_unlocked(rec_key, victim)
+            self._prune_disk_origin_key_unlocked(rec_key)
+            self._prune_orphaned_snapshot_unlocked(rec_key)
+            self._bytes_held = max(0, self._bytes_held - victim.total_bytes)
+            self.evicted_nodes += 1
+            self.reclaimed_nodes += 1
+            if tiered_now:
+                self.authority_evictions_by_tier[_AUTHORITY_RANK_NAME[rec_rank]] += 1
+            _release_payload(victim.chunk)
+            _release_payload(victim.snapshot)
+            self._prune_orphan_empty_parents_unlocked(victim.parent, protected, count_reclaimed=True)
+
+    def _make_room_tiered(self, needed_bytes: int, protected: set[str]) -> bool:
+        """3-tier provenance eviction (`demoted` -> `normal` -> unpinned `protected`), deferring deactivation."""
+        if not self._authority_tiers:
+            self._deactivate_tiered_unlocked()
+            return self._make_room(needed_bytes, protected)
+
+        self._in_make_room_tiered_depth += 1
+        try:
+            pinned_closure: set[str] = set()
+            if self._pinned_entries:
+                pinned_closure = self._active_pinned_closure_unlocked()
+                if pinned_closure:
+                    protected = set(protected) | pinned_closure
+            if self._bytes_held + needed_bytes <= self.byte_budget:
+                return True
+
+            nodes = self._nodes
+            ds = self.disk_store
+            if ds is None:
+                protected_bytes = sum(
+                    (
+                        nodes[k].chunk_bytes
+                        if (
+                            nodes[k].is_tail_checkpoint
+                            and nodes[k].snapshot is not None
+                            and k not in self._pinned_entries
+                        )
+                        else nodes[k].total_bytes
+                    )
+                    for k in protected
+                    if k in nodes
+                )
+                if protected_bytes + needed_bytes > self.byte_budget:
+                    return False
+            else:
+                min_protected_bytes = sum(
+                    (
+                        nodes[k].chunk_bytes
+                        if (
+                            (
+                                nodes[k].is_tail_checkpoint
+                                and nodes[k].snapshot is not None
+                                and k not in self._pinned_entries
+                            )
+                            or k not in pinned_closure
+                        )
+                        else nodes[k].total_bytes
+                    )
+                    for k in protected
+                    if k in nodes
+                )
+                if min_protected_bytes + needed_bytes > self.byte_budget:
+                    return False
+
+            tiers_map = self._authority_tiers
+            if self._reclaimable_nodes:
+                for _ in range(len(nodes) + 1):
+                    if self._bytes_held + needed_bytes <= self.byte_budget:
+                        return True
+                    rec_key: str | None = None
+                    rec_rank = 99
+                    rec_used = 0
+                    for k in self._reclaimable_nodes:
+                        n = nodes.get(k)
+                        if n is not None and n.children == 0 and k not in protected and n.reclaimable:
+                            tr = tiers_map.get(k, 1)
+                            if (
+                                rec_key is None
+                                or tr < rec_rank
+                                or (
+                                    tr == rec_rank
+                                    and (n.last_used < rec_used or (n.last_used == rec_used and k < rec_key))
+                                )
+                            ):
+                                rec_key = k
+                                rec_rank = tr
+                                rec_used = n.last_used
+                    if rec_key is None:
+                        break
+                    victim = nodes.pop(rec_key)
+                    self._untag_node_unlocked(rec_key, victim)
+                    self._unlink_ram_node_unlocked(rec_key, victim)
+                    self._prune_disk_origin_key_unlocked(rec_key)
+                    self._prune_orphaned_snapshot_unlocked(rec_key)
+                    self._bytes_held = max(0, self._bytes_held - victim.total_bytes)
+                    self.evicted_nodes += 1
+                    self.reclaimed_nodes += 1
+                    self.authority_evictions_by_tier[_AUTHORITY_RANK_NAME[rec_rank]] += 1
+                    _release_payload(victim.chunk)
+                    _release_payload(victim.snapshot)
+                    self._prune_orphan_empty_parents_unlocked(victim.parent, protected, count_reclaimed=True)
+
+            if self._bytes_held + needed_bytes <= self.byte_budget:
+                return True
+
+            # Priority 1.5 (`fs-n20i`): Evict-first near-tail / turn-boundary snapshots BEFORE HiState SSD
+            # demotion (Priority 2) and BEFORE tiered leaf eviction (Priority 3), ordered by
+            # `(authority_rank, last_used, key)`.
+            if self._tail_snapshot_keys:
+                tail_cands: list[tuple[int, int, str]] = [
+                    (tiers_map.get(tk, 1), tnode.last_used, tk)
+                    for tk, tnode in self._live_tail_nodes_unlocked()
+                ]
+                if tail_cands:
+                    tail_cands.sort(key=lambda item: (item[0], item[1], item[2]))
+                    for _, _, tk in tail_cands:
+                        if self._bytes_held + needed_bytes <= self.byte_budget:
+                            return True
+                        self._drop_tail_snapshot_unlocked(tk, protected=protected, count_evicted=True)
+                    if self._bytes_held + needed_bytes <= self.byte_budget:
+                        return True
+
+            if ds is not None:
+                deficit = (self._bytes_held + needed_bytes) - self.byte_budget
+                snap_cands: list[tuple[int, int, str, int]] = []
+                avail_snap_bytes = 0
+                for k, n in nodes.items():
+                    if (
+                        n.snapshot is not None
+                        and not n.reclaimable
+                        and k not in pinned_closure
+                        and (n.snapshot_bytes > n.chunk_bytes or n.children > 0 or k in protected)
+                    ):
+                        snap_cands.append((tiers_map.get(k, 1), n.last_used, k, n.snapshot_bytes))
+                        avail_snap_bytes += n.snapshot_bytes
+                if avail_snap_bytes >= deficit:
+                    snap_cands.sort(key=lambda item: (item[0], item[1], item[2]))
+                    for _, _, sk, _ in snap_cands:
+                        if self._bytes_held + needed_bytes <= self.byte_budget:
+                            return True
+                        self._demote_snapshot_unlocked(sk)
+                    if self._bytes_held + needed_bytes <= self.byte_budget:
+                        return True
+
+            protected_bytes = sum(nodes[k].total_bytes for k in protected if k in nodes)
+            if protected_bytes + needed_bytes > self.byte_budget:
+                return False
+
+            # Priority 3: Tier-bucketed leaf eviction (demoted=0 -> normal=1 -> unpinned protected=2).
+            tier_buckets = self._tier_nodes
+            for _ in range(len(nodes) + 1):
+                if self._bytes_held + needed_bytes <= self.byte_budget:
+                    return True
+                victim_key: str | None = None
+                victim_rank = 1
+                victim_used = 0
+                for r_idx in (0, 1, 2):
+                    bucket = tier_buckets[r_idx]
+                    if not bucket:
+                        continue
+                    for k, n in bucket.items():
+                        if n.children == 0 and k not in protected:
+                            if (
+                                victim_key is None
+                                or n.last_used < victim_used
+                                or (n.last_used == victim_used and k < victim_key)
+                            ):
+                                victim_key = k
+                                victim_used = n.last_used
+                    if victim_key is not None:
+                        victim_rank = r_idx
+                        break
+                if victim_key is None:
+                    return False
+                if ds is not None and not nodes[victim_key].spilled_descendant:
+                    self._spill_segment_unlocked(victim_key, evict_from_ram=False)
+                victim = nodes.pop(victim_key)
+                self._untag_node_unlocked(victim_key, victim)
+                self._unlink_ram_node_unlocked(victim_key, victim)
+                self._prune_disk_origin_key_unlocked(victim_key)
+                self._prune_orphaned_snapshot_unlocked(victim_key)
+                self._bytes_held = max(0, self._bytes_held - victim.total_bytes)
+                self.evicted_nodes += 1
+                self.authority_evictions_by_tier[_AUTHORITY_RANK_NAME[victim_rank]] += 1
+                _release_payload(victim.chunk)
+                _release_payload(victim.snapshot)
+                self._prune_orphan_empty_parents_unlocked(victim.parent, protected)
+            return self._bytes_held + needed_bytes <= self.byte_budget
+        finally:
+            self._in_make_room_tiered_depth -= 1
+            if self._in_make_room_tiered_depth == 0 and self._tiered_active and not self._authority_tiers:
+                self._deactivate_tiered_unlocked()
+
     def _make_room(self, needed_bytes: int, protected: set[str]) -> bool:
+        if self._tiered_active:
+            return self._make_room_tiered(needed_bytes, protected)
         pinned_closure: set[str] = set()
         if self._pinned_entries:
             pinned_closure = self._active_pinned_closure_unlocked()
@@ -1937,13 +3641,37 @@ class PrefixTree:
 
         ds = self.disk_store
         if ds is None:
-            protected_bytes = sum(self._nodes[k].total_bytes for k in protected if k in self._nodes)
+            protected_bytes = sum(
+                (
+                    self._nodes[k].chunk_bytes
+                    if (
+                        self._nodes[k].is_tail_checkpoint
+                        and self._nodes[k].snapshot is not None
+                        and k not in self._pinned_entries
+                    )
+                    else self._nodes[k].total_bytes
+                )
+                for k in protected
+                if k in self._nodes
+            )
             if protected_bytes + needed_bytes > self.byte_budget:
                 return False
         else:
-            # Pinned nodes retain their RAM snapshots; non-pinned protected ancestors may demote snapshots.
+            # Pinned nodes retain their RAM snapshots (unless an ancestor carries an evict-first tail snapshot);
+            # non-pinned protected ancestors may demote snapshots.
             min_protected_bytes = sum(
-                (self._nodes[k].total_bytes if k in pinned_closure else self._nodes[k].chunk_bytes)
+                (
+                    self._nodes[k].chunk_bytes
+                    if (
+                        (
+                            self._nodes[k].is_tail_checkpoint
+                            and self._nodes[k].snapshot is not None
+                            and k not in self._pinned_entries
+                        )
+                        or k not in pinned_closure
+                    )
+                    else self._nodes[k].total_bytes
+                )
                 for k in protected
                 if k in self._nodes
             )
@@ -1952,31 +3680,27 @@ class PrefixTree:
 
         # Priority 1 (Part C): Evict completed single-session reclaimable leaves first (never spill dead leaves to SSD).
         if self._reclaimable_nodes:
-            for _ in range(len(self._nodes) + 1):
-                if self._bytes_held + needed_bytes <= self.byte_budget:
-                    return True
-                rec_key: str | None = None
-                rec_used = 0
-                for k in self._reclaimable_nodes:
-                    n = self._nodes.get(k)
-                    if n is not None and n.children == 0 and k not in protected and n.reclaimable:
-                        if rec_key is None or n.last_used < rec_used or (n.last_used == rec_used and k < rec_key):
-                            rec_key = k
-                            rec_used = n.last_used
-                if rec_key is None:
-                    break
-                victim = self._nodes.pop(rec_key)
-                self._untag_node_unlocked(rec_key, victim)
-                if victim.parent is not None and victim.parent in self._nodes:
-                    self._nodes[victim.parent].children -= 1
-                self._bytes_held -= victim.total_bytes
-                self.evicted_nodes += 1
-                self.reclaimed_nodes += 1
-                _release_payload(victim.chunk)
-                _release_payload(victim.snapshot)
+            self._evict_reclaimable_leaves_unlocked(needed_bytes, protected)
 
         if self._bytes_held + needed_bytes <= self.byte_budget:
             return True
+
+        # Priority 1.5 (`fs-n20i`): Evict-first near-tail / turn-boundary snapshots BEFORE HiState SSD demotion
+        # (Priority 2) and BEFORE LRU eviction of periodic/root/pinned nodes (Priority 3). Drops `node.snapshot`
+        # cleanly on interior nodes (keeping `node.chunk` and descendants intact) and prunes standalone empty tail leaves.
+        if self._tail_snapshot_keys:
+            tail_cands: list[tuple[int, str]] = [
+                (tnode.last_used, tk)
+                for tk, tnode in self._live_tail_nodes_unlocked()
+            ]
+            if tail_cands:
+                tail_cands.sort(key=lambda item: (item[0], item[1]))
+                for _, tk in tail_cands:
+                    if self._bytes_held + needed_bytes <= self.byte_budget:
+                        return True
+                    self._drop_tail_snapshot_unlocked(tk, protected=protected, count_evicted=True)
+                if self._bytes_held + needed_bytes <= self.byte_budget:
+                    return True
 
         # Priority 2 (Part A - HiState): Demote LRU non-pinned heavy RAM snapshots (`snapshot_bytes > chunk_bytes`
         # or non-leaf/protected nodes) to SSD before evicting live KV chunks, strictly when snapshot demotion alone
@@ -2024,32 +3748,44 @@ class PrefixTree:
                 self._spill_segment_unlocked(victim_key, evict_from_ram=False)
             victim = self._nodes.pop(victim_key)
             self._untag_node_unlocked(victim_key, victim)
-            if victim.parent is not None and victim.parent in self._nodes:
-                self._nodes[victim.parent].children -= 1
-            self._bytes_held -= victim.total_bytes
+            self._unlink_ram_node_unlocked(victim_key, victim)
+            self._prune_disk_origin_key_unlocked(victim_key)
+            self._prune_orphaned_snapshot_unlocked(victim_key)
+            self._bytes_held = max(0, self._bytes_held - victim.total_bytes)
             self.evicted_nodes += 1
             _release_payload(victim.chunk)
             _release_payload(victim.snapshot)
+            self._prune_orphan_empty_parents_unlocked(victim.parent, protected)
         return self._bytes_held + needed_bytes <= self.byte_budget
 
 
 __all__ = [
+    "AUTHORITY_TIER_RANK",
     "CACHE_CONTROL_TTL_SECONDS",
     "DEFAULT_ADMISSION_MIN_HITS",
     "DEFAULT_ADMISSION_WINDOW",
+    "DEFAULT_AUTHORITY_PIN_TTL_SECONDS",
     "DEFAULT_CHUNK_TOKENS",
     "DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS",
+    "DEFAULT_MAX_DENSE_STATE_FRACTION",
     "DEFAULT_MAX_PINNED_RATIO",
+    "DEFAULT_MAX_SINGLE_STATE_FRACTION",
     "DEFAULT_MIN_HIT_RATE",
     "DEFAULT_ROLLING_WINDOW",
+    "DEFAULT_SHORT_PREFIX_MAX_TOKENS",
+    "DEFAULT_SPARSE_RAM_SNAPSHOT_STRIDE",
     "HARD_MAX_PINNED_RATIO",
     "ROOT_KEY",
     "CacheControlDirective",
     "PinOutcome",
     "PrefixMatch",
     "PrefixTree",
+    "allow_dense_short_ram_snapshots",
     "chain_key",
+    "choose_ram_snapshot_depths",
+    "choose_ram_snapshot_stride",
     "dequantize_gdn_state_block32",
+    "near_tail_checkpoint_pos",
     "parse_cache_control",
     "payload_nbytes",
     "quantize_gdn_state_block32",

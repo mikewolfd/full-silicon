@@ -26,24 +26,21 @@ _FALSY: frozenset[str] = frozenset({"0", "false", "no", "off"})
 
 # Empirically calibrated Apple10 NAX thresholds (Base M5 24 GB + M4 Pro 48 GB parity/Cat-4 suite):
 # - 4-bit >= 8M MACs (`Qwen3.5-4B/9B` dense & GDN): `M <= 64` loses `0.33x..0.90x`; `M >= 128` wins `1.08x..1.24x` with 0.0 paired Cat-4 delta.
-# - 8-bit >= 8M MACs (`>= 1536` dims): `M >= 64` wins `1.25x..1.50x` (`+8.3%` Cat-4 EOT, delta `-0.00153 <= 0.003` lossless tolerance).
-# - 8-bit medium tall/wide (`min >= 1024`, `max >= 3584`, `>= 3.6M` MACs, e.g. OvisOCR2-8bit): `M=64` loses `0.55x..0.68x`; `M >= 128` wins `1.06x..2.48x`.
+# - 8-bit wide-output (`N >= 8192` under Row #41 meta-only inline XOR, `K >= 1536`, `>= 8M` MACs): delegated to
+#   `fast_shared.mpp_linear.is_wide_mpp_w8a8_shape` (`M >= 64`); narrow-output shapes (e.g. `4096x2048`) stay off MPP.
 _MIN_MACS_LARGE = 8_000_000
 _MIN_DIM_LARGE = 1536
 _MIN_M_W4A8 = 128
 _MIN_M_W8A8_LARGE = 64
-_MIN_DIM_MEDIUM = 1024
-_MAX_DIM_MEDIUM = 3584
-_MIN_MACS_MEDIUM = 3_600_000
-_MIN_M_W8A8_MEDIUM = 128
 
 
 def resolve_qwen_mpp_mode(
     *,
     enabled: bool | None = None,
     allow_w8a8: bool | None = None,
+    on_gpu: bool | None = None,
 ) -> tuple[bool, bool]:
-    """Resolve `(mpp_enabled, w8a8_enabled)` from explicit args and `FAST_SILICON_QWEN3_MPP*` env overrides."""
+    """Resolve `(mpp_enabled, w8a8_enabled)` from explicit args, CPU-only/GPU guards, and `FAST_SILICON_QWEN3_MPP*` env overrides."""
     raw_mode = str(os.environ.get("FAST_SILICON_QWEN3_MPP", "")).strip().lower()
     if enabled is not None:
         mpp_on = bool(enabled)
@@ -53,6 +50,11 @@ def resolve_qwen_mpp_mode(
         mpp_on = True
 
     if not mpp_on:
+        return False, False
+    if _shared_mpp.is_mpp_cpu_only():
+        return False, False
+    eff_gpu = _shared_mpp._is_gpu_default_device() if on_gpu is None else bool(on_gpu)
+    if not eff_gpu:
         return False, False
 
     if allow_w8a8 is not None:
@@ -67,13 +69,8 @@ def resolve_qwen_mpp_mode(
 
 
 def _w8a8_min_m(k: int, n: int) -> int | None:
-    if (k % 64) != 0 or (n % 64) != 0:
-        return None
-    elems = k * n
-    if k >= _MIN_DIM_LARGE and n >= _MIN_DIM_LARGE and elems >= _MIN_MACS_LARGE:
+    if _shared_mpp.is_wide_mpp_w8a8_shape(k, n):
         return _MIN_M_W8A8_LARGE
-    if min(k, n) >= _MIN_DIM_MEDIUM and max(k, n) >= _MAX_DIM_MEDIUM and elems >= _MIN_MACS_MEDIUM:
-        return _MIN_M_W8A8_MEDIUM
     return None
 
 
@@ -119,9 +116,10 @@ def should_use_qwen_mpp_linear(
     apple10_nax: bool | None = None,
     allow_w8a8: bool | None = None,
     enabled: bool | None = None,
+    on_gpu: bool | None = None,
 ) -> bool:
     """Gate `FastQwen3Model` Apple10+ NAX `W4A8` (`default`) and `W8A8` (`opt-in`) prefill GEMMs."""
-    mpp_on, w8_on = resolve_qwen_mpp_mode(enabled=enabled, allow_w8a8=allow_w8a8)
+    mpp_on, w8_on = resolve_qwen_mpp_mode(enabled=enabled, allow_w8a8=allow_w8a8, on_gpu=on_gpu)
     if not mpp_on:
         return False
     has_nax = bool(supports_apple10_nax()) if apple10_nax is None else bool(apple10_nax)
@@ -259,11 +257,20 @@ def install_qwen_mpp_linears(
     enabled: bool | None = None,
     allow_w8a8: bool | None = None,
     apple10_nax: bool | None = None,
+    on_gpu: bool | None = None,
     max_pack_bytes: int | None = None,
     min_avail_bytes: int | None = None,
 ) -> QwenMppPackState:
     """Attach memory-bounded Apple10 NAX prefill MPP wrappers across decoder linears & bucketed groups."""
-    eff_on, eff_w8 = resolve_qwen_mpp_mode(enabled=enabled, allow_w8a8=allow_w8a8)
+    eff_on, eff_w8 = resolve_qwen_mpp_mode(enabled=enabled, allow_w8a8=allow_w8a8, on_gpu=on_gpu)
+    if not eff_on:
+        return QwenMppPackState(
+            apple10_nax=False,
+            allow_w8a8=False,
+            enabled=False,
+            max_pack_bytes=max_pack_bytes,
+            min_avail_bytes=min_avail_bytes,
+        )
     has_nax = bool(supports_apple10_nax()) if apple10_nax is None else bool(apple10_nax)
     state = QwenMppPackState(
         apple10_nax=has_nax,

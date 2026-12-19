@@ -33,6 +33,9 @@ def skill_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "skills"
     for name in (
         "steal",
+        "apple-silicon-ml-optimizer",
+        "frontier-ml-architect",
+        "frontier-math-prover",
         "semi-formal-code-review",
         "semi-formal-architecture-review",
         "etl-workflow",
@@ -80,10 +83,10 @@ def test_default_role_skills_resolve_by_name_and_can_be_disabled(tmp_path: Path,
         "etl-workflow",
         "greybeard",
     )
-    # No models.stealer: falls back to the executor's provider with the steal skill.
+    # No models.stealer: falls back to the executor's provider with the ML + steal skills.
     stealer = spec.effective_stealer(spec.lanes[0])
     assert spec.stealer is None and stealer.provider == ProviderKind.MOCK
-    assert stealer.skill_names == ("steal",)
+    assert stealer.skill_names == ("steal", "apple-silicon-ml-optimizer", "frontier-ml-architect", "frontier-math-prover")
     assert stealer.lens_names == ()
     assert spec.executor.skill_names == ()
     assert spec.lanes[0].skill_names == ("domain",)
@@ -143,7 +146,7 @@ def test_steal_follow_up_runs_after_review_and_never_touches_exec_beacon(tmp_pat
     assert roles_a.index("steal") > roles_a.index("review")  # follow-up runs after review settles
     steal_call = next(c for c in backend.calls if c.role == "steal")
     assert "Mandatory Skill Preload" in steal_call.prompt_text
-    for name in ("steal", "domain"):
+    for name in ("steal", "frontier-ml-architect", "apple-silicon-ml-optimizer", "frontier-math-prover", "domain"):
         assert f"{name}/SKILL.md" in steal_call.prompt_text
     assert "Do NOT run `tk create`" in steal_call.prompt_text
     review_call = next(c for c in backend.calls if c.role == "review")

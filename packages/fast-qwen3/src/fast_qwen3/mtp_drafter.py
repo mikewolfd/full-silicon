@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
 from contextlib import contextmanager, nullcontext
 import inspect
+from types import MappingProxyType
 from typing import Any
 
 import mlx.core as mx
@@ -20,9 +21,13 @@ from fast_shared.suffix_drafter import (
     MOE_C_TGT,
     MOE_SUFFIX_MAX_DRAFT_K,
     MOE_SUFFIX_MIN_MATCH_LEN,
+    MTP_CONSTRAINED_TOPK16_STEP_DELTA,
+    MTP_DEFAULT_STEP_COST_OQ4E,
     LazyMtpCatchupTracker,
+    OnlineSurvivalTable,
     SessionSuffixTree,
     select_dinkelbach_draft_len,
+    select_dinkelbach_survival_len,
 )
 
 from .kernels import gpu_argmax_conf, gpu_argmax_nan
@@ -41,6 +46,72 @@ MAX_MTP_BATCH_APPLE9: int = 4
 DENSE_SUFFIX_MAX_DRAFT_K: int = 7  # W = 8 matching n_rows <= 8 exact QMV ceiling for dense Qwen3
 CASCADE_SUFFIX_MIN_MATCH_LEN: int = MOE_SUFFIX_MIN_MATCH_LEN  # >= 3 so weak 1-2 tok hits never steal from MTP
 DEFAULT_MAX_PENDING_CATCHUP: int = 64
+
+# Calibrated dense Qwen3.5-9B B=1 target verify cost curve C_tgt(w) (L_q = w + 1, exact QMV W <= 8,
+# live Base M5 calibrated: R1=50.16ms .. R8=54.04ms) and honest per-step native 1-layer MTP draft
+# cost relative to R1 decode (live Base M5 calibrated: 0.1988x R1/step; never inherits Qwen4 oQ4e 0.15).
+DENSE_QWEN3_C_TGT: Mapping[int, float] = MappingProxyType(
+    {
+        0: 1.000,
+        1: 1.000,
+        2: 1.002,
+        3: 1.052,
+        4: 1.054,
+        5: 1.070,
+        6: 1.074,
+        7: 1.077,
+    }
+)
+QWEN3_DENSE_MTP_STEP_COST: float = 0.20
+QWEN3_DENSE_MTP_GRAMMAR_STEP_DELTA: float = 0.02
+
+
+def resolve_qwen3_mtp_step_cost(
+    model: Any,
+    *,
+    is_moe: bool,
+    has_grammar: bool = False,
+) -> float:
+    """Return honest per-step Qwen3.5/3.6 MTP draft cost relative to R1 target decode (`fs-926r`)."""
+    if is_moe:
+        step = MTP_DEFAULT_STEP_COST_OQ4E
+        if has_grammar:
+            step += MTP_CONSTRAINED_TOPK16_STEP_DELTA
+        return round(step, 4)
+    # Dense 1-layer full-attention MTP + lm_head over 32-layer (9B) or 36-layer (4B) target:
+    # smaller dense targets spend a higher fraction on 1-layer MTP + lm_head.
+    cfg = getattr(model, "cfg", None)
+    n_layers = int(getattr(cfg, "num_hidden_layers", 32) or 32)
+    hidden = int(getattr(cfg, "hidden_size", 4096) or 4096)
+    base = QWEN3_DENSE_MTP_STEP_COST
+    if hidden < 3584:
+        base = base * 1.25
+    elif n_layers > 36:
+        base = base * 0.85
+    if has_grammar:
+        base += QWEN3_DENSE_MTP_GRAMMAR_STEP_DELTA
+    return round(min(0.40, max(0.03, base)), 4)
+
+
+def resolve_session_survival_table_qwen3(
+    suffix_drafter: SessionSuffixTree | None,
+    *,
+    preserve_session: bool,
+    explicit_table: OnlineSurvivalTable | None = None,
+) -> OnlineSurvivalTable | None:
+    """Return a 784 B `OnlineSurvivalTable` scoped cleanly to the request or persistent session."""
+    if explicit_table is not None:
+        return explicit_table
+    if suffix_drafter is None:
+        return None
+    if not preserve_session:
+        return OnlineSurvivalTable()
+    getter = getattr(suffix_drafter, "get_or_create_survival_table", None)
+    if callable(getter):
+        tbl = getter()
+        if isinstance(tbl, OnlineSurvivalTable):
+            return tbl
+    return OnlineSurvivalTable()
 
 # Canonical Qwen3.5/3.6 vision control & pad token IDs (`<|vision_start|>`, `<|vision_end|>`,
 # `<|vision_pad|>`, `<|image_pad|>`, `<|video_pad|>`), kept inline to avoid importing PIL on text paths.
@@ -146,6 +217,8 @@ def should_use_speculative_qwen(
     if not has_drafter_or_lookup or speculative is False or temperature > 0.0:
         return False
     if speculative is None:
+        # Empirical ABBA gate: on <=4B models (H <= 2560) or sparse MoE, verify lm_head / expert overhead exceeds single-step decode,
+        # and PromptLookup without native MTP regresses non-repetitive prompts on M4 Pro (0.863x). Auto-enable only on >=9B dense native MTP.
         if is_moe or not has_native_mtp or (hidden_size is not None and int(hidden_size) < 3584):
             return False
     is_nax = _host_supports_apple10_nax() if apple10_nax is None else bool(apple10_nax)
@@ -266,7 +339,7 @@ class Qwen3MtpDrafter(nn.Module):
         single_submission: bool = False,
         apple10_nax: bool | None = None,
     ) -> Any:
-        """Build a chip-aware `fast_shared.mtp_breaker.MtpCircuitBreaker`."""
+        """Build a chip-aware `fast_shared.mtp_breaker.MtpCircuitBreaker` (`fs-28m1`)."""
         from fast_shared.mtp_breaker import MtpCircuitBreaker, recommended_mtp_breaker_config
 
         cfg_b = recommended_mtp_breaker_config(
@@ -433,6 +506,8 @@ def _restore_kv_cache(cache: Any, snap: tuple[Any, ...]) -> None:
             cache.v_scales = vs_ref
             cache._shared_prefix_bf16 = shared_bf16
             cache._offset = int(local_off)
+            if cache._sketch is not None and full_off < cache._sketch.offset:
+                cache._sketch.rewind_to(full_off)
         if hist_copy is not None:
             cache._mock_history = [list(row) for row in hist_copy]  # type: ignore[attr-defined]
     else:
@@ -450,7 +525,16 @@ def _restore_kv_cache(cache: Any, snap: tuple[Any, ...]) -> None:
 
 
 class Qwen3MtpCatchupController:
-    """Bounded lazy batched KV catch-up + atomic round rollback controller for `Qwen3MtpDrafter`."""
+    """Bounded lazy batched KV catch-up + atomic round rollback controller for `Qwen3MtpDrafter` (`fs-e6uu`).
+
+    During `SessionSuffixTree` streaks, committed `(token_id, prev_hidden_bf16)` pairs are buffered in
+    `LazyMtpCatchupTracker` (`max_pending=64`, auto-flush on full) with ZERO neural MTP forward calls.
+    On the first `K=0` suffix miss transitioning into neural MTP drafting, `begin_round()` flushes all
+    pending pairs in ONE batched `forward_hidden` / `warm_chunk` pass before drafting MTP tokens.
+
+    Any `BaseException` during auto-flush, round catch-up, MTP drafting, or post-verify commit rolls
+    back `cache.offset`, `tracker.pending_pairs`, and telemetry counters atomically.
+    """
 
     def __init__(
         self,
@@ -684,9 +768,17 @@ def draft_suffix_candidates_qwen3(
     new_to_old: np.ndarray | None = None,
     old_to_new: np.ndarray | None = None,
     strict_ff_boundary: bool = True,
-) -> list[int]:
-    """Build dense (`k<=7` / `W=8`) or MoE Dinkelbach (`k<=3` / `L_q<=4`) linear suffix drafts safely.
+    survival_table: OnlineSurvivalTable | None = None,
+    min_rate: float | None = None,
+    cost_curve: Mapping[int, float] | Sequence[float] | None = None,
+    fixed_overhead: float = MOE_CPU_SUFFIX_COST,
+    return_meta: bool = False,
+) -> list[int] | tuple[list[int], int, float, bool]:
+    """Build dense (`k<=7` / `W=8`) or MoE Dinkelbach (`k<=3` in `FastQwen3Engine`) linear suffix drafts safely.
 
+    Note on MoE scope (`fs-926r`): `is_moe=True` with an explicit `survival_table` supports helper-level
+    `max_draft_k <= 7` (CPU-verified only), whereas `FastQwen3Engine` remains hard-capped at
+    `MOE_SUFFIX_MAX_DRAFT_K == 3` (`L_q <= 4`) pending live Qwen3 MoE calibration and parity verification.
     Preserves `WhitespaceGuard` live state and rollback history across zero-clone grammar probing.
     """
     eff_cap_k = _require_non_bool_int(cap_k, "cap_k")
@@ -695,7 +787,11 @@ def draft_suffix_candidates_qwen3(
     eff_base_rows = _require_non_bool_int(base_rows, "base_rows")
     if eff_min_match_len < 2:
         raise ValueError(f"min_match_len must be >= 2, got {min_match_len}")
-    hard_cap = MOE_SUFFIX_MAX_DRAFT_K if is_moe else DENSE_SUFFIX_MAX_DRAFT_K
+    hard_cap = (
+        DENSE_SUFFIX_MAX_DRAFT_K
+        if (not is_moe or survival_table is not None)
+        else MOE_SUFFIX_MAX_DRAFT_K
+    )
     if not (1 <= eff_max_k <= hard_cap):
         raise ValueError(f"max_draft_k must be in [1, {hard_cap}] for is_moe={is_moe}, got {max_draft_k}")
     if eff_base_rows < 1:
@@ -703,7 +799,7 @@ def draft_suffix_candidates_qwen3(
 
     req_k = min(eff_cap_k, eff_max_k)
     if req_k < 1 or len(suffix_ctx) < eff_min_match_len or int(suffix_ctx[-1]) < 0:
-        return []
+        return ([], 0, 0.0, False) if return_meta else []
 
     orig_min_ngram = getattr(suffix_drafter, "min_ngram", None)
     max_ngram = getattr(suffix_drafter, "max_ngram", None)
@@ -733,25 +829,80 @@ def draft_suffix_candidates_qwen3(
             suffix_drafter.min_ngram = int(orig_min_ngram)
 
     if cand.num_drafts <= 0 or cand.match_len < eff_min_match_len:
-        return []
+        return ([], int(cand.match_len), float(cand.top_share), False) if return_meta else []
 
     raw_drafts = [int(t) for t in cand.tokens[1:]]
-    if is_moe:
-        p_hat = min(0.97, max(0.0, 0.5 * float(ewma_suffix_p) + 0.5 * float(cand.confidence)))
-        w_opt = select_dinkelbach_draft_len(
-            p_hat,
-            min(len(raw_drafts), req_k),
-            cost_curve=MOE_C_TGT,
+    max_avail = min(len(raw_drafts), req_k)
+    if survival_table is not None:
+        eff_curve = (MOE_C_TGT if is_moe else DENSE_QWEN3_C_TGT) if cost_curve is None else cost_curve
+        surv = survival_table.predict_survival(
+            cand.match_len,
+            cand.top_share,
+            max_avail,
+            path_shares=cand.path_shares if cand.path_shares else None,
+        )
+        w_opt = select_dinkelbach_survival_len(
+            surv,
+            max_avail,
+            cost_curve=eff_curve,
             max_w=eff_max_k,
             base_rows=eff_base_rows,
-            fixed_overhead=MOE_CPU_SUFFIX_COST,
+            fixed_overhead=fixed_overhead,
+            min_rate=min_rate,
         )
-        return raw_drafts[:w_opt] if w_opt > 0 else []
+        if w_opt <= 0:
+            chosen = []
+        elif is_moe:
+            chosen = raw_drafts[:w_opt]
+        elif eff_min_match_len <= 2 and cand.match_len <= 2 and cand.hit_count <= 1 and len(raw_drafts) > 3:
+            chosen = raw_drafts[:3]
+        else:
+            # Dense Qwen3 has a near-flat verify cost curve (R8/R1 = 1.077): once survival beats
+            # `min_rate=R_mtp` (`w_opt > 0`), keep full `req_k` to avoid truncating post-branch
+            # JSON/code continuations on cold `qh=0` priors (`-2.65%` live Base M5 catch).
+            chosen = raw_drafts[:req_k]
+        if return_meta:
+            yielded = bool(w_opt == 0 and min_rate is not None)
+            return chosen, int(cand.match_len), float(cand.top_share), yielded
+        return chosen
 
-    # Dense Qwen3: W=8 (k<=7) exact QMV ceiling; standalone single-hit 2-grams cap to W=4 (<=3 drafts).
+    if is_moe:
+        p_hat = min(0.97, max(0.0, 0.5 * float(ewma_suffix_p) + 0.5 * float(cand.confidence)))
+        legacy_curve: Mapping[int, float]
+        if cost_curve is None:
+            legacy_curve = MOE_C_TGT
+        elif isinstance(cost_curve, Mapping):
+            legacy_curve = cost_curve
+        elif isinstance(cost_curve, np.ndarray) and cost_curve.ndim == 1:
+            legacy_curve = {i: cost_curve[i].item() for i in range(int(cost_curve.shape[0]))}
+        elif isinstance(cost_curve, Sequence) and not isinstance(cost_curve, (str, bytes, bytearray)):
+            legacy_curve = {i: v for i, v in enumerate(cost_curve)}
+        else:
+            legacy_curve = MOE_C_TGT
+        w_opt = select_dinkelbach_draft_len(
+            p_hat,
+            max_avail,
+            cost_curve=legacy_curve,
+            max_w=eff_max_k,
+            base_rows=eff_base_rows,
+            fixed_overhead=fixed_overhead,
+            min_rate=min_rate,
+        )
+        chosen = raw_drafts[:w_opt] if w_opt > 0 else []
+        if return_meta:
+            yielded = bool(w_opt == 0 and min_rate is not None)
+            return chosen, int(cand.match_len), float(cand.top_share), yielded
+        return chosen
+
+    # Dense Qwen3 legacy path (when survival_table=None): W=8 (k<=7) exact QMV ceiling;
+    # standalone single-hit 2-grams cap to W=4 (<=3 drafts).
     if eff_min_match_len <= 2 and cand.match_len <= 2 and cand.hit_count <= 1 and len(raw_drafts) > 3:
-        return raw_drafts[:3]
-    return raw_drafts[:req_k]
+        chosen = raw_drafts[:3]
+    else:
+        chosen = raw_drafts[:req_k]
+    if return_meta:
+        return chosen, int(cand.match_len), float(cand.top_share), False
+    return chosen
 
 
 def _snapshot_target_cache(
@@ -864,7 +1015,11 @@ def verify_draft_sequence_b1(
     stop_token_ids: frozenset[int],
     rope_offset_delta: int = 0,
     pick_token_gpu_fn: (
-        Callable[[int, int, tuple[float, float, float] | None, Callable[[], np.ndarray]], int] | None
+        Callable[
+            [int, int, tuple[float, float, float, float] | tuple[float, float, float] | None, Callable[[], np.ndarray]],
+            int,
+        ]
+        | None
     ) = None,
     need_conf: bool = False,
     vocab_limit: int | None = None,
@@ -941,7 +1096,12 @@ def verify_draft_sequence_b1(
                 raw_idx = int(idx_list[step_i])
                 raw_row = stats_list[step_i] if stats_list is not None else None
                 st_i = (
-                    (float(raw_row[0]), float(raw_row[1]), float(raw_row[2]))
+                    (
+                        float(raw_row[0]),
+                        float(raw_row[1]),
+                        float(raw_row[2]),
+                        float(raw_row[3]) if len(raw_row) > 3 else float("nan"),
+                    )
                     if (need_conf and raw_row is not None)
                     else None
                 )
@@ -962,7 +1122,12 @@ def verify_draft_sequence_b1(
                             mx.eval(fi_mx, fs_mx)  # guard: allow-eval
                             raw_idx = int(fi_mx.tolist()[0])  # guard: allow-sync
                             fs_row = fs_mx.tolist()[0]  # guard: allow-sync
-                            st_i = (float(fs_row[0]), float(fs_row[1]), float(fs_row[2]))
+                            st_i = (
+                                float(fs_row[0]),
+                                float(fs_row[1]),
+                                float(fs_row[2]),
+                                float(fs_row[3]) if len(fs_row) > 3 else float("nan"),
+                            )
                         else:
                             fi_mx = gpu_argmax_nan(full_l2d)
                             mx.eval(fi_mx)  # guard: allow-eval

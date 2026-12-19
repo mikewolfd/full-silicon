@@ -1,4 +1,13 @@
-"""Gated Delta Network updates with FP32, BF16 and block-32 INT8 states."""
+"""Threadgroup-staged `GdnDecodeShared` Metal kernels (`FP32`/`BF16`/`INT8 block-32`/`INT8+EF4`) and pure-MLX fallback.
+
+`int8_ef4` is the `auto` quantized default for `B >= 8` (`B >= 4` on `<= 28 GB` hosts): block-32 `INT8` codes and
+`BF16` scales identical to `int8_blk32`, plus the quantization residual of each element stored as a signed 4-bit nibble
+on the centered odd 15-level grid in units of `scale / 15` (`[-7, +7]` around `8`, `nib == 0` reserved as zero-init
+sentinel; 4 nibbles per `uint16`, `0.5 B/elem`, no extra scale arrays). In Model-I pre-transition restoration, the
+residual is added back (times `GDN_EF4_DECAY = 1.0`) when the state is loaded, bounding 1-step residual error by
+`scale / 30` (1-step MSE `1/2700`, `alpha_ef = 224/225`). Layer 0 stays `fp32` (`gdn_layer_state_mode`), avoiding the
+`-21 dB` `int8_blk32` precision cliff; plain `int8_blk32` remains opt-in only.
+"""
 
 from __future__ import annotations
 
@@ -15,8 +24,8 @@ import numpy as np
 from .hw_check import host_phys_memory_gib
 from .prefix_tree import dequantize_gdn_state_block32, quantize_gdn_state_block32
 
-VALID_GDN_STATE_MODES: tuple[str, ...] = ("fp32", "bf16", "int8_blk32")
-GDN_BLK32_STATE_MODES: tuple[str, ...] = ("int8_blk32",)
+VALID_GDN_STATE_MODES: tuple[str, ...] = ("fp32", "bf16", "int8_blk32", "int8_ef4")
+GDN_BLK32_STATE_MODES: tuple[str, ...] = ("int8_blk32", "int8_ef4")
 
 _STATE_MODE_ALIASES: dict[str, str] = {
     "fp32": "fp32",
@@ -26,8 +35,14 @@ _STATE_MODE_ALIASES: dict[str, str] = {
     "int8_blk32": "int8_blk32",
     "int8": "int8_blk32",
     "i8": "int8_blk32",
+    "int8_ef4": "int8_ef4",
+    "i8_ef4": "int8_ef4",
 }
 
+GDN_EF4_DECAY = 1.0
+_EF4_DENOM = 15.0
+# fp32 value of one residual nibble step times the decay; the Metal kernels embed this exact constant.
+_EF4_STEP = float(np.float32(GDN_EF4_DECAY) / np.float32(_EF4_DENOM))
 
 
 @partial(mx.compile, shapeless=True)
@@ -208,7 +223,7 @@ def split_linear_q_proj_to_q_gate(
 
 
 def quantize_gdn_state_int8(state: mx.array) -> tuple[mx.array, mx.array]:
-    """Use the shared block-32 representation for the live attention state."""
+    """Block-32 symmetric `INT8` compression (`3.76x` memory reduction) via `fast_shared.prefix_tree`."""
     if int(state.shape[-1]) % 32 != 0:
         raise ValueError(f"GDN Dk must be divisible by 32 for block-32 INT8 codec, got {state.shape[-1]}")
     return quantize_gdn_state_block32(state)
@@ -229,7 +244,7 @@ def _host_phys_memory_gb() -> float:
 
 
 def normalize_gdn_state_mode(mode: str) -> str:
-    """Validate a concrete state mode."""
+    """Normalize a canonical GDN live-state storage mode (`'fp32'`, `'bf16'`, `'int8_blk32'`, or `'int8_ef4'`)."""
     key = str(mode).strip().lower()
     norm = _STATE_MODE_ALIASES.get(key)
     if norm is None:
@@ -263,7 +278,9 @@ def resolve_gdn_state_mode(
         eff_host_gb = _host_phys_memory_gb() if host_gb is None else float(host_gb)
         b = int(batch_size)
         if metal_ok and blk32_ok and (b >= 8 or (eff_host_gb <= 28.0 and b >= 4)):
-            return "int8_blk32"
+            # Default quantized auto mode to `int8_ef4` (Layer-0 FP32 via `gdn_layer_state_mode`),
+            # preventing the `-21 dB` `int8_blk32` precision cliff on B >= 8 batches (`fs-qwk2`).
+            return "int8_ef4"
         # At B < 8 (< 4 on 24 GB), GDN state fits comfortably in SLC and native
         # `mx.fast.gated_delta_update` avoids Metal kernel dispatch overhead on PLD T<=5 steps.
         return "fp32"
@@ -275,12 +292,11 @@ def resolve_gdn_state_mode(
 
 
 def gdn_layer_state_mode(mode: str, layer_idx: int) -> str:
-    """Preserve full precision in the first layer."""
-    mode = normalize_gdn_state_mode(mode)
-    return "fp32" if mode == "int8_blk32" and int(layer_idx) == 0 else mode
+    """Per-layer storage mode: `int8_ef4` keeps model layer 0 in `fp32` (its drift feeds every later layer)."""
+    return "fp32" if mode == "int8_ef4" and int(layer_idx) == 0 else mode
 
 
-def quantize_gdn_state_blk32(state: mx.array) -> tuple[mx.array, mx.array]:
+def _quantize_blk32(state: mx.array, *, ef4: bool) -> tuple[mx.array, ...]:
     st = state.astype(mx.float32)
     b_sz, hv, dv, dk = (int(d) for d in st.shape)
     if dk < 32 or (dk % 32) != 0:
@@ -290,7 +306,7 @@ def quantize_gdn_state_blk32(state: mx.array) -> tuple[mx.array, mx.array]:
             mx.zeros((b_sz, hv, dv, dk), dtype=mx.int8),
             mx.zeros((b_sz, hv, dv, dk // 32), dtype=mx.bfloat16),
         )
-        return empty
+        return (*empty, mx.zeros((b_sz, hv, dv, dk // 4), dtype=mx.uint16)) if ef4 else empty
     blocks = st.reshape(b_sz, hv, dv, dk // 32, 32)
     finite_blk = mx.all(mx.isfinite(blocks), axis=-1)
     amax = mx.max(mx.abs(mx.where(finite_blk[..., None], blocks, 0.0)), axis=-1)
@@ -303,30 +319,76 @@ def quantize_gdn_state_blk32(state: mx.array) -> tuple[mx.array, mx.array]:
     scaled = mx.where(ok, blocks / denom, 0.0)
     q = mx.clip(mx.round(scaled), -127.0, 127.0)
     codes = q.astype(mx.int8).reshape(b_sz, hv, dv, dk)
+    if not ef4:
+        return codes, scales
+    # Centered odd 15-level residual in units of scale/15 lies in [-7, 7] (|scaled - q| <= 0.5, max err scale/30);
+    # nibble 0 is reserved as the "no residual" zero-init sentinel.
+    nib = mx.where(ok, mx.clip(mx.round((scaled - q) * _EF4_DENOM), -7.0, 7.0) + 8.0, 0.0).astype(mx.uint32)
+    quads = nib.reshape(b_sz, hv, dv, dk // 4, 4)
+    packed = quads[..., 0] | (quads[..., 1] << 4) | (quads[..., 2] << 8) | (quads[..., 3] << 12)
+    return codes, scales, packed.astype(mx.uint16)
+
+
+def quantize_gdn_state_blk32(state: mx.array) -> tuple[mx.array, mx.array]:
+    """Compress `[B, Hv, Dv, Dk]` GDN state into block-32 symmetric `INT8` + `BF16` scales with `NaN`/`Inf` guard."""
+    codes, scales = _quantize_blk32(state, ef4=False)
     return codes, scales
 
+
+def quantize_gdn_state_ef4(state: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+    """`quantize_gdn_state_blk32` codes/scales plus the packed 4-bit residual (`[B, Hv, Dv, Dk // 4]` `uint16`)."""
+    codes, scales, ef = _quantize_blk32(state, ef4=True)
+    return codes, scales, ef
+
+
+def dequantize_gdn_state_ef4(
+    codes: mx.array,
+    scales: mx.array,
+    ef: mx.array,
+    *,
+    dtype: mx.Dtype = mx.float32,
+) -> mx.array:
+    """Restore `[B, Hv, Dv, Dk]` state as `(code + nibble * GDN_EF4_DECAY / 15) * scale`, matching the kernels."""
+    b_sz, hv, dv, dk = (int(d) for d in codes.shape)
+    u = ef.astype(mx.uint32)
+    nib = mx.stack([u & 0xF, (u >> 4) & 0xF, (u >> 8) & 0xF, (u >> 12) & 0xF], axis=-1).astype(mx.int32)
+    resid = mx.where(nib == 0, 0, nib - 8).astype(mx.float32).reshape(b_sz, hv, dv, dk // 32, 32)
+    c_blk = codes.astype(mx.float32).reshape(b_sz, hv, dv, dk // 32, 32)
+    step = mx.array(_EF4_STEP, dtype=mx.float32)
+    vals = (c_blk + resid * step) * scales.astype(mx.float32)[..., None]
+    return vals.reshape(b_sz, hv, dv, dk).astype(dtype)
+
+
 def dequantize_gdn_state(state: tuple[Any, ...], *, dtype: mx.Dtype = mx.float32) -> mx.array:
-    if len(state) != 2:
-        raise ValueError("Expected a pair of GDN codes and scales")
+    """Dense view of a block-32 `(codes, scales)` or `(codes, scales, ef4)` state tuple."""
+    if len(state) > 2 and state[2] is not None:
+        return dequantize_gdn_state_ef4(state[0], state[1], state[2], dtype=dtype)
     return dequantize_gdn_state_int8(state[0], state[1], dtype=dtype)
 
 
 def _blk32_state(
     state: mx.array | tuple[Any, ...] | None,
     shape: tuple[int, int, int, int],
+    *,
+    ef4: bool,
 ) -> tuple[mx.array, ...]:
+    """Coerce `None` / dense / `(codes, scales[, ef4])` state into kernel-ready block-32 arrays for one mode."""
     b_sz, hv, dv, dk = shape
     if state is not None and not isinstance(state, tuple):
-        return quantize_gdn_state_blk32(state)
+        return quantize_gdn_state_ef4(state) if ef4 else quantize_gdn_state_blk32(state)
     if state is None:
         codes = mx.zeros((b_sz, hv, dv, dk), dtype=mx.int8)
         scales = mx.zeros((b_sz, hv, dv, dk // 32), dtype=mx.bfloat16)
+        ef = None
     else:
-        if len(state) != 2:
-            raise ValueError("Expected a pair of GDN codes and scales")
         codes = state[0] if state[0].dtype == mx.int8 else state[0].astype(mx.int8)
         scales = state[1] if state[1].dtype == mx.bfloat16 else state[1].astype(mx.bfloat16)
-    return codes, scales
+        ef = state[2] if len(state) > 2 else None
+    if not ef4:
+        return codes, scales
+    if ef is None:
+        ef = mx.zeros((*codes.shape[:3], int(codes.shape[3]) // 4), dtype=mx.uint16)
+    return codes, scales, ef
 
 
 _GDN_STATE_LOAD_HEADER = """
@@ -398,7 +460,7 @@ _STATE_IO_DENSE_STORE = """
 _STATE_IO_BLK32_LOAD = """
         if (rdv < Dv) {
           auto rc = @CODES@ + (@ROW@ * Dv + rdv) * Dk;
-          auto rs = @SCALES@ + (@ROW@ * Dv + rdv) * kQuads;
+          auto rs = @SCALES@ + (@ROW@ * Dv + rdv) * kQuads;@EF_PTR@
           #pragma unroll
           for (int pb = 0; pb < kQuads; ++pb) {
             bfloat sc_bf = rs[pb];
@@ -422,7 +484,7 @@ _STATE_IO_BLK32_LOAD = """
 _STATE_IO_BLK32_STORE = """
         if (rdv < Dv) {
           auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
-          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;
+          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;@EF_PTR@
           #pragma unroll
           for (int pb = 0; pb < kQuads; ++pb) {
             float4 v4 = st[pb];
@@ -448,7 +510,7 @@ _STATE_IO_BLK32_STORE = """
               wc[d0 + 0] = static_cast<int8_t>(0);
               wc[d0 + 1] = static_cast<int8_t>(0);
               wc[d0 + 2] = static_cast<int8_t>(0);
-              wc[d0 + 3] = static_cast<int8_t>(0);
+              wc[d0 + 3] = static_cast<int8_t>(0);@EF_ZERO@
             }
           }
         }
@@ -461,14 +523,52 @@ _I8_ST_FROM_CODES = """
                   static_cast<float>(rc[d0 + 2]) * sc,
                   static_cast<float>(rc[d0 + 3]) * sc);"""
 
+_EF4_ST_FROM_CODES = """
+              ushort ef_u = re[pb * 8 + int(lane_in_row)];
+              int e0 = int(ef_u & 0xFu);
+              int e1 = int((ef_u >> 4) & 0xFu);
+              int e2 = int((ef_u >> 8) & 0xFu);
+              int e3 = int((ef_u >> 12) & 0xFu);
+              float4 r4 = float4(
+                  e0 ? float(e0 - 8) : 0.0f,
+                  e1 ? float(e1 - 8) : 0.0f,
+                  e2 ? float(e2 - 8) : 0.0f,
+                  e3 ? float(e3 - 8) : 0.0f);
+              float4 c4 = float4(
+                  static_cast<float>(rc[d0 + 0]),
+                  static_cast<float>(rc[d0 + 1]),
+                  static_cast<float>(rc[d0 + 2]),
+                  static_cast<float>(rc[d0 + 3]));
+              st[pb] = (c4 + r4 * kEfStep) * sc;"""
+
 _I8_CODES_FROM_ST = """
               wc[d0 + 0] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.x, sc_f)), -127.0f, 127.0f));
               wc[d0 + 1] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.y, sc_f)), -127.0f, 127.0f));
               wc[d0 + 2] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.z, sc_f)), -127.0f, 127.0f));
               wc[d0 + 3] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.w, sc_f)), -127.0f, 127.0f));"""
 
+_EF4_CODES_FROM_ST = f"""
+              float s0 = precise::divide(v4.x, sc_f);
+              float s1 = precise::divide(v4.y, sc_f);
+              float s2 = precise::divide(v4.z, sc_f);
+              float s3 = precise::divide(v4.w, sc_f);
+              float q0 = clamp(precise::rint(s0), -127.0f, 127.0f);
+              float q1 = clamp(precise::rint(s1), -127.0f, 127.0f);
+              float q2 = clamp(precise::rint(s2), -127.0f, 127.0f);
+              float q3 = clamp(precise::rint(s3), -127.0f, 127.0f);
+              wc[d0 + 0] = static_cast<int8_t>(q0);
+              wc[d0 + 1] = static_cast<int8_t>(q1);
+              wc[d0 + 2] = static_cast<int8_t>(q2);
+              wc[d0 + 3] = static_cast<int8_t>(q3);
+              int n0 = int(clamp(precise::rint((s0 - q0) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
+              int n1 = int(clamp(precise::rint((s1 - q1) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
+              int n2 = int(clamp(precise::rint((s2 - q2) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
+              int n3 = int(clamp(precise::rint((s3 - q3) * {_EF4_DENOM:.1f}f), -7.0f, 7.0f)) + 8;
+              we[pb * 8 + int(lane_in_row)] = ushort(n0 | (n1 << 4) | (n2 << 8) | (n3 << 12));"""
+
+
 def _gdn_state_io(state: str, *, suffix: str, row: str) -> tuple[str, str, list[str], list[str]]:
-    """Metal `(load, store, input_names, output_names)` for one state layout (`dense` / `i8`).
+    """Metal `(load, store, input_names, output_names)` for one state layout (`dense` / `i8` / `i8_ef4`).
 
     `suffix` names the state inputs (`_in` in-place, `_pool` slot-indexed); `row` is the flat `batch * Hv + head`
     index the state is read from. The store always writes row `n` of the outputs.
@@ -476,21 +576,37 @@ def _gdn_state_io(state: str, *, suffix: str, row: str) -> tuple[str, str, list[
     if state == "dense":
         load = _STATE_IO_DENSE_LOAD.replace("@IN@", f"state{suffix}").replace("@ROW@", row)
         return load, _STATE_IO_DENSE_STORE, [f"state{suffix}"], ["state_out"]
-    if state != "i8":
+    ef4 = state == "i8_ef4"
+    if not ef4 and state != "i8":
         raise ValueError(f"Unknown GDN kernel state layout {state!r}")
+    ef_in = f"state_ef{suffix}"
     load = (
         _STATE_IO_BLK32_LOAD.replace("@CODES@", f"state_codes{suffix}")
         .replace("@SCALES@", f"state_scales{suffix}")
         .replace("@ROW@", row)
-        .replace("@ST_FROM_CODES@", _I8_ST_FROM_CODES)
+        .replace(
+            "@EF_PTR@",
+            f"\n          auto re = {ef_in} + ({row} * Dv + rdv) * (kQuads * 8);"
+            f"\n          constexpr float kEfStep = {_EF4_STEP:.9g}f;"
+            if ef4
+            else "",
+        )
+        .replace("@ST_FROM_CODES@", _EF4_ST_FROM_CODES if ef4 else _I8_ST_FROM_CODES)
     )
-    store = _STATE_IO_BLK32_STORE.replace("@CODES_FROM_ST@", _I8_CODES_FROM_ST)
-    inputs = [f"state_codes{suffix}", f"state_scales{suffix}"]
-    outputs = ["state_codes_out", "state_scales_out"]
+    store = (
+        _STATE_IO_BLK32_STORE.replace(
+            "@EF_PTR@",
+            "\n          auto we = state_ef_out + (size_t(n) * Dv + rdv) * (kQuads * 8);" if ef4 else "",
+        )
+        .replace("@CODES_FROM_ST@", _EF4_CODES_FROM_ST if ef4 else _I8_CODES_FROM_ST)
+        .replace("@EF_ZERO@", "\n              we[pb * 8 + int(lane_in_row)] = ushort(0);" if ef4 else "")
+    )
+    inputs = [f"state_codes{suffix}", f"state_scales{suffix}"] + ([ef_in] if ef4 else [])
+    outputs = ["state_codes_out", "state_scales_out"] + (["state_ef_out"] if ef4 else [])
     return load, store, inputs, outputs
 
 
-_STATE_KERNEL_SUFFIX: dict[str, str] = {"dense": "", "i8": "_i8"}
+_STATE_KERNEL_SUFFIX: dict[str, str] = {"dense": "", "i8": "_i8", "i8_ef4": "_i8_ef4"}
 
 
 def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "dense",
@@ -726,7 +842,7 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
 _GDN_DECODE_SHARED: dict[tuple[bool, str], Any] = {
     (seg, st): _make_gdn_decode_shared_kernel(segmented=seg, state=st)
     for seg in (False, True)
-    for st in ("dense", "i8")
+    for st in ("dense", "i8", "i8_ef4")
 }
 
 
@@ -774,7 +890,7 @@ def _state_for_mode(
     mode: str,
 ) -> mx.array | tuple[mx.array, ...]:
     if mode in GDN_BLK32_STATE_MODES and dk >= 32 and (dk % 32 == 0):
-        return _blk32_state(state, (b, hv, dv, dk))
+        return _blk32_state(state, (b, hv, dv, dk), ef4=mode == "int8_ef4")
     target_dt = mx.bfloat16 if mode == "bf16" else mx.float32
     if state is None:
         return mx.zeros((b, hv, dv, dk), dtype=target_dt)
@@ -840,7 +956,7 @@ def gated_delta_update_fallback(
     y_out = mx.stack(ys, axis=1)
 
     if mode in GDN_BLK32_STATE_MODES and dk >= 32 and (dk % 32 == 0):
-        return y_out, _blk32_state(st_f32, (b_sz, hv, dv, dk))
+        return y_out, _blk32_state(st_f32, (b_sz, hv, dv, dk), ef4=mode == "int8_ef4")
     if mode == "bf16":
         return y_out, st_f32.astype(mx.bfloat16)
     return y_out, st_f32
@@ -877,8 +993,9 @@ def _select_tile_rows(t_len: int, dk: int, in_dtype: mx.Dtype) -> int:
     return _effective_gdn_tile_rows(dk, in_dtype, min(16, int(t_len)))
 
 
-_GDN_SLOT_KERNELS: dict[tuple[str, bool, bool], Any] = {}
+_GDN_SLOT_KERNELS: dict[tuple[str, bool, bool, bool], Any] = {}
 _FUSED_PRE_KERN: Any | None = None
+_FUSED_PRE_VARLEN_KERN: Any | None = None
 
 
 def _gdn_state_raw_copy(state: str) -> str:
@@ -898,12 +1015,20 @@ def _gdn_state_raw_copy(state: str) -> str:
           }
         }
         """
+    ef4 = state == "i8_ef4"
+    ef_ptrs = (
+        "\n          auto re = state_ef_pool + (n_in * Dv + rdv) * (kQuads * 8);"
+        "\n          auto we = state_ef_out + (size_t(n) * Dv + rdv) * (kQuads * 8);"
+        if ef4
+        else ""
+    )
+    ef_copy = "\n            we[pb * 8 + int(lane_in_row)] = re[pb * 8 + int(lane_in_row)];" if ef4 else ""
     return f"""
         if (rdv < Dv) {{
           auto rc = state_codes_pool + (n_in * Dv + rdv) * Dk;
           auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
           auto rs = state_scales_pool + (n_in * Dv + rdv) * kQuads;
-          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;
+          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;{ef_ptrs}
           #pragma unroll
           for (int pb = 0; pb < kQuads; ++pb) {{
             if (lane_in_row == 0) {{
@@ -913,16 +1038,23 @@ def _gdn_state_raw_copy(state: str) -> str:
             wc[d0 + 0] = rc[d0 + 0];
             wc[d0 + 1] = rc[d0 + 1];
             wc[d0 + 2] = rc[d0 + 2];
-            wc[d0 + 3] = rc[d0 + 3];
+            wc[d0 + 3] = rc[d0 + 3];{ef_copy}
           }}
         }}
         """
 
 
-def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool = False) -> Any:
-    """Lazily compile slot-indexed `GdnDecodeShared` Metal kernel (`state` = `dense` / `i8`)."""
+def _get_gdn_slot_kernel(
+    *,
+    state: str,
+    masked: bool = False,
+    exact_order: bool = False,
+    varlen: bool = False,
+) -> Any:
+    """Lazily compile slot-indexed `GdnDecodeShared` Metal kernel (`state` = `dense` / `i8` / `i8_ef4`)."""
     eff_exact = bool(exact_order and state == "dense")
-    cache_key = (state, bool(masked), eff_exact)
+    eff_masked = bool(masked and not varlen)
+    cache_key = (state, eff_masked, eff_exact, bool(varlen))
     cached = _GDN_SLOT_KERNELS.get(cache_key)
     if cached is not None:
         return cached
@@ -934,13 +1066,14 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
     state_load_block = (
         "\n        uint slot_b = uint(slot_ids[b_idx]);\n        size_t n_in = size_t(slot_b) * Hv + hv_idx;" + load
     )
-    input_names = ["q", "k", "v", "g", "beta", *state_inputs, "slot_ids", "T_arr"]
-    if masked:
+    input_names = ["q", "k", "v", "g", "beta", *state_inputs, "slot_ids", "cu_seqlens" if varlen else "T_arr"]
+    if eff_masked:
         input_names.append("valid_lens")
     output_names = ["y", *state_outputs]
     kname = (
         f"fast_qwen3_gdn_slot_{state}"
-        f"{'_masked' if masked else ''}"
+        f"{'_varlen' if varlen else ''}"
+        f"{'_masked' if eff_masked else ''}"
         f"{'_exact_order' if eff_exact else ''}"
     )
 
@@ -966,9 +1099,24 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
     dot_type = "float" if eff_exact else "float4"
     dot_init = "" if eff_exact else " = float4(0.0f)"
 
-    vlen_decl = "int v_len = clamp(int(valid_lens[b_idx]), 0, T);" if masked else "int v_len = T;"
-    zero_early = (
-        f"""
+    t_decl = (
+        "int start_i = int(cu_seqlens[b_idx]);\n        int T = max(0, int(cu_seqlens[b_idx + 1]) - start_i);"
+        if varlen
+        else "int T = int(T_arr[0]);"
+    )
+    base_tok = "size_t(start_i)" if varlen else "size_t(b_idx) * size_t(T)"
+    vlen_decl = "int v_len = clamp(int(valid_lens[b_idx]), 0, T);" if eff_masked else "int v_len = T;"
+    if varlen:
+        zero_early = f"""
+        if (T <= 0) {{
+          uint slot_b = uint(slot_ids[b_idx]);
+          size_t n_in = size_t(slot_b) * Hv + hv_idx;
+          {_gdn_state_raw_copy(state)}
+          return;
+        }}
+        """
+    elif eff_masked:
+        zero_early = f"""
         if (v_len <= 0) {{
           uint slot_b = uint(slot_ids[b_idx]);
           size_t n_in = size_t(slot_b) * Hv + hv_idx;
@@ -981,9 +1129,8 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
           return;
         }}
         """
-        if masked
-        else ""
-    )
+    else:
+        zero_early = ""
     tile_skip = (
         """
           if (t_base >= v_len) {
@@ -995,7 +1142,7 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
             continue;
           }
         """
-        if masked
+        if eff_masked
         else ""
     )
     row_skip = (
@@ -1007,7 +1154,7 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
               continue;
             }
         """
-        if masked
+        if eff_masked
         else ""
     )
 
@@ -1021,13 +1168,13 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
         constexpr int kQuads = Dk / 32;
         static_assert(TG_DV == kSgs * kRowsPerSg, "TG_DV must equal 16");
 
-        int T = int(T_arr[0]);
         uint tid = thread_position_in_threadgroup.x;
         uint row_tile = thread_position_in_grid.y;
         uint n = thread_position_in_grid.z;
         uint b_idx = n / Hv;
         uint hv_idx = n % Hv;
         uint hk_idx = hv_idx / (Hv / Hk);
+        {t_decl}
         {vlen_decl}
 
         uint sg = tid >> 5;
@@ -1041,12 +1188,12 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
         threadgroup float sh_g[TILE_ROWS];
         threadgroup float sh_b[TILE_ROWS];
 
-        auto q_base = q + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
-        auto k_base = k + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
-        auto v_base = v + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
-        auto y_base = y + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
-        auto g_base = g + size_t(b_idx) * size_t(T) * Hv + hv_idx;
-        auto b_base = beta + size_t(b_idx) * size_t(T) * Hv + hv_idx;
+        auto q_base = q + ({base_tok} * Hk + hk_idx) * Dk;
+        auto k_base = k + ({base_tok} * Hk + hk_idx) * Dk;
+        auto v_base = v + ({base_tok} * Hv + hv_idx) * Dv;
+        auto y_base = y + ({base_tok} * Hv + hv_idx) * Dv;
+        auto g_base = g + {base_tok} * Hv + hv_idx;
+        auto b_base = beta + {base_tok} * Hv + hv_idx;
 
         int ldv = int(sg) * kRowsPerSg + int(row_in_sg);
         int rdv = int(row_tile) * TG_DV + ldv;
@@ -1516,6 +1663,363 @@ def fused_gdn_pre_recurrence(
     return q_o, k_o, v_o, g_o, beta_o.astype(dt), cs_out
 
 
+def _get_fused_gdn_pre_varlen_kernel() -> Any:
+    """Lazily compile zero-pad packed-varlen Conv1d(k=4)+SiLU+L2-QKNorm+GDN-Gates Metal kernel."""
+    global _FUSED_PRE_VARLEN_KERN
+    if _FUSED_PRE_VARLEN_KERN is not None:
+        return _FUSED_PRE_VARLEN_KERN
+    source = """
+        #pragma clang fp reassociate(off)
+        constexpr int kD = HEAD_DIM;
+        constexpr int kElems = kD / 32;
+        constexpr int kConvK = 4;
+        constexpr int kDepth = 3;
+
+        uint lane = thread_index_in_simdgroup;
+        uint tok_i = threadgroup_position_in_grid.y;
+        uint head_global = threadgroup_position_in_grid.z;
+
+        uint Hk = params[1];
+        uint Hv = params[2];
+        uint conv_dim = params[3];
+        float inv_scale = fparams[0];
+        float rms_eps = fparams[1];
+
+        uint b_idx = uint(tok_row[tok_i]);
+        int t_idx = int(tok_off[tok_i]);
+        int start_i = int(cu_seqlens[b_idx]);
+        int v_len = int(cu_seqlens[b_idx + 1]) - start_i;
+        uint slot_b = uint(slot_ids[b_idx]);
+
+        bool is_q = head_global < Hk;
+        bool is_k = (head_global >= Hk) && (head_global < 2 * Hk);
+        uint c_base = head_global * kD + lane * kElems;
+
+        float vals[kElems];
+        #pragma unroll
+        for (int e = 0; e < kElems; ++e) {
+          uint c = c_base + e;
+          float acc = 0.0f;
+          #pragma unroll
+          for (int tap = 0; tap < kConvK; ++tap) {
+            int pos_in_cat = t_idx + tap;
+            float x_val;
+            if (pos_in_cat < kDepth) {
+              x_val = float(conv_pool[(size_t(slot_b) * kDepth + pos_in_cat) * conv_dim + c]);
+            } else {
+              x_val = float(qkv[size_t(start_i + (pos_in_cat - kDepth)) * conv_dim + c]);
+            }
+            float w_val = float(conv_w[c * kConvK + tap]);
+            acc += x_val * w_val;
+          }
+          float acc_bf = float(T(acc));
+          float sig;
+          if (BF16_EXACT) {
+            T den = T(1.0f + float(T(metal::precise::exp(metal::abs(acc_bf)))));
+            T inv = T(1.0f / float(den));
+            sig = acc_bf < 0.0f ? float(inv) : float(T(1.0f - float(inv)));
+          } else {
+            sig = 1.0f / (1.0f + metal::exp(-acc_bf));
+          }
+          vals[e] = float(T(acc_bf * sig));
+        }
+
+        // Write updated conv_state_out once per active slot from its final valid token.
+        if (t_idx == v_len - 1) {
+          #pragma unroll
+          for (int e = 0; e < kElems; ++e) {
+            uint c = c_base + e;
+            #pragma unroll
+            for (int j = 0; j < kDepth; ++j) {
+              int src_p = v_len + j;
+              T cs_val = (src_p < kDepth)
+                  ? conv_pool[(size_t(slot_b) * kDepth + src_p) * conv_dim + c]
+                  : qkv[size_t(start_i + (src_p - kDepth)) * conv_dim + c];
+              conv_state_out[(size_t(b_idx) * kDepth + j) * conv_dim + c] = cs_val;
+            }
+          }
+        }
+
+        if (is_q || is_k) {
+          if (BF16_EXACT) {
+            T local = T(0);
+            for (int e = 0; e < kElems; ++e)
+              local = T(float(local) + float(T(vals[e] * vals[e])));
+            T sq = T(simd_sum(float(local)));
+            T denom = T(float(sq) + float(T(1.0e-6f)));
+            T inv = T(metal::precise::rsqrt(float(denom)));
+            size_t off = (size_t(tok_i) * Hk + (is_q ? head_global : head_global - Hk)) * kD + lane * kElems;
+            for (int e = 0; e < kElems; ++e) {
+              T norm = T(vals[e] * float(inv));
+              if (is_q) q_out[off + e] = T(float(norm) * float(T(inv_scale)));
+              else k_out[off + e] = norm;
+            }
+          } else {
+            float sq = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < kElems; ++e) {
+              sq += vals[e] * vals[e];
+            }
+            sq += simd_shuffle_xor(sq, 1);
+            sq += simd_shuffle_xor(sq, 2);
+            sq += simd_shuffle_xor(sq, 4);
+            sq += simd_shuffle_xor(sq, 8);
+            sq += simd_shuffle_xor(sq, 16);
+            bool sq_finite = (as_type<uint>(sq) & 0x7f800000u) < 0x7f800000u;
+            float sc = sq_finite
+                ? (metal::rsqrt(sq * (1.0f / float(kD)) + rms_eps) * (is_q ? (inv_scale * inv_scale) : inv_scale))
+                : 0.0f;
+            if (is_q) {
+              uint h_idx = head_global;
+              size_t out_off = (size_t(tok_i) * Hk + h_idx) * kD + lane * kElems;
+              #pragma unroll
+              for (int e = 0; e < kElems; ++e) {
+                q_out[out_off + e] = T(vals[e] * sc);
+              }
+            } else {
+              uint h_idx = head_global - Hk;
+              size_t out_off = (size_t(tok_i) * Hk + h_idx) * kD + lane * kElems;
+              #pragma unroll
+              for (int e = 0; e < kElems; ++e) {
+                k_out[out_off + e] = T(vals[e] * sc);
+              }
+            }
+          }
+        } else {
+          uint h_idx = head_global - 2 * Hk;
+          size_t out_off = (size_t(tok_i) * Hv + h_idx) * kD + lane * kElems;
+          #pragma unroll
+          for (int e = 0; e < kElems; ++e) {
+            v_out[out_off + e] = T(vals[e]);
+          }
+          if (lane == 0) {
+            size_t g_off = size_t(tok_i) * Hv + h_idx;
+            if (BF16_EXACT) {
+              float a_v = float(T(float(a_gate[g_off]) + float(T(dt_bias[h_idx]))));
+              T e = T(metal::precise::exp(-metal::abs(a_v)));
+              float ef = float(e);
+              float u = 1.0f + ef;
+              float l1p = (u == 1.0f)
+                  ? ef
+                  : (metal::precise::log(u) * metal::precise::divide(ef, u - 1.0f));
+              T sp = T(metal::max(a_v, 0.0f) + float(T(l1p)));
+              g_out[g_off] = metal::precise::exp(
+                  -metal::precise::exp(float(A_log[h_idx])) * float(sp));
+              float b_v = float(b_gate[g_off]);
+              T den = T(1.0f + float(T(metal::precise::exp(metal::abs(b_v)))));
+              T inv = T(1.0f / float(den));
+              beta_out[g_off] = b_v < 0.0f ? inv : T(1.0f - float(inv));
+            } else {
+              float a_v = float(a_gate[g_off]) + float(dt_bias[h_idx]);
+              float sp = (a_v > 20.0f) ? a_v : metal::log(1.0f + metal::exp(a_v));
+              g_out[g_off] = metal::exp(-metal::exp(float(A_log[h_idx])) * sp);
+              float b_v = float(b_gate[g_off]);
+              beta_out[g_off] = T(1.0f / (1.0f + metal::exp(-b_v)));
+            }
+          }
+        }
+    """
+    _FUSED_PRE_VARLEN_KERN = mx.fast.metal_kernel(
+        name="fast_qwen3_fused_conv_qknorm_gates_varlen",
+        input_names=[
+            "qkv",
+            "conv_pool",
+            "slot_ids",
+            "cu_seqlens",
+            "tok_row",
+            "tok_off",
+            "conv_w",
+            "a_gate",
+            "b_gate",
+            "A_log",
+            "dt_bias",
+            "params",
+            "fparams",
+        ],
+        output_names=["q_out", "k_out", "v_out", "g_out", "beta_out", "conv_state_out"],
+        source=source,
+    )
+    return _FUSED_PRE_VARLEN_KERN
+
+
+def fused_gdn_pre_recurrence_varlen(
+    qkv: mx.array,
+    conv_pool: mx.array,
+    slot_ids: mx.array,
+    cu_seqlens: mx.array,
+    tok_row: mx.array,
+    tok_off: mx.array,
+    conv_w_2d: mx.array,
+    a_gate: mx.array,
+    b_gate: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+    *,
+    hk: int,
+    hv: int,
+    head_dim: int,
+    inv_scale: float,
+    rms_eps: float,
+    use_kernel: bool = True,
+    bf16_exact: bool = False,
+    conv_w_contiguous: bool = False,
+    all_nonempty: bool = False,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Zero-pad packed-varlen Conv1d(k=4)+SiLU+L2-QKNorm+GDN-Gates reading `conv_pool[slot_ids]`."""
+    qkv_2d = qkv[0] if (qkv.ndim == 3 and int(qkv.shape[0]) == 1) else qkv
+    a_2d = a_gate[0] if (a_gate.ndim == 3 and int(a_gate.shape[0]) == 1) else a_gate
+    b_2d = b_gate[0] if (b_gate.ndim == 3 and int(b_gate.shape[0]) == 1) else b_gate
+    if qkv_2d.ndim != 2:
+        raise ValueError(f"qkv must have shape (n_tok, conv_dim), got {qkv.shape}")
+    n_tok, conv_dim = int(qkv_2d.shape[0]), int(qkv_2d.shape[1])
+    dt = qkv_2d.dtype
+    slot_idx = slot_ids.astype(mx.int32) if slot_ids.dtype != mx.int32 else slot_ids
+    cu_arr = cu_seqlens.astype(mx.int32) if cu_seqlens.dtype != mx.int32 else cu_seqlens
+    trow = tok_row.astype(mx.int32) if tok_row.dtype != mx.int32 else tok_row
+    toff = tok_off.astype(mx.int32) if tok_off.dtype != mx.int32 else tok_off
+    b_act = int(slot_idx.shape[0])
+    if slot_idx.ndim != 1 or cu_arr.ndim != 1 or int(cu_arr.shape[0]) != b_act + 1:
+        raise ValueError(
+            f"slot_ids ({slot_idx.shape}) and cu_seqlens ({cu_arr.shape}) shape mismatch"
+        )
+    if trow.ndim != 1 or int(trow.shape[0]) != n_tok or toff.ndim != 1 or int(toff.shape[0]) != n_tok:
+        raise ValueError(
+            f"tok_row ({trow.shape}) and tok_off ({toff.shape}) must have shape ({n_tok},)"
+        )
+    depth = int(conv_pool.shape[1])
+    if b_act == 0:
+        return (
+            mx.zeros((0, int(hk), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hk), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hv), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hv)), dtype=mx.float32),
+            mx.zeros((0, int(hv)), dtype=dt),
+            mx.zeros((0, depth, conv_dim), dtype=dt),
+        )
+    if n_tok == 0:
+        cs_keep = mx.take(conv_pool, slot_idx, axis=0).astype(dt)
+        return (
+            mx.zeros((0, int(hk), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hk), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hv), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hv)), dtype=mx.float32),
+            mx.zeros((0, int(hv)), dtype=dt),
+            cs_keep,
+        )
+
+    conv_k = int(conv_w_2d.shape[1]) if conv_w_2d.ndim == 2 else 0
+    expected_conv_dim = (2 * int(hk) + int(hv)) * int(head_dim)
+    metal_ok = (
+        use_kernel
+        and mx.metal.is_available()
+        and mx.default_device().type == mx.DeviceType.gpu
+        and conv_k == 4
+        and depth == 3
+        and conv_dim == expected_conv_dim
+        and int(conv_pool.shape[2]) == conv_dim
+        and int(conv_w_2d.shape[0]) == conv_dim
+        and int(head_dim) >= 32
+        and (int(head_dim) % 32) == 0
+        and dt in (mx.bfloat16, mx.float16)
+        and (not bf16_exact or (head_dim == 128 and dt == a_2d.dtype == b_2d.dtype == mx.bfloat16))
+    )
+    if metal_ok:
+        if conv_w_contiguous and conv_w_2d.dtype == dt:
+            cw = conv_w_2d
+        else:
+            cw = mx.contiguous(conv_w_2d if conv_w_2d.dtype == dt else conv_w_2d.astype(dt))
+        cp_in = conv_pool if conv_pool.dtype == dt else conv_pool.astype(dt)
+        a_in = a_2d if a_2d.dtype == dt else a_2d.astype(dt)
+        b_in = b_2d if b_2d.dtype == dt else b_2d.astype(dt)
+        alog = A_log if A_log.dtype == mx.float32 else A_log.astype(mx.float32)  # guard: allow-fp32
+        dtb = dt_bias if dt_bias.dtype == mx.float32 else dt_bias.astype(mx.float32)  # guard: allow-fp32
+        params = _get_pre_params(n_tok, hk, hv, conv_dim)
+        fparams = _get_pre_fparams(inv_scale, rms_eps)
+        kern = _get_fused_gdn_pre_varlen_kernel()
+        outputs = kern(  # guard: allow-fp32
+            inputs=[qkv_2d, cp_in, slot_idx, cu_arr, trow, toff, cw, a_in, b_in, alog, dtb, params, fparams],
+            template=[("T", dt), ("HEAD_DIM", int(head_dim)), ("BF16_EXACT", bf16_exact)],
+            grid=(32, n_tok, 2 * int(hk) + int(hv)),
+            threadgroup=(32, 1, 1),
+            output_shapes=[
+                (n_tok, int(hk), int(head_dim)),
+                (n_tok, int(hk), int(head_dim)),
+                (n_tok, int(hv), int(head_dim)),
+                (n_tok, int(hv)),
+                (n_tok, int(hv)),
+                (b_act, 3, conv_dim),
+            ],
+            output_dtypes=[dt, dt, dt, mx.float32, dt, dt],
+        )
+        cs_out = outputs[5]
+        if not all_nonempty:
+            seqlens = cu_arr[1:] - cu_arr[:-1]
+            cs_orig = mx.take(cp_in, slot_idx, axis=0)
+            cs_out = mx.where((seqlens > 0)[:, None, None], cs_out, cs_orig)
+        return outputs[0], outputs[1], outputs[2], outputs[3], outputs[4], cs_out
+
+    # Pure-MLX fallback (CPU / use_kernel=False / non-k4 conv / fp32)
+    cu_list = [int(x) for x in cu_arr.tolist()]  # guard: allow-sync
+    cs_in = mx.take(conv_pool, slot_idx, axis=0).astype(dt)
+    w_t = conv_w_2d.astype(mx.float32)  # (conv_dim, k)  # guard: allow-fp32
+    k_tap_w = int(w_t.shape[1])
+    key_dim = int(hk) * int(head_dim)
+    q_parts: list[mx.array] = []
+    k_parts: list[mx.array] = []
+    v_parts: list[mx.array] = []
+    g_parts: list[mx.array] = []
+    b_parts: list[mx.array] = []
+    cs_parts: list[mx.array] = []
+    for r in range(b_act):
+        s0, s1 = cu_list[r], cu_list[r + 1]
+        vl = s1 - s0
+        cs_r = cs_in[r : r + 1]
+        if vl <= 0:
+            cs_parts.append(cs_r[0])
+            continue
+        qkv_r = qkv_2d[s0:s1][None, :, :]
+        cin = mx.concatenate([cs_r, qkv_r], axis=1)
+        cs_parts.append(mx.contiguous(cin[0, vl : vl + depth, :]))
+        acc = mx.zeros((1, vl, conv_dim), dtype=mx.float32)  # guard: allow-fp32
+        for tap in range(k_tap_w):
+            acc = acc + cin[:, tap : tap + vl, :].astype(mx.float32) * w_t[:, tap][None, None, :]  # guard: allow-fp32
+        cout = nn.silu(acc.astype(dt))
+        qr, kr, vr = mx.split(cout, [key_dim, 2 * key_dim], axis=-1)
+        q_r, k_r = normalize_gdn_qk(
+            qr.reshape(1, vl, int(hk), int(head_dim)),
+            kr.reshape(1, vl, int(hk), int(head_dim)),
+            float(inv_scale),
+            float(rms_eps),
+            bf16_exact=bf16_exact,
+        )
+        v_r = vr.reshape(1, vl, int(hv), int(head_dim))
+        g_r, beta_r = compute_gdn_gates(
+            A_log, a_2d[s0:s1][None, :, :], dt_bias, b_2d[s0:s1][None, :, :], bf16_exact=bf16_exact
+        )
+        q_parts.append(q_r[0])
+        k_parts.append(k_r[0])
+        v_parts.append(v_r[0])
+        g_parts.append(g_r[0])
+        b_parts.append(beta_r[0].astype(dt))
+    if not q_parts:
+        return (
+            mx.zeros((0, int(hk), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hk), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hv), int(head_dim)), dtype=dt),
+            mx.zeros((0, int(hv)), dtype=mx.float32),
+            mx.zeros((0, int(hv)), dtype=dt),
+            mx.stack(cs_parts, axis=0),
+        )
+    return (
+        mx.concatenate(q_parts, axis=0),
+        mx.concatenate(k_parts, axis=0),
+        mx.concatenate(v_parts, axis=0),
+        mx.concatenate(g_parts, axis=0),
+        mx.concatenate(b_parts, axis=0),
+        mx.stack(cs_parts, axis=0),
+    )
+
+
 _APPLE10_NAX_GDN_CACHE: bool | None = None
 _APPLE10_GDN_FALLBACK_MAX_N = 32
 
@@ -1544,9 +2048,13 @@ def _resolve_gdn_use_metal_kernel(
     apple10_nax: bool | None = None,
     context: str = "gdn_delta_update",
 ) -> bool:
-    """Guard Apple10 GPU pure-MLX GDN fallback when `N = B * Hv > 32`"""
+    """Guard Apple10 GPU pure-MLX GDN fallback when `N = B * Hv > 32` (`fs-qwk2`).
 
-
+    On Base M5 (`Apple10`), MLX GPU FP32 fallback drifts up to `~6.16e-3` for `N > 32` vs
+    `~1.19e-7` for the fused Metal `GdnDecodeShared` kernel. When running on Apple10 GPU
+    with `N > 32`, force the fused Metal kernel if eligible or fail closed instead of
+    silently taking the drifting GPU fallback.
+    """
     if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
         is_nax = _host_is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
         n_rows = int(b_sz) * int(hv)
@@ -1566,7 +2074,7 @@ GDN_NATIVE_ANY_B_MIN_T: int = 64
 GDN_NATIVE_ANY_B_HEAD_DIM: int = 128
 # Compiled Metal `gated_delta_fused_nax_*` / `gated_delta_fused_chunk_*` head pairs in
 # MLX 0.32.4 `GatedDeltaUpdate::use_fallback` (all other shapes silently fall back to an
-
+# unrolled O(T) pure-op GPU loop, which would bypass the Apple10 N > 32 `fs-qwk2` guard).
 # Includes production Qwen3/Qwen4 `(16, 32, 128, 128)` and fast-pplx/Kev `(16, 16, 128, 128)`.
 GDN_NATIVE_ANY_B_HEAD_PAIRS: frozenset[tuple[int, int]] = frozenset(
     {(16, 16), (16, 32), (16, 48), (16, 64), (24, 24), (32, 32)}
@@ -1706,9 +2214,22 @@ def resolve_gdn_native_any_b(
     in_dtype: mx.Dtype | None = None,
     use_kernel: bool = True,
 ) -> bool:
-    """Resolve opt-in Apple10+ NAX `mx.fast.gated_delta_update` for `B >= 2` unmasked prefill."""
+    """Resolve opt-in Apple10+ NAX `mx.fast.gated_delta_update` for `B >= 2` unmasked prefill (`fs-6gdc`).
 
-
+    Defaults to `False` unless opted in via `native_any_b=True` or `FAST_SILICON_GDN_NATIVE_ANY_B=1`
+    (explicit `native_any_b=False` overrides the env var; unrecognized env values fail closed).
+    Applies strictly to `batch_size >= 2` so `B == 1` behavior stays unchanged in both dispatchers.
+    Always blocks `t_len == 1` (Row 218), `t_len < native_min_t` (default `64`), `exact_order=True`,
+    masked/ragged inputs, `g_ndim != 3`, `beta_ndim != 3`, `dk != 128` or `dv != 128`, head pairs
+    outside `GDN_NATIVE_ANY_B_HEAD_PAIRS` (MLX `0.32.4` `GatedDeltaUpdate::use_fallback` compiled
+    Metal kernels, avoiding silent fallback to an unrolled pure-op GPU loop ahead of the Apple10
+    `N > 32` `fs-qwk2` guard), unsupported input dtypes, `use_kernel=False`, non-NAX hosts (Apple9),
+    non-GPU execution, missing `mx.fast.gated_delta_update`, and any `layer_idx` in
+    `native_protected_layers` (default `(0, 1)` per `fs-bt2u`). When `layer_idx is None` and
+    `native_protected_layers` is non-empty, fails closed unless `native_allow_unknown_layer=True`
+    so callers that do not forward `layer_idx` cannot silently route `L0`/`L1` into reduced-precision
+    NAX prefill.
+    """
     opts = _validate_gdn_native_any_b_options(
         layer_idx=layer_idx,
         native_any_b=native_any_b,
@@ -1771,6 +2292,7 @@ def gdn_delta_update_slot_indexed(
     *,
     codes_pool: mx.array | None = None,
     scales_pool: mx.array | None = None,
+    ef_pool: mx.array | None = None,
     state_pool: mx.array | None = None,
     state_mode: str = "int8_blk32",
     apple10_nax: bool | None = None,
@@ -1818,6 +2340,7 @@ def gdn_delta_update_slot_indexed(
     if slot_idx.ndim != 1 or int(slot_idx.shape[0]) != b_act:
         raise ValueError(f"slot_ids must have shape ({b_act},), got {slot_idx.shape}")
     blk32 = mode in GDN_BLK32_STATE_MODES
+    ef4 = mode == "int8_ef4"
 
     v_lens: mx.array | None = None
     if valid_lengths is not None:
@@ -1834,7 +2357,7 @@ def gdn_delta_update_slot_indexed(
 
     def _slot_state() -> mx.array | tuple[mx.array, ...] | None:
         if codes_pool is not None and scales_pool is not None and (blk32 or state_pool is None):
-            pools = (codes_pool, scales_pool)
+            pools = (codes_pool, scales_pool) if ef_pool is None else (codes_pool, scales_pool, ef_pool)
             return tuple(mx.take(p, slot_idx, axis=0) for p in pools)
         if state_pool is not None:
             return mx.take(state_pool, slot_idx, axis=0)
@@ -1880,7 +2403,7 @@ def gdn_delta_update_slot_indexed(
         and hasattr(mx.fast, "gated_delta_update")
     )
     pools_ready = (
-        (codes_pool is not None and scales_pool is not None)
+        (codes_pool is not None and scales_pool is not None and (not ef4 or ef_pool is not None))
         if blk32
         else (state_pool is not None)
     )
@@ -1965,10 +2488,10 @@ def gdn_delta_update_slot_indexed(
     masked = v_lens is not None
 
     if blk32:
-        if codes_pool is None or scales_pool is None:
-            raise ValueError(f"codes_pool and scales_pool are required for {mode} slot update")
-        pools = [codes_pool, scales_pool]
-        kern = _get_gdn_slot_kernel(state="i8", masked=masked)
+        if codes_pool is None or scales_pool is None or (ef4 and ef_pool is None):
+            raise ValueError(f"codes_pool, scales_pool{' and ef_pool' if ef4 else ''} are required for {mode} slot update")
+        pools = [codes_pool, scales_pool] + ([ef_pool] if ef4 else [])
+        kern = _get_gdn_slot_kernel(state="i8_ef4" if ef4 else "i8", masked=masked)
         inputs: list[Any] = [q, k_in, v_in, g_f32, beta, *pools, slot_idx, t_arr]
         if v_lens is not None:
             inputs.append(v_lens)
@@ -2014,6 +2537,185 @@ def gdn_delta_update_slot_indexed(
         grid=(128, (dv + 15) // 16, b_act * hv),
         threadgroup=(128, 1, 1),
         output_shapes=[(b_act, t_len, hv, dv), (b_act, hv, dv, dk)],
+        output_dtypes=[in_dtype, st_dt],
+    )
+    return y_out, st_out
+
+
+def gdn_delta_update_slot_indexed_varlen(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    slot_ids: mx.array,
+    cu_seqlens: mx.array,
+    *,
+    max_seq_len: int,
+    codes_pool: mx.array | None = None,
+    scales_pool: mx.array | None = None,
+    ef_pool: mx.array | None = None,
+    state_pool: mx.array | None = None,
+    state_mode: str = "int8_blk32",
+    apple10_nax: bool | None = None,
+    use_kernel: bool = True,
+    exact_order: bool = False,
+) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
+    """Zero-pad packed-varlen slot-indexed `GdnDecodeShared` reading `[slot_ids]` via `cu_seqlens`."""
+    mode = normalize_gdn_state_mode(state_mode)
+    if g.ndim == 3 and int(g.shape[-1]) == 1:
+        g = mx.squeeze(g, axis=-1)
+    if beta.ndim == 3 and int(beta.shape[-1]) == 1:
+        beta = mx.squeeze(beta, axis=-1)
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        raise ValueError(f"Expected 3D packed q/k/v, got q={q.shape}, k={k.shape}, v={v.shape}")
+    n_tok, hk, dk = (int(d) for d in q.shape)
+    hv, dv = int(v.shape[1]), int(v.shape[2])
+    in_dtype = q.dtype
+    k_in = k if k.dtype == in_dtype else k.astype(in_dtype)
+    v_in = v if v.dtype == in_dtype else v.astype(in_dtype)
+    g_f32 = g if g.dtype == mx.float32 else g.astype(mx.float32)  # guard: allow-fp32
+    slot_idx = slot_ids.astype(mx.int32) if slot_ids.dtype != mx.int32 else slot_ids
+    cu_arr = cu_seqlens.astype(mx.int32) if cu_seqlens.dtype != mx.int32 else cu_seqlens
+    b_act = int(slot_idx.shape[0])
+    if slot_idx.ndim != 1 or cu_arr.ndim != 1 or int(cu_arr.shape[0]) != b_act + 1:
+        raise ValueError(
+            f"slot_ids ({slot_idx.shape}) and cu_seqlens ({cu_arr.shape}) shape mismatch"
+        )
+    blk32 = mode in GDN_BLK32_STATE_MODES
+    ef4 = mode == "int8_ef4"
+
+    def _slot_state() -> mx.array | tuple[mx.array, ...] | None:
+        if codes_pool is not None and scales_pool is not None and (blk32 or state_pool is None):
+            pools = (codes_pool, scales_pool) if ef_pool is None else (codes_pool, scales_pool, ef_pool)
+            return tuple(mx.take(p, slot_idx, axis=0) for p in pools)
+        if state_pool is not None:
+            return mx.take(state_pool, slot_idx, axis=0)
+        return None
+
+    if b_act == 0:
+        return mx.zeros((0, hv, dv), dtype=in_dtype), _state_for_mode(0, hv, dv, dk, None, mode)
+    if n_tok == 0:
+        orig_st = _slot_state()
+        return mx.zeros((0, hv, dv), dtype=in_dtype), _state_for_mode(b_act, hv, dv, dk, orig_st, mode)
+
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    is_nax = _host_is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
+    pools_ready = (
+        (codes_pool is not None and scales_pool is not None and (not ef4 or ef_pool is not None))
+        if blk32
+        else (state_pool is not None)
+    )
+    shape_metal_capable = (
+        on_gpu
+        and dk >= 32
+        and (dk % 32) == 0
+        and (hv % hk) == 0
+        and g_f32.ndim == 2
+    )
+    if use_kernel and shape_metal_capable:
+        metal_ok = True
+    else:
+        metal_ok = _resolve_gdn_use_metal_kernel(
+            b_sz=b_act,
+            hv=hv,
+            use_kernel=use_kernel,
+            metal_capable=bool(shape_metal_capable and pools_ready),
+            apple10_nax=is_nax,
+            context="gdn_delta_update_slot_indexed_varlen",
+        )
+
+    if not metal_ok:
+        orig_state = _slot_state()
+        cu_list = [int(x) for x in cu_arr.tolist()]  # guard: allow-sync
+        y_parts: list[mx.array] = []
+        st_parts: list[mx.array | tuple[mx.array, ...]] = []
+        for r in range(b_act):
+            s0, s1 = cu_list[r], cu_list[r + 1]
+            if isinstance(orig_state, tuple):
+                st_r: mx.array | tuple[mx.array, ...] | None = tuple(p[r : r + 1] for p in orig_state)
+            elif orig_state is not None:
+                st_r = orig_state[r : r + 1]
+            else:
+                st_r = None
+            if s1 <= s0:
+                st_parts.append(_state_for_mode(1, hv, dv, dk, st_r, mode))
+                continue
+            y_r, new_st_r = gated_delta_update_fallback(
+                q[s0:s1][None],
+                k_in[s0:s1][None],
+                v_in[s0:s1][None],
+                g_f32[s0:s1][None],
+                beta[s0:s1][None],
+                st_r,
+                None,
+                state_mode=mode,
+            )
+            y_parts.append(y_r[0])
+            st_parts.append(new_st_r)
+        y_cat = mx.concatenate(y_parts, axis=0) if y_parts else mx.zeros((0, hv, dv), dtype=in_dtype)
+        if isinstance(st_parts[0], tuple):
+            n_t = len(st_parts[0])
+            st_cat: mx.array | tuple[mx.array, ...] = tuple(
+                mx.concatenate([p[i] for p in st_parts], axis=0)  # type: ignore[index]
+                for i in range(n_t)
+            )
+        else:
+            st_cat = mx.concatenate(st_parts, axis=0)  # type: ignore[arg-type]
+        return y_cat, st_cat
+
+    tile_rows = _select_tile_rows(max(1, int(max_seq_len)), dk, in_dtype)
+    if blk32:
+        if codes_pool is None or scales_pool is None or (ef4 and ef_pool is None):
+            raise ValueError(
+                f"codes_pool, scales_pool{' and ef_pool' if ef4 else ''} are required for {mode} varlen slot update"
+            )
+        pools = [codes_pool, scales_pool] + ([ef_pool] if ef4 else [])
+        kern = _get_gdn_slot_kernel(state="i8_ef4" if ef4 else "i8", masked=False, varlen=True)
+        outs = kern(
+            inputs=[q, k_in, v_in, g_f32, beta, *pools, slot_idx, cu_arr],
+            template=[
+                ("InT", in_dtype),
+                ("Dk", dk),
+                ("Dv", dv),
+                ("Hk", hk),
+                ("Hv", hv),
+                ("TILE_ROWS", tile_rows),
+                ("TG_DV", 16),
+            ],
+            grid=(128, (dv + 15) // 16, b_act * hv),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(n_tok, hv, dv)] + [(b_act, *p.shape[1:]) for p in pools],
+            output_dtypes=[in_dtype] + [p.dtype for p in pools],
+        )
+        return outs[0], tuple(outs[1:])
+
+    if state_pool is None:
+        raise ValueError(f"state_pool is required for {mode!r} varlen slot update")
+    st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
+    if state_pool.dtype != st_dt:
+        state_pool = state_pool.astype(st_dt)
+    kern = _get_gdn_slot_kernel(
+        state="dense",
+        masked=False,
+        exact_order=bool(exact_order and dk == 128),
+        varlen=True,
+    )
+    y_out, st_out = kern(  # guard: allow-fp32
+        inputs=[q, k_in, v_in, g_f32, beta, state_pool, slot_idx, cu_arr],
+        template=[
+            ("InT", in_dtype),
+            ("StT", st_dt),
+            ("Dk", dk),
+            ("Dv", dv),
+            ("Hk", hk),
+            ("Hv", hv),
+            ("TILE_ROWS", tile_rows),
+            ("TG_DV", 16),
+        ],
+        grid=(128, (dv + 15) // 16, b_act * hv),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tok, hv, dv), (b_act, hv, dv, dk)],
         output_dtypes=[in_dtype, st_dt],
     )
     return y_out, st_out
@@ -2071,6 +2773,7 @@ def gdn_delta_update(
         )
 
     is_seg = mask is not None
+    ef4 = mode == "int8_ef4"
     on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
     if (
         use_kernel
@@ -2134,7 +2837,7 @@ def gdn_delta_update(
             )
     if on_gpu:
         if mode in GDN_BLK32_STATE_MODES:
-            kern = _GDN_DECODE_SHARED[(is_seg, "i8")]
+            kern = _GDN_DECODE_SHARED[(is_seg, "i8_ef4" if ef4 else "i8")]
         else:
             kern = (
                 _gdn_exact_decode_kernel(is_seg)
@@ -2177,7 +2880,7 @@ def gdn_delta_update(
 
     if mode in GDN_BLK32_STATE_MODES:
         assert kern is not None
-        state_in = _blk32_state(state, (b_sz, hv, dv, dk))
+        state_in = _blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4)
         inputs: list[Any] = [q, k_in, v_in, g_f32, beta, *state_in, t_arr]
         if is_seg and mask is not None:
             inputs.append(mask.astype(mx.uint8))
@@ -2838,9 +3541,28 @@ def _get_gdn_tree_wy_verify_kernel(*, state: str, has_state: bool, has_ring: boo
                 sh_s[dvl * 32 + dkl4 + 3] = v4.w;
               }
             """
-        elif state == "i8":
-            state_inputs = ["state_codes_in", "state_scales_in"]
-            deq_body = """
+        elif state in ("i8", "i8_ef4"):
+            ef4 = state == "i8_ef4"
+            state_inputs = ["state_codes_in", "state_scales_in"] + (["state_ef_in"] if ef4 else [])
+            if ef4:
+                deq_body = f"""
+                    constexpr float kEfStep = {_EF4_STEP:.9g}f;
+                    ushort ef_u = state_ef_in[row_off * size_t(kQuads * 8) + size_t(pb * 8 + lane4)];
+                    int e0 = int(ef_u & 0xFu);
+                    int e1 = int((ef_u >> 4) & 0xFu);
+                    int e2 = int((ef_u >> 8) & 0xFu);
+                    int e3 = int((ef_u >> 12) & 0xFu);
+                    float4 r4 = float4(
+                        e0 ? float(e0 - 8) : 0.0f,
+                        e1 ? float(e1 - 8) : 0.0f,
+                        e2 ? float(e2 - 8) : 0.0f,
+                        e3 ? float(e3 - 8) : 0.0f);
+                    vec<int8_t, 4> ci = _gdn_load_i8x4(rc);
+                    float4 c4 = float4(float(ci.x), float(ci.y), float(ci.z), float(ci.w));
+                    v4 = (c4 + r4 * kEfStep) * sc;
+                """
+            else:
+                deq_body = """
                     vec<int8_t, 4> ci = _gdn_load_i8x4(rc);
                     v4 = float4(float(ci.x), float(ci.y), float(ci.z), float(ci.w)) * sc;
                 """
@@ -3266,9 +3988,28 @@ def _get_gdn_tree_wy_verify_small8_kernel(*, state: str, has_state: bool):
                 sh_s[dvl * kS + dkl4 + 3] = v4.w;
               }
             """
-        elif state == "i8":
-            state_inputs = ["state_codes_in", "state_scales_in"]
-            deq_body = """
+        elif state in ("i8", "i8_ef4"):
+            ef4 = state == "i8_ef4"
+            state_inputs = ["state_codes_in", "state_scales_in"] + (["state_ef_in"] if ef4 else [])
+            if ef4:
+                deq_body = f"""
+                    constexpr float kEfStep = {_EF4_STEP:.9g}f;
+                    ushort ef_u = state_ef_in[row_off * size_t(kQuads * 8) + size_t(pb * 8 + lane4)];
+                    int e0 = int(ef_u & 0xFu);
+                    int e1 = int((ef_u >> 4) & 0xFu);
+                    int e2 = int((ef_u >> 8) & 0xFu);
+                    int e3 = int((ef_u >> 12) & 0xFu);
+                    float4 r4 = float4(
+                        e0 ? float(e0 - 8) : 0.0f,
+                        e1 ? float(e1 - 8) : 0.0f,
+                        e2 ? float(e2 - 8) : 0.0f,
+                        e3 ? float(e3 - 8) : 0.0f);
+                    vec<int8_t, 4> ci = _gdn_load_i8x4(rc);
+                    float4 c4 = float4(float(ci.x), float(ci.y), float(ci.z), float(ci.w));
+                    v4 = (c4 + r4 * kEfStep) * sc;
+                """
+            else:
+                deq_body = """
                     vec<int8_t, 4> ci = _gdn_load_i8x4(rc);
                     v4 = float4(float(ci.x), float(ci.y), float(ci.z), float(ci.w)) * sc;
                 """
@@ -3610,13 +4351,24 @@ def _get_gdn_replay_flush_kernel(*, state: str, has_state: bool):
         }
         """
         else:
+            ef4_copy_ptrs = (
+                "\n            auto re = state_ef_in + (size_t(n) * Dv + rdv) * (kQuads * 8);"
+                "\n            auto we = state_ef_out + (size_t(n) * Dv + rdv) * (kQuads * 8);"
+                if state == "i8_ef4"
+                else ""
+            )
+            ef4_copy_stmt = (
+                "\n              we[pb * 8 + int(lane_in_row)] = re[pb * 8 + int(lane_in_row)];"
+                if state == "i8_ef4"
+                else ""
+            )
             zero_len_copy_block = f"""
         if (Lb == 0) {{
           if (rdv < Dv) {{
             auto rc = state_codes_in + (size_t(n) * Dv + rdv) * Dk;
             auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
             auto rs = state_scales_in + (size_t(n) * Dv + rdv) * kQuads;
-            auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;
+            auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;{ef4_copy_ptrs}
             #pragma unroll
             for (int pb = 0; pb < kQuads; ++pb) {{
               int d0 = pb * 32 + int(lane_in_row) * 4;
@@ -3626,7 +4378,7 @@ def _get_gdn_replay_flush_kernel(*, state: str, has_state: bool):
               wc[d0 + 3] = rc[d0 + 3];
               if (lane_in_row == 0) {{
                 ws[pb] = rs[pb];
-              }}
+              }}{ef4_copy_stmt}
             }}
           }}
           return;
@@ -3949,9 +4701,13 @@ def resolve_replay_ssm_policy(
     has_rollback: bool,
     window_size: int | None = None,
 ) -> tuple[bool, int]:
-    """Gate ReplaySSM strictly to rollback/branching & RAM-constrained `B>=8` regimes."""
+    """Gate ReplaySSM strictly to rollback/branching & RAM-constrained `B>=8` regimes (`fs-9sq4`).
 
-
+    Returns `(enabled, replay_window)` where:
+      - `enabled=False` on non-rollback active-commit paths (preserving 100% baseline B=1 / M5 throughput).
+      - `replay_window` is capped at `W=8` for `b_slots >= 16` (`151-155 MiB` vs `3.75-30 GiB` clone state)
+        and defaults to `W=16` for `b_slots < 16`.
+    """
     bs = max(1, int(b_slots))
     cap_w = REPLAY_SSM_B16_MAX_WINDOW if bs >= 16 else REPLAY_SSM_DEFAULT_WINDOW
     eff_w = cap_w if window_size is None else min(max(1, int(window_size)), cap_w)
@@ -4097,7 +4853,7 @@ class ReplaySsmRingBuffer:
         g: mx.array | None = None,
         log_g: mx.array | None = None,
     ) -> tuple[int, ...]:
-        """Append per-slot ragged accepted deltas without forcing uniform eager flushes."""
+        """Append per-slot ragged accepted deltas without forcing uniform eager flushes (`fs-9sq4`)."""
         if log_g is None:
             if g is None:
                 raise ValueError("ReplaySsmRingBuffer.append_ragged requires either `log_g` or `g`")
@@ -4192,7 +4948,7 @@ class ReplaySsmRingBuffer:
         return tuple(new_lens)
 
     def reset_slots(self, slot_ids: Sequence[int]) -> None:
-        """Reset buffered ring lengths for evicted/recycled rolling slots."""
+        """Reset buffered ring lengths for evicted/recycled rolling slots (`fs-9sq4`)."""
         if self._length == 0:
             return
         packed = self.packed_arrays()
@@ -4449,7 +5205,7 @@ class ReplaySsmRingBuffer:
         exact_order: bool = False,
         use_kernel: bool = True,
     ) -> tuple[mx.array | tuple[mx.array, ...] | None, bool]:
-        """Append per-slot ragged accepted deltas and flush only when `max(ring_lengths) >= window_size`"""
+        """Append per-slot ragged accepted deltas and flush only when `max(ring_lengths) >= window_size` (`fs-9sq4`)."""
         if exact_order:
             raise ValueError(
                 "ReplaySsmRingBuffer.append_and_maybe_flush_ragged requires exact_order=False"
@@ -4612,7 +5368,8 @@ def gdn_tree_wy_verify(
 
     has_state = state is not None
     blk32 = mode in GDN_BLK32_STATE_MODES
-    st_kind = ("i8") if (has_state and blk32) else "dense"
+    ef4 = mode == "int8_ef4"
+    st_kind = ("i8_ef4" if ef4 else "i8") if (has_state and blk32) else "dense"
 
     # Fast single-launch path for N <= 8 without ring: eliminates 2nd-kernel launch boundary
     # while keeping <= 7,840 B TG-SRAM, 0 B spill, and O(N^2) division-free DP.
@@ -4623,7 +5380,7 @@ def gdn_tree_wy_verify(
             st_dt: Any = None
             if has_state:
                 if blk32:
-                    s8_inputs.extend(_blk32_state(state, (b_sz, hv, dv, dk)))
+                    s8_inputs.extend(_blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4))
                 else:
                     st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
                     if isinstance(state, tuple):
@@ -4729,7 +5486,7 @@ def gdn_tree_wy_verify(
     st_dt_v: Any = None
     if has_state:
         if blk32:
-            inputs.extend(_blk32_state(state, (b_sz, hv, dv, dk)))
+            inputs.extend(_blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4))
         else:
             st_dt_v = mx.bfloat16 if mode == "bf16" else mx.float32
             if isinstance(state, tuple):
@@ -4809,7 +5566,8 @@ def _gdn_replay_ssm_flush_vtilde(
     )
     if metal_ok:
         blk32 = mode in GDN_BLK32_STATE_MODES
-        st_kind = ("i8") if blk32 else "dense"
+        ef4 = mode == "int8_ef4"
+        st_kind = ("i8_ef4" if ef4 else "i8") if blk32 else "dense"
         has_state = state is not None
         kern = _get_gdn_replay_flush_kernel(state=st_kind, has_state=has_state)
         if kern is not None:
@@ -4827,8 +5585,11 @@ def _gdn_replay_ssm_flush_vtilde(
             if blk32:
                 out_shapes = [(b_sz, hv, dv, dk), (b_sz, hv, dv, dk // 32)]
                 out_dtypes: list[Any] = [mx.int8, mx.bfloat16]
+                if ef4:
+                    out_shapes.append((b_sz, hv, dv, dk // 4))
+                    out_dtypes.append(mx.uint16)
                 if has_state:
-                    st_tuple = _blk32_state(state, (b_sz, hv, dv, dk))
+                    st_tuple = _blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4)
                     inputs.extend(mx.contiguous(p) for p in st_tuple)
             else:
                 st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
@@ -5215,7 +5976,7 @@ def _build_gdn_chunk_wy_scan_source(*, has_state: bool, dk: int = _GDN_CHUNK_WY_
     Uses Python-unrolled named `S_reg_0..(dk/8-1)` tiles (`0 B` Apple9 Mach-O stack spill, `8,448 B` TG-SRAM),
     direct `.thread_elements()` scalar decay (eliminating `sh_diag[64]` and `16x` `simdgroup_multiply` FLOPs),
     and associative `Delta^T = (V^T - (S @ K^T) * head) @ Ab^T` with `10/16` lower-triangular MMA pruning
-    (eliminating `out_W` and `out_U` DRAM intermediates).
+    (eliminating `out_W` and `out_U` DRAM intermediates — `4.5x` lower intermediate UMA).
     """
     dk_i = int(dk)
     if not (32 <= dk_i <= _GDN_CHUNK_WY_MAX_DK and dk_i % 32 == 0):
@@ -5556,9 +6317,37 @@ def gdn_chunkwise_wy_should_auto(
     apple10_nax: bool | None = None,
     has_seg_flags: bool = False,
 ) -> bool:
-    """Auto-crossover policy for zero-spill Chunkwise WY GDN prefill."""
+    """Auto-crossover policy for zero-spill Chunkwise WY GDN prefill (`fs-3b5m` / `fs-r4vz`).
 
-
+    Stays fail-closed (`False`) on both Apple9 (M4 Pro) and Apple10 (M5 NAX):
+    - **Apple9 (M4 Pro):** Live paired ABBA across 37 shapes in `fast-pplx`, `fast-qwen3`, and
+      `fast-decision-models` (`B=1..8`, `T=128..4096`, FP16/BF16, unmasked & `seg_flags`,
+      FP32/INT8/EF4) confirmed `0.400x–0.713x` vs register-resident `GdnDecodeShared` /
+      `mx.fast.gated_delta_update`.
+    - **Apple10 (Base M5, macOS 27.2.1, MLX 0.32.5, `fs-3b5m` Part B):** All 14 audited WY
+      Metal variants compiled with `0 B` Apple10 Mach-O stack spill and `const_device_violation=False`
+      (`prep` `8,720 B` TG, `scan` `8,448 B` TG), `y_SNR=93.3–132.3 dB`, FP32 `S_SNR=138.5–139.1 dB`,
+      `int8_ef4` `S_SNR=66.99 dB` (exact match to `GdnDecodeShared`), `0.0` `seg_flags` cross-doc
+      leak, and `swap_delta=-72.00 MiB`. Across 117 paired ABBA/ABC-CBA configurations
+      (`B=1..16`, `T=128..4096`, `Hk in {8,16}`, `Hv in {16,32}`, `Dk=Dv=128`, FP16/BF16,
+      carried & `state=None`, unmasked & `seg_flags`, `fp32`/`bf16`/`int8_blk32`/`int8_ef4`),
+      **`0/117` reached the `>= 1.15x` auto-enable gate** (max `0.90x` vs `GdnDecodeShared`,
+      max `0.69x` vs native `mx.fast.gated_delta_update`):
+      * `fast-pplx` (`Hk=8, Hv=16, FP16`): `0.73x–0.90x` (`fp32`), `0.36x–0.73x` (`int8_blk32`),
+        `0.61x–0.77x` (`seg_flags`) vs `GdnDecodeShared`.
+      * `fast-pplx-0.6B` / `Kev-0.8B` (`Hk=16, Hv=16, FP16/BF16`): `0.73x–0.88x` vs
+        `GdnDecodeShared`, `0.48x–0.69x` vs `mx.fast.gated_delta_update` (`0.68x` on `int8_blk32`).
+      * `fast-qwen3` / `fast-qwen4` (`Hk=16, Hv=32, BF16`): `0.74x–0.82x` vs `GdnDecodeShared`
+        and `0.46x–0.60x` vs `mx.fast.gated_delta_update` (`fp32`/`bf16`), and `0.16x–0.66x` vs
+        fused `GdnDecodeShared` (`0.55x–0.92x` vs `mx.fast` + requant) on `int8_ef4`.
+      Roofline cause: FP32 `simdgroup_matrix<float, 8, 8>` shares Apple10 FP32 SIMD ALUs with
+      scalar `GdnDecodeShared` (no NAX matmul boost; at `B=8, T=1024, Hv=32`, `scan=15.69 ms`
+      alone exceeds `GdnDecodeShared=14.41 ms`, plus `prep=2.89 ms` and `Ab`/`QK_g` DRAM traffic),
+      native `mx.fast.gated_delta_update` (`8.54–8.69 ms`) uses reduced-precision NAX (`~60 dB`
+      `S_SNR`), and `int8_*` modes incur unfused dequant/quant overhead vs register-fused
+      `GdnDecodeShared`. Explicit `chunkwise_wy="on"` / `FAST_SILICON_GDN_CHUNKWISE_WY=1` remains
+      supported for opt-in full-FP32 (`~139 dB`) chunked WY runs.
+    """
     _ = (t_len, dk, dv, batch_size, state_mode, apple10_nax, has_seg_flags)
     return False
 
@@ -5731,7 +6520,7 @@ def gdn_chunkwise_wy_prefill(
     - Kernel 2 (`scan`, `0 B` spill, `8.4 KiB` TG): holds `S` resident in named FP32
       `simdgroup_matrix<float, 8, 8>` registers across all `Nc` chunks with `.thread_elements()`
       scalar decay and associative `Delta^T = (V^T - (S @ K^T) * head) @ A_beta^T` + `10/16`
-      lower-triangular MMA pruning.
+      lower-triangular MMA pruning (`4.5x` less intermediate DRAM than materialized `W`/`U`).
     """
     mode = normalize_gdn_state_mode(state_mode)
     if g.ndim == 4 and int(g.shape[-1]) == 1:
@@ -5822,23 +6611,1089 @@ def gdn_chunkwise_wy_prefill(
     return y_out, st_out
 
 
+# =============================================================================
+# Promoted NemoChonk / Mistral-5 Primitives (`fs-p8gt` Part A):
+#   1. TG-staged register-resident vectorized FP32-decay Rank-3 Householder GDP
+#      (`gdp_r3_delta_update`: `TILE_ROWS=8` prefill & `TILE_ROWS=1` decode,
+#      strictly FP32 `g_tok`, `beta_exp`, and recurrent `state`, `0 B` spill).
+#   2. Fused 3-stream retention-gated `wide_residual` (`wide_residual_read_norm`,
+#      `wide_residual_write`, `wide_residual_write_dual_read_norm`, FP32 logits
+#      honoring FMA #140, `0 B` spill).
+#   3. Bit-level IEEE NaN-safe `clamped_squared_relu` (`clamped_squared_relu`,
+#      honoring `fs-snqf` strict AIR contracts, `0 B` spill).
+#   4. `build_gdp_r3_spill_specs()` for offline Apple9 + Apple10 `spill_guard`.
+# =============================================================================
+
+GDP_R3_NUM_HOUSEHOLDER: int = 3
+GDP_R3_DEFAULT_PREFILL_TILE_ROWS: int = 8
+CLAMPED_SQUARED_RELU_DEFAULT_LIMIT: float = 16.0
+WIDE_RESIDUAL_NUM_STREAMS: int = 3
+WIDE_RESIDUAL_DEFAULT_MAX_FORGET: float = 0.1
+
+_GDP_R3_VEC_TG_SOURCE = """
+#pragma clang fp reassociate(off)
+constexpr int kThreads = 128;
+constexpr int kLanesPerRow = 8;
+constexpr int kSgs = 4;
+constexpr int kRowsPerSg = 4;
+static_assert(Dk == 128, "GDP R=3 TG kernel requires Dk == 128");
+static_assert(TG_DV == 16, "TG_DV must equal 16");
+static_assert(R == 3, "GDP R=3 TG kernel requires R == 3");
+
+int seq_len = int(dims[0]);
+uint tid = thread_position_in_threadgroup.x;
+uint row_tile = thread_position_in_grid.y;
+uint n = thread_position_in_grid.z;
+uint b_idx = n / Hv;
+uint hv_idx = n % Hv;
+uint hk_idx = hv_idx / (Hv / Hk);
+
+uint sg = tid >> 5;
+uint lane = tid & 31u;
+uint row_in_sg = lane >> 3;
+uint lane_in_row = lane & 7u;
+
+auto q_base = q_tok + (size_t(b_idx) * size_t(seq_len) * Hk + hk_idx) * Dk;
+auto k_base = k_exp + (size_t(b_idx) * size_t(seq_len) * R * Hk + hk_idx) * Dk;
+auto v_base = v_exp + (size_t(b_idx) * size_t(seq_len) * R * Hv + hv_idx) * Dv;
+auto y_base = y + (size_t(b_idx) * size_t(seq_len) * Hv + hv_idx) * Dv;
+auto g_base = g_tok + size_t(b_idx) * size_t(seq_len) * Hv + hv_idx;
+auto beta_base = beta_exp + size_t(b_idx) * size_t(seq_len) * R * Hv + hv_idx;
+static_assert(sizeof(*g_base) == sizeof(float), "g_tok must stay FP32 float");
+static_assert(sizeof(*beta_base) == sizeof(float), "beta_exp must stay FP32 float");
+
+alignas(16) threadgroup InT sh_q[TILE_ROWS * Dk];
+alignas(16) threadgroup InT sh_k[TILE_ROWS * R * Dk];
+threadgroup InT sh_v[TILE_ROWS * R * TG_DV];
+threadgroup float sh_g[TILE_ROWS];
+threadgroup float sh_beta[TILE_ROWS * R];
+
+int ldv = int(sg) * kRowsPerSg + int(row_in_sg);
+int rdv = int(row_tile) * TG_DV + ldv;
+int dv_tile_base = int(row_tile) * TG_DV;
+int l4 = int(lane_in_row) * 4;
+
+float4 st0 = float4(0.0f);
+float4 st1 = float4(0.0f);
+float4 st2 = float4(0.0f);
+float4 st3 = float4(0.0f);
+if (HAS_STATE && rdv < Dv) {
+    auto rs = state_in + (size_t(n) * Dv + rdv) * Dk;
+    st0 = _gdn_load_f4(rs + 0 * 32 + l4);
+    st1 = _gdn_load_f4(rs + 1 * 32 + l4);
+    st2 = _gdn_load_f4(rs + 2 * 32 + l4);
+    st3 = _gdn_load_f4(rs + 3 * 32 + l4);
+}
+
+int qk_stride = Hk * Dk;
+int vy_stride = Hv * Dv;
+constexpr int kQkVecs = Dk / 4;
+constexpr int kVVecs = TG_DV / 4;
+
+for (int t_base = 0; t_base < seq_len; t_base += TILE_ROWS) {
+    int tile_rows = min(TILE_ROWS, seq_len - t_base);
+
+    int total_q4 = tile_rows * kQkVecs;
+    for (int idx4 = int(tid); idx4 < total_q4; idx4 += kThreads) {
+        int tr = idx4 >> 5;
+        int d = (idx4 & 31) * 4;
+        size_t src = size_t(t_base + tr) * size_t(qk_stride) + size_t(d);
+        sh_q[tr * Dk + d + 0] = q_base[src + 0];
+        sh_q[tr * Dk + d + 1] = q_base[src + 1];
+        sh_q[tr * Dk + d + 2] = q_base[src + 2];
+        sh_q[tr * Dk + d + 3] = q_base[src + 3];
+    }
+    int total_k4 = tile_rows * R * kQkVecs;
+    for (int idx4 = int(tid); idx4 < total_k4; idx4 += kThreads) {
+        int sr = idx4 >> 5;
+        int d = (idx4 & 31) * 4;
+        size_t src = (size_t(t_base) * size_t(R) + size_t(sr)) * size_t(qk_stride) + size_t(d);
+        sh_k[sr * Dk + d + 0] = k_base[src + 0];
+        sh_k[sr * Dk + d + 1] = k_base[src + 1];
+        sh_k[sr * Dk + d + 2] = k_base[src + 2];
+        sh_k[sr * Dk + d + 3] = k_base[src + 3];
+    }
+    int total_v4 = tile_rows * R * kVVecs;
+    for (int idx4 = int(tid); idx4 < total_v4; idx4 += kThreads) {
+        int sr = idx4 >> 2;
+        int dv_off = (idx4 & 3) * 4;
+        int grdv = dv_tile_base + dv_off;
+        size_t src = (size_t(t_base) * size_t(R) + size_t(sr)) * size_t(vy_stride) + size_t(grdv);
+        sh_v[sr * TG_DV + dv_off + 0] = (grdv + 0 < Dv) ? v_base[src + 0] : static_cast<InT>(0);
+        sh_v[sr * TG_DV + dv_off + 1] = (grdv + 1 < Dv) ? v_base[src + 1] : static_cast<InT>(0);
+        sh_v[sr * TG_DV + dv_off + 2] = (grdv + 2 < Dv) ? v_base[src + 2] : static_cast<InT>(0);
+        sh_v[sr * TG_DV + dv_off + 3] = (grdv + 3 < Dv) ? v_base[src + 3] : static_cast<InT>(0);
+    }
+    if (int(tid) < tile_rows) {
+        sh_g[tid] = g_base[size_t(t_base + int(tid)) * size_t(Hv)];
+    }
+    if (int(tid) < tile_rows * R) {
+        sh_beta[tid] = beta_base[(size_t(t_base) * size_t(R) + size_t(tid)) * size_t(Hv)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int tr = 0; tr < tile_rows; ++tr) {
+        float gt = sh_g[tr];
+        st0 *= gt;
+        st1 *= gt;
+        st2 *= gt;
+        st3 *= gt;
+
+        #pragma unroll
+        for (int hh = 0; hh < R; ++hh) {
+            int sr = tr * R + hh;
+            const threadgroup InT* kr = sh_k + sr * Dk;
+            float4 k0 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(kr + 0 * 32 + l4));
+            float4 k1 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(kr + 1 * 32 + l4));
+            float4 k2 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(kr + 2 * 32 + l4));
+            float4 k3 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(kr + 3 * 32 + l4));
+
+            float4 kv4 = metal::fma(st0, k0, metal::fma(st1, k1, metal::fma(st2, k2, st3 * k3)));
+            float kv_mem = (kv4.x + kv4.y) + (kv4.z + kv4.w);
+            kv_mem += simd_shuffle_xor(kv_mem, 1);
+            kv_mem += simd_shuffle_xor(kv_mem, 2);
+            kv_mem += simd_shuffle_xor(kv_mem, 4);
+
+            float delta = (float(sh_v[sr * TG_DV + ldv]) - kv_mem) * sh_beta[sr];
+            st0 = metal::fma(k0, delta, st0);
+            st1 = metal::fma(k1, delta, st1);
+            st2 = metal::fma(k2, delta, st2);
+            st3 = metal::fma(k3, delta, st3);
+        }
+
+        const threadgroup InT* qr = sh_q + tr * Dk;
+        float4 q0 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(qr + 0 * 32 + l4));
+        float4 q1 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(qr + 1 * 32 + l4));
+        float4 q2 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(qr + 2 * 32 + l4));
+        float4 q3 = float4(*reinterpret_cast<const threadgroup vec<InT, 4>*>(qr + 3 * 32 + l4));
+
+        float4 out4 = metal::fma(st0, q0, metal::fma(st1, q1, metal::fma(st2, q2, st3 * q3)));
+        float out_val = (out4.x + out4.y) + (out4.z + out4.w);
+        out_val += simd_shuffle_xor(out_val, 1);
+        out_val += simd_shuffle_xor(out_val, 2);
+        out_val += simd_shuffle_xor(out_val, 4);
+
+        if (lane_in_row == 0 && rdv < Dv) {
+            y_base[size_t(t_base + tr) * size_t(vy_stride) + rdv] = static_cast<InT>(out_val);
+        }
+    }
+    if (t_base + TILE_ROWS < seq_len) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+if (rdv < Dv) {
+    auto ws = state_out + (size_t(n) * Dv + rdv) * Dk;
+    *reinterpret_cast<device float4*>(ws + 0 * 32 + l4) = st0;
+    *reinterpret_cast<device float4*>(ws + 1 * 32 + l4) = st1;
+    *reinterpret_cast<device float4*>(ws + 2 * 32 + l4) = st2;
+    *reinterpret_cast<device float4*>(ws + 3 * 32 + l4) = st3;
+}
+"""
+
+_WIDE_RESIDUAL_HEADER = """
+inline float _wr_sigmoid_f32(float x) {
+    bool x_ord = (as_type<uint>(x) & 0x7fffffffu) <= 0x7f800000u;
+    if (x_ord && x < -80.0f) return 0.0f;
+    if (x_ord && x > 80.0f) return 1.0f;
+    return 1.0f / (1.0f + metal::precise::exp(-x));
+}
+"""
+
+_WIDE_RESIDUAL_READ_NORM_SOURCE = """
+constexpr int kThreads = 256;
+constexpr int kSgs = kThreads / 32;
+uint tid = thread_position_in_threadgroup.x;
+uint sg = tid >> 5;
+uint lane = tid & 31u;
+uint row = thread_position_in_grid.y;
+
+static_assert(sizeof(*read_logit) == sizeof(float), "wide_residual read_logit must stay FP32 float");
+float r0 = _wr_sigmoid_f32(read_logit[0]);
+float r1 = _wr_sigmoid_f32(read_logit[1]);
+float r2 = _wr_sigmoid_f32(read_logit[2]);
+float eps = fparams[0];
+
+threadgroup float sh_h[D_DIM];
+threadgroup float sh_sg[kSgs];
+
+size_t base = size_t(row) * size_t(3 * D_DIM);
+auto s0 = streams + base;
+auto s1 = s0 + D_DIM;
+auto s2 = s1 + D_DIM;
+
+float sum_sq = 0.0f;
+for (int d = int(tid); d < D_DIM; d += kThreads) {
+    float h = metal::fma(r0, float(s0[d]), metal::fma(r1, float(s1[d]), r2 * float(s2[d])));
+    sh_h[d] = h;
+    sum_sq = metal::fma(h, h, sum_sq);
+}
+sum_sq = simd_sum(sum_sq);
+if (lane == 0u) {
+    sh_sg[sg] = sum_sq;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+float total_sq = simd_sum((lane < kSgs) ? sh_sg[lane] : 0.0f);
+float inv_rms = metal::rsqrt(total_sq * (1.0f / float(D_DIM)) + eps);
+
+auto y_row = out + size_t(row) * size_t(D_DIM);
+for (int d = int(tid); d < D_DIM; d += kThreads) {
+    y_row[d] = static_cast<InT>(sh_h[d] * inv_rms * float(norm_weight[d]));
+}
+"""
+
+_WIDE_RESIDUAL_WRITE_SOURCE = """
+uint tid = thread_position_in_grid.x;
+uint row = thread_position_in_grid.y;
+if (int(tid) >= D_DIM) return;
+
+static_assert(sizeof(*retention_logit) == sizeof(float), "wide_residual retention_logit must stay FP32 float");
+static_assert(sizeof(*write_logit) == sizeof(float), "wide_residual write_logit must stay FP32 float");
+float max_forget = fparams[0];
+float ret0 = 1.0f - max_forget * _wr_sigmoid_f32(-retention_logit[0]);
+float ret1 = 1.0f - max_forget * _wr_sigmoid_f32(-retention_logit[1]);
+float ret2 = 1.0f - max_forget * _wr_sigmoid_f32(-retention_logit[2]);
+float w0 = 2.0f * _wr_sigmoid_f32(write_logit[0]);
+float w1 = 2.0f * _wr_sigmoid_f32(write_logit[1]);
+float w2 = 2.0f * _wr_sigmoid_f32(write_logit[2]);
+
+size_t base = size_t(row) * size_t(3 * D_DIM) + size_t(tid);
+float uv = float(update[size_t(row) * size_t(D_DIM) + size_t(tid)]);
+streams_out[base + 0 * D_DIM] = static_cast<InT>(metal::fma(ret0, float(streams[base + 0 * D_DIM]), w0 * uv));
+streams_out[base + 1 * D_DIM] = static_cast<InT>(metal::fma(ret1, float(streams[base + 1 * D_DIM]), w1 * uv));
+streams_out[base + 2 * D_DIM] = static_cast<InT>(metal::fma(ret2, float(streams[base + 2 * D_DIM]), w2 * uv));
+"""
+
+_WIDE_RESIDUAL_WRITE_DUAL_READ_NORM_SOURCE = """
+constexpr int kThreads = 256;
+constexpr int kSgs = kThreads / 32;
+uint tid = thread_position_in_threadgroup.x;
+uint sg = tid >> 5;
+uint lane = tid & 31u;
+uint row = thread_position_in_grid.y;
+
+static_assert(sizeof(*retention_logit) == sizeof(float), "wide_residual retention_logit must stay FP32 float");
+static_assert(sizeof(*write_logit) == sizeof(float), "wide_residual write_logit must stay FP32 float");
+static_assert(sizeof(*read_logit_a) == sizeof(float), "wide_residual read_logit_a must stay FP32 float");
+static_assert(sizeof(*read_logit_b) == sizeof(float), "wide_residual read_logit_b must stay FP32 float");
+float eps = fparams[0];
+float max_forget = fparams[1];
+
+float ret0 = 1.0f - max_forget * _wr_sigmoid_f32(-retention_logit[0]);
+float ret1 = 1.0f - max_forget * _wr_sigmoid_f32(-retention_logit[1]);
+float ret2 = 1.0f - max_forget * _wr_sigmoid_f32(-retention_logit[2]);
+
+float w0 = 2.0f * _wr_sigmoid_f32(write_logit[0]);
+float w1 = 2.0f * _wr_sigmoid_f32(write_logit[1]);
+float w2 = 2.0f * _wr_sigmoid_f32(write_logit[2]);
+
+float ra0 = _wr_sigmoid_f32(read_logit_a[0]);
+float ra1 = _wr_sigmoid_f32(read_logit_a[1]);
+float ra2 = _wr_sigmoid_f32(read_logit_a[2]);
+
+float rb0 = _wr_sigmoid_f32(read_logit_b[0]);
+float rb1 = _wr_sigmoid_f32(read_logit_b[1]);
+float rb2 = _wr_sigmoid_f32(read_logit_b[2]);
+
+threadgroup float sh_a[D_DIM];
+threadgroup float sh_b[D_DIM];
+threadgroup float sh_sg_a[kSgs];
+threadgroup float sh_sg_b[kSgs];
+
+size_t base = size_t(row) * size_t(3 * D_DIM);
+auto x0 = streams + base;
+auto x1 = x0 + D_DIM;
+auto x2 = x1 + D_DIM;
+auto o0 = streams_out + base;
+auto o1 = o0 + D_DIM;
+auto o2 = o1 + D_DIM;
+auto u_row = update + size_t(row) * size_t(D_DIM);
+
+float sq_a = 0.0f;
+float sq_b = 0.0f;
+for (int d = int(tid); d < D_DIM; d += kThreads) {
+    float uv = float(u_row[d]);
+    float n0 = metal::fma(ret0, float(x0[d]), w0 * uv);
+    float n1 = metal::fma(ret1, float(x1[d]), w1 * uv);
+    float n2 = metal::fma(ret2, float(x2[d]), w2 * uv);
+    InT q0 = static_cast<InT>(n0);
+    InT q1 = static_cast<InT>(n1);
+    InT q2 = static_cast<InT>(n2);
+    o0[d] = q0;
+    o1[d] = q1;
+    o2[d] = q2;
+    float f0 = float(q0);
+    float f1 = float(q1);
+    float f2 = float(q2);
+
+    float ha = metal::fma(ra0, f0, metal::fma(ra1, f1, ra2 * f2));
+    float hb = metal::fma(rb0, f0, metal::fma(rb1, f1, rb2 * f2));
+    sh_a[d] = ha;
+    sh_b[d] = hb;
+    sq_a = metal::fma(ha, ha, sq_a);
+    sq_b = metal::fma(hb, hb, sq_b);
+}
+
+sq_a = simd_sum(sq_a);
+sq_b = simd_sum(sq_b);
+if (lane == 0u) {
+    sh_sg_a[sg] = sq_a;
+    sh_sg_b[sg] = sq_b;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+float tot_a = simd_sum((lane < kSgs) ? sh_sg_a[lane] : 0.0f);
+float tot_b = simd_sum((lane < kSgs) ? sh_sg_b[lane] : 0.0f);
+float inv_a = metal::rsqrt(tot_a * (1.0f / float(D_DIM)) + eps);
+float inv_b = metal::rsqrt(tot_b * (1.0f / float(D_DIM)) + eps);
+
+auto ya = out_a + size_t(row) * size_t(D_DIM);
+auto yb = out_b + size_t(row) * size_t(D_DIM);
+for (int d = int(tid); d < D_DIM; d += kThreads) {
+    ya[d] = static_cast<InT>(sh_a[d] * inv_a * float(norm_weight_a[d]));
+    yb[d] = static_cast<InT>(sh_b[d] * inv_b * float(norm_weight_b[d]));
+}
+"""
+
+_CLAMPED_SQUARED_RELU_HEADER = """
+inline float _act_clamped_squared_relu_f32(float x, float limit, float inv_limit) {
+    uint ux = as_type<uint>(x);
+    uint abs_u = ux & 0x7fffffffu;
+    // Bit-level IEEE NaN propagation (prevents LLVM nnan folding to maxnum/minnum)
+    if (abs_u > 0x7f800000u) {
+        return x;
+    }
+    // Exact 0.0f for x <= 0 (including -0.0f and -inf) without calling tanh
+    if (ux >= 0x80000000u || abs_u == 0u) {
+        return 0.0f;
+    }
+    // Saturate +inf directly to limit^2
+    if (abs_u == 0x7f800000u) {
+        return limit * limit;
+    }
+    // Positive finite x: tanh(z) == 1.0f in IEEE FP32 for z >= 10.0f
+    float z = x * inv_limit;
+    float c = (z >= 10.0f) ? limit : (limit * metal::precise::tanh(z));
+    return c * c;
+}
+"""
+
+_CLAMPED_SQUARED_RELU_SOURCE = """
+uint idx = thread_position_in_grid.x;
+uint n = uint(dims[0]);
+if (idx >= n) return;
+float limit = fparams[0];
+float inv_limit = fparams[1];
+float xv = float(x[idx]);
+out[idx] = static_cast<InT>(_act_clamped_squared_relu_f32(xv, limit, inv_limit));
+"""
+
+_GDP_R3_METAL_CACHE: dict[str, Any] = {}
+
+
+def _compile_gdp_r3_cached(
+    cache_key: str,
+    *,
+    name: str,
+    input_names: list[str],
+    output_names: list[str],
+    header: str,
+    source: str,
+) -> Any:
+    """Lazy-compile and cache promoted `fs-p8gt` Metal kernels via `mx.fast.metal_kernel`."""
+    kern = _GDP_R3_METAL_CACHE.get(cache_key)
+    if kern is None and mx.metal.is_available():
+        kern = mx.fast.metal_kernel(
+            name=name,
+            input_names=input_names,
+            output_names=output_names,
+            header=header,
+            source=source,
+            ensure_row_contiguous=True,
+        )
+        _GDP_R3_METAL_CACHE[cache_key] = kern
+    return kern
+
+
+def _get_gdp_r3_vec_tg_kernel() -> Any:
+    return _compile_gdp_r3_cached(
+        "gdp_r3_vec_tg",
+        name="fast_shared_gdp_r3_vec_tg_fp32",
+        input_names=["q_tok", "k_exp", "v_exp", "g_tok", "beta_exp", "state_in", "dims"],
+        output_names=["y", "state_out"],
+        header=_GDN_STATE_LOAD_HEADER,
+        source=_GDP_R3_VEC_TG_SOURCE,
+    )
+
+
+def _get_wide_residual_read_norm_kernel() -> Any:
+    return _compile_gdp_r3_cached(
+        "wide_res_read_norm",
+        name="fast_shared_wide_residual_read_norm",
+        input_names=["streams", "read_logit", "norm_weight", "fparams"],
+        output_names=["out"],
+        header=_WIDE_RESIDUAL_HEADER,
+        source=_WIDE_RESIDUAL_READ_NORM_SOURCE,
+    )
+
+
+def _get_wide_residual_write_kernel() -> Any:
+    return _compile_gdp_r3_cached(
+        "wide_res_write",
+        name="fast_shared_wide_residual_write",
+        input_names=["streams", "update", "retention_logit", "write_logit", "fparams"],
+        output_names=["streams_out"],
+        header=_WIDE_RESIDUAL_HEADER,
+        source=_WIDE_RESIDUAL_WRITE_SOURCE,
+    )
+
+
+def _get_wide_residual_write_dual_read_norm_kernel() -> Any:
+    return _compile_gdp_r3_cached(
+        "wide_res_write_dual_read_norm",
+        name="fast_shared_wide_residual_write_dual_read_norm",
+        input_names=[
+            "streams",
+            "update",
+            "retention_logit",
+            "write_logit",
+            "read_logit_a",
+            "norm_weight_a",
+            "read_logit_b",
+            "norm_weight_b",
+            "fparams",
+        ],
+        output_names=["streams_out", "out_a", "out_b"],
+        header=_WIDE_RESIDUAL_HEADER,
+        source=_WIDE_RESIDUAL_WRITE_DUAL_READ_NORM_SOURCE,
+    )
+
+
+def _get_clamped_squared_relu_kernel() -> Any:
+    return _compile_gdp_r3_cached(
+        "clamped_squared_relu",
+        name="fast_shared_clamped_squared_relu_nan_safe",
+        input_names=["x", "fparams", "dims"],
+        output_names=["out"],
+        header=_CLAMPED_SQUARED_RELU_HEADER,
+        source=_CLAMPED_SQUARED_RELU_SOURCE,
+    )
+
+
+def _validate_gdp_r3_shapes(
+    q_tok: mx.array,
+    k_exp: mx.array,
+    v_exp: mx.array,
+    g_tok: mx.array,
+    beta_exp: mx.array,
+    state: mx.array | None,
+    r_cnt: int,
+) -> tuple[int, int, int, int, int, int]:
+    if q_tok.ndim != 4 or k_exp.ndim != 4 or v_exp.ndim != 4:
+        raise ValueError(
+            f"Expected 4D q_tok/k_exp/v_exp, got q={q_tok.shape}, k={k_exp.shape}, v={v_exp.shape}"
+        )
+    if g_tok.ndim != 3 or beta_exp.ndim != 3:
+        raise ValueError(
+            f"Expected 3D g_tok/beta_exp (or 4D with trailing 1), got g={g_tok.shape}, beta={beta_exp.shape}"
+        )
+    b_sz, t_len, hk, dk = (int(d) for d in q_tok.shape)
+    hv, dv = int(v_exp.shape[2]), int(v_exp.shape[3])
+    if r_cnt < 1:
+        raise ValueError(f"num_householder must be >= 1, got {r_cnt}")
+    if hk <= 0 or hv <= 0 or dk <= 0 or dv <= 0:
+        raise ValueError(f"Head counts and dims must be positive, got Hk={hk}, Hv={hv}, Dk={dk}, Dv={dv}")
+    if hv % hk != 0:
+        raise ValueError(f"Hv ({hv}) must be divisible by Hk ({hk})")
+    exp_k = (b_sz, t_len * r_cnt, hk, dk)
+    exp_v = (b_sz, t_len * r_cnt, hv, dv)
+    exp_g = (b_sz, t_len, hv)
+    exp_beta = (b_sz, t_len * r_cnt, hv)
+    if tuple(int(d) for d in k_exp.shape) != exp_k:
+        raise ValueError(f"Expected k_exp shape {exp_k}, got {tuple(int(d) for d in k_exp.shape)}")
+    if tuple(int(d) for d in v_exp.shape) != exp_v:
+        raise ValueError(f"Expected v_exp shape {exp_v}, got {tuple(int(d) for d in v_exp.shape)}")
+    if tuple(int(d) for d in g_tok.shape) != exp_g:
+        raise ValueError(f"Expected g_tok shape {exp_g}, got {tuple(int(d) for d in g_tok.shape)}")
+    if tuple(int(d) for d in beta_exp.shape) != exp_beta:
+        raise ValueError(f"Expected beta_exp shape {exp_beta}, got {tuple(int(d) for d in beta_exp.shape)}")
+    if state is not None:
+        exp_st = (b_sz, hv, dv, dk)
+        if tuple(int(d) for d in state.shape) != exp_st:
+            raise ValueError(f"Expected state shape {exp_st}, got {tuple(int(d) for d in state.shape)}")
+    return b_sz, t_len, hk, dk, hv, dv
+
+
+def gdp_r3_delta_update_fallback(
+    q_tok: mx.array,
+    k_exp: mx.array,
+    v_exp: mx.array,
+    g_tok: mx.array,
+    beta_exp: mx.array,
+    state: mx.array | None = None,
+    *,
+    num_householder: int = GDP_R3_NUM_HOUSEHOLDER,
+) -> tuple[mx.array, mx.array]:
+    """Exact FP32-decay Rank-R Householder GDP reference (pure MLX/NumPy fallback)."""
+    if g_tok.ndim == 4 and int(g_tok.shape[-1]) == 1:
+        g_tok = mx.squeeze(g_tok, axis=-1)
+    if beta_exp.ndim == 4 and int(beta_exp.shape[-1]) == 1:
+        beta_exp = mx.squeeze(beta_exp, axis=-1)
+    r_cnt = int(num_householder)
+    b_sz, t_len, hk, dk, hv, dv = _validate_gdp_r3_shapes(
+        q_tok, k_exp, v_exp, g_tok, beta_exp, state, r_cnt
+    )
+    in_dtype = q_tok.dtype
+    if t_len == 0 or b_sz == 0:
+        st_out = (
+            mx.zeros((b_sz, hv, dv, dk), dtype=mx.float32)  # guard: allow-fp32
+            if state is None
+            else state.astype(mx.float32)  # guard: allow-fp32
+        )
+        return mx.zeros((b_sz, t_len, hv, dv), dtype=in_dtype), st_out
+
+    q_np = np.asarray(q_tok.astype(mx.float32))  # guard: allow-fp32
+    k_np = np.asarray(k_exp.astype(mx.float32))  # guard: allow-fp32
+    v_np = np.asarray(v_exp.astype(mx.float32))  # guard: allow-fp32
+    g_np = np.asarray(g_tok.astype(mx.float32))  # guard: allow-fp32
+    b_np = np.asarray(beta_exp.astype(mx.float32))  # guard: allow-fp32
+    st_np = (
+        np.zeros((b_sz, hv, dv, dk), dtype=np.float32)
+        if state is None
+        else np.asarray(state.astype(mx.float32)).copy()  # guard: allow-fp32
+    )
+    y_np = np.zeros((b_sz, t_len, hv, dv), dtype=np.float32)
+    ratio = hv // hk
+    for b_i in range(b_sz):
+        for hv_i in range(hv):
+            hk_i = hv_i // ratio
+            s_mat = st_np[b_i, hv_i]
+            for t in range(t_len):
+                s_mat *= g_np[b_i, t, hv_i]
+                base = t * r_cnt
+                for hh in range(r_cnt):
+                    kr = k_np[b_i, base + hh, hk_i]
+                    vr = v_np[b_i, base + hh, hv_i]
+                    br = b_np[b_i, base + hh, hv_i]
+                    delta = (vr - (s_mat @ kr)) * br
+                    s_mat += np.outer(delta, kr)
+                y_np[b_i, t, hv_i] = s_mat @ q_np[b_i, t, hk_i]
+            st_np[b_i, hv_i] = s_mat
+    return mx.array(y_np, dtype=mx.float32).astype(in_dtype), mx.array(st_np, dtype=mx.float32)  # guard: allow-fp32
+
+
+def gdp_r3_delta_update(
+    q_tok: mx.array,
+    k_exp: mx.array,
+    v_exp: mx.array,
+    g_tok: mx.array,
+    beta_exp: mx.array,
+    state: mx.array | None = None,
+    *,
+    num_householder: int = GDP_R3_NUM_HOUSEHOLDER,
+    tile_rows: int | None = None,
+    use_kernel: bool = True,
+) -> tuple[mx.array, mx.array]:
+    """TG-staged vectorized FP32-decay Rank-3 Householder GDP prefill & decode (`0 B` spill).
+
+    Keeps `g_tok`, `beta_exp`, and recurrent `state` strictly FP32 (preventing upstream
+    BF16 decay truncation where learned `g0 = 0.999999` snaps to `1.0` on 40.95% of real
+    NemoChonk L0 token-head steps). Uses `TILE_ROWS=1` for `T=1` decode and `TILE_ROWS=8`
+    for prefill (`O(1)` `0 B` DRAM workspace, `3.35x-4.40x` vs sequential at `L >= 16K`).
+    """
+    if g_tok.ndim == 4 and int(g_tok.shape[-1]) == 1:
+        g_tok = mx.squeeze(g_tok, axis=-1)
+    if beta_exp.ndim == 4 and int(beta_exp.shape[-1]) == 1:
+        beta_exp = mx.squeeze(beta_exp, axis=-1)
+
+    r_cnt = int(num_householder)
+    b_sz, t_len, hk, dk, hv, dv = _validate_gdp_r3_shapes(
+        q_tok, k_exp, v_exp, g_tok, beta_exp, state, r_cnt
+    )
+    in_dtype = q_tok.dtype
+    if t_len == 0 or b_sz == 0:
+        st_out = (
+            mx.zeros((b_sz, hv, dv, dk), dtype=mx.float32)  # guard: allow-fp32
+            if state is None
+            else state.astype(mx.float32)  # guard: allow-fp32
+        )
+        return mx.zeros((b_sz, t_len, hv, dv), dtype=in_dtype), st_out
+
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    can_metal = (
+        use_kernel
+        and on_gpu
+        and r_cnt == GDP_R3_NUM_HOUSEHOLDER
+        and dk == 128
+        and dv >= 1
+        and in_dtype in (mx.bfloat16, mx.float16, mx.float32)
+    )
+    if not can_metal:
+        return gdp_r3_delta_update_fallback(
+            q_tok, k_exp, v_exp, g_tok, beta_exp, state, num_householder=r_cnt
+        )
+
+    kern = _get_gdp_r3_vec_tg_kernel()
+    assert kern is not None
+    has_state = 1 if state is not None else 0
+    st_in = (
+        mx.contiguous(state.astype(mx.float32))  # guard: allow-fp32
+        if state is not None
+        else mx.zeros((1,), dtype=mx.float32)  # guard: allow-fp32
+    )
+    tr = (1 if t_len == 1 else GDP_R3_DEFAULT_PREFILL_TILE_ROWS) if tile_rows is None else int(tile_rows)
+    if tr not in (1, 4, 8):
+        raise ValueError(f"Unsupported GDP R=3 tile_rows={tr}; expected 1, 4, or 8")
+    dims = mx.array([t_len], dtype=mx.int32)
+    return kern(  # guard: allow-fp32
+        inputs=[
+            mx.contiguous(q_tok),
+            mx.contiguous(k_exp if k_exp.dtype == in_dtype else k_exp.astype(in_dtype)),
+            mx.contiguous(v_exp if v_exp.dtype == in_dtype else v_exp.astype(in_dtype)),
+            mx.contiguous(g_tok if g_tok.dtype == mx.float32 else g_tok.astype(mx.float32)),
+            mx.contiguous(beta_exp if beta_exp.dtype == mx.float32 else beta_exp.astype(mx.float32)),
+            st_in,
+            dims,
+        ],
+        template=[
+            ("InT", in_dtype),
+            ("Dk", dk),
+            ("Dv", dv),
+            ("Hk", hk),
+            ("Hv", hv),
+            ("R", GDP_R3_NUM_HOUSEHOLDER),
+            ("TG_DV", 16),
+            ("TILE_ROWS", tr),
+            ("HAS_STATE", has_state),
+        ],
+        grid=(128, (dv + 15) // 16, b_sz * hv),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b_sz, t_len, hv, dv), (b_sz, hv, dv, dk)],
+        output_dtypes=[in_dtype, mx.float32],
+    )
+
+
+def _wide_residual_validate_streams(streams: mx.array) -> tuple[tuple[int, ...], int, int]:
+    if streams.ndim < 2 or int(streams.shape[-2]) != WIDE_RESIDUAL_NUM_STREAMS:
+        raise ValueError(
+            f"wide_residual expects streams shape [..., {WIDE_RESIDUAL_NUM_STREAMS}, D], "
+            f"got {tuple(int(d) for d in streams.shape)}"
+        )
+    orig_prefix = tuple(int(d) for d in streams.shape[:-2])
+    d_dim = int(streams.shape[-1])
+    n_rows = int(streams.size) // (WIDE_RESIDUAL_NUM_STREAMS * d_dim) if d_dim > 0 else 0
+    return orig_prefix, n_rows, d_dim
+
+
+def wide_residual_read_norm(
+    streams: mx.array,
+    read_logit: mx.array,
+    norm_weight: mx.array,
+    *,
+    eps: float = 1e-5,
+    use_kernel: bool = True,
+) -> mx.array:
+    """Fused 3-stream FP32-logit read + RMSNorm (`streams: [..., 3, D] -> [..., D]`, FMA #140)."""
+    orig_prefix, n_rows, d_dim = _wide_residual_validate_streams(streams)
+    in_dtype = streams.dtype
+    r_f32 = mx.contiguous(read_logit.astype(mx.float32))  # guard: allow-fp32
+    if int(r_f32.size) != WIDE_RESIDUAL_NUM_STREAMS:
+        raise ValueError(f"read_logit must have {WIDE_RESIDUAL_NUM_STREAMS} elements, got {r_f32.size}")
+    if int(norm_weight.size) != d_dim:
+        raise ValueError(f"norm_weight must have {d_dim} elements, got {norm_weight.size}")
+    if n_rows == 0:
+        return mx.zeros((*orig_prefix, d_dim), dtype=in_dtype)
+
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    # Guard TG-SRAM: sh_h[D_DIM] * 4B + 32B <= 28 KiB -> d_dim <= 7168
+    if use_kernel and on_gpu and 0 < d_dim <= 7168 and in_dtype in (mx.bfloat16, mx.float16, mx.float32):
+        kern = _get_wide_residual_read_norm_kernel()
+        assert kern is not None
+        (out,) = kern(
+            inputs=[
+                mx.contiguous(streams.reshape(n_rows, WIDE_RESIDUAL_NUM_STREAMS, d_dim)),
+                r_f32.reshape(WIDE_RESIDUAL_NUM_STREAMS),
+                mx.contiguous(
+                    (norm_weight if norm_weight.dtype == in_dtype else norm_weight.astype(in_dtype)).reshape(d_dim)
+                ),
+                mx.array([float(eps)], dtype=mx.float32),  # guard: allow-fp32
+            ],
+            template=[("InT", in_dtype), ("D_DIM", d_dim)],
+            grid=(256, n_rows, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_rows, d_dim)],
+            output_dtypes=[in_dtype],
+        )
+        return out.reshape(*orig_prefix, d_dim)
+
+    rw = mx.sigmoid(r_f32).reshape(*([1] * len(orig_prefix)), WIDE_RESIDUAL_NUM_STREAMS, 1)
+    h = mx.sum(streams.astype(mx.float32) * rw, axis=-2)  # guard: allow-fp32
+    return mx.fast.rms_norm(h, norm_weight.astype(mx.float32), float(eps)).astype(in_dtype)  # guard: allow-fp32
+
+
+def wide_residual_write(
+    streams: mx.array,
+    update: mx.array,
+    retention_logit: mx.array,
+    write_logit: mx.array,
+    *,
+    max_forget: float = WIDE_RESIDUAL_DEFAULT_MAX_FORGET,
+    use_kernel: bool = True,
+) -> mx.array:
+    """Fused 3-stream FP32-logit retention-gated write (`streams: [..., 3, D]`, FMA #140)."""
+    orig_prefix, n_rows, d_dim = _wide_residual_validate_streams(streams)
+    in_dtype = streams.dtype
+    ret_f32 = mx.contiguous(retention_logit.astype(mx.float32))  # guard: allow-fp32
+    wr_f32 = mx.contiguous(write_logit.astype(mx.float32))  # guard: allow-fp32
+    if int(ret_f32.size) != WIDE_RESIDUAL_NUM_STREAMS or int(wr_f32.size) != WIDE_RESIDUAL_NUM_STREAMS:
+        raise ValueError(f"retention_logit and write_logit must each have {WIDE_RESIDUAL_NUM_STREAMS} elements")
+    if tuple(int(d) for d in update.shape) != (*orig_prefix, d_dim):
+        raise ValueError(
+            f"update shape must match {(*orig_prefix, d_dim)}, got {tuple(int(d) for d in update.shape)}"
+        )
+    if n_rows == 0:
+        return mx.zeros_like(streams)
+
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    if use_kernel and on_gpu and d_dim > 0 and in_dtype in (mx.bfloat16, mx.float16, mx.float32):
+        kern = _get_wide_residual_write_kernel()
+        assert kern is not None
+        grid_x = ((d_dim + 255) // 256) * 256
+        (out,) = kern(
+            inputs=[
+                mx.contiguous(streams.reshape(n_rows, WIDE_RESIDUAL_NUM_STREAMS, d_dim)),
+                mx.contiguous((update if update.dtype == in_dtype else update.astype(in_dtype)).reshape(n_rows, d_dim)),
+                ret_f32.reshape(WIDE_RESIDUAL_NUM_STREAMS),
+                wr_f32.reshape(WIDE_RESIDUAL_NUM_STREAMS),
+                mx.array([float(max_forget)], dtype=mx.float32),  # guard: allow-fp32
+            ],
+            template=[("InT", in_dtype), ("D_DIM", d_dim)],
+            grid=(grid_x, n_rows, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_rows, WIDE_RESIDUAL_NUM_STREAMS, d_dim)],
+            output_dtypes=[in_dtype],
+        )
+        return out.reshape(streams.shape)
+
+    shape_bcast = (*([1] * len(orig_prefix)), WIDE_RESIDUAL_NUM_STREAMS, 1)
+    ret_w = (1.0 - float(max_forget) * mx.sigmoid(-ret_f32)).reshape(shape_bcast)
+    wr_w = (2.0 * mx.sigmoid(wr_f32)).reshape(shape_bcast)
+    out_f32 = streams.astype(mx.float32) * ret_w + update.astype(mx.float32)[..., None, :] * wr_w  # guard: allow-fp32
+    return out_f32.astype(in_dtype)
+
+
+def wide_residual_write_dual_read_norm(
+    streams: mx.array,
+    update: mx.array,
+    retention_logit: mx.array,
+    write_logit: mx.array,
+    read_logit_a: mx.array,
+    norm_weight_a: mx.array,
+    read_logit_b: mx.array,
+    norm_weight_b: mx.array,
+    *,
+    eps: float = 1e-5,
+    max_forget: float = WIDE_RESIDUAL_DEFAULT_MAX_FORGET,
+    use_kernel: bool = True,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Single-launch 3-stream write + dual read (attn + shortcut_moe) + dual RMSNorm (FP32 logits)."""
+    orig_prefix, n_rows, d_dim = _wide_residual_validate_streams(streams)
+    in_dtype = streams.dtype
+    ret_f32 = mx.contiguous(retention_logit.astype(mx.float32))  # guard: allow-fp32
+    wr_f32 = mx.contiguous(write_logit.astype(mx.float32))  # guard: allow-fp32
+    ra_f32 = mx.contiguous(read_logit_a.astype(mx.float32))  # guard: allow-fp32
+    rb_f32 = mx.contiguous(read_logit_b.astype(mx.float32))  # guard: allow-fp32
+    for nm, arr in (
+        ("retention_logit", ret_f32),
+        ("write_logit", wr_f32),
+        ("read_logit_a", ra_f32),
+        ("read_logit_b", rb_f32),
+    ):
+        if int(arr.size) != WIDE_RESIDUAL_NUM_STREAMS:
+            raise ValueError(f"{nm} must have {WIDE_RESIDUAL_NUM_STREAMS} elements, got {arr.size}")
+    if tuple(int(d) for d in update.shape) != (*orig_prefix, d_dim):
+        raise ValueError(
+            f"update shape must match {(*orig_prefix, d_dim)}, got {tuple(int(d) for d in update.shape)}"
+        )
+    if int(norm_weight_a.size) != d_dim or int(norm_weight_b.size) != d_dim:
+        raise ValueError(
+            f"norm_weight_a/b must each have {d_dim} elements, got {norm_weight_a.size} and {norm_weight_b.size}"
+        )
+    if n_rows == 0:
+        empty = mx.zeros((*orig_prefix, d_dim), dtype=in_dtype)
+        return mx.zeros_like(streams), empty, empty
+
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    # Guard TG-SRAM: 2 * sh[D_DIM] * 4B + 64B <= 28 KiB -> d_dim <= 3584 (covers D=3072 @ 24,640 B)
+    if use_kernel and on_gpu and 0 < d_dim <= 3584 and in_dtype in (mx.bfloat16, mx.float16, mx.float32):
+        kern = _get_wide_residual_write_dual_read_norm_kernel()
+        assert kern is not None
+        s_out, out_a, out_b = kern(
+            inputs=[
+                mx.contiguous(streams.reshape(n_rows, WIDE_RESIDUAL_NUM_STREAMS, d_dim)),
+                mx.contiguous((update if update.dtype == in_dtype else update.astype(in_dtype)).reshape(n_rows, d_dim)),
+                ret_f32.reshape(WIDE_RESIDUAL_NUM_STREAMS),
+                wr_f32.reshape(WIDE_RESIDUAL_NUM_STREAMS),
+                ra_f32.reshape(WIDE_RESIDUAL_NUM_STREAMS),
+                mx.contiguous(
+                    (norm_weight_a if norm_weight_a.dtype == in_dtype else norm_weight_a.astype(in_dtype)).reshape(d_dim)
+                ),
+                rb_f32.reshape(WIDE_RESIDUAL_NUM_STREAMS),
+                mx.contiguous(
+                    (norm_weight_b if norm_weight_b.dtype == in_dtype else norm_weight_b.astype(in_dtype)).reshape(d_dim)
+                ),
+                mx.array([float(eps), float(max_forget)], dtype=mx.float32),  # guard: allow-fp32
+            ],
+            template=[("InT", in_dtype), ("D_DIM", d_dim)],
+            grid=(256, n_rows, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_rows, WIDE_RESIDUAL_NUM_STREAMS, d_dim), (n_rows, d_dim), (n_rows, d_dim)],
+            output_dtypes=[in_dtype, in_dtype, in_dtype],
+        )
+        return s_out.reshape(streams.shape), out_a.reshape(*orig_prefix, d_dim), out_b.reshape(*orig_prefix, d_dim)
+
+    s_new = wide_residual_write(streams, update, ret_f32, wr_f32, max_forget=max_forget, use_kernel=False)
+    out_a = wide_residual_read_norm(s_new, ra_f32, norm_weight_a, eps=eps, use_kernel=False)
+    out_b = wide_residual_read_norm(s_new, rb_f32, norm_weight_b, eps=eps, use_kernel=False)
+    return s_new, out_a, out_b
+
+
+def clamped_squared_relu(
+    x: mx.array,
+    *,
+    limit: float = CLAMPED_SQUARED_RELU_DEFAULT_LIMIT,
+    use_kernel: bool = True,
+) -> mx.array:
+    """Bit-level IEEE NaN-safe `ReLU(limit * tanh(x / limit))^2` honoring `fs-snqf` (`0 B` spill)."""
+    lim = float(limit)
+    if not (math.isfinite(lim) and lim > 0.0):
+        raise ValueError(f"clamped_squared_relu limit must be finite > 0, got {limit!r}")
+    n = int(x.size)
+    if n == 0:
+        return mx.zeros_like(x)
+    in_dtype = x.dtype
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    if use_kernel and on_gpu and n <= 0x7FFFFFFF and in_dtype in (mx.bfloat16, mx.float16, mx.float32):
+        kern = _get_clamped_squared_relu_kernel()
+        assert kern is not None
+        grid_x = ((n + 255) // 256) * 256
+        (out,) = kern(
+            inputs=[
+                mx.contiguous(x.reshape(-1)),
+                mx.array([lim, 1.0 / lim], dtype=mx.float32),  # guard: allow-fp32
+                mx.array([n], dtype=mx.int32),
+            ],
+            template=[("InT", in_dtype)],
+            grid=(grid_x, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n,)],
+            output_dtypes=[in_dtype],
+        )
+        return out.reshape(x.shape)
+
+    xf = x.astype(mx.float32)  # guard: allow-fp32
+    is_nan = mx.isnan(xf)
+    is_pos = xf > 0.0
+    z = mx.where(is_pos, xf * (1.0 / lim), 0.0)
+    c = mx.where(z >= 10.0, lim, lim * mx.tanh(z))
+    y = mx.where(is_pos, c * c, 0.0)
+    y = mx.where(is_nan, xf, y)
+    return y.astype(in_dtype)
+
+
+def build_gdp_r3_spill_specs() -> list[Any]:
+    """Return `spill_guard.KernelAuditSpec` entries for all promoted `fs-p8gt` Metal kernels."""
+    from . import spill_guard as sg  # noqa: PLC0415
+
+    specs: list[Any] = []
+    for tag, mtype in (("bf16", "bfloat16_t"), ("f16", "half"), ("f32", "float")):
+        tr_pairs = ((1, 1), (4, 1), (8, 0), (8, 1)) if tag == "bf16" else ((1, 1), (8, 1))
+        for tr, has_st in tr_pairs:
+            specs.append(
+                sg.KernelAuditSpec(
+                    key=f"fast_shared.gdn_kernels::gdp_r3_vec_tg_fp32_{tag}_tr{tr}_s{has_st}",
+                    package="fast-shared",
+                    module="fast_shared.gdn_kernels",
+                    label=f"gdp_r3_vec_tg_fp32_{tag}_tr{tr}_s{has_st}",
+                    header=_GDN_STATE_LOAD_HEADER,
+                    source=_GDP_R3_VEC_TG_SOURCE,
+                    input_names=("q_tok", "k_exp", "v_exp", "g_tok", "beta_exp", "state_in", "dims"),
+                    output_names=("y", "state_out"),
+                    t_metal=mtype,
+                    template_defs={
+                        "InT": mtype,
+                        "Dk": "128",
+                        "Dv": "64",
+                        "Hk": "24",
+                        "Hv": "24",
+                        "R": "3",
+                        "TG_DV": "16",
+                        "TILE_ROWS": str(tr),
+                        "HAS_STATE": str(has_st),
+                    },
+                    buf_overrides={
+                        "q_tok": f"const device {mtype}*",
+                        "k_exp": f"const device {mtype}*",
+                        "v_exp": f"const device {mtype}*",
+                        "g_tok": "const device float*",
+                        "beta_exp": "const device float*",
+                        "state_in": "const device float*",
+                        "dims": "const device int*",
+                        "y": f"device {mtype}*",
+                        "state_out": "device float*",
+                    },
+                    hot_path="NemoChonk GDP R=3 vectorized TG-staged prefill/decode (fs-p8gt)",
+                )
+            )
+
+    for tag, mtype in (("bf16", "bfloat16_t"), ("f16", "half"), ("f32", "float")):
+        specs.append(
+            sg.KernelAuditSpec(
+                key=f"fast_shared.gdn_kernels::wide_residual_read_norm_{tag}",
+                package="fast-shared",
+                module="fast_shared.gdn_kernels",
+                label=f"wide_residual_read_norm_{tag}",
+                header=_WIDE_RESIDUAL_HEADER,
+                source=_WIDE_RESIDUAL_READ_NORM_SOURCE,
+                input_names=("streams", "read_logit", "norm_weight", "fparams"),
+                output_names=("out",),
+                t_metal=mtype,
+                template_defs={"InT": mtype, "D_DIM": "3072"},
+                buf_overrides={
+                    "streams": f"const device {mtype}*",
+                    "read_logit": "const device float*",
+                    "norm_weight": f"const device {mtype}*",
+                    "fparams": "const device float*",
+                    "out": f"device {mtype}*",
+                },
+                precision_contract=("no_fast_exp",),
+                hot_path="NemoChonk 3-stream wide_residual read + RMSNorm (fs-p8gt)",
+            )
+        )
+        specs.append(
+            sg.KernelAuditSpec(
+                key=f"fast_shared.gdn_kernels::wide_residual_write_{tag}",
+                package="fast-shared",
+                module="fast_shared.gdn_kernels",
+                label=f"wide_residual_write_{tag}",
+                header=_WIDE_RESIDUAL_HEADER,
+                source=_WIDE_RESIDUAL_WRITE_SOURCE,
+                input_names=("streams", "update", "retention_logit", "write_logit", "fparams"),
+                output_names=("streams_out",),
+                t_metal=mtype,
+                template_defs={"InT": mtype, "D_DIM": "3072"},
+                buf_overrides={
+                    "streams": f"const device {mtype}*",
+                    "update": f"const device {mtype}*",
+                    "retention_logit": "const device float*",
+                    "write_logit": "const device float*",
+                    "fparams": "const device float*",
+                    "streams_out": f"device {mtype}*",
+                },
+                precision_contract=("no_fast_exp",),
+                hot_path="NemoChonk 3-stream wide_residual retention-gated write (fs-p8gt)",
+            )
+        )
+        specs.append(
+            sg.KernelAuditSpec(
+                key=f"fast_shared.gdn_kernels::wide_residual_write_dual_read_norm_{tag}",
+                package="fast-shared",
+                module="fast_shared.gdn_kernels",
+                label=f"wide_residual_write_dual_read_norm_{tag}",
+                header=_WIDE_RESIDUAL_HEADER,
+                source=_WIDE_RESIDUAL_WRITE_DUAL_READ_NORM_SOURCE,
+                input_names=(
+                    "streams",
+                    "update",
+                    "retention_logit",
+                    "write_logit",
+                    "read_logit_a",
+                    "norm_weight_a",
+                    "read_logit_b",
+                    "norm_weight_b",
+                    "fparams",
+                ),
+                output_names=("streams_out", "out_a", "out_b"),
+                t_metal=mtype,
+                template_defs={"InT": mtype, "D_DIM": "3072"},
+                buf_overrides={
+                    "streams": f"const device {mtype}*",
+                    "update": f"const device {mtype}*",
+                    "retention_logit": "const device float*",
+                    "write_logit": "const device float*",
+                    "read_logit_a": "const device float*",
+                    "norm_weight_a": f"const device {mtype}*",
+                    "read_logit_b": "const device float*",
+                    "norm_weight_b": f"const device {mtype}*",
+                    "fparams": "const device float*",
+                    "streams_out": f"device {mtype}*",
+                    "out_a": f"device {mtype}*",
+                    "out_b": f"device {mtype}*",
+                },
+                precision_contract=("no_fast_exp",),
+                hot_path="NemoChonk 3-stream wide_residual write + dual read + RMSNorm (fs-p8gt)",
+            )
+        )
+    for tag, mtype in (("bf16", "bfloat16_t"), ("f16", "half"), ("f32", "float")):
+        specs.append(
+            sg.KernelAuditSpec(
+                key=f"fast_shared.gdn_kernels::clamped_squared_relu_nan_safe_{tag}",
+                package="fast-shared",
+                module="fast_shared.gdn_kernels",
+                label=f"clamped_squared_relu_nan_safe_{tag}",
+                header=_CLAMPED_SQUARED_RELU_HEADER,
+                source=_CLAMPED_SQUARED_RELU_SOURCE,
+                input_names=("x", "fparams", "dims"),
+                output_names=("out",),
+                t_metal=mtype,
+                template_defs={"InT": mtype},
+                buf_overrides={
+                    "x": f"const device {mtype}*",
+                    "fparams": "const device float*",
+                    "dims": "const device int*",
+                    "out": f"device {mtype}*",
+                },
+                precision_contract=(
+                    "no_fast_tanh",
+                    "no_fast_exp",
+                    "no_fast_fmin",
+                    "no_fast_fmax",
+                    "no_fast_clamp",
+                ),
+                hot_path="NemoChonk NaN-safe clamped_squared_relu(16) (fs-p8gt / fs-snqf)",
+            )
+        )
+    return specs
+
+
 __all__ = [
+    "CLAMPED_SQUARED_RELU_DEFAULT_LIMIT",
     "GDN_BLK32_STATE_MODES",
     "GDN_CHUNKWISE_WY_MIN_T",
+    "GDN_EF4_DECAY",
     "GDN_NATIVE_ANY_B_ENV",
     "GDN_NATIVE_ANY_B_HEAD_DIM",
     "GDN_NATIVE_ANY_B_HEAD_PAIRS",
     "GDN_NATIVE_ANY_B_MIN_T",
     "GDN_NATIVE_PROTECTED_LAYERS",
+    "GDP_R3_DEFAULT_PREFILL_TILE_ROWS",
+    "GDP_R3_NUM_HOUSEHOLDER",
     "RMSNormGated",
     "ReplaySsmRingBuffer",
     "VALID_GDN_STATE_MODES",
+    "WIDE_RESIDUAL_DEFAULT_MAX_FORGET",
+    "WIDE_RESIDUAL_NUM_STREAMS",
     "_effective_gdn_tile_rows",
     "apply_partial_rope_trig",
+    "build_gdp_r3_spill_specs",
+    "clamped_squared_relu",
     "compute_gdn_gates",
     "dequantize_gdn_state",
+    "dequantize_gdn_state_ef4",
     "dequantize_gdn_state_int8",
     "fused_gdn_pre_recurrence",
+    "fused_gdn_pre_recurrence_varlen",
     "fused_sigmoid_attn_gate",
     "fused_swiglu",
     "gated_delta_update_fallback",
@@ -5846,18 +7701,25 @@ __all__ = [
     "gdn_chunkwise_wy_should_auto",
     "gdn_delta_update",
     "gdn_delta_update_slot_indexed",
+    "gdn_delta_update_slot_indexed_varlen",
     "gdn_layer_state_mode",
     "gdn_replay_ssm_flush",
     "gdn_tree_wy_verify",
+    "gdp_r3_delta_update",
+    "gdp_r3_delta_update_fallback",
     "normalize_gdn_chunkwise_wy_mode",
     "normalize_gdn_state_mode",
     "normalize_gdn_qk",
     "normalize_gdn_qk_l2",
     "permute_q_proj_rows_to_q_gate",
     "quantize_gdn_state_blk32",
+    "quantize_gdn_state_ef4",
     "quantize_gdn_state_int8",
     "resolve_gdn_chunkwise_wy",
     "resolve_gdn_native_any_b",
     "resolve_gdn_state_mode",
     "split_linear_q_proj_to_q_gate",
+    "wide_residual_read_norm",
+    "wide_residual_write",
+    "wide_residual_write_dual_read_norm",
 ]

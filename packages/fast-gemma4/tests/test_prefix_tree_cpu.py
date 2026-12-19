@@ -1,4 +1,12 @@
-"""CPU tests for: `fast_shared.PrefixTree` integration in `FastGemma4Model` & `FastGemma4Engine`."""
+"""CPU tests for `fs-r1ff`: `fast_shared.PrefixTree` integration in `FastGemma4Model` & `FastGemma4Engine`.
+
+Verifies on real MLX transformer weights (both SWA `W=32` and Global `full_attention`, `k_eq_v` & standard):
+- Bit-exact equivalence (`max_abs_diff == 0.0`, 0 greedy token flips) vs cold prefill on exact & partial-LCP hits
+- Gemma-4 SWA (`W=32`) window + rolling-ring invariants across `L_sys > W` and `suffix > W`
+- `B = 16` same-prompt / different-files LCP partial-prefix reuse (both batched waves & sequential calls)
+- 2-hit cold-burst admission (`0 B` held on 1st sighting, circuit breaker stays closed on filtered cold misses)
+- Byte-budgeted LRU leaf eviction, zero orphan snapshots, and automatic ANE worker/ring invalidation
+"""
 
 from __future__ import annotations
 
@@ -482,15 +490,18 @@ def test_b16_same_prompt_different_files_lcp_reuse_waves_and_sequential_cpu(
         rng = np.random.default_rng(9001)
         rubric = rng.integers(1, 120, size=64).tolist()  # 4 shared chunks
         files_wave1 = [rubric + rng.integers(1, 120, size=24).tolist() for _ in range(16)]
+        # Wave 2: 16 new files sharing rubric + 16-tok section header -> partial-LCP hit on rubric (64 tok)!
         sec_hdr = rng.integers(1, 120, size=16).tolist()
         files_wave2 = [rubric + sec_hdr + rng.integers(1, 120, size=20).tolist() for _ in range(16)]
 
+        # 1. Batched wave 1 (`sightings=16 >= 2`) admits rubric immediately on Wave 1!
         pkv_w1 = eng.get_prefix_kv(rubric, sightings=len(files_wave1))
         assert eng.prefix_tree is not None
         assert eng.prefix_tree.node_count == 4
         assert eng.prefix_tree.bytes_held > 0
         assert _max_pkv_abs_diff(pkv_w1, m.prefill_prefix(rubric, chunk_sz=16)) == 0.0
 
+        # 2. Batched wave 2 (`rubric + sec_hdr`) gets a 64-tok partial-LCP hit and extends ONLY [64:80]!
         pkv_w2 = eng.get_prefix_kv(rubric + sec_hdr, sightings=len(files_wave2))
         assert eng._last_prefix_stats == {"hit": True, "reused_tokens": 64, "l_sys": 80}
         assert _max_pkv_abs_diff(pkv_w2, m.prefill_prefix(rubric + sec_hdr, chunk_sz=16)) == 0.0
@@ -685,10 +696,12 @@ def test_production_geometry_256_chunk_512_swa_1024_rubric_b16_cpu(
         # 1024-token shared rubric (4 full 256-tok chunks = 2x Gemma-4 SWA W=512!)
         rubric_1024 = rng.integers(1, 120, size=1024).tolist()
         extra_hdr = rng.integers(1, 120, size=128).tolist()
+        # Wave 1 (B=16): admits immediately via sightings=16, caches 4x256 rubric chunks.
         pkv_w1 = eng.get_prefix_kv(rubric_1024, sightings=16)
         assert eng.prefix_tree.node_count == 4
         assert _max_pkv_abs_diff(pkv_w1, m.prefill_prefix(rubric_1024)) == 0.0
 
+        # Wave 2 (B=16): rubric + 128-tok section header -> partial-LCP hit on all 1024 rubric tokens!
         pkv_w2 = eng.get_prefix_kv(rubric_1024 + extra_hdr, sightings=16)
         assert eng._last_prefix_stats == {"hit": True, "reused_tokens": 1024, "l_sys": 1152}
         assert _max_pkv_abs_diff(pkv_w2, m.prefill_prefix(rubric_1024 + extra_hdr)) == 0.0
@@ -721,3 +734,4 @@ def test_production_geometry_256_chunk_512_swa_1024_rubric_b16_cpu(
         assert float(np.max(np.abs(np.asarray(lg_warm_next.astype(mx.float32)) - np.asarray(lg_cold_next.astype(mx.float32))))) == 0.0
     finally:
         mx.set_default_device(prev_dev)
+

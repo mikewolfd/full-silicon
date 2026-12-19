@@ -239,6 +239,9 @@ def _get_libsystem() -> ctypes.CDLL | None:
                 if hasattr(lib, "getiopolicy_np"):
                     lib.getiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int]
                     lib.getiopolicy_np.restype = ctypes.c_int
+                if hasattr(lib, "mach_timebase_info"):
+                    lib.mach_timebase_info.argtypes = [ctypes.c_void_p]
+                    lib.mach_timebase_info.restype = ctypes.c_int
                 _LIBSYSTEM = lib
             except OSError:
                 _LIBSYSTEM = None
@@ -1527,6 +1530,8 @@ def read_darwin_pid_rusage(
                 "lifetime_max_neural_footprint_bytes": int(
                     info_v6.ri_lifetime_max_neural_footprint
                 ),
+                "user_time_abs": int(info_v6.ri_user_time),
+                "system_time_abs": int(info_v6.ri_system_time),
             }
         info_v4 = _RusageInfoV4()
         rc4 = int(lp.proc_pid_rusage(ctypes.c_int(pid), _RUSAGE_INFO_V4, ctypes.byref(info_v4)))
@@ -1539,10 +1544,115 @@ def read_darwin_pid_rusage(
                 "lifetime_max_phys_footprint_bytes": int(info_v4.ri_lifetime_max_phys_footprint),
                 "neural_footprint_bytes": 0,
                 "lifetime_max_neural_footprint_bytes": 0,
+                "user_time_abs": int(info_v4.ri_user_time),
+                "system_time_abs": int(info_v4.ri_system_time),
             }
     except Exception:
         return None
     return None
+
+
+class _MachTimebaseInfo(ctypes.Structure):
+    """Exact ABI layout of Darwin ``struct mach_timebase_info`` (<mach/mach_time.h>)."""
+
+    _fields_ = [
+        ("numer", ctypes.c_uint32),
+        ("denom", ctypes.c_uint32),
+    ]
+
+
+_DARWIN_TIMEBASE_LOCK = threading.Lock()
+_DARWIN_TIMEBASE_NS_PER_TICK: float | None = None
+
+
+def _darwin_timebase_ns_per_tick() -> float:
+    """Return the Darwin ``mach_timebase_info`` ratio (ns per absolute-time tick), cached.
+
+    ``proc_pid_rusage`` reports ``ri_user_time`` / ``ri_system_time`` in Mach absolute
+    time units (``125/3`` ns per tick on Apple Silicon, ``1`` on Intel).
+    """
+    global _DARWIN_TIMEBASE_NS_PER_TICK
+    cached = _DARWIN_TIMEBASE_NS_PER_TICK
+    if cached is not None:
+        return cached
+    lib = _get_libsystem()
+    with _DARWIN_TIMEBASE_LOCK:
+        cached = _DARWIN_TIMEBASE_NS_PER_TICK
+        if cached is not None:
+            return cached
+        ratio = 1.0
+        if lib is not None and hasattr(lib, "mach_timebase_info"):
+            try:
+                fn = lib.mach_timebase_info
+                if getattr(fn, "argtypes", None) is None:
+                    fn.argtypes = [ctypes.c_void_p]
+                    fn.restype = ctypes.c_int
+                tb = _MachTimebaseInfo(0, 0)
+                if int(fn(ctypes.byref(tb))) == 0 and tb.numer > 0 and tb.denom > 0:
+                    ratio = float(tb.numer) / float(tb.denom)
+            except Exception:
+                ratio = 1.0
+        _DARWIN_TIMEBASE_NS_PER_TICK = ratio
+        return ratio
+
+
+def read_pid_tick_sample(
+    pid: int, *, proc_root: str | Path = "/proc"
+) -> tuple[float, float, float | None] | None:
+    """Read ``(cumulative_cpu_sec, resident_mib, phys_footprint_mib)`` without subprocesses.
+
+    Darwin: one ``proc_pid_rusage`` probe (user+system Mach time, ``ri_resident_size``,
+    and ``ri_phys_footprint`` when ``> 0`` so unified-memory GPU allocations are visible
+    at zero extra syscall cost).
+    Linux: one ``/proc/<pid>/stat`` read (``utime``+``stime`` clock ticks, ``rss`` pages,
+    ``phys_footprint_mib=None``).
+    Returns ``None`` when the PID is gone or the platform is unsupported.
+    """
+    if pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        info = read_darwin_pid_rusage(pid)
+        if info is None:
+            return None
+        ticks = int(info.get("user_time_abs", 0)) + int(info.get("system_time_abs", 0))
+        cpu_sec = max(0.0, float(ticks) * _darwin_timebase_ns_per_tick() / 1e9)
+        rss_mib = max(0.0, float(info.get("resident_bytes", 0)) / _MIB)
+        fp_bytes = int(info.get("phys_footprint_bytes", 0))
+        fp_mib = float(fp_bytes) / _MIB if fp_bytes > 0 else None
+        return cpu_sec, rss_mib, fp_mib
+    if sys.platform.startswith("linux"):
+        try:
+            raw = (Path(proc_root) / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        rest = raw[rparen + 2 :].split()
+        if len(rest) <= 21:
+            return None
+        try:
+            clk_tck = float(os.sysconf("SC_CLK_TCK")) or 100.0
+            page_size = float(os.sysconf("SC_PAGE_SIZE")) or 4096.0
+            cpu_sec = (int(rest[11]) + int(rest[12])) / clk_tck
+            rss_mib = int(rest[21]) * page_size / _MIB
+        except (ValueError, OSError):
+            return None
+        return max(0.0, cpu_sec), max(0.0, rss_mib), None
+    return None
+
+
+def read_pid_cpu_rss_sample(
+    pid: int, *, proc_root: str | Path = "/proc"
+) -> tuple[float, float] | None:
+    """Read ``(cumulative_cpu_sec, resident_mib)`` for ``pid`` without spawning a subprocess.
+
+    Backward-compatible 2-tuple wrapper around :func:`read_pid_tick_sample`.
+    """
+    sample = read_pid_tick_sample(pid, proc_root=proc_root)
+    if sample is None:
+        return None
+    return sample[0], sample[1]
 
 
 def read_pid_footprint_mib(pid: int, *, proc_root: str | Path = "/proc") -> float | None:
@@ -1653,26 +1763,38 @@ def read_pgid_footprint_mib(pgid: int) -> float:
     return total
 
 
-def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
+def demote_process_group(
+    pgid: int,
+    *,
+    nice_level: int = 15,
+    allow_taskpolicy: bool = True,
+) -> list[int]:
     """Live-demote EVERY live PID in process group ``pgid``.
 
     On Darwin: tries direct ``setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)``
-    first (zero subprocesses), falling back to ``taskpolicy -b -p <pid>`` if the
-    syscall is unavailable or rejected (never ``-c ... -p`` which is a silent no-op).
+    first (zero subprocesses; lowers scheduling priority reversibly on all Darwin
+    hosts including E-coreless M5 Pro / M5 Max with ``eff_cores == 0``), falling back
+    to ``taskpolicy -b -p <pid>`` when ``allow_taskpolicy=True`` (never ``-c ... -p``
+    which is a silent no-op and never ``-c background`` which targets E-cores), and
+    finally to POSIX ``os.setpriority(os.PRIO_PROCESS, pid, nice_level)`` if both
+    Darwin background paths are unavailable or rejected (always skipping ``ESRCH``).
     Re-scans once to cover processes forked during the first pass.
     On Linux / POSIX: sets ``os.setpriority(os.PRIO_PROCESS, pid, nice_level)``.
     """
     if pgid <= 0:
         return []
     demoted: set[int] = set()
+    target_nice = max(-20, min(19, int(nice_level)))
     if sys.platform == "darwin":
         tp: str | None = None
-        tp_checked = False
+        tp_checked = not allow_taskpolicy
+        attempted: set[int] = set()
         for _pass in range(2):
-            pids = [p for p in list_pgid_pids(pgid) if p not in demoted]
+            pids = [p for p in list_pgid_pids(pgid) if p not in attempted]
             if not pids:
                 break
             for pid in pids:
+                attempted.add(pid)
                 if set_darwin_pid_bg is _ORIG_SET_DARWIN_PID_BG:
                     ok, err_no = _set_darwin_pid_bg_errno(pid, True)
                 else:
@@ -1685,24 +1807,28 @@ def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
                 if not tp_checked:
                     tp = shutil.which("taskpolicy")
                     tp_checked = True
-                if not tp:
-                    continue
+                if tp:
+                    try:
+                        res = subprocess.run(
+                            [tp, "-b", "-p", str(pid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                            timeout=5.0,
+                        )
+                        if res.returncode == 0:
+                            demoted.add(pid)
+                            continue
+                    except (OSError, subprocess.SubprocessError):
+                        pass
                 try:
-                    res = subprocess.run(
-                        [tp, "-b", "-p", str(pid)],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                        timeout=5.0,
-                    )
-                    if res.returncode == 0:
-                        demoted.add(pid)
-                except (OSError, subprocess.SubprocessError):
+                    os.setpriority(os.PRIO_PROCESS, pid, target_nice)
+                    demoted.add(pid)
+                except OSError:
                     continue
         return sorted(demoted)
 
-    target_nice = max(-20, min(19, int(nice_level)))
     for pid in list_pgid_pids(pgid):
         try:
             os.setpriority(os.PRIO_PROCESS, pid, target_nice)
@@ -1712,25 +1838,35 @@ def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
     return sorted(demoted)
 
 
-def promote_process_group(pgid: int, *, nice_level: int = 0) -> list[int]:
+def promote_process_group(
+    pgid: int,
+    *,
+    nice_level: int = 0,
+    allow_taskpolicy: bool = True,
+) -> list[int]:
     """Live-promote EVERY live PID in process group ``pgid`` back out of background mode.
 
     On Darwin: tries direct ``setpriority(PRIO_DARWIN_PROCESS, pid, 0)`` first
-    (zero subprocesses), falling back to ``taskpolicy -B -p <pid>`` if the syscall
-    is unavailable or rejected.
+    (zero subprocesses; reversible on all Darwin hosts including E-coreless
+    ``eff_cores == 0`` chips), falling back to ``taskpolicy -B -p <pid>`` when
+    ``allow_taskpolicy=True`` and best-effort POSIX ``os.setpriority`` otherwise
+    (always skipping ``ESRCH``).
     On Linux / POSIX: attempts ``os.setpriority(os.PRIO_PROCESS, pid, nice_level)``.
     """
     if pgid <= 0:
         return []
     promoted: set[int] = set()
+    target_nice = max(-20, min(19, int(nice_level)))
     if sys.platform == "darwin":
         tp: str | None = None
-        tp_checked = False
+        tp_checked = not allow_taskpolicy
+        attempted: set[int] = set()
         for _pass in range(2):
-            pids = [p for p in list_pgid_pids(pgid) if p not in promoted]
+            pids = [p for p in list_pgid_pids(pgid) if p not in attempted]
             if not pids:
                 break
             for pid in pids:
+                attempted.add(pid)
                 if set_darwin_pid_bg is _ORIG_SET_DARWIN_PID_BG:
                     ok, err_no = _set_darwin_pid_bg_errno(pid, False)
                 else:
@@ -1743,24 +1879,28 @@ def promote_process_group(pgid: int, *, nice_level: int = 0) -> list[int]:
                 if not tp_checked:
                     tp = shutil.which("taskpolicy")
                     tp_checked = True
-                if not tp:
-                    continue
+                if tp:
+                    try:
+                        res = subprocess.run(
+                            [tp, "-B", "-p", str(pid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                            timeout=5.0,
+                        )
+                        if res.returncode == 0:
+                            promoted.add(pid)
+                            continue
+                    except (OSError, subprocess.SubprocessError):
+                        pass
                 try:
-                    res = subprocess.run(
-                        [tp, "-B", "-p", str(pid)],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                        timeout=5.0,
-                    )
-                    if res.returncode == 0:
-                        promoted.add(pid)
-                except (OSError, subprocess.SubprocessError):
+                    os.setpriority(os.PRIO_PROCESS, pid, target_nice)
+                    promoted.add(pid)
+                except OSError:
                     continue
         return sorted(promoted)
 
-    target_nice = max(-20, min(19, int(nice_level)))
     for pid in list_pgid_pids(pgid):
         try:
             os.setpriority(os.PRIO_PROCESS, pid, target_nice)
@@ -1931,10 +2071,19 @@ class DarwinTaskpolicyPlacement:
         return None
 
     def demote_pgid(self, pgid: int) -> list[int]:
-        return demote_process_group(pgid)
+        """Live-demote every PID in ``pgid`` without assuming E-cores exist.
+
+        Unlike launch-time ``taskpolicy -c background`` (gated on ``eff_cores > 0`` in
+        :meth:`plan`), Darwin ``PRIO_DARWIN_BG`` / ``taskpolicy -b`` lowers scheduling
+        priority reversibly even on E-coreless M5 Pro / M5 Max hosts (``eff_cores == 0``),
+        and degrades cleanly to POSIX ``nice`` when both Darwin background mechanisms
+        are unavailable or rejected.
+        """
+        return demote_process_group(pgid, allow_taskpolicy=self._caps.has_taskpolicy)
 
     def promote_pgid(self, pgid: int) -> list[int]:
-        return promote_process_group(pgid)
+        """Live-promote every PID in ``pgid`` back out of background mode."""
+        return promote_process_group(pgid, allow_taskpolicy=self._caps.has_taskpolicy)
 
     def pause_pgid(self, pgid: int) -> bool:
         return pause_process_group(pgid)
@@ -2192,9 +2341,11 @@ __all__ = [
     "promote_process_group",
     "read_darwin_pid_rusage",
     "read_pgid_footprint_mib",
+    "read_pid_cpu_rss_sample",
     "read_pid_footprint_mib",
     "read_pid_footprint_sample",
     "read_pid_lifetime_max_footprint_mib",
+    "read_pid_tick_sample",
     "resume_process_group",
     "set_darwin_pid_bg",
 ]

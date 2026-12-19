@@ -1,3 +1,4 @@
+"""Pure-CPU parity, lazy-KV equivalence, zero-clone grammar rollback, and engine LRU tests for `fs-e6uu` Part B (`fast-qwen4` MoE `SessionSuffixTree -> MTP` cascade)."""
 
 from __future__ import annotations
 
@@ -1632,3 +1633,5 @@ def test_mtp_tracker_atomic_rollback_flush_begin_enqueue_and_ff_prefix_r2_p1_2(
                 int(lc.offsets[0]) for lc in c_s.layers if isinstance(lc, BatchQSAKVCache)
             ]
             assert all(post < pre for post, pre in zip(post_tgt_off, captured_pre_tgt_off))
+
+

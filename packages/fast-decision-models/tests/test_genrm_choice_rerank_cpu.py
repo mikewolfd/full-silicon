@@ -1,4 +1,4 @@
-"""Pure-CPU unit and regression tests for 1-pass listwise GenRM choice reranking."""
+"""Pure-CPU unit and regression tests for 1-pass listwise GenRM choice reranking (fs-eh4q)."""
 
 from __future__ import annotations
 
@@ -482,7 +482,7 @@ def test_hybrid_retrieval_opt_in_genrm_choice_mode_and_b16_batching() -> None:
 
 
 def test_genrm_rerank_fusion_e6tn_dict_forwarding_zero_truncation_abstention_and_legacy_fallback() -> None:
-    """Verify GenRMRerankFusion routes modern choice scorers through Part B1 without 800-char bypass."""
+    """Verify GenRMRerankFusion routes modern choice scorers through fs-e6tn Part B1 without 800-char bypass."""
     from types import SimpleNamespace
 
     from fast_decision_models.genrm import DEFAULT_RERANK_CHOICE_MAX_CAND_CHARS
@@ -665,7 +665,7 @@ def test_genrm_rerank_fusion_e6tn_dict_forwarding_zero_truncation_abstention_and
     assert e2e_fusion.last_choice_telemetry[1]["abstain"] is True
     assert e2e_fusion.last_choice_telemetry[1]["abstain_reason"] == "high_none_prob"
 
-
+    # Also prove HybridRetrievalPipeline(..., reranker=GenRMScorer(...), genrm_mode="choice") inherits fs-e6tn!
     captured_prompts.clear()
     vecs = np.array([[1.0, 0.0, 0.0, 0.0], [0.98, 0.2, 0.0, 0.0]], dtype=np.float32)
     vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)

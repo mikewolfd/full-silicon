@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for `LogprobConfidence.p05_margin` & hardened sliding-window stats (Part A)."""
+"""Pure-CPU unit tests for `LogprobConfidence.p05_margin` & hardened sliding-window stats (`fs-li78` Part A)."""
 
 from __future__ import annotations
 

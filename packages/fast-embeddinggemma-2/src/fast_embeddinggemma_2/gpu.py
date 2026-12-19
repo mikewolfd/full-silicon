@@ -147,6 +147,24 @@ def should_use_fused_mpp(
     return tuple(macos_version) >= min_os
 
 
+def _mpp_emb2_tile_config(
+    caps: dict[str, Any] | None = None,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Select per-chip zero-spill `(tm, tn, sgs)` configs for `(geglu_tanh, gelu_tanh_mul_pli)`.
+
+    Both `geglu_tanh` (`N_half=2048`) and `gelu_tanh_mul_pli` (`N=512`) fit in `<= 16 KiB` FP32
+    TG-SRAM (`2-4` TGs/core, `0 B` AGX stack spill):
+    - Apple10+ (M5/NAX): `geglu=(64, 32, 2)` (`16 KiB`, `1024` elems/SG NAX sweet spot) and
+      `pg=(64, 64, 4)` (`16 KiB`).
+    - Apple9 / non-Apple10 (e.g. M4 Pro): `geglu=(64, 32, 4)` (`16 KiB`, `2` TGs/core = `256`
+      threads/core) and `pg=(32, 64, 2)` (`8 KiB`, `4` TGs/core).
+    """
+    c = caps if caps is not None else (probe_metal_capabilities() if mx is not None else {})
+    if bool(c.get("apple10", False)):
+        return ((64, 32, 2), (64, 64, 4))
+    return ((64, 32, 4), (32, 64, 2))
+
+
 def _probe_tanh_mpp_kernels(caps: dict[str, Any] | None = None):
     """Instantiate tanh-GELU MPP epilogues on Metal 4 via `fast_shared.metal_mpp` (falling back cleanly if absent)."""
     if mx is None:
@@ -154,11 +172,13 @@ def _probe_tanh_mpp_kernels(caps: dict[str, Any] | None = None):
     c = caps if caps is not None else probe_metal_capabilities()
     if not (bool(c.get("metal4", False)) and tuple(c.get("macos_version", (0,))) >= (26, 0)):
         return None, None, False
+    (g_tm, g_tn, g_sgs), (p_tm, p_tn, p_sgs) = _mpp_emb2_tile_config(c)
     gemm_src_fn = make_mpp_gemm_source
     if callable(gemm_src_fn):
         try:
-            geglu_src = gemm_src_fn(tm=64, tn=64, sgs=4, epilogue="geglu_tanh")
-            pg_src = gemm_src_fn(tm=64, tn=64, sgs=4, epilogue="gelu_tanh_mul_pli")
+            geglu_src = gemm_src_fn(tm=g_tm, tn=g_tn, sgs=g_sgs, epilogue="geglu_tanh")
+            pg_src = gemm_src_fn(tm=p_tm, tn=p_tn, sgs=p_sgs, epilogue="gelu_tanh_mul_pli")
+            # Keep `emb2_geglu64`/`emb2_pg64` kernel names stable for `spill_guard` AIR precision-contract & baseline keys.
             k_geglu = mx.fast.metal_kernel(
                 name="emb2_geglu64", input_names=["A", "B"], output_names=["C"], header=HEADER_MPP, source=geglu_src
             )
@@ -169,99 +189,158 @@ def _probe_tanh_mpp_kernels(caps: dict[str, Any] | None = None):
         except ValueError:
             pass
     try:
-        k_geglu = make_mpp_matmul_kernel("emb2_geglu64", tm=64, tn=64, sgs=4, epilogue="geglu_tanh")
-        k_pg = make_mpp_matmul_kernel("emb2_pg64", tm=64, tn=64, sgs=4, epilogue="gelu_tanh_mul_pli")
+        k_geglu = make_mpp_matmul_kernel("emb2_geglu64", tm=g_tm, tn=g_tn, sgs=g_sgs, epilogue="geglu_tanh")
+        k_pg = make_mpp_matmul_kernel("emb2_pg64", tm=p_tm, tn=p_tn, sgs=p_sgs, epilogue="gelu_tanh_mul_pli")
         return k_geglu, k_pg, True
     except ValueError:
-        geglu_src = """
+        fb_hdr = HEADER_MPP
+        if "_fs_ld_h4" not in fb_hdr:
+            fb_hdr = fb_hdr + """
+inline half4 _fs_ld_h4(const device half* p) { return *(const device half4*)p; }
+inline half4 _fs_ld_h4(const constant half* p) { return *(const constant half4*)p; }
+"""
+        if "_fs_mpp_gemm_f16_to_tg" not in fb_hdr:
+            fb_hdr = fb_hdr + """
+template <int TM, int TN, int SGS, bool RELAXED>
+inline void _fs_mpp_gemm_f16_to_tg(
+    const device half* A, const device half* B, threadgroup float* tg_out,
+    int M, int K, int N, int tg_y, int tg_x, uint tid
+) {
+    (void)tid;
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half*>(A), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half*>(B), dextents<int32_t, 2>(K, N));
+    auto tO = tensor<threadgroup float, extents<int32_t, TN, TM>, tensor_inline>(tg_out, extents<int32_t, TN, TM>());
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, RELAXED, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<SGS>> op;
+    auto mA = tA.slice(0, tg_y);
+    auto mB = tB.slice(0, tg_x);
+    op.run(mA, mB, tO);
+}
+template <int TM, int TN, int SGS, bool RELAXED, typename PtrA, typename PtrB>
+inline void _fs_mpp_gemm_f16_to_tg(
+    PtrA A, PtrB B, threadgroup float* tg_out,
+    int M, int K, int N, int tg_y, int tg_x, uint tid
+) {
+    constexpr uint NTHR = uint(SGS) * 32u;
+    for (uint idx = tid; idx < uint(TM) * uint(TN); idx += NTHR) {
+        int r = tg_y + int(idx / uint(TN));
+        int c = tg_x + int(idx % uint(TN));
+        float acc = 0.0f;
+        if (r < M && c < N) {
+            for (int k = 0; k < K; ++k) {
+                acc = fma(float(A[(size_t)r * (size_t)K + (size_t)k]), float(B[(size_t)c * (size_t)K + (size_t)k]), acc);
+            }
+        }
+        tg_out[idx] = acc;
+    }
+}
+"""
+        if (
+            any(isinstance(x, bool) for x in (g_tm, g_tn, g_sgs, p_tm, p_tn, p_sgs))
+            or g_tm <= 0 or g_tn <= 0 or g_sgs <= 0 or (g_tn % 16) != 0
+            or 2 * g_tm * g_tn * 4 > 32 * 1024 or g_tm * g_tn > 1024 * g_sgs
+            or p_tm <= 0 or p_tn <= 0 or p_sgs <= 0 or (p_tn % 16) != 0
+            or p_tm * p_tn * 4 > 32 * 1024 or p_tm * p_tn > 1024 * p_sgs
+        ):
+            raise ValueError(f"Unsupported Emb2 fallback tile config: geglu={(g_tm, g_tn, g_sgs)}, pg={(p_tm, p_tn, p_sgs)}")
+        g_nthr = g_sgs * 32
+        p_nthr = p_sgs * 32
+        geglu_src = f"""
         int M = (int)A_shape[0], K = (int)A_shape[1], N_tot = (int)B_shape[0];
         int N_half = N_tot >> 1;
-        int tg_y = (int)(threadgroup_position_in_grid.y * 64);
-        int tg_x = (int)(threadgroup_position_in_grid.x * 64);
+        int tg_y = (int)(threadgroup_position_in_grid.y * {g_tm});
+        int tg_x = (int)(threadgroup_position_in_grid.x * {g_tn});
         if (tg_y >= M || tg_x >= N_half) return;
-        int tile_m = min(64, M - tg_y);
-        int tile_n = min(64, N_half - tg_x);
-        auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half*>(A), dextents<int32_t, 2>(K, M));
-        auto tG = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half*>(B), dextents<int32_t, 2>(K, N_half));
-        auto tU = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half*>(B) + (size_t)N_half * (size_t)K, dextents<int32_t, 2>(K, N_half));
-        auto tC = tensor<device half, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(N_half, M));
-        constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
-        matmul2d<desc, execution_simdgroups<4>> op;
-        auto mA = tA.slice(0, tg_y);
-        auto mG = tG.slice(0, tg_x);
-        auto mU = tU.slice(0, tg_x);
-        auto mC = tC.slice(tg_x, tg_y);
-        auto cG = op.get_destination_cooperative_tensor<decltype(mA), decltype(mG), float>();
-        auto cU = op.get_destination_cooperative_tensor<decltype(mA), decltype(mU), float>();
-        auto cO = op.get_destination_cooperative_tensor<decltype(mA), decltype(mG), half>();
-        #pragma unroll
-        for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
-            if (cG.is_valid_element(i)) { cG[i] = 0.0f; cU[i] = 0.0f; }
-        }
-        op.run(mA, mG, cG);
-        op.run(mA, mU, cU);
-        #pragma unroll
-        for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
-            if (cG.is_valid_element(i)) {
-                auto idx = cG.get_multidimensional_index(i);
-                if ((int)idx[1] < tile_m && (int)idx[0] < tile_n) {
-                    float g = cG[i];
-                    float u = cU[i];
-                    float inner = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -9.0f, 9.0f);
-                    float e2 = exp2(2.8853900818f * inner);
-                    cO[i] = static_cast<half>((g * e2 / (e2 + 1.0f)) * u);
-                }
-            }
-        }
-        cO.store(mC);
+        alignas(16) threadgroup float tg_g[{g_tm} * {g_tn}];
+        alignas(16) threadgroup float tg_u[{g_tm} * {g_tn}];
+        uint tid = thread_index_in_threadgroup;
+        _fs_mpp_gemm_f16_to_tg<{g_tm}, {g_tn}, {g_sgs}, false>(A, B, tg_g, M, K, N_half, tg_y, tg_x, tid);
+        _fs_mpp_gemm_f16_to_tg<{g_tm}, {g_tn}, {g_sgs}, false>(A, B + (size_t)N_half * (size_t)K, tg_u, M, K, N_half, tg_y, tg_x, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        constexpr uint TN_V4 = {g_tn}u / 4u;
+        constexpr uint N_V4 = ({g_tm}u * {g_tn}u) / 4u;
+        for (uint vi = tid; vi < N_V4; vi += {g_nthr}u) {{
+            uint rr = vi / TN_V4;
+            uint cc = (vi % TN_V4) << 2;
+            int r = tg_y + int(rr);
+            int c = tg_x + int(cc);
+            if (r < M && c < N_half) {{
+                uint base = rr * {g_tn}u + cc;
+                float4 g4 = *(const threadgroup float4*)(tg_g + base);
+                float4 u4 = *(const threadgroup float4*)(tg_u + base);
+                half4 o4;
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {{
+                    float g = g4[j];
+                    float u = u4[j];
+                    float inner = 0.7978845608028654f * metal::fma(0.044715f, g * g * g, g);
+                    o4[j] = static_cast<half>((0.5f * g * (1.0f + metal::precise::tanh(inner))) * u);
+                }}
+                if ((N_half & 3) == 0 && c + 3 < N_half) {{
+                    *(device half4*)(C + (size_t)r * (size_t)N_half + (size_t)c) = o4;
+                }} else {{
+                    for (uint j = 0u; j < 4u && c + int(j) < N_half; ++j) {{
+                        C[(size_t)r * (size_t)N_half + (size_t)(c + int(j))] = o4[j];
+                    }}
+                }}
+            }}
+        }}
         """
-        pg_src = """
+        pg_src = f"""
         int M = (int)A_shape[0], K = (int)A_shape[1], N = (int)B_shape[0];
-        int tg_y = (int)(threadgroup_position_in_grid.y * 64);
-        int tg_x = (int)(threadgroup_position_in_grid.x * 64);
+        int tg_y = (int)(threadgroup_position_in_grid.y * {p_tm});
+        int tg_x = (int)(threadgroup_position_in_grid.x * {p_tn});
         if (tg_y >= M || tg_x >= N) return;
-        auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half*>(A), dextents<int32_t, 2>(K, M));
-        auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half*>(B), dextents<int32_t, 2>(K, N));
-        auto tC = tensor<device half, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(N, M));
-        constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
-        matmul2d<desc, execution_simdgroups<4>> op;
-        auto mA = tA.slice(0, tg_y);
-        auto mB = tB.slice(0, tg_x);
-        auto mC = tC.slice(tg_x, tg_y);
-        auto cF = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
-        auto cO = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
-        #pragma unroll
-        for (uint16_t i = 0; i < cF.get_capacity(); ++i) {
-            if (cF.is_valid_element(i)) cF[i] = 0.0f;
-        }
-        op.run(mA, mB, cF);
-        #pragma unroll
-        for (uint16_t i = 0; i < cF.get_capacity(); ++i) {
-            if (cF.is_valid_element(i)) {
-                auto idx = cF.get_multidimensional_index(i);
-                int r = tg_y + (int)idx[1];
-                int c = tg_x + (int)idx[0];
-                if (r < M && c < N) {
-                    float g = cF[i];
-                    float p = (float)PLI[(size_t)r * (size_t)N + (size_t)c];
-                    float inner = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -9.0f, 9.0f);
-                    float e2 = exp2(2.8853900818f * inner);
-                    cO[i] = static_cast<half>((g * e2 / (e2 + 1.0f)) * p);
-                }
-            }
-        }
-        cO.store(mC);
+        alignas(16) threadgroup float tg_out[{p_tm} * {p_tn}];
+        uint tid = thread_index_in_threadgroup;
+        _fs_mpp_gemm_f16_to_tg<{p_tm}, {p_tn}, {p_sgs}, false>(A, B, tg_out, M, K, N, tg_y, tg_x, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        constexpr uint TN_V4 = {p_tn}u / 4u;
+        constexpr uint N_V4 = ({p_tm}u * {p_tn}u) / 4u;
+        for (uint vi = tid; vi < N_V4; vi += {p_nthr}u) {{
+            uint rr = vi / TN_V4;
+            uint cc = (vi % TN_V4) << 2;
+            int r = tg_y + int(rr);
+            int c = tg_x + int(cc);
+            if (r < M && c < N) {{
+                uint base = rr * {p_tn}u + cc;
+                if ((N & 3) == 0 && c + 3 < N) {{
+                    float4 t4 = *(const threadgroup float4*)(tg_out + base);
+                    half4 p4 = _fs_ld_h4(PLI + (size_t)r * (size_t)N + (size_t)c);
+                    half4 o4;
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {{
+                        float g = t4[j];
+                        float inner = 0.7978845608028654f * metal::fma(0.044715f, g * g * g, g);
+                        o4[j] = static_cast<half>((0.5f * g * (1.0f + metal::precise::tanh(inner))) * float(p4[j]));
+                    }}
+                    *(device half4*)(C + (size_t)r * (size_t)N + (size_t)c) = o4;
+                }} else {{
+                    for (uint j = 0u; j < 4u && c + int(j) < N; ++j) {{
+                        int cj = c + int(j);
+                        size_t off = (size_t)r * (size_t)N + (size_t)cj;
+                        float g = tg_out[base + j];
+                        float p = float(PLI[off]);
+                        float inner = 0.7978845608028654f * metal::fma(0.044715f, g * g * g, g);
+                        C[off] = static_cast<half>((0.5f * g * (1.0f + metal::precise::tanh(inner))) * p);
+                    }}
+                }}
+            }}
+        }}
         """
+        # Keep `emb2_*_tanh64` kernel names stable for `spill_guard` AIR precision-contract & baseline keys.
         k_geglu = mx.fast.metal_kernel(
-            name="emb2_geglu_tanh64", input_names=["A", "B"], output_names=["C"], header=HEADER_MPP, source=geglu_src
+            name="emb2_geglu_tanh64", input_names=["A", "B"], output_names=["C"], header=fb_hdr, source=geglu_src
         )
         k_pg = mx.fast.metal_kernel(
-            name="emb2_pg_tanh64", input_names=["A", "B", "PLI"], output_names=["C"], header=HEADER_MPP, source=pg_src
+            name="emb2_pg_tanh64", input_names=["A", "B", "PLI"], output_names=["C"], header=fb_hdr, source=pg_src
         )
         return k_geglu, k_pg, True
 
 
-_MPP_GEGLU_64, _MPP_PG_64, _HAS_TANH_MPP = _probe_tanh_mpp_kernels()
+_MPP_EMB2_CAPS = probe_metal_capabilities() if mx is not None else {}
+_MPP_GEGLU_CFG, _MPP_PG_CFG = _mpp_emb2_tile_config(_MPP_EMB2_CAPS)
+_MPP_GEGLU_64, _MPP_PG_64, _HAS_TANH_MPP = _probe_tanh_mpp_kernels(_MPP_EMB2_CAPS)
 
 
 def should_force_fused_sdpa(
@@ -876,8 +955,14 @@ class FastEmbeddingGemma2GPU:
             pl_layers = mx.contiguous(
                 mx.fast.rms_norm(pl_raw.reshape(m_tot, NUM_LAYERS, HIDDEN_SIZE), self.ple_norm, 1e-6).transpose(1, 0, 2)
             )
-            grid_geglu = ((2048 // 64) * 128, m_tot // 64, 1)
-            grid_pg = ((512 // 64) * 128, m_tot // 64, 1)
+            g_tm, g_tn, g_sgs = _MPP_GEGLU_CFG
+            p_tm, p_tn, p_sgs = _MPP_PG_CFG
+            g_nthr = g_sgs * 32
+            p_nthr = p_sgs * 32
+            grid_geglu = ((2048 // g_tn) * g_nthr, m_tot // g_tm, 1)
+            tg_geglu = (g_nthr, 1, 1)
+            grid_pg = ((HIDDEN_SIZE // p_tn) * p_nthr, m_tot // p_tm, 1)
+            tg_pg = (p_nthr, 1, 1)
 
             xn = mx.fast.rms_norm(h, self.layers[0]["in_ln"], 1e-6)
             for li, ld in enumerate(self.layers):
@@ -919,7 +1004,7 @@ class FastEmbeddingGemma2GPU:
                     act = _MPP_GEGLU_64(
                         inputs=[m_in, ld["gu"]],
                         grid=grid_geglu,
-                        threadgroup=(128, 1, 1),
+                        threadgroup=tg_geglu,
                         output_shapes=[(m_tot, 2048)],
                         output_dtypes=[mx.float16],
                     )[0]
@@ -934,7 +1019,7 @@ class FastEmbeddingGemma2GPU:
                     pm = _MPP_PG_64(
                         inputs=[h2, ld["pg"], pl_layers[li]],
                         grid=grid_pg,
-                        threadgroup=(128, 1, 1),
+                        threadgroup=tg_pg,
                         output_shapes=[(m_tot, HIDDEN_SIZE)],
                         output_dtypes=[mx.float16],
                     )[0]

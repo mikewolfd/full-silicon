@@ -1016,7 +1016,7 @@ def test_metal4_kernels_and_batch_parity_gpu(tmp_path: Path) -> None:
     qkv_t = mx.random.normal((b_chk, m.qkv_dim)).astype(mx.float16)
     pos_t = mx.array([3, 12, 19, 25, 40, 128], dtype=mx.int32)
     q_got, k_got, _ = m.kernels["yarn_rope_split_b"](
-        inputs=[qkv_t, pos_t, m.rope_freqs, m.mscale_arr],
+        inputs=[qkv_t, pos_t, m.rope_w_u32, m.mscale_arr],
         grid=((m.n_q + m.n_kv) * 32, b_chk, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(b_chk, m.n_q, m.hd), (b_chk, m.n_kv, 1, m.hd), (b_chk, m.n_kv, 1, m.hd)],
@@ -3027,3 +3027,8 @@ def test_gpt_oss_loop_breaker_decode_fn_spares_structural_motifs_and_breaks_loop
             assert picked == alt_tok, f"_sample_row_from_eval missed loop {name}"
     finally:
         mx.set_default_device(prev_dev)
+
+
+
+
+

@@ -1,4 +1,14 @@
-'Pure-CPU regression tests for Lane 6 OCR, Vision Preprocess, Conformal, and Ovis Grammar fixes.'
+"""Pure-CPU regression tests for Lane 6 OCR, Vision Preprocess, Conformal, and Ovis Grammar fixes.
+
+Covers:
+- `fs-043a`: OCR-8 zoom_recover stripped-HF re-injection loop + `<0.1 ms` pre-decode `is_pure_table_page` skip.
+- `fs-aosd`: Lossless IEEE-754 float64 conformal escalation scores in `LogprobConfidence.to_dict()`.
+- `fs-o5oh`: Speckle-hardened inward border-peeling `detect_ink_bbox`, `cropped_size` in
+  `compute_adaptive_min_pixels`, and `B>=2` native Accelerate `vImage` downscale parity.
+- `fs-iokp` (`ovis_engine.py` slice): Non-poisoning `consume_tokens_non_poisoning(..., allow_guard_fail_open=True)`
+  for speculative `use_zc` `spec_json_matcher` and all `.consume_token(s)` sites in `ovis_engine.py`.
+- `fs-e0c6` (Note #3): Batched KIE `collect_telemetry=True` under `auto` + resilient partial-margin summary.
+"""
 
 from __future__ import annotations
 
@@ -160,7 +170,7 @@ def _mk_page_analysis(
 
 
 # ---------------------------------------------------------------------------
-
+# fs-043a: Stripped-HF zoom re-injection loop + pre-decode is_pure_table_page
 # ---------------------------------------------------------------------------
 
 
@@ -408,7 +418,7 @@ def test_fs043a_zoom_skips_stripped_hf_keeps_body_numbers_and_skips_pure_table_p
 
 
 # ---------------------------------------------------------------------------
-
+# fs-aosd: Lossless float64 conformal escalation scores (zero 6-dp false-accept)
 # ---------------------------------------------------------------------------
 
 
@@ -511,7 +521,7 @@ def test_fs_aosd_lossless_conformal_boundary_ties_never_false_accept_cpu() -> No
 
 
 # ---------------------------------------------------------------------------
-
+# fs-o5oh: Border-peeling detect_ink_bbox, cropped_size min_pixels, B>=2 vImage
 # ---------------------------------------------------------------------------
 
 
@@ -687,7 +697,7 @@ def test_fs_o5oh_b_ge_2_native_vimage_downscale_parity_no_pil_resize_cpu(
 
 
 # ---------------------------------------------------------------------------
-
+# fs-iokp (`ovis_engine.py` slice) + fs-e0c6 Note #3 (batched KIE telemetry)
 # ---------------------------------------------------------------------------
 
 
@@ -969,7 +979,7 @@ def test_fs_iokp_ovis_speculative_use_zc_guard_fail_open_end_to_end_cpu(
     finally:
         mx.set_default_device(prev_dev)
 
-
+    # Without the `fs-iokp` Part C 1a fix at `ovis_engine.py:3095`, `spec_json_matcher.try_consume_tokens([t_sp])`
     # returned 0 and crashed with RuntimeError! With the fix, speculative verification commits `{   a}` cleanly.
     assert res.text == "{   a}"
     assert res.timings.verify_passes >= 1

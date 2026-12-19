@@ -27,16 +27,12 @@ fast-shared = { workspace = true }
 dev = [
     "pytest>=8.0.0",
 ]
+ane-build = [
+    "coremltools>=8.0",
+]
 
 [project.scripts]
 bge-small = "fast_bge_small.cli:main"
 
-[tool.setuptools]
-packages = ["fast_bge_small", "fast_bge_small._native"]
-
-[tool.setuptools.package-dir]
-"" = "src"
-"fast_bge_small._native" = "native"
-
-[tool.setuptools.package-data]
-"fast_bge_small._native" = ["*.mm", "*.cpp", "*.h", "*.hpp"]
+[tool.setuptools.packages.find]
+where = ["src"]

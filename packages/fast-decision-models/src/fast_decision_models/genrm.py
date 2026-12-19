@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -22,7 +23,10 @@ from ._common import runtime_fingerprint
 from ._determinism_cases import JUDGE_DIGEST
 from .calibration import CalibrationProfile
 from fast_shared.prefix_tree import (
+    ROOT_KEY,
     PrefixTree,
+    chain_key,
+    choose_ram_snapshot_depths,
     recommended_prefix_budget_bytes,
     snapshot_boundaries,
 )
@@ -88,15 +92,15 @@ _RECURRENT_MODEL_PREFIXES: tuple[str, ...] = (
     "jamba",
     "rwkv",
 )
-
+# Audited fs-6p4x / fs-qybv stateless FlashSDPA RK3 ODE-damped mid-stack loop config (L12..L15, K=3, beta=0.0).
 RK3_DEEP_FAITHFULNESS_CONFIG: dict[str, int | float] = {
     "start_layer": 12,
     "end_layer": 15,
     "k_steps": 3,
     "beta": 0.0,
 }
-
-
+# Refitted 2-param Platt calibration on the audited RAGTruth(600) ABBA receipt (fs-6p4x / fs-qybv)
+# correcting the -0.94 mean / -1.00 median raw log-odds shift (OOF ECE-15 0.0592 -> 0.0334, -43.6%).
 RAGTRUTH_GENRM_RK3_PLATT_A: float = 1.242047
 RAGTRUTH_GENRM_RK3_PLATT_B: float = 2.251693
 _SETUP_RECOVERY = (
@@ -106,6 +110,7 @@ _SETUP_RECOVERY = (
 
 
 # Fitted on the passage-disjoint RAGTruth dev pool.
+# See decision-judge-b-20261130 for the paired evaluation.
 RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
     "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
     "task_key": "ragtruth",
@@ -148,13 +153,19 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
     "fit_record": {
         "dataset": "RAGTruth",
         "split": "RAGTruth dev pool",
+        "date": "2026-11-30",
+        "n": 612,
+        "ids_sha256": "6499afe11bb271e493d5cc37f5e38b8a4177634fc112acebef2a1569b89f47a2",
+        "coverage": 0.75,
+        "accuracy_on_answered": 0.8932461873638344,
+        "flips": 0
     },
     "on_mismatch": "uncertain",
     "behaviour_digest": JUDGE_DIGEST,
     "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json",
 }
 
-
+# Opt-in RK3 deep faithfulness profile fitted on the audited RAGTruth(600) ABBA receipt (fs-6p4x / fs-qybv).
 # GenRMScorer(audit_mode="rk3_deep_faithfulness") already applies (RAGTRUTH_GENRM_RK3_PLATT_A, RAGTRUTH_GENRM_RK3_PLATT_B)
 # to raw RK3 log-odds before returning calibrated probabilities, so profile platt_a=1.0 / platt_b=0.0 avoids
 # double-Platt scaling while fingerprint strictly pins the applied (rk3_platt_a, rk3_platt_b) transform.
@@ -197,8 +208,18 @@ RAGTRUTH_GENRM_RK3_PROFILE: dict[str, Any] = {
     ],
     "fit_record": {
         "dataset": "RAGTruth",
+        "split": "RAGTruth audited ABBA receipt (fs-6p4x)",
+        "date": "2026-12-08",
+        "n": 600,
         "rk3_platt_a": RAGTRUTH_GENRM_RK3_PLATT_A,
         "rk3_platt_b": RAGTRUTH_GENRM_RK3_PLATT_B,
+        "auroc": 0.91478,
+        "auroc_delta_pp": 1.2601,
+        "oof_platt_ece_15": 0.033352,
+        "oof_platt_ece_reduction_pct": 43.6,
+        "coverage": 1.0,
+        "accuracy_on_answered": 0.865,
+        "flips": 0,
     },
     "on_mismatch": "uncertain",
     "refit_command": (
@@ -688,6 +709,8 @@ class GenRMPairwiseResult:
     p_fwd_a: float
     p_rev_a: float
     order_disagreement: float
+    position_slot: int | None = None
+    is_longer_response: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -860,7 +883,12 @@ def format_ragtruth_prompt(
     prompt_order: Literal["context_first", "prompt_first"] = "context_first",
     instruction: str | None = None,
 ) -> str:
-    'Format a RAGTruth faithfulness audit prompt preserving full context up to ``max_context_chars``.'
+    """Format a RAGTruth faithfulness audit prompt preserving full context up to ``max_context_chars``.
+
+    ``prompt_order="context_first"`` (default) preserves legacy layout; ``prompt_order="prompt_first"``
+    (opt-in, ``fs-xzgh``) places the shared audit instruction and query ahead of the varying context
+    to unlock ``>=80%`` shared-prefix reuse across same-prompt / different-file batches.
+    """
     if prompt_order not in ("context_first", "prompt_first"):
         raise ValueError(f"prompt_order must be 'context_first' or 'prompt_first', got {prompt_order!r}")
     src = item or {}
@@ -899,7 +927,7 @@ def format_ragtruth_prompt_first(
     max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS,
     instruction: str | None = None,
 ) -> str:
-    """Shared-prefix prompt-first variant of ``format_ragtruth_prompt``."""
+    """Shared-prefix prompt-first variant of ``format_ragtruth_prompt`` (``fs-xzgh``)."""
     return format_ragtruth_prompt(
         item,
         context=context,
@@ -1177,7 +1205,21 @@ def format_rerank_choice_prompt(
     dedup_headers: bool = True,
     rubric: str | None = None,
 ) -> str:
-    'Format a 1-pass listwise choice reranking prompt with uppercase ``A..H`` (+ optional ``None``).'
+    """Format a 1-pass listwise choice reranking prompt with uppercase ``A..H`` (+ optional ``None``).
+
+    Uses a prompt-first shared-prefix layout: any shared ``rubric`` is placed strictly
+    before the varying ``[User Query]`` and candidate blocks so ``PrefixTree`` achieves
+    real prefix reuse across batched queries. Uppercase single-letter labels ``A..H`` (and
+    the next uppercase letter e.g. ``I`` when ``include_none=True``) are enforced per
+    ``fs-mh9c`` Part C / Dead End #47 to avoid symbol drops and digit tokenization splits.
+
+    Per ``fs-e6tn`` Part B1, document headers shared across ``>= 2`` mapping candidates are
+    hoisted once into a compact ``[Document Headers]`` table referenced by collision-free
+    compact IDs (``Document Ref: [D1]``, ``[D2]``, ...), and primary passages receive first
+    priority up to ``passage_budget`` (``>= 1`` if specified, else ``max_cand_chars = 1200``;
+    ``max_cand_chars=0`` disables truncation) with optional ``prev_text`` / ``next_text``
+    shed strictly before any passage truncation.
+    """
     if isinstance(candidates, (str, bytes)):
         raise ValueError("candidates must be a sequence of passages, not str/bytes")
     eff_query_chars = _validate_non_bool_int("max_query_chars", max_query_chars, min_value=0)
@@ -1344,6 +1386,137 @@ def _is_gdn_cache_layer(entry: Any) -> bool:
     return hasattr(entry, "conv_state") and hasattr(entry, "rec_state")
 
 
+def _validate_optional_snapshot_stride(prefix_snapshot_stride: int | None) -> int | None:
+    if prefix_snapshot_stride is None:
+        return None
+    if (
+        isinstance(prefix_snapshot_stride, bool)
+        or not isinstance(prefix_snapshot_stride, int)
+        or prefix_snapshot_stride < 1
+    ):
+        raise ValueError(
+            f"prefix_snapshot_stride must be None or a positive int, got {prefix_snapshot_stride!r}"
+        )
+    return int(prefix_snapshot_stride)
+
+
+def _estimate_genrm_gdn_snapshot_bytes(
+    model: Any,
+    gdn_layers: Sequence[Any],
+    *,
+    compress_int8: bool,
+) -> int | None:
+    """Estimate byte size of one `PrefixTree` GDN snapshot for `GenRMScorer`.
+
+    Returns `0` when `gdn_layers` is empty (verified pure full-attention model),
+    exact per-snapshot bytes when model config/geometry or populated cache tensors
+    are readable, and `None` (fail-safe to sparse/leaf-only) when unknown.
+    """
+    if not gdn_layers:
+        return 0
+
+    def _read_pos_int(obj: Any, attr: str) -> int | None:
+        val = obj.get(attr) if isinstance(obj, Mapping) else getattr(obj, attr, None)
+        if val is None or isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            return None
+        return int(val)
+
+    def _read_nonneg_int(obj: Any, attr: str, default: int | None = None) -> int | None:
+        val = obj.get(attr, default) if isinstance(obj, Mapping) else getattr(obj, attr, default)
+        if val is None or isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return None
+        return int(val)
+
+    hv = hk = dk = dv = conv_k = conv_channels = None
+    cfg = getattr(model, "cfg", None)
+    if cfg is None:
+        cfg = getattr(model, "config", None)
+    if cfg is not None:
+        hv = _read_pos_int(cfg, "linear_num_value_heads")
+        hk = _read_nonneg_int(cfg, "linear_num_key_heads", 0)
+        dk = _read_pos_int(cfg, "linear_key_head_dim")
+        dv = _read_pos_int(cfg, "linear_value_head_dim")
+        conv_k = _read_nonneg_int(cfg, "linear_conv_kernel_dim", 4)
+        if hv is None or hk is None or dk is None or dv is None or conv_k is None:
+            return None
+        conv_channels = 2 * hk * dk + hv * dv
+    elif (
+        getattr(model, "gdn_v_heads", None) is not None
+        and getattr(model, "gdn_dv", None) is not None
+        and getattr(model, "gdn_dk", None) is not None
+    ):
+        hv = _read_pos_int(model, "gdn_v_heads")
+        dv = _read_pos_int(model, "gdn_dv")
+        dk = _read_pos_int(model, "gdn_dk")
+        conv_k = _read_nonneg_int(model, "conv_k", 4)
+        conv_channels = _read_nonneg_int(model, "conv_dim", dk if dk is not None else 0)
+        if hv is None or dv is None or dk is None or conv_k is None or conv_channels is None:
+            return None
+
+    if hv is not None and dv is not None and dk is not None and conv_k is not None and conv_channels is not None:
+        conv_depth = max(0, conv_k - 1)
+        conv_bytes = conv_depth * conv_channels * 2
+        rec_elems = hv * dv * dk
+        blk32_ok = dk >= 32 and (dk % 32) == 0
+        total = 0
+        for entry in gdn_layers:
+            state_mode = str(getattr(entry, "state_mode", None) or "fp32").strip().lower()
+            if state_mode == "int8_ef4" and blk32_ok:
+                rec_bytes = rec_elems + (rec_elems // 32) * 2 + (rec_elems // 4) * 2 + 8
+            elif state_mode == "int8_blk32":
+                rec_bytes = (rec_elems + (rec_elems // 32) * 2) if (compress_int8 and blk32_ok) else rec_elems * 4
+            elif compress_int8 and blk32_ok:
+                rec_bytes = rec_elems + (rec_elems // 32) * 2
+            elif state_mode == "bf16":
+                rec_bytes = rec_elems * 2
+            else:
+                rec_bytes = rec_elems * 4
+            total += conv_bytes + rec_bytes
+        return int(total)
+
+    total_live = 0
+    for entry in gdn_layers:
+        cv = getattr(entry, "conv_state", None)
+        cv_b = getattr(cv, "nbytes", None)
+        state_mode = str(getattr(entry, "state_mode", None) or "").strip().lower()
+        raw_snap_fn = getattr(entry, "_raw_rec_snapshot", None)
+        rs_obj = raw_snap_fn() if callable(raw_snap_fn) else getattr(entry, "rec_state", None)
+        if rs_obj is None:
+            return None
+        if isinstance(rs_obj, tuple):
+            if state_mode == "int8_blk32" and not compress_int8 and len(rs_obj) >= 1:
+                c_nb = getattr(rs_obj[0], "nbytes", None)
+                if isinstance(c_nb, bool) or not isinstance(c_nb, int) or c_nb <= 0:
+                    return None
+                rec_b = c_nb * 4
+            else:
+                rec_b = 0
+                for p in rs_obj:
+                    p_nb = getattr(p, "nbytes", None)
+                    if not isinstance(p_nb, bool) and isinstance(p_nb, int) and p_nb > 0:
+                        rec_b += p_nb
+                if rec_b <= 0:
+                    return None
+                if state_mode == "int8_ef4":
+                    rec_b += 8
+        else:
+            nb = getattr(rs_obj, "nbytes", None)
+            if isinstance(nb, bool) or not isinstance(nb, int) or nb <= 0:
+                return None
+            shape = getattr(rs_obj, "shape", ())
+            last_d = int(shape[-1]) if shape else 0
+            if compress_int8 and last_d >= 32 and (last_d % 32) == 0:
+                elems = 1
+                for dim in shape:
+                    elems *= int(dim)
+                rec_b = elems + (elems // 32) * 2
+            else:
+                rec_b = nb
+        cv_valid = int(cv_b) if (not isinstance(cv_b, bool) and isinstance(cv_b, int) and cv_b > 0) else 0
+        total_live += cv_valid + int(rec_b)
+    return int(total_live) if total_live > 0 else None
+
+
 def _is_dtype_metadata_obj(obj: Any) -> bool:
     cls = type(obj)
     return cls.__name__.lower().endswith("dtype") and str(getattr(cls, "__module__", "")).startswith(
@@ -1409,14 +1582,80 @@ def _snapshot_gdn_layers(
         conv_list.append(cv)
 
         state_mode = getattr(entry, "state_mode", None)
-        rec_codes = getattr(entry, "rec_codes", None)
-        rec_scales = getattr(entry, "rec_scales", None)
-        if compress_int8 and state_mode == "int8_blk32" and rec_codes is not None and rec_scales is not None:
-            q_c = mx.contiguous(rec_codes)
-            s_c = mx.contiguous(rec_scales)
-            eval_tensors.extend((q_c, s_c))
-            rec_list.append((q_c, s_c, mx.float32))
-            continue
+        raw_snap_fn = getattr(entry, "_raw_rec_snapshot", None)
+        if state_mode == "int8_ef4":
+            if callable(raw_snap_fn):
+                raw_snap = raw_snap_fn()
+                if raw_snap is None:
+                    rec_list.append(None)
+                    continue
+                if (
+                    isinstance(raw_snap, tuple)
+                    and len(raw_snap) >= 2
+                    and raw_snap[0] is not None
+                    and raw_snap[1] is not None
+                ):
+                    q_c = mx.contiguous(raw_snap[0])
+                    s_c = mx.contiguous(raw_snap[1])
+                    ef_raw = raw_snap[2] if len(raw_snap) >= 3 else None
+                    ef_c = mx.contiguous(ef_raw) if ef_raw is not None else None
+                    eval_tensors.extend((q_c, s_c) if ef_c is None else (q_c, s_c, ef_c))
+                    rec_list.append((b"int8_ef4", q_c, s_c, ef_c))
+                    continue
+                if isinstance(raw_snap, tuple):
+                    rec_list.append(None)
+                    continue
+                rc = mx.contiguous(raw_snap)
+                eval_tensors.append(rc)
+                rec_list.append(rc)
+                continue
+            rec_codes = getattr(entry, "rec_codes", None)
+            rec_scales = getattr(entry, "rec_scales", None)
+            if rec_codes is not None and rec_scales is not None:
+                rec_ef = getattr(entry, "rec_ef", None)
+                q_c = mx.contiguous(rec_codes)
+                s_c = mx.contiguous(rec_scales)
+                ef_c = mx.contiguous(rec_ef) if rec_ef is not None else None
+                eval_tensors.extend((q_c, s_c) if ef_c is None else (q_c, s_c, ef_c))
+                rec_list.append((b"int8_ef4", q_c, s_c, ef_c))
+                continue
+
+        if state_mode == "int8_blk32":
+            if callable(raw_snap_fn):
+                raw_blk = raw_snap_fn()
+                if raw_blk is None:
+                    rec_list.append(None)
+                    continue
+                if (
+                    isinstance(raw_blk, tuple)
+                    and len(raw_blk) >= 2
+                    and raw_blk[0] is not None
+                    and raw_blk[1] is not None
+                ):
+                    if compress_int8:
+                        q_c = mx.contiguous(raw_blk[0])
+                        s_c = mx.contiguous(raw_blk[1])
+                        eval_tensors.extend((q_c, s_c))
+                        rec_list.append((q_c, s_c, mx.float32))
+                        continue
+                    from fast_shared.gdn_kernels import dequantize_gdn_state
+
+                    rc = mx.contiguous(dequantize_gdn_state((raw_blk[0], raw_blk[1]), dtype=mx.float32))
+                    eval_tensors.append(rc)
+                    rec_list.append(rc)
+                    continue
+                if isinstance(raw_blk, tuple):
+                    rec_list.append(None)
+                    continue
+            elif compress_int8:
+                rec_codes = getattr(entry, "rec_codes", None)
+                rec_scales = getattr(entry, "rec_scales", None)
+                if rec_codes is not None and rec_scales is not None:
+                    q_c = mx.contiguous(rec_codes)
+                    s_c = mx.contiguous(rec_scales)
+                    eval_tensors.extend((q_c, s_c))
+                    rec_list.append((q_c, s_c, mx.float32))
+                    continue
 
         rs = entry.rec_state
         if rs is None:
@@ -1468,10 +1707,32 @@ def _restore_cache_from_prefix_match(mx: Any, cache: Sequence[Any], match: Any) 
             rs_entry = rec_snaps[gdn_i]
             if rs_entry is None:
                 entry.rec_state = None
+            elif isinstance(rs_entry, tuple) and len(rs_entry) == 4 and rs_entry[0] == b"int8_ef4":
+                _, codes, scales, ef = rs_entry
+                target_mode = getattr(entry, "state_mode", None)
+                if target_mode == "int8_ef4":
+                    ef_arr = (
+                        ef
+                        if ef is not None
+                        else mx.zeros((*codes.shape[:3], int(codes.shape[3]) // 4), dtype=mx.uint16)
+                    )
+                    entry.rec_state = (codes, scales, ef_arr)
+                elif target_mode == "int8_blk32":
+                    entry.rec_state = (codes, scales)
+                else:
+                    from fast_shared.gdn_kernels import dequantize_gdn_state
+
+                    raw_tuple = (codes, scales, ef) if ef is not None else (codes, scales)
+                    target_dt = mx.bfloat16 if target_mode == "bf16" else mx.float32
+                    entry.rec_state = dequantize_gdn_state(raw_tuple, dtype=target_dt)
             elif isinstance(rs_entry, tuple) and len(rs_entry) == 3:
                 codes, scales, orig_dt = rs_entry
-                if getattr(entry, "state_mode", None) == "int8_blk32":
+                target_mode = getattr(entry, "state_mode", None)
+                if target_mode == "int8_blk32":
                     entry.rec_state = (codes, scales)
+                elif target_mode == "int8_ef4":
+                    ef_zero = mx.zeros((*codes.shape[:3], int(codes.shape[3]) // 4), dtype=mx.uint16)
+                    entry.rec_state = (codes, scales, ef_zero)
                 else:
                     if dq_fn is None:
                         from fast_shared.prefix_tree import dequantize_gdn_state_block32
@@ -1480,7 +1741,7 @@ def _restore_cache_from_prefix_match(mx: Any, cache: Sequence[Any], match: Any) 
                     target_dt = (
                         orig_dt
                         if orig_dt is not None
-                        else (mx.bfloat16 if getattr(entry, "state_mode", None) == "bf16" else mx.float32)
+                        else (mx.bfloat16 if target_mode == "bf16" else mx.float32)
                     )
                     entry.rec_state = dq_fn(codes, scales, out_dtype=target_dt)
             else:
@@ -1522,8 +1783,10 @@ def _prefill_single_with_prefix_tree(
     prefix_tree: Any,
     compress_gdn_prefix_int8: bool,
     prefix_profile: str,
+    prefix_snapshot_stride: int | None = 1,
 ) -> Any:
     """Run B=1 prefix-tree prefill leaving >= 1 trailing token so `last_hidden` stays valid."""
+    eff_explicit_stride = _validate_optional_snapshot_stride(prefix_snapshot_stride)
     s_len = len(seq)
     chunk_sz = int(prefix_tree.chunk_tokens)
     if s_len < chunk_sz + 1:
@@ -1570,72 +1833,118 @@ def _prefill_single_with_prefix_tree(
     if should_write and pos < full_end:
         kv_layers = [entry for entry in cache if _is_kv_cache_layer(entry)]
         gdn_layers = [entry for entry in cache if _is_gdn_cache_layer(entry)]
-        snap_positions = set(
-            snapshot_boundaries(
-                pos,
-                full_end,
+        if eff_explicit_stride is not None:
+            snap_positions = set(
+                snapshot_boundaries(
+                    pos,
+                    full_end,
+                    chunk_tokens=chunk_sz,
+                    snapshot_stride=eff_explicit_stride,
+                    include_deepest=True,
+                )
+            )
+        else:
+            est_gdn_bytes = _estimate_genrm_gdn_snapshot_bytes(
+                getattr(engine, "model", None),
+                gdn_layers,
+                compress_int8=compress_gdn_prefix_int8,
+            )
+            tree_budget = max(0, int(getattr(prefix_tree, "byte_budget", 0) or 0))
+            snap_depths = choose_ram_snapshot_depths(
+                est_state_bytes_per_snapshot=est_gdn_bytes,
+                prefix_budget_bytes=tree_budget,
+                total_chunks=full_end // chunk_sz,
                 chunk_tokens=chunk_sz,
-                snapshot_stride=1,
+                base_stride=1,
+                start_chunks=depth,
                 include_deepest=True,
             )
-        )
+            snap_positions = {d * chunk_sz for d in snap_depths}
         pending_unsnapshotted: list[str] = []
-        for c_start in range(pos, full_end, chunk_sz):
-            c_end = c_start + chunk_sz
-            chunk_toks = seq[c_start:c_end]
-            h_c = _forward_seq_chunked(engine, mx, cache, chunk_toks)
-            kv_payload = tuple(_extract_kv_chunk(mx, entry, c_start, c_end) for entry in kv_layers)
-            want_snap = c_end in snap_positions
-            eval_tensors: list[Any] = [h_c]
-            if want_snap and gdn_layers:
-                conv_snap, rec_snap, gdn_eval, pending_updates = _snapshot_gdn_layers(
-                    mx, gdn_layers, compress_int8=compress_gdn_prefix_int8
-                )
-                eval_tensors.extend(gdn_eval)
-                snap_obj: Any = (conv_snap, rec_snap)
-            elif want_snap:
-                snap_obj = ((), ())
-                pending_updates = []
-            else:
-                snap_obj = None
-                pending_updates = []
-
-            mx.eval(*eval_tensors)  # guard: allow-eval
-            new_key = prefix_tree.insert(
-                parent=parent_key,
-                tokens=chunk_toks,
-                depth=depth + 1,
-                chunk=kv_payload,
-            )
-            if new_key is None:
-                if pending_unsnapshotted:
-                    rollback_fn = getattr(prefix_tree, "rollback_keys", None)
-                    if callable(rollback_fn):
-                        rollback_fn(pending_unsnapshotted)
-                    pending_unsnapshotted.clear()
-                pos = c_end
-                break
-            already_snapped = bool(prefix_tree.has_snapshot(new_key))
-            if not already_snapped:
-                pending_unsnapshotted.append(new_key)
-            if want_snap:
-                if not already_snapped:
-                    attached = prefix_tree.attach_snapshot(
-                        new_key, snap_obj, keeping_chain_to=new_key
+        tree_lock = getattr(prefix_tree, "_lock", None)
+        lock_ctx = tree_lock if tree_lock is not None else contextlib.nullcontext()
+        rollback_fn = getattr(prefix_tree, "rollback_keys", None)
+        try:
+            for c_start in range(pos, full_end, chunk_sz):
+                c_end = c_start + chunk_sz
+                chunk_toks = seq[c_start:c_end]
+                h_c = _forward_seq_chunked(engine, mx, cache, chunk_toks)
+                kv_payload = tuple(_extract_kv_chunk(mx, entry, c_start, c_end) for entry in kv_layers)
+                want_snap = c_end in snap_positions
+                eval_tensors: list[Any] = [h_c]
+                if want_snap and gdn_layers:
+                    conv_snap, rec_snap, gdn_eval, pending_updates = _snapshot_gdn_layers(
+                        mx, gdn_layers, compress_int8=compress_gdn_prefix_int8
                     )
-                    if not attached:
-                        rollback_fn = getattr(prefix_tree, "rollback_keys", None)
-                        if callable(rollback_fn):
+                    eval_tensors.extend(gdn_eval)
+                    snap_obj: Any = (conv_snap, rec_snap)
+                elif want_snap:
+                    snap_obj = ((), ())
+                    pending_updates = []
+                else:
+                    snap_obj = None
+                    pending_updates = []
+
+                mx.eval(*eval_tensors)  # guard: allow-eval
+                pub_failed = False
+                apply_pending_updates = False
+                with lock_ctx:
+                    ram_nodes = getattr(prefix_tree, "_nodes", None)
+                    expected_key = chain_key(parent_key if parent_key is not None else ROOT_KEY, chunk_toks)
+                    existed_before = isinstance(ram_nodes, dict) and expected_key in ram_nodes
+                    new_key = prefix_tree.insert(
+                        parent=parent_key,
+                        tokens=chunk_toks,
+                        depth=depth + 1,
+                        chunk=kv_payload,
+                    )
+                    if new_key is None:
+                        if pending_unsnapshotted and callable(rollback_fn):
                             rollback_fn(pending_unsnapshotted)
                         pending_unsnapshotted.clear()
-                        pos = c_end
-                        break
-                    pending_unsnapshotted.clear()
-                for entry, dq_val in pending_updates:
-                    entry.rec_state = dq_val
-            parent_key = new_key
-            depth += 1
-            pos = c_end
+                        pub_failed = True
+                    else:
+                        if not existed_before:
+                            pending_unsnapshotted.append(new_key)
+                        already_snapped = bool(prefix_tree.has_snapshot(new_key))
+                        if want_snap:
+                            if already_snapped:
+                                pending_unsnapshotted.clear()
+                                apply_pending_updates = True
+                            else:
+                                attached = prefix_tree.attach_snapshot(
+                                    new_key, snap_obj, keeping_chain_to=new_key
+                                )
+                                if not attached:
+                                    if pending_unsnapshotted and callable(rollback_fn):
+                                        rollback_fn(pending_unsnapshotted)
+                                    pending_unsnapshotted.clear()
+                                    pub_failed = True
+                                else:
+                                    pending_unsnapshotted.clear()
+                                    apply_pending_updates = True
+                        if not pub_failed:
+                            parent_key = new_key
+                            depth += 1
+                if apply_pending_updates:
+                    for entry, dq_val in pending_updates:
+                        entry.rec_state = dq_val
+                pos = c_end
+                if pub_failed:
+                    break
+            if pending_unsnapshotted:
+                if callable(rollback_fn):
+                    rollback_fn(pending_unsnapshotted)
+                pending_unsnapshotted.clear()
+        except BaseException:
+            if pending_unsnapshotted:
+                try:
+                    if callable(rollback_fn):
+                        rollback_fn(pending_unsnapshotted)
+                except Exception:
+                    pass
+                pending_unsnapshotted.clear()
+            raise
 
     tail = seq[pos:]
     h_tail = _forward_seq_chunked(engine, mx, cache, tail)
@@ -1763,12 +2072,14 @@ def score_next_token_logprobs_mlx(
     prefix_tree: PrefixTree | None = None,
     compress_gdn_prefix_int8: bool = False,
     prefix_profile: str = "auto",
+    prefix_snapshot_stride: int | None = None,
     audit_mode: Literal["rk3_deep_faithfulness"] | None = None,
     use_early_exit: Literal["auto", "require", "off"] = "auto",
     shared_prefix_len: int | None = None,
     _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` (or KV-shared ``FastGemma4Engine``) and return option probabilities."""
+    eff_snapshot_stride = _validate_optional_snapshot_stride(prefix_snapshot_stride)
     eff_audit_mode = _validate_audit_mode(audit_mode)
     eff_early_exit = _validate_early_exit_mode(use_early_exit)
     if eff_early_exit == "require":
@@ -1778,7 +2089,7 @@ def score_next_token_logprobs_mlx(
     if eff_audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS and len(candidate_groups) != 2:
         raise ValueError(
             f"audit_mode='rk3_deep_faithfulness' supports only binary (2-option) faithfulness "
-            f"audits, got {len(candidate_groups)} candidate_groups. "
+            f"audits, got {len(candidate_groups)} candidate_groups (fs-6p4x / fs-qybv). "
             "Use default audit_mode=None."
         )
     if not prompt_id_seqs:
@@ -1920,6 +2231,7 @@ def score_next_token_logprobs_mlx(
                     prefix_tree=prefix_tree,
                     compress_gdn_prefix_int8=bool(compress_gdn_prefix_int8),
                     prefix_profile=prefix_profile,
+                    prefix_snapshot_stride=eff_snapshot_stride,
                 )
                 logits_2d, sub_logits = _project_candidate_logits(
                     engine,
@@ -2316,7 +2628,20 @@ def compute_choice_none_abstention(
     abstain_none_tau: float | None = None,
     reverse_choice_values: Sequence[float] | np.ndarray | None = None,
 ) -> GenRMNoGoldAbstention:
-    'Compute calibrated 1-pass ``P(None)`` No-Gold abstention from a choice distribution.'
+    """Compute calibrated 1-pass ``P(None)`` No-Gold abstention from a choice distribution.
+
+    Implements ``fs-e6tn`` / Dead End #22 logit-probe abstention using the built-in null-anchor
+    option (``include_none=True``) from either a :class:`GenRMChoiceRerankResult` (strict
+    probability mode), normalized ``(K+1)`` probabilities, or raw group logits/logsumexps.
+    Supports optional multiclass temperature scaling, Platt log-odds calibration
+    ``sigmoid(platt_a * logit(P_none) + platt_b)`` (applied to ``none_prob`` / ``none_log_odds``,
+    while ``none_vs_top1_prob`` and ``top1_vs_none_margin`` reflect the temperature-scaled choice
+    simplex), and exact two-order averaging with joint log/prob mode resolution when
+    ``reverse_choice_values`` is supplied.
+
+    Raises ``ValueError`` (fail-closed) when no null-anchor option is present (``none_index is None``
+    or ``GenRMChoiceRerankResult.none_prob is None``) or calibration/input values are invalid.
+    """
     eff_temp = _validate_positive_finite_float("temperature", temperature)
     eff_platt_a = _validate_finite_float("platt_a", platt_a)
     eff_platt_b = _validate_finite_float("platt_b", platt_b)
@@ -2531,7 +2856,19 @@ def _is_rewardbench_like_text(text: str | None) -> bool:
 
 
 class GenRMScorer:
-    'Reusable 1-pass prefill logprob GenRM verifier for binary faithfulness and listwise Best-of-K judging.'
+    """Reusable 1-pass prefill logprob GenRM verifier for binary faithfulness and listwise Best-of-K judging.
+
+    Supports:
+      - Injected ``FastQwen3Engine`` (or compatible ``model`` + ``tokenizer`` engine)
+      - Lazy ``engine_factory`` (or default ``FastQwen3Engine`` instantiation on first call)
+      - Pluggable ``logit_scorer(prompts, system_prompt, verdict_suffix, option_variants)``
+        returning calibrated ``[N, K]`` probabilities or raw group logits for zero-MLX CPU testing.
+      - Opt-in ``audit_mode="rk3_deep_faithfulness"`` (``fs-qybv``, default ``None``) for high-stakes
+        binary RAGTruth faithfulness audits using stateless FlashSDPA ``L12..L15 K=3 beta=0.0`` RK3
+        looping paired with refitted 2-parameter Platt calibration.
+
+    With no batch size specified, raw scoring uses eight and fitted verdicts use one.
+    """
 
     audit_mode: Literal["rk3_deep_faithfulness"] | None = None
     rk3_platt_a: float = 1.0
@@ -2560,6 +2897,7 @@ class GenRMScorer:
         prefix_admission_min_hits: int = 2,
         compress_gdn_prefix_int8: bool = False,
         prefix_profile: str = "auto",
+        prefix_snapshot_stride: int | None = None,
         audit_mode: Literal["rk3_deep_faithfulness"] | None = None,
         rk3_platt_a: float | None = None,
         rk3_platt_b: float | None = None,
@@ -2575,6 +2913,7 @@ class GenRMScorer:
         if raw_batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
 
+        eff_snapshot_stride = _validate_optional_snapshot_stride(prefix_snapshot_stride)
         eff_early_exit = _validate_early_exit_mode(early_exit)
         eff_audit_mode = _validate_audit_mode(audit_mode)
         if eff_audit_mode is None and (rk3_platt_a is not None or rk3_platt_b is not None):
@@ -2625,6 +2964,7 @@ class GenRMScorer:
         self.prefix_admission_min_hits: int = int(prefix_admission_min_hits)
         self.compress_gdn_prefix_int8: bool = bool(compress_gdn_prefix_int8)
         self.prefix_profile: str = str(prefix_profile).strip() or "auto"
+        self.prefix_snapshot_stride: int | None = eff_snapshot_stride
         self.early_exit: Literal["auto", "require", "off"] = eff_early_exit
         self.audit_mode: Literal["rk3_deep_faithfulness"] | None = eff_audit_mode
         self.rk3_platt_a: float = eff_rk3_a
@@ -2641,8 +2981,10 @@ class GenRMScorer:
     def _guard_rk3_non_faithfulness(self, surface: str) -> None:
         if getattr(self, "audit_mode", None) == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
             raise ValueError(
-                f"audit_mode='rk3_deep_faithfulness' is blocked on {surface}. "
-                "It supports only binary RAGTruth faithfulness audits. Use default audit_mode=None."
+                f"audit_mode='rk3_deep_faithfulness' is blocked on {surface}: zero-training "
+                "RK3 L12..L15 K=3 is empirically validated only for binary RAGTruth faithfulness "
+                "audits (+1.26 pp AUROC, -43.6% ECE) and regressed RewardBench-2 Math by -11.54 pp "
+                "(overall p=0.646, fs-6p4x / fs-qybv). Use default audit_mode=None."
             )
 
     def _guard_rk3_choice_call(
@@ -2657,13 +2999,13 @@ class GenRMScorer:
         if k != 2:
             raise ValueError(
                 f"audit_mode='rk3_deep_faithfulness' supports only binary (2-option) faithfulness "
-                f"audits and is blocked on {k}-option / RewardBench-2 scoring. "
+                f"audits and is blocked on {k}-option / RewardBench-2 scoring (fs-6p4x / fs-qybv). "
                 "Use default audit_mode=None."
             )
         if system_prompt == RERANK_CHOICE_GENRM_SYSTEM:
             raise ValueError(
                 "audit_mode='rk3_deep_faithfulness' is blocked on choice reranking "
-                "(validated only for binary RAGTruth faithfulness audits). "
+                "(validated only for binary RAGTruth faithfulness audits; fs-6p4x / fs-qybv). "
                 "Use default audit_mode=None."
             )
         suf_l = str(verdict_suffix or "").lower()
@@ -2676,7 +3018,8 @@ class GenRMScorer:
         ):
             raise ValueError(
                 "audit_mode='rk3_deep_faithfulness' is blocked on RewardBench-2 / preference "
-                "judging. Use default audit_mode=None."
+                "judging (regressed RewardBench-2 Math by -11.54 pp, overall p=0.646; "
+                "fs-6p4x / fs-qybv). Use default audit_mode=None."
             )
         lbl_norm = tuple(str(lbl).strip().lower() for lbl in option_labels)
         if lbl_norm not in (("yes", "no"), ("no", "yes")) or (
@@ -2684,8 +3027,8 @@ class GenRMScorer:
         ):
             _warn_user(
                 "audit_mode='rk3_deep_faithfulness' is validated only for RAGTruth binary Yes/No "
-                "faithfulness audits. Unvalidated prompts or "
-                "domains may regress."
+                "faithfulness audits (+1.26 pp AUROC, -43.6% OOF ECE); unvalidated prompts or "
+                "domains may regress (e.g., RewardBench-2 Math -11.54 pp)."
             )
         return 1 if lbl_norm == ("no", "yes") else 0
 
@@ -2835,6 +3178,7 @@ class GenRMScorer:
                 prefix_tree=self.prefix_tree,
                 compress_gdn_prefix_int8=self.compress_gdn_prefix_int8,
                 prefix_profile=self.prefix_profile,
+                prefix_snapshot_stride=self.prefix_snapshot_stride,
                 audit_mode=self.audit_mode,
                 use_early_exit=self.early_exit,
                 shared_prefix_len=eff_shared_prefix_len,
@@ -3246,7 +3590,7 @@ class GenRMScorer:
         )
 
         results: list[GenRMPairwiseResult] = []
-        for idx in range(len(norm_items)):
+        for idx, (_, cand_a, cand_b) in enumerate(norm_items):
             pr_fwd = pair_probs[2 * idx]
             pr_rev = pair_probs[2 * idx + 1]
             p_fwd_a = float(pr_fwd[0])
@@ -3254,6 +3598,10 @@ class GenRMScorer:
             p_rev_a = float(pr_rev[1])
             p_a = 0.5 * (p_fwd_a + p_rev_a)
             p_b = 1.0 - p_a
+            shown_a = truncate_balanced(str(cand_a or "").strip(), max_cand_chars)
+            shown_b = truncate_balanced(str(cand_b or "").strip(), max_cand_chars)
+            len_a, len_b = len(shown_a), len(shown_b)
+            is_longer_a: bool | None = None if len_a == len_b else (len_a > len_b)
             results.append(
                 GenRMPairwiseResult(
                     p_a=p_a,
@@ -3261,6 +3609,8 @@ class GenRMScorer:
                     p_fwd_a=p_fwd_a,
                     p_rev_a=p_rev_a,
                     order_disagreement=abs(p_fwd_a - p_rev_a),
+                    position_slot=0,
+                    is_longer_response=is_longer_a,
                 )
             )
         return results
@@ -3453,10 +3803,25 @@ class GenRMScorer:
         verdict_suffix: str = "Answer:",
         rubric: str | None = None,
     ) -> list[GenRMChoiceRerankResult]:
-        """Rerank up to eight candidates. A single candidate competes with None when enabled.
+        """Rerank up to eight candidates per query in 1 listwise choice pass (``A..H`` + optional ``None``).
 
-        Calibrate abstention separately for each candidate count. Equal logits give
-        None probability 1/2 for a singleton and 1/9 for eight candidates.
+        A lone candidate competes with ``None`` when enabled. Otherwise it wins by default.
+        Groups queries by candidate count so variable-``K`` batches use exact
+        uppercase option sets while uniform-``K`` batches execute in a single ``B > 8``
+        (``B = 16..32``) batched call through :meth:`score_choice_logprob`. When
+        ``two_order=True``, forward ``[0..K-1]`` and reversed ``[K-1..0]`` orders are scored
+        together in one combined batched call, candidate probabilities (and ``none_prob``)
+        are averaged across both orders, and ``fwd_rev_top1_agree`` records top-1 stability.
+
+        When ``abstain_none_tau`` is set (requires ``include_none=True``), sets ``abstain=True``
+        (``abstain_reason="high_none_prob"``) whenever the calibrated ``P(None)`` meets or
+        exceeds ``abstain_none_tau`` while preserving raw simplex ``none_prob`` and ``scores``.
+        Validate calibration and thresholds separately for each candidate count.
+        With equal logits, a singleton gives None probability 1/2 versus 1/9 for eight.
+
+        Note: Pointwise :meth:`score_yes_no_logprob` (``-max P(Yes)``) remains the default
+        routing mode for long legal clauses until GPU verification passes the ``fs-e6tn``
+        LegalBench Hit@1 gate.
         """
         if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")

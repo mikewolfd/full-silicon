@@ -626,11 +626,11 @@ impl StaticLutExpander {
             }
         }
         if orig_map.is_empty() || query.trim().is_empty() {
-            return canonicalize_f64_pairs(orig_map, max_terms);
+            return canonicalize_f64_pairs(orig_map);
         }
         // Guard 5: exact identifier pass-through.
         if is_exact_identifier_query(query) || self.max_exp_terms == 0 || self.w_orig >= 1.0 {
-            return canonicalize_f64_pairs(orig_map, max_terms);
+            return canonicalize_f64_pairs(orig_map);
         }
 
         let exp_cap = if max_terms == 0 {
@@ -640,7 +640,7 @@ impl StaticLutExpander {
                 .min(max_terms.saturating_sub(orig_map.len()))
         };
         if exp_cap == 0 {
-            return canonicalize_f64_pairs(orig_map, max_terms);
+            return canonicalize_f64_pairs(orig_map);
         }
         let max_df_abs = self.max_df_ratio * (self.num_docs as f64);
 
@@ -675,7 +675,7 @@ impl StaticLutExpander {
         }
 
         if exp_pool.is_empty() {
-            return canonicalize_f64_pairs(orig_map, max_terms);
+            return canonicalize_f64_pairs(orig_map);
         }
 
         // Guard 3: Breadth cap `max_exp_terms <= 8` without evicting original terms.
@@ -700,7 +700,7 @@ impl StaticLutExpander {
                 merged.insert(tid, wf);
             }
         }
-        canonicalize_f64_pairs(merged, max_terms)
+        canonicalize_f64_pairs(merged)
     }
 }
 
@@ -736,14 +736,9 @@ fn canonicalize_pairs(map: BTreeMap<u32, f32>, max_terms: usize) -> Vec<(u32, f3
     clippy::cast_possible_truncation,
     reason = "final sparse weights are rounded from f64 to f32"
 )]
-fn canonicalize_f64_pairs(map: BTreeMap<u32, f64>, max_terms: usize) -> Vec<(u32, f32)> {
-    let mut items: Vec<(u32, f64)> = map.into_iter().collect();
-    if max_terms > 0 && items.len() > max_terms {
-        items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        items.truncate(max_terms);
-    }
-    items.sort_unstable_by_key(|p| p.0);
-    items.into_iter().map(|(tid, w)| (tid, w as f32)).collect()
+fn canonicalize_f64_pairs(map: BTreeMap<u32, f64>) -> Vec<(u32, f32)> {
+    // `BTreeMap` already iterates in ascending `term_id` order and never evicts entries.
+    map.into_iter().map(|(tid, w)| (tid, w as f32)).collect()
 }
 
 fn req_usize(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<usize, VpackError> {
@@ -767,4 +762,71 @@ fn req_sec(
         .get(name)
         .copied()
         .ok_or_else(|| VpackError::invalid_format("FSLUT001 missing section"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_expander(vocab_size: usize) -> StaticLutExpander {
+        let term_df = vec![5u32; vocab_size];
+        let mut lut_offsets = vec![0u32; vocab_size + 1];
+        let mut lut_tids = Vec::new();
+        let mut lut_weights_u8 = Vec::new();
+        // Source term 0 expands to high-weight candidate terms 90, 91, 92.
+        for (tid, w) in [(90u32, 255u8), (91u32, 200u8), (92u32, 150u8)] {
+            lut_tids.push(tid);
+            lut_weights_u8.push(w);
+        }
+        for slot in &mut lut_offsets[1..] {
+            *slot = 3;
+        }
+        StaticLutExpander {
+            vocab_size,
+            num_docs: 1000,
+            weight_scale: 0.02,
+            max_df_ratio: SAFE_QE_MAX_DF_RATIO,
+            max_exp_terms: SAFE_QE_MAX_EXP_TERMS,
+            w_orig: 0.70,
+            term_df,
+            lut_offsets,
+            lut_tids,
+            lut_weights_u8,
+        }
+    }
+
+    #[test]
+    fn expand_never_evicts_original_terms_when_exceeding_max_terms() {
+        let lut = sample_expander(128);
+        // 80 uniform-weight original terms (reproduces >64-term NanoArguAna eviction bug).
+        let base: Vec<(u32, f32)> = (0u32..80).map(|t| (t, 1.0_f32)).collect();
+
+        // Prose query with max_terms=64 must preserve all 80 original (tid, weight) pairs verbatim.
+        let out_prose = lut.expand("long argumentation query about policy", &base, 64);
+        assert_eq!(out_prose, base);
+
+        // Long exact-ID query with max_terms=64 must also preserve all 80 pairs verbatim.
+        let out_id = lut.expand("RFC-1000 RFC-1001 RFC-1002", &base, 64);
+        assert_eq!(out_id, base);
+
+        // Unbounded max_terms=0 preserves all 80 originals and adds all 3 valid expansions.
+        let out_unbounded = lut.expand("long argumentation query about policy", &base, 0);
+        assert_eq!(out_unbounded.len(), 83);
+        assert_eq!(&out_unbounded[..80], base.as_slice());
+        assert_eq!(out_unbounded[80].0, 90);
+        assert_eq!(out_unbounded[81].0, 91);
+        assert_eq!(out_unbounded[82].0, 92);
+
+        // Tight max_terms with low-weight originals preserves all originals and fills remaining budget
+        // with top-weighted expansions only.
+        let low_orig = vec![(0u32, 0.05_f32), (1u32, 0.02_f32), (2u32, 0.01_f32)];
+        let out_tight = lut.expand("bond yield", &low_orig, 4);
+        assert_eq!(out_tight.len(), 4);
+        assert_eq!(&out_tight[..3], low_orig.as_slice());
+        assert_eq!(out_tight[3].0, 90);
+
+        // max_terms smaller than len(low_orig) still preserves all original terms verbatim.
+        let out_smaller = lut.expand("bond yield", &low_orig, 2);
+        assert_eq!(out_smaller, low_orig);
+    }
 }

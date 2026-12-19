@@ -1,5 +1,21 @@
-"""Strictly `0.0` ULP batch-invariant FP32 MoE router gate logits Metal kernel."""
+"""Strictly `0.0` ULP batch-invariant FP32 MoE router gate logits Metal kernel (`fs-n9uj`).
 
+Hoists a single shared, dynamic-`(M, H, E)` FP32 MoE router projection for
+`fast-qwen4` (`H=2048, E=256`), `fast-gemma4` (`H=2816, E=128`), and
+`fast-gpt-oss` (`H=2880, E=32`, non-256-aligned `K` tail + bias):
+
+- Eliminates redundant per-layer FP32 router weight copies (`-80.0 MiB` on Qwen4 40L,
+  `-41.25 MiB` / `-43.25 MB` on Gemma-4-26B-A4B 30L) by upcasting `bfloat16`/`float16`/
+  `float32` weights on the fly into bank-conflict-free threadgroup `float` tiles via
+  4-element coalesced burst loads.
+- Eliminates Apple10 (M5) NAX `TF32` drift (`6.16e-3` at `N > 32`) by executing exact
+  IEEE-754 FP32 `simdgroup_float8x8` accumulation (`BM=32, BE=32, BK=64, BK_PAD=68`,
+  4 `sg_m` x 2 `sg_e`, 2 MMA tiles per simdgroup, zero K-split overhead).
+- Enforces strict `0.0` ULP `B=1` vs `B>1` (and zero-padded / extreme peer-row) batch
+  invariance (`arXiv:2612.02954v2`) across all `M >= 1` and dynamic `(H, E)`.
+- Uses zero `const device T*` / `device T*` pointer bindings so MLX `<= 4 KiB`
+  `constant` address-space promotion and `fast-ir-guard` pass cleanly on every shape.
+"""
 
 from __future__ import annotations
 

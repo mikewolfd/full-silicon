@@ -101,15 +101,7 @@ def _cmd_inspect(path: Path, *, summary: bool = False) -> int:
         if not manifest.is_file():
             print(f"Error: directory {path} does not contain manifest.json", file=sys.stderr)
             return 2
-        meta = json.loads(manifest.read_text(encoding="utf-8"))
-        if meta.get("format") == "numpy-cosine-v1":
-            from .index import CompactRetrievalIndex
-            idx = CompactRetrievalIndex.load_mmap(path)
-            try:
-                meta = dict(num_docs=idx.num_docs, dim=idx.dim, mode=idx.mode, vector_space=idx.vector_space)
-            finally:
-                idx.close()
-        print(json.dumps(meta, indent=2, sort_keys=True))
+        print(json.dumps(json.loads(manifest.read_text(encoding="utf-8")), indent=2, sort_keys=True))
         return 0
     if not path.is_file():
         print(f"Error: file not found: {path}", file=sys.stderr)
@@ -129,58 +121,10 @@ def _cmd_inspect(path: Path, *, summary: bool = False) -> int:
     return 0
 
 
-def _numpy_command(args: argparse.Namespace) -> int:
-    import numpy as np
-    from .index import CompactRetrievalIndex
-
-    if args.command == "index":
-        idx = CompactRetrievalIndex(np.load(args.vectors, allow_pickle=False))
-        idx.save_mmap(args.output)
-    else:
-        idx = CompactRetrievalIndex.load_mmap(args.path)
-    try:
-        if args.command == "search":
-            q = np.atleast_2d(np.load(args.queries, allow_pickle=False))
-            docs, scores = idx.search(q, k=args.top_k)
-            print(
-                json.dumps(
-                    [
-                        [
-                            {"index": int(i), "score": float(s)}
-                            for i, s in zip(row, values)
-                            if i >= 0
-                        ]
-                        for row, values in zip(docs, scores)
-                    ]
-                )
-            )
-        else:
-            print(
-                json.dumps(
-                    dict(
-                        num_docs=idx.num_docs,
-                        dim=idx.dim,
-                        mode=idx.mode,
-                        vector_space=idx.vector_space,
-                    )
-                )
-            )
-    finally:
-        idx.close()
-    return 0
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fast-search", description="Cross-platform vpack / IVF / BM25 / hybrid search utilities.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("isa", help="Print detected host CPU SIMD ISA and recommended backend")
-    build = sub.add_parser("index", help="Index a 2D array of document embeddings")
-    build.add_argument("vectors", help="NumPy .npy file")
-    build.add_argument("output", help="New directory")
-    search = sub.add_parser("search", help="Search by query embeddings")
-    search.add_argument("path")
-    search.add_argument("queries", help="NumPy .npy file")
-    search.add_argument("-k", "--top-k", type=int, default=10)
     p_prof = sub.add_parser("profiles", help="List or show named vpack search profiles")
     p_prof.add_argument("name", nargs="?", default=None, help="Optional preset name (e.g. local_rag, hybrid, web_search, web_search_v2, offline, answer, match)")
     p_insp = sub.add_parser("inspect", help="Inspect a .vpack v3 file or ivf_mmap_v1 directory header")
@@ -188,8 +132,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_insp.add_argument("--summary", action="store_true", help="Print a concise human-readable header summary instead of JSON")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command in ("index", "search"):
-        return _numpy_command(args)
     if args.command == "isa":
         return _cmd_isa()
     if args.command == "profiles":

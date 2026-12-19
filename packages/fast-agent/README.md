@@ -1,6 +1,6 @@
 # fast-agent
 
-Zero-dependency, warm-lane, beacon-gated multi-agent DAG runner for [`Full Silicon`](https://github.com/mikewolfd/full-silicon). Orchestrates parallel agent pipelines across Codex CLI (`codex`), Claude Code (`claude`), and deterministic shell/Python commands using Python 3.12+ stdlib only—zero `mlx`, zero `numpy`, zero third-party packages, and `< 10 ms` bare import latency.
+Zero-dependency, warm-lane, beacon-gated multi-agent DAG runner for [`Full Silicon`](https://github.com/mikewolfd/fast-silicon). Orchestrates parallel agent pipelines across Codex CLI (`codex`), Claude Code (`claude`), `agy` CLI (or an injected async host workflow), and deterministic shell/Python commands using Python 3.12+ stdlib only—zero `mlx`, zero `numpy`, zero third-party packages, and `< 10 ms` bare import latency.
 
 ## Why `fast-agent` Exists (Lessons Baked Into the Design)
 
@@ -16,7 +16,7 @@ Built directly from operational lessons running multi-wave ML experiment DAGs ac
 
 - **Python:** 3.12+ on macOS Apple Silicon or Linux (`x86_64` / `ARM64`, MLX-free).
 - **Runtime dependencies:** None (pure Python stdlib).
-- **Optional external CLIs:** `codex`, `claude`, and/or `fast-worker` (resolved across `PATH` plus common user/version-manager bins such as `$HOME/.local/bin` and `$HOME/.nvm/versions/node/*/bin`).
+- **Optional external CLIs:** `codex`, `claude`, `agy`, and/or `fast-worker` (resolved across `PATH` plus common user/version-manager bins such as `$HOME/.local/bin` and `$HOME/.nvm/versions/node/*/bin`).
 
 ## Quickstart
 
@@ -98,11 +98,11 @@ Every beacon is written atomically (`tmp` + `os.replace`) as a 3-line text file 
 | File | Closed Tags | Purpose |
 | --- | --- | --- |
 | `<ID>.plan.beacon` | `WAITING_DEPS`, `PAUSED`, `RUNNING`, `READY`, `ABORT`, `SKIPPED`, `ERROR` | Pipelined `/deep-plan` mini-planner gate |
-| `<ID>.beacon` | `WAITING_DEPS`, `READY`, `PAUSED`, `RUNNING`, `PROCEED`, `KILL`, `SKIPPED_UPSTREAM_KILL`, `ERROR`, `STOPPED` | Canonical execution gate read by downstream nodes |
+| `<ID>.beacon` | `WAITING_DEPS`, `READY`, `PAUSED`, `WAITING_HW`, `RUNNING`, `PROCEED`, `KILL`, `SKIPPED_UPSTREAM_KILL`, `ERROR`, `STOPPED` | Canonical execution gate read by downstream nodes |
 | `<ID>.review.beacon` | `WAITING_EXEC`, `PAUSED`, `RUNNING`, `PASS`, `PASS_WITH_NOTES`, `NEEDS_FIX`, `SKIPPED`, `ERROR` | Async blind reviewer verdict |
-| `<ID>.fix.beacon` | `WAITING_REVIEW`, `PAUSED`, `RUNNING`, `FIXED`, `PARTIAL`, `NO_FIX_NEEDED`, `SKIPPED`, `FAILED` | Fix outcome; JSON carries `round` |
+| `<ID>.fix.beacon` | `WAITING_REVIEW`, `PAUSED`, `WAITING_HW`, `RUNNING`, `FIXED`, `REFUTED`, `PARTIAL`, `NO_FIX_NEEDED`, `SKIPPED`, `FAILED` | Fix outcome; JSON carries `round` |
 | `<ID>.recheck.beacon` | `PAUSED`, `RUNNING`, `PASS`, `PASS_WITH_NOTES`, `NEEDS_FIX`, `ERROR` | Warm recheck after each fix round; JSON carries `round` |
-| `<ID>.steal.beacon` | `WAITING`, `PAUSED`, `RUNNING`, `HARVESTED`, `RIND`, `SKIPPED`, `ERROR` | Optional advisory `/steal` follow-up (never gates anything) |
+| `<ID>.steal.beacon` | `WAITING`, `PAUSED`, `WAITING_HW`, `RUNNING`, `HARVESTED`, `RIND`, `SKIPPED`, `ERROR` | Optional advisory `/steal` follow-up (never gates anything) |
 | `<ID>.override.beacon` | `PROCEED`, `KILL`, `ERROR`, `STOPPED` | Manual operator override (`fast-agent beacon set`) |
 | `PAUSE_ALL` / `PAUSE_<LANE>` / `PAUSE_IMMEDIATE_*` / `PAUSE_DETACH` | `PAUSED` | Pause sentinels (`fast-agent pause` / `resume`) |
 | `STOP_ALL` | `STOP_ALL` | Stop sentinel (`fast-agent stop`); cleared automatically by a fresh `run` |
@@ -128,13 +128,21 @@ By default, each lane resumes a warm session per role. With `fork_from`, the exe
 
 ### Seeing other work
 
-Run `fast-agent status <run_dir> --json` to inspect the current stages and dependencies' results. Use table output with `--watch` or `--fw`. Worker table output covers the coordinator and may include other runs. Use `--fw` from the owning checkout root or pass `--repo-dir <checkout>` to select it explicitly. A missing worker or mismatched checkout returns an error. For a compact human view, open `status.md`. The runner updates it as stages change.
+Run `fast-agent status <run_dir> --json` to inspect current stages, or `fast-agent status <run_dir> --fw --json [--repo-dir <checkout>]` for a single read-only JSON document combining workflow beacons with this run's exact `FAST_WORKER_OWNER`-matched `fast-worker` jobs (keeping unrelated jobs and worker internals out of the response). Use table output with `--watch` (rejects `--watch --json`) or `--fw`. Use `--fw` from the owning checkout root or pass `--repo-dir <checkout>` to select it explicitly. For a compact human view, open `status.md`. The runner updates it as stages change.
 
 The append-only `events.jsonl` records transitions. Filter by the `run_id` in `dag_manifest.snapshot.json` because a directory can hold events from earlier runs. Skip legacy lines without a run ID when attributing activity. Treat timestamps as the last observed changes. Use the current beacons for scheduling. Keep raw logs and session identifiers out of reviewer prompts.
 
 ### Pause, resume and retries
 
-Agent sessions run as direct subprocesses. Submit job scripts explicitly through `fast-agent hw-run`, `fast-worker run`, or `fast-worker submit`. This lets the agent continue communicating while the scheduler controls its jobs.
+Agent sessions run as direct subprocesses (or native warm host agents under `workflow_bridge.py`). Submit job scripts explicitly through `fast-agent hw-submit`, `fast-agent hw-run`, `fast-worker submit`, or `fast-worker run`.
+
+**Default-on `WAITING_HW` auto-park:** By default (`"hw_park": {"enabled": true}`; disable with `--no-hw-park` or `"hw_park": false`), warm-resumable `exec`/`fix`/`steal` turns never burn their agent timeout or hold concurrency slots while waiting in a contended `fast-worker` queue:
+- **`fast-agent hw-submit`** (and **`fast-agent hw-run`** automatically when `FAST_AGENT_HW_PARK=1` for `gpu`/`bench`/`ane`/`mem-heavy` or `est_sec > 60s`; pass `--sync` to force blocking or keep `--profile express` / short CPU checks inline) submits non-blocking via `fast-worker submit --json` and records the `job_id`(s) in `$FAST_AGENT_HW_WAIT_FILE` (raw `fast-worker submit` callers can also run `fast-agent hw-wait <job_id>` or simply exit cleanly without writing `verdict.json`).
+- **Priority mapping (`{{FW_PRIO}}` vs `{{PRIO}}`):** `fast-agent` `node.priority` (`{{PRIO}}`) uses higher = more urgent, while `fast-worker -p` uses lower = more urgent (`<0` urgent interactive, `0` normal, `>0` background nice). Prompt templates expose `{{FW_PRIO}}` = `base_fw_priority + max(0, max_dag_priority - node.priority)` (default `base_fw_priority = 0`, never `<0` unless `hw_park.allow_negative_fw_priority: true`), and `hw-submit`/`hw-run` accept `--dag-priority <n>` (with `--max-dag-priority` or `$FAST_AGENT_MAX_DAG_PRIORITY`) while keeping `-p`/`--priority` as raw `fast-worker` pass-through.
+- Once the turn yields (or a blocking `fast-worker run` stays quiet for `auto_park_after_s=45s` with `FAST_WORKER_DETACH_ON_INTERRUPT=1` and a captured `session_id`), the runner releases its role slot and session lock. It resumes the same warm session with receipts and bounded log tails when the batch satisfies `wait_mode` (`all` or `any`).
+- Parked lanes in one runner share one in-flight `fast-worker job-states` read. The runner watches unfinished IDs for up to two seconds per request. It reads larger sets in batches of 256 and uses `poll_s` (default 5 seconds) between nonblocking snapshots. Three successful reads reporting an absent ID establish a missing job. Unavailable reads back off with jitter up to 30 seconds within `max_wait_s` (default 14400 seconds).
+- Upgrade the worker CLI in each runner checkout before resuming. A current CLI can query older coordinators one job at a time. An outdated CLI, invalid response, or outage produces `HW_WATCH_UNAVAILABLE` and leaves the wait pending.
+- **`pause --detach` preserves parked hardware jobs:** Detaching while a node is in `WAITING_HW` leaves its `fast-worker` jobs running so `fast-agent resume` immediately picks up finished receipts without repeating Turn 1; `fast-agent stop` still cancels all active jobs cleanly.
 
 1. **Graceful pause (`fast-agent pause <run_dir> [--lane L1]`):** Lets the current turn finish cleanly, persists its `session_id`/`thread_id` in `lane_sessions.json`, and holds subsequent turns/nodes in `PAUSED` until `fast-agent resume <run_dir>`.
 2. **Immediate pause.** `fast-agent pause <run_dir> --immediate` interrupts the current process group. With `--detach` the runner exits. A compatible saved session receives a continuation prompt. A missing session, disabled warm resume or interrupted command requires starting that turn again.
@@ -153,7 +161,7 @@ Each role has two kinds of skills. `"skills"` are preloaded on the role's first 
 | Role | Default when the key is omitted |
 | --- | --- |
 | Reviewer (and its rechecks) | `lens_skills`: `semi-formal-code-review`, `semi-formal-architecture-review`, `etl-workflow`, `greybeard` (selective) |
-| Stealer | `skills`: `steal` (preloaded) |
+| Stealer | `skills`: `steal`, `apple-silicon-ml-optimizer`, `frontier-ml-architect`, `frontier-math-prover` (preloaded) |
 
 Defaults that are not installed are skipped; names you list explicitly must exist. An explicit empty list turns a default off, and a skill listed in `"skills"` is dropped from the lens list. Lane-level role overrides inherit the global role's skills and lenses unless they set their own. `fast-agent validate` prints what each role preloads and offers.
 
@@ -186,7 +194,7 @@ Defaults that are not installed are skipped; names you list explicitly must exis
     "reviewer": {"provider": "claude", "model": "fable",         "effort": "max",    "mode": "read-only", "strict_mcp": true,  "warm_resume": true, "timeout_s": 900,
                  "lens_skills": ["semi-formal-code-review", "semi-formal-architecture-review", "etl-workflow", "greybeard"]},
     "stealer":  {"provider": "claude", "model": "fable",         "effort": "high",   "mode": "bypass",    "strict_mcp": true,  "warm_resume": true, "timeout_s": 900,
-                 "skills": ["steal"]}
+                 "skills": ["steal", "apple-silicon-ml-optimizer", "frontier-ml-architect", "frontier-math-prover"]}
   },
   "concurrency": {
     "max_plan": 3, "max_exec": 6, "max_review": 3, "max_fix": 2,
@@ -195,14 +203,14 @@ Defaults that are not installed are skipped; names you list explicitly must exis
   },
   "audit": {
     "forbid_repo_edits": true,
-    "allow_git_paths": ["docs/**"],
+    "allow_git_paths": ["packages/fast-shared/skills/**"],
     "required_artifacts": ["verdict.json"],
     "check_python_syntax": true,
     "fail_closed_on_hard_invariants": true
   },
   "lanes": [
-    {"id": "L0", "name": "preflight", "nodes": ["E00", "E01"]},
-    {"id": "L1", "name": "eval-lane", "nodes": ["E02", "E03"]},
+    {"id": "L0", "name": "preflight", "nodes": ["E00", "E01"], "skills": ["packages/fast-shared/skills/apple-silicon-ml-optimizer/SKILL.md"]},
+    {"id": "L1", "name": "eval-lane", "nodes": ["E02", "E03"], "skills": ["packages/fast-shared/skills/frontier-ml-architect/SKILL.md"]}
   ],
   "nodes": [
     {"id": "E00", "lane": "L0", "wave": 0, "priority": 30, "title": "Sync check", "prompt_file": "prompts/E00.md", "plan_enabled": false},
@@ -222,16 +230,183 @@ Defaults that are not installed are skipped; names you list explicitly must exis
 
 ## `fast-worker` Hardware Bridge (`fast-agent hw-run`)
 
-Use `fast-agent hw-run` to submit GPU and ANE work to `fast-worker`. The `--target` option labels the job. Select hardware with `--require`. Omitting `--est-sec` and `--timeout-sec` keeps the scheduler's profile defaults, including the short timeout on `express`.
+Use `fast-agent hw-submit` / `hw-run` to submit GPU, ANE, CPU, and `mem-heavy` work to `fast-worker`. The `--target` option labels the job. Omit `--est-sec` so `fast-worker`'s `est_sec_auto` calibrates from history instead of skewing Aged-SJF with guesses (and leave `--timeout-sec` unset unless overriding, except `--profile ane` / Core ML jobs which need `--timeout-sec >= 180` for first-run compilation). Forward `--prefer` and `--mem-gb` via repeatable `--extra-fw-arg`.
+
+- **Pure-CPU tests:** pass `--sync-bundle --pausable` and omit chip/GPU pins on package-scoped/bundle-safe suites so jobs spill onto idle M5 instead of queuing on M4 Pro (keep repo-wide `research/`-reading targets local).
+- **`< 18 GiB` strict / ABBA timing benchmarks:** prefer quiet M5 (`--sync-bundle --extra-fw-arg=--prefer --extra-fw-arg=chip=M5`, or `--sync-bundle --require gpu_family=Apple10` for M5-specific checks); reserve shared-desktop M4 Pro (`--require chip='M4 Pro'` / `gpu_family=Apple9`) for `> 18 GiB` models (with realistic `--mem-gb` via `--extra-fw-arg`: `26B` `>= 20–24`, `31B` `>= 32–36`), Apple9-specific verification, or untimed accuracy/parity checks.
+- **`lake build` / `lean` verification:** always run via `fast-worker run --profile mem-heavy` (never bare local shells).
 
 ```bash
-# Local GPU node
-fast-agent hw-run --target m4 --profile gpu --node-id E04 \
-  --require gpu_family=Apple9 --est-sec 240 --timeout-sec 900 \
-  ./run/E04/run.py -- --max-len 65536
+# Pure-CPU suite spilling across any idle Mac (no chip/GPU pin)
+fast-agent hw-run --target cpu --profile cpu --pausable --sync-bundle --node-id E01 \
+  ./run/E01/check.py
 
-# Remote node with workspace bundle sync + portable base64 script staging
-fast-agent hw-run --target m5 --profile gpu --node-id E04 \
-  --require chip=M5 --sync-bundle --est-sec 300 --timeout-sec 900 \
+# < 18 GiB timed benchmark preferring quiet M5 (omits hardcoded --est-sec for est_sec_auto)
+fast-agent hw-submit --target m5 --profile bench --sync-bundle --node-id E04 \
+  --extra-fw-arg=--prefer --extra-fw-arg=chip=M5 \
   ./run/E04/run.py -- --max-len 32768
+
+# > 18 GiB / Apple9 GPU run on M4 Pro with realistic --mem-gb
+fast-agent hw-submit --target m4 --profile gpu --node-id E05 \
+  --require gpu_family=Apple9 --extra-fw-arg=--mem-gb --extra-fw-arg=24 \
+  ./run/E05/run.py -- --max-len 65536
+
+# ANE / Core ML job (>= 180s timeout for first-run Core ML compilation)
+fast-agent hw-submit --target ane --profile ane --timeout-sec 180 --node-id E06 \
+  ./run/E06/run_ane.py
 ```
+
+## Native Host-Workflow DI, Board, Watchdog & Tournaments
+
+### `agy` Provider & Async Workflow Dependency Injection (`workflow_bridge.py`)
+
+Set `"provider": "agy"` on any role (for example `"model": "gemini-4-neon-xhigh"` for standalone CLI runs, or `"model": "inherit"` inside a host workflow). From a terminal, `SubprocessProviderBackend` invokes `agy --output-format stream-json --disable-slash-commands --resume <id>`. From an interactive Python workflow host providing an async `agent(...)` factory, `run_dag_in_workflow` injects `AsyncAgentBackend` via `CompositeProviderBackend` so `agy` roles run as native host agents with live UI cards while `codex`/`claude`/`command` roles still use subprocesses:
+
+```python
+import sys
+sys.path.insert(0, "packages/fast-agent/src")
+
+from fast_agent.models import ProviderKind
+from fast_agent.workflow_bridge import run_dag_in_workflow
+
+summary = await run_dag_in_workflow(
+    "my_dag/dag.json",
+    agent_factory=agent,
+    log_fn=log,
+    phase_fn=phase,
+    resume=True,
+    native_providers=(ProviderKind.AGY,),
+    workspace_by_role={"plan": "inherit", "review": "inherit"},
+)
+```
+
+- `warm_resume: true` reuses one persistent host agent handle per `(lane_id, session_role)`; `warm_resume: false` spawns a fresh unanchored agent per turn.
+- Optional DI hooks: `workspace_by_role` (`"inherit"` / `"share"` / `"branch"`), `type_name_by_role`, and `schema_by_role`.
+
+### Scoped Peer-to-Peer Board (`board.py`)
+
+Lanes can share discoveries without leaking executor chatter into blind reviewers or sibling variants via `<run_dir>/board.jsonl`:
+
+```bash
+fast-agent board post ./my_dag/run --channel "#shared" --lane L0 --node E02 --kind DISCOVERY --text "p95=6.1ms"
+fast-agent board post ./my_dag/run --channel "#shared" --text "M5 cache moved" --interrupt
+fast-agent board tail ./my_dag/run --channel "#shared"
+```
+
+- **Channel ACLs (read & write):** `plan`/`exec`/`fix` access `#shared` and `#lane:<id>` (variant nodes see `#shared` and `#variant:<id>` only); `review`/`recheck` access `#review` only; `holdout`/`adjudicate` access `#holdout` only; `operator` may post to any channel.
+- **`--interrupt`:** triggers an immediate mid-turn checkpoint on target lanes and auto-resumes their saved sessions with the urgent post prepended (command nodes are never interrupted).
+
+### Seamless Quota & 5-Hour-Limit Model Failover (`failover.py`)
+
+Enabled by default (`"failover": {"enabled": true}`; disable with `--no-failover` or `"failover": false`), `fast-agent` automatically transitions any role (`plan`, `exec`, `review`, `fix`, `recheck`, `confirm`, `defense_audit`, `steal`, `survey`) to a healthy, installed peer model of matching caliber whenever a provider hits quota exhaustion (`HTTP 429 RESOURCE_EXHAUSTED`, credit/billing cap), a rolling 5-hour session/usage wall (`"You've hit your limit"`, `"5-hour usage limit"`), or approaches `proactive_rotate_after_s` (default 4.5 hours):
+
+- **Zero-pause transition & shared cooldowns:** Quota and rolling-window walls skip transient retry backoff (`0 s` pause), parse explicit reset windows (`resets in 4h 32m`, `resets 11am`, `Retry-After`), and persist shared cooldowns in `<run_dir>/beacons/failover_state.json` so sibling lanes and `--resume` runs pre-route straight to healthy peers without wasting turns on an exhausted provider.
+- **Job-aware caliber matching:** Checks explicit per-role `fallbacks` first, then `failover.peers` (`<tier>:<job>`, `<job>`, `<tier>`, `default`), then built-in caliber peers (`agy` `gemini-4-neon-xhigh`/`high`, `codex` `gpt-6.3-astra` `xhigh`/`high`, `claude` `sonnet` `xhigh`/`high`) while honoring `audit.enforce_capability_parity`, blind-critic isolation, and critic/defense-audit family disjointness (including against a node's post-failover executor family).
+- **Continuity handoff packets (zero lost work):** Writes leak-redacted `<run_dir>/handoffs/<node>_<role>_<seq>.{md,json}` strictly outside `node_dir` (never polluting evidence digests) and prepends the handoff packet to the incoming peer. In-place files in `node_dir` are never wiped across failover, active `fast-worker` GPU jobs are preserved instead of cancelled, and sticky lane switching keeps subsequent nodes warm on the peer's own session until primary recovers.
+
+```json
+"failover": {
+  "enabled": true,
+  "auto_peers": true,
+  "sticky_lane_switch": true,
+  "proactive_rotate_after_s": 16200,
+  "preserve_critic_family_disjoint": "prefer",
+  "max_failovers_per_turn": 3
+}
+```
+
+Per-role explicit overrides live directly on any `models.<role>` (or lane override) via `"fallbacks": [{"provider": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"}]`. Pinning a custom `"binary"` path on a primary role intentionally disables built-in `auto_peers` for that role so test/custom binaries never silently route onto global CLIs (specify explicit `"fallbacks"` or `"peers"` if failover is desired). Both `failover` and `fallbacks` are excluded from `--resume` input digests so you can tune failover policies mid-run without invalidating completed work.
+
+### Dual-Signal Mid-Turn Stall Watchdog (`watchdog.py`)
+
+Add a `"watchdog"` block to `dag.json` to detect wedged turns early without false-killing legitimately long GPU/ANE jobs:
+
+```json
+"watchdog": {"enabled": true, "soft_stall_s": 180, "poll_s": 10, "max_nudges": 1, "check_fast_worker": true}
+```
+
+- Combines active log-size growth and node-directory write activity with a single batched `fast-worker status --json --limit 10000` snapshot per watchdog tick (`job["spec"]["owner"]` plus unowned `node_id` label fallback); running job idle time is computed from `server_time - (last_output_at or started_at)` discounted by `paused_sec`, while queued, pending, paused, and quiescing hardware jobs suppress the stall timer.
+- Escalates silent turns: first `NUDGE` (mid-turn checkpoint + stall-nudge continuation on the saved session), then `ABORT` (fail-closed `ERROR`). Watchdog timings are excluded from resume input digests so they can be tuned freely across `--resume`.
+
+### Divergent Variants & Sealed Holdout Vault (`tournament.py`)
+
+Declare `"variants"` on any node in `dag.json` to expand it automatically at load time into isolated sibling variant nodes (`<ID>__<variant>`) feeding the canonical `<ID>` adjudicator node via `soft_deps` (so one `KILL`ed variant does not abort healthy siblings):
+
+```json
+{
+  "id": "X", "lane": "L0", "prompt_file": "prompts/X.md",
+  "variants": [
+    {"id": "alpha", "prior": "Clean-room minimal design"},
+    {"id": "beta",  "prior": "Generalized reusable design"}
+  ],
+  "adjudicate_prompt": "Grade anonymized snapshots and promote the winner."
+}
+```
+
+Use `SealedHoldoutVault` (per-fixture 16-byte nonce + HMAC tamper verification + permanent `exposed` tracking with `body_group` sibling exposure propagation and `exposure_tallies()` + process-group cleanup on grader timeout), `anonymize_snapshots` (`snap-<sha256>/` with `verdict.json` `node_id` redaction and symlink rejection), and `promote_winner` inside adjudicators to grade candidates blindly and promote the winning artifacts to `<run_dir>/<ID>/`. Configure declarative `"holdout_vault"` / `"reuse_budget"` in `dag.json` (and inspect/seal via `fast-agent vault {status,budget,seal}`) to enforce fail-closed REUSE query/promotion caps (`delta_queries = M` surviving variants per tournament round), scrub `key_env` from agent subprocesses, and surface live holdout tallies in `STATE.md`, `fast-agent status`, and `RunSummary.holdout_status`.
+
+### Typed Experiment Lineage & Dependency-Closure Rollback (`lineage.py`, `beacons.py`)
+
+Use `fast-agent lineage {show,append,audit}` to manage flock-serialized append-only `experiments.jsonl` logs and run structural design-gap audits, and `fast-agent rollback <run_dir> <node_id> --reason ... [--guidance ...] [--dry-run]` to atomically roll back a failed node plus its transitive `hard_deps`/`wait_review_of` downstream closure (archiving stale outputs, dropping poisoned warm sessions on affected lanes, injecting repair guidance into planner/exec reruns, and preserving unaffected sibling branches byte-for-byte).
+
+### Epistemic-Refinement & Anti-Rubber-Stamp Safeguards
+
+`fast-agent` includes seven opt-in and built-in epistemic safeguards derived from multi-agent refinement practice:
+
+- **No zero-anchor LGTMs (`audit.require_review_anchors`):** Set `"require_review_anchors": true` to reject `PASS`/`PASS_WITH_NOTES` reviews lacking non-empty string `inspection_anchors` (file/line/artifact paths actually checked).
+- **Capability-parity guard & provenance ledger (`audit.enforce_capability_parity`):** `fast-agent validate` and `run` compute per-lane `provenance` (`critic_family_disjoint` across executor vs reviewer/fixer/stealer plus `capability_parity_warnings` when a critic uses a lighter tier such as `flash`/`flash_lite`/`haiku`/`mini`/`nano`/`lite`). Setting `"enforce_capability_parity": true` fails validation on parity warnings.
+- **Unchanged confirmation pass (`T5` Fresh Unanchored Critic) & `T5-Reverse` Defense-Attorney Audit (`--defense-audit-on-kill`, `--defense-calibration`):** Set `"fresh_confirm": true` on high-stakes nodes (optionally `"concurrency": {"fresh_confirm_gates": true}`) to run a cold, unanchored critic (`role="confirm"`, `warm_resume=false`, zero board access, no fixer transcript) after review/recheck passes; rejection fails closed. Pair with opt-in `"audit": {"defense_audit_on_kill": true}` (or per-node `"defense_audit_on_kill"` / `fast-agent run|validate --defense-audit-on-kill`, preserved across resume) plus optional `--defense-calibration <json>` (`audit.defense_calibration_path`, exact Clopper–Pearson `k >= 62` / `max_delta = 0.05` / `PPV >= 0.80`), persisted cross-run `EarlyKillNegativeControlMonitor` (`audit.defense_monitor_enabled`), and host-executed `audit.defense_witness_cmd` (killable process group, zero repo edits) to trigger an advisory single-pass blind defense audit on `KILL` nodes (isolated unanchored snapshots, zero board access, never overriding `KILL`), surfaced in `defense_audits/`, `status.md`, `STATE.md`, `fast-agent status`, and `RunSummary.defense_counts`.
+- **`P0`/`P1` severity & corroborated factual refutations:** Reviewers distinguish non-waivable `p0_blockers` from `p1_findings` and check **Simplicity & Dominance** alongside correctness. A fixer may reply with `status: "REFUTED"` plus concrete artifact-anchored `refutations` without mutating node artifacts; the runner verifies no non-`fix.json` artifacts or disallowed git files changed (even across pause/resume) and requires `RECHECK` corroboration before passing.
+- **Holdout `body_group` exposure propagation:** `SealedHoldoutVault.seal(..., body_group="...")` links related fixtures across `holdout`/`reserve` partitions so marking one fixture exposed propagates automatically to siblings and newly sealed members in the same group; inspect remaining capacity with `vault.exposure_tallies()`.
+- **Compaction-safe `< 50`-line `STATE.md`:** Maintained automatically at `<run_dir>/STATE.md` with a Line-1 `STOP — DO NOT READ:` barrier, exec counts, active open `P0`/`P1` tallies, provenance, and stop/deliverability status so resuming agents re-anchor without reading raw transcripts.
+- **Stopping status vs deliverability separation:** `RunSummary` and CLI JSON output separate `stop_status` (`LOCAL_CONVERGENCE`, `BOUNDED_STOP`, `PAUSED`, `STOPPED`) from `deliverability` (`CONVERGED`, `QUALIFIED_PARTIAL`, `INCUMBENT_FALLBACK`, `WITHHELD`).
+
+### Native `tk` Ticket Integration (`tickets.py`)
+
+Consume `.tickets/*.md` tickets, epics, or tag queries directly as DAG entry points and keep ticket status/notes synchronized automatically:
+
+```bash
+# 1. Materialize an editable DAG + prompts from a ticket (expands children & open deps)
+fast-agent from-tk fs-3n29 --out ./work/my_dag --provider agy --steal
+
+# 2. Validate or run directly from a ticket, epic, tag query, or ready queue
+fast-agent validate tk:fs-3n29
+fast-agent validate tk:tag=long-context
+fast-agent run tk:fs-3n29 --provider agy --steal
+fast-agent run tk:fs-3n29 --tk-auto-close
+```
+
+- **Host-workflow one-liner:** `await run_dag_in_workflow("tk:fs-3n29", agent_factory=agent, log_fn=log, phase_fn=phase, auto_close=False)` compiles and runs the ticket DAG natively inside an interactive workflow host.
+- **Inline `dag.json` entry point:** Add `"from_tickets": {"ids": ["fs-3n29"]}` (or `"selector": "tk:ready"` / `"tag": "meta-pass"`) inside `dag.json`; the resolved expansion is frozen to `<run_dir>/from_tickets.resolved.json` so `--resume` and `fast-agent resume` remain deterministic even after ticket status/notes update.
+- **Host-managed lifecycle (`TicketSync`):** Transitions `open -> in_progress` via `tk start` on node start, appends deduplicated, leak-sanitized notes (`$HOME` redaction + markdown-heading escaping) via `tk add-note` after review/confirm settle (including optional `"ticket_note"` from `verdict.json` and `/steal` harvests), and optionally closes tickets (`--tk-auto-close` / `"tickets": {"auto_close": true}`) ONLY when every linked node passes exec, audit, review, and fresh-confirm cleanly without manual override or upstream invalidation.
+- **Zero-bypass `forbid_repo_edits`:** Host `TicketSync` refreshes `_git_baseline` strictly per untampered ticket file under lock, so unauthorized edits to `.tickets/` by read-only agents still fail closed unless `"tickets": {"allow_agent_edits": true}` is set.
+
+### Normalized Agent Telemetry (`telemetry.py`)
+
+`DagRunner`, `SubprocessProviderBackend`, and `AsyncAgentBackend` automatically capture normalized per-turn telemetry across `claude`, `codex`, `agy` CLI, and native async workflow runs—writing leak-redacted, strict-JSON `<run_dir>/telemetry.jsonl` and `<run_dir>/telemetry_summary.json` (plus optional cross-run SQLite mirroring to `$HOME/.local/state/fast-agent/telemetry.db` with `0600` permissions). Raw prompts, model responses, secrets, and raw `$HOME` paths are never stored, and telemetry I/O errors degrade cleanly without failing a DAG run.
+
+```bash
+# Inspect one run (new telemetry.jsonl or legacy events.jsonl-only run_dir, or run_id)
+fast-agent telemetry run ./my_dag/run [--json] [--pricing-file ./pricing.json] [--db ./telemetry.db]
+
+# Compare 2+ runs (different DAG configs, 1-agent vs multi-agent lanes, warm vs fresh reviews)
+fast-agent telemetry compare ./run_a ./run_b [--json] [--pricing-file ./pricing.json] [--db ./telemetry.db]
+
+# Cross-run history & grouped rollups from the SQLite ledger
+fast-agent telemetry history --since 7d --group-by config [--limit 20] [--json] [--db ./telemetry.db]
+fast-agent telemetry history --since 30d --group-by warm   # also: none|config|lanes|provider|role|warm
+
+# Read-only scan of local Claude, Codex, and agy transcripts (incl. solo vs multi-agent trees)
+fast-agent telemetry scan --since 24h --provider all [--cwd "$PWD"] [--json] [--pricing-file ./pricing.json]
+```
+
+- **Provider normalization:** Codex `input_tokens` (which includes `cached_input_tokens`) is normalized to `uncached_input_tokens = max(0, input_tokens - cached_input_tokens)`; Claude `result.usage` / `modelUsage` (plus deduplicated `assistant` fallback on interrupted streams) tracks `cache_write` (`5m`/`1h`) and `reported_cost_usd` separately from approximate `estimated_cost_usd`; `agy` CLI and native workflow turns extract exact per-turn deltas via byte-offset cursors with zero double-counting across warm resumes (`AGY_BRAIN_DIR` overrides auto-discovery).
+- **Configuration & environment variables:**
+  - `FAST_AGENT_TELEMETRY=0` disables SQLite ledger writes cleanly.
+  - `FAST_AGENT_TELEMETRY_DB=/path/to/telemetry.db` overrides the default `$HOME/.local/state/fast-agent/telemetry.db` ledger path.
+  - `$HOME/.config/fast-agent/pricing.json` (or `--pricing-file PATH`) overrides the built-in approximate per-1M-token USD rate table; unknown models report `estimated_cost_usd: null` (`n/a`) rather than fabricated guesses, and CLI output labels `(reported)` vs `(est)` transparently.
+
+## Agent Instructions
+
+- **Turnkey kickoff protocol:** See [skills/fast-agent-kickoff/SKILL.md](skills/fast-agent-kickoff/SKILL.md) (`/fast-agent-kickoff`) for the end-to-end Coordinator runbook that turns a user goal, `tk:` ticket/epic/tag, `dag.json`, or paused run into a validated, live `fast-agent` DAG via native async workflow DI or CLI.
+- **Reference & troubleshooting guide:** See [skills/fast-agent/SKILL.md](skills/fast-agent/SKILL.md) (`/fast-agent`) for architecture principles, manifest/beacon details, and common pitfalls.

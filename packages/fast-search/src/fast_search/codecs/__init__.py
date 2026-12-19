@@ -1,4 +1,4 @@
-"""Compressed vector codecs for `.vpack v3` and standalone search (`OSQ`, `PQ4D`, `GW1B`, `E8`, `Packed10`, `Grouped9`)."""
+"""Compressed vector codecs for `.vpack v3` and standalone search (`OSQ`, `PQ4D`, `GW1B`, `E8`, `L5`, `Packed10`, `Grouped9`)."""
 
 from __future__ import annotations
 

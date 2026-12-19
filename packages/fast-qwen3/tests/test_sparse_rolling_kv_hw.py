@@ -1,4 +1,16 @@
-"""Live Apple Silicon Metal 4 Placement Sparse (`MTLSparsePageSize16`) hardware tests for `RollingKVCache` & `RollingHybridCache`."""
+"""Live Apple Silicon Metal 4 Placement Sparse (`MTLSparsePageSize16`) hardware tests for `RollingKVCache` & `RollingHybridCache`.
+
+Covers `fs-h681` invariants under both `MTL_DEBUG_LAYER=0` and `MTL_DEBUG_LAYER=1`:
+  - `0.0 ULP` bit-exact SDPA & Flash-Decode parity vs contiguous across `B in {1, 2, 4, 8, 16}` up to `L = 16384`,
+  - Zero-copy cross-slot & `PrefixTree` (`SparsePrefixPagesChunk`) aliasing with mandatory `MTLSharedEvent` fences,
+  - True GPU Copy-on-Write on aliased pages (exact-length `st = len - 1` & mid-page `st = 13` writes),
+  - Lazy growable/shrinkable `MTLHeap` slabs (`0 B` at init, shrinks back to `0` on `trim_empty_slabs`),
+  - Zero-leak `close()` (`live_sparse_array_count() == 0`),
+  - Continuous `mx.async_eval` pipelined decode (`B=8`, 32 steps, zero `.item()` sync) + immediate physical page reuse,
+  - Cross-pool `SparsePrefixPagesChunk` rejection & `extract_b1_cache` alias fence parity,
+  - Zero-env-var cached `.so` discovery (`FAST_SILICON_NANOBIND_DIR` unset),
+  - End-to-end `RollingHybridCache` & `run_qwen3_decode_rolling` parity on a tiny `FastQwen3Model`.
+"""
 
 from __future__ import annotations
 

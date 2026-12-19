@@ -735,17 +735,23 @@ impl Tier0QueryHandle {
                 "encodeSparseQuery requires an FSBPE001 tokenizer",
             ));
         };
-        let cap = max_terms as usize;
-        let base = enc.encode_query(bpe, text, cap);
+        let out_cap = out_term_ids.len().min(out_term_weights.len());
+        if out_cap == 0 {
+            return Ok(0);
+        }
+        let req_cap = max_terms as usize;
+        let eff_cap = if req_cap == 0 {
+            out_cap
+        } else {
+            req_cap.min(out_cap)
+        };
+        let base = enc.encode_query(bpe, text, eff_cap);
         let final_terms = if let Some(ref lut) = self.lut_max {
-            lut.expand(text, &base, cap)
+            lut.expand(text, &base, eff_cap)
         } else {
             base
         };
-        let n = final_terms
-            .len()
-            .min(out_term_ids.len())
-            .min(out_term_weights.len());
+        let n = final_terms.len().min(out_cap);
         for i in 0..n {
             out_term_ids[i] = final_terms[i].0;
             out_term_weights[i] = final_terms[i].1;

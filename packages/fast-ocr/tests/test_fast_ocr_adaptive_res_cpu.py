@@ -105,7 +105,7 @@ def test_rotated_sideways_dense_financial_and_payroll_scans_keep_standard_cap(ro
 
 
 def test_rotated_owner_decision_precedence_preserved() -> None:
-    """`tiny_font_scan` keeps 8.39M and `low_confidence_escape` keeps 16.78M precedence even on rotated pages."""
+    """`tiny_font_scan` keeps 8.39M (`fs-1qor`) and `low_confidence_escape` keeps 16.78M precedence even on rotated pages."""
     tiny_rot_pa = _mk_page_analysis(
         width=2000,
         height=3200,

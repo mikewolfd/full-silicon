@@ -549,7 +549,7 @@ def test_operator_chains_escalate_vision_lines_but_not_native_text() -> None:
     def line(text: str, x0: float, y0: float, x1: float, y1: float) -> OCRLine:
         return OCRLine(text=text, confidence=1.0, box=OCRBox(x0, y0, x1, y1))
 
-
+    # Vision lines of a vector-equation slide (fs-e9sk, PPT_ch7_page_057): the operands read as plain text, the
     # one `=` is not algebraic and no other math glyph survives, so only the operator chains flag the page.
     slide_lines = [
         line("Given any set of m vectors a(1) ..., a(m) (with the same", 0.06, 0.19, 0.85, 0.25),
@@ -576,7 +576,7 @@ def test_display_equation_bands_escalate_but_code_specs_and_legends_do_not() -> 
     def line(text: str, y0: float) -> OCRLine:
         return OCRLine(text=text, confidence=1.0, box=OCRBox(0.2, y0, 0.8, y0 + 0.02))
 
-
+    # PureDocBench academic_paper_012 (fs-97l8): two display equations, one per band, each with a single
     # surviving anchor at full confidence - the glyph/operator-chain counters never reach their thresholds.
     paper_lines = [
         line("The reduction of HAuC14 by ascorbic acid proceeds via the following net reaction:", 0.50),
@@ -591,7 +591,7 @@ def test_display_equation_bands_escalate_but_code_specs_and_legends_do_not() -> 
     assert "formula_or_math" not in native.escalation_reasons
 
     # Code listings (kwarg `=` and dotted identifiers), datasheet spec cells, bare figure-legend labels,
-
+    # and API migration rows must not read as display equations (fs-97l8 false-fire testbed).
     for texts in (
         ["nn.Conv2d(64, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(),",
          "self.classifier = nn.Sequential(nn.Linear(256, 10))"],
@@ -3002,7 +3002,7 @@ def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: p
 def test_ovis_retry_loop_breaker_reuses_vit_and_flicker_hysteresis_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify retry_loop_breaker reuses ViT on uncropped retries, keeps flicker hysteresis, and preserves GPU fast-path parity."""
+    """Verify retry_loop_breaker reuses ViT on uncropped retries, keeps flicker hysteresis, and preserves GPU fast-path parity (fs-kjnd)."""
     import fast_ocr.ovis_engine as oe
 
     prefix = list(range(200, 240))
@@ -3503,3 +3503,8 @@ def test_ovis_vertical_split_retry_and_loop_recovery_never_recurse_cpu(
     # Strictly bounded: initial (True, 0, 0) -> vsplit retry (False, 1, 0) -> loop recovery (False, 1, 1) -> done!
     assert calls == [(True, 0, 0), (False, 1, 0), (False, 1, 1)]
     assert "vertical_split_b1_fallback" not in res.metadata
+
+
+
+
+

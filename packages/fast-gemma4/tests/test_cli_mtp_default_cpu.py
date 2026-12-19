@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for: `fast-gemma4` CLI `mtp_drafter='auto'` default & `--no-mtp-drafter` opt-out."""
+"""Pure-CPU unit tests for `fs-5blk`: `fast-gemma4` CLI `mtp_drafter='auto'` default & `--no-mtp-drafter` opt-out."""
 
 from __future__ import annotations
 

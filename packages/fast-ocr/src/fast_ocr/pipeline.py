@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import atexit
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+import hashlib
 import inspect
 import io
+import json
 import math
 import multiprocessing
 from multiprocessing import shared_memory
@@ -107,6 +109,205 @@ _VALID_OUTPUT_FORMATS = frozenset({"markdown", "raw", "text"})
 _VALID_TABLE_MODES = frozenset({"gfm", "html", "hybrid"})
 _VALID_SPECULATIVE_MODES = frozenset({"auto", "off", "self", "vision+self"})
 _VALID_LEVELS = frozenset({"accurate", "fast"})
+
+_NONE_SCHEMA_SUFFIX_KEY: str = "__none__"
+_DEFAULT_BATCH_SUFFIX_MAX_SLOTS: int = 4
+_MAX_BATCH_SUFFIX_SLOTS: int = 8
+_DEFAULT_BATCH_SUFFIX_MAX_BYTES_PER_TREE: int = 4 * 1024 * 1024  # 4 MiB hard cap per tree
+_DEFAULT_BATCH_SUFFIX_MAX_BYTES_TOTAL: int = 16 * 1024 * 1024  # 16 MiB hard cap across pool
+
+
+def _validate_tenant_id(tenant_id: Any) -> str:
+    """Validate an explicit single-tenant identifier (fail closed on None/empty/whitespace/non-str)."""
+    if not isinstance(tenant_id, str):
+        raise ValueError(
+            f"tenant_id must be a non-empty, non-whitespace str, got {type(tenant_id).__name__}"
+        )
+    norm = tenant_id.strip()
+    if not norm:
+        raise ValueError("tenant_id must be a non-empty, non-whitespace str")
+    return norm
+
+
+def _validate_batch_suffix_limits(
+    *,
+    max_slots: int,
+    max_bytes_per_tree: int | None = None,
+) -> tuple[int, int | None]:
+    """Validate bounded LRU pool limits (`1 <= max_slots <= 8`, positive int `max_bytes_per_tree`)."""
+    if isinstance(max_slots, bool) or not isinstance(max_slots, int) or not (1 <= max_slots <= _MAX_BATCH_SUFFIX_SLOTS):
+        raise ValueError(
+            f"max_slots must be an int in [1, {_MAX_BATCH_SUFFIX_SLOTS}], got {max_slots!r}"
+        )
+    if max_bytes_per_tree is not None:
+        if (
+            isinstance(max_bytes_per_tree, bool)
+            or not isinstance(max_bytes_per_tree, int)
+            or max_bytes_per_tree <= 0
+        ):
+            raise ValueError(
+                f"max_bytes_per_tree must be a positive int, got {max_bytes_per_tree!r}"
+            )
+    return max_slots, max_bytes_per_tree
+
+
+def _json_schema_default(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    raise TypeError(
+        f"Schema value of type {type(obj).__name__} is not canonical JSON-serializable"
+    )
+
+
+def _canonical_schema_sha256(schema: Any) -> str:
+    """Return `'__none__'` for `None` or canonical SHA-256 hex digest for JSON/dict/Pydantic schemas."""
+    if schema is None:
+        return _NONE_SCHEMA_SUFFIX_KEY
+    schema_obj: Any
+    if isinstance(schema, str):
+        if not schema.strip():
+            raise ValueError("schema JSON string must be non-empty")
+        schema_obj = json.loads(schema)
+    elif isinstance(schema, dict):
+        schema_obj = schema
+    elif isinstance(schema, Mapping):
+        schema_obj = dict(schema)
+    elif isinstance(schema, type):
+        mjs = getattr(schema, "model_json_schema", None)
+        if callable(mjs):
+            schema_obj = mjs()
+        else:
+            v1_schema = getattr(schema, "schema", None)
+            if callable(v1_schema):
+                schema_obj = v1_schema()
+            else:
+                raise TypeError(
+                    f"Schema class {schema.__name__!r} is not JSON-schema serializable"
+                )
+    else:
+        mjs = getattr(schema, "model_json_schema", None)
+        if callable(mjs):
+            schema_obj = mjs()
+        else:
+            v1_schema = getattr(schema, "schema", None)
+            if callable(v1_schema):
+                schema_obj = v1_schema()
+            elif isinstance(schema, (bool, int, float, list, tuple)):
+                schema_obj = schema
+            else:
+                raise TypeError(
+                    f"Unsupported schema of type {type(schema).__name__}; expected None, Mapping, JSON str, or Pydantic model"
+                )
+    canonical = json.dumps(
+        schema_obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+        default=_json_schema_default,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def structured_suffix_cache_key(
+    *,
+    tenant_id: str,
+    schema: Any,
+    output_format: str,
+    table_mode: str,
+    strict_markdown_grammar: bool,
+) -> tuple[str, str, str, str, bool]:
+    """Build a canonical single-tenant `(tenant_id, schema_sha256, output_format, table_mode, strict_md)` key (`fs-0a77`).
+
+    Pure stdlib (`< 10 us`, zero MLX import). Fails closed with `ValueError`/`TypeError` on
+    empty/whitespace/non-`str` `tenant_id` or uncanonicalizable schemas instead of silently colliding.
+    """
+    norm_tenant = _validate_tenant_id(tenant_id)
+    if not isinstance(output_format, str) or not output_format.strip():
+        raise ValueError(f"output_format must be a non-empty str, got {output_format!r}")
+    if not isinstance(table_mode, str) or not table_mode.strip():
+        raise ValueError(f"table_mode must be a non-empty str, got {table_mode!r}")
+    if not isinstance(strict_markdown_grammar, bool):
+        raise ValueError(
+            f"strict_markdown_grammar must be a bool, got {strict_markdown_grammar!r}"
+        )
+    return (
+        norm_tenant,
+        _canonical_schema_sha256(schema),
+        output_format.strip().lower(),
+        table_mode.strip().lower(),
+        strict_markdown_grammar,
+    )
+
+
+def order_batch_by_structured_suffix_key(
+    *,
+    tenant_id: str,
+    schemas: Sequence[Any] | None = None,
+    output_formats: str | Sequence[str] = "markdown",
+    table_modes: str | Sequence[str] = DEFAULT_TABLE_MODE,
+    strict_markdown_grammars: bool | Sequence[bool] = False,
+) -> tuple[list[int], list[int]]:
+    """Stably group single-tenant batch indices by `(schema_sha256, output_format, table_mode, strict_md)`.
+
+    Returns `(order, inverse_order)` where:
+      - `grouped = [items[i] for i in order]` places identical structured suffix keys contiguously
+        in first-appearance bucket order while preserving exact relative order within each bucket.
+      - `restored = [grouped_outputs[pos] for pos in inverse_order]` restores exact original input order.
+    """
+    norm_tenant = _validate_tenant_id(tenant_id)
+    if schemas is not None and isinstance(schemas, (str, bytes, Mapping)):
+        raise TypeError("schemas must be a Sequence of per-item schemas, not a single schema object")
+
+    seq_lengths: list[int] = []
+    if schemas is not None:
+        seq_lengths.append(len(schemas))
+    fmt_is_seq = not isinstance(output_formats, str)
+    if fmt_is_seq:
+        if isinstance(output_formats, bytes):
+            raise TypeError("output_formats must be a str or Sequence[str], not bytes")
+        seq_lengths.append(len(output_formats))
+    tmode_is_seq = not isinstance(table_modes, str)
+    if tmode_is_seq:
+        if isinstance(table_modes, bytes):
+            raise TypeError("table_modes must be a str or Sequence[str], not bytes")
+        seq_lengths.append(len(table_modes))
+    strict_is_seq = not isinstance(strict_markdown_grammars, bool)
+    if strict_is_seq:
+        if isinstance(strict_markdown_grammars, (str, bytes)) or not isinstance(strict_markdown_grammars, Sequence):
+            raise TypeError("strict_markdown_grammars must be a bool or Sequence[bool]")
+        seq_lengths.append(len(strict_markdown_grammars))
+
+    if not seq_lengths:
+        raise ValueError(
+            "Provide at least one sequence argument (schemas, output_formats, table_modes, or strict_markdown_grammars)"
+        )
+    n = seq_lengths[0]
+    if any(length != n for length in seq_lengths[1:]):
+        raise ValueError(f"Mismatched per-item sequence lengths: {seq_lengths}")
+    if n == 0:
+        return [], []
+
+    buckets: dict[tuple[str, str, str, str, bool], list[int]] = {}
+    for idx in range(n):
+        sc_i = schemas[idx] if schemas is not None else None
+        fmt_i = output_formats[idx] if fmt_is_seq else output_formats  # type: ignore[index]
+        tmode_i = table_modes[idx] if tmode_is_seq else table_modes  # type: ignore[index]
+        strict_i = strict_markdown_grammars[idx] if strict_is_seq else strict_markdown_grammars  # type: ignore[index]
+        key_i = structured_suffix_cache_key(
+            tenant_id=norm_tenant,
+            schema=sc_i,
+            output_format=fmt_i,
+            table_mode=tmode_i,
+            strict_markdown_grammar=strict_i,
+        )
+        buckets.setdefault(key_i, []).append(idx)
+
+    order: list[int] = [orig_idx for grp in buckets.values() for orig_idx in grp]
+    inverse: list[int] = [0] * n
+    for grouped_pos, orig_idx in enumerate(order):
+        inverse[orig_idx] = grouped_pos
+    return order, inverse
 
 _NATIVE_MIN_CHARS = 80
 _NATIVE_OUTLINED_TEXT_MAX_PATHS = 200
@@ -965,7 +1166,7 @@ def _is_clean_two_column_native_prose(
         ):
             return True
 
-
+    # Body-band 2-column born-digital prose path (fs-42jv): handles clean vector-free 2-col prose
     # where a 3-part running header/footer inflates `estimated_columns` to 3 (`multi_column_table`)
     # and/or small born-digital typography triggers `tiny_font_scan`.
     if page.path_count > 10 or native_pa.currency_hits > 4:
@@ -1059,7 +1260,7 @@ class AutoOCRPipeline:
         vision_ocr: Any | None = None,
         ovis_engine: Any | None = None,
         draft_k: int = 4,
-        cross_page_suffix: bool = True,
+        cross_page_suffix: bool = False,
         languages: tuple[str, ...] = ("en-US",),
         max_tokens: int = 8192,
         loop_breaker: bool = False,
@@ -1130,6 +1331,12 @@ class AutoOCRPipeline:
         self.draft_k: int = max(1, int(draft_k))
         self.cross_page_suffix: bool = bool(cross_page_suffix)
         self._active_pdf_doc_scope: bool = False
+        self._active_batch_suffix_tenant_id: str | None = None
+        self._active_batch_suffix_depth: int = 0
+        self._active_batch_suffix_max_slots: int = _DEFAULT_BATCH_SUFFIX_MAX_SLOTS
+        self._active_batch_suffix_max_bytes_per_tree: int | None = None
+        self._batch_suffix_ovis_stack: ExitStack | None = None
+        self._batch_suffix_attached_ovis_id: int | None = None
         self.languages: tuple[str, ...] = tuple(languages)
         self.max_tokens: int = max(1, int(max_tokens))
         self.loop_breaker: bool = bool(loop_breaker)
@@ -1196,7 +1403,10 @@ class AutoOCRPipeline:
             raise ValueError(
                 "conformal_grid_size requires target_unescalated_risk (CLI: --max-error-rate) to be set."
             )
-        if eff_conformal_delta != DEFAULT_CONFORMAL_DELTA and eff_conformal_guarantee == "marginal_split_crc":
+        if eff_conformal_delta != DEFAULT_CONFORMAL_DELTA and eff_conformal_guarantee in (
+            "marginal_split_crc",
+            "score_sdr_ebh",
+        ):
             raise ValueError(
                 "conformal_delta requires conformal_guarantee='pac_conditional_rcps' or 'pac_conditional_dkw'."
             )
@@ -1232,8 +1442,22 @@ class AutoOCRPipeline:
         self._vision: Any | None = vision_ocr
         self._ovis: Any | None = ovis_engine
 
+    def _detach_batch_suffix_from_ovis(self, *, recreate_if_active: bool = True) -> None:
+        """Exit and drop the current `ExitStack` so released Ovis engines are immediately GC-eligible."""
+        stack = getattr(self, "_batch_suffix_ovis_stack", None)
+        self._batch_suffix_ovis_stack = None
+        self._batch_suffix_attached_ovis_id = None
+        if stack is not None:
+            try:
+                stack.close()
+            except Exception:
+                pass
+        if recreate_if_active and getattr(self, "_active_batch_suffix_tenant_id", None) is not None:
+            self._batch_suffix_ovis_stack = ExitStack()
+
     def _release_ovis_engine(self) -> None:
         """Close and drop the cached OvisOCR engine before sequential Qwen4 VLM handoff (24 GB safe)."""
+        self._detach_batch_suffix_from_ovis(recreate_if_active=True)
         ovis = getattr(self, "_ovis", None)
         if ovis is not None:
             close_fn = getattr(ovis, "close", None)
@@ -1253,14 +1477,26 @@ class AutoOCRPipeline:
             except Exception:
                 pass
 
+    @staticmethod
+    def _evaluate_conformal_rule_batch(
+        rule: Any,
+        results: Sequence[OCRResult],
+    ) -> tuple[list[Any], Any | None]:
+        eval_batch = getattr(rule, "evaluate_batch", None)
+        if callable(eval_batch):
+            return eval_batch(results)
+        return [rule.evaluate_result(res) for res in results], None
+
     def _run_conformal_escalation_and_qwen4(
         self,
         results: list[OCRResult],
         sources: Sequence[str | Path | Image.Image | np.ndarray],
         *,
         vision_texts: Sequence[str | None] | None = None,
+        _precomputed_decisions: Sequence[Any] | None = None,
+        _precomputed_sdr: Any | None = None,
     ) -> list[OCRResult]:
-        """Evaluate Split-CRC decisions and optionally hand off flagged pages to Qwen4."""
+        """Evaluate conformal (`Split-CRC`, `PAC`, or batch `SCoRE-SDR + e-BH`) decisions and optionally hand off flagged pages to Qwen4 (`fs-xtav`)."""
         rule = self.conformal_escalation_rule
         if rule is None or not results:
             return results
@@ -1274,13 +1510,18 @@ class AutoOCRPipeline:
                 f"vision_texts ({len(vision_texts)}) and results ({len(results)}) must have the same length"
             )
 
-        # Evaluate Split-CRC on every page (`region_routing` / `hybrid_native` results lacking
-        # page-level `logprob_confidence` fail closed by design to preserve risk control).
+        # Evaluate conformal rule across the batch (`score_sdr_ebh` runs joint batch e-BH;
+        # `region_routing` / `hybrid_native` results lacking page-level `logprob_confidence`
+        # fail closed by design to preserve finite-sample risk control).
+        if _precomputed_decisions is not None:
+            decisions = list(_precomputed_decisions)
+            sdr_result = _precomputed_sdr
+        else:
+            decisions, sdr_result = self._evaluate_conformal_rule_batch(rule, results)
         annotated: list[OCRResult] = []
         flagged: list[tuple[int, str]] = []
         ovis_pages = 0
-        for idx, res in enumerate(results):
-            dec = rule.evaluate_result(res)
+        for idx, (res, dec) in enumerate(zip(results, decisions)):
             if dec.evaluated:
                 ovis_pages += 1
                 meta = dict(res.metadata)
@@ -1298,6 +1539,8 @@ class AutoOCRPipeline:
             "reasons": {i: r for i, r in flagged},
             "conformal": rule.summary_dict(),
         }
+        if sdr_result is not None:
+            summary["score_sdr_batch"] = sdr_result.to_dict()
         self.last_conformal_escalation_summary = summary
 
         if not self.escalate_qwen4:
@@ -1351,7 +1594,7 @@ class AutoOCRPipeline:
         *,
         vision_texts: Sequence[str | None] | None = None,
     ) -> list[OCRResult]:
-        """Opt-in sequential hard-page escalation via `fast_shared.vlm_escalation`."""
+        """Opt-in sequential hard-page escalation via `fast_shared.vlm_escalation` (`fs-xtav` / `fs-ahy3`)."""
         if not results:
             return results
         if self.conformal_escalation_rule is not None:
@@ -1443,16 +1686,98 @@ class AutoOCRPipeline:
             else:
                 filtered = {k: v for k, v in candidates.items() if v is not None}
             self._ovis = FastOvisOCREngine(**filtered)
-            if getattr(self, "_active_pdf_doc_scope", False) and self.cross_page_suffix:
+            if getattr(self, "_active_batch_suffix_tenant_id", None) is not None:
+                self._attach_batch_suffix_to_ovis(self._ovis)
+            elif getattr(self, "_active_pdf_doc_scope", False) and self.cross_page_suffix:
                 begin_fn = getattr(self._ovis, "begin_document", None)
                 if callable(begin_fn):
                     begin_fn(reset=True)
         return self._ovis
 
+    def _attach_batch_suffix_to_ovis(self, ovis: Any) -> None:
+        """Attach an already-open single-tenant structured batch suffix scope to `ovis` without eager loading."""
+        tenant_id = getattr(self, "_active_batch_suffix_tenant_id", None)
+        stack = getattr(self, "_batch_suffix_ovis_stack", None)
+        if tenant_id is None or stack is None:
+            return
+        if getattr(self, "_batch_suffix_attached_ovis_id", None) == id(ovis):
+            return
+        scope_fn = getattr(ovis, "structured_batch_suffix_scope", None)
+        if not callable(scope_fn):
+            return
+        candidates: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "max_slots": int(getattr(self, "_active_batch_suffix_max_slots", _DEFAULT_BATCH_SUFFIX_MAX_SLOTS)),
+        }
+        max_b = getattr(self, "_active_batch_suffix_max_bytes_per_tree", None)
+        if max_b is not None:
+            candidates["max_bytes_per_tree"] = int(max_b)
+        kw = _filter_accepted_kwargs(scope_fn, candidates)
+        stack.enter_context(scope_fn(**kw))
+        self._batch_suffix_attached_ovis_id = id(ovis)
+
+    @contextmanager
+    def structured_batch_suffix_scope(
+        self,
+        *,
+        tenant_id: str,
+        max_slots: int = _DEFAULT_BATCH_SUFFIX_MAX_SLOTS,
+        max_bytes_per_tree: int | None = None,
+    ) -> Iterator[None]:
+        """Single-tenant `(schema_hash, mode)` bounded `SessionSuffixTree` reuse scope (`fs-0a77`).
+
+        Lazy-safe: never eagerly constructs `FastOvisOCREngine` or imports MLX when `_ovis` is not
+        loaded yet. Re-entrant strictly for the identical `tenant_id` (nested mismatched tenants
+        fail closed with `ValueError`). All pooled trees are deterministically wiped on outer exit.
+        """
+        norm_tenant = _validate_tenant_id(tenant_id)
+        eff_slots, eff_max_b = _validate_batch_suffix_limits(
+            max_slots=max_slots,
+            max_bytes_per_tree=max_bytes_per_tree,
+        )
+        active_tenant = getattr(self, "_active_batch_suffix_tenant_id", None)
+        depth = int(getattr(self, "_active_batch_suffix_depth", 0))
+        if active_tenant is not None or depth > 0:
+            if active_tenant != norm_tenant:
+                raise ValueError(
+                    f"Cannot nest structured_batch_suffix_scope for tenant {norm_tenant!r} "
+                    f"inside active tenant {active_tenant!r}"
+                )
+            self._active_batch_suffix_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._active_batch_suffix_depth = max(0, int(getattr(self, "_active_batch_suffix_depth", 1)) - 1)
+            return
+
+        self._active_batch_suffix_tenant_id = norm_tenant
+        self._active_batch_suffix_depth = 1
+        self._active_batch_suffix_max_slots = eff_slots
+        self._active_batch_suffix_max_bytes_per_tree = eff_max_b
+        self._batch_suffix_ovis_stack = ExitStack()
+        self._batch_suffix_attached_ovis_id = None
+        try:
+            if getattr(self, "_ovis", None) is not None:
+                self._attach_batch_suffix_to_ovis(self._ovis)
+            yield
+        finally:
+            try:
+                self._detach_batch_suffix_from_ovis(recreate_if_active=False)
+            finally:
+                self._batch_suffix_ovis_stack = None
+                self._batch_suffix_attached_ovis_id = None
+                self._active_batch_suffix_tenant_id = None
+                self._active_batch_suffix_depth = 0
+                self._active_batch_suffix_max_slots = _DEFAULT_BATCH_SUFFIX_MAX_SLOTS
+                self._active_batch_suffix_max_bytes_per_tree = None
+
     @contextmanager
     def _ovis_document_suffix_scope(self) -> Iterator[None]:
         """Per-PDF document suffix-tree scope (zero eager VLM load; always resets on PDF exit)."""
-        if not getattr(self, "cross_page_suffix", True):
+        if not getattr(self, "cross_page_suffix", False):
+            yield
+            return
+        if getattr(self, "_active_batch_suffix_tenant_id", None) is not None:
             yield
             return
         if getattr(self, "_active_pdf_doc_scope", False):
@@ -1635,7 +1960,7 @@ class AutoOCRPipeline:
                 eff_sources,
                 page_indices,
                 output_format=output_format,
-                workers=4,
+                workers=None,
             )
             if par is not None:
                 if deskew_metas is None and norm_metas is None:
@@ -2540,7 +2865,13 @@ class AutoOCRPipeline:
         vision_texts: Mapping[int, str] | None = None,
         pdf_owner: PDFiumRenderOwner | None = None,
     ) -> list[OCRResult]:
-        'Opt-in (`confidence_escalate_dpi` set): re-render flagged low-confidence VLM pages at higher DPI.'
+        """Opt-in (`confidence_escalate_dpi` set): re-render flagged low-confidence VLM pages at higher DPI.
+
+        Uses `mean_logprob < confidence_escalate_threshold` plus zero-overhead localized
+        `min_window_margin < confidence_escalate_min_window_margin` (`fs-iz0d`: `+18.2 pp`
+        all-error recall and `+50.0 pp` confident-error recall on disjoint `N=68` at `0/40` new
+        clean FPs), plus strictly opt-in `confidence_escalate_word_disagree` (default `None`).
+        """
         esc_dpi = getattr(self, "confidence_escalate_dpi", None)
         if esc_dpi is None or int(esc_dpi) <= int(base_dpi) or not results:
             return list(results)
@@ -2555,12 +2886,18 @@ class AutoOCRPipeline:
         wd_thresh = float(wd_thresh_raw) if wd_thresh_raw is not None else None
 
         conformal_rule = getattr(self, "conformal_escalation_rule", None)
+        conformal_decisions = (
+            self._evaluate_conformal_rule_batch(conformal_rule, results)[0]
+            if conformal_rule is not None
+            else None
+        )
         flagged_pos: list[int] = []
         flagged_idxs: list[int] = []
         prior_info: dict[int, dict[str, Any]] = {}
         for pos, r in enumerate(results):
             if conformal_rule is not None:
-                dec = conformal_rule.evaluate_result(r)
+                assert conformal_decisions is not None
+                dec = conformal_decisions[pos]
                 if not dec.evaluated or not dec.should_escalate:
                     continue
                 conf = r.metadata.get("logprob_confidence")
@@ -2797,7 +3134,7 @@ class AutoOCRPipeline:
         eff_triage: int | None,
         batch_size: int,
     ) -> bool:
-        """Gate bounded 3-stage PDF streaming, preserving test monkeypatches and single-wave bypass."""
+        """Gate bounded 3-stage PDF streaming (`fs-hrag`), preserving test monkeypatches and single-wave bypass."""
         if not stream_pdf:
             return False
         # Gate low-DPI triage off streaming: serial low-DPI triage is already ~9x smaller in RAM and
@@ -2866,9 +3203,14 @@ class AutoOCRPipeline:
             return self._maybe_escalate_qwen4_pages(results, [], vision_texts=vision_texts)
 
         flagged_positions: list[int] = []
+        pre_decisions: list[Any] | None = None
+        pre_sdr: Any | None = None
         if self.conformal_escalation_rule is not None:
-            for pos, res in enumerate(results):
-                if self.conformal_escalation_rule.evaluate_result(res).should_escalate:
+            pre_decisions, pre_sdr = self._evaluate_conformal_rule_batch(
+                self.conformal_escalation_rule, results
+            )
+            for pos, dec in enumerate(pre_decisions):
+                if dec.should_escalate:
                     flagged_positions.append(pos)
         else:
             for pos, res in enumerate(results):
@@ -3014,18 +3356,44 @@ class AutoOCRPipeline:
         flagged_set = set(flagged_positions)
         merged_conf: dict[str, Any] | None = None
         merged_qwen: dict[str, Any] | None = None
+        is_batch_score_sdr = (
+            self.conformal_escalation_rule is not None
+            and getattr(self.conformal_escalation_rule, "guarantee_type", None) == "score_sdr_ebh"
+            and pre_decisions is not None
+        )
         # First annotate unflagged pages if conformal rule is active.
         unflagged = [p for p in range(total_pages) if p not in flagged_set]
         if unflagged and self.conformal_escalation_rule is not None:
-            un_res = [out[p] for p in unflagged]
-            un_vis = [vision_texts[p] for p in unflagged] if vision_texts is not None else None
-            self.last_conformal_escalation_summary = None
-            self.last_qwen4_escalation_summary = None
-            ann_un = self._maybe_escalate_qwen4_pages(un_res, [None] * len(un_res), vision_texts=un_vis)  # type: ignore[arg-type]
-            merged_conf = _merge_summary(merged_conf, self.last_conformal_escalation_summary, unflagged, total_pages)
-            merged_qwen = _merge_summary(merged_qwen, self.last_qwen4_escalation_summary, unflagged, total_pages)
-            for p, r in zip(unflagged, ann_un):
-                out[p] = r
+            if is_batch_score_sdr:
+                assert pre_decisions is not None
+                un_ovis = 0
+                for p in unflagged:
+                    dec_p = pre_decisions[p]
+                    if dec_p.evaluated:
+                        un_ovis += 1
+                        meta_p = dict(out[p].metadata)
+                        meta_p["conformal_escalation"] = dec_p.to_dict()
+                        out[p] = replace(out[p], metadata=meta_p)
+                un_summary: dict[str, Any] = {
+                    "total_pages": len(unflagged),
+                    "ovis_pages": un_ovis,
+                    "escalated_count": 0,
+                    "escalated_indices": [],
+                    "reasons": {},
+                    "conformal": self.conformal_escalation_rule.summary_dict(),
+                }
+                merged_conf = _merge_summary(merged_conf, un_summary, unflagged, total_pages)
+                merged_qwen = _merge_summary(merged_qwen, un_summary, unflagged, total_pages)
+            else:
+                un_res = [out[p] for p in unflagged]
+                un_vis = [vision_texts[p] for p in unflagged] if vision_texts is not None else None
+                self.last_conformal_escalation_summary = None
+                self.last_qwen4_escalation_summary = None
+                ann_un = self._maybe_escalate_qwen4_pages(un_res, [None] * len(un_res), vision_texts=un_vis)  # type: ignore[arg-type]
+                merged_conf = _merge_summary(merged_conf, self.last_conformal_escalation_summary, unflagged, total_pages)
+                merged_qwen = _merge_summary(merged_qwen, self.last_qwen4_escalation_summary, unflagged, total_pages)
+                for p, r in zip(unflagged, ann_un):
+                    out[p] = r
         for start in range(0, len(flagged_positions), wave_cap):
             chunk_pos = flagged_positions[start : start + wave_cap]
             chunk_res = [out[p] for p in chunk_pos]
@@ -3040,13 +3408,29 @@ class AutoOCRPipeline:
                     chunk_srcs.append(im)
                 self.last_conformal_escalation_summary = None
                 self.last_qwen4_escalation_summary = None
-                upd = self._maybe_escalate_qwen4_pages(chunk_res, chunk_srcs, vision_texts=chunk_vis)
+                if is_batch_score_sdr:
+                    assert pre_decisions is not None
+                    upd = self._run_conformal_escalation_and_qwen4(
+                        chunk_res,
+                        chunk_srcs,
+                        vision_texts=chunk_vis,
+                        _precomputed_decisions=[pre_decisions[p] for p in chunk_pos],
+                        _precomputed_sdr=None,
+                    )
+                else:
+                    upd = self._maybe_escalate_qwen4_pages(chunk_res, chunk_srcs, vision_texts=chunk_vis)
                 merged_conf = _merge_summary(merged_conf, self.last_conformal_escalation_summary, chunk_pos, total_pages)
                 merged_qwen = _merge_summary(merged_qwen, self.last_qwen4_escalation_summary, chunk_pos, total_pages)
                 for p, r in zip(chunk_pos, upd):
                     out[p] = r
             finally:
                 self._close_images_safe(opened)
+        if is_batch_score_sdr and pre_sdr is not None:
+            sdr_dict = pre_sdr.to_dict()
+            if merged_conf is not None:
+                merged_conf["score_sdr_batch"] = sdr_dict
+            if merged_qwen is not None:
+                merged_qwen["score_sdr_batch"] = sdr_dict
         if merged_conf is not None:
             self.last_conformal_escalation_summary = merged_conf
         if merged_qwen is not None:
@@ -3066,7 +3450,12 @@ class AutoOCRPipeline:
         native_pdf_texts: Mapping[int, str] | None,
         on_page_done: Callable[[OCRResult], None] | None,
     ) -> list[OCRResult]:
-        'Bounded 3-stage token-capped streaming PDF pipeline (`eff_triage is None`,'
+        """Bounded 3-stage token-capped streaming PDF pipeline (`eff_triage is None`, `fs-hrag`).
+
+        Stage-0 (single-owner PDFium + concurrent vImage prep) ->
+        Stage-1 (ANE Vision ProcessPool micro-waves, immediately freeing non-escalated images) ->
+        Stage-2 (GPU VLM in exact sequential `batch_size` waves preserving `SessionSuffixTree` parity).
+        """
         t_start = time.perf_counter()
         bs = max(1, int(batch_size))
 
@@ -3531,11 +3920,12 @@ class AutoOCRPipeline:
                                 # At least one child worker still holds a reference to an active SHM
                                 # slot after 5s. Detach the broken pool & slots cleanly rather than
                                 # handing live SHM slots to the next caller or unlinking under a worker.
-                                if use_global_slots:
-                                    with _VISION_POOL_LOCK:
-                                        if _VISION_POOL is pool:
-                                            _VISION_POOL = None
-                                            _VISION_POOL_WORKERS = 0
+                                # The pool may be shared even when this call owns private slots.
+                                with _VISION_POOL_LOCK:
+                                    if _VISION_POOL is pool:
+                                        _VISION_POOL = None
+                                        _VISION_POOL_WORKERS = 0
+                                    if use_global_slots and _VISION_SHM_SLOTS is slots:
                                         _VISION_SHM_SLOTS.clear()
                                         _VISION_SHM_STALE_NAMES.clear()
                                         _VISION_SHM_SLOTS_IN_USE = False
@@ -3642,8 +4032,26 @@ class AutoOCRPipeline:
             pend_ren_ms: list[float] = []
             pend_up_dpis: dict[int, int] = {}
             pend_up_ms: dict[int, float] = {}
+            wave_pos = 0
+            wave_has_escalated = False
 
             defer_on_page_done = self._has_deferred_pdf_escalation(int(dpi))
+
+            def _emit_clean_auto_page(v_p: OCRResult, ren_ms: float) -> None:
+                nonlocal first_page_ready_ms
+                all_vis_texts.append(getattr(v_p, "text", None))
+                pg_p = int(v_p.page_index)
+                up_d = pend_up_dpis.pop(pg_p, None)
+                if up_d is not None:
+                    all_upscale_dpis[pg_p] = up_d
+                    v_p = self._attach_upscale_metadata([v_p], base_dpi=int(dpi), upscale_dpis={pg_p: up_d})[0]
+                extra_up = pend_up_ms.pop(pg_p, 0.0)
+                folded_p = self._fold_pdf_overhead(v_p, preprocess_extra_ms=ren_ms + extra_up)
+                all_results.append(folded_p)
+                if first_page_ready_ms is None:
+                    first_page_ready_ms = (time.perf_counter() - t_start) * 1000.0
+                if on_page_done is not None and not defer_on_page_done:
+                    on_page_done(self._attach_page_text_hygiene(folded_p))
 
             def _flush_stage2_wave(count: int) -> None:
                 nonlocal first_page_ready_ms, escalated_count
@@ -3659,26 +4067,15 @@ class AutoOCRPipeline:
 
                 n_held = sum(1 for im in w_imgs if im is not None)
                 pre_emitted = 0
-                if self.backend == "auto":
-                    # Leading non-escalated pages are already final after Stage-1; emit them in strict
-                    # sequential order before Stage-2 GPU VLM runs on later escalated pages in this wave.
-                    for pos_p, v_p in enumerate(w_vis):
-                        if v_p.analysis is not None and v_p.analysis.needs_vlm:
-                            break
-                        pg_p = int(v_p.page_index)
-                        up_d = pend_up_dpis.pop(pg_p, None)
-                        if up_d is not None:
-                            all_upscale_dpis[pg_p] = up_d
-                            v_p = self._attach_upscale_metadata([v_p], base_dpi=int(dpi), upscale_dpis={pg_p: up_d})[0]
-                        extra_up = pend_up_ms.pop(pg_p, 0.0)
-                        folded_p = self._fold_pdf_overhead(v_p, preprocess_extra_ms=w_ren[pos_p] + extra_up)
-                        all_results.append(folded_p)
-                        if first_page_ready_ms is None:
-                            first_page_ready_ms = (time.perf_counter() - t_start) * 1000.0
-                        if on_page_done is not None and not defer_on_page_done:
-                            on_page_done(self._attach_page_text_hygiene(folded_p))
-                        pre_emitted = pos_p + 1
                 try:
+                    if self.backend == "auto":
+                        # Leading non-escalated pages are already final after Stage-1; emit them in strict
+                        # sequential order before Stage-2 GPU VLM runs on later escalated pages in this wave.
+                        for pos_p, (im_p, v_p) in enumerate(zip(w_imgs, w_vis)):
+                            if im_p is not None or (v_p.analysis is not None and v_p.analysis.needs_vlm):
+                                break
+                            _emit_clean_auto_page(v_p, w_ren[pos_p])
+                            pre_emitted = pos_p + 1
                     if self.backend == "apple-vision":
                         wave_outs = w_vis
                     elif self.backend == "ovis":
@@ -3692,15 +4089,16 @@ class AutoOCRPipeline:
                             batch_size=bs,
                         )
                     else:
-                        all_vis_texts.extend(getattr(v, "text", None) for v in w_vis)
+                        rem_vis = w_vis[pre_emitted:]
+                        all_vis_texts.extend(getattr(v, "text", None) for v in rem_vis)
                         escalated_count += sum(
-                            1 for v in w_vis if v.analysis is not None and v.analysis.needs_vlm
+                            1 for v in rem_vis if v.analysis is not None and v.analysis.needs_vlm
                         )
                         if pre_emitted < len(w_idxs):
                             wave_outs = self._resolve_auto_batch(
                                 w_imgs[pre_emitted:],
                                 w_idxs[pre_emitted:],
-                                w_vis[pre_emitted:],
+                                rem_vis,
                                 output_format=output_format,
                                 table_mode=table_mode,
                                 batch_size=bs,
@@ -3737,7 +4135,10 @@ class AutoOCRPipeline:
                         break
                     if pkt is None:
                         while pend_idxs:
-                            _flush_stage2_wave(min(bs, len(pend_idxs)))
+                            flush_n = (bs - wave_pos) if self.backend == "auto" else bs
+                            _flush_stage2_wave(min(flush_n, len(pend_idxs)))
+                            wave_pos = 0
+                            wave_has_escalated = False
                         break
                     if use_vision_stage:
                         mw_idxs, kept_imgs, vis_results, per_pg_ms, up_dpis, up_extra_ms = pkt
@@ -3753,9 +4154,36 @@ class AutoOCRPipeline:
                         pend_imgs.extend(prep_imgs)
                         pend_ren_ms.extend([per_pg_ms] * len(mw_idxs))
 
-                    emit_chunk = 1 if self.backend == "apple-vision" else bs
-                    while len(pend_idxs) >= emit_chunk:
-                        _flush_stage2_wave(emit_chunk)
+                    if self.backend == "auto":
+                        # Emit leading clean pages immediately while no escalated page is pending in the
+                        # current `bs`-page wave, preserving 100% identical VLM slices & SessionSuffixTree order.
+                        while pend_idxs:
+                            if not wave_has_escalated:
+                                front_im = pend_imgs[0]
+                                front_vis = pend_vis[0]
+                                if front_im is None and not (
+                                    front_vis.analysis is not None and front_vis.analysis.needs_vlm
+                                ):
+                                    pend_idxs.pop(0)
+                                    pend_imgs.pop(0)
+                                    v_front = pend_vis.pop(0)
+                                    r_ms_front = pend_ren_ms.pop(0)
+                                    _emit_clean_auto_page(v_front, r_ms_front)
+                                    wave_pos += 1
+                                    if wave_pos >= bs:
+                                        wave_pos = 0
+                                    continue
+                                wave_has_escalated = True
+                            wave_rem = bs - wave_pos
+                            if len(pend_idxs) < wave_rem:
+                                break
+                            _flush_stage2_wave(wave_rem)
+                            wave_pos = 0
+                            wave_has_escalated = False
+                    else:
+                        emit_chunk = 1 if self.backend == "apple-vision" else bs
+                        while len(pend_idxs) >= emit_chunk:
+                            _flush_stage2_wave(emit_chunk)
             except BaseException as exc:
                 _record_error(exc)
             finally:
@@ -3844,7 +4272,7 @@ class AutoOCRPipeline:
         native_pdf_texts: Mapping[int, str] | None,
         on_page_done: Callable[[OCRResult], None] | None,
     ) -> list[OCRResult]:
-        """Bounded 3-stage streaming PDF pipeline with low-DPI ANE triage and bounded `batch_size` hi-DPI flushes."""
+        """Bounded 3-stage streaming PDF pipeline with low-DPI ANE triage and bounded `batch_size` hi-DPI flushes (`fs-hrag`)."""
         t_start = time.perf_counter()
         bs = max(1, int(batch_size))
 
@@ -3871,7 +4299,6 @@ class AutoOCRPipeline:
                 per_page_low = total_low_ms / max(1, len(low_imgs))
                 try:
                     low_vis = self._run_vision_batch(low_imgs, low_idxs, output_format=output_format)
-                    low_sz = low_imgs[0].size
                 finally:
                     self._close_images_safe(low_imgs)
                 v_res = low_vis[0]
@@ -5540,6 +5967,7 @@ class AutoOCRPipeline:
 
     def close(self) -> None:
         """Release the lazily initialized VLM engine if loaded."""
+        self._detach_batch_suffix_from_ovis(recreate_if_active=True)
         if self._ovis is not None:
             close_fn = getattr(self._ovis, "close", None)
             if callable(close_fn):
@@ -5671,4 +6099,6 @@ __all__ = [
     "AutoOCRPipeline",
     "FastOCR",
     "ocr_parquet",
+    "order_batch_by_structured_suffix_key",
+    "structured_suffix_cache_key",
 ]

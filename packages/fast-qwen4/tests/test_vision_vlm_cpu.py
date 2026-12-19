@@ -1,4 +1,4 @@
-"""CPU unit tests for Qwen4-35B-A3B opt-in vision tower, multimodal MTP prefill, and sequential OCR escalation."""
+"""CPU unit tests for Qwen4-35B-A3B opt-in vision tower, multimodal MTP prefill, and sequential OCR escalation (fs-ygtw)."""
 
 from __future__ import annotations
 
@@ -262,7 +262,7 @@ def test_should_escalate_and_sequential_handoff_order_cpu() -> None:
 
 
 def test_qsa_rope_offset_delta_boundary_block_and_sparse_parity_cpu() -> None:
-    """Verify `BatchQSAKVCache.rope_offset_delta` matches explicit `position_ids` across prompt->decode boundary & sparse QSA."""
+    """Verify `BatchQSAKVCache.rope_offset_delta` matches explicit `position_ids` across prompt->decode boundary & sparse QSA (`fs-cf80`)."""
     from fast_qwen4.qsa import BatchQSAKVCache, Qwen4SparseAttention
 
     prev = mx.default_device()

@@ -1,5 +1,24 @@
-"""Engine-agnostic batched test-time self-consistency (majority voting and progressive stopping)."""
+"""Engine-agnostic batched test-time self-consistency (majority voting and progressive stopping).
 
+Supports four stopping regimes with zero eager MLX import:
+  - ``"fixed"``: monolithic single-wave sampling of ``k`` rollouts per prompt (default when ``adaptive=False``).
+  - ``"unbeatable"`` (alias ``"exact"``): progressive batched waves (``step_k >= 2``) that stop each
+    prompt the instant its leader is algebraically unbeatable under ``select_majority_answer``
+    (including ``incomplete_weight``, ``None`` answers, and exact deterministic tie-breaking —
+    ``0.000%`` winner-flip error vs full-``k`` voting).
+  - ``"esc"``: progressive windowed Early-Stopping Self-Consistency (arXiv:2401.10480), stopping
+    when exact unbeatable majority holds OR the trailing ``esc_window`` samples unanimously agree
+    with the current valid majority leader.
+  - ``"cite"``: opt-in anytime-valid half-Beta[1/2, 1] predictable-switching betting E-process
+    (arXiv:2605.05873) with zero answer-set cardinality assumption. Respects the Dead-End #43
+    finite-sample floor (for ``alpha=0.05``, minimum unanimous firing is ``t=8``, which is
+    vacuous/dominated by exact unbeatable majority for ``k <= 16``) and always evaluates exact
+    unbeatable majority first so small-``k`` runs never silently no-op.
+
+All progressive modes also support opt-in anti-hopeless diffuse-tail early give-up
+(``max_unique_ratio``, ``min_diffuse_k``; arXiv:2611.06372) to cap hopeless zero-repeat or
+all-truncated prompts from burning max rollouts.
+"""
 
 from __future__ import annotations
 
@@ -298,7 +317,7 @@ def is_esc_converged(
     valid_fn: Callable[[Any], bool] | None = None,
     incomplete_weight: float = 0.25,
 ) -> bool:
-    """Progressive windowed ESC criterion."""
+    """Progressive windowed ESC criterion (arXiv:2401.10480): trailing `window` valid samples match leader."""
     ext_fn, eq_fn, val_fn = _resolve_helpers(extract_fn, equiv_fn, valid_fn)
     clusters, _, _, _, records = _cluster_samples(
         samples,
@@ -317,7 +336,7 @@ def _diffuse_tail_metrics(
     *,
     count_none_as_unique: bool = True,
 ) -> tuple[float, int]:
-
+    """Return ``(diffuse_ratio, max_cluster_count)`` for Row-21 anti-hopeless detection."""
     if n_samples <= 0:
         return 0.0, 0
     max_cnt = max((int(c["count"]) for c in clusters), default=0)
@@ -340,8 +359,13 @@ def is_diffuse_tail_hopeless(
     valid_fn: Callable[[Any], bool] | None = None,
     incomplete_weight: float = 0.25,
 ) -> bool:
+    """Anti-hopeless diffuse-tail early give-up (Row 21, arXiv:2611.06372).
 
-
+    Returns True once `len(samples) >= min_samples` and almost no samples repeat (e.g., all
+    distinct extracted answers or all length-truncated `None` rollouts), preventing hopeless
+    diffuse prompts from burning `k=8..16` rollouts. Never aborts a prompt that already has
+    an emerging consensus cluster (`max_cluster_count >= 2` with `diffuse_ratio < max_unique_ratio`).
+    """
     n_s = len(samples)
     if n_s < max(2, int(min_samples)):
         return False
@@ -392,7 +416,7 @@ def cite_min_unanimous_samples(alpha: float) -> int:
 
     First sample establishes the predictable F_1-measurable candidate leader (0 bets);
     subsequent `n = t - 1` unanimous agreements yield `E_n = (2^{n+1} - 1) / (n + 1)`.
-    Example: at `alpha = 0.05` (`thr = 20`), `t = 7` reaches only `E = 18.14 < 20`;
+    Example (Dead-End #43): at `alpha = 0.05` (`thr = 20`), `t = 7` reaches only `E = 18.14 < 20`;
     first crossing is `t = 8` (`E = 31.875 >= 20`).
     """
     a = float(alpha)
@@ -410,7 +434,7 @@ def cite_min_unanimous_samples(alpha: float) -> int:
 
 
 def is_cite_vacuous_for_k(total_k: int, alpha: float) -> bool:
-    """Return True when CITE cannot beat exact unbeatable majority even on 100% unanimous draws.
+    """Return True when CITE cannot beat exact unbeatable majority even on 100% unanimous draws (Dead-End #43).
 
     Exact unbeatable majority already stops unanimous valid runs at `ceil(k / 2)` with 0.000% error
     (`m=4` for `k=8`, `m=8` for `k=16`). Whenever `cite_min_unanimous_samples(alpha) >= ceil(k / 2)`,
@@ -599,7 +623,7 @@ def evaluate_stopping_decision(
             "rem_k": rem_k,
         }
 
-
+    # 2. Progressive windowed ESC (arXiv:2401.10480).
     if mode == "esc" and _is_esc_converged_from_records(clusters, records, window=eff_esc_win):
         return {
             "should_stop": True,
@@ -612,7 +636,7 @@ def evaluate_stopping_decision(
             "rem_k": rem_k,
         }
 
-    # 3. Opt-in anytime-valid CITE betting E-process (subject to the non-vacuity check).
+    # 3. Opt-in anytime-valid CITE betting E-process (guarded by Dead-End #43 non-vacuity floor).
     e_val = 1.0
     if eff_alpha is not None and (mode == "cite" or stop_alpha is not None):
         e_val, leader_cpos = _cite_e_value_from_records(records, incomplete_weight=incomplete_weight)
@@ -630,7 +654,7 @@ def evaluate_stopping_decision(
                     "rem_k": rem_k,
                 }
 
-
+    # 4. Opt-in Row-21 anti-hopeless diffuse-tail cap (arXiv:2611.06372).
     if max_unique_ratio is not None:
         thr = float(max_unique_ratio)
         if not math.isfinite(thr) or thr <= 0.0:
@@ -873,9 +897,20 @@ def generate_self_consistent(
     seed: int = 42,
     **generate_kwargs: Any,
 ) -> SelfConsistencyBatchResult:
-    """Run batched test-time self-consistency across any generative engine (`generate_batch`)."""
+    """Run batched test-time self-consistency across any generative engine (`generate_batch`).
 
-
+    Backward compatibility:
+      - `adaptive=False` (default, no `stopping`/`stop_alpha`/`max_unique_ratio`) runs fixed-`k`
+        single-wave voting identically to prior releases.
+      - `adaptive=True` defaults to progressive exact unbeatable-majority stopping (`0.000%` error
+        vs full-`k` voting; preserves legacy `initial_k=2` behavior at `k=4` while fixing premature
+        2-sample stops at `k=8..16`).
+      - Opt-in `stopping="esc"` enables progressive windowed ESC (`esc_window` defaults to `3` for
+        `k <= 8` and `4` for `k > 8`); opt-in `stopping="cite"` / `stop_alpha` enables anytime-valid
+        half-Beta E-process stopping with automatic Dead-End #43 small-`k` fallback to exact
+        unbeatable majority; opt-in `max_unique_ratio` enables Row-21 anti-hopeless diffuse-tail
+        early give-up (`min_diffuse_k` defaults to `4` for `k <= 8` and `6` for `k > 8`).
+    """
     n_prompts = len(prompts)
     k_eff = max(1, int(k))
     mode, init_k, step_eff, eff_esc_win, eff_min_diff, eff_alpha, cite_min_t, cite_vacuous = _resolve_stopping_plan(

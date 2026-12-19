@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 from pathlib import Path
 import struct
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 

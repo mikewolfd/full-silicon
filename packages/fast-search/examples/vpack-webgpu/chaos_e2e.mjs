@@ -134,9 +134,17 @@ Execution flags:
   --warmup <n>                Warmup iterations (default: 3)
   --iters <n>                 Measured warm iterations (default: 20)
   --http1                     Force plain HTTP/1.1 loopback instead of HTTP/2 TLS
+  --inject-fault <list>       Self-test only: wasm-mem-timeout (memory probe never answers)
+                              and/or topr-parity (offsets one GPU top-R score)
   --help                      Show this help and exit
+
+Exit status is 1 when any required gate fails or lacks its measurement, or when no
+gate ran. Approximate checks are reported as ADVISORY and do not change the status.
+With --wasm-dir, every .wasm module must stay under 200,000 B after gzip -9.
 `);
 }
+
+const INJECTABLE_FAULTS = new Set(["wasm-mem-timeout", "topr-parity"]);
 
 function parseArgs(argv) {
   const opts = {
@@ -167,6 +175,7 @@ function parseArgs(argv) {
     warmup: 3,
     iters: 20,
     http1: false,
+    injectFaults: new Set(),
   };
   const positional = [];
   const nextVal = (i, flag) => {
@@ -205,6 +214,12 @@ function parseArgs(argv) {
     else if (a === "--warmup") { opts.warmup = Number(nextVal(i++, a)); }
     else if (a === "--iters") { opts.iters = Number(nextVal(i++, a)); }
     else if (a === "--http1") { opts.http1 = true; }
+    else if (a === "--inject-fault") {
+      for (const fault of nextVal(i++, a).split(",")) {
+        if (!INJECTABLE_FAULTS.has(fault.trim())) throw new Error(`Unknown fault '${fault}' (expected ${[...INJECTABLE_FAULTS]})`);
+        opts.injectFaults.add(fault.trim());
+      }
+    }
     else if (a.startsWith("-")) { throw new Error(`Unknown flag: ${a}`); }
     else { positional.push(a); }
   }
@@ -223,7 +238,188 @@ function parseArgs(argv) {
     }
   }
   opts.passes = passes;
+  // A requested self-test fault must reach the check it targets, or the run proves nothing.
+  if (opts.injectFaults.has("topr-parity") && !(passes.has("B") && opts.python && opts.wasmDir)) {
+    throw new Error("--inject-fault topr-parity needs --pass B with --python and --wasm-dir");
+  }
+  if (opts.injectFaults.has("wasm-mem-timeout") &&
+      !(passes.has("B") && opts.wasmDir && (opts.bundle || opts.scaleBundle || opts.modeAVpack))) {
+    throw new Error("--inject-fault wasm-mem-timeout needs --pass B with --wasm-dir and a Pass B fixture");
+  }
   return opts;
+}
+
+// ---------------------------------------------------------------------------
+// Browser Memory Telemetry
+// ---------------------------------------------------------------------------
+
+// Every sample has a status: "measured" (a real reading, possibly 0 bytes), "unsupported" (the
+// browser lacks the API) or "missing" (a reading was expected but never arrived). Only measured
+// samples carry bytes, so a lost reading can never pass a memory limit as zero.
+const WASM_MEM_TIMEOUT_MS = 1500;
+// Strict limit on whole bytes: < 80,000,000 B (80 MB decimal); MB values are display only.
+const TAB_MEMORY_LIMIT_BYTES = 80_000_000;
+
+// Non-invasive WebAssembly.Memory tracker imported ahead of the search worker. Chrome's
+// measureUserAgentSpecificMemory excludes Dedicated Worker WebAssembly.Memory pages, so Pass B
+// reports both raw UA memory and exact WASM linear bytes.
+export const WASM_MEM_PROBE_SRC = `
+const tracked = [];
+function trackInstance(inst, label) {
+  const mem = inst?.exports?.memory;
+  if (mem && mem instanceof WebAssembly.Memory && !tracked.some(t => t.mem === mem)) {
+    tracked.push({ label: String(label || ("wasm_" + tracked.length)), mem });
+  }
+}
+const origInst = WebAssembly.instantiate;
+WebAssembly.instantiate = async function patchedInstantiate(src, imports) {
+  const res = await origInst.call(WebAssembly, src, imports);
+  trackInstance(res?.instance || res, "wasm_bytes_" + tracked.length);
+  return res;
+};
+if (typeof WebAssembly.instantiateStreaming === "function") {
+  const origStream = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming = async function patchedInstantiateStreaming(src, imports) {
+    let urlLabel = "wasm_stream_" + tracked.length;
+    try {
+      const resolved = await src;
+      if (resolved && typeof resolved.url === "string" && resolved.url) {
+        urlLabel = new URL(resolved.url).pathname.split("/").pop() || urlLabel;
+      }
+      const res = await origStream.call(WebAssembly, resolved, imports);
+      trackInstance(res?.instance || res, urlLabel);
+      return res;
+    } catch (err) {
+      throw err;
+    }
+  };
+}
+const origGrow = WebAssembly.Memory.prototype.grow;
+let peakTotal = 0;
+function snapshot() {
+  const modules = tracked.map(t => ({ label: t.label, bytes: t.mem.buffer.byteLength }));
+  const totalBytes = modules.reduce((s, m) => s + m.bytes, 0);
+  if (totalBytes > peakTotal) peakTotal = totalBytes;
+  return { modules, totalBytes, peakTotalBytes: peakTotal };
+}
+WebAssembly.Memory.prototype.grow = function patchedGrow(delta) {
+  const prev = origGrow.call(this, delta);
+  snapshot();
+  return prev;
+};
+const bc = new BroadcastChannel("vpack_chaos_wasm_mem");
+bc.addEventListener("message", ev => {
+  if (ev.data && ev.data.cmd === "snapshot") {
+    bc.postMessage({ id: ev.data.id, ...snapshot() });
+  }
+});
+`;
+
+export function readWasmMemory(page, timeoutMs = WASM_MEM_TIMEOUT_MS) {
+  return page.evaluate(timeoutMs => new Promise(resolve => {
+    if (typeof BroadcastChannel !== "function") {
+      resolve({ status: "unsupported", reason: "BroadcastChannel is not available" });
+      return;
+    }
+    const bc = new BroadcastChannel("vpack_chaos_wasm_mem");
+    const id = Math.random().toString(36).slice(2);
+    const timer = setTimeout(() => {
+      bc.close();
+      resolve({ status: "missing", reason: `WASM memory probe did not answer within ${timeoutMs} ms` });
+    }, timeoutMs);
+    bc.addEventListener("message", ev => {
+      if (ev.data?.id !== id) return;
+      clearTimeout(timer);
+      bc.close();
+      const { modules, totalBytes, peakTotalBytes } = ev.data;
+      resolve({ status: "measured", modules, totalBytes, peakTotalBytes });
+    });
+    bc.postMessage({ cmd: "snapshot", id });
+  }), timeoutMs);
+}
+
+export function readUaMemory(page) {
+  return page.evaluate(async () => {
+    if (typeof performance.measureUserAgentSpecificMemory !== "function") {
+      return { status: "unsupported", reason: "performance.measureUserAgentSpecificMemory is not available" };
+    }
+    let raw;
+    try {
+      raw = await performance.measureUserAgentSpecificMemory();
+    } catch (err) {
+      return { status: "missing", reason: `measureUserAgentSpecificMemory failed: ${err?.message || err}` };
+    }
+    return {
+      status: "measured",
+      bytes: raw.bytes,
+      miB: Number((raw.bytes / (1024 * 1024)).toFixed(2)),
+      decimalMB: Number((raw.bytes / 1e6).toFixed(2)),
+      breakdown: raw.breakdown
+        .filter(e => e.bytes > 0)
+        .map(e => ({ bytes: e.bytes, decimalMB: Number((e.bytes / 1e6).toFixed(2)), types: e.types })),
+    };
+  });
+}
+
+// A measured sample must carry a whole, nonnegative byte count; anything else is missing data.
+function checkedSample(sample, field, label) {
+  if (sample?.status !== "measured") return sample;
+  const v = sample[field];
+  if (Number.isSafeInteger(v) && v >= 0) return sample;
+  return { status: "missing", reason: `${label} reported ${field}=${JSON.stringify(v ?? null)}; expected a nonnegative integer byte count` };
+}
+
+// Judge the tab limit only on measured samples, in whole bytes; null means "not judged" and gates
+// as missing.
+export function summarizeTabMemory(uaMem, wasmMem) {
+  const ua = checkedSample(uaMem, "bytes", "measureUserAgentSpecificMemory");
+  const wasm = checkedSample(wasmMem, "totalBytes", "WASM memory probe");
+  const uaBytes = ua?.status === "measured" ? ua.bytes : null;
+  const wasmBytes = wasm?.status === "measured" ? wasm.totalBytes : null;
+  const combinedBytes = uaBytes !== null && wasmBytes !== null ? uaBytes + wasmBytes : null;
+  const passCombined = combinedBytes === null ? null : combinedBytes < TAB_MEMORY_LIMIT_BYTES;
+  return {
+    measureUserAgentSpecificMemory: ua,
+    wasmLinearMemory: wasmBytes === null
+      ? wasm
+      : {
+          ...wasm,
+          decimalMB: round(wasmBytes / 1e6, 2),
+          miB: round(wasmBytes / ONE_MIB, 2),
+          peakDecimalMB: round(wasm.peakTotalBytes / 1e6, 2),
+        },
+    combinedUaPlusWasmBytes: combinedBytes,
+    combinedUaPlusWasmDecimalMB: combinedBytes === null ? null : round(combinedBytes / 1e6, 2),
+    combinedUaPlusWasmMiB: combinedBytes === null ? null : round(combinedBytes / ONE_MIB, 2),
+    passUaOnlyLt80MB: uaBytes === null ? null : uaBytes < TAB_MEMORY_LIMIT_BYTES,
+    passCombinedLt80MB: passCombined,
+    passLt80MB: passCombined,
+  };
+}
+
+// Payload: gzip -9 size of every `.wasm` module under the WASM directory (fs-foeq: < 200 KB).
+const WASM_GZIP_LIMIT_BYTES = 200_000;
+
+export function measureWasmPayload(wasmDir) {
+  const root = path.resolve(wasmDir);
+  const out = [];
+  const walk = dir => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.name.endsWith(".wasm")) {
+        const raw = fs.readFileSync(full);
+        out.push({
+          module: path.relative(root, full).split(path.sep).join("/"),
+          rawBytes: raw.length,
+          gzip9Bytes: zlib.gzipSync(raw, { level: 9 }).length,
+          sha256: crypto.createHash("sha256").update(raw).digest("hex"),
+        });
+      }
+    }
+  };
+  walk(root);
+  return out.sort((a, b) => a.module.localeCompare(b.module));
 }
 
 // ---------------------------------------------------------------------------
@@ -489,13 +685,19 @@ function computeRttRounds(entries) {
   return rounds;
 }
 
-function verifyTopRParity(cpuHits, gpuHits, eps = 2e-5) {
+export function verifyTopRParity(cpuHits, gpuHits, eps = 2e-5) {
   const total = cpuHits.length;
   if (gpuHits.length !== total) {
     return { pass: false, reason: `length ${gpuHits.length} != ${total}`, maxAbsDiff: null, exactOrder: 0, total, setOverlap: 0 };
   }
+  // Both lists must hold distinct rows: a duplicate can otherwise fill a tie group or overlap twice.
   const cpuSetAll = new Set(cpuHits.map(h => h.row));
-  const setOverlap = gpuHits.filter(h => cpuSetAll.has(h.row)).length;
+  const gpuSetAll = new Set(gpuHits.map(h => h.row));
+  const setOverlap = [...gpuSetAll].filter(r => cpuSetAll.has(r)).length;
+  if (cpuSetAll.size !== total || gpuSetAll.size !== total) {
+    const which = cpuSetAll.size !== total ? "reference" : "candidate";
+    return { pass: false, reason: `duplicate row ids in ${which} list`, maxAbsDiff: null, exactOrder: 0, total, setOverlap };
+  }
   let maxDiff = 0;
   let exactOrder = 0;
   for (let i = 0; i < total; i++) {
@@ -525,6 +727,7 @@ function verifyTopRParity(cpuHits, gpuHits, eps = 2e-5) {
         };
       }
     } else {
+      // Rows are distinct, so membership of every candidate row means equal tie-group sets.
       const cpuSet = new Set();
       for (let k = i; k < j; k++) cpuSet.add(cpuHits[k].row);
       for (let k = i; k < j; k++) {
@@ -882,59 +1085,10 @@ if (typeof StorageManager !== "undefined" && StorageManager.prototype) {
     .replaceAll('from "./range_client.js"', 'from "/range_client.js"');
   addBufferRoute("/__chaos/opfs_denied_worker.js", "text/javascript; charset=utf-8", Buffer.from(patchedWorkerSrc));
 
-  // Pass B: non-invasive WebAssembly.Memory tracker (Chrome measureUserAgentSpecificMemory excludes
-  // Dedicated Worker WebAssembly.Memory pages, so we report BOTH raw UA memory AND exact WASM linear bytes!).
-  const wasmMemProbeSrc = `
-const tracked = [];
-function trackInstance(inst, label) {
-  const mem = inst?.exports?.memory;
-  if (mem && mem instanceof WebAssembly.Memory && !tracked.some(t => t.mem === mem)) {
-    tracked.push({ label: String(label || ("wasm_" + tracked.length)), mem });
-  }
-}
-const origInst = WebAssembly.instantiate;
-WebAssembly.instantiate = async function patchedInstantiate(src, imports) {
-  const res = await origInst.call(WebAssembly, src, imports);
-  trackInstance(res?.instance || res, "wasm_bytes_" + tracked.length);
-  return res;
-};
-if (typeof WebAssembly.instantiateStreaming === "function") {
-  const origStream = WebAssembly.instantiateStreaming;
-  WebAssembly.instantiateStreaming = async function patchedInstantiateStreaming(src, imports) {
-    let urlLabel = "wasm_stream_" + tracked.length;
-    try {
-      const resolved = await src;
-      if (resolved && typeof resolved.url === "string" && resolved.url) {
-        urlLabel = new URL(resolved.url).pathname.split("/").pop() || urlLabel;
-      }
-      const res = await origStream.call(WebAssembly, resolved, imports);
-      trackInstance(res?.instance || res, urlLabel);
-      return res;
-    } catch (err) {
-      throw err;
-    }
-  };
-}
-const origGrow = WebAssembly.Memory.prototype.grow;
-let peakTotal = 0;
-function snapshot() {
-  const modules = tracked.map(t => ({ label: t.label, bytes: t.mem.buffer.byteLength }));
-  const totalBytes = modules.reduce((s, m) => s + m.bytes, 0);
-  if (totalBytes > peakTotal) peakTotal = totalBytes;
-  return { modules, totalBytes, peakTotalBytes: peakTotal };
-}
-WebAssembly.Memory.prototype.grow = function patchedGrow(delta) {
-  const prev = origGrow.call(this, delta);
-  snapshot();
-  return prev;
-};
-const bc = new BroadcastChannel("vpack_chaos_wasm_mem");
-bc.addEventListener("message", ev => {
-  if (ev.data && ev.data.cmd === "snapshot") {
-    bc.postMessage({ id: ev.data.id, ...snapshot() });
-  }
-});
-`;
+  // Pass B memory probe; the wasm-mem-timeout self-test serves a probe that never answers.
+  const wasmMemProbeSrc = opts.injectFaults.has("wasm-mem-timeout")
+    ? "// injected fault: this probe never answers snapshot requests\n"
+    : WASM_MEM_PROBE_SRC;
   addBufferRoute("/__chaos/wasm_mem_probe.js", "text/javascript; charset=utf-8", Buffer.from(wasmMemProbeSrc));
   const memProbedWorkerSrc = `import "/__chaos/wasm_mem_probe.js";\n` + rawWorkerSrc
     .replaceAll('from "./container.js"', 'from "/container.js"')
@@ -3371,45 +3525,12 @@ async function measureIsolatedTabMemory(browser, cdn, setupFn, setupArg, recordP
     const info = setupFn ? await page.evaluate(setupFn, setupArg) : null;
     const serverLog = cdn.getLog().requests;
 
-    // Query exact Dedicated Worker WebAssembly.Memory bytes (Chrome measureUserAgentSpecificMemory
-    // excludes Dedicated Worker WebAssembly.Memory pages!).
-    const wasmMem = setupFn
-      ? await page.evaluate(() => new Promise(resolve => {
-          const bc = new BroadcastChannel("vpack_chaos_wasm_mem");
-          const id = Math.random().toString(36).slice(2);
-          const timer = setTimeout(() => { bc.close(); resolve(null); }, 1500);
-          bc.addEventListener("message", ev => {
-            if (ev.data && ev.data.id === id) {
-              clearTimeout(timer);
-              bc.close();
-              resolve({ modules: ev.data.modules, totalBytes: ev.data.totalBytes, peakTotalBytes: ev.data.peakTotalBytes });
-            }
-          });
-          bc.postMessage({ cmd: "snapshot", id });
-        }))
-      : null;
+    const wasmMem = setupFn ? await readWasmMemory(page) : null;
 
     const rss = await collectChromeRss(browser);
     recordPeakRss(rss.totalChromeRssBytes + process.memoryUsage().rss);
 
-    const uaMem = await page.evaluate(async () => {
-      if (typeof performance.measureUserAgentSpecificMemory !== "function") {
-        throw new Error("performance.measureUserAgentSpecificMemory unavailable");
-      }
-      const raw = await performance.measureUserAgentSpecificMemory();
-      return {
-        bytes: raw.bytes,
-        miB: Number((raw.bytes / (1024 * 1024)).toFixed(2)),
-        decimalMB: Number((raw.bytes / 1e6).toFixed(2)),
-        breakdown: raw.breakdown
-          .filter(e => e.bytes > 0)
-          .map(e => ({
-            bytes: e.bytes,
-            decimalMB: Number((e.bytes / 1e6).toFixed(2)),
-            types: e.types,
-          })),
-      };
-    });
+    const uaMem = await readUaMemory(page);
 
     let cdpWireBytes = 0;
     for (const r of cdpReqs.values()) {
@@ -3423,11 +3544,6 @@ async function measureIsolatedTabMemory(browser, cdn, setupFn, setupArg, recordP
     const isTier1Asset = p => p.includes("vpack-enc") || p.includes("vpack_enc") || p === "/models/tier1.fsq1";
     const coldTier0WireBytes = wholeAssets.filter(r => !isTier1Asset(r.path)).reduce((s, r) => s + r.sentBytes, 0);
     const asyncTier1WireBytes = wholeAssets.filter(r => isTier1Asset(r.path)).reduce((s, r) => s + r.sentBytes, 0);
-
-    const wasmDecimalMB = wasmMem ? round(wasmMem.totalBytes / 1e6, 2) : 0;
-    const wasmMiB = wasmMem ? round(wasmMem.totalBytes / ONE_MIB, 2) : 0;
-    const combinedDecimalMB = round((uaMem.bytes + (wasmMem?.totalBytes ?? 0)) / 1e6, 2);
-    const combinedMiB = round((uaMem.bytes + (wasmMem?.totalBytes ?? 0)) / ONE_MIB, 2);
 
     return {
       crossOriginIsolated: coi,
@@ -3452,20 +3568,7 @@ async function measureIsolatedTabMemory(browser, cdn, setupFn, setupArg, recordP
       },
       chromeProcessRss: rss,
       rendererRssDeltaVsBlankMiB: blankRendererRssMiB !== null ? round(rss.rendererRssMiB - blankRendererRssMiB, 2) : null,
-      measureUserAgentSpecificMemory: uaMem,
-      wasmLinearMemory: wasmMem
-        ? {
-            ...wasmMem,
-            decimalMB: wasmDecimalMB,
-            miB: wasmMiB,
-            peakDecimalMB: round(wasmMem.peakTotalBytes / 1e6, 2),
-          }
-        : null,
-      combinedUaPlusWasmDecimalMB: combinedDecimalMB,
-      combinedUaPlusWasmMiB: combinedMiB,
-      passUaOnlyLt80MB: uaMem.decimalMB < 80.0,
-      passCombinedLt80MB: combinedDecimalMB < 80.0,
-      passLt80MB: combinedDecimalMB < 80.0,
+      ...summarizeTabMemory(uaMem, wasmMem),
     };
   } finally {
     await context.close();
@@ -3735,6 +3838,11 @@ async function verifyWebGpuTopR({ chromium, opts, recordPeakRss }) {
       const rss = await collectChromeRss(browser);
       recordPeakRss(rss.totalChromeRssBytes + process.memoryUsage().rss);
 
+      if (opts.injectFaults.has("topr-parity") && res.gpuTopR.length > 0) {
+        res.gpuTopR[0].score += 1e-3; // self-test: 50x the 2e-5 parity tolerance
+      }
+      // The WASM CPU top-R comes from an approximate shortlist (fs-nund), so its overlap is reported
+      // apart from the exact FP32 comparison and the final top-10.
       const topRParity = verifyTopRParity(res.cpuTopR, res.gpuTopR, 2e-5);
       const topRParityExactJs = verifyTopRParity(res.jsExactTopR, res.gpuTopR, 2e-5);
       const top10Parity = verifyTopRParity(res.ref10, res.hits10, 2e-5);
@@ -3748,33 +3856,60 @@ async function verifyWebGpuTopR({ chromium, opts, recordPeakRss }) {
         directR: res.directR,
         directReadbackBytes: res.directReadbackBytes,
         directInvalidFlag: res.directInvalidFlag,
-        topRParityVsWasmCpu: topRParity,
-        topRParityVsExactJsFp32: topRParityExactJs,
-        top10ParityVsPythonRef: top10Parity,
-        pass:
+        readbackPass:
           res.coi === true &&
           res.backend === "webgpu" &&
           res.gpuReadbackBytes > 0 &&
           res.gpuReadbackBytes <= MAX_GPU_READBACK_BYTES &&
           maxCopy === res.gpuReadbackBytes &&
           res.directReadbackBytes === MAX_GPU_READBACK_BYTES &&
-          res.directInvalidFlag === 0 &&
-          topRParity.pass &&
-          top10Parity.pass,
+          res.directInvalidFlag === 0,
+        topRParityVsWasmCpu: topRParity,
+        topRParityVsExactJsFp32: topRParityExactJs,
+        top10ParityVsPythonRef: top10Parity,
       };
       console.log(`[Pass B] WebGPU Top-R (${label}):`, JSON.stringify({
-        passVsWasm: out[label].pass,
+        readbackPass: out[label].readbackPass,
         passVsExactJs: topRParityExactJs.pass,
+        passTop10VsPython: top10Parity.pass,
         readbackB: res.gpuReadbackBytes,
         directReadbackB: res.directReadbackBytes,
-        maxAbsVsWasm: topRParity.maxAbsDiff,
-        overlapVsWasm: `${topRParity.setOverlap}/${topRParity.total}`,
-        exactPrefixVsWasm: `${topRParity.exactOrder}/${topRParity.total}`,
         maxAbsVsExactJs: topRParityExactJs.maxAbsDiff,
+        approxOverlapVsWasm: `${topRParity.setOverlap}/${topRParity.total}`,
+        approxExactPrefixVsWasm: `${topRParity.exactOrder}/${topRParity.total}`,
+        approxMaxAbsVsWasm: topRParity.maxAbsDiff,
       }));
     } finally {
       await browser.close();
       await srv.close();
+    }
+    // Independent final result of the production CPU path (serve.py --no-gpu, WASM worker with
+    // Packed10 refinement for PQ4D) against the Python reference, apart from every GPU check.
+    const cpuSrv = await startServePy(opts.python, extraArgs.map(a => (a === "--gpu" ? "--no-gpu" : a)));
+    const cpuBrowser = await chromium.launch({ channel: "chrome", args: ["--disable-gpu"] });
+    try {
+      const page = await cpuBrowser.newPage();
+      await page.goto(cpuSrv.url, { waitUntil: "domcontentloaded" });
+      const r = await page.evaluate(async () => {
+        const { loadSearch } = await import("/vpack.js");
+        let detail = null;
+        const { info, search, close } = await loadSearch({ onBackend: (_, d) => { detail = d || null; } });
+        const hits = await search(info.sample.query);
+        const res = { backend: info.backend, detail, hits, ref10: info.sample.reference };
+        close();
+        return res;
+      });
+      out[label].wasmCpuFinal = {
+        backend: r.backend,
+        detail: r.detail,
+        top10ParityVsPythonRef: verifyTopRParity(r.ref10, r.hits, 2e-5),
+      };
+      console.log(`[Pass B] WASM CPU final (${label}):`, JSON.stringify({
+        backend: r.backend, detail: r.detail, pass: out[label].wasmCpuFinal.top10ParityVsPythonRef.pass,
+      }));
+    } finally {
+      await cpuBrowser.close();
+      await cpuSrv.close();
     }
   }
   // Also check `auto` mode `preferGpu()` when `serve.py --web-search` is launched WITH `--wasm-dir`
@@ -3820,7 +3955,8 @@ async function runPassB({ chromium, opts, cdn, golden, baseline, recordPeakRss }
     // Baseline blank isolated tab (for honest renderer RSS delta alongside UA + WASM linear memory)
     const blankMem = await measureIsolatedTabMemory(browser, cdn, null, null, recordPeakRss, null);
     result.blankIsolatedBaseline = {
-      uaDecimalMB: blankMem.measureUserAgentSpecificMemory.decimalMB,
+      uaDecimalMB: blankMem.measureUserAgentSpecificMemory.decimalMB ?? null,
+      uaStatus: blankMem.measureUserAgentSpecificMemory.status,
       rendererRssMiB: blankMem.chromeProcessRss.rendererRssMiB,
     };
     const blankRss = blankMem.chromeProcessRss.rendererRssMiB;
@@ -4773,11 +4909,36 @@ async function runPassD({ webkit, opts, cdn, golden, parityData, chromiumFingerp
 // Gate Summary Computation (100% Honest, Zero Fudging)
 // ---------------------------------------------------------------------------
 
-function buildGateSummary({ passA, passB, passC, passD }) {
+// A gate is "passed", "failed" (measured and missed its limit) or "missing" (no result to judge).
+// Required gates decide the exit status; advisory gates are reported but never block.
+const sampleNote = s => (s?.status === "measured" ? "measured" : `${s?.status ?? "missing"}: ${s?.reason ?? "no sample"}`);
+const parityNote = p => (p
+  ? { maxAbs: p.maxAbsDiff, setOverlap: `${p.setOverlap}/${p.total}`, exactPrefix: `${p.exactOrder}/${p.total}`, reason: p.reason }
+  : null);
+
+export function buildGateSummary({ passA, passB, passC, passD, payload = null }) {
   const gates = {};
-  const set = (k, passed, observed, target) => {
-    gates[k] = { passed: Boolean(passed), observed, target };
+  const set = (k, passed, observed, target, required = true) => {
+    const status = passed === null || passed === undefined ? "missing" : passed ? "passed" : "failed";
+    gates[k] = { passed: status === "passed", status, required, observed, target };
   };
+  const memoryGates = (k, m) => {
+    const ua = m.measureUserAgentSpecificMemory;
+    set(`${k}_ua_lt_80mb`, m.passUaOnlyLt80MB,
+      ua?.status === "measured" ? { bytes: ua.bytes, decimalMB: ua.decimalMB } : sampleNote(ua),
+      "< 80,000,000 B (UA only)");
+    set(`${k}_combined_lt_80mb`, m.passCombinedLt80MB,
+      m.combinedUaPlusWasmBytes != null
+        ? { bytes: m.combinedUaPlusWasmBytes, decimalMB: m.combinedUaPlusWasmDecimalMB }
+        : { ua: sampleNote(ua), wasm: sampleNote(m.wasmLinearMemory) },
+      "< 80,000,000 B (UA + WASM linear)");
+  };
+
+  for (const mod of payload ?? []) {
+    set(`payload_wasm_${mod.module.replace(/[^A-Za-z0-9]+/g, "_")}_gzip_lt_200kb`,
+      mod.gzip9Bytes < WASM_GZIP_LIMIT_BYTES, { gzip9Bytes: mod.gzip9Bytes, rawBytes: mod.rawBytes },
+      "< 200,000 B gzip -9 (fs-foeq)");
+  }
 
   if (passA) {
     set("passA_coop_off_crossOriginIsolated_false", passA.crossOriginIsolated === false, passA.crossOriginIsolated, false);
@@ -4862,38 +5023,30 @@ function buildGateSummary({ passA, passB, passC, passD }) {
 
   if (passB) {
     set("passB_coop_on_crossOriginIsolated_true", passB.crossOriginIsolated === true, passB.crossOriginIsolated, true);
-    if (passB.modeBSampleTier1) {
-      set("passB_mem_modeB_sample_tier1_ua_lt_80mb", passB.modeBSampleTier1.passUaOnlyLt80MB,
-        passB.modeBSampleTier1.measureUserAgentSpecificMemory.decimalMB, "< 80.0 MB decimal (UA only)");
-      set("passB_mem_modeB_sample_tier1_combined_lt_80mb", passB.modeBSampleTier1.passCombinedLt80MB,
-        passB.modeBSampleTier1.combinedUaPlusWasmDecimalMB, "< 80.0 MB decimal (UA + WASM linear)");
-    }
-    if (passB.modeBScale149mTier1) {
-      set("passB_mem_modeB_149m_tier1_ua_lt_80mb", passB.modeBScale149mTier1.passUaOnlyLt80MB,
-        passB.modeBScale149mTier1.measureUserAgentSpecificMemory.decimalMB, "< 80.0 MB decimal (UA only)");
-      set("passB_mem_modeB_149m_tier1_combined_lt_80mb", passB.modeBScale149mTier1.passCombinedLt80MB,
-        passB.modeBScale149mTier1.combinedUaPlusWasmDecimalMB, "< 80.0 MB decimal (UA + WASM linear)");
-    }
-    if (passB.modeAFiqa50kTier1) {
-      set("passB_mem_modeA_50k_tier1_ua_lt_80mb", passB.modeAFiqa50kTier1.passUaOnlyLt80MB,
-        passB.modeAFiqa50kTier1.measureUserAgentSpecificMemory.decimalMB, "< 80.0 MB decimal (UA only)");
-      set("passB_mem_modeA_50k_tier1_combined_lt_80mb", passB.modeAFiqa50kTier1.passCombinedLt80MB,
-        passB.modeAFiqa50kTier1.combinedUaPlusWasmDecimalMB, "< 80.0 MB decimal (UA + WASM linear)");
-    }
+    if (passB.modeBSampleTier1) memoryGates("passB_mem_modeB_sample_tier1", passB.modeBSampleTier1);
+    if (passB.modeBScale149mTier1) memoryGates("passB_mem_modeB_149m_tier1", passB.modeBScale149mTier1);
+    if (passB.modeAFiqa50kTier1) memoryGates("passB_mem_modeA_50k_tier1", passB.modeAFiqa50kTier1);
     if (passB.webgpuTopR) {
       for (const [k, v] of Object.entries(passB.webgpuTopR)) {
         if (!v || !v.shader) continue;
-        set(`passB_webgpu_topR_${k}_vs_exact_js_fp32`,
-          v.loadSearchReadbackBytes <= MAX_GPU_READBACK_BYTES && v.directReadbackBytes === MAX_GPU_READBACK_BYTES && v.topRParityVsExactJsFp32?.pass === true,
-          { readbackB: v.loadSearchReadbackBytes, directR384ReadbackB: v.directReadbackBytes, maxAbsVsExactJs: v.topRParityVsExactJsFp32?.maxAbsDiff },
-          "<= 3,088 B & <= 2e-5 vs exact FP32");
-        set(`passB_webgpu_topR_${k}_vs_wasm_cpu`, v.pass, {
+        set(`passB_webgpu_topR_${k}_readback_le_3088b`, v.readbackPass, {
+          backend: v.backend,
           readbackB: v.loadSearchReadbackBytes,
+          observedCopyB: v.observedCopyBufferBytes,
           directR384ReadbackB: v.directReadbackBytes,
-          maxAbsTopR: v.topRParityVsWasmCpu?.maxAbsDiff,
-          setOverlap: v.topRParityVsWasmCpu ? `${v.topRParityVsWasmCpu.setOverlap}/${v.topRParityVsWasmCpu.total}` : null,
-          exactPrefix: v.topRParityVsWasmCpu ? `${v.topRParityVsWasmCpu.exactOrder}/${v.topRParityVsWasmCpu.total}` : null,
-        }, "<= 3,088 B & <= 2e-5 vs WASM CPU");
+          invalidFlag: v.directInvalidFlag,
+        }, "webgpu, <= 3,088 B readback, R=384 direct = 3,088 B");
+        set(`passB_webgpu_topR_${k}_vs_exact_js_fp32`, v.topRParityVsExactJsFp32?.pass,
+          parityNote(v.topRParityVsExactJsFp32), "R=384 within 2e-5 of exact FP32 scan");
+        set(`passB_webgpu_topR_${k}_top10_vs_python_ref`, v.top10ParityVsPythonRef?.pass,
+          parityNote(v.top10ParityVsPythonRef), "final top-10 within 2e-5 of Python reference");
+        set(`passB_webgpu_topR_${k}_vs_wasm_cpu`, v.topRParityVsWasmCpu?.pass,
+          parityNote(v.topRParityVsWasmCpu), "approximate WASM CPU shortlist overlap (reported only)", false);
+        const cf = v.wasmCpuFinal;
+        set(`passB_wasm_cpu_${k}_final_top10_vs_python_ref`,
+          cf ? cf.backend === "cpu" && cf.detail === "WASM CPU" && cf.top10ParityVsPythonRef?.pass === true : null,
+          cf ? { backend: cf.backend, detail: cf.detail, ...parityNote(cf.top10ParityVsPythonRef) } : null,
+          "WASM CPU final top-10 within 2e-5 of Python reference");
       }
       if (passB.webgpuTopR.pq4dAutoModeWithWasmDir) {
         const am = passB.webgpuTopR.pq4dAutoModeWithWasmDir;
@@ -4953,13 +5106,31 @@ function buildGateSummary({ passA, passB, passC, passD }) {
   }
 
   const allEntries = Object.entries(gates);
-  const failed = allEntries.filter(([, v]) => !v.passed).map(([k]) => k);
+  const missed = required => allEntries.filter(([, v]) => v.required === required && !v.passed).map(([k]) => k);
+  const failedGates = missed(true);
   return {
+    ok: allEntries.length > 0 && failedGates.length === 0,
     totalGates: allEntries.length,
-    passedGates: allEntries.length - failed.length,
-    failedGates: failed,
+    passedGates: allEntries.filter(([, v]) => v.passed).length,
+    failedGates,
+    advisoryMisses: missed(false),
     gates,
   };
+}
+
+// Print one actionable line per gate that did not pass; return the process exit status.
+export function reportGateSummary(summary, log = console.log) {
+  log(`\n=== GATE SUMMARY (${summary.passedGates}/${summary.totalGates} passed) ===`);
+  for (const [k, g] of Object.entries(summary.gates)) {
+    if (g.passed) continue;
+    const label = !g.required ? "ADVISORY" : g.status === "missing" ? "MISSING" : "FAILED";
+    log(`${label} ${k}: observed ${JSON.stringify(g.observed)}; target ${JSON.stringify(g.target)}`);
+  }
+  const why = summary.totalGates === 0
+    ? "no gate ran; pass fixtures for at least one check"
+    : `${summary.failedGates.length} required gate(s) did not pass`;
+  log(summary.ok ? "RESULT: PASS" : `RESULT: FAIL (${why})`);
+  return summary.ok ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -5073,9 +5244,12 @@ async function main() {
     delete passA.modeBSample.crossEngineFingerprint;
   }
 
-  const gateSummary = buildGateSummary({ passA, passB, passC, passD });
+  const wasmPayload = opts.wasmDir ? measureWasmPayload(opts.wasmDir) : null;
+  const gateSummary = buildGateSummary({ passA, passB, passC, passD, payload: wasmPayload });
   const receipt = {
-    schema: "wave3b_chaos_e2e_receipt.v1",
+    // v2: gates carry status/required, failedGates lists only required gates, and memory samples
+    // carry a status instead of null/0 for missing readings.
+    schema: "wave3b_chaos_e2e_receipt.v2",
     timestampUtc: new Date().toISOString(),
     elapsedSec,
     environment: {
@@ -5091,8 +5265,10 @@ async function main() {
       warmupIters: opts.warmup,
       measuredIters: opts.iters,
       batchSizes: BATCH_SIZES,
+      injectedFaults: [...opts.injectFaults],
     },
     wasmBrSizes,
+    wasmPayload,
     passA,
     passB,
     passC,
@@ -5116,13 +5292,15 @@ async function main() {
     await writeFile(opts.out, JSON.stringify(receipt, null, 2) + "\n", "utf8");
     console.log(`\nWrote receipt to ${opts.out}`);
   }
-  console.log(`\n=== GATE SUMMARY (${gateSummary.passedGates}/${gateSummary.totalGates} passed, ${elapsedSec}s) ===`);
-  if (gateSummary.failedGates.length > 0) {
-    console.log("Failed gates:", JSON.stringify(gateSummary.failedGates, null, 2));
-  }
+  const injected = [...opts.injectFaults].join(", ");
+  console.log(`\nElapsed ${elapsedSec}s${injected ? `; injected faults: ${injected}` : ""}`);
+  process.exitCode = reportGateSummary(gateSummary);
 }
 
-main().catch(err => {
-  console.error("[chaos_e2e] FATAL:", err);
-  process.exit(1);
-});
+const invokedPath = process.argv[1] && fs.existsSync(process.argv[1]) ? fs.realpathSync(process.argv[1]) : null;
+if (invokedPath === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  main().catch(err => {
+    console.error("[chaos_e2e] FATAL:", err);
+    process.exit(1);
+  });
+}

@@ -654,7 +654,7 @@ def test_minority_hard_subgroup_coverage_and_mvp_patching_cpu(p_hard: float) -> 
         assert hard_cov >= target - 0.04, f"p_hard={p_hard} mode={mode}: hard_cov={hard_cov:.4f} < {target - 0.04:.4f}"
         assert easy_cov >= target - 0.025, f"p_hard={p_hard} mode={mode}: easy_cov={easy_cov:.4f} < {target - 0.025:.4f}"
 
-
+    # Under explicit stronger L2 shrinkage (l2_reg=0.50; post-fs-ug22 sublinear
     # sqrt(n_j) scaling keeps l2_reg=0.07 well-calibrated at ~0.85), BatchMVP MUST
     # actively emit mvp_patches_ (not drop them at s_hi) and lift minority hard
     # subgroup coverage dramatically above strongly regularized BatchGCP.
@@ -882,7 +882,7 @@ def test_fast_shared_top_level_croq_export_parity_cpu() -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# 8. fs-1tuc: Simultaneous Batch B=16..32 Pre-Batch q_0 & pid_t0 >= max(40, 2*B)
 # ---------------------------------------------------------------------------
 
 
@@ -1035,3 +1035,348 @@ def test_fewshot_router_batched_b16_b32_observe_feedback_shift_coverage_cpu(batc
     assert r_online_grp.online_controller_ is not None
     assert r_online_grp.online_controller_.pid_t0 >= max(40.0, 2.0 * float(batch_size))
     assert abs(cov - 0.90) <= 0.03, f"B={batch_size} FewShot batched shifted coverage={cov:.4f} far from 0.90"
+
+
+# ---------------------------------------------------------------------------
+# 9. fs-l2zt: One-Sided Lower Anti-Windup, Non-Blinding u_d, & Opt-In Part B
+# ---------------------------------------------------------------------------
+
+
+def test_fs_l2zt_part_a_clean_stream_no_neg_inf_and_non_blinding_shift_cpu() -> None:
+    """Verify Part A eliminates q_hat=-inf empty sets on clean streams and cuts shift-onset errors >= 3x."""
+    rng = np.random.default_rng(20261218)
+    cal = rng.beta(1.2, 8.0, size=300)
+
+    # 1. S5 (explicit loss=0.0) across alpha in {0.05, 0.10} and B in {1, 16, 32}: 0/600 q=-inf steps.
+    for mode in ("conformal_pid", "vanilla_aci"):
+        for alpha in (0.05, 0.10):
+            for b_sz in (1, 16, 32):
+                ctrl = OnlineConformalController(OnlineConformalConfig(alpha=alpha, mode=mode)).fit_initial(cal)  # type: ignore[arg-type]
+                n_neg_inf = 0
+                for start in range(0, 600, b_sz):
+                    cur_b = min(b_sz, 600 - start)
+                    q_t = ctrl.predict_threshold()
+                    if math.isinf(q_t) and q_t < 0.0:
+                        n_neg_inf += cur_b
+                    assert ctrl.alpha_eff < 1.0
+                    ctrl.observe_feedback([0.05] * cur_b, losses=[0.0] * cur_b)
+                assert n_neg_inf == 0, f"mode={mode} alpha={alpha} B={b_sz}: hit q=-inf on {n_neg_inf} items"
+                assert ctrl.windup_clamps_lower > 0
+
+    # 2. S5b (natural high-confidence LAC s_t=0.0, loss=None) & S5c (1% real error vanilla_aci): 0 -inf steps.
+    for mode in ("conformal_pid", "vanilla_aci"):
+        ctrl = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode=mode)).fit_initial(cal)  # type: ignore[arg-type]
+        for _ in range(600):
+            q_t = ctrl.predict_threshold()
+            assert not (math.isinf(q_t) and q_t < 0.0)
+            ctrl.update(0.0)
+
+    ctrl_aci = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode="vanilla_aci")).fit_initial(cal)
+    for t in range(1000):
+        q_t = ctrl_aci.predict_threshold()
+        assert not (math.isinf(q_t) and q_t < 0.0)
+        ctrl_aci.update(2.0 if (t % 100 == 99) else 0.0)
+
+    # 3. S5d (300 clean -> 50 sudden step shift, alpha=0.10): 0 blind q=-inf steps and <= 6/50 hard errors
+    # (vs pre-fix 15 blind steps and 18/50 errors).
+    ctrl_shift = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode="conformal_pid")).fit_initial(cal)
+    for _ in range(300):
+        ctrl_shift.update(0.0, loss=0.0)
+    blind_steps = 0
+    hard_errs = 0
+    for _ in range(50):
+        q_t = ctrl_shift.predict_threshold()
+        if math.isinf(q_t) and q_t < 0.0:
+            blind_steps += 1
+        if 1.5 > q_t + 1e-12:
+            hard_errs += 1
+        ctrl_shift.update(1.5)
+    assert blind_steps == 0
+    assert hard_errs <= 6, f"Expected <= 6/50 sudden-shift errors, got {hard_errs}/50"
+
+    # Stochastic hard shift after 300 clean items also has zero blind q=-inf steps.
+    ctrl_stoch = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode="conformal_pid")).fit_initial(cal)
+    for _ in range(300):
+        ctrl_stoch.update(0.02, loss=0.0)
+    hard_stream = np.clip(rng.beta(2.2, 3.0, size=50) * 1.4 + 0.15, 0.0, 3.0)
+    for s_t in hard_stream.tolist():
+        q_t = ctrl_stoch.predict_threshold()
+        assert not (math.isinf(q_t) and q_t < 0.0)
+        ctrl_stoch.update(s_t)
+
+    # 4. S6 (adversarial persistent ramp, alpha=0.05): default Part A preserves undiscounted coverage >= 0.93.
+    ctrl_ramp = OnlineConformalController(OnlineConformalConfig(alpha=0.05, mode="conformal_pid")).fit_initial(cal)
+    ramp_cov = 0
+    for t in range(800):
+        s_t = 0.04 * float(t) + float(rng.normal(0.0, 0.1))
+        if s_t <= ctrl_ramp.predict_threshold() + 1e-12:
+            ramp_cov += 1
+        ctrl_ramp.update(s_t)
+    assert ramp_cov / 800.0 >= 0.93
+    assert ctrl_ramp.upper_sat_steps > 0
+
+    # 5. High-alpha (alpha=0.80 and extreme alpha=1-1e-6, k_i=5.0, lower_windup_ratio=0.90) keeps u_d unblinded.
+    for hi_alpha in (0.80, 1.0 - 1e-6):
+        ctrl_hi = OnlineConformalController(
+            OnlineConformalConfig(alpha=hi_alpha, mode="conformal_pid", k_i=5.0, k_d=0.35, lower_windup_ratio=0.90)
+        ).fit_initial(cal)
+        for _ in range(200):
+            ctrl_hi.update(0.05, loss=0.0)
+        assert ctrl_hi.alpha_eff < 1.0
+        a_flat = ctrl_hi.alpha_eff
+        ctrl_hi._pid_fast = ctrl_hi._pid_slow + 0.01 * ctrl_hi._score_span
+        ctrl_hi._compute_current_threshold()
+        assert ctrl_hi.alpha_eff < a_flat, f"alpha={hi_alpha}: outer lower windup blinded inner derivative channel u_d"
+
+    # 6. k_i == 0.0 skips integral windup clamping (zero clamp counters).
+    ctrl_ki0 = OnlineConformalController(
+        OnlineConformalConfig(alpha=0.10, mode="conformal_pid", k_i=0.0, max_upper_windup_ratio=0.90)
+    ).fit_initial(cal)
+    for _ in range(80):
+        ctrl_ki0.update(0.0, loss=0.0)
+    for _ in range(40):
+        ctrl_ki0.update(10.0, loss=1.0)
+    assert ctrl_ki0.windup_clamps_lower == 0 and ctrl_ki0.windup_clamps_upper == 0
+
+
+def test_fs_l2zt_part_a_end_to_end_routers_never_emit_empty_sets_on_clean_streams_cpu() -> None:
+    """Verify BatchGroupConformalRouter & FewShotPrototypeRouter inherit Part A with zero empty sets on clean streams."""
+    rng = np.random.default_rng(20261219)
+    labels = [f"cls_{i}" for i in range(6)]
+    n_cls = len(labels)
+    y_cal = rng.integers(0, n_cls, size=180)
+    logits_cal = rng.normal(0.0, 0.7, size=(180, n_cls))
+    logits_cal[np.arange(180), y_cal] += 3.5
+    p_cal = _softmax(logits_cal)
+    g_cal = ["grp_a" if i % 2 == 0 else "grp_b" for i in range(180)]
+
+    base = ConformalGrammarRouter(labels, alpha=0.10, score_mode="lac", max_lock_k=3).fit(p_cal, y_cal.tolist())
+    clean_p = np.array([0.99, 0.002, 0.002, 0.002, 0.002, 0.002], dtype=np.float64)
+
+    for use_explicit_loss in (True, False):
+        grp = BatchGroupConformalRouter(
+            base,
+            mode="batch_gcp",
+            online_config=OnlineConformalConfig(alpha=0.10, mode="conformal_pid"),
+            min_group_size=10,
+        ).fit_groups(p_cal, y_cal.tolist(), g_cal)
+        empty_count = 0
+        for _ in range(150):
+            dec = grp.route_one(clean_p, group_id="grp_a")
+            if dec.set_size == 0:
+                empty_count += 1
+            grp.update_online(clean_p, 0, group_id="grp_a", loss=0.0 if use_explicit_loss else None)
+        assert empty_count == 0, f"use_explicit_loss={use_explicit_loss}: emitted {empty_count}/150 empty sets"
+
+    # FewShotPrototypeRouter inherits identical protection automatically.
+    dim = 32
+    centers = _unit_rows(rng.normal(size=(n_cls, dim)).astype(np.float32))
+    X_sup = np.concatenate([_unit_rows(centers[c][None, :] + rng.normal(scale=0.05, size=(10, dim)).astype(np.float32)) for c in range(n_cls)])
+    y_sup = [labels[c] for c in range(n_cls) for _ in range(10)]
+    X_dev = np.concatenate([_unit_rows(centers[c][None, :] + rng.normal(scale=0.08, size=(15, dim)).astype(np.float32)) for c in range(n_cls)])
+    y_dev = [labels[c] for c in range(n_cls) for _ in range(15)]
+    fsr = FewShotPrototypeRouter(
+        mrl_dim=dim,
+        use_int8=True,
+        covariance_mode="diag",
+        croq_alpha=0.10,
+        enable_hygiene=False,
+        online_conformal=OnlineConformalConfig(alpha=0.10, mode="conformal_pid"),
+        group_conformal_mode="none",
+    ).fit(X_sup, y_sup, dev_embeddings=X_dev, dev_labels=y_dev)
+    x_clean = centers[0:1]
+    for _ in range(150):
+        dec = fsr.predict_croq(x_clean)[0]
+        assert len(dec.conformal_set) >= 1
+        fsr.observe_feedback(x_clean, [labels[0]])
+
+
+def test_fs_l2zt_part_b_opt_in_burst_cap_adaptive_span_serialization_and_fuzz_cpu() -> None:
+    """Verify opt-in Part B (burst cap + adaptive span), legacy schema-v1 compat, exact-Q invariant, and fuzz guards."""
+    from fractions import Fraction
+
+    rng = np.random.default_rng(20261220)
+    cal = rng.beta(1.2, 8.0, size=300)
+
+    # 1. S3 (B=32 single shifted burst -> 576 clean items, alpha=0.05): opt-in max_upper_windup_ratio=0.90
+    # cuts q_t=+inf items >= 5x (384 -> <= 64) while maintaining post-burst local coverage >= 0.955.
+    burst = [3.0] * 32
+    clean_tail = rng.beta(1.2, 8.0, size=576).tolist()
+
+    def _run_s3(hi_ratio: float | None) -> tuple[int, float, int]:
+        ctrl = OnlineConformalController(
+            OnlineConformalConfig(alpha=0.05, mode="conformal_pid", max_upper_windup_ratio=hi_ratio)
+        ).fit_initial(cal)
+        ctrl.observe_feedback(burst)
+        inf_items = 0
+        cov_clean = 0
+        for start in range(0, len(clean_tail), 32):
+            batch = clean_tail[start : start + 32]
+            q0 = ctrl.predict_threshold()
+            if math.isinf(q0) and q0 > 0.0:
+                inf_items += len(batch)
+            cov_clean += sum(1 for s in batch if s <= q0 + 1e-12)
+            ctrl.observe_feedback(batch)
+        return inf_items, cov_clean / float(len(clean_tail)), ctrl.windup_clamps_upper
+
+    inf_def, _, clamps_def = _run_s3(None)
+    inf_opt, cov_opt, clamps_opt = _run_s3(0.90)
+    assert clamps_def == 0 and clamps_opt > 0
+    assert inf_def >= 320
+    assert inf_opt <= 64 and inf_opt * 5 <= inf_def, f"Expected >=5x +inf reduction: def={inf_def}, opt={inf_opt}"
+    assert cov_opt >= 0.955
+
+    # 2. S7 (10x score-scale shift): adaptive_score_span=True prevents permanent drift_norm pinning.
+    cal_s7 = rng.uniform(0.0, 0.2, size=200)
+    c_fix = OnlineConformalController(
+        OnlineConformalConfig(alpha=0.05, mode="conformal_pid", adaptive_score_span=False)
+    ).fit_initial(cal_s7)
+    c_adp = OnlineConformalController(
+        OnlineConformalConfig(alpha=0.05, mode="conformal_pid", adaptive_score_span=True)
+    ).fit_initial(cal_s7)
+    for _ in range(150):
+        s_hi = float(rng.uniform(5.0, 6.0))
+        c_fix.update(s_hi)
+        c_adp.update(s_hi)
+    sat_fix = 0
+    sat_adp = 0
+    for _ in range(50):
+        s_drop = float(rng.uniform(4.0, 5.0))
+        c_fix.update(s_drop)
+        c_adp.update(s_drop)
+        if abs((c_fix._pid_fast - c_fix._pid_slow) / max(c_fix._score_span, 1e-6)) >= 1.0:
+            sat_fix += 1
+        if abs((c_adp._pid_fast - c_adp._pid_slow) / max(c_adp._score_span, 1e-6)) >= 1.0:
+            sat_adp += 1
+    assert c_adp._score_span > c_fix._score_span * 5.0
+    assert sat_fix >= 30 and sat_adp == 0, f"Expected adaptive span to prevent pinning: fix={sat_fix}, adp={sat_adp}"
+
+    # Dip-then-strike adversary against opt-in Part B: keeping upper q_hat=+inf lock holds coverage >= 0.90.
+    c_dts = OnlineConformalController(
+        OnlineConformalConfig(alpha=0.05, mode="conformal_pid", max_upper_windup_ratio=0.90)
+    ).fit_initial(cal)
+    dts_cov = 0
+    for _ in range(400):
+        q0 = c_dts.predict_threshold()
+        s_adv = 0.0 if (math.isinf(q0) and q0 > 0.0) else (q0 + 1.0)
+        if s_adv <= q0 + 1e-12:
+            dts_cov += 1
+        c_dts.update(s_adv)
+    assert dts_cov / 400.0 >= 0.90, f"Dip-then-strike exploit broke opt-in Part B coverage: {dts_cov / 400.0:.4f}"
+
+    # Permutation invariance holds on B=24 with both Part B options enabled.
+    b_vals = rng.uniform(0.1, 3.0, size=24).tolist()
+    b_perm = [b_vals[int(i)] for i in rng.permutation(24)]
+    cfg_b = OnlineConformalConfig(alpha=0.10, mode="conformal_pid", max_upper_windup_ratio=0.90, adaptive_score_span=True)
+    ca = OnlineConformalController(cfg_b).fit_initial(cal)
+    cb = OnlineConformalController(cfg_b).fit_initial(cal)
+    assert ca.observe_feedback(b_vals) == pytest.approx(cb.observe_feedback(b_perm), abs=1e-12)
+    assert ca._score_span == pytest.approx(cb._score_span, abs=1e-12)
+
+    # 3. Serialization round-trip + legacy schema-v1 compatibility + reset/fit_initial zeroing + BatchGroup round-trip.
+    ctrl_ser = OnlineConformalController(cfg_b).fit_initial(cal)
+    ctrl_ser.observe_feedback(burst)
+    for _ in range(10):
+        ctrl_ser.update(0.02, loss=0.0)
+    dumped = ctrl_ser.to_dict()
+    assert dumped["controller_schema_version"] == 1
+    assert dumped["windup_clamps_upper"] == ctrl_ser.windup_clamps_upper > 0
+    assert dumped["upper_sat_steps"] == ctrl_ser.upper_sat_steps >= 1
+    restored = OnlineConformalController.from_dict(json.loads(json.dumps(dumped)))
+    assert restored.config == ctrl_ser.config
+    assert restored.windup_clamps_lower == ctrl_ser.windup_clamps_lower
+    assert restored.windup_clamps_upper == ctrl_ser.windup_clamps_upper
+    assert restored.upper_sat_steps == ctrl_ser.upper_sat_steps
+    assert restored.predict_threshold() == pytest.approx(ctrl_ser.predict_threshold(), abs=1e-12)
+
+    # Strip all new keys to simulate a pre-fs-l2zt schema-v1 payload.
+    legacy = copy.deepcopy(dumped)
+    for k in ("lower_windup_ratio", "max_upper_windup_ratio", "adaptive_score_span"):
+        legacy["config"].pop(k, None)
+    for k in ("windup_clamps_lower", "windup_clamps_upper", "upper_sat_steps"):
+        legacy.pop(k, None)
+    from_legacy = OnlineConformalController.from_dict(legacy)
+    assert from_legacy.config.lower_windup_ratio == pytest.approx(0.45)
+    assert from_legacy.config.max_upper_windup_ratio is None
+    assert from_legacy.config.adaptive_score_span is False
+    assert (from_legacy.windup_clamps_lower, from_legacy.windup_clamps_upper, from_legacy.upper_sat_steps) == (0, 0, 0)
+
+    ctrl_ser.fit_initial(cal)
+    assert (ctrl_ser.windup_clamps_lower, ctrl_ser.windup_clamps_upper, ctrl_ser.upper_sat_steps) == (0, 0, 0)
+    ctrl_ser.observe_feedback(burst)
+    assert ctrl_ser.windup_clamps_upper > 0 and ctrl_ser.upper_sat_steps > 0
+    ctrl_ser.reset()
+    assert (ctrl_ser.windup_clamps_lower, ctrl_ser.windup_clamps_upper, ctrl_ser.upper_sat_steps) == (0, 0, 0)
+
+    # BatchGroupConformalRouter JSON round-trip preserves Part B config and audit counters.
+    p_grp = _softmax(rng.normal(0.0, 1.0, size=(60, 4)))
+    y_grp = [f"c{i % 4}" for i in range(60)]
+    base_grp = ConformalGrammarRouter(["c0", "c1", "c2", "c3"], alpha=0.10).fit(p_grp, y_grp)
+    bgr = BatchGroupConformalRouter(base_grp, online_config=cfg_b).fit_groups(p_grp, y_grp)
+    bgr.update_online(p_grp[0], "c0", loss=0.0)
+    bgr_reloaded = BatchGroupConformalRouter.from_dict(json.loads(json.dumps(bgr.to_dict())))
+    assert bgr_reloaded.online_controller is not None and bgr.online_controller is not None
+    assert bgr_reloaded.online_controller.config == cfg_b
+    assert bgr_reloaded.online_controller.upper_sat_steps == bgr.online_controller.upper_sat_steps
+
+    # 4. Fail-closed policy-guard fuzzing across bool / np.bool_ / NaN / Inf / out-of-range / str / Decimal / ndarray.
+    from decimal import Decimal
+
+    bad_lo = [
+        True, False, np.bool_(True), 0, 0.0, -0.1, 0.91, 1.0,
+        float("nan"), float("inf"), float("-inf"), "0.45", None, np.array(0.45),
+    ]
+    for bad in bad_lo:
+        with pytest.raises(ValueError, match="lower_windup_ratio"):
+            OnlineConformalConfig(lower_windup_ratio=bad)  # type: ignore[arg-type]
+    bad_hi = [
+        True, False, np.bool_(False), 0, 0.0, -0.5, 0.995, 1.0,
+        float("nan"), float("inf"), float("-inf"), "0.90", np.array(0.90),
+    ]
+    for bad in bad_hi:
+        with pytest.raises(ValueError, match="max_upper_windup_ratio"):
+            OnlineConformalConfig(max_upper_windup_ratio=bad)  # type: ignore[arg-type]
+    for bad in (0, 1, "false", None, 0.5, float("nan")):
+        with pytest.raises(ValueError, match="adaptive_score_span"):
+            OnlineConformalConfig(adaptive_score_span=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="init_q_hat"):
+        OnlineConformalController(init_q_hat=np.bool_(True))  # type: ignore[arg-type]
+    for bad_cfg_key, bad_cfg_val in (("lower_windup_ratio", True), ("max_upper_windup_ratio", "0.9"), ("adaptive_score_span", "false")):
+        bad_cfg_dict = cfg_b.to_dict()
+        bad_cfg_dict[bad_cfg_key] = bad_cfg_val
+        with pytest.raises(ValueError, match=bad_cfg_key):
+            OnlineConformalConfig.from_dict(bad_cfg_dict)
+    for bad_cnt in (True, False, np.bool_(True), -1, 1.5, np.float32(1.5), Decimal("1.5"), Fraction(3, 2), np.array(3), "3"):
+        bad_payload = copy.deepcopy(dumped)
+        bad_payload["windup_clamps_lower"] = bad_cnt
+        with pytest.raises(ValueError, match="windup_clamps_lower"):
+            OnlineConformalController.from_dict(bad_payload)
+
+    # 5. Exact-Q (zero-float Fraction) Theorem 1 domination + leaky-decay negative control.
+    alpha_q = Fraction(1, 20)
+    i_clamped = Fraction(0)
+    i_raw = Fraction(0)
+    tot_err = Fraction(0)
+    for step in range(1, 201):
+        h_q = Fraction(4 + step // 8, 1)
+        l_q = Fraction(2 + step // 16, 1)
+        e_q = Fraction(0) if i_clamped >= h_q else Fraction(1 if step % 3 != 0 else 0)
+        delta_q = e_q - alpha_q
+        i_raw += delta_q
+        i_clamped = max(-l_q, i_clamped + delta_q)
+        tot_err += e_q
+        assert i_clamped >= i_raw
+        assert tot_err * Fraction(1, step) <= alpha_q + (h_q + 1 - alpha_q) * Fraction(1, step)
+
+    # Deliberate negative control: leaky decay rho = 9/10 breaks risk conservation (>> 0.05).
+    i_leaky = Fraction(0)
+    errs_leaky = 0
+    for _ in range(300):
+        e_l = 0 if i_leaky >= Fraction(2) else 1
+        errs_leaky += e_l
+        i_leaky = Fraction(9, 10) * i_leaky + (Fraction(e_l) - alpha_q)
+    assert Fraction(errs_leaky, 300) > alpha_q + Fraction(1, 10)
+
+
+
+

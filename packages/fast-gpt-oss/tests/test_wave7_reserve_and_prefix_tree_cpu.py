@@ -1,4 +1,4 @@
-"""CPU regression tests for fast-gpt-oss auto_answer_reserve & PrefixTree."""
+"""CPU regression tests for fast-gpt-oss auto_answer_reserve (`fs-7ykp`) & PrefixTree (`fs-4yuy`)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from test_fast_gpt_oss import (  # noqa: E402
 )
 
 
-def test_resolver_boundaries() -> None:
+def test_fs_7ykp_resolver_boundaries() -> None:
     # Backward compatibility: no max_tokens -> exact legacy returns
     assert resolve_reasoning_params(
         has_schema=False, reasoning_effort=None, reasoning_budget=None, enable_thinking=False
@@ -89,7 +89,7 @@ def test_resolver_boundaries() -> None:
     ) == ("low", 0)
 
 
-def test_mock_all_trajectories() -> None:
+def test_fs_7ykp_mock_all_trajectories() -> None:
     """Verify natural-close parity, unused-budget return, truncated recovery, overlap stripping, and mixed waves."""
     with tempfile.TemporaryDirectory() as td:
         tok_path = _write_synthetic_o200k_tokenizer(Path(td))
@@ -355,7 +355,7 @@ def test_mock_all_trajectories() -> None:
     assert c_tail.items[1].completion_tokens <= 512
 
 
-def test_prefix_tree_synthetic_model_cpu() -> None:
+def test_fs_4yuy_prefix_tree_synthetic_model_cpu() -> None:
     """Verify PrefixTree 2-hit cold-burst guard, warm parity, radix branching, batched reuse, and LRU eviction."""
     prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)

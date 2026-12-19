@@ -1,4 +1,4 @@
-
+"""Exhaustive CPU unit & chaos test suite for `fs-sgzx` (Rolling SSE + SALT + Idle Eviction)."""
 
 from __future__ import annotations
 
@@ -248,7 +248,7 @@ def _read_sse_response(
 
 
 # ---------------------------------------------------------------------------
-
+# 1. Kill-list ceiling & policy checks
 # ---------------------------------------------------------------------------
 
 def test_kill_list_slot_ceilings_and_gdn_policy() -> None:
@@ -264,7 +264,7 @@ def test_kill_list_slot_ceilings_and_gdn_policy() -> None:
 
     b_gdn_48, pol_g48 = resolve_safe_max_concurrent_streams(8, host_ram_gib=48.0, is_moe_256e=False, is_gdn=True)
     assert b_gdn_48 == 8
-    assert pol_g48.get("recommended_gdn_state_mode") == "int8_blk32"
+    assert pol_g48.get("recommended_gdn_state_mode") == "int8_ef4"
 
     moe_eng = SimpleNamespace(model_name="Qwen/Qwen4-35B-A3B", model=SimpleNamespace(num_experts=256, enable_moe=True))
     prof = detect_engine_profile(moe_eng)
@@ -970,6 +970,8 @@ def test_prompt_length_shortest_first_grouping_and_gemma4_backend_contract() -> 
         mx.set_default_device(prev_dev)
 
 
+
+
 def test_rolling_handler_native_anthropic_messages_and_salt_429() -> None:
     """Verify make_rolling_chat_handler natively exposes Anthropic /v1/messages + SALT 429 Retry-After."""
     gate = threading.Event()
@@ -1127,3 +1129,4 @@ def test_rolling_handler_opt_in_lifecycle_routes_and_zero_overhead_normal_engine
             assert txt == "hello lifecycle"
         finally:
             conn.close()
+

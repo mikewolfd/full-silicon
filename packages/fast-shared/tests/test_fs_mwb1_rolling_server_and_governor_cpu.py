@@ -1,5 +1,13 @@
-
-
+"""Pure-CPU unit tests for `fs-mwb1` (Lane N):
+- `LiveMemoryGovernor` decimal `target_bucket_gb` caps (preserving Lane B `fs-a24r` invariants)
+- `estimate_host_memory_bytes` incompressible weight credit removal
+- `WaveMemoryReclaimer` skipping per-wave `gc.collect()` on `B > 1`
+- `resolve_prefill_chunk_size` `<= 16 GB` (`256`) and `48 GB` Apple10 NAX (`2048`) tiers
+- `Qwen4RollingSlotBackend` 8/16 GB tiers, close-before-grow & active-slot preservation,
+  `per_stream_mem_gib`, `kv_i8`/`gdn_state_mode` forwarding, chunked `prefill_slots`,
+  GPU argmax for greedy `B >= 2`, and RadixFlow guard without a `PrefixTree` writer
+- `batch_identity` Darwin `F_NOCACHE` and `bench.py` `pid` / `ri_neural_footprint` fixes
+"""
 
 from __future__ import annotations
 
@@ -341,7 +349,7 @@ class _TrackModel:
         capacity: int,
         b_slots: int,
         *,
-        gdn_state_mode: str = "int8_blk32",
+        gdn_state_mode: str = "int8_ef4",
         kv_mode: str = "bf16",
     ) -> _TrackCache:
         idx = len(self.caches)
@@ -392,13 +400,13 @@ def test_qwen4_rolling_8_and_16gb_tiers_and_per_stream_mem_cpu() -> None:
     b8, p8 = rs.resolve_safe_max_concurrent_streams(None, host_ram_gib=8.0, is_moe_256e=True, is_gdn=True)
     assert (b8, p8["ceiling"], p8["ram_tier"], p8["recommended_doc_cap_full"]) == (1, 1, "8gb", 1024)
     assert p8["is_8gb_tier"] is True and p8["is_16gb_tier"] is False
-    assert p8["recommended_gdn_state_mode"] == "int8_blk32"
+    assert p8["recommended_gdn_state_mode"] == "int8_ef4"
     assert rs.resolve_safe_max_concurrent_streams(4, host_ram_gib=8.0, is_moe_256e=True)[0] == 1
 
     b16, p16 = rs.resolve_safe_max_concurrent_streams(None, host_ram_gib=16.0, is_moe_256e=True, is_gdn=True)
     assert (b16, p16["ceiling"], p16["ram_tier"], p16["recommended_doc_cap_full"]) == (1, 2, "16gb", 2048)
     assert p16["is_16gb_tier"] is True and p16["is_8gb_tier"] is False
-    assert p16["recommended_gdn_state_mode"] == "int8_blk32"
+    assert p16["recommended_gdn_state_mode"] == "int8_ef4"
     assert rs.resolve_safe_max_concurrent_streams(4, host_ram_gib=16.0, is_moe_256e=True)[0] == 2
 
     b24, p24 = rs.resolve_safe_max_concurrent_streams(None, host_ram_gib=24.0, is_moe_256e=True, is_gdn=True)
@@ -541,7 +549,7 @@ def test_qwen4_kv_i8_and_gdn_state_mode_forwarding_cpu() -> None:
     seen_legacy: list[dict[str, Any]] = []
 
     class _LegacyModel(_TrackModel):
-        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_blk32", kv_i8: bool = False):  # type: ignore[override]
+        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4", kv_i8: bool = False):  # type: ignore[override]
             seen_legacy.append({"gdn_state_mode": gdn_state_mode, "kv_i8": kv_i8})
             return _TrackCache(capacity, b_slots, [], "leg")
 
@@ -549,7 +557,7 @@ def test_qwen4_kv_i8_and_gdn_state_mode_forwarding_cpu() -> None:
         SimpleNamespace(model=_LegacyModel([]), tokenizer=_ToyTok()), max_slots=1, kv_i8=True, host_ram_gib=48.0
     )
     be3._ensure_cache(256)
-    assert seen_legacy == [{"gdn_state_mode": "int8_blk32", "kv_i8": True}]
+    assert seen_legacy == [{"gdn_state_mode": "int8_ef4", "kv_i8": True}]
 
 
 def test_qwen4_chunked_prefill_parity_and_gpu_argmax_b_ge_2_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -958,6 +966,8 @@ def test_qwen4_grow_kv_mode_pinning_indexer_and_rollback_cpu(monkeypatch: pytest
             b_slots: int,
             kv_mode: str,
             indexer_mode: str = "bf16",
+            indexer_seed: int | None = None,
+            indexer_jensen_beta: float | None = None,
         ) -> None:
             self.capacity = cap
             self.b_slots = b_slots
@@ -966,6 +976,8 @@ def test_qwen4_grow_kv_mode_pinning_indexer_and_rollback_cpu(monkeypatch: pytest
                     cap=cap,
                     kv_mode=kv_mode,
                     indexer_mode=indexer_mode,
+                    indexer_seed=indexer_seed,
+                    indexer_jensen_beta=indexer_jensen_beta,
                 )
             ]
             self.closed = False
@@ -992,19 +1004,23 @@ def test_qwen4_grow_kv_mode_pinning_indexer_and_rollback_cpu(monkeypatch: pytest
             capacity: int,
             b_slots: int,
             *,
-            gdn_state_mode: str = "int8_blk32",
+            gdn_state_mode: str = "int8_ef4",
             kv_mode: str = "bf16",
             indexer_mode: str = "bf16",
+            indexer_seed: int | None = None,
+            indexer_jensen_beta: float | None = None,
         ) -> _FmtCache:
             allocs.append(
                 {
                     "capacity": capacity,
                     "kv_mode": kv_mode,
                     "indexer_mode": indexer_mode,
+                    "indexer_seed": indexer_seed,
+                    "indexer_jensen_beta": indexer_jensen_beta,
                     "gdn_state_mode": gdn_state_mode,
                 }
             )
-            return _FmtCache(capacity, b_slots, kv_mode, indexer_mode)
+            return _FmtCache(capacity, b_slots, kv_mode, indexer_mode, indexer_seed, indexer_jensen_beta)
 
         def forward_streams(self, toks: np.ndarray, cache: _FmtCache, *, slot_ids: tuple[int, ...], valid_lengths=None) -> np.ndarray:
             _ = valid_lengths
@@ -1027,11 +1043,16 @@ def test_qwen4_grow_kv_mode_pinning_indexer_and_rollback_cpu(monkeypatch: pytest
     be.prefill_slots([(0, req0)])
     assert allocs[-1]["kv_mode"] == "bf16"
     # Attach non-default indexer metadata to verify active grow forwards it.
+    be._cache.layers[0].indexer_mode = "rb2_112_32b"
+    be._cache.layers[0].indexer_seed = 0
+    be._cache.layers[0].indexer_jensen_beta = 0.25
 
     # Active grow crossing 16384 pins kv_mode="bf16" instead of crashing on q4_quarot restore.
     be._ensure_cache(16384, preserve_slot_ids=[0])
     assert allocs[-1]["kv_mode"] == "bf16"
-    assert allocs[-1]["indexer_mode"] == "bf16"
+    assert allocs[-1]["indexer_mode"] == "rb2_112_32b"
+    assert allocs[-1]["indexer_seed"] == 0
+    assert allocs[-1]["indexer_jensen_beta"] == pytest.approx(0.25)
     assert be._kv_mode == "bf16"
     assert be._cache.slot_state[0] == 77
 
@@ -1067,31 +1088,46 @@ def test_qwen4_grow_kv_mode_pinning_indexer_and_rollback_cpu(monkeypatch: pytest
     assert be_idle._kv_mode == "q4_quarot"
     assert allocs[-1]["kv_mode"] == "q4_quarot"
 
-    # Reject unsupported formats before releasing the old cache.
+    # Factory lacking indexer_mode/indexer_seed rejects non-bf16 indexer active grow BEFORE closing old_cache.
     class _NoIdxModel(_FmtModel):
-        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_blk32", kv_mode: str = "bf16") -> _FmtCache:  # type: ignore[override]
+        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4", kv_mode: str = "bf16") -> _FmtCache:  # type: ignore[override]
             return _FmtCache(capacity, b_slots, kv_mode)
 
     be_ni = rs.Qwen4RollingSlotBackend(SimpleNamespace(model=_NoIdxModel(), tokenizer=_ToyTok()), max_slots=2, doc_cap_full=256, host_ram_gib=48.0)
     be_ni.prefill_slots([(0, req0)])
-    be_ni._cache.layers[0].indexer_mode = "unsupported"
+    be_ni._cache.layers[0].indexer_mode = "rb2_112_32b"
     orig_ni = be_ni._cache
     with pytest.raises(RuntimeError, match="cannot preserve indexer_mode"):
         be_ni._ensure_cache(512, preserve_slot_ids=[0])
     assert orig_ni.closed is False and be_ni._cache is orig_ni
 
+    # Also verify pre-close rejection when indexer_mode is accepted but indexer_seed is not.
+    class _NoSeedModel(_FmtModel):
+        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4", kv_mode: str = "bf16", indexer_mode: str = "bf16") -> _FmtCache:  # type: ignore[override]
+            return _FmtCache(capacity, b_slots, kv_mode, indexer_mode)
+
+    be_nsd = rs.Qwen4RollingSlotBackend(SimpleNamespace(model=_NoSeedModel(), tokenizer=_ToyTok()), max_slots=2, doc_cap_full=256, host_ram_gib=48.0)
+    be_nsd.prefill_slots([(0, req0)])
+    be_nsd._cache.layers[0].indexer_mode = "rb2_112_32b"
+    be_nsd._cache.layers[0].indexer_seed = 42
+    orig_nsd = be_nsd._cache
+    with pytest.raises(RuntimeError, match="cannot preserve indexer_seed"):
+        be_nsd._ensure_cache(512, preserve_slot_ids=[0])
+    assert orig_nsd.closed is False and be_nsd._cache is orig_nsd
+
+
 def test_qwen4_gdn_state_mode_precedence_cpu() -> None:
-    """(c) Default engine gdn_state_mode='fp32' upgrades to 'int8_blk32' on 8/16 GB and B=8; explicit 'fp32' honored."""
+    """(c) Default engine gdn_state_mode='fp32' upgrades to 'int8_ef4' on 8/16 GB and B=8; explicit 'fp32' honored."""
     for ram in (8.0, 16.0):
         eng = SimpleNamespace(model=_TrackModel([]), tokenizer=_ToyTok(), gdn_state_mode="fp32")
         be = rs.Qwen4RollingSlotBackend(eng, host_ram_gib=ram)
-        assert be._gdn_state_mode == "int8_blk32"
+        assert be._gdn_state_mode == "int8_ef4"
         be_exp = rs.Qwen4RollingSlotBackend(eng, host_ram_gib=ram, gdn_state_mode="fp32")
         assert be_exp._gdn_state_mode == "fp32"
         disp = rs.ContinuousStreamingDispatcher(eng, host_ram_gib=ram, min_free_mem_gib=0.0, per_stream_mem_gib=0.0)
         try:
             assert isinstance(disp.backend, rs.Qwen4RollingSlotBackend)
-            assert disp.backend._gdn_state_mode == "int8_blk32"
+            assert disp.backend._gdn_state_mode == "int8_ef4"
         finally:
             disp.close()
         disp_exp = rs.ContinuousStreamingDispatcher(
@@ -1103,8 +1139,8 @@ def test_qwen4_gdn_state_mode_precedence_cpu() -> None:
             disp_exp.close()
 
     eng48 = SimpleNamespace(model=_TrackModel([]), tokenizer=_ToyTok(), gdn_state_mode="fp32")
-    assert rs.Qwen4RollingSlotBackend(eng48, max_slots=8, host_ram_gib=48.0)._gdn_state_mode == "int8_blk32"
-    assert rs.Qwen4RollingSlotBackend(eng48, max_slots=8)._gdn_state_mode == "int8_blk32"
+    assert rs.Qwen4RollingSlotBackend(eng48, max_slots=8, host_ram_gib=48.0)._gdn_state_mode == "int8_ef4"
+    assert rs.Qwen4RollingSlotBackend(eng48, max_slots=8)._gdn_state_mode == "int8_ef4"
     assert rs.Qwen4RollingSlotBackend(eng48, max_slots=8, host_ram_gib=48.0, gdn_state_mode="fp32")._gdn_state_mode == "fp32"
     # 24/48 GB with eff_b < 8 inherits engine.gdn_state_mode="fp32".
     assert rs.Qwen4RollingSlotBackend(eng48, max_slots=4, host_ram_gib=48.0)._gdn_state_mode == "fp32"
@@ -1114,7 +1150,7 @@ def test_qwen4_gdn_state_mode_precedence_cpu() -> None:
         eng48, max_concurrent_streams=8, host_ram_gib=48.0, min_free_mem_gib=0.0, per_stream_mem_gib=0.0
     )
     try:
-        assert disp8.backend._gdn_state_mode == "int8_blk32"
+        assert disp8.backend._gdn_state_mode == "int8_ef4"
     finally:
         disp8.close()
 
@@ -1172,7 +1208,7 @@ def test_per_stream_kv_i8_false_max_slots_clamp_and_bool_guard_cpu() -> None:
         assert disp.admission.max_concurrent_streams == 8
         assert disp.slot_policy["effective_max_concurrent_streams"] == 8
         assert len(disp._free_slots) == 8
-        assert disp.backend._gdn_state_mode == "int8_blk32"
+        assert disp.backend._gdn_state_mode == "int8_ef4"
     finally:
         disp.close()
 
@@ -1222,11 +1258,17 @@ def test_qwen4_argmax_negative_nan_and_shape_guards_cpu() -> None:
 
         req = rs.PreparedStreamRequest(prompt_ids=[4, 5], max_tokens=2, temperature=0.0, top_p=1.0, seed=1, prompt_tokens=2)
 
-        # -1 on slot 1 with new_to_old remap raises ValueError and does NOT mutate slot 0.
+        # -1 on slot 1 with new_to_old remap raises ValueError, rolls back failed prefill slots
+        # (`fs-zwdc`), and does NOT mutate slot 0 during atomic `_sample_from_streams` validation.
         eng_nan = SimpleNamespace(model=_M(head=_Head(np.array([1, -1], dtype=np.int32))), tokenizer=_ToyTok(), new_to_old=[10, 11, 12, 99])
         be_nan = rs.Qwen4RollingSlotBackend(eng_nan, max_slots=2, host_ram_gib=48.0)
         with pytest.raises(ValueError, match="invalid token id -1"):
             be_nan.prefill_slots([(0, req), (1, req)])
+        assert be_nan._slots == {}
+        be_nan._slots[0] = rs._GenericSlotState(req=req, rng=np.random.default_rng(1))
+        be_nan._slots[1] = rs._GenericSlotState(req=req, rng=np.random.default_rng(1))
+        with pytest.raises(ValueError, match="invalid token id -1"):
+            be_nan._sample_from_streams([0, 1], np.zeros((2, 1, 8), dtype=np.float32))
         assert be_nan._slots[0].gen_toks == []
         assert be_nan._slots[1].gen_toks == []
 

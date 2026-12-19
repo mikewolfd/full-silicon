@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,16 @@ from fast_shared.server import (
 )
 
 from .engine import FastGemma4Engine
+
+
+def _is_engine_deterministic(engine: Any) -> bool:
+    if bool(getattr(engine, "deterministic", False)):
+        return True
+    for attr in ("factory_kwargs", "_factory_kwargs"):
+        fk = getattr(engine, attr, None)
+        if isinstance(fk, Mapping) and bool(fk.get("deterministic", False)):
+            return True
+    return False
 
 
 class FastGemma4OpenAIAdapter(OpenAIChatAdapter):
@@ -40,14 +50,18 @@ class FastGemma4OpenAIAdapter(OpenAIChatAdapter):
         max_images_per_request: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
         max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
     ) -> None:
+        det = _is_engine_deterministic(engine)
         super().__init__(
             engine,
             model_name=model_name or getattr(engine, "model_name", "google/gemma-4-E2B-it"),
             owned_by="google",
             extra_key="fast_gemma4",
-            coalesce_ms=coalesce_ms,
-            max_batch_size=max_batch_size,
+            coalesce_ms=(0.0 if det else coalesce_ms),
+            max_batch_size=(1 if det else max_batch_size),
             default_whitespace_flexible=None,
+            extra_health=lambda eng: {
+                "deterministic": _is_engine_deterministic(eng),
+            },
             default_max_soft_tokens=default_max_soft_tokens,
             allow_local_image_files=allow_local_image_files,
             allowed_image_roots=allowed_image_roots,

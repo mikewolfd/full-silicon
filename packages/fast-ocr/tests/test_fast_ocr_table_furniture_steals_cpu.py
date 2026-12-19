@@ -75,7 +75,7 @@ def test_ocr21_td_multi_row_colspan_propagation_and_html_hybrid_modes() -> None:
 
 
 def test_i1hm_hybrid_is_the_default_table_mode() -> None:
-    """every entry point that lets the caller omit table_mode renders hybrid, and strict keeps GFM."""
+    """fs-i1hm: every entry point that lets the caller omit table_mode renders hybrid, and strict keeps GFM."""
     import inspect
 
     from fast_ocr import DEFAULT_TABLE_MODE, FastOvisOCREngine
@@ -90,7 +90,7 @@ def test_i1hm_hybrid_is_the_default_table_mode() -> None:
     assert build_parser().parse_args(["run", "page.png"]).table_mode == "hybrid"
     assert build_parser().parse_args(["run", "page.png", "--table-mode", "gfm"]).table_mode == "gfm"
 
-
+    # The fs-i1hm budget page header shape (BUDGET-2027-PER-4-6 p36): the spanned "Total" banner over the year
     # columns survives only as HTML; a plain grid on the same page still renders as GFM.
     years = "".join(f"<th>{y}</th>" for y in range(2025, 2036))
     spanned = (
@@ -277,7 +277,7 @@ def test_render_postprocessed_markdown_wires_h1_h2_h3_together() -> None:
 
 
 def test_stripped_furniture_is_captured_not_destroyed() -> None:
-    """audit: stripped edge furniture (GPO stamps, page numbers, URLs) is recorded for metadata."""
+    """fs-61uu audit: stripped edge furniture (GPO stamps, page numbers, URLs) is recorded for metadata."""
     from fast_ocr.preprocess import strip_multipage_headers_footers
 
     gpo_doc = (

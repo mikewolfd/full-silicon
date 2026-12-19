@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for stateless FlashSDPA + RK3 ODE mid-stack looping in FastQwen3Model."""
+"""Pure-CPU unit tests for fs-qybv stateless FlashSDPA + RK3 ODE mid-stack looping in FastQwen3Model."""
 
 from __future__ import annotations
 

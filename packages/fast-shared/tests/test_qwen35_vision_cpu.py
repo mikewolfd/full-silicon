@@ -142,7 +142,7 @@ def test_prepare_pplx_image_item_exact_mrope_and_lazy_pil() -> None:
 
     sep_indices = [i for i, tok in enumerate(ids) if tok == 248079]
     assert len(sep_indices) == 3
-
+    # First separator sits after 5 rows (rows 0..4 -> r=4+2=6, next row 5 -> 7; midpoint = 6.5, width_mid = 2 + 19/2 = 11.5)
     assert np.allclose(pos[:, sep_indices[0]], [2.0, 6.5, 11.5])
     assert np.allclose(pos[:, sep_indices[1]], [2.0, 11.5, 11.5])
     assert np.allclose(pos[:, sep_indices[2]], [2.0, 16.5, 11.5])
@@ -221,3 +221,4 @@ def test_white_pad_to_grid_bucket_and_prepare_item_bucket() -> None:
     it_b = prepare_pplx_image_item(im_b, grid_bucket_step=4, min_pixels=16384, max_pixels=400_000)
     assert it_a.vision_inputs.grid_thw == it_b.vision_inputs.grid_thw
     assert (it_a.vision_inputs.grid_thw[1] % 8 == 0) and (it_a.vision_inputs.grid_thw[2] % 8 == 0)
+

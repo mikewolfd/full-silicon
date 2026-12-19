@@ -1,4 +1,4 @@
-"""Pure-CPU tests for fast-ocr resolve_home linked-worktree discovery."""
+"""Pure-CPU tests for fast-ocr resolve_home linked-worktree discovery (`fs-x9ar`)."""
 
 from __future__ import annotations
 

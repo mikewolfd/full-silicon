@@ -41,7 +41,8 @@ use vpack_core::encoder::transformer::{Tier1Encoder, hadamard64_in_place};
 use vpack_core::format::fsq1::{FSQ1_MAGIC, Fsq1View};
 use vpack_core::format::view::ALIGN_64;
 use vpack_core::format::vpack_v3::{
-    OsqCodeLayout, QuantMode, RidLayout, VPACK_V3_MAGIC, VpackCodec, VpackV3Header, VpackV3View,
+    L5CompandMode, OsqCodeLayout, QuantMode, RidLayout, VPACK_V3_MAGIC, VpackCodec, VpackV3Header,
+    VpackV3View,
 };
 use vpack_core::fp16::{f16_bits_to_f32, f32_to_f16_bits};
 use vpack_core::fwht::RotMode;
@@ -2041,6 +2042,7 @@ fn adversarial_p0_p1_p2_bounds_and_validation_tests() {
             quant_mode: QuantMode::OsqUniform,
             rid_layout: RidLayout::Identity,
             multi_vector: false,
+            l5_compand_mode: L5CompandMode::None,
             vector_space: None,
             clip_sigma: None,
             unbiased: true,

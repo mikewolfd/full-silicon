@@ -1,5 +1,25 @@
-"""Clean-room Concurrent Multi-Stream Continuous-Rolling SSE Dispatcher with SALT UMA Admission."""
+"""Clean-room Concurrent Multi-Stream Continuous-Rolling SSE Dispatcher with SALT UMA Admission.
 
+Scratch-only pre-PROMOTE implementation for ticket ``fs-sgzx``.
+Designed as a drop-in companion to ``fast_shared.server`` (``OpenAIChatAdapter``,
+``ChatMicroBatcher``, ``ManagedHTTPServer``, ``iter_chat_sse_events``) without modifying
+any production package files pre-PROMOTE.
+
+Key design guarantees:
+- Single GPU worker thread steps active streaming slots concurrently via slot-indexed
+  rolling primitives (e.g. ``FastGemma4Model.prefill_slots_lazy_lg`` +
+  ``forward_decode_step_slot``, or any pluggable step-callback / ``run_decode_rolling``
+  hook) instead of holding a global mutex until one streaming client completes.
+- Non-streaming ``ChatMicroBatcher`` remains completely intact and coordinates with the
+  streaming worker via per-step lock acquisition rather than per-stream mutex holding.
+- Immediate slot release on client disconnect, broken pipe, or generator close
+  (zero zombie slots, zero wasted decode steps, zero cross-client token bleed).
+- SALT (arXiv:2612.11196v1) fail-fast admission control bounded by safe hardware slot
+  ceilings (``B <= 8`` dense, ``B <= 4`` 256E MoE on 24 GiB) and live UMA headroom
+  checks, returning clean HTTP ``429`` + ``Retry-After`` before swap or OOM collapse.
+- Low-overhead ``B=1`` fast path (persistent reusable slot cache, zero coalescing delay,
+  single-row decode dispatch).
+"""
 
 from __future__ import annotations
 
@@ -31,12 +51,19 @@ from fast_shared.grammar import (
     compute_loop_breaker_penalties,
     consume_tokens_non_poisoning,
     gather_topk_stats_mlx,
+    grammar_is_accepting,
+    resolve_grammar_termination,
     try_sample_topk_row,
 )
 from fast_shared.hw_check import host_phys_memory_gib
-from fast_shared.prefix_tree import ROOT_KEY, chain_key
+from fast_shared.prefix_tree import ROOT_KEY, PrefixMatch, chain_key
 from fast_shared.serving_options import buffered_chunk, check_requirements, checked_kwargs, receive_chunk
-from fast_shared.sparse_kv import validate_use_placement_sparse
+from fast_shared.sparse_kv import (
+    SparseKvPagePool,
+    probe_sparse_kv_capabilities,
+    sparse_kv_runtime_overhead_bytes,
+    validate_use_placement_sparse,
+)
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -47,9 +74,10 @@ from fast_shared.server import (
     attach_prefix_disk_store,
     dispatch_delete_session_http,
     get_engine_lock,
+    iter_chat_sse_events,
 )
 
-# Host memory ceilings for concurrent generation.
+# Kill-list / hardware ceiling constants (apple-silicon-ml-optimizer Rows 45 & 74)
 DEFAULT_MAX_STREAMS_DENSE_8GB: int = 2
 DEFAULT_MAX_STREAMS_DENSE_16GB: int = 4
 DEFAULT_MAX_STREAMS_DENSE_24GB: int = 8
@@ -73,6 +101,66 @@ DEFAULT_PREFILL_LEN_GROUP_DELTA: int = 48
 DEFAULT_RADIXFLOW_MAX_SKIPS: int = 4
 
 _REPEAT_4GRAM_MIN_HITS: int = 4
+
+
+def _sparse_kv_runtime_overhead_bytes(host_ram_bytes: int | None) -> int:
+    """Bucket-aware sparse-KV runtime overhead delegated to `fast_shared.sparse_kv` (`fs-mqw5`)."""
+    return sparse_kv_runtime_overhead_bytes(host_ram_bytes)
+
+
+def _extract_positive_int_limit(val: Any) -> int | None:
+    if (
+        val is not None
+        and not isinstance(val, (bool, np.bool_))
+        and isinstance(val, (int, np.integer))
+        and int(val) > 0
+    ):
+        return int(val)
+    return None
+
+
+def _resolve_engine_wired_limit_bytes(engine: Any, model: Any = None) -> int | None:
+    """Resolve tightest active Metal wired-memory cap across env, engine, lifecycle, `_limits`, and model."""
+    candidates: list[int] = []
+    try:
+        from fast_shared.worker_hooks import safe_wired_limit_bytes_from_env
+
+        env_cap = _extract_positive_int_limit(safe_wired_limit_bytes_from_env())
+        if env_cap is not None:
+            candidates.append(env_cap)
+    except Exception:
+        pass
+
+    limits_obj = getattr(engine, "_limits", None)
+    sources = (
+        engine,
+        model,
+        getattr(engine, "_memory_lifecycle", None),
+        limits_obj,
+        getattr(limits_obj, "lifecycle", None) if limits_obj is not None else None,
+        getattr(engine, "_memory_governor", None),
+    )
+    attrs = (
+        "effective_wired_limit_bytes",
+        "applied_wired_limit_bytes",
+        "_applied_worker_wired_limit_bytes",
+        "_applied_wired_limit",
+        "wired_limit_bytes",
+    )
+    for obj in sources:
+        if obj is None:
+            continue
+        if isinstance(obj, Mapping):
+            for key in attrs:
+                v = _extract_positive_int_limit(obj.get(key))
+                if v is not None:
+                    candidates.append(v)
+        else:
+            for attr in attrs:
+                v = _extract_positive_int_limit(getattr(obj, attr, None))
+                if v is not None:
+                    candidates.append(v)
+    return min(candidates) if candidates else None
 _REPEAT_4GRAM_MIN_HITS_CONSTRAINED: int = 5
 
 
@@ -166,7 +254,7 @@ def estimate_per_stream_mem_gib(
     kv_bpe = 0.625 if "q4" in kv_l else (1.125 if kv_l in ("q8", "i8", "int8") else 2.0)
 
     raw_gdn = gdn_state_mode if gdn_state_mode is not None else getattr(engine, "gdn_state_mode", None)
-    gdn_l = str(raw_gdn or "int8_blk32").strip().lower()
+    gdn_l = str(raw_gdn or "int8_ef4").strip().lower()
     cap_scale = float(cap) / 4096.0
 
     if is_moe_256e:
@@ -192,7 +280,7 @@ def resolve_safe_max_concurrent_streams(
 ) -> tuple[int, dict[str, Any]]:
     """Clamp concurrent streaming slots strictly to Apple Silicon safe UMA ceilings.
 
-    The per-host limits account for model architecture and document length.
+    Enforces dead-ends-registry Rows 7, 17, 45, 74 and SALT (arXiv:2612.11196v1):
     - ``256E`` MoE: ``8 GB`` default/ceiling ``1`` (``doc_cap=1024``); ``16 GB`` default ``1`` /
       ceiling ``2`` (``doc_cap=2048``); ``24 GB`` default ``2`` / ceiling ``4`` (``doc_cap=4096``);
       ``48+ GB`` default ``4`` / ceiling ``8`` (``doc_cap=4096``).
@@ -200,7 +288,7 @@ def resolve_safe_max_concurrent_streams(
       default/ceiling ``2``; ``24 GB`` default/ceiling ``4``; ``48+ GB`` default ``4`` / ceiling ``8``.
     - Dense pure-attention (Gemma-4): ``8 GB`` ``2``; ``16 GB`` ``4``; ``24 GB`` ``8``;
       ``48+ GB`` default ``8`` / ceiling ``16``.
-    - Recommends ``int8_blk32`` GDN state mode whenever ``is_gdn`` and (``eff_b >= 8`` or ``<= 16 GB``).
+    - Recommends ``int8_ef4`` GDN state mode whenever ``is_gdn`` and (``eff_b >= 8`` or ``<= 16 GB``).
     """
     ram_gib = float(host_ram_gib) if host_ram_gib is not None else float(host_phys_memory_gib(default=0.0))
     is_8gb_tier = 0.0 < ram_gib <= 8.5
@@ -296,7 +384,7 @@ def resolve_safe_max_concurrent_streams(
         "clamped": clamped,
     }
     if is_gdn and (eff_b >= 8 or is_8gb_tier or is_16gb_tier):
-        policy["recommended_gdn_state_mode"] = "int8_blk32"
+        policy["recommended_gdn_state_mode"] = "int8_ef4"
     return eff_b, policy
 
 
@@ -365,8 +453,12 @@ class SaltAdmissionTicket:
 
 
 class SaltAdmissionController:
-    """SALT."""
+    """SALT (arXiv:2612.11196v1) fail-fast admission gate for UMA-bounded concurrent SSE serving.
 
+    Rejects excess concurrent requests immediately with ``StreamAdmissionRejectedError``
+    (HTTP 429 + ``Retry-After``) instead of queuing unbounded sessions into KV-cache
+    thrash or macOS swap collapse.
+    """
 
     def __init__(
         self,
@@ -536,6 +628,18 @@ class SlotStepOutput:
     reasoning_text: str = ""
     reused_tokens: int = 0
 
+    @property
+    def cache_read_input_tokens(self) -> int:
+        return int(self.reused_tokens)
+
+    @property
+    def prefix_reused_tokens(self) -> int:
+        return int(self.reused_tokens)
+
+    @property
+    def prefix_cache_hit(self) -> bool:
+        return int(self.reused_tokens) > 0
+
 
 class RollingSlotBackend(Protocol):
     """Pluggable backend protocol driving continuous-rolling multi-slot prefill and decode steps."""
@@ -592,7 +696,12 @@ def _upfront_finish(req: PreparedStreamRequest) -> str | None:
     if req.max_tokens <= 0 or len(req.upfront_tokens) > req.max_tokens:
         return "length"
     if req.matcher is not None and req.matcher.is_stopped():
-        return "stop" if getattr(req.matcher, "is_accepting", lambda: True)() else "length"
+        return resolve_grammar_termination(
+            req.matcher,
+            emitted_len=len(req.upfront_tokens),
+            max_tokens=req.max_tokens,
+            hit_eos=False,
+        )
     return "length" if len(req.upfront_tokens) == req.max_tokens else None
 
 
@@ -606,11 +715,28 @@ def _consume_forced(matcher: Any, remaining: int, stops: frozenset[int] = frozen
         taken.append(int(token))
     if taken:
         if not consume_tokens_non_poisoning(matcher, taken, allow_guard_fail_open=True):
-            return [], "stop"
+            return [], resolve_grammar_termination(
+                matcher,
+                emitted_len=0,
+                max_tokens=remaining,
+                hit_eos=False,
+                consume_ok=False,
+            )
     if len(taken) < len(forced):
-        return taken, "stop" if forced[len(taken)] in stops else "length"
-    if matcher.is_stopped() and getattr(matcher, "is_accepting", lambda: True)():
-        return taken, "stop"
+        hit_stop = int(forced[len(taken)]) in stops
+        return taken, resolve_grammar_termination(
+            matcher,
+            emitted_len=len(taken),
+            max_tokens=remaining,
+            hit_eos=hit_stop,
+        )
+    if matcher.is_stopped():
+        return taken, resolve_grammar_termination(
+            matcher,
+            emitted_len=len(taken),
+            max_tokens=remaining,
+            hit_eos=False,
+        )
     return taken, "length" if len(taken) == remaining else None
 
 
@@ -625,6 +751,7 @@ class _Gemma4SlotState:
     done: bool = False
     finish_reason: str | None = None
     reused_tokens: int = 0
+    reused_reported: bool = False
 
 
 class Gemma4RollingSlotBackend:
@@ -691,10 +818,38 @@ class Gemma4RollingSlotBackend:
     def prefix_tree(self) -> Any | None:
         return getattr(self.engine, "prefix_tree", None) if self._use_prefix_tree else None
 
+    @property
+    def supports_prefix_tree_write(self) -> bool:
+        if not self._use_prefix_tree:
+            return False
+        if getattr(self.engine, "supports_prefix_cache", True) is False:
+            return False
+        if getattr(self.model, "supports_prefix_cache", True) is False:
+            return False
+        ptree = self.prefix_tree
+        if ptree is None:
+            return False
+        if not (callable(getattr(ptree, "match", None)) and callable(getattr(ptree, "insert", None))):
+            return False
+        ct = getattr(ptree, "chunk_tokens", 0)
+        budget = getattr(ptree, "byte_budget", 0)
+        if isinstance(ct, bool) or isinstance(budget, bool):
+            return False
+        try:
+            if int(ct or 0) <= 0 or int(budget or 0) <= 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+        return bool(
+            callable(getattr(self.model, "_prefill_early14_slot_groups", None))
+            and callable(getattr(self.model, "extend_prefix_kv", None))
+        )
+
     def stats(self) -> dict[str, Any]:
         return {
             "backend": "gemma4",
             "use_prefix_tree": self._use_prefix_tree,
+            "supports_prefix_tree_write": self.supports_prefix_tree_write,
             "prefix_hits_total": self.prefix_hits_total,
             "prefix_misses_total": self.prefix_misses_total,
             "prefix_reused_tokens_total": self.prefix_reused_tokens_total,
@@ -780,8 +935,8 @@ class Gemma4RollingSlotBackend:
         seed: int,
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
-        if int(max_tokens) < 0:
-            raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or int(max_tokens) < 0:
+            raise ValueError(f"max_tokens must be a nonnegative integer, got {max_tokens!r}")
         if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
             raise ValueError(f"Invalid temperature={temperature!r}")
         if not math.isfinite(float(top_p)) or not (0.0 < float(top_p) <= 1.0):
@@ -793,6 +948,25 @@ class Gemma4RollingSlotBackend:
         json_schema = kwargs.get("json_schema")
         whitespace_flexible = kwargs.get("whitespace_flexible")
         max_whitespace_run = kwargs.get("max_whitespace_run")
+        raw_unordered = kwargs.get("unordered_object_keys", False)
+        if raw_unordered is None:
+            raw_unordered = False
+        if not isinstance(raw_unordered, bool):
+            raise ValueError("`unordered_object_keys` must be a boolean")
+        unordered_object_keys = raw_unordered
+        raw_budget_closure = kwargs.get("budget_closure", False)
+        if raw_budget_closure is None:
+            raw_budget_closure = False
+        if not isinstance(raw_budget_closure, bool):
+            raise ValueError("`budget_closure` must be a boolean")
+        budget_closure = raw_budget_closure
+        raw_deer = kwargs.get("deer_early_exit", False)
+        if raw_deer is None:
+            raw_deer = False
+        if not isinstance(raw_deer, bool):
+            raise ValueError("`deer_early_exit` must be a boolean")
+        if raw_deer:
+            raise ValueError("Gemma4RollingSlotBackend does not support deer_early_exit")
 
         with self._tok_lock:
             encoded = self.engine.encode_prompts(
@@ -805,11 +979,30 @@ class Gemma4RollingSlotBackend:
             matcher = None
             upfront: list[int] = []
             if json_schema is not None and callable(getattr(self.engine, "get_grammar", None)):
-                grammar = self.engine.get_grammar(
-                    json_schema,
-                    whitespace_flexible=whitespace_flexible,
-                    max_whitespace_run=max_whitespace_run,
-                )
+                grammar_kw: dict[str, Any] = {
+                    "whitespace_flexible": whitespace_flexible,
+                    "max_whitespace_run": max_whitespace_run,
+                }
+                if unordered_object_keys:
+                    grammar_kw["unordered_object_keys"] = True
+                if budget_closure:
+                    grammar_kw["max_tokens"] = int(max_tokens)
+                try:
+                    grammar = self.engine.get_grammar(json_schema, **grammar_kw)
+                except TypeError as exc:
+                    if unordered_object_keys or budget_closure:
+                        unsupported = [
+                            name
+                            for name, enabled in (
+                                ("unordered_object_keys", unordered_object_keys),
+                                ("budget_closure", budget_closure),
+                            )
+                            if enabled
+                        ]
+                        raise ValueError(
+                            f"Rolling backend engine does not support {', '.join(unsupported)}"
+                        ) from exc
+                    raise
                 matcher, upfront = _rolling_matcher(grammar, max_tokens)
 
         raw_prompt = [int(t) for t in encoded]
@@ -821,8 +1014,14 @@ class Gemma4RollingSlotBackend:
         raw_sid = kwargs.get("session_id")
         if isinstance(raw_sid, str) and raw_sid.strip():
             extra["session_id"] = raw_sid.strip()
-        if "radixflow_prefix_key" in kwargs and kwargs["radixflow_prefix_key"]:
-            extra["radixflow_prefix_key"] = str(kwargs["radixflow_prefix_key"])
+        if kwargs.get("pin_session") is True:
+            extra["pin_session"] = True
+        if kwargs.get("cache_control") is not None:
+            extra["cache_control"] = kwargs["cache_control"]
+        if _has_active_prefix_tree_writer(self.engine, self):
+            rf_key = _extract_radixflow_prefix_key(full_prompt, self.engine, extra=kwargs)
+            if rf_key is not None:
+                extra["radixflow_prefix_key"] = rf_key
         return PreparedStreamRequest(
             prompt_ids=full_prompt,
             max_tokens=int(max_tokens),
@@ -847,7 +1046,13 @@ class Gemma4RollingSlotBackend:
             decode_fn=self._decode_ids,
         )
 
-    def _consume_token(self, st: _Gemma4SlotState, orig_id: int) -> SlotStepOutput:
+    def _consume_token(
+        self,
+        st: _Gemma4SlotState,
+        orig_id: int,
+        *,
+        consume_ok: bool = True,
+    ) -> SlotStepOutput:
         emitted_ids: list[int] = []
         g = st.req.grammar
         m = st.req.matcher
@@ -865,18 +1070,43 @@ class Gemma4RollingSlotBackend:
                 else:
                     st.pending_input.append(orig_id)
         else:
-            st.gen_toks.append(orig_id)
-            emitted_ids.append(orig_id)
-            if m.is_stopped() and m.is_accepting():
+            if orig_id in self._stop_token_ids:
                 st.done = True
-                st.finish_reason = "stop"
+                st.finish_reason = resolve_grammar_termination(
+                    m,
+                    emitted_len=len(st.gen_toks),
+                    max_tokens=st.req.max_tokens,
+                    hit_eos=True,
+                )
+            elif not consume_ok:
+                st.done = True
+                st.finish_reason = resolve_grammar_termination(
+                    m,
+                    emitted_len=len(st.gen_toks),
+                    max_tokens=st.req.max_tokens,
+                    hit_eos=False,
+                    consume_ok=False,
+                )
             else:
-                ff, st.finish_reason = _consume_forced(m, st.req.max_tokens - len(st.gen_toks))
-                st.gen_toks.extend(ff)
-                emitted_ids.extend(ff)
-                st.done = st.finish_reason is not None
-                if not st.done:
-                    st.pending_input.extend(emitted_ids)
+                st.gen_toks.append(orig_id)
+                emitted_ids.append(orig_id)
+                if m.is_stopped():
+                    st.done = True
+                    st.finish_reason = resolve_grammar_termination(
+                        m,
+                        emitted_len=len(st.gen_toks),
+                        max_tokens=st.req.max_tokens,
+                        hit_eos=False,
+                    )
+                else:
+                    ff, st.finish_reason = _consume_forced(
+                        m, st.req.max_tokens - len(st.gen_toks), self._stop_token_ids
+                    )
+                    st.gen_toks.extend(ff)
+                    emitted_ids.extend(ff)
+                    st.done = st.finish_reason is not None
+                    if not st.done:
+                        st.pending_input.extend(emitted_ids)
 
         delta_txt, st.emitted_chars = flush_utf8_delta(
             self._decode_ids,
@@ -884,6 +1114,9 @@ class Gemma4RollingSlotBackend:
             st.emitted_chars,
             final=st.done,
         )
+        emit_reused = int(st.reused_tokens) if (st.reused_tokens > 0 and not st.reused_reported) else 0
+        if emit_reused > 0 and (bool(delta_txt) or st.done):
+            st.reused_reported = True
         return SlotStepOutput(
             delta_text=delta_txt,
             token_ids=tuple(emitted_ids),
@@ -891,6 +1124,7 @@ class Gemma4RollingSlotBackend:
             finish_reason=st.finish_reason,
             prompt_tokens=st.req.prompt_tokens,
             completion_tokens=len(st.gen_toks),
+            reused_tokens=emit_reused,
         )
 
     def _sample_outputs(
@@ -932,12 +1166,17 @@ class Gemma4RollingSlotBackend:
             m = st.req.matcher
             vsz_g = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
             eff_vsz_g = int(vsz_g) if isinstance(vsz_g, int) and vsz_g > 0 else None
-            if (not pen or oid not in pen) and consume_tokens_non_poisoning(
-                m, [oid], allow_guard_fail_open=False, vocab_size=eff_vsz_g
-            ):
-                out[sid] = self._consume_token(st, oid)
-            else:
-                need_logits_rows.append((r, sid, st, am_j, pen))
+            if not pen or oid not in pen:
+                if oid in self._stop_token_ids:
+                    if grammar_is_accepting(m):
+                        out[sid] = self._consume_token(st, oid)
+                        continue
+                elif consume_tokens_non_poisoning(
+                    m, [oid], allow_guard_fail_open=False, vocab_size=eff_vsz_g
+                ):
+                    out[sid] = self._consume_token(st, oid)
+                    continue
+            need_logits_rows.append((r, sid, st, am_j, pen))
 
         if need_logits_rows:
             import mlx.core as mx
@@ -975,15 +1214,20 @@ class Gemma4RollingSlotBackend:
                             vocab_size=v_dim_srv,
                         )
                         if picked is not None and picked >= 0:
-                            if st.req.grammar is not None and st.req.matcher is not None:
+                            ok_p = True
+                            if (
+                                st.req.grammar is not None
+                                and st.req.matcher is not None
+                                and int(picked) not in self._stop_token_ids
+                            ):
                                 vsz_p = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
-                                consume_tokens_non_poisoning(
+                                ok_p = consume_tokens_non_poisoning(
                                     st.req.matcher,
                                     [int(picked)],
                                     allow_guard_fail_open=True,
                                     vocab_size=int(vsz_p) if isinstance(vsz_p, int) and vsz_p > 0 else None,
                                 )
-                            out[sid] = self._consume_token(st, int(picked))
+                            out[sid] = self._consume_token(st, int(picked), consume_ok=ok_p)
                         else:
                             fallback_sub.append(k_i)
                     if not fallback_sub:
@@ -1024,14 +1268,16 @@ class Gemma4RollingSlotBackend:
                         top_p=st.req.top_p,
                         rng=st.rng,
                     )
-                    vsz_m = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
-                    consume_tokens_non_poisoning(
-                        m,
-                        [oid],
-                        allow_guard_fail_open=True,
-                        vocab_size=int(vsz_m) if isinstance(vsz_m, int) and vsz_m > 0 else None,
-                    )
-                    out[sid] = self._consume_token(st, oid)
+                    ok_m = True
+                    if oid not in self._stop_token_ids:
+                        vsz_m = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
+                        ok_m = consume_tokens_non_poisoning(
+                            m,
+                            [oid],
+                            allow_guard_fail_open=True,
+                            vocab_size=int(vsz_m) if isinstance(vsz_m, int) and vsz_m > 0 else None,
+                        )
+                    out[sid] = self._consume_token(st, oid, consume_ok=ok_m)
 
         return out
 
@@ -1195,6 +1441,11 @@ class Gemma4RollingSlotBackend:
         start_s0_by_slot: dict[int, int] = {sid: 0 for sid, _ in active_prefill}
         reused_by_slot: dict[int, int] = {sid: 0 for sid, _ in active_prefill}
 
+        if (
+            getattr(self.engine, "supports_prefix_cache", True) is False
+            or getattr(self.model, "supports_prefix_cache", True) is False
+        ):
+            return start_s0_by_slot, reused_by_slot
         ptree = self.prefix_tree
         if ptree is None:
             return start_s0_by_slot, reused_by_slot
@@ -1207,6 +1458,9 @@ class Gemma4RollingSlotBackend:
 
         n_kv_layers = int(getattr(self.model, "first_kv_shared", len(cache.get("layers", ()))))
         has_extend = callable(getattr(self.model, "extend_prefix_kv", None))
+        pds = getattr(ptree, "disk_store", None)
+        if pds is None:
+            pds = getattr(self.engine, "prefix_disk_store", None)
 
         # Count duplicate first-chunk sightings within this co-prefill wave so >=2 concurrent
         # clients sharing a cold prefix immediately pass 2-hit admission on the first wave.
@@ -1223,15 +1477,34 @@ class Gemma4RollingSlotBackend:
                 continue
 
             session_id = req.extra.get("session_id")
-            match = ptree.match(ids_list, limit=limit, needs_snapshot=False)
+            pin_session = bool(req.extra.get("pin_session", False))
+            cache_control = req.extra.get("cache_control")
+            fkey = chain_key(ROOT_KEY, ids_list[:ct])
+            did_add_pin = False
+            if pin_session and pds is not None:
+                is_pinned_fn = getattr(pds, "is_pinned", None)
+                was_pinned = bool(callable(is_pinned_fn) and is_pinned_fn(fkey))
+                if getattr(ptree, "disk_store", None) is not None and callable(
+                    getattr(ptree, "pin_session", None)
+                ):
+                    if bool(ptree.pin_session(fkey, pinned=True)) and not was_pinned:
+                        did_add_pin = True
+                elif callable(getattr(pds, "pin_session", None)):
+                    pds.pin_session(fkey, pinned=True)
+                    if not was_pinned:
+                        did_add_pin = True
+
+            def _rollback_unconsumed_pin() -> None:
+                if did_add_pin and pds is not None:
+                    Qwen4RollingSlotBackend._rollback_qwen4_wave_pins([(ptree, pds, fkey)])
 
             def _make_publish_cb(
                 start_parent: str | None,
                 *,
                 _ids: list[int] = ids_list,
                 _sid: str | None = session_id,
-            ) -> Callable[[int, int, Sequence[Any], Sequence[Any]], None]:
-                state: dict[str, Any] = {"parent": start_parent, "stopped": False}
+            ) -> tuple[Callable[[int, int, Sequence[Any], Sequence[Any]], None], dict[str, Any]]:
+                state: dict[str, Any] = {"parent": start_parent, "stopped": False, "inserted": 0}
 
                 def _on_chunk(s0: int, s1: int, k_sys_l: Sequence[Any], v_sys_l: Sequence[Any]) -> None:
                     if state["stopped"] or (s1 - s0) != ct or (s0 % ct) != 0:
@@ -1266,62 +1539,113 @@ class Gemma4RollingSlotBackend:
                         state["stopped"] = True
                     else:
                         state["parent"] = new_key
+                        state["inserted"] += 1
                         self.prefix_inserted_chunks_total += 1
 
-                return _on_chunk
+                return _on_chunk, state
 
-            if not match.is_empty:
-                ptree.record(match, restored=True, count_for_circuit_breaker=True)
-                reused = int(match.reused_tokens)
-                self.prefix_hits_total += 1
-                self.prefix_reused_tokens_total += reused
-                parent_pkv = self._build_pkv_from_chunks(match.chunks, reused, n_kv_layers)
-                if reused >= limit or not has_extend or not ptree.should_write_snapshots("auto"):
-                    self._scatter_pkv_into_slot(cache, sid, parent_pkv)
-                    start_s0_by_slot[sid] = reused
-                    reused_by_slot[sid] = reused
+            try:
+                match = ptree.match(ids_list, limit=limit, needs_snapshot=False)
+
+                if not match.is_empty:
+                    ptree.record(
+                        match,
+                        restored=True,
+                        count_for_circuit_breaker=True,
+                        session_id=session_id,
+                    )
+                    if (
+                        session_id is not None
+                        and pds is not None
+                        and getattr(ptree, "disk_store", None) is None
+                        and callable(getattr(pds, "tag_session", None))
+                    ):
+                        for mk in match.keys:
+                            pds.tag_session(mk, session_id)
+                    reused = int(match.reused_tokens)
+                    self.prefix_hits_total += 1
+                    self.prefix_reused_tokens_total += reused
+                    parent_pkv = self._build_pkv_from_chunks(match.chunks, reused, n_kv_layers)
+                    pin_target_key: str | None = match.keys[-1] if match.keys else None
+                    if reused >= limit or not has_extend or not ptree.should_write_snapshots("auto"):
+                        self._scatter_pkv_into_slot(cache, sid, parent_pkv)
+                        start_s0_by_slot[sid] = reused
+                        reused_by_slot[sid] = reused
+                    else:
+                        publish_cb, pub_state = _make_publish_cb(match.keys[-1])
+                        pkv = self.model.extend_prefix_kv(
+                            ids_list[:limit],
+                            parent_pkv=parent_pkv,
+                            chunk_sz=ct,
+                            on_chunk=publish_cb,
+                        )
+                        if pub_state["parent"] is not None:
+                            pin_target_key = pub_state["parent"]
+                        self._scatter_pkv_into_slot(cache, sid, pkv)
+                        start_s0_by_slot[sid] = int(pkv.get("l_sys", limit))
+                        reused_by_slot[sid] = reused
+                    if (
+                        cache_control is not None
+                        and pin_target_key is not None
+                        and callable(getattr(ptree, "pin_key", None))
+                    ):
+                        try:
+                            ptree.pin_key(
+                                pin_target_key,
+                                cache_control=cache_control,
+                                session_id=session_id,
+                            )
+                        except ValueError:
+                            pass
+                    continue
+
+                # Cold miss: check admission policy (respecting disk-pinned 1-hit bypass & wave sightings)
+                sightings = max(1, first_chunk_counts.get(fkey, 1))
+                if pds is not None and callable(getattr(pds, "is_pinned", None)) and pds.is_pinned(fkey):
+                    should_write = bool(
+                        ptree.admit_prefix(ids_list, profile="auto", sightings=sightings, admission_min_hits=1)
+                    )
                 else:
-                    publish_cb = _make_publish_cb(match.keys[-1])
+                    should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings))
+                ptree.record(
+                    match,
+                    restored=False,
+                    count_for_circuit_breaker=(
+                        should_write or ptree.circuit_breaker_open or ptree.admission_min_hits <= 1
+                    ),
+                )
+                self.prefix_misses_total += 1
+                if should_write and has_extend:
+                    publish_cb, pub_state = _make_publish_cb(None)
                     pkv = self.model.extend_prefix_kv(
                         ids_list[:limit],
-                        parent_pkv=parent_pkv,
+                        parent_pkv=None,
                         chunk_sz=ct,
                         on_chunk=publish_cb,
                     )
                     self._scatter_pkv_into_slot(cache, sid, pkv)
                     start_s0_by_slot[sid] = int(pkv.get("l_sys", limit))
-                    reused_by_slot[sid] = reused
-                continue
-
-            # Cold miss: check admission policy (respecting disk-pinned 1-hit bypass & wave sightings)
-            fkey = chain_key(ROOT_KEY, ids_list[:ct])
-            sightings = max(1, first_chunk_counts.get(fkey, 1))
-            pds = getattr(ptree, "disk_store", None)
-            if pds is not None and callable(getattr(pds, "is_pinned", None)) and pds.is_pinned(fkey):
-                should_write = bool(
-                    ptree.admit_prefix(ids_list, profile="auto", sightings=sightings, admission_min_hits=1)
-                )
-            else:
-                should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings))
-            ptree.record(
-                match,
-                restored=False,
-                count_for_circuit_breaker=(
-                    should_write or ptree.circuit_breaker_open or ptree.admission_min_hits <= 1
-                ),
-            )
-            self.prefix_misses_total += 1
-            if should_write and has_extend:
-                publish_cb = _make_publish_cb(None)
-                pkv = self.model.extend_prefix_kv(
-                    ids_list[:limit],
-                    parent_pkv=None,
-                    chunk_sz=ct,
-                    on_chunk=publish_cb,
-                )
-                self._scatter_pkv_into_slot(cache, sid, pkv)
-                start_s0_by_slot[sid] = int(pkv.get("l_sys", limit))
-                reused_by_slot[sid] = 0
+                    reused_by_slot[sid] = 0
+                    if pub_state["inserted"] <= 0:
+                        _rollback_unconsumed_pin()
+                    elif (
+                        cache_control is not None
+                        and pub_state["parent"] is not None
+                        and callable(getattr(ptree, "pin_key", None))
+                    ):
+                        try:
+                            ptree.pin_key(
+                                pub_state["parent"],
+                                cache_control=cache_control,
+                                session_id=session_id,
+                            )
+                        except ValueError:
+                            pass
+                else:
+                    _rollback_unconsumed_pin()
+            except BaseException:
+                _rollback_unconsumed_pin()
+                raise
 
         return start_s0_by_slot, reused_by_slot
 
@@ -1334,103 +1658,109 @@ class Gemma4RollingSlotBackend:
 
         out: dict[int, SlotStepOutput] = {}
         active_prefill: list[tuple[int, PreparedStreamRequest]] = []
+        added_sids: list[int] = []
 
-        for sid, req in slot_requests:
-            st = _Gemma4SlotState(
-                req=req,
-                gen_toks=list(req.upfront_tokens[: req.max_tokens] if req.max_tokens > 0 else []),
-                rng=np.random.default_rng(req.seed),
-            )
-            self._slots[sid] = st
-            if reason := _upfront_finish(req):
-                st.done = True
-                st.finish_reason = reason
-                delta_txt, st.emitted_chars = flush_utf8_delta(
-                    self._decode_ids, st.gen_toks, st.emitted_chars, final=True
+        try:
+            for sid, req in slot_requests:
+                st = _Gemma4SlotState(
+                    req=req,
+                    gen_toks=list(req.upfront_tokens[: req.max_tokens] if req.max_tokens > 0 else []),
+                    rng=np.random.default_rng(req.seed),
                 )
-                out[sid] = SlotStepOutput(
-                    delta_text=delta_txt,
-                    token_ids=tuple(st.gen_toks),
-                    done=True,
-                    finish_reason=st.finish_reason,
-                    prompt_tokens=req.prompt_tokens,
-                    completion_tokens=len(st.gen_toks),
-                )
-            else:
-                active_prefill.append((sid, req))
+                self._slots[sid] = st
+                added_sids.append(sid)
+                if reason := _upfront_finish(req):
+                    st.done = True
+                    st.finish_reason = reason
+                    delta_txt, st.emitted_chars = flush_utf8_delta(
+                        self._decode_ids, st.gen_toks, st.emitted_chars, final=True
+                    )
+                    out[sid] = SlotStepOutput(
+                        delta_text=delta_txt,
+                        token_ids=tuple(st.gen_toks),
+                        done=True,
+                        finish_reason=st.finish_reason,
+                        prompt_tokens=req.prompt_tokens,
+                        completion_tokens=len(st.gen_toks),
+                    )
+                else:
+                    active_prefill.append((sid, req))
 
-        if not active_prefill:
-            return out
+            if not active_prefill:
+                return out
 
-        max_need = max(len(req.prompt_ids) + req.max_tokens + 64 for _, req in active_prefill)
-        cache = self._ensure_slot_cache(max_need)
-        target_slots = [sid for sid, _ in active_prefill]
-        sub_sufs = [req.prompt_ids for _, req in active_prefill]
+            max_need = max(len(req.prompt_ids) + req.max_tokens + 64 for _, req in active_prefill)
+            cache = self._ensure_slot_cache(max_need)
+            target_slots = [sid for sid, _ in active_prefill]
+            sub_sufs = [req.prompt_ids for _, req in active_prefill]
 
-        start_s0_by_slot, reused_by_slot = self._resolve_prefix_into_slots(active_prefill, cache)
-        any_prefix_loaded = any(s0 > 0 for s0 in start_s0_by_slot.values())
+            start_s0_by_slot, reused_by_slot = self._resolve_prefix_into_slots(active_prefill, cache)
+            any_prefix_loaded = any(s0 > 0 for s0 in start_s0_by_slot.values())
 
-        if not any_prefix_loaded:
-            x_in, am_mx, next_offs = self.model.prefill_slots_lazy_lg(
-                sub_sufs,
-                target_slots,
-                cache,
-                group_size=min(8, len(target_slots)),
-                return_logits=False,
-                async_eval=False,
-            )
-            for r, sid in enumerate(target_slots):
-                self._slots[sid].offset = int(next_offs[r])
-                self._slots[sid].reused_tokens = int(reused_by_slot.get(sid, 0))
-        else:
-            # Prefill only uncached suffixes `[start_s0, L - 1)` grouped by `start_s0`,
-            # then run one batched `LastTok` decode step across all admitted slots.
-            by_start: dict[int, list[tuple[int, list[int]]]] = {}
-            for sid, req in active_prefill:
-                s0 = int(start_s0_by_slot.get(sid, 0))
-                if len(req.prompt_ids) - 1 > s0:
-                    by_start.setdefault(s0, []).append((sid, req.prompt_ids))
-            for s0, pairs in by_start.items():
-                grp_sids = [p[0] for p in pairs]
-                grp_sufs = [p[1] for p in pairs]
-                self.model._prefill_early14_slot_groups(
-                    grp_sufs,
-                    grp_sids,
+            if not any_prefix_loaded:
+                x_in, am_mx, next_offs = self.model.prefill_slots_lazy_lg(
+                    sub_sufs,
+                    target_slots,
                     cache,
-                    group_size=min(8, len(grp_sids)),
-                    start_s0=s0,
+                    group_size=min(8, len(target_slots)),
+                    return_logits=False,
+                    async_eval=False,
                 )
-
-            is_numpy_cache = bool(cache.get("layers")) and isinstance(cache["layers"][0]["v"], np.ndarray)
-            if is_numpy_cache:
-                last_toks: Any = np.array([[req.prompt_ids[-1]] for _, req in active_prefill], dtype=np.int32)
-                last_off: Any = np.array([len(req.prompt_ids) - 1 for _, req in active_prefill], dtype=np.int32)
-                slot_idx: Any = np.array(target_slots, dtype=np.int32)
-                x_in, am_mx = self.model.forward_decode_step_slot(
-                    last_toks, cache, last_off, slot_idx, n_keep=len(target_slots), return_logits=False
-                )
+                for r, sid in enumerate(target_slots):
+                    self._slots[sid].offset = int(next_offs[r])
+                    self._slots[sid].reused_tokens = int(reused_by_slot.get(sid, 0))
             else:
-                import mlx.core as mx
+                # Prefill only uncached suffixes `[start_s0, L - 1)` grouped by `start_s0`,
+                # then run one batched `LastTok` decode step across all admitted slots.
+                by_start: dict[int, list[tuple[int, list[int]]]] = {}
+                for sid, req in active_prefill:
+                    s0 = int(start_s0_by_slot.get(sid, 0))
+                    if len(req.prompt_ids) - 1 > s0:
+                        by_start.setdefault(s0, []).append((sid, req.prompt_ids))
+                for s0, pairs in by_start.items():
+                    grp_sids = [p[0] for p in pairs]
+                    grp_sufs = [p[1] for p in pairs]
+                    self.model._prefill_early14_slot_groups(
+                        grp_sufs,
+                        grp_sids,
+                        cache,
+                        group_size=min(8, len(grp_sids)),
+                        start_s0=s0,
+                    )
 
-                last_toks = mx.array([req.prompt_ids[-1] for _, req in active_prefill], dtype=mx.int32)[:, None]
-                last_off = mx.array([len(req.prompt_ids) - 1 for _, req in active_prefill], dtype=mx.int32)
-                slot_idx = mx.array(target_slots, dtype=mx.int32)
-                x_in, am_mx = self.model.forward_decode_step_slot(
-                    last_toks, cache, last_off, slot_idx, n_keep=len(target_slots), return_logits=False
-                )
-                mx.eval(x_in, am_mx)  # guard: allow-eval (complete prefix-reused slot prefill)
+                is_numpy_cache = bool(cache.get("layers")) and isinstance(cache["layers"][0]["v"], np.ndarray)
+                if is_numpy_cache:
+                    last_toks: Any = np.array([[req.prompt_ids[-1]] for _, req in active_prefill], dtype=np.int32)
+                    last_off: Any = np.array([len(req.prompt_ids) - 1 for _, req in active_prefill], dtype=np.int32)
+                    slot_idx: Any = np.array(target_slots, dtype=np.int32)
+                    x_in, am_mx = self.model.forward_decode_step_slot(
+                        last_toks, cache, last_off, slot_idx, n_keep=len(target_slots), return_logits=False
+                    )
+                else:
+                    import mlx.core as mx
 
-            for sid, req in active_prefill:
-                self._slots[sid].offset = len(req.prompt_ids)
-                self._slots[sid].reused_tokens = int(reused_by_slot.get(sid, 0))
+                    last_toks = mx.array([req.prompt_ids[-1] for _, req in active_prefill], dtype=mx.int32)[:, None]
+                    last_off = mx.array([len(req.prompt_ids) - 1 for _, req in active_prefill], dtype=mx.int32)
+                    slot_idx = mx.array(target_slots, dtype=mx.int32)
+                    x_in, am_mx = self.model.forward_decode_step_slot(
+                        last_toks, cache, last_off, slot_idx, n_keep=len(target_slots), return_logits=False
+                    )
+                    mx.eval(x_in, am_mx)  # guard: allow-eval (complete prefix-reused slot prefill)
 
-        step_out = self._sample_outputs(target_slots, x_in, am_mx)
-        for sid, s_out in step_out.items():
-            if self._slots[sid].req.upfront_tokens:
-                s_out.token_ids = tuple(self._slots[sid].req.upfront_tokens) + s_out.token_ids
-            s_out.reused_tokens = int(reused_by_slot.get(sid, 0))
-        out.update(step_out)
-        return out
+                for sid, req in active_prefill:
+                    self._slots[sid].offset = len(req.prompt_ids)
+                    self._slots[sid].reused_tokens = int(reused_by_slot.get(sid, 0))
+
+            step_out = self._sample_outputs(target_slots, x_in, am_mx)
+            for sid, s_out in step_out.items():
+                if self._slots[sid].req.upfront_tokens:
+                    s_out.token_ids = tuple(self._slots[sid].req.upfront_tokens) + s_out.token_ids
+            out.update(step_out)
+            return out
+        except BaseException:
+            for sid in added_sids:
+                self._slots.pop(sid, None)
+            raise
 
     def decode_step_slots(
         self,
@@ -1793,6 +2123,26 @@ def _is_prefix_key_cached_in_engine(
     return False
 
 
+def _is_usable_prefix_tree(ptree: Any | None) -> bool:
+    """Return True when `ptree` exposes a usable RAM/L2 `PrefixTree` interface with positive budget."""
+    if ptree is None:
+        return False
+    if not (
+        callable(getattr(ptree, "match", None))
+        and callable(getattr(ptree, "insert", None))
+        and callable(getattr(ptree, "attach_snapshot", None))
+    ):
+        return False
+    ct = getattr(ptree, "chunk_tokens", 0)
+    budget = getattr(ptree, "byte_budget", 0)
+    if isinstance(ct, bool) or isinstance(budget, bool):
+        return False
+    try:
+        return int(ct or 0) > 0 and int(budget or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 @dataclass
 class _GenericSlotState:
     req: PreparedStreamRequest
@@ -1804,6 +2154,7 @@ class _GenericSlotState:
     done: bool = False
     finish_reason: str | None = None
     reused_tokens: int = 0
+    reused_reported: bool = False
     private_cache: Any = None
 
 
@@ -1824,6 +2175,7 @@ class Qwen3RollingSlotBackend:
         gdn_state_mode: str | None = None,
         use_placement_sparse: bool | Literal["auto"] = False,
         sparse_kv_budget_bytes: int | None = None,
+        use_prefix_tree: bool = True,
     ) -> None:
         self.engine = engine
         self.model = engine.model
@@ -1831,14 +2183,19 @@ class Qwen3RollingSlotBackend:
         self.max_slots = max(1, int(max_slots))
         self._cap = max(256, int(doc_cap_full))
         raw_mode = gdn_state_mode or getattr(engine, "gdn_state_mode", None)
-        self._gdn_state_mode: str = str(raw_mode) if raw_mode else ("int8_blk32" if self.max_slots >= 4 else "auto")
+        self._gdn_state_mode: str = str(raw_mode) if raw_mode else ("int8_ef4" if self.max_slots >= 4 else "auto")
         self._use_placement_sparse: bool | Literal["auto"] = validate_use_placement_sparse(use_placement_sparse)
         self._sparse_kv_budget_bytes: int | None = (
             int(sparse_kv_budget_bytes) if sparse_kv_budget_bytes is not None else None
         )
+        self._use_prefix_tree: bool = bool(use_prefix_tree)
         self._tok_lock = threading.Lock()
         self._cache: Any = None
         self._slots: dict[int, _GenericSlotState] = {}
+        self.prefix_hits_total: int = 0
+        self.prefix_misses_total: int = 0
+        self.prefix_reused_tokens_total: int = 0
+        self.prefix_inserted_chunks_total: int = 0
         self._stop_token_ids: frozenset[int] = frozenset(
             int(t) for t in getattr(self.tokenizer, "stop_token_ids", (151643, 151645))
         )
@@ -1846,7 +2203,21 @@ class Qwen3RollingSlotBackend:
 
     @property
     def prefix_tree(self) -> Any | None:
-        return getattr(self.engine, "prefix_tree", None)
+        return getattr(self.engine, "prefix_tree", None) if self._use_prefix_tree else None
+
+    @property
+    def supports_prefix_tree_write(self) -> bool:
+        if not self._use_prefix_tree:
+            return False
+        if getattr(self.engine, "supports_prefix_cache", True) is False:
+            return False
+        if getattr(self.model, "supports_prefix_cache", True) is False:
+            return False
+        if not _is_usable_prefix_tree(self.prefix_tree):
+            return False
+        return callable(getattr(self.engine, "_restore_prefix_into_rolling_slot", None)) and callable(
+            getattr(self.engine, "_advance_and_publish_prefix_for_rolling_slot", None)
+        )
 
     def stats(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1855,6 +2226,12 @@ class Qwen3RollingSlotBackend:
             "gdn_state_mode": self._gdn_state_mode,
             "active_slots": len(self._slots),
             "use_placement_sparse": self._use_placement_sparse,
+            "use_prefix_tree": self._use_prefix_tree,
+            "supports_prefix_tree_write": self.supports_prefix_tree_write,
+            "prefix_hits_total": self.prefix_hits_total,
+            "prefix_misses_total": self.prefix_misses_total,
+            "prefix_reused_tokens_total": self.prefix_reused_tokens_total,
+            "prefix_inserted_chunks_total": self.prefix_inserted_chunks_total,
         }
         if self._cache is not None and callable(getattr(self._cache, "sparse_kv_stats", None)):
             out["sparse_kv"] = self._cache.sparse_kv_stats()
@@ -1869,48 +2246,178 @@ class Qwen3RollingSlotBackend:
             except TypeError:
                 return str(self.tokenizer.decode(list(ids)))
 
-    def _ensure_cache(self, required_cap: int) -> Any:
-        need_cap = max(self._cap, int(required_cap))
-        if self._cache is not None and int(getattr(self._cache, "cap", need_cap)) >= need_cap:
-            return self._cache
-        old_cache = self._cache
-        self._cache = None
-        if old_cache is not None and callable(getattr(old_cache, "close", None)):
-            try:
-                old_cache.close()
-            except Exception:
-                pass
-        new_cap = 1 << (max(need_cap, 256) - 1).bit_length()
+    def _allocate_cache(self, new_cap: int) -> Any:
+        eff_wired = _resolve_engine_wired_limit_bytes(self.engine, self.model)
         hook = getattr(self.model, "make_rolling_hybrid_cache", None)
         if callable(hook):
+            hook_kw: dict[str, Any] = {
+                "b_slots": self.max_slots,
+                "cap": new_cap,
+                "state_mode": self._gdn_state_mode,
+                "use_placement_sparse": self._use_placement_sparse,
+                "sparse_kv_budget_bytes": self._sparse_kv_budget_bytes,
+            }
+            if eff_wired is not None:
+                hook_accepted, hook_has_var_kw = Qwen4RollingSlotBackend._accepted_kwargs(hook)
+                if hook_has_var_kw or "wired_limit_bytes" in hook_accepted:
+                    hook_kw["wired_limit_bytes"] = eff_wired
             try:
-                self._cache = hook(
-                    b_slots=self.max_slots,
-                    cap=new_cap,
-                    state_mode=self._gdn_state_mode,
-                    use_placement_sparse=self._use_placement_sparse,
-                    sparse_kv_budget_bytes=self._sparse_kv_budget_bytes,
-                )
+                return hook(**hook_kw)
             except TypeError as exc:
                 if self._use_placement_sparse is True:
                     raise RuntimeError(
                         "use_placement_sparse=True requested, but model.make_rolling_hybrid_cache "
                         f"does not accept placement-sparse kwargs: {exc}"
                     ) from exc
-                self._cache = hook(b_slots=self.max_slots, cap=new_cap, state_mode=self._gdn_state_mode)
-        else:
-            from fast_qwen3.rolling import RollingHybridCache
+                return hook(b_slots=self.max_slots, cap=new_cap, state_mode=self._gdn_state_mode)
+        from fast_qwen3.rolling import RollingHybridCache
 
-            self._cache = RollingHybridCache(
-                self.model,
-                b_slots=self.max_slots,
-                cap=new_cap,
-                gdn_state_mode=self._gdn_state_mode,
-                use_placement_sparse=self._use_placement_sparse,
-                sparse_kv_budget_bytes=self._sparse_kv_budget_bytes,
+        return RollingHybridCache(
+            self.model,
+            b_slots=self.max_slots,
+            cap=new_cap,
+            gdn_state_mode=self._gdn_state_mode,
+            use_placement_sparse=self._use_placement_sparse,
+            sparse_kv_budget_bytes=self._sparse_kv_budget_bytes,
+            wired_limit_bytes=eff_wired,
+        )
+
+    def _ensure_cache(
+        self,
+        required_cap: int,
+        *,
+        preserve_slot_ids: Sequence[int] | None = None,
+    ) -> Any:
+        need_cap = max(self._cap, int(required_cap))
+        old_cache = self._cache
+        if old_cache is not None:
+            cur_cap = int(getattr(old_cache, "cap", need_cap))
+            if cur_cap >= need_cap:
+                return old_cache
+        else:
+            cur_cap = 0
+
+        new_cap = 1 << (max(need_cap, 256) - 1).bit_length()
+        raw_sids = (
+            list(self._slots.keys())
+            if preserve_slot_ids is None
+            else [int(s) for s in preserve_slot_ids]
+        )
+        active_sids = sorted(s for s in set(raw_sids) if s in self._slots and not self._slots[s].done)
+
+        if old_cache is None:
+            if active_sids:
+                raise RuntimeError(
+                    f"Cannot allocate a fresh Qwen3 rolling cache while active slots "
+                    f"{active_sids} remain without an initialized cache."
+                )
+            new_cache = self._allocate_cache(new_cap)
+            self._cache = new_cache
+            self._cap = new_cap
+            return new_cache
+
+        if not active_sids:
+            self._cache = None
+            if callable(getattr(old_cache, "close", None)):
+                try:
+                    old_cache.close()
+                except Exception:
+                    pass
+            new_cache = self._allocate_cache(new_cap)
+            self._cache = new_cache
+            self._cap = new_cap
+            return new_cache
+
+        # Active slots exist: capture and migrate into an enlarged cache BEFORE closing `old_cache`,
+        # or fail closed with `old_cache` completely intact if migration is unsupported or fails.
+        snap_fn = getattr(old_cache, "snapshot_slot", None)
+        old_restore_fn = getattr(old_cache, "restore_slot", None)
+        extract_b1_fn = getattr(old_cache, "extract_b1_cache", None)
+        old_restore_b1_fn = getattr(old_cache, "restore_slot_from_hybrid_cache", None)
+        if callable(snap_fn) and callable(old_restore_fn):
+            migrate_mode = "snapshot"
+            snapshots = {sid: snap_fn(sid) for sid in active_sids}
+        elif callable(extract_b1_fn) and callable(old_restore_b1_fn):
+            migrate_mode = "b1_hybrid"
+            slot_vlen = getattr(old_cache, "slot_valid_len", None)
+            slot_pos = getattr(old_cache, "slot_pos", None)
+            for sid in active_sids:
+                st = self._slots.get(sid)
+                st_off = int(st.offset) if st is not None else 0
+                if isinstance(slot_vlen, (list, np.ndarray)) and 0 <= sid < len(slot_vlen):
+                    synced = max(int(slot_vlen[sid]), st_off)
+                    slot_vlen[sid] = min(cur_cap, synced) if cur_cap > 0 else synced
+                if isinstance(slot_pos, (list, np.ndarray)) and 0 <= sid < len(slot_pos):
+                    synced = max(int(slot_pos[sid]), st_off)
+                    slot_pos[sid] = min(cur_cap, synced) if cur_cap > 0 else synced
+            snapshots = {sid: extract_b1_fn(sid) for sid in active_sids}
+        else:
+            raise RuntimeError(
+                f"Cannot grow Qwen3 rolling cache from {cur_cap} to {new_cap} while slots "
+                f"{active_sids} are active without snapshot_slot/restore_slot or "
+                "extract_b1_cache/restore_slot_from_hybrid_cache support; "
+                "wait for active streams to drain or raise doc_cap_full."
             )
+
+        new_cache: Any = None
+        try:
+            new_cache = self._allocate_cache(new_cap)
+            if migrate_mode == "snapshot":
+                restore_fn = getattr(new_cache, "restore_slot", None)
+                if not callable(restore_fn):
+                    raise RuntimeError(
+                        "New Qwen3 rolling cache does not expose restore_slot; cannot preserve active slots."
+                    )
+                for sid in active_sids:
+                    restore_fn(sid, snapshots[sid])
+            else:
+                restore_b1_fn = getattr(new_cache, "restore_slot_from_hybrid_cache", None)
+                if not callable(restore_b1_fn):
+                    raise RuntimeError(
+                        "New Qwen3 rolling cache does not expose restore_slot_from_hybrid_cache; "
+                        "cannot preserve active slots."
+                    )
+                for sid in active_sids:
+                    restore_b1_fn(sid, snapshots[sid])
+                old_cur_h = getattr(old_cache, "cur_h", None)
+                new_cur_h = getattr(new_cache, "cur_h", None)
+                if old_cur_h is not None and new_cur_h is not None:
+                    if isinstance(new_cur_h, np.ndarray):
+                        for sid in active_sids:
+                            new_cur_h[sid] = old_cur_h[sid]
+                    else:
+                        import mlx.core as mx
+
+                        idx_mx = mx.array(active_sids, dtype=mx.int32)
+                        new_cur_h[idx_mx] = old_cur_h[idx_mx].astype(new_cur_h.dtype)
+                state_arrs_fn = getattr(new_cache, "state_arrays", None)
+                eval_targets: list[Any] = []
+                if callable(state_arrs_fn):
+                    eval_targets.extend(
+                        a for a in state_arrs_fn() if a is not None and not isinstance(a, np.ndarray)
+                    )
+                if new_cur_h is not None and not isinstance(new_cur_h, np.ndarray):
+                    eval_targets.append(new_cur_h)
+                if eval_targets:
+                    import mlx.core as mx
+
+                    mx.eval(*eval_targets)  # guard: allow-eval (materialize migrated Qwen3 slot state before closing old_cache)
+        except BaseException:
+            if new_cache is not None and callable(getattr(new_cache, "close", None)):
+                try:
+                    new_cache.close()
+                except Exception:
+                    pass
+            raise
+
+        self._cache = new_cache
         self._cap = new_cap
-        return self._cache
+        if callable(getattr(old_cache, "close", None)):
+            try:
+                old_cache.close()
+            except Exception:
+                pass
+        return new_cache
 
     def _forward_hidden(
         self,
@@ -1936,7 +2443,8 @@ class Qwen3RollingSlotBackend:
         )
 
     def _sample_from_hidden(self, slot_ids: Sequence[int], hidden: Any) -> dict[int, SlotStepOutput]:
-        logits = self.model.lm_head(hidden)
+        proj_fn = getattr(self.model, "project_logits", None)
+        logits = proj_fn(hidden) if callable(proj_fn) else self.model.lm_head(hidden)
         is_np = isinstance(logits, np.ndarray)
         if not is_np:
             import mlx.core as mx
@@ -1986,6 +2494,9 @@ class Qwen3RollingSlotBackend:
             st.emitted_chars,
             final=st.done,
         )
+        emit_reused = int(st.reused_tokens) if (st.reused_tokens > 0 and not st.reused_reported) else 0
+        if emit_reused > 0 and (bool(delta_txt) or st.done):
+            st.reused_reported = True
         return SlotStepOutput(
             delta_text=delta_txt,
             token_ids=emitted,
@@ -1993,7 +2504,7 @@ class Qwen3RollingSlotBackend:
             finish_reason=st.finish_reason,
             prompt_tokens=st.req.prompt_tokens,
             completion_tokens=len(st.gen_toks),
-            reused_tokens=st.reused_tokens if len(st.gen_toks) <= 1 else 0,
+            reused_tokens=emit_reused,
         )
 
     def prepare_request(
@@ -2006,12 +2517,31 @@ class Qwen3RollingSlotBackend:
         seed: int,
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
-        if int(max_tokens) < 0:
-            raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or int(max_tokens) < 0:
+            raise ValueError(f"max_tokens must be a nonnegative integer, got {max_tokens!r}")
         if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
             raise ValueError(f"Invalid temperature={temperature!r}")
         if not math.isfinite(float(top_p)) or not (0.0 < float(top_p) <= 1.0):
             raise ValueError(f"Invalid top_p={top_p!r}")
+        raw_bc = kwargs.get("budget_closure", False)
+        if raw_bc is not None and not isinstance(raw_bc, bool):
+            raise ValueError("`budget_closure` must be a boolean")
+        if raw_bc:
+            raise ValueError(f"{type(self).__name__} does not support budget_closure")
+        raw_deer = kwargs.get("deer_early_exit", False)
+        if raw_deer is not None and not isinstance(raw_deer, bool):
+            raise ValueError("`deer_early_exit` must be a boolean")
+        from fast_shared.server import _engine_thinking_defaults, _is_deer_thinking_active
+
+        det_q3, dtb_q3, unk_q3 = _engine_thinking_defaults(self.engine)
+        eff_think = _is_deer_thinking_active(
+            kwargs,
+            default_enable_thinking=det_q3,
+            default_thinking_budget=dtb_q3,
+            unknown_delegated_defaults=unk_q3,
+        )
+        if raw_deer and eff_think:
+            raise ValueError(f"{type(self).__name__} does not support deer_early_exit")
         prompt_ids = _encode_messages_for_rolling(self.engine, messages, kwargs=kwargs, tok_lock=self._tok_lock)
         if not prompt_ids:
             prompt_ids = [self._bos_id]
@@ -2019,9 +2549,14 @@ class Qwen3RollingSlotBackend:
         raw_sid = kwargs.get("session_id")
         if isinstance(raw_sid, str) and raw_sid.strip():
             extra["session_id"] = raw_sid.strip()
-        rf_key = _extract_radixflow_prefix_key(prompt_ids, self.engine, extra=kwargs)
-        if rf_key is not None:
-            extra["radixflow_prefix_key"] = rf_key
+        if kwargs.get("pin_session") is True:
+            extra["pin_session"] = True
+        if kwargs.get("cache_control") is not None:
+            extra["cache_control"] = kwargs["cache_control"]
+        if _has_active_prefix_tree_writer(self.engine, self):
+            rf_key = _extract_radixflow_prefix_key(prompt_ids, self.engine, extra=kwargs)
+            if rf_key is not None:
+                extra["radixflow_prefix_key"] = rf_key
         return PreparedStreamRequest(
             prompt_ids=prompt_ids,
             max_tokens=int(max_tokens),
@@ -2040,39 +2575,154 @@ class Qwen3RollingSlotBackend:
             return {}
         out: dict[int, SlotStepOutput] = {}
         active_pf: list[tuple[int, PreparedStreamRequest]] = []
+        done_entries: list[tuple[int, _GenericSlotState]] = []
         for sid, req in slot_requests:
             st = _GenericSlotState(req=req, rng=np.random.default_rng(req.seed))
-            self._slots[sid] = st
             if req.max_tokens <= 0:
                 st.done = True
                 st.finish_reason = "length"
+                done_entries.append((sid, st))
                 out[sid] = SlotStepOutput(done=True, finish_reason="length", prompt_tokens=req.prompt_tokens)
             else:
                 active_pf.append((sid, req))
         if not active_pf:
+            for sid, st in done_entries:
+                self._slots[sid] = st
             return out
 
+        incoming_sids = {int(sid) for sid, _ in slot_requests}
+        existing_active = [
+            int(sid)
+            for sid, st in self._slots.items()
+            if int(sid) not in incoming_sids and not st.done
+        ]
         max_need = max(len(req.prompt_ids) + req.max_tokens + 16 for _, req in active_pf)
-        cache = self._ensure_cache(max_need)
+        cache = self._ensure_cache(max_need, preserve_slot_ids=existing_active)
+        added_sids = [sid for sid, _ in done_entries] + [sid for sid, _ in active_pf]
+        for sid, st in done_entries:
+            self._slots[sid] = st
+        for sid, req in active_pf:
+            self._slots[sid] = _GenericSlotState(req=req, rng=np.random.default_rng(req.seed))
         sids = [sid for sid, _ in active_pf]
         prompts = [req.prompt_ids for _, req in active_pf]
         starts: list[int] = [0] * len(active_pf)
-        restore_fn = getattr(self.engine, "_restore_prefix_into_rolling_slot", None)
-        if callable(restore_fn):
-            for idx, (sid, req) in enumerate(active_pf):
-                try:
-                    reused = int(restore_fn(cache, sid, req.prompt_ids) or 0)
-                    reused = max(0, min(reused, len(req.prompt_ids) - 1))
+        ptree = self.prefix_tree
+        prefix_allowed = (
+            self._use_prefix_tree
+            and getattr(self.engine, "supports_prefix_cache", True) is not False
+            and getattr(self.model, "supports_prefix_cache", True) is not False
+        )
+        restore_fn = getattr(self.engine, "_restore_prefix_into_rolling_slot", None) if prefix_allowed else None
+        publish_fn = (
+            getattr(self.engine, "_advance_and_publish_prefix_for_rolling_slot", None)
+            if (callable(restore_fn) and _is_usable_prefix_tree(ptree))
+            else None
+        )
+        try:
+            if callable(restore_fn):
+                ct = int(getattr(ptree, "chunk_tokens", 0) or 0) if ptree is not None else 0
+                first_chunk_counts: dict[str, int] = {}
+                if ct > 0:
+                    for _, req in active_pf:
+                        if len(req.prompt_ids) - 1 >= ct:
+                            fk = chain_key(ROOT_KEY, req.prompt_ids[:ct])
+                            first_chunk_counts[fk] = first_chunk_counts.get(fk, 0) + 1
+                for idx, (sid, req) in enumerate(active_pf):
+                    reused = 0
+                    will_publish = callable(publish_fn) and ct > 0 and len(req.prompt_ids) - 1 >= ct
+                    try:
+                        if callable(publish_fn):
+                            reused = int(
+                                restore_fn(
+                                    cache,
+                                    sid,
+                                    req.prompt_ids,
+                                    session_id=req.extra.get("session_id"),
+                                    pin_session=bool(req.extra.get("pin_session", False)),
+                                    cache_control=req.extra.get("cache_control"),
+                                    record_miss=(not will_publish),
+                                )
+                                or 0
+                            )
+                        else:
+                            reused = int(restore_fn(cache, sid, req.prompt_ids) or 0)
+                        reused = max(0, min(reused, len(req.prompt_ids) - 1))
+                    except Exception:
+                        reused = 0
+                        if callable(getattr(cache, "reset_slots", None)):
+                            try:
+                                cache.reset_slots([sid])
+                            except Exception:
+                                pass
                     starts[idx] = reused
                     self._slots[sid].reused_tokens = reused
-                except Exception:
-                    starts[idx] = 0
+                    if reused > 0:
+                        self.prefix_hits_total += 1
+                        self.prefix_reused_tokens_total += reused
+                    elif ct > 0 and len(req.prompt_ids) - 1 >= ct:
+                        self.prefix_misses_total += 1
+                    if will_publish:
+                        fk = chain_key(ROOT_KEY, req.prompt_ids[:ct])
+                        misses_before = (
+                            int(getattr(ptree, "misses", 0) or 0)
+                            if (reused == 0 and ptree is not None)
+                            else -1
+                        )
+                        try:
+                            adv_pos, n_ins = publish_fn(
+                                cache,
+                                sid,
+                                req.prompt_ids,
+                                start_pos=reused,
+                                sightings=max(1, first_chunk_counts.get(fk, 1)),
+                                session_id=req.extra.get("session_id"),
+                                pin_session=bool(req.extra.get("pin_session", False)),
+                                cache_control=req.extra.get("cache_control"),
+                            )
+                            adv_pos = max(reused, min(int(adv_pos), len(req.prompt_ids) - 1))
+                            starts[idx] = adv_pos
+                            self.prefix_inserted_chunks_total += int(n_ins)
+                        except Exception:
+                            if callable(getattr(cache, "reset_slots", None)):
+                                try:
+                                    cache.reset_slots([sid])
+                                except Exception:
+                                    pass
+                            if reused > 0:
+                                self.prefix_hits_total = max(0, self.prefix_hits_total - 1)
+                                self.prefix_reused_tokens_total = max(
+                                    0, self.prefix_reused_tokens_total - reused
+                                )
+                            starts[idx] = 0
+                            self._slots[sid].reused_tokens = 0
+                        finally:
+                            if (
+                                reused == 0
+                                and ptree is not None
+                                and misses_before >= 0
+                                and int(getattr(ptree, "misses", 0) or 0) == misses_before
+                                and callable(getattr(ptree, "record", None))
+                            ):
+                                ptree.record(
+                                    PrefixMatch(),
+                                    restored=False,
+                                    count_for_circuit_breaker=False,
+                                )
 
-        hidden = cache.prefill_slots(sids, prompts, start_positions=starts)
-        for sid, req in active_pf:
-            self._slots[sid].offset = len(req.prompt_ids)
-        out.update(self._sample_from_hidden(sids, hidden))
-        return out
+            hidden = cache.prefill_slots(sids, prompts, start_positions=starts)
+            for sid, req in active_pf:
+                self._slots[sid].offset = len(req.prompt_ids)
+            out.update(self._sample_from_hidden(sids, hidden))
+            return out
+        except BaseException:
+            for sid in added_sids:
+                self._slots.pop(sid, None)
+            if callable(getattr(cache, "reset_slots", None)):
+                try:
+                    cache.reset_slots(sids)
+                except Exception:
+                    pass
+            raise
 
     def decode_step_slots(self, active_slot_ids: Sequence[int]) -> dict[int, SlotStepOutput]:
         if not active_slot_ids:
@@ -2082,9 +2732,34 @@ class Qwen3RollingSlotBackend:
         toks = [self._slots[s].last_tok for s in sids]
         positions = [self._slots[s].offset for s in sids]
         valid_lens = [pos + 1 for pos in positions]
-        for s in sids:
-            self._slots[s].offset += 1
         hidden = self._forward_hidden(self._cache, toks, sids, positions, valid_lens)
+        for s, vlen in zip(sids, valid_lens):
+            self._slots[s].offset = vlen
+        for seq_attr in ("slot_pos", "slot_valid_len"):
+            seq = getattr(self._cache, seq_attr, None)
+            if isinstance(seq, (list, np.ndarray)):
+                seq_len = int(len(seq))
+                for s, vlen in zip(sids, valid_lens):
+                    if 0 <= s < seq_len:
+                        seq[s] = vlen
+        cur_h = getattr(self._cache, "cur_h", None)
+        if cur_h is not None and hidden is not None:
+            h_2d = hidden[:, -1, :] if getattr(hidden, "ndim", 2) == 3 else hidden
+            if isinstance(cur_h, np.ndarray):
+                h_np = np.asarray(h_2d)
+                if h_np.ndim == 2 and h_np.shape[0] == len(sids) and h_np.shape[1] == cur_h.shape[1]:
+                    for r_i, s in enumerate(sids):
+                        if 0 <= s < cur_h.shape[0]:
+                            cur_h[s] = h_np[r_i]
+            elif (
+                not isinstance(h_2d, np.ndarray)
+                and getattr(h_2d, "ndim", 0) == 2
+                and int(h_2d.shape[0]) == len(sids)
+                and int(h_2d.shape[1]) == int(cur_h.shape[1])
+            ):
+                import mlx.core as mx
+
+                cur_h[mx.array(sids, dtype=mx.int32)] = h_2d.astype(cur_h.dtype)
         return self._sample_from_hidden(sids, hidden)
 
     def release_slot(self, slot_id: int) -> None:
@@ -2114,13 +2789,8 @@ class Qwen4RollingSlotBackend:
     Drives ``model.make_rolling_cache(capacity, b_slots, gdn_state_mode=..., kv_mode=...)`` +
     chunked ``model.forward_streams(..., slot_ids=...)`` + GPU greedy argmax (``lm_head_argmax``,
     ``lm_head.argmax_batch``, or ``mx.argmax`` without copying full FP32 logits to CPU) under
-    strict 8/16/24/48+ GB SALT MoE/GDN ceilings.
+    strict 8/16/24/48+ GB SALT MoE/GDN ceilings, with eager RAM + L2 ``PrefixTree`` reuse.
     """
-
-    # prefill_slots does not currently publish snapshots into PrefixTree; keep RadixFlow
-    # producer waits gated off unless a subclass/wrapper sets this True or exposes
-    # inflight_prefix_keys().
-    supports_prefix_tree_write: bool = False
 
     def __init__(
         self,
@@ -2133,6 +2803,10 @@ class Qwen4RollingSlotBackend:
         kv_mode: str | None = None,
         prefill_chunk_size: int | None = None,
         host_ram_gib: float | None = None,
+        use_placement_sparse: bool | Literal["auto"] = False,
+        sparse_kv_budget_bytes: int | None = None,
+        sparse_pool: SparseKvPagePool | None = None,
+        use_prefix_tree: bool = True,
     ) -> None:
         self.engine = engine
         self.model = engine.model
@@ -2157,7 +2831,7 @@ class Qwen4RollingSlotBackend:
         )
         self._cap = max(256, eff_doc_cap)
         eff_rec_gdn = (
-            "int8_blk32"
+            "int8_ef4"
             if (self.max_slots >= 8 or self._ram_tier in ("8gb", "16gb"))
             else tier_policy.get("recommended_gdn_state_mode")
         )
@@ -2166,7 +2840,7 @@ class Qwen4RollingSlotBackend:
             if gdn_state_mode is not None
             else (eff_rec_gdn or getattr(engine, "gdn_state_mode", None))
         )
-        self._gdn_state_mode: str = str(raw_gdn) if raw_gdn else "int8_blk32"
+        self._gdn_state_mode: str = str(raw_gdn) if raw_gdn else "int8_ef4"
         self._kv_i8: bool | None = None if kv_i8 is None else bool(kv_i8)
         if kv_mode is not None:
             self._kv_mode_policy: str | None = str(kv_mode)
@@ -2178,6 +2852,36 @@ class Qwen4RollingSlotBackend:
             eng_kv = getattr(engine, "kv_mode", None)
             self._kv_mode_policy = str(eng_kv) if isinstance(eng_kv, str) and eng_kv.strip() else None
         self._kv_mode: str = self._resolve_kv_mode(self._cap) or "bf16"
+        eff_sparse = validate_use_placement_sparse(use_placement_sparse)
+        if sparse_kv_budget_bytes is not None:
+            if (
+                isinstance(sparse_kv_budget_bytes, (bool, np.bool_))
+                or not isinstance(sparse_kv_budget_bytes, (int, np.integer))
+                or int(sparse_kv_budget_bytes) <= 0
+            ):
+                raise ValueError(
+                    f"sparse_kv_budget_bytes must be None or a positive integer, got {sparse_kv_budget_bytes!r}"
+                )
+            eff_sparse_budget: int | None = int(sparse_kv_budget_bytes)
+        else:
+            eff_sparse_budget = None
+        if sparse_pool is not None and not isinstance(sparse_pool, SparseKvPagePool):
+            raise TypeError(
+                f"sparse_pool must be a SparseKvPagePool or None, got {type(sparse_pool).__name__}"
+            )
+        if eff_sparse is True and sparse_pool is None:
+            caps = probe_sparse_kv_capabilities()
+            if not caps.available:
+                raise RuntimeError(
+                    "use_placement_sparse=True requested for Qwen4RollingSlotBackend, "
+                    f"but Metal 4 Placement Sparse is unavailable: {caps.reason}"
+                )
+        self._use_placement_sparse: bool | Literal["auto"] = eff_sparse
+        self._sparse_kv_budget_bytes: int | None = eff_sparse_budget
+        self._external_sparse_pool: SparseKvPagePool | None = sparse_pool
+        self._active_sparse_pool: SparseKvPagePool | None = None
+        self._owned_sparse_pool: SparseKvPagePool | None = None
+        self._sparse_auto_disabled_reason: str | None = None
         if prefill_chunk_size is not None:
             if (
                 isinstance(prefill_chunk_size, (bool, np.bool_))
@@ -2188,9 +2892,16 @@ class Qwen4RollingSlotBackend:
             self._prefill_chunk_size: int | None = int(prefill_chunk_size)
         else:
             self._prefill_chunk_size = None
+        self._use_prefix_tree: bool = bool(use_prefix_tree)
         self._tok_lock = threading.Lock()
         self._cache: Any = None
         self._slots: dict[int, _GenericSlotState] = {}
+        self.prefix_hits_total: int = 0
+        self.prefix_misses_total: int = 0
+        self.prefix_reused_tokens_total: int = 0
+        self.prefix_inserted_chunks_total: int = 0
+        self.prefix_published_total: int = 0
+        self.prefix_publish_rejected_total: int = 0
         cfg = getattr(self.model, "config", None)
         cfg_eos = getattr(cfg, "eos_id", None)
         eos_id = int(cfg_eos if cfg_eos is not None and not isinstance(cfg_eos, bool) else 151645)
@@ -2214,7 +2925,34 @@ class Qwen4RollingSlotBackend:
 
     @property
     def prefix_tree(self) -> Any | None:
-        return getattr(self.engine, "prefix_tree", None)
+        return getattr(self.engine, "prefix_tree", None) if self._use_prefix_tree else None
+
+    @property
+    def supports_prefix_tree_write(self) -> bool:
+        if not self._use_prefix_tree:
+            return False
+        if getattr(self.engine, "supports_prefix_cache", True) is False:
+            return False
+        if getattr(self.model, "supports_prefix_cache", True) is False:
+            return False
+        if not _is_usable_prefix_tree(self.prefix_tree):
+            return False
+        layers = getattr(self.model, "layers", None)
+        return isinstance(layers, Sequence) and len(layers) > 0
+
+    def _can_use_prefix_tree(self, cache: Any) -> bool:
+        if not self.supports_prefix_tree_write:
+            return False
+        if bool(getattr(cache, "_is_numpy_mock", False)):
+            return False
+        cache_layers = getattr(cache, "layers", None)
+        model_layers = getattr(self.model, "layers", None)
+        return (
+            isinstance(cache_layers, Sequence)
+            and isinstance(model_layers, Sequence)
+            and len(cache_layers) == len(model_layers)
+            and len(cache_layers) > 0
+        )
 
     @property
     def estimated_per_stream_mem_gib(self) -> float:
@@ -2268,7 +3006,7 @@ class Qwen4RollingSlotBackend:
         )
 
     def stats(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "backend": "qwen4",
             "max_slots": self.max_slots,
             "doc_cap_full": self._cap,
@@ -2279,7 +3017,40 @@ class Qwen4RollingSlotBackend:
             "prefill_chunk_size": self._resolve_prefill_chunk_size(0),
             "per_stream_mem_gib": self.estimated_per_stream_mem_gib,
             "active_slots": len(self._slots),
+            "use_placement_sparse": self._use_placement_sparse,
+            "use_prefix_tree": self._use_prefix_tree,
+            "supports_prefix_tree_write": self.supports_prefix_tree_write,
+            "prefix_hits_total": self.prefix_hits_total,
+            "prefix_misses_total": self.prefix_misses_total,
+            "prefix_reused_tokens_total": self.prefix_reused_tokens_total,
+            "prefix_inserted_chunks_total": self.prefix_inserted_chunks_total,
+            "prefix_published_total": self.prefix_published_total,
+            "prefix_publish_rejected_total": self.prefix_publish_rejected_total,
         }
+        if self._cache is not None and self._active_sparse_pool is not None:
+            from fast_qwen4.qsa import collect_qwen4_sparse_kv_stats
+
+            out["sparse_kv"] = collect_qwen4_sparse_kv_stats(
+                self._cache,
+                self._active_sparse_pool,
+                mode=self._use_placement_sparse,
+            )
+        elif self._use_placement_sparse == "auto":
+            caps = probe_sparse_kv_capabilities()
+            if not caps.available:
+                auto_reason = caps.reason
+            elif self._sparse_auto_disabled_reason is not None:
+                auto_reason = self._sparse_auto_disabled_reason
+            else:
+                auto_reason = "uninitialized"
+            out["sparse_kv"] = {
+                "enabled": False,
+                "active": False,
+                "mode": "auto",
+                "hardware_available": caps.available,
+                "reason": auto_reason,
+            }
+        return out
 
     def _decode_ids(self, ids: Sequence[int]) -> str:
         if self.tokenizer is None:
@@ -2309,7 +3080,27 @@ class Qwen4RollingSlotBackend:
         return self._cap
 
     @staticmethod
-    def _close_cache_obj(cache: Any) -> None:
+    def _close_cache_obj(cache: Any, owned_pool: SparseKvPagePool | None = None) -> None:
+        has_sparse_layers = owned_pool is not None
+        if not has_sparse_layers and cache is not None:
+            if getattr(cache, "is_placement_sparse", False):
+                has_sparse_layers = True
+            else:
+                for entry in getattr(cache, "layers", None) or ():
+                    if getattr(entry, "is_placement_sparse", False):
+                        has_sparse_layers = True
+                        break
+        if has_sparse_layers:
+            try:
+                from fast_qwen4.qsa import close_qwen4_sparse_cache
+
+                close_qwen4_sparse_cache(cache, owned_pool=owned_pool)
+            except Exception:
+                if owned_pool is not None:
+                    try:
+                        owned_pool.close()
+                    except Exception:
+                        pass
         if cache is None:
             return
         close_fn = getattr(cache, "close", None)
@@ -2334,6 +3125,52 @@ class Qwen4RollingSlotBackend:
             if isinstance(ple_map, (list, dict)):
                 ple_map.clear()
 
+    def _resolve_sparse_active_for_alloc(self) -> bool:
+        if self._use_placement_sparse is False:
+            return False
+        if self._external_sparse_pool is not None:
+            return True
+        caps = probe_sparse_kv_capabilities()
+        if self._use_placement_sparse is True:
+            if not caps.available:
+                raise RuntimeError(
+                    "use_placement_sparse=True requested for Qwen4RollingSlotBackend, "
+                    f"but Metal 4 Placement Sparse is unavailable: {caps.reason}"
+                )
+            return True
+        return bool(caps.available)
+
+    def _ensure_sparse_wave(
+        self,
+        cache: Any,
+        slot_ids: Sequence[int],
+        widths: int | Sequence[int],
+    ) -> bool:
+        if self._active_sparse_pool is None or not slot_ids:
+            return False
+        from fast_qwen4.qsa import ensure_qwen4_sparse_pages, iter_qwen4_sparse_caches
+
+        sparse_caches = iter_qwen4_sparse_caches(cache)
+        if not sparse_caches:
+            return False
+        q0 = sparse_caches[0]
+        starts = [q0.offsets[int(s)] for s in slot_ids]
+        ensure_qwen4_sparse_pages(cache, slot_ids, starts, widths)
+        return True
+
+    def _forward_streams_accepts_sparse_already_mapped(self) -> bool:
+        fwd_fn = getattr(self.model, "forward_streams", None)
+        if fwd_fn is None:
+            return False
+        key = getattr(fwd_fn, "__func__", fwd_fn)
+        cached = getattr(self, "_fwd_streams_sparse_kw_cache", None)
+        if cached is not None and cached[0] is key:
+            return cached[1]
+        accepted, has_var_kw = self._accepted_kwargs(fwd_fn)
+        ok = bool(has_var_kw or ("sparse_already_mapped" in accepted))
+        self._fwd_streams_sparse_kw_cache = (key, ok)
+        return ok
+
     @staticmethod
     def _accepted_kwargs(fn: Any) -> tuple[frozenset[str], bool]:
         try:
@@ -2349,10 +3186,12 @@ class Qwen4RollingSlotBackend:
         return names, has_var_kw
 
     @staticmethod
-    def _cache_format_meta(cache: Any) -> tuple[str | None, str | None]:
+    def _cache_format_meta(cache: Any) -> tuple[str | None, str | None, int | None, Any]:
         """Extract immutable KV/indexer format metadata from ``cache`` without retaining references."""
         kv_mode: str | None = None
         indexer_mode: str | None = None
+        indexer_seed: int | None = None
+        indexer_jensen_beta: Any = None
         sources = [cache]
         layers = getattr(cache, "layers", None)
         if layers:
@@ -2366,9 +3205,26 @@ class Qwen4RollingSlotBackend:
                 v_im = getattr(obj, "indexer_mode", None)
                 if isinstance(v_im, str) and v_im.strip():
                     indexer_mode = v_im.strip()
-            if kv_mode is not None and indexer_mode is not None:
+            if indexer_seed is None:
+                v_seed = getattr(obj, "indexer_seed", None)
+                if (
+                    v_seed is not None
+                    and not isinstance(v_seed, (bool, np.bool_))
+                    and isinstance(v_seed, (int, np.integer))
+                ):
+                    indexer_seed = int(v_seed)
+            if indexer_jensen_beta is None:
+                v_beta = getattr(obj, "indexer_jensen_beta", None)
+                if v_beta is not None:
+                    indexer_jensen_beta = v_beta
+            if (
+                kv_mode is not None
+                and indexer_mode is not None
+                and indexer_seed is not None
+                and indexer_jensen_beta is not None
+            ):
                 break
-        return kv_mode, indexer_mode
+        return kv_mode, indexer_mode, indexer_seed, indexer_jensen_beta
 
     def _allocate_cache(
         self,
@@ -2376,7 +3232,9 @@ class Qwen4RollingSlotBackend:
         *,
         kv_mode_override: str | None = None,
         indexer_mode: str | None = None,
-    ) -> tuple[Any, str]:
+        indexer_seed: int | None = None,
+        indexer_jensen_beta: Any = None,
+    ) -> tuple[Any, str, SparseKvPagePool | None, SparseKvPagePool | None]:
         factory = self.model.make_rolling_cache
         accepted, has_var_kw = self._accepted_kwargs(factory)
         eff_kv_mode = kv_mode_override if kv_mode_override is not None else self._resolve_kv_mode(new_cap)
@@ -2393,8 +3251,128 @@ class Qwen4RollingSlotBackend:
             )
         if indexer_mode is not None and (has_var_kw or "indexer_mode" in accepted):
             kw["indexer_mode"] = indexer_mode
+        if indexer_seed is not None and (has_var_kw or "indexer_seed" in accepted):
+            kw["indexer_seed"] = indexer_seed
+        if indexer_jensen_beta is not None and (has_var_kw or "indexer_jensen_beta" in accepted):
+            kw["indexer_jensen_beta"] = indexer_jensen_beta
+
+        sparse_active = self._resolve_sparse_active_for_alloc()
+        active_pool: SparseKvPagePool | None = None
+        owned_pool: SparseKvPagePool | None = None
+        if sparse_active:
+            from fast_qwen4.qsa import (
+                iter_qwen4_sparse_caches,
+                recommended_qwen4_sparse_kv_budget_bytes,
+                scoped_qsa_sparse_pool,
+            )
+
+            full_layers = [
+                ly for ly in getattr(self.model, "layers", ()) if not getattr(ly, "is_linear", True)
+            ]
+            if self._external_sparse_pool is not None:
+                active_pool = self._external_sparse_pool
+            else:
+                n_qsa = max(1, len(full_layers))
+                sa0 = getattr(full_layers[0], "self_attn", None) if full_layers else None
+                cfg = getattr(self.model, "config", None)
+                n_kv = int(
+                    getattr(
+                        sa0,
+                        "n_kv_heads",
+                        getattr(sa0, "num_kv_heads", getattr(cfg, "num_key_value_heads", 2)),
+                    )
+                )
+                hd = int(getattr(sa0, "head_dim", getattr(cfg, "head_dim", 256)))
+                try:
+                    if self._sparse_kv_budget_bytes is not None:
+                        eff_budget = self._sparse_kv_budget_bytes
+                        self._sparse_auto_disabled_reason = None
+                    else:
+                        host_ram_b = (
+                            int(self._host_ram_gib * (1 << 30)) if self._host_ram_gib > 0 else None
+                        )
+                        raw_eng_gib = getattr(self.engine, "_resident_weight_gib", None)
+                        est_gib: float | None = None
+                        if raw_eng_gib is not None:
+                            if (
+                                not isinstance(raw_eng_gib, (bool, np.bool_))
+                                and isinstance(raw_eng_gib, (int, float, np.number))
+                            ):
+                                cand_gib = float(raw_eng_gib)
+                                if math.isfinite(cand_gib) and cand_gib > 0.0:
+                                    est_gib = cand_gib
+                        else:
+                            try:
+                                from fast_qwen4.rolling import _estimate_resident_weight_gib
+
+                                raw_est = _estimate_resident_weight_gib(self.model)
+                            except Exception:
+                                raw_est = None
+                            if (
+                                raw_est is not None
+                                and not isinstance(raw_est, (bool, np.bool_))
+                                and isinstance(raw_est, (int, float, np.number))
+                            ):
+                                cand_gib = float(raw_est)
+                                if math.isfinite(cand_gib) and cand_gib > 0.0:
+                                    est_gib = cand_gib
+                        if est_gib is None:
+                            if self._use_placement_sparse is True:
+                                raise MemoryError(
+                                    "Cannot size placement-sparse KV budget safely for "
+                                    "Qwen4RollingSlotBackend: resident model weights are "
+                                    "unmeasurable; pass explicit sparse_kv_budget_bytes or "
+                                    "engine._resident_weight_gib"
+                                )
+                            self._sparse_auto_disabled_reason = "unmeasurable_resident_weights"
+                            cache = factory(new_cap, self.max_slots, **kw)
+                            return cache, (eff_kv_mode or "bf16"), None, None
+                        self._sparse_auto_disabled_reason = None
+                        est_weight_b = int(est_gib * (1 << 30))
+                        eff_wired = _resolve_engine_wired_limit_bytes(self.engine, self.model)
+                        rt_overhead_b = _sparse_kv_runtime_overhead_bytes(host_ram_b)
+                        eff_budget = recommended_qwen4_sparse_kv_budget_bytes(
+                            n_qsa_layers=n_qsa,
+                            b_slots=self.max_slots,
+                            cap=new_cap,
+                            n_kv=n_kv,
+                            head_dim=hd,
+                            kv_mode=eff_kv_mode or "bf16",
+                            group_size=64,
+                            host_ram_bytes=host_ram_b,
+                            model_and_runtime_bytes=est_weight_b + rt_overhead_b,
+                            wired_limit_bytes=eff_wired,
+                        )
+                    owned_pool = SparseKvPagePool(budget_bytes=eff_budget)
+                except MemoryError:
+                    if self._use_placement_sparse != "auto":
+                        raise
+                    self._sparse_auto_disabled_reason = "insufficient_uma_headroom"
+                    cache = factory(new_cap, self.max_slots, **kw)
+                    return cache, (eff_kv_mode or "bf16"), None, None
+                active_pool = owned_pool
+            try:
+                with scoped_qsa_sparse_pool(active_pool):
+                    cache = factory(new_cap, self.max_slots, **kw)
+            except BaseException:
+                if owned_pool is not None:
+                    owned_pool.close()
+                raise
+            if not iter_qwen4_sparse_caches(cache):
+                if self._use_placement_sparse is True:
+                    self._close_cache_obj(cache, owned_pool)
+                    raise RuntimeError(
+                        "use_placement_sparse=True requested for Qwen4RollingSlotBackend, "
+                        "but model.make_rolling_cache() did not construct placement-sparse BatchQSAKVCache layers"
+                    )
+                if owned_pool is not None:
+                    owned_pool.close()
+                    owned_pool = None
+                active_pool = None
+            return cache, (eff_kv_mode or "bf16"), active_pool, owned_pool
+
         cache = factory(new_cap, self.max_slots, **kw)
-        return cache, (eff_kv_mode or "bf16")
+        return cache, (eff_kv_mode or "bf16"), None, None
 
     def _restore_slot_into(self, cache: Any, slot_id: int, snapshot: Any) -> None:
         restore_fn = getattr(cache, "restore_slot", None)
@@ -2438,8 +3416,10 @@ class Qwen4RollingSlotBackend:
                     f"Cannot allocate a fresh Qwen4 rolling cache while active slots "
                     f"{orphan_sids} remain without an initialized cache."
                 )
-            new_cache, new_kv_mode = self._allocate_cache(new_cap)
+            new_cache, new_kv_mode, new_pool, new_owned_pool = self._allocate_cache(new_cap)
             self._cache = new_cache
+            self._active_sparse_pool = new_pool
+            self._owned_sparse_pool = new_owned_pool
             self._cap = new_cap
             self._kv_mode = new_kv_mode
             return new_cache
@@ -2453,6 +3433,8 @@ class Qwen4RollingSlotBackend:
         snapshots: dict[int, Any] = {}
         pinned_kv_mode: str | None = None
         old_idx_mode: str | None = None
+        old_idx_seed: int | None = None
+        old_idx_beta: Any = None
         if active_sids:
             snap_fn = getattr(old_cache, "snapshot_slot", None)
             restore_fn = getattr(old_cache, "restore_slot", None)
@@ -2462,7 +3444,7 @@ class Qwen4RollingSlotBackend:
                     f"{active_sids} are active without snapshot_slot/restore_slot support; "
                     "wait for active streams to drain or raise doc_cap_full."
                 )
-            old_kv_mode, old_idx_mode = self._cache_format_meta(old_cache)
+            old_kv_mode, old_idx_mode, old_idx_seed, old_idx_beta = self._cache_format_meta(old_cache)
             eff_old_kv = old_kv_mode or self._kv_mode
             is_auto_kv = self._kv_mode_policy is None or self._kv_mode_policy.strip().lower() == "auto"
             want_kv = self._resolve_kv_mode(new_cap) or "bf16"
@@ -2474,34 +3456,51 @@ class Qwen4RollingSlotBackend:
                 )
             pinned_kv_mode = eff_old_kv if is_auto_kv else want_kv
             if old_idx_mode is not None and old_idx_mode != "bf16":
-                raise RuntimeError(
-                    f"Cannot grow Qwen4 rolling cache while slots {active_sids} are active: "
-                    f"cannot preserve indexer_mode={old_idx_mode!r}."
-                )
+                accepted_f, has_var_kw_f = self._accepted_kwargs(self.model.make_rolling_cache)
+                if not has_var_kw_f and "indexer_mode" not in accepted_f:
+                    raise RuntimeError(
+                        f"Cannot grow Qwen4 rolling cache from {cur_cap} to {new_cap} while slots "
+                        f"{active_sids} are active: make_rolling_cache cannot preserve "
+                        f"indexer_mode={old_idx_mode!r}."
+                    )
+                if old_idx_seed is not None and not has_var_kw_f and "indexer_seed" not in accepted_f:
+                    raise RuntimeError(
+                        f"Cannot grow Qwen4 rolling cache from {cur_cap} to {new_cap} while slots "
+                        f"{active_sids} are active: make_rolling_cache cannot preserve "
+                        f"indexer_seed={old_idx_seed!r}."
+                    )
             for sid in active_sids:
                 snapshots[sid] = snap_fn(sid)
             # Drop bound methods before deleting old_cache so no-close() caches are freed before arena clear.
             del snap_fn, restore_fn
 
         # Close and release old_cache BEFORE allocating new_cache to avoid a 2x peak memory spike.
+        old_owned_pool = self._owned_sparse_pool
         self._cache = None
-        self._close_cache_obj(old_cache)
-        del old_cache
+        self._active_sparse_pool = None
+        self._owned_sparse_pool = None
+        self._sparse_auto_disabled_reason = None
+        self._close_cache_obj(old_cache, old_owned_pool)
+        del old_cache, old_owned_pool
         clear_mlx_arena(0)
 
         new_cache: Any = None
+        new_owned_pool: SparseKvPagePool | None = None
         try:
-            new_cache, new_kv_mode = self._allocate_cache(
+            new_cache, new_kv_mode, new_pool, new_owned_pool = self._allocate_cache(
                 new_cap,
                 kv_mode_override=pinned_kv_mode,
                 indexer_mode=old_idx_mode,
+                indexer_seed=old_idx_seed,
+                indexer_jensen_beta=old_idx_beta,
             )
             for sid in active_sids:
                 self._restore_slot_into(new_cache, sid, snapshots[sid])
         except BaseException as exc:
-            if new_cache is not None:
-                self._close_cache_obj(new_cache)
+            if new_cache is not None or new_owned_pool is not None:
+                self._close_cache_obj(new_cache, new_owned_pool)
                 new_cache = None
+                new_owned_pool = None
             tb = exc.__traceback__
             if tb is not None and tb.tb_next is not None:
                 try:
@@ -2514,6 +3513,8 @@ class Qwen4RollingSlotBackend:
                 self._slots.pop(sid, None)
             raise
         self._cache = new_cache
+        self._active_sparse_pool = new_pool
+        self._owned_sparse_pool = new_owned_pool
         self._cap = new_cap
         self._kv_mode = new_kv_mode
         return new_cache
@@ -2521,14 +3522,26 @@ class Qwen4RollingSlotBackend:
     def _reset_cache_slots(self, slot_ids: Sequence[int]) -> None:
         if self._cache is None or not slot_ids:
             return
+        sparse_reset = False
+        if self._active_sparse_pool is not None:
+            from fast_qwen4.qsa import reset_qwen4_sparse_slots
+
+            reset_qwen4_sparse_slots(self._cache, list(slot_ids))
+            sparse_reset = True
         reset_fn = getattr(self._cache, "reset_slots", None)
         if callable(reset_fn):
-            reset_fn(list(slot_ids))
+            if sparse_reset and getattr(self._cache, "is_placement_sparse", False):
+                reset_fn(list(slot_ids), _skip_sparse=True)
+            else:
+                reset_fn(list(slot_ids))
             return
         for entry in getattr(self._cache, "layers", ()) or ():
             r_fn = getattr(entry, "reset_slots", None)
             if callable(r_fn):
-                r_fn(list(slot_ids))
+                if sparse_reset and getattr(entry, "is_placement_sparse", False):
+                    r_fn(list(slot_ids), _skip_sparse=True)
+                else:
+                    r_fn(list(slot_ids))
         ple_map = getattr(self._cache, "ple_states", None)
         if ple_map is None:
             ple_map = getattr(self._cache, "ple", None)
@@ -2656,6 +3669,9 @@ class Qwen4RollingSlotBackend:
             st.emitted_chars,
             final=st.done,
         )
+        emit_reused = int(st.reused_tokens) if (st.reused_tokens > 0 and not st.reused_reported) else 0
+        if emit_reused > 0 and (bool(delta_txt) or st.done):
+            st.reused_reported = True
         return SlotStepOutput(
             delta_text=delta_txt,
             token_ids=emitted,
@@ -2663,7 +3679,7 @@ class Qwen4RollingSlotBackend:
             finish_reason=st.finish_reason,
             prompt_tokens=st.req.prompt_tokens,
             completion_tokens=len(st.gen_toks),
-            reused_tokens=st.reused_tokens if len(st.gen_toks) <= 1 else 0,
+            reused_tokens=emit_reused,
         )
 
     def prepare_request(
@@ -2676,12 +3692,22 @@ class Qwen4RollingSlotBackend:
         seed: int,
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
-        if int(max_tokens) < 0:
-            raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or int(max_tokens) < 0:
+            raise ValueError(f"max_tokens must be a nonnegative integer, got {max_tokens!r}")
         if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
             raise ValueError(f"Invalid temperature={temperature!r}")
         if not math.isfinite(float(top_p)) or not (0.0 < float(top_p) <= 1.0):
             raise ValueError(f"Invalid top_p={top_p!r}")
+        raw_bc = kwargs.get("budget_closure", False)
+        if raw_bc is not None and not isinstance(raw_bc, bool):
+            raise ValueError("`budget_closure` must be a boolean")
+        if raw_bc:
+            raise ValueError(f"{type(self).__name__} does not support budget_closure")
+        raw_deer = kwargs.get("deer_early_exit", False)
+        if raw_deer is not None and not isinstance(raw_deer, bool):
+            raise ValueError("`deer_early_exit` must be a boolean")
+        if raw_deer:
+            raise ValueError(f"{type(self).__name__} does not support deer_early_exit")
         prompt_ids = _encode_messages_for_rolling(self.engine, messages, kwargs=kwargs, tok_lock=self._tok_lock)
         if not prompt_ids:
             prompt_ids = [self._bos_id]
@@ -2689,6 +3715,10 @@ class Qwen4RollingSlotBackend:
         raw_sid = kwargs.get("session_id")
         if isinstance(raw_sid, str) and raw_sid.strip():
             extra["session_id"] = raw_sid.strip()
+        if kwargs.get("pin_session") is True:
+            extra["pin_session"] = True
+        if kwargs.get("cache_control") is not None:
+            extra["cache_control"] = kwargs["cache_control"]
         if _has_active_prefix_tree_writer(self.engine, self):
             rf_key = _extract_radixflow_prefix_key(prompt_ids, self.engine, extra=kwargs)
             if rf_key is not None:
@@ -2734,23 +3764,121 @@ class Qwen4RollingSlotBackend:
         ]
         max_need = max(len(req.prompt_ids) + req.max_tokens + 16 for _, req in active_pf)
         cache = self._ensure_cache(max_need, preserve_slot_ids=existing_active)
+        added_sids = [sid for sid, _ in done_entries] + [sid for sid, _ in active_pf]
+        wave_added_pins: list[tuple[Any, Any, str]] = []
+        consumed_fkeys: set[str] = set()
         for sid, st in done_entries:
             self._slots[sid] = st
         for sid, req in active_pf:
             self._slots[sid] = _GenericSlotState(req=req, rng=np.random.default_rng(req.seed))
         sids = [sid for sid, _ in active_pf]
+        try:
+            last_rows = self._run_qwen4_prefill_wave(
+                cache,
+                active_pf,
+                sids,
+                wave_added_pins=wave_added_pins,
+                consumed_fkeys=consumed_fkeys,
+            )
+            for sid, req in active_pf:
+                self._slots[sid].offset = len(req.prompt_ids)
+            out.update(self._sample_from_streams(sids, last_rows))
+            if wave_added_pins:
+                unconsumed = [
+                    item for item in wave_added_pins if item[2] not in consumed_fkeys
+                ]
+                if unconsumed:
+                    self._rollback_qwen4_wave_pins(unconsumed)
+            return out
+        except BaseException:
+            if wave_added_pins:
+                self._rollback_qwen4_wave_pins(wave_added_pins)
+            for sid in added_sids:
+                self._slots.pop(sid, None)
+            try:
+                self._reset_cache_slots(sids)
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
+    def _rollback_qwen4_wave_pins(pins: Sequence[tuple[Any, Any, str]]) -> None:
+        """Release newly added unconsumed wave disk pre-pins without touching intact disk chains (`fs-zwdc`)."""
+        for pt_p, ds_p, fk_p in pins:
+            if ds_p is None or not fk_p:
+                continue
+            try:
+                has_intact_fn = getattr(ds_p, "has_intact_chain_for_first_chunk", None)
+                pt_lock = getattr(pt_p, "_lock", None) if pt_p is not None else None
+                sync_unpin = (
+                    getattr(pt_p, "_sync_disk_unpin_unlocked", None)
+                    if (pt_p is not None and getattr(pt_p, "disk_store", None) is ds_p)
+                    else None
+                )
+                def _has_ram_pin_unlocked(tree_obj: Any, fk: str) -> bool:
+                    pinned_map = getattr(tree_obj, "_pinned_entries", None)
+                    if not isinstance(pinned_map, Mapping) or not pinned_map:
+                        return False
+                    nodes = getattr(tree_obj, "_nodes", None)
+                    now_fn = getattr(tree_obj, "_now_fn", None)
+                    now: float | None = None
+                    if callable(now_fn):
+                        try:
+                            now = float(now_fn())
+                        except Exception:
+                            now = None
+                    for k, e in pinned_map.items():
+                        if getattr(e, "first_chunk_key", None) != fk:
+                            continue
+                        if isinstance(nodes, Mapping) and k not in nodes:
+                            continue
+                        exp = getattr(e, "expires_at_mono", None)
+                        if now is not None and exp is not None and now >= float(exp):
+                            continue
+                        return True
+                    return False
+
+                if pt_lock is not None:
+                    with pt_lock:
+                        if callable(has_intact_fn) and has_intact_fn(fk_p):
+                            continue
+                        if _has_ram_pin_unlocked(pt_p, fk_p):
+                            continue
+                        if callable(getattr(ds_p, "pin_session", None)):
+                            ds_p.pin_session(fk_p, pinned=False)
+                        elif callable(sync_unpin):
+                            sync_unpin(fk_p)
+                else:
+                    if callable(has_intact_fn) and has_intact_fn(fk_p):
+                        continue
+                    if _has_ram_pin_unlocked(pt_p, fk_p):
+                        continue
+                    if callable(getattr(ds_p, "pin_session", None)):
+                        ds_p.pin_session(fk_p, pinned=False)
+            except Exception:
+                pass
+
+    def _run_qwen4_prefill_wave(
+        self,
+        cache: Any,
+        active_pf: list[tuple[int, PreparedStreamRequest]],
+        sids: list[int],
+        *,
+        wave_added_pins: list[tuple[Any, Any, str]],
+        consumed_fkeys: set[str],
+    ) -> Any:
         self._reset_cache_slots(sids)
 
         lens = [len(req.prompt_ids) for _, req in active_pf]
         max_len = max(lens)
         chunk_size = max(1, int(self._resolve_prefill_chunk_size(max_len)))
-        pad_np = np.zeros((len(active_pf), max_len), dtype=np.int32)
-        for r, (_, req) in enumerate(active_pf):
-            pad_np[r, : len(req.prompt_ids)] = req.prompt_ids
-
         use_np = bool(getattr(cache, "_is_numpy_mock", False))
         captured: list[Any] = [None] * len(active_pf)
+
         if use_np:
+            pad_np = np.zeros((len(active_pf), max_len), dtype=np.int32)
+            for r, (_, req) in enumerate(active_pf):
+                pad_np[r, : len(req.prompt_ids)] = req.prompt_ids
             for start in range(0, max_len, chunk_size):
                 end = min(max_len, start + chunk_size)
                 live_rows = [r for r, ln in enumerate(lens) if ln > start]
@@ -2758,19 +3886,381 @@ class Qwen4RollingSlotBackend:
                 sub_lens = tuple(min(lens[r], end) - start for r in live_rows)
                 width = max(sub_lens)
                 sub_np = np.ascontiguousarray(pad_np[live_rows, start : start + width])
-                streams = self.model.forward_streams(
-                    sub_np, cache, slot_ids=sub_sids, valid_lengths=sub_lens
-                )
+                wave_mapped = bool(self._ensure_sparse_wave(cache, sub_sids, sub_lens))
+                if wave_mapped and self._forward_streams_accepts_sparse_already_mapped():
+                    streams = self.model.forward_streams(
+                        sub_np,
+                        cache,
+                        slot_ids=sub_sids,
+                        valid_lengths=sub_lens,
+                        sparse_already_mapped=True,
+                    )
+                else:
+                    streams = self.model.forward_streams(
+                        sub_np, cache, slot_ids=sub_sids, valid_lengths=sub_lens
+                    )
                 for local_r, orig_r in enumerate(live_rows):
                     take = sub_lens[local_r]
                     if start + take == lens[orig_r]:
                         captured[orig_r] = streams[local_r, take - 1 : take, :]
             last_rows = np.stack(captured, axis=0)
+        elif self._can_use_prefix_tree(cache):
+            import mlx.core as mx
+            from fast_qwen4.rolling import (
+                matches_qwen4_prefix_snapshot_format,
+                publish_qwen4_prefix_snapshot,
+                restore_qwen4_prefix_snapshot,
+            )
+
+            ptree = self.prefix_tree
+            assert ptree is not None
+            ct = int(ptree.chunk_tokens)
+            ds = getattr(ptree, "disk_store", None)
+            if ds is None:
+                ds = getattr(self.engine, "prefix_disk_store", None)
+            first_chunk_counts: dict[str, int] = {}
+            pinned_fkeys: set[str] = set()
+            for _, req in active_pf:
+                if len(req.prompt_ids) >= ct:
+                    fk = chain_key(ROOT_KEY, req.prompt_ids[:ct])
+                    first_chunk_counts[fk] = first_chunk_counts.get(fk, 0) + 1
+                    if req.extra.get("pin_session") and ds is not None and fk not in pinned_fkeys:
+                        pinned_fkeys.add(fk)
+                        is_pinned_fn = getattr(ds, "is_pinned", None)
+                        was_pinned = bool(callable(is_pinned_fn) and is_pinned_fn(fk))
+                        if getattr(ptree, "disk_store", None) is not None and callable(
+                            getattr(ptree, "pin_session", None)
+                        ):
+                            ptree.pin_session(fk, pinned=True)
+                        elif callable(getattr(ds, "pin_session", None)):
+                            ds.pin_session(fk, pinned=True)
+                        if not was_pinned:
+                            wave_added_pins.append((ptree, ds, fk))
+
+            cur_pos: list[int] = [0] * len(active_pf)
+            publish_targets: list[list[tuple[str, int, bool]]] = [[] for _ in active_pf]
+            # Maps in-flight publish key -> co-waiting peer `(session_id, cache_control, pin_session, is_deepest, prompt_tokens)`.
+            in_flight_publish_keys: dict[str, list[tuple[str | None, Any, bool, bool, int]]] = {}
+
+            for r, (sid, req) in enumerate(active_pf):
+                prompt_ids = req.prompt_ids
+                p_len = len(prompt_ids)
+                full_limit = (p_len // ct) * ct
+                if full_limit < ct:
+                    continue
+                fkey = chain_key(ROOT_KEY, prompt_ids[:ct])
+                match = (
+                    ptree.match(
+                        prompt_ids,
+                        limit=full_limit,
+                        needs_snapshot=True,
+                        restore_deepest_snapshot_from_disk=True,
+                    )
+                    if ds is not None
+                    else ptree.match(prompt_ids, limit=full_limit, needs_snapshot=True)
+                )
+                reused = 0
+                restored_ok = False
+                if (
+                    not match.is_empty
+                    and int(match.reused_tokens) >= ct
+                    and int(match.reused_tokens) <= p_len
+                    and match.chunks
+                    and matches_qwen4_prefix_snapshot_format(
+                        self.model,
+                        cache,
+                        match.chunks[-1],
+                        match.snapshot,
+                        expected_reused_len=int(match.reused_tokens),
+                    )
+                ):
+                    try:
+                        restored_streams = restore_qwen4_prefix_snapshot(
+                            self.model,
+                            cache,
+                            sid,
+                            match.chunks[-1],
+                            match.snapshot,
+                        )
+                        reused = int(match.reused_tokens)
+                        cur_pos[r] = reused
+                        self._slots[sid].reused_tokens = reused
+                        if reused == p_len:
+                            captured[r] = restored_streams.reshape(1, 1, -1)
+                        req_sess = req.extra.get("session_id")
+                        ptree.record(
+                            match,
+                            restored=True,
+                            count_for_circuit_breaker=True,
+                            session_id=req_sess,
+                        )
+                        if (
+                            req_sess is not None
+                            and ds is not None
+                            and getattr(ptree, "disk_store", None) is None
+                            and callable(getattr(ds, "tag_session", None))
+                        ):
+                            for mk in match.keys:
+                                ds.tag_session(mk, req_sess)
+                        if (
+                            req.extra.get("cache_control") is not None
+                            and match.keys
+                            and callable(getattr(ptree, "pin_key", None))
+                        ):
+                            try:
+                                ptree.pin_key(
+                                    match.keys[-1],
+                                    cache_control=req.extra["cache_control"],
+                                    session_id=req.extra.get("session_id"),
+                                )
+                            except ValueError:
+                                pass
+                        self.prefix_hits_total += 1
+                        self.prefix_reused_tokens_total += reused
+                        restored_ok = True
+                        consumed_fkeys.add(fkey)
+                    except (ValueError, TypeError, KeyError):
+                        self._reset_cache_slots([sid])
+                        reused = 0
+                        cur_pos[r] = 0
+                        self._slots[sid].reused_tokens = 0
+                    except BaseException:
+                        self._reset_cache_slots([sid])
+                        raise
+
+                if restored_ok:
+                    should_write = bool(ptree.should_write_snapshots("auto")) and full_limit > reused
+                else:
+                    self._slots[sid].reused_tokens = 0
+                    sightings = max(1, first_chunk_counts.get(fkey, 1))
+                    is_pinned_disk = bool(
+                        ds is not None
+                        and callable(getattr(ds, "is_pinned", None))
+                        and ds.is_pinned(fkey)
+                    )
+                    admit_fn = getattr(ptree, "admit_prefix", None)
+                    if callable(admit_fn):
+                        if is_pinned_disk:
+                            should_write = bool(
+                                admit_fn(
+                                    prompt_ids,
+                                    profile="auto",
+                                    sightings=sightings,
+                                    admission_min_hits=1,
+                                )
+                            )
+                        else:
+                            should_write = bool(
+                                admit_fn(prompt_ids, profile="auto", sightings=sightings)
+                            )
+                    else:
+                        should_write = bool(ptree.should_write_snapshots("auto"))
+                    ptree.record(
+                        match,
+                        restored=False,
+                        count_for_circuit_breaker=(
+                            should_write
+                            or bool(getattr(ptree, "circuit_breaker_open", False))
+                            or int(getattr(ptree, "admission_min_hits", 1) or 1) <= 1
+                        ),
+                    )
+                    self.prefix_misses_total += 1
+
+                if should_write and full_limit > reused:
+                    keys_by_pos: dict[int, str] = {}
+                    walk_k = ROOT_KEY
+                    for d_i in range(full_limit // ct):
+                        walk_k = chain_key(walk_k, prompt_ids[d_i * ct : (d_i + 1) * ct])
+                        keys_by_pos[(d_i + 1) * ct] = walk_k
+                    cand_positions: list[int] = []
+                    disk_ckpt_chunks = int(getattr(ptree, "disk_checkpoint_chunks", 0) or 0)
+                    if ds is not None and disk_ckpt_chunks > 0:
+                        ckpt_tok = disk_ckpt_chunks * ct
+                        pos_c = ((max(reused + ct, ckpt_tok) + ckpt_tok - 1) // ckpt_tok) * ckpt_tok
+                        while pos_c < full_limit:
+                            cand_positions.append(pos_c)
+                            pos_c += ckpt_tok
+                    cand_positions.append(full_limit)
+                    for pos_c in cand_positions:
+                        if pos_c <= reused:
+                            continue
+                        tk = keys_by_pos[pos_c]
+                        is_deepest_c = pos_c == full_limit
+                        if not ptree.has_snapshot(tk):
+                            if tk not in in_flight_publish_keys:
+                                in_flight_publish_keys[tk] = []
+                                publish_targets[r].append((tk, pos_c, is_deepest_c))
+                            else:
+                                in_flight_publish_keys[tk].append(
+                                    (
+                                        req.extra.get("session_id"),
+                                        req.extra.get("cache_control"),
+                                        bool(req.extra.get("pin_session", False)),
+                                        is_deepest_c,
+                                        len(prompt_ids),
+                                    )
+                                )
+
+            async_eval_fn = getattr(mx, "async_eval", None)
+            use_async_eval = callable(async_eval_fn) and (
+                getattr(mx, "default_device", lambda: None)() == getattr(mx, "gpu", object())
+            )
+            prev_chunk: Any = None
+            while True:
+                live_rows = [r for r in range(len(active_pf)) if cur_pos[r] < lens[r]]
+                if not live_rows:
+                    break
+                takes: list[int] = []
+                for r in live_rows:
+                    take = min(chunk_size, lens[r] - cur_pos[r])
+                    if publish_targets[r]:
+                        next_tgt = publish_targets[r][0][1]
+                        if cur_pos[r] < next_tgt:
+                            take = min(take, next_tgt - cur_pos[r])
+                    takes.append(take)
+                sub_sids = tuple(sids[r] for r in live_rows)
+                sub_lens = tuple(takes)
+                width = max(sub_lens)
+                sub_np = np.zeros((len(live_rows), width), dtype=np.int32)
+                for local_r, orig_r in enumerate(live_rows):
+                    pos0 = cur_pos[orig_r]
+                    take = takes[local_r]
+                    sub_np[local_r, :take] = active_pf[orig_r][1].prompt_ids[pos0 : pos0 + take]
+                wave_mapped = bool(self._ensure_sparse_wave(cache, sub_sids, sub_lens))
+                if wave_mapped and self._forward_streams_accepts_sparse_already_mapped():
+                    streams = self.model.forward_streams(
+                        mx.array(sub_np, dtype=mx.int32),
+                        cache,
+                        host_token_ids=sub_np,
+                        slot_ids=sub_sids,
+                        valid_lengths=sub_lens,
+                        sparse_already_mapped=True,
+                    )
+                else:
+                    streams = self.model.forward_streams(
+                        mx.array(sub_np, dtype=mx.int32),
+                        cache,
+                        host_token_ids=sub_np,
+                        slot_ids=sub_sids,
+                        valid_lengths=sub_lens,
+                    )
+                newly_captured: list[Any] = []
+                ready_publishes: list[tuple[int, str, int, bool, Any]] = []
+                for local_r, orig_r in enumerate(live_rows):
+                    take = takes[local_r]
+                    cur_pos[orig_r] += take
+                    need_row = cur_pos[orig_r] == lens[orig_r] or (
+                        bool(publish_targets[orig_r]) and cur_pos[orig_r] == publish_targets[orig_r][0][1]
+                    )
+                    if need_row:
+                        row_slice = streams[local_r : local_r + 1, take - 1 : take, :]
+                        row_c = mx.contiguous(row_slice) if hasattr(mx, "contiguous") else row_slice
+                        if cur_pos[orig_r] == lens[orig_r]:
+                            captured[orig_r] = row_c
+                            newly_captured.append(row_c)
+                        if publish_targets[orig_r] and cur_pos[orig_r] == publish_targets[orig_r][0][1]:
+                            t_key, t_len, t_deepest = publish_targets[orig_r].pop(0)
+                            ready_publishes.append((orig_r, t_key, t_len, t_deepest, row_c))
+                            newly_captured.append(row_c)
+                has_more = any(cur_pos[r] < lens[r] for r in range(len(active_pf)))
+                if ready_publishes:
+                    if prev_chunk is not None:
+                        mx.eval(*prev_chunk)  # guard: allow-eval (drain prior chunk before prefix publish)
+                        prev_chunk = None
+                    mx.eval(streams, *newly_captured)  # guard: allow-eval (materialize prefix boundary state)
+                    for orig_r, t_key, t_len, t_deepest, row_c in ready_publishes:
+                        req_r = active_pf[orig_r][1]
+                        peers = in_flight_publish_keys.get(t_key, ())
+                        eff_pin_session = bool(req_r.extra.get("pin_session", False)) or any(
+                            p_pin for _, _, p_pin, _, _ in peers
+                        )
+                        eff_deepest = bool(t_deepest) or any(p_deep for _, _, _, p_deep, _ in peers)
+                        eff_session_tokens = max(
+                            (len(req_r.prompt_ids), *(p_toks for _, _, _, _, p_toks in peers))
+                        )
+                        ok_pub, pub_key, n_ins = publish_qwen4_prefix_snapshot(
+                            self.model,
+                            cache,
+                            sids[orig_r],
+                            row_c,
+                            prefix_tree=ptree,
+                            tokens=req_r.prompt_ids,
+                            target_len=t_len,
+                            disk_store=ds,
+                            session_id=req_r.extra.get("session_id"),
+                            pin_session=eff_pin_session,
+                            cache_control=req_r.extra.get("cache_control") if t_deepest else None,
+                            allow_disk_spill=True,
+                            deepest=eff_deepest,
+                            session_tokens=eff_session_tokens,
+                        )
+                        if ok_pub or pub_key is not None:
+                            if len(req_r.prompt_ids) >= ct:
+                                consumed_fkeys.add(chain_key(ROOT_KEY, req_r.prompt_ids[:ct]))
+                        if ok_pub:
+                            self.prefix_published_total += 1
+                            self.prefix_inserted_chunks_total += int(n_ins)
+                        elif pub_key is None:
+                            self.prefix_publish_rejected_total += 1
+                        if (ok_pub or pub_key is not None) and peers:
+                            eff_pub_key = pub_key or t_key
+                            tag_fn = getattr(ptree, "tag_key_session", None)
+                            pin_fn = getattr(ptree, "pin_key", None)
+                            for peer_sid, peer_cc, _peer_pin, peer_is_deepest, _peer_toks in peers:
+                                if callable(tag_fn):
+                                    tag_fn(eff_pub_key, peer_sid)
+                                elif peer_sid is not None:
+                                    ptree.record(
+                                        PrefixMatch(keys=(eff_pub_key,), reused_tokens=0),
+                                        restored=False,
+                                        count_for_circuit_breaker=False,
+                                        session_id=peer_sid,
+                                    )
+                                if ds is not None and getattr(ptree, "disk_store", None) is None:
+                                    if peer_sid is not None and callable(getattr(ds, "tag_session", None)):
+                                        ds.tag_session(eff_pub_key, peer_sid)
+                                    elif peer_sid is None:
+                                        untag_ds = getattr(ds, "untag_session", None)
+                                        if callable(untag_ds):
+                                            untag_ds(eff_pub_key)
+                                        elif callable(getattr(ds, "tag_session", None)):
+                                            ds.tag_session(eff_pub_key, None)
+                                if (
+                                    peer_cc is not None
+                                    and peer_is_deepest
+                                    and callable(pin_fn)
+                                ):
+                                    try:
+                                        pin_fn(
+                                            eff_pub_key,
+                                            cache_control=peer_cc,
+                                            session_id=peer_sid,
+                                        )
+                                    except ValueError:
+                                        pass
+                elif has_more:
+                    drain_items = (streams, *newly_captured)
+                    if use_async_eval and callable(async_eval_fn):
+                        async_eval_fn(*drain_items)
+                        if prev_chunk is not None:
+                            mx.eval(*prev_chunk)  # guard: allow-eval (depth-1 chunked prefill drain)
+                        prev_chunk = drain_items
+                    else:
+                        mx.eval(*drain_items)  # guard: allow-eval (chunked prefill drain)
+            if prev_chunk is not None:
+                mx.eval(*prev_chunk)  # guard: allow-eval (final chunked prefill drain)
+            last_rows = mx.concatenate(captured, axis=0) if len(captured) > 1 else captured[0]
         else:
             import mlx.core as mx
 
+            pad_np = np.zeros((len(active_pf), max_len), dtype=np.int32)
+            for r, (_, req) in enumerate(active_pf):
+                pad_np[r, : len(req.prompt_ids)] = req.prompt_ids
             async_eval_fn = getattr(mx, "async_eval", None)
-            prev_chunk: Any = None
+            use_async_eval = callable(async_eval_fn) and (
+                getattr(mx, "default_device", lambda: None)() == getattr(mx, "gpu", object())
+            )
+            prev_chunk = None
             for start in range(0, max_len, chunk_size):
                 end = min(max_len, start + chunk_size)
                 live_rows = [r for r, ln in enumerate(lens) if ln > start]
@@ -2778,14 +4268,25 @@ class Qwen4RollingSlotBackend:
                 sub_lens = tuple(min(lens[r], end) - start for r in live_rows)
                 width = max(sub_lens)
                 sub_np = np.ascontiguousarray(pad_np[live_rows, start : start + width])
-                streams = self.model.forward_streams(
-                    mx.array(sub_np, dtype=mx.int32),
-                    cache,
-                    host_token_ids=sub_np,
-                    slot_ids=sub_sids,
-                    valid_lengths=sub_lens,
-                )
-                newly_captured: list[Any] = []
+                wave_mapped = bool(self._ensure_sparse_wave(cache, sub_sids, sub_lens))
+                if wave_mapped and self._forward_streams_accepts_sparse_already_mapped():
+                    streams = self.model.forward_streams(
+                        mx.array(sub_np, dtype=mx.int32),
+                        cache,
+                        host_token_ids=sub_np,
+                        slot_ids=sub_sids,
+                        valid_lengths=sub_lens,
+                        sparse_already_mapped=True,
+                    )
+                else:
+                    streams = self.model.forward_streams(
+                        mx.array(sub_np, dtype=mx.int32),
+                        cache,
+                        host_token_ids=sub_np,
+                        slot_ids=sub_sids,
+                        valid_lengths=sub_lens,
+                    )
+                newly_captured = []
                 for local_r, orig_r in enumerate(live_rows):
                     take = sub_lens[local_r]
                     if start + take == lens[orig_r]:
@@ -2794,7 +4295,7 @@ class Qwen4RollingSlotBackend:
                         newly_captured.append(captured[orig_r])
                 if end < max_len:
                     drain_items = (streams, *newly_captured)
-                    if callable(async_eval_fn):
+                    if use_async_eval and callable(async_eval_fn):
                         async_eval_fn(*drain_items)
                         if prev_chunk is not None:
                             mx.eval(*prev_chunk)  # guard: allow-eval (depth-1 chunked prefill drain)
@@ -2805,10 +4306,7 @@ class Qwen4RollingSlotBackend:
                 mx.eval(*prev_chunk)  # guard: allow-eval (final chunked prefill drain)
             last_rows = mx.concatenate(captured, axis=0) if len(captured) > 1 else captured[0]
 
-        for sid, req in active_pf:
-            self._slots[sid].offset = len(req.prompt_ids)
-        out.update(self._sample_from_streams(sids, last_rows))
-        return out
+        return last_rows
 
     def decode_step_slots(self, active_slot_ids: Sequence[int]) -> dict[int, SlotStepOutput]:
         if not active_slot_ids:
@@ -2817,20 +4315,41 @@ class Qwen4RollingSlotBackend:
             raise RuntimeError("Qwen4 rolling cache is not initialized")
         sids = [int(s) for s in active_slot_ids]
         toks_np = np.array([[self._slots[s].last_tok] for s in sids], dtype=np.int32)
-        for s in sids:
-            self._slots[s].offset += 1
+        wave_mapped = bool(self._ensure_sparse_wave(self._cache, sids, 1))
+        pass_mapped = wave_mapped and self._forward_streams_accepts_sparse_already_mapped()
         use_np = bool(getattr(self._cache, "_is_numpy_mock", False))
         if use_np:
-            streams = self.model.forward_streams(toks_np, self._cache, slot_ids=tuple(sids))
+            if pass_mapped:
+                streams = self.model.forward_streams(
+                    toks_np,
+                    self._cache,
+                    slot_ids=tuple(sids),
+                    sparse_already_mapped=True,
+                )
+            else:
+                streams = self.model.forward_streams(
+                    toks_np, self._cache, slot_ids=tuple(sids)
+                )
         else:
             import mlx.core as mx
 
-            streams = self.model.forward_streams(
-                mx.array(toks_np, dtype=mx.int32),
-                self._cache,
-                host_token_ids=toks_np,
-                slot_ids=tuple(sids),
-            )
+            if pass_mapped:
+                streams = self.model.forward_streams(
+                    mx.array(toks_np, dtype=mx.int32),
+                    self._cache,
+                    host_token_ids=toks_np,
+                    slot_ids=tuple(sids),
+                    sparse_already_mapped=True,
+                )
+            else:
+                streams = self.model.forward_streams(
+                    mx.array(toks_np, dtype=mx.int32),
+                    self._cache,
+                    host_token_ids=toks_np,
+                    slot_ids=tuple(sids),
+                )
+        for s in sids:
+            self._slots[s].offset += 1
         return self._sample_from_streams(sids, streams)
 
     def release_slot(self, slot_id: int) -> None:
@@ -2841,10 +4360,26 @@ class Qwen4RollingSlotBackend:
     def reset_cache(self) -> None:
         self._slots.clear()
         old_cache = self._cache
+        old_owned_pool = self._owned_sparse_pool
         self._cache = None
-        self._close_cache_obj(old_cache)
-        del old_cache
+        self._active_sparse_pool = None
+        self._owned_sparse_pool = None
+        self._sparse_auto_disabled_reason = None
+        self._close_cache_obj(old_cache, old_owned_pool)
+        del old_cache, old_owned_pool
         clear_mlx_arena(0)
+
+    def __del__(self) -> None:
+        try:
+            old_cache = getattr(self, "_cache", None)
+            old_owned_pool = getattr(self, "_owned_sparse_pool", None)
+            if old_cache is not None or old_owned_pool is not None:
+                self._cache = None
+                self._active_sparse_pool = None
+                self._owned_sparse_pool = None
+                self._close_cache_obj(old_cache, old_owned_pool)
+        except Exception:
+            pass
 
 
 class GptOssRollingSlotBackend:
@@ -2878,14 +4413,22 @@ class GptOssRollingSlotBackend:
         *,
         max_slots: int,
         doc_cap_full: int = DEFAULT_SLOT_DOC_CAP,
+        use_prefix_tree: bool = True,
     ) -> None:
         self.engine = engine
         self.model = engine.model
         self.tokenizer = getattr(engine, "tokenizer", None)
         self.max_slots = max(1, int(max_slots))
         self._cap = max(256, int(doc_cap_full))
+        self._use_prefix_tree: bool = bool(use_prefix_tree)
         self._tok_lock = threading.Lock()
         self._slots: dict[int, GptOssRollingSlotBackend._SlotState] = {}
+
+        # PrefixTree composition telemetry
+        self.prefix_hits_total: int = 0
+        self.prefix_misses_total: int = 0
+        self.prefix_reused_tokens_total: int = 0
+        self.prefix_inserted_chunks_total: int = 0
 
         raw_final_stops = getattr(self.tokenizer, "final_stop_token_ids", None)
         raw_stops = getattr(self.tokenizer, "stop_token_ids", None)
@@ -2920,7 +4463,43 @@ class GptOssRollingSlotBackend:
 
     @property
     def prefix_tree(self) -> Any | None:
-        return getattr(self.engine, "prefix_tree", None)
+        return getattr(self.engine, "prefix_tree", None) if self._use_prefix_tree else None
+
+    def _resolves_to_qcache(self, max_full_len: int | None = None) -> bool:
+        raw_kv = str(getattr(self.engine, "kv_mode", "auto") or "auto").strip().lower()
+        cap_len = int(self._cap if max_full_len is None else max(self._cap, int(max_full_len)))
+        resolve_fn = getattr(self.model, "_resolve_b1_kv_mode", None)
+        if callable(resolve_fn):
+            try:
+                eff = str(resolve_fn(cap_len, raw_kv)).strip().lower()
+                return eff in ("q4_quarot", "q8")
+            except Exception:
+                pass
+        if raw_kv in ("q4_quarot", "q4", "quarot", "kv_q4", "kv_q4_quarot", "q8", "i8", "int8", "kv_q8", "kv_i8"):
+            return True
+        if raw_kv == "auto" and bool(getattr(self.model, "is_omx_xort", False)) and cap_len >= 32768:
+            return True
+        return False
+
+    @property
+    def supports_prefix_tree_write(self) -> bool:
+        if not self._use_prefix_tree:
+            return False
+        if getattr(self.engine, "supports_prefix_cache", True) is False:
+            return False
+        if getattr(self.model, "supports_prefix_cache", True) is False:
+            return False
+        if not _is_usable_prefix_tree(self.prefix_tree):
+            return False
+        if not (
+            callable(getattr(self.engine, "_prepare_b1_cache_with_tree", None))
+            and callable(getattr(self.engine, "_can_use_prefix_tree", None))
+            and bool(self.engine._can_use_prefix_tree())
+        ):
+            return False
+        if self._resolves_to_qcache():
+            return False
+        return True
 
     def stats(self) -> dict[str, Any]:
         return {
@@ -2931,6 +4510,12 @@ class GptOssRollingSlotBackend:
             "refill_min": self._refill_min,
             "batch_decode_steps_total": self.batch_decode_steps_total,
             "b1_decode_steps_total": self.b1_decode_steps_total,
+            "use_prefix_tree": self._use_prefix_tree,
+            "supports_prefix_tree_write": self.supports_prefix_tree_write,
+            "prefix_hits_total": self.prefix_hits_total,
+            "prefix_misses_total": self.prefix_misses_total,
+            "prefix_reused_tokens_total": self.prefix_reused_tokens_total,
+            "prefix_inserted_chunks_total": self.prefix_inserted_chunks_total,
         }
 
     def _decode_ids(self, ids: Sequence[int]) -> str:
@@ -3381,27 +4966,43 @@ class GptOssRollingSlotBackend:
                         st.done = True
                         st.finish_reason = "length"
         else:
-            vsz_c = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
-            ok = consume_tokens_non_poisoning(
-                m,
-                [int(orig_id)],
-                allow_guard_fail_open=True,
-                vocab_size=int(vsz_c) if isinstance(vsz_c, int) and vsz_c > 0 else None,
-            )
-            if not ok:
+            if int(orig_id) in self._final_stop_token_ids:
                 st.done = True
-                st.finish_reason = "stop"
+                st.finish_reason = resolve_grammar_termination(
+                    m,
+                    emitted_len=len(st.gen_toks),
+                    max_tokens=st.req.max_tokens,
+                    hit_eos=True,
+                )
             else:
-                if int(orig_id) in self._final_stop_token_ids:
+                vsz_c = getattr(getattr(st.req.grammar, "ltok", None), "vocab_size", None)
+                ok = consume_tokens_non_poisoning(
+                    m,
+                    [int(orig_id)],
+                    allow_guard_fail_open=True,
+                    vocab_size=int(vsz_c) if isinstance(vsz_c, int) and vsz_c > 0 else None,
+                )
+                if not ok:
                     st.done = True
-                    st.finish_reason = "stop"
+                    st.finish_reason = resolve_grammar_termination(
+                        m,
+                        emitted_len=len(st.gen_toks),
+                        max_tokens=st.req.max_tokens,
+                        hit_eos=False,
+                        consume_ok=False,
+                    )
                 else:
                     st.gen_toks.append(int(orig_id))
                     st.last_tok = int(orig_id)
                     emitted.append(int(orig_id))
                     if m.is_stopped():
                         st.done = True
-                        st.finish_reason = "stop"
+                        st.finish_reason = resolve_grammar_termination(
+                            m,
+                            emitted_len=len(st.gen_toks),
+                            max_tokens=st.req.max_tokens,
+                            hit_eos=False,
+                        )
                     elif self._is_catastrophic_loop(st.gen_toks):
                         st.done = True
                         st.finish_reason = "length"
@@ -3438,15 +5039,20 @@ class GptOssRollingSlotBackend:
         delta_txt, st.emitted_chars = flush_utf8_delta(
             self._decode_ids, ids, st.emitted_chars, final=st.done or (reasoning and st.analysis_end is not None),
         )
+        out_delta = "" if reasoning else delta_txt
+        out_reasoning = delta_txt if reasoning else ""
+        emit_reused = int(st.reused_tokens) if (st.reused_tokens > 0 and not st.reused_reported) else 0
+        if emit_reused > 0 and (bool(out_delta) or bool(out_reasoning) or st.done):
+            st.reused_reported = True
         return SlotStepOutput(
-            delta_text="" if reasoning else delta_txt,
-            reasoning_text=delta_txt if reasoning else "",
+            delta_text=out_delta,
+            reasoning_text=out_reasoning,
             token_ids=tuple(emitted),
             done=st.done,
             finish_reason=st.finish_reason,
             prompt_tokens=st.req.prompt_tokens,
             completion_tokens=len(st.gen_toks),
-            reused_tokens=st.reused_tokens if is_first_step else 0,
+            reused_tokens=emit_reused,
         )
 
     def _sample_single(
@@ -3470,8 +5076,8 @@ class GptOssRollingSlotBackend:
         seed: int,
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
-        if int(max_tokens) < 0:
-            raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or int(max_tokens) < 0:
+            raise ValueError(f"max_tokens must be a nonnegative integer, got {max_tokens!r}")
         if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
             raise ValueError(f"Invalid temperature={temperature!r}")
         if not math.isfinite(float(top_p)) or not (0.0 < float(top_p) <= 1.0):
@@ -3482,6 +5088,25 @@ class GptOssRollingSlotBackend:
         json_schema = kwargs.get("json_schema")
         whitespace_flexible = kwargs.get("whitespace_flexible")
         max_whitespace_run = kwargs.get("max_whitespace_run")
+        raw_unordered = kwargs.get("unordered_object_keys", False)
+        if raw_unordered is None:
+            raw_unordered = False
+        if not isinstance(raw_unordered, bool):
+            raise ValueError("`unordered_object_keys` must be a boolean")
+        unordered_object_keys = raw_unordered
+        raw_budget_closure = kwargs.get("budget_closure", False)
+        if raw_budget_closure is None:
+            raw_budget_closure = False
+        if not isinstance(raw_budget_closure, bool):
+            raise ValueError("`budget_closure` must be a boolean")
+        budget_closure = raw_budget_closure
+        raw_deer = kwargs.get("deer_early_exit", False)
+        if raw_deer is None:
+            raw_deer = False
+        if not isinstance(raw_deer, bool):
+            raise ValueError("`deer_early_exit` must be a boolean")
+        if raw_deer:
+            raise ValueError("GptOssRollingSlotBackend does not support deer_early_exit")
 
         raw_effort = kwargs.get("reasoning_effort")
         if raw_effort is not None:
@@ -3520,11 +5145,30 @@ class GptOssRollingSlotBackend:
         upfront: list[int] = []
         if json_schema is not None and callable(getattr(self.engine, "get_grammar", None)):
             with self._tok_lock:
-                grammar = self.engine.get_grammar(
-                    json_schema,
-                    whitespace_flexible=whitespace_flexible,
-                    max_whitespace_run=max_whitespace_run,
-                )
+                grammar_kw: dict[str, Any] = {
+                    "whitespace_flexible": whitespace_flexible,
+                    "max_whitespace_run": max_whitespace_run,
+                }
+                if unordered_object_keys:
+                    grammar_kw["unordered_object_keys"] = True
+                if budget_closure:
+                    grammar_kw["max_tokens"] = int(max_tokens)
+                try:
+                    grammar = self.engine.get_grammar(json_schema, **grammar_kw)
+                except TypeError as exc:
+                    if unordered_object_keys or budget_closure:
+                        unsupported = [
+                            name
+                            for name, enabled in (
+                                ("unordered_object_keys", unordered_object_keys),
+                                ("budget_closure", budget_closure),
+                            )
+                            if enabled
+                        ]
+                        raise ValueError(
+                            f"Rolling backend engine does not support {', '.join(unsupported)}"
+                        ) from exc
+                    raise
                 matcher, upfront = _rolling_matcher(grammar, max_tokens)
 
         raw_prompt_len = len(prompt_ids)
@@ -3538,9 +5182,15 @@ class GptOssRollingSlotBackend:
         raw_sid = kwargs.get("session_id")
         if isinstance(raw_sid, str) and raw_sid.strip():
             extra["session_id"] = raw_sid.strip()
-        rf_key = _extract_radixflow_prefix_key(full_prompt, self.engine, extra=kwargs)
-        if rf_key:
-            extra["radixflow_prefix_key"] = rf_key
+        if kwargs.get("pin_session") is True:
+            extra["pin_session"] = True
+        if kwargs.get("cache_control") is not None:
+            extra["cache_control"] = kwargs["cache_control"]
+        need_len_est = max(self._cap, len(full_prompt) + int(max_tokens) + 16)
+        if _has_active_prefix_tree_writer(self.engine, self) and not self._resolves_to_qcache(need_len_est):
+            rf_key = _extract_radixflow_prefix_key(full_prompt, self.engine, extra=kwargs)
+            if rf_key:
+                extra["radixflow_prefix_key"] = rf_key
 
         return PreparedStreamRequest(
             prompt_ids=full_prompt,
@@ -3566,55 +5216,117 @@ class GptOssRollingSlotBackend:
 
         out: dict[int, SlotStepOutput] = {}
         can_use_tree = (
-            callable(getattr(self.engine, "_prepare_b1_cache_with_tree", None))
+            self._use_prefix_tree
+            and getattr(self.engine, "supports_prefix_cache", True) is not False
+            and getattr(self.model, "supports_prefix_cache", True) is not False
+            and callable(getattr(self.engine, "_prepare_b1_cache_with_tree", None))
             and callable(getattr(self.engine, "_can_use_prefix_tree", None))
             and bool(self.engine._can_use_prefix_tree())
         )
-        for sid, req in slot_requests:
-            sid_i = int(sid)
-            init_toks = list(req.upfront_tokens[: req.max_tokens]) if (req.max_tokens > 0 and req.upfront_tokens) else []
-            st = GptOssRollingSlotBackend._SlotState(
-                req=req,
-                gen_toks=init_toks,
-                rng=np.random.default_rng(req.seed),
-                in_final_channel=bool(req.extra.get("started_in_final", False)),
-                prompt_ids_full=list(req.prompt_ids),
+        ptree = self.prefix_tree
+        ct = int(getattr(ptree, "chunk_tokens", 0) or 0) if ptree is not None else 0
+        first_chunk_counts: dict[str, int] = {}
+        prep_accepted: frozenset[str] = frozenset()
+        prep_has_var_kw = False
+        if can_use_tree:
+            prep_accepted, prep_has_var_kw = Qwen4RollingSlotBackend._accepted_kwargs(
+                self.engine._prepare_b1_cache_with_tree
             )
-            self._slots[sid_i] = st
-            if reason := _upfront_finish(req):
-                st.done = True
-                st.finish_reason = reason
-                delta_txt, st.emitted_chars = flush_utf8_delta(
-                    self._decode_ids, st.gen_toks, st.emitted_chars, final=True
-                )
-                out[sid_i] = SlotStepOutput(
-                    delta_text=delta_txt,
-                    token_ids=tuple(st.gen_toks),
-                    done=True,
-                    finish_reason=st.finish_reason,
-                    prompt_tokens=req.prompt_tokens,
-                    completion_tokens=len(st.gen_toks),
-                )
-                continue
+            if ct > 0:
+                for _, req in slot_requests:
+                    if _upfront_finish(req) is None and len(req.prompt_ids) - 1 >= ct:
+                        fk = chain_key(ROOT_KEY, req.prompt_ids[:ct])
+                        first_chunk_counts[fk] = first_chunk_counts.get(fk, 0) + 1
 
-            need_len = max(self._cap, len(req.prompt_ids) + req.max_tokens + 16)
-            if can_use_tree:
-                c1, prefix_len, hit = self.engine._prepare_b1_cache_with_tree(
-                    req.prompt_ids,
-                    max_full_len=need_len,
-                    sightings=1,
+        added_sids: list[int] = []
+        try:
+            for sid, req in slot_requests:
+                sid_i = int(sid)
+                init_toks = list(req.upfront_tokens[: req.max_tokens]) if (req.max_tokens > 0 and req.upfront_tokens) else []
+                st = GptOssRollingSlotBackend._SlotState(
+                    req=req,
+                    gen_toks=init_toks,
+                    rng=np.random.default_rng(req.seed),
+                    in_final_channel=bool(req.extra.get("started_in_final", False)),
+                    prompt_ids_full=list(req.prompt_ids),
                 )
-                st.private_cache = c1
-                st.reused_tokens = int(prefix_len) if hit else 0
-                suf = list(req.prompt_ids[prefix_len:])
-            else:
-                st.private_cache = self.model.make_b1_cache(need_len)
-                suf = list(req.prompt_ids)
+                self._slots[sid_i] = st
+                added_sids.append(sid_i)
+                if reason := _upfront_finish(req):
+                    st.done = True
+                    st.finish_reason = reason
+                    delta_txt, st.emitted_chars = flush_utf8_delta(
+                        self._decode_ids, st.gen_toks, st.emitted_chars, final=True
+                    )
+                    out[sid_i] = SlotStepOutput(
+                        delta_text=delta_txt,
+                        token_ids=tuple(st.gen_toks),
+                        done=True,
+                        finish_reason=st.finish_reason,
+                        prompt_tokens=req.prompt_tokens,
+                        completion_tokens=len(st.gen_toks),
+                    )
+                    continue
 
-            logits = self._call_forward_b1(suf, st.private_cache)
-            st.offset = len(req.prompt_ids)
-            out[sid_i] = self._sample_single(st, logits, row_idx=0, is_first_step=True)
-        return out
+                need_len = max(self._cap, len(req.prompt_ids) + req.max_tokens + 16)
+                if can_use_tree:
+                    eligible_prefix = ct > 0 and len(req.prompt_ids) - 1 >= ct
+                    slot_sightings = 1
+                    if eligible_prefix:
+                        fk = chain_key(ROOT_KEY, req.prompt_ids[:ct])
+                        slot_sightings = max(1, first_chunk_counts.get(fk, 1))
+                    prep_kw: dict[str, Any] = {
+                        "max_full_len": need_len,
+                        "sightings": slot_sightings,
+                    }
+                    if prep_has_var_kw or "session_id" in prep_accepted:
+                        prep_kw["session_id"] = req.extra.get("session_id")
+                    if prep_has_var_kw or "pin_session" in prep_accepted:
+                        prep_kw["pin_session"] = bool(req.extra.get("pin_session", False))
+                    if prep_has_var_kw or "cache_control" in prep_accepted:
+                        prep_kw["cache_control"] = req.extra.get("cache_control")
+                    c1, prefix_len, hit = self.engine._prepare_b1_cache_with_tree(
+                        req.prompt_ids,
+                        **prep_kw,
+                    )
+                    st.private_cache = c1
+                    if hit:
+                        raw_reused = getattr(self.engine, "_last_prefix_reused_tokens", None)
+                        reused_tok = int(raw_reused) if raw_reused is not None else int(prefix_len)
+                    else:
+                        reused_tok = 0
+                    st.reused_tokens = max(0, reused_tok)
+                    if eligible_prefix:
+                        if hit:
+                            self.prefix_hits_total += 1
+                            self.prefix_reused_tokens_total += st.reused_tokens
+                        else:
+                            self.prefix_misses_total += 1
+                        self.prefix_inserted_chunks_total += max(
+                            0, int(getattr(self.engine, "_last_prefix_inserted_chunks", 0) or 0)
+                        )
+                    suf = list(req.prompt_ids[prefix_len:])
+                else:
+                    st.private_cache = self.model.make_b1_cache(need_len)
+                    suf = list(req.prompt_ids)
+
+                logits = self._call_forward_b1(suf, st.private_cache)
+                st.offset = len(req.prompt_ids)
+                out[sid_i] = self._sample_single(st, logits, row_idx=0, is_first_step=True)
+            return out
+        except BaseException:
+            for sid_i in added_sids:
+                st_pop = self._slots.pop(sid_i, None)
+                if st_pop is not None:
+                    old_pc = st_pop.private_cache
+                    st_pop.private_cache = None
+                    close_fn = getattr(old_pc, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+            raise
 
     def decode_step_slots(self, active_slot_ids: Sequence[int]) -> dict[int, SlotStepOutput]:
         live_sids = [
@@ -3787,8 +5499,39 @@ class StreamingGeneratorSlotBackend:
         seed: int,
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or int(max_tokens) < 0:
+            raise ValueError(f"max_tokens must be a nonnegative integer, got {max_tokens!r}")
         call_kw = dict(kwargs)
-        call_kw.setdefault("_requested_options", list(kwargs))
+        from fast_shared.server import (
+            _fn_supports_budget_closure,
+            _fn_supports_deer_early_exit,
+            _fn_supports_unordered_object_keys,
+        )
+
+        for opt_name, support_fn in (
+            ("unordered_object_keys", _fn_supports_unordered_object_keys),
+            ("deer_early_exit", _fn_supports_deer_early_exit),
+            ("budget_closure", _fn_supports_budget_closure),
+        ):
+            raw_opt = call_kw.get(opt_name)
+            if raw_opt is not None:
+                if not isinstance(raw_opt, bool):
+                    raise ValueError(f"`{opt_name}` must be a boolean")
+                if raw_opt and not support_fn(self.engine.generate_chat_stream):
+                    raise ValueError(f"Unsupported generation options for generate_chat_stream: {opt_name}")
+                if not raw_opt and not support_fn(self.engine.generate_chat_stream):
+                    call_kw.pop(opt_name, None)
+        call_kw.setdefault(
+            "_requested_options",
+            [
+                k
+                for k in kwargs
+                if not (
+                    k in ("unordered_object_keys", "deer_early_exit", "budget_closure")
+                    and kwargs.get(k) is False
+                )
+            ],
+        )
         call_kw.update(max_tokens=int(max_tokens), temperature=float(temperature), top_p=float(top_p), seed=int(seed))
         call_kw = checked_kwargs(self.engine.generate_chat_stream, call_kw)
         raw_len = len(messages) if isinstance(messages, str) else sum(len(str(m.get("content", ""))) for m in messages)
@@ -3909,7 +5652,7 @@ def supports_rolling_slot_backend(engine: Any) -> bool:
         isinstance(layers, Sequence)
         and any(bool(getattr(ly, "is_linear", False)) for ly in layers[:8])
         and callable(getattr(model, "embed_tokens", None))
-        and callable(getattr(model, "lm_head", None))
+        and (callable(getattr(model, "lm_head", None)) or callable(getattr(model, "project_logits", None)))
         and callable(getattr(model, "precompute_rope_trig", None))
     ):
         return True
@@ -3960,11 +5703,6 @@ def build_rolling_slot_backend(
         and callable(getattr(model, "make_rolling_cache", None))
         and callable(getattr(model, "forward_streams", None))
     ):
-        if eff_sparse is True:
-            raise RuntimeError(
-                "use_placement_sparse=True is not supported by Qwen4RollingSlotBackend; "
-                "use use_placement_sparse='auto' or False."
-            )
         return Qwen4RollingSlotBackend(
             engine,
             max_slots=max_slots,
@@ -3974,6 +5712,9 @@ def build_rolling_slot_backend(
             kv_mode=kv_mode,
             prefill_chunk_size=prefill_chunk_size,
             host_ram_gib=host_ram_gib,
+            use_placement_sparse=eff_sparse,
+            sparse_kv_budget_bytes=sparse_kv_budget_bytes,
+            use_prefix_tree=use_prefix_tree,
         )
     layers = getattr(model, "layers", None) if model is not None else None
     if model is not None and (
@@ -3982,7 +5723,10 @@ def build_rolling_slot_backend(
             isinstance(layers, Sequence)
             and any(bool(getattr(ly, "is_linear", False)) for ly in layers[:8])
             and callable(getattr(model, "embed_tokens", None))
-            and callable(getattr(model, "lm_head", None))
+            and (
+                callable(getattr(model, "lm_head", None))
+                or callable(getattr(model, "project_logits", None))
+            )
             and callable(getattr(model, "precompute_rope_trig", None))
         )
     ):
@@ -3993,6 +5737,7 @@ def build_rolling_slot_backend(
             gdn_state_mode=gdn_state_mode,
             use_placement_sparse=eff_sparse,
             sparse_kv_budget_bytes=sparse_kv_budget_bytes,
+            use_prefix_tree=use_prefix_tree,
         )
     if (
         model is not None
@@ -4008,6 +5753,7 @@ def build_rolling_slot_backend(
             engine,
             max_slots=max_slots,
             doc_cap_full=eff_doc_cap,
+            use_prefix_tree=use_prefix_tree,
         )
     if allow_generator_fallback and callable(getattr(engine, "generate_chat_stream", None)):
         if eff_sparse is True:
@@ -4035,8 +5781,16 @@ def _select_radixflow_prefill_group(
     radixflow_max_skips: int = DEFAULT_RADIXFLOW_MAX_SKIPS,
     is_prefix_cached_fn: Callable[[Sequence[int], str], bool] | None = None,
 ) -> tuple[list[_StreamRequest], list[_StreamRequest], dict[str, int]]:
+    """Select shortest-first prefill group with optional RadixFlow (`arXiv:2610.18143v1`) traversal.
 
+    When `radixflow_enabled` is True, scans past queued consumers whose uncached shared prefix
+    key is currently being produced by an in-flight producer (either already active or earlier
+    in this admission wave) and admits the next state-ready request instead of stalling the
+    queue. Bounds skips per request by `radixflow_max_skips` to prevent starvation.
 
+    Returns `(chosen, rest, metrics)` where `metrics` reports `hol_skips`, `blocked_waits`,
+    and `forced_admissions`.
+    """
     metrics = {"hol_skips": 0, "blocked_waits": 0, "forced_admissions": 0}
     if not pending or max_group_size <= 0:
         return [], list(pending), metrics
@@ -4140,6 +5894,19 @@ class _StreamRequest:
     radixflow_skip_count: int = 0
 
 
+def _is_engine_deterministic(engine: Any) -> bool:
+    """Return True when `engine` (or its `SubprocessIdleEngineManager` factory kwargs) runs in deterministic mode."""
+    if engine is None:
+        return False
+    if bool(getattr(engine, "deterministic", False)):
+        return True
+    for attr in ("factory_kwargs", "_factory_kwargs"):
+        fk = getattr(engine, attr, None)
+        if isinstance(fk, Mapping) and bool(fk.get("deterministic", False)):
+            return True
+    return False
+
+
 class ContinuousStreamingDispatcher:
     """Single-worker continuous-rolling SSE dispatcher with SALT admission & instant disconnect release.
 
@@ -4190,13 +5957,17 @@ class ContinuousStreamingDispatcher:
         eff_gdn = bool(profile.get("is_gdn", False)) if is_gdn is None else bool(is_gdn)
         eff_moe = bool(profile.get("enable_moe", False)) if is_moe is None else bool(is_moe)
 
+        det_mode = _is_engine_deterministic(engine)
+        req_max_streams = 1 if det_mode else max_concurrent_streams
         eff_max_slots, policy = resolve_safe_max_concurrent_streams(
-            max_concurrent_streams,
+            req_max_streams,
             host_ram_gib=host_ram_gib,
             is_moe_256e=eff_moe_256e,
             is_gdn=eff_gdn,
             is_moe=eff_moe,
         )
+        if det_mode:
+            eff_max_slots = 1
         eff_doc_cap = (
             int(policy.get("recommended_doc_cap_full", DEFAULT_SLOT_DOC_CAP))
             if doc_cap_full is None
@@ -4413,8 +6184,51 @@ class ContinuousStreamingDispatcher:
                 raise RuntimeError("ContinuousStreamingDispatcher is closed")
 
         cancel = kwargs.pop("_cancel_event", None)
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or int(max_tokens) < 0:
+            raise ValueError(f"max_tokens must be a nonnegative integer, got {max_tokens!r}")
+        for opt_name in ("unordered_object_keys", "deer_early_exit", "budget_closure"):
+            raw_opt = kwargs.get(opt_name)
+            if raw_opt is not None and not isinstance(raw_opt, bool):
+                raise ValueError(f"`{opt_name}` must be a boolean")
         check_requirements(kwargs)
         backend = self.backend
+        if isinstance(backend, Qwen3RollingSlotBackend) and kwargs.get("deer_early_exit") is True:
+            from fast_shared.server import (
+                _engine_thinking_defaults,
+                _fn_supports_deer_early_exit,
+                _is_deer_thinking_active,
+            )
+
+            gen_batch_fn = getattr(self.engine, "generate_batch", None)
+            if not _fn_supports_deer_early_exit(gen_batch_fn):
+                raise ValueError("Unsupported generation options for generate_batch: deer_early_exit")
+            det_st, dtb_st, unk_st = _engine_thinking_defaults(self.engine)
+            eff_think = _is_deer_thinking_active(
+                kwargs,
+                default_enable_thinking=det_st,
+                default_thinking_budget=dtb_st,
+                unknown_delegated_defaults=unk_st,
+            )
+            if eff_think and kwargs.get("json_schema") is None:
+                if kwargs.get("tools") is not None:
+                    raise ValueError(f"{type(backend).__name__} does not support tools")
+                opts = dict(
+                    kwargs,
+                    max_tokens=int(max_tokens),
+                    temperature=float(temperature),
+                    top_p=float(top_p),
+                    seed=int(seed),
+                    enable_thinking=True,
+                    deer_early_exit=True,
+                )
+                call_kw = checked_kwargs(gen_batch_fn, opts)
+                ticket = self.admission.try_admit(label="qwen3_deer_early_exit")
+                try:
+                    with self._engine_lock:
+                        result = gen_batch_fn([messages], **call_kw)
+                    return iter((buffered_chunk(result.items[0]),))
+                finally:
+                    ticket.release()
         resolve = getattr(self.engine, "resolve_serving_reasoning", None)
         if isinstance(backend, GptOssRollingSlotBackend) and callable(resolve):
             opts = dict(kwargs, max_tokens=max_tokens, temperature=temperature, top_p=top_p, seed=seed)
@@ -4447,6 +6261,10 @@ class ContinuousStreamingDispatcher:
             if isinstance(backend, (Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
                 if kwargs.get("json_schema") is not None or kwargs.get("enable_thinking"):
                     raise ValueError("Qwen slot streaming does not support json_schema or thinking")
+                if kwargs.get("budget_closure") is True:
+                    raise ValueError(f"{type(backend).__name__} does not support budget_closure")
+            if kwargs.get("deer_early_exit") is True and not isinstance(backend, Qwen3RollingSlotBackend):
+                raise ValueError(f"{type(backend).__name__} does not support deer_early_exit")
             if kwargs.get("reasoning_effort") is not None and not isinstance(backend, GptOssRollingSlotBackend):
                 raw_eff = kwargs.get("reasoning_effort")
                 if not (
@@ -4632,6 +6450,8 @@ class ContinuousStreamingDispatcher:
                     chunk["token_ids"] = out.token_ids
                 if out.reused_tokens > 0:
                     chunk["cache_read_input_tokens"] = int(out.reused_tokens)
+                    chunk["prefix_reused_tokens"] = int(out.reused_tokens)
+                    chunk["prefix_cache_hit"] = True
                 if out.done and out.finish_reason is not None:
                     chunk["finish_reason"] = out.finish_reason
                 req.out_queue.put(chunk)
@@ -4643,6 +6463,8 @@ class ContinuousStreamingDispatcher:
                 }
                 if out.reused_tokens > 0:
                     end_chunk["cache_read_input_tokens"] = int(out.reused_tokens)
+                    end_chunk["prefix_reused_tokens"] = int(out.reused_tokens)
+                    end_chunk["prefix_cache_hit"] = True
                 req.out_queue.put(end_chunk)
 
             if out.done:
@@ -4995,12 +6817,16 @@ class _SubprocessStreamDispatcher:
         memory_guard: DeviceMemoryGuard | None = None,
     ) -> None:
         profile = detect_engine_profile(engine)
+        det_mode = _is_engine_deterministic(engine)
+        req_max_streams = 1 if det_mode else max_concurrent_streams
         eff_max_slots, policy = resolve_safe_max_concurrent_streams(
-            max_concurrent_streams,
+            req_max_streams,
             is_moe_256e=bool(profile.get("is_moe_256e", False)),
             is_gdn=bool(profile.get("is_gdn", False)),
             is_moe=bool(profile.get("enable_moe", False)),
         )
+        if det_mode:
+            eff_max_slots = 1
         eff_per_stream_gib: Any = (
             float(policy.get("recommended_per_stream_mem_gib", 0.0))
             if per_stream_mem_gib is None
@@ -5034,6 +6860,16 @@ class _SubprocessStreamDispatcher:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Subprocess stream dispatcher is closed")
+        if kwargs.get("max_tokens") is not None and (
+            isinstance(kwargs["max_tokens"], bool)
+            or not isinstance(kwargs["max_tokens"], int)
+            or int(kwargs["max_tokens"]) < 0
+        ):
+            raise ValueError(f"max_tokens must be a nonnegative integer, got {kwargs['max_tokens']!r}")
+        for opt_name in ("unordered_object_keys", "deer_early_exit", "budget_closure"):
+            raw_opt = kwargs.get(opt_name)
+            if raw_opt is not None and not isinstance(raw_opt, bool):
+                raise ValueError(f"`{opt_name}` must be a boolean")
         ticket = self.admission.try_admit(label="subprocess_rolling_sse_stream")
 
         def _iter_guarded() -> Iterator[dict[str, Any]]:
@@ -5123,20 +6959,28 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
         prefix_disk_budget_mb: int = 2048,
         prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool = True,
+        default_deer_early_exit: bool = False,
+        default_budget_closure: bool = False,
     ) -> None:
+        det_mode = _is_engine_deterministic(engine)
+        eff_coalesce = 0.0 if det_mode else coalesce_ms
+        eff_max_batch = 1 if det_mode else max_batch_size
+        eff_max_streams = 1 if det_mode else max_concurrent_streams
         super().__init__(
             engine,
             model_name=model_name,
             owned_by=owned_by,
             extra_key=extra_key,
-            coalesce_ms=coalesce_ms,
-            max_batch_size=max_batch_size,
+            coalesce_ms=eff_coalesce,
+            max_batch_size=eff_max_batch,
             default_whitespace_flexible=default_whitespace_flexible,
             extra_health=extra_health,
             prefix_disk_dir=prefix_disk_dir,
             prefix_disk_budget_mb=prefix_disk_budget_mb,
             prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
             include_agx_telemetry=include_agx_telemetry,
+            default_deer_early_exit=default_deer_early_exit,
+            default_budget_closure=default_budget_closure,
         )
         use_subproc_dispatcher = (
             backend is None
@@ -5160,7 +7004,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
         elif use_subproc_dispatcher:
             self.dispatcher = _SubprocessStreamDispatcher(
                 engine,
-                max_concurrent_streams=max_concurrent_streams,
+                max_concurrent_streams=eff_max_streams,
                 min_free_mem_gib=min_free_mem_gib,
                 per_stream_mem_gib=per_stream_mem_gib,
                 retry_after_sec=retry_after_sec,
@@ -5171,7 +7015,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
             self.dispatcher = ContinuousStreamingDispatcher(
                 engine,
                 backend=backend,
-                max_concurrent_streams=max_concurrent_streams,
+                max_concurrent_streams=eff_max_streams,
                 min_free_mem_gib=min_free_mem_gib,
                 per_stream_mem_gib=per_stream_mem_gib,
                 retry_after_sec=retry_after_sec,
@@ -5196,8 +7040,18 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
     def _rolling_generate_chat_stream(
         self,
         messages: list[dict[str, Any]],
+        *,
+        session_id: str | None = None,
+        cache_control: Any | None = None,
+        pin_session: bool | None = None,
         **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
+        if session_id is not None:
+            kwargs["session_id"] = session_id
+        if cache_control is not None:
+            kwargs["cache_control"] = cache_control
+        if pin_session is not None:
+            kwargs["pin_session"] = pin_session
         return self.dispatcher.stream_chat(messages, **kwargs)
 
     def handle_chat_completion(
@@ -5213,6 +7067,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
 
     def health_info(self, *, include_agx: bool | None = None) -> dict[str, Any]:
         payload = super().health_info(include_agx=include_agx)
+        payload["deterministic"] = _is_engine_deterministic(self.engine)
         payload["rolling_sse"] = self.dispatcher.stats()
         if _has_lifecycle_api(self.engine):
             payload["lifecycle"] = self.engine.status()

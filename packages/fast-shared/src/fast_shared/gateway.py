@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -46,6 +47,7 @@ from fast_shared.worker_bridge import (
     FastWorkerBatchExecutor,
     FastWorkerQuiescenceGuard,
 )
+from fast_shared.worker_hooks import safe_wired_limit_bytes_from_env
 
 ModelKind = Literal["chat", "embedding"]
 OLLAMA_DEFAULT_PORT = 11434
@@ -70,6 +72,25 @@ _QWEN4_PRESET_APPROX_RAM_GB: dict[str, float] = {
     "oq6e": 28.6,
     "oq8e": 36.2,
 }
+_QWEN4_HOT_FORMAT_BPW: dict[str, float] = {
+    "affine_q4_g64": 4.5,
+    "q4_g64": 4.5,
+    "affine_q4": 4.5,
+    "q4": 4.5,
+    "mxfp4": 4.25,
+    "xort3_g128": 3.125,
+    "xort3": 3.125,
+    "xort3_l12": 3.125,
+    "xort3_g128_v1": 3.125,
+    "none": 2.25,
+    "": 2.25,
+    "uniform": 2.25,
+    "uniform_xort": 2.25,
+    "xort": 2.25,
+}
+_QWEN4_XORT3_HOT_FORMATS: frozenset[str] = frozenset({"xort3_g128", "xort3", "xort3_l12", "xort3_g128_v1"})
+_QWEN4_UNIFORM_HOT_FORMATS: frozenset[str] = frozenset({"none", "", "uniform", "uniform_xort", "xort"})
+_QWEN4_COLD_XORT_BPW = 2.25
 _QWEN4_REF_TRUNK_BYTES = int(1.785 * _GIB)
 _QWEN4_REF_TRUNK_UNITS = 40 * 2048 * 2048
 _QWEN4_REF_PLE_BYTES = int(11.92 * _GIB)
@@ -77,10 +98,20 @@ _QWEN4_REF_VISION_BYTES = int(0.83 * _GIB)
 _QWEN4_REF_MTP_BYTES = int(0.48 * _GIB)
 _QWEN4_OVERHEAD_STANDARD_GIB = 1.5
 _QWEN4_OVERHEAD_LOW_MEM_GIB = 0.9
+_QWEN4_PLE_CANONICAL_RAM_GB: tuple[int, ...] = (8, 16, 24, 36, 48, 64, 96, 128, 192, 256, 512)
+_QWEN4_PLE_RESIDENT_RESERVE_BYTES: int = 4_000_000_000
+_QWEN4_PLE_MAX_UMA_FRACTION: float = 0.78
 _MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
 _MIN_HEADER_ESTIMATE_BYTES = 64 * 1024 * 1024
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _SPLIT_SHARD_RE = re.compile(r".+-\d+-of-\d+\.safetensors")
 _HF_REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+_OVERLAY_CODEC_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "xort": (".packed", ".meta", ".bias"),
+    "l5": (".fused", ".bias", ".rht_sign_bits"),
+    "e8": (".codes", ".scales", ".biases", ".bias", ".weight", ".meta"),
+}
+_BASE_DENSE_WEIGHT_SUFFIXES: frozenset[str] = frozenset({"weight", "scales", "biases", "weight_scale_inv"})
 
 
 @dataclass(frozen=True)
@@ -490,32 +521,159 @@ def _load_qwen4_config(model_dir: Path) -> dict[str, Any] | None:
     if isinstance(tc, Mapping):
         merged = {**raw, **tc}
         # Preserve top-level quantization/pack tables if `text_config` contains an empty dict.
-        for key in ("quantization", "quantization_config"):
+        for key in ("quantization", "quantization_config", "omx_xort", "bitwoven_lm_head"):
             if not merged.get(key) and raw.get(key):
                 merged[key] = raw[key]
         return merged
     return dict(raw)
 
 
-def _qwen4_residency_flags(
+def _is_qwen4_modeb_omx(cfg: Mapping[str, Any]) -> bool:
+    omx = cfg.get("omx_xort")
+    if not isinstance(omx, Mapping):
+        return False
+    hot_fmt = str(omx.get("hot_format") or "").strip().lower()
+    if hot_fmt not in _QWEN4_XORT3_HOT_FORMATS:
+        return False
+    n_hot = omx.get("n_hot_per_layer")
+    num_experts = _pos_int(cfg.get("num_experts")) or 0
+    if isinstance(n_hot, list) and n_hot and num_experts > 0:
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in n_hot):
+            return False
+        return any(v < num_experts for v in n_hot)
+    return True
+
+
+def _qwen4_ple_two_cap_bytes(
+    host_ram_gib: float | None = None,
+    *,
+    max_uma_fraction: float = _QWEN4_PLE_MAX_UMA_FRACTION,
+    wired_limit_bytes: int | None = None,
+    respect_env: bool | None = None,
+) -> int:
+    """Pure-stdlib Two-Cap ceiling matching `fast_qwen4.ple.ple_two_cap_bytes()[0]` (zero MLX)."""
+    explicit_host = host_ram_gib is not None
+    if not explicit_host:
+        host_bytes = host_phys_memory_bytes() or 0
+        ram = (host_bytes / _GIB) if host_bytes > 0 else 48.0
+    else:
+        if isinstance(host_ram_gib, bool):
+            raise ValueError(f"host_ram_gib must be a number, not bool; got {host_ram_gib!r}")
+        ram = float(host_ram_gib)
+        if not math.isfinite(ram) or ram <= 0.0:
+            raise ValueError(f"host_ram_gib must be finite and positive; got {host_ram_gib!r}")
+    if isinstance(max_uma_fraction, bool):
+        raise ValueError(f"max_uma_fraction must be a number, not bool; got {max_uma_fraction!r}")
+    frac = float(max_uma_fraction)
+    if not math.isfinite(frac) or not (0.0 < frac <= 1.0):
+        raise ValueError(f"max_uma_fraction must be in (0, 1]; got {max_uma_fraction!r}")
+
+    bps = int(round(frac * 10_000.0))
+    snapped: int | None = None
+    for bucket in _QWEN4_PLE_CANONICAL_RAM_GB:
+        if abs(ram - float(bucket)) <= 0.5:
+            snapped = bucket
+            break
+    if snapped is not None:
+        gib_bytes = snapped << 30
+        if snapped <= 24:
+            wired_cap = (gib_bytes * 72) // 100
+        elif snapped >= 48:
+            wired_cap = (gib_bytes * 75) // 100
+        else:
+            wired_cap = (gib_bytes * (552 + snapped)) // 800
+        decimal_cap = (snapped * 1_000_000_000 * bps) // 10_000
+    else:
+        gib_bytes = int(ram * float(1 << 30))
+        curve = (
+            0.72
+            if ram <= 24.0
+            else (0.75 if ram >= 48.0 else 0.72 + 0.03 * (ram - 24.0) / 24.0)
+        )
+        wired_cap = int(gib_bytes * curve)
+        decimal_cap = (int(round(ram * 1_000_000_000.0)) * bps) // 10_000
+
+    eff_respect_env = (not explicit_host) if respect_env is None else bool(respect_env)
+    if eff_respect_env:
+        env_wl = safe_wired_limit_bytes_from_env()
+        if env_wl is not None and env_wl > 0:
+            wired_cap = min(wired_cap, env_wl)
+    if wired_limit_bytes is not None:
+        if isinstance(wired_limit_bytes, bool):
+            raise ValueError(f"wired_limit_bytes must be an integer, not bool; got {wired_limit_bytes!r}")
+        wl = int(wired_limit_bytes)
+        if wl < 0:
+            raise ValueError(f"wired_limit_bytes must be non-negative; got {wired_limit_bytes!r}")
+        if wl > 0:
+            wired_cap = min(wired_cap, wl)
+    return min(wired_cap, decimal_cap)
+
+
+def _resolve_qwen4_ple_mmap(
+    ple_opt: Any,
+    *,
+    profile: str = "interactive",
+    host_ram_gib: float | None = None,
+    weights_bytes: int | None = None,
+    ple_bytes: int | None = None,
+    mtp_bytes: int = 0,
+    reserve_bytes: int = _QWEN4_PLE_RESIDENT_RESERVE_BYTES,
+    planned_kv_bytes: int = 0,
+    wired_limit_bytes: int | None = None,
+    respect_env: bool | None = None,
+) -> bool:
+    """Resolve Qwen4 PLE mmap policy matching `fast_qwen4.ple.should_use_ple_mmap` (`fs-k096`, zero MLX)."""
+    if host_ram_gib is not None:
+        if isinstance(host_ram_gib, bool):
+            raise ValueError(f"host_ram_gib must be a number, not bool; got {host_ram_gib!r}")
+        ram_checked = float(host_ram_gib)
+        if not math.isfinite(ram_checked) or ram_checked <= 0.0:
+            raise ValueError(f"host_ram_gib must be finite and positive; got {host_ram_gib!r}")
+    if ple_opt is False or ple_opt == "off":
+        return False
+    if ple_opt is True or ple_opt == "on":
+        return True
+    if ple_opt != "auto":
+        # Non-bool/unknown values (e.g. `ple_mmap=0`) fail safe to mmap rather than resident.
+        return True
+    explicit_host = host_ram_gib is not None
+    if not explicit_host:
+        host_bytes = host_phys_memory_bytes() or 0
+        ram = (host_bytes / _GIB) if host_bytes > 0 else 48.0
+    else:
+        ram = ram_checked
+    if weights_bytes is None or ple_bytes is None:
+        return (profile == "interactive") or (ram < 64.0)
+    if ram < 47.5:
+        return True
+    eff_respect_env = (not explicit_host) if respect_env is None else bool(respect_env)
+    cap = _qwen4_ple_two_cap_bytes(
+        ram,
+        wired_limit_bytes=wired_limit_bytes,
+        respect_env=eff_respect_env,
+    )
+    total_required = (
+        max(0, int(weights_bytes))
+        + max(0, int(mtp_bytes))
+        + max(0, int(ple_bytes))
+        + max(0, int(planned_kv_bytes))
+        + max(0, int(reserve_bytes))
+    )
+    return total_required > cap
+
+
+def _qwen4_non_ple_residency_flags(
     cfg: Mapping[str, Any],
     factory_kwargs: Mapping[str, Any],
-) -> tuple[bool, bool, bool, bool, bool, bool]:
+) -> tuple[bool, bool, bool, bool, bool, bool, Mapping[str, Any] | None]:
+    """Return `(load_vision, load_mtp_eager, mmap_emb, resident_head, hi4_resident, low_mem, bw_cfg)`."""
     load_vision = bool(factory_kwargs.get("load_vision", False))
     load_mtp_eager = factory_kwargs.get("load_mtp") is True
-    ple_opt = factory_kwargs.get("ple_mmap", "auto")
-    if ple_opt is False or ple_opt == "off":
-        eff_ple_mmap = False
-    elif ple_opt is True or ple_opt == "on":
-        eff_ple_mmap = True
-    else:
-        profile = str(factory_kwargs.get("profile", "interactive") or "interactive").strip().lower()
-        host_bytes = host_phys_memory_bytes() or 0
-        host_gib = (host_bytes / _GIB) if host_bytes > 0 else 48.0
-        eff_ple_mmap = (profile == "interactive") or (host_gib < 64.0)
     raw_mmap_emb = factory_kwargs.get("mmap_embeddings")
     mmap_emb = bool(raw_mmap_emb) if raw_mmap_emb is not None else bool(cfg.get("mmap_embeddings", False))
     cold_head = bool(factory_kwargs.get("cold_head", True))
+    raw_bw = cfg.get("bitwoven_lm_head")
+    bw_cfg = raw_bw if (cold_head and isinstance(raw_bw, Mapping) and raw_bw) else None
     raw_res_head = factory_kwargs.get("resident_lm_head")
     if raw_res_head is not None:
         resident_head = bool(raw_res_head)
@@ -524,20 +682,336 @@ def _qwen4_residency_flags(
     elif cfg.get("cold_head_resident") is not None:
         resident_head = bool(cfg.get("cold_head_resident"))
     else:
-        resident_head = True
-    low_mem = (not resident_head) or mmap_emb
-    return load_vision, load_mtp_eager, eff_ple_mmap, mmap_emb, resident_head, low_mem
+        resident_head = bw_cfg is None
+    if bw_cfg is not None:
+        raw_hi4 = factory_kwargs.get("cold_head_hi4_resident")
+        hi4_resident = bool(raw_hi4) if raw_hi4 is not None else bool(bw_cfg.get("hi4_resident", False))
+    else:
+        hi4_resident = False
+    low_mem = (not resident_head) or mmap_emb or _is_qwen4_modeb_omx(cfg)
+    return load_vision, load_mtp_eager, mmap_emb, resident_head, hi4_resident, low_mem, bw_cfg
 
-def _estimate_qwen4_from_headers(
+
+def _qwen4_residency_flags(
+    cfg: Mapping[str, Any],
+    factory_kwargs: Mapping[str, Any],
+    *,
+    weights_bytes: int | None = None,
+    ple_bytes: int | None = None,
+    mtp_bytes: int | None = None,
+    host_ram_gib: float | None = None,
+    overlay: _Qwen4OverlayInfo | None = None,
+    respect_env: bool | None = None,
+) -> tuple[bool, bool, bool, bool, bool, bool, bool, Mapping[str, Any] | None]:
+    """Return `(load_vision, load_mtp_eager, ple_mmap, mmap_emb, resident_head, hi4_resident, low_mem, bw_cfg)`."""
+    (
+        load_vision,
+        load_mtp_eager,
+        mmap_emb,
+        resident_head,
+        hi4_resident,
+        low_mem,
+        bw_cfg,
+    ) = _qwen4_non_ple_residency_flags(cfg, factory_kwargs)
+
+    ple_opt = factory_kwargs.get("ple_mmap", "auto")
+    profile = str(factory_kwargs.get("profile", "interactive") or "interactive").strip().lower()
+
+    eff_weights = weights_bytes
+    eff_ple = ple_bytes
+    eff_mtp = mtp_bytes
+    if ple_opt == "auto" and (eff_weights is None or eff_ple is None):
+        eff_overlay = overlay if overlay is not None else _load_qwen4_overlay_info(factory_kwargs)
+        comp = _estimate_qwen4_components_from_config(
+            cfg,
+            load_vision=load_vision,
+            mmap_emb=mmap_emb,
+            resident_head=resident_head,
+            hi4_resident=hi4_resident,
+            bw_cfg=bw_cfg,
+            overlay=eff_overlay,
+        )
+        if comp is not None:
+            cfg_w, cfg_p, cfg_m = comp
+            if eff_weights is None:
+                eff_weights = cfg_w
+            if eff_ple is None:
+                eff_ple = cfg_p
+            if eff_mtp is None:
+                eff_mtp = cfg_m
+
+    raw_res_mtp = factory_kwargs.get("reserve_mtp_budget")
+    eff_reserve_mtp = (
+        (factory_kwargs.get("load_mtp", "auto") is not False)
+        if raw_res_mtp is None
+        else bool(raw_res_mtp)
+    )
+    ple_mtp_budget = (
+        int(eff_mtp)
+        if (eff_mtp is not None and (eff_reserve_mtp or load_mtp_eager))
+        else 0
+    )
+    raw_reserve = factory_kwargs.get("ple_reserve_bytes")
+    eff_reserve = (
+        int(raw_reserve)
+        if (
+            raw_reserve is not None
+            and not isinstance(raw_reserve, bool)
+            and isinstance(raw_reserve, int)
+            and raw_reserve >= 0
+        )
+        else _QWEN4_PLE_RESIDENT_RESERVE_BYTES
+    )
+    raw_kv = factory_kwargs.get("ple_planned_kv_bytes")
+    eff_kv = (
+        int(raw_kv)
+        if (
+            raw_kv is not None
+            and not isinstance(raw_kv, bool)
+            and isinstance(raw_kv, int)
+            and raw_kv >= 0
+        )
+        else 0
+    )
+    raw_wl = factory_kwargs.get("wired_limit_bytes")
+    eff_wl = (
+        int(raw_wl)
+        if (
+            raw_wl is not None
+            and not isinstance(raw_wl, bool)
+            and isinstance(raw_wl, int)
+            and raw_wl > 0
+        )
+        else None
+    )
+    eff_ple_mmap = _resolve_qwen4_ple_mmap(
+        ple_opt,
+        profile=profile,
+        host_ram_gib=host_ram_gib,
+        weights_bytes=eff_weights,
+        ple_bytes=eff_ple,
+        mtp_bytes=ple_mtp_budget,
+        reserve_bytes=eff_reserve,
+        planned_kv_bytes=eff_kv,
+        wired_limit_bytes=eff_wl,
+        respect_env=respect_env,
+    )
+    return load_vision, load_mtp_eager, eff_ple_mmap, mmap_emb, resident_head, hi4_resident, low_mem, bw_cfg
+
+
+@dataclass(frozen=True)
+class _Qwen4OverlayInfo:
+    replaced_moe_layers: frozenset[int]
+    replaced_dense_stems: Mapping[int, frozenset[str]]
+    replaced_dense_bias_stems: Mapping[int, frozenset[str]]
+    moe_overlay_bytes: int
+    dense_overlay_bytes: int
+    other_overlay_bytes: int
+    seen_paths: frozenset[Path]
+
+    @property
+    def total_bytes(self) -> int:
+        return self.moe_overlay_bytes + self.dense_overlay_bytes + self.other_overlay_bytes
+
+
+def _is_excluded_path(
+    path: Path,
+    root: Path,
+    excluded_rel: frozenset[Path] | set[Path],
+    excluded_resolved: frozenset[Path] | set[Path],
+) -> bool:
+    try:
+        if path.relative_to(root) in excluded_rel:
+            return True
+    except ValueError:
+        pass
+    try:
+        if path.resolve(strict=False) in excluded_resolved:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _load_qwen4_overlay_info(factory_kwargs: Mapping[str, Any]) -> _Qwen4OverlayInfo:
+    """Inspect configured `e8_dir`/`l5_dir`/`xort_dir` layer headers without double-counting files."""
+    replaced_moe: set[int] = set()
+    dense_stems: dict[int, set[str]] = {}
+    dense_bias_stems: dict[int, set[str]] = {}
+    seen_paths: set[Path] = set()
+    parsed_cache: dict[Path, tuple[dict[str, Any], int, int] | None] = {}
+    moe_bytes = 0
+    dense_bytes = 0
+    other_bytes = 0
+
+    for codec in ("e8", "l5", "xort"):
+        raw_dir = factory_kwargs.get(f"{codec}_dir")
+        if not raw_dir:
+            continue
+        root = Path(str(raw_dir)).expanduser()
+        manifest_path = root / f"{codec}_manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(manifest, Mapping):
+            continue
+        layer_files = manifest.get("layer_files")
+        if not isinstance(layer_files, Mapping):
+            continue
+        suffixes = _OVERLAY_CODEC_SUFFIXES[codec]
+        for raw_li, rel_name in layer_files.items():
+            if isinstance(raw_li, bool):
+                continue
+            try:
+                li = int(raw_li)
+            except (TypeError, ValueError):
+                continue
+            if li < 0:
+                continue
+            lp = _safe_rel_safetensors(root, rel_name)
+            if lp is None:
+                continue
+            try:
+                rp = lp.resolve(strict=True)
+            except OSError:
+                continue
+            first_visit = rp not in seen_paths
+            if first_visit:
+                parsed = _read_safetensors_header(lp)
+                parsed_cache[rp] = parsed
+                if parsed is None:
+                    continue
+                seen_paths.add(rp)
+            else:
+                parsed = parsed_cache.get(rp)
+                if parsed is None:
+                    continue
+
+            hdr, hdr_len, file_size = parsed
+            data_limit = file_size - 8 - hdr_len
+            file_intervals: list[tuple[int, int, str]] = []
+            layer_moe = False
+            layer_dense: set[str] = set()
+            layer_dense_bias: set[str] = set()
+            valid_file = True
+            for raw_k, meta in hdr.items():
+                if raw_k == "__metadata__" or not isinstance(meta, Mapping):
+                    continue
+                offsets = meta.get("data_offsets")
+                if (
+                    not isinstance(offsets, list)
+                    or len(offsets) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, int) for v in offsets)
+                ):
+                    valid_file = False
+                    break
+                lo, hi = offsets
+                if lo < 0 or hi < lo or hi > data_limit:
+                    valid_file = False
+                    break
+                norm_k = raw_k
+                if norm_k.startswith("language_model."):
+                    norm_k = norm_k[len("language_model.") :]
+                if norm_k.startswith("model."):
+                    norm_k = norm_k[len("model.") :]
+                match = _LAYER_IDX_RE.match(norm_k)
+                if match is None:
+                    if first_visit:
+                        file_intervals.append((lo, hi, "other"))
+                    continue
+                key_li = int(match.group(1))
+                tail = norm_k[match.end() :]
+                matched_suf = next((suf for suf in suffixes if tail.endswith(suf)), None)
+                stem = tail[: -len(matched_suf)] if matched_suf is not None else tail
+                is_moe_key = stem.startswith(("mlp.switch_mlp.", "mlp.experts."))
+                if first_visit:
+                    bucket = "moe" if is_moe_key else ("dense" if matched_suf is not None else "other")
+                    file_intervals.append((lo, hi, bucket))
+                if key_li != li:
+                    continue
+                if is_moe_key:
+                    if (
+                        stem == "mlp.switch_mlp.gate_up_proj"
+                        or (codec == "l5" and stem.startswith("mlp.switch_mlp.") and matched_suf == ".fused")
+                        or (codec == "e8" and stem.startswith("mlp.switch_mlp."))
+                    ):
+                        layer_moe = True
+                elif matched_suf == ".bias":
+                    layer_dense_bias.add(stem)
+                elif matched_suf is not None and codec in ("xort", "l5"):
+                    layer_dense.add(stem)
+
+            if not valid_file:
+                parsed_cache[rp] = None
+                continue
+            if layer_moe:
+                replaced_moe.add(li)
+            if layer_dense:
+                dense_stems.setdefault(li, set()).update(layer_dense)
+            if layer_dense_bias:
+                dense_bias_stems.setdefault(li, set()).update(layer_dense_bias)
+
+            if first_visit:
+                file_intervals.sort(key=lambda item: (item[0], item[1]))
+                prev_hi = 0
+                f_moe = 0
+                f_dense = 0
+                f_other = 0
+                for lo, hi, bucket in file_intervals:
+                    eff_lo = max(lo, prev_hi)
+                    if hi <= eff_lo:
+                        continue
+                    sz = hi - eff_lo
+                    prev_hi = hi
+                    if bucket == "moe":
+                        f_moe += sz
+                    elif bucket == "dense":
+                        f_dense += sz
+                    else:
+                        f_other += sz
+                moe_bytes += f_moe
+                dense_bytes += f_dense
+                other_bytes += f_other
+
+    return _Qwen4OverlayInfo(
+        replaced_moe_layers=frozenset(replaced_moe),
+        replaced_dense_stems={li: frozenset(stems) for li, stems in dense_stems.items()},
+        replaced_dense_bias_stems={li: frozenset(stems) for li, stems in dense_bias_stems.items()},
+        moe_overlay_bytes=moe_bytes,
+        dense_overlay_bytes=dense_bytes,
+        other_overlay_bytes=other_bytes,
+        seen_paths=frozenset(seen_paths),
+    )
+
+
+def _estimate_qwen4_components_from_headers(
     model_dir: Path,
     *,
     load_vision: bool,
-    load_mtp_eager: bool,
-    ple_mmap: bool,
     mmap_emb: bool,
     resident_head: bool,
-) -> int | None:
-    """Sum resident Qwen4 payload bytes from `.safetensors` headers, or `None` if shards are incomplete."""
+    hi4_resident: bool,
+    bw_cfg: Mapping[str, Any] | None,
+    overlay: _Qwen4OverlayInfo,
+) -> tuple[int, int, int] | None:
+    """Return `(non_ple_no_mtp_bytes, ple_bytes, mtp_bytes)` from `.safetensors` headers, or `None`."""
+    excluded_rel: set[Path] = set()
+    excluded_resolved: set[Path] = set(overlay.seen_paths)
+    hi4_path: Path | None = None
+    if bw_cfg is not None:
+        for key in ("hi4_file", "lo4_file"):
+            raw_rel = bw_cfg.get(key)
+            cand = _safe_rel_safetensors(model_dir, raw_rel)
+            if cand is not None:
+                excluded_rel.add(Path(str(raw_rel)))
+                try:
+                    excluded_resolved.add(cand.resolve(strict=False))
+                except OSError:
+                    pass
+                if key == "hi4_file":
+                    hi4_path = cand
+
     idx_path = model_dir / "model.safetensors.index.json"
     shard_paths: list[Path] = []
     if not idx_path.is_file():
@@ -556,10 +1030,14 @@ def _estimate_qwen4_from_headers(
             sp = _safe_rel_safetensors(model_dir, shard_name)
             if sp is None:
                 return None
-            shard_paths.append(sp)
+            if not _is_excluded_path(sp, model_dir, excluded_rel, excluded_resolved):
+                shard_paths.append(sp)
     else:
         try:
-            shard_paths = sorted(model_dir.glob("*.safetensors"))
+            shard_paths = sorted(
+                p for p in model_dir.glob("*.safetensors")
+                if not _is_excluded_path(p, model_dir, excluded_rel, excluded_resolved)
+            )
         except OSError:
             return None
         if len(shard_paths) != 1 or _SPLIT_SHARD_RE.fullmatch(shard_paths[0].name):
@@ -569,7 +1047,11 @@ def _estimate_qwen4_from_headers(
         return None
 
     total_payload = 0
-    resident_bytes = 0
+    base_bytes = 0
+    ple_bytes = 0
+    mtp_bytes = 0
+    ple_shards: dict[str, dict[str, str]] = {}
+    ple_non_q4 = False
     seen_tensors: set[str] = set()
     for sp in shard_paths:
         parsed = _read_safetensors_header(sp)
@@ -577,7 +1059,7 @@ def _estimate_qwen4_from_headers(
             return None
         hdr, hdr_len, file_size = parsed
         data_limit = file_size - 8 - hdr_len
-        shard_entries: list[tuple[int, int, bool]] = []
+        shard_entries: list[tuple[int, int, str]] = []
         for name, meta in hdr.items():
             if name == "__metadata__" or not isinstance(meta, Mapping):
                 continue
@@ -594,49 +1076,134 @@ def _estimate_qwen4_from_headers(
             lo, hi = offsets
             if lo < 0 or hi < lo or hi > data_limit:
                 return None
-            is_resident = True
+            category = "base"
             if "vision_tower" in name or "visual" in name or "vision_model." in name:
-                is_resident = load_vision
+                category = "base" if load_vision else "skip"
             elif ".ple.ple_embedding." in name or "per_layer" in name:
-                is_resident = not ple_mmap
+                category = "ple"
+                dtype_str = str(meta.get("dtype") or "").strip().upper()
+                ple_stem, ple_dot, ple_suf = name.rpartition(".")
+                if ple_dot and ple_suf in ("weight", "scales", "biases"):
+                    ple_shards.setdefault(ple_stem, {})[ple_suf] = dtype_str
+                elif not (ple_dot and ple_suf == "weight_scale"):
+                    ple_non_q4 = True
             elif name.startswith("mtp.") or ".mtp." in name:
-                is_resident = load_mtp_eager
+                category = "mtp"
             elif "embed_tokens" in name:
-                is_resident = not mmap_emb
+                category = "skip" if mmap_emb else "base"
             elif "lm_head" in name:
-                is_resident = resident_head
-            shard_entries.append((lo, hi, is_resident))
+                category = "base" if resident_head else "skip"
+            else:
+                match = _LAYER_IDX_RE.search(name)
+                if match is not None:
+                    li = int(match.group(1))
+                    field = name[match.end() :]
+                    if li in overlay.replaced_moe_layers and field.startswith(("mlp.switch_mlp.", "mlp.experts.")):
+                        category = "skip"
+                    else:
+                        dense_for_li = overlay.replaced_dense_stems.get(li)
+                        if dense_for_li:
+                            base_stem, dot, suf = field.rpartition(".")
+                            if dot and suf in _BASE_DENSE_WEIGHT_SUFFIXES and base_stem in dense_for_li:
+                                category = "skip"
+                            elif dot and suf == "bias" and base_stem in overlay.replaced_dense_bias_stems.get(li, ()):
+                                category = "skip"
+            shard_entries.append((lo, hi, category))
 
         shard_entries.sort(key=lambda item: (item[0], item[1]))
         prev_hi = 0
         shard_total = 0
-        shard_resident = 0
-        for lo, hi, is_resident in shard_entries:
+        shard_base = 0
+        shard_ple = 0
+        shard_mtp = 0
+        for lo, hi, category in shard_entries:
             if lo < prev_hi:
                 return None
             sz = hi - lo
             prev_hi = hi
             shard_total += sz
-            if is_resident:
-                shard_resident += sz
+            if category == "base":
+                shard_base += sz
+            elif category == "ple":
+                shard_ple += sz
+            elif category == "mtp":
+                shard_mtp += sz
         total_payload += min(shard_total, data_limit)
-        resident_bytes += min(shard_resident, data_limit)
+        base_bytes += min(shard_base, data_limit)
+        ple_bytes += min(shard_ple, data_limit)
+        mtp_bytes += min(shard_mtp, data_limit)
+
+    if (not resident_head) and hi4_resident:
+        if hi4_path is None or not hi4_path.is_file():
+            return None
+        try:
+            hi4_sz = hi4_path.stat().st_size
+        except OSError:
+            return None
+        base_bytes += hi4_sz
+        total_payload += hi4_sz
 
     if total_payload < _MIN_HEADER_ESTIMATE_BYTES:
         return None
-    return resident_bytes
+    # Runtime `_checkpoint.py` promotes PLE to `DeviceResidentShardedPLE` ONLY for native affine
+    # Q4 shards (`weight` as `U32` with matching `BF16` `scales` & `biases`); BF16/FP8/non-Q4 PLE
+    # tables stay disk-backed even when `ple_mmap="off"` or on 64+ GB hosts.
+    if ple_bytes > 0:
+        ple_all_q4 = (
+            (not ple_non_q4)
+            and bool(ple_shards)
+            and all(
+                set(parts.keys()) == {"weight", "scales", "biases"}
+                and parts.get("weight") == "U32"
+                and parts.get("scales") == "BF16"
+                and parts.get("biases") == "BF16"
+                for parts in ple_shards.values()
+            )
+        )
+        if not ple_all_q4:
+            ple_bytes = 0
+    return base_bytes + overlay.total_bytes, ple_bytes, mtp_bytes
 
 
-def _estimate_qwen4_from_config(
-    cfg: Mapping[str, Any],
+def _estimate_qwen4_from_headers(
+    model_dir: Path,
     *,
     load_vision: bool,
     load_mtp_eager: bool,
     ple_mmap: bool,
     mmap_emb: bool,
     resident_head: bool,
+    hi4_resident: bool,
+    bw_cfg: Mapping[str, Any] | None,
+    overlay: _Qwen4OverlayInfo,
 ) -> int | None:
-    """Estimate resident Qwen4 weight bytes analytically from `config.json` when shards are absent."""
+    """Sum resident Qwen4 payload bytes from `.safetensors` headers, or `None` if shards are incomplete."""
+    comp = _estimate_qwen4_components_from_headers(
+        model_dir,
+        load_vision=load_vision,
+        mmap_emb=mmap_emb,
+        resident_head=resident_head,
+        hi4_resident=hi4_resident,
+        bw_cfg=bw_cfg,
+        overlay=overlay,
+    )
+    if comp is None:
+        return None
+    base_bytes, ple_bytes, mtp_bytes = comp
+    return base_bytes + (mtp_bytes if load_mtp_eager else 0) + (0 if ple_mmap else ple_bytes)
+
+
+def _estimate_qwen4_components_from_config(
+    cfg: Mapping[str, Any],
+    *,
+    load_vision: bool,
+    mmap_emb: bool,
+    resident_head: bool,
+    hi4_resident: bool,
+    bw_cfg: Mapping[str, Any] | None,
+    overlay: _Qwen4OverlayInfo,
+) -> tuple[int, int, int] | None:
+    """Estimate `(non_ple_no_mtp_bytes, ple_bytes, mtp_bytes)` analytically from `config.json`."""
     num_layers = _pos_int(cfg.get("num_hidden_layers"))
     hidden_size = _pos_int(cfg.get("hidden_size"))
     num_experts = _pos_int(cfg.get("num_experts"))
@@ -647,55 +1214,125 @@ def _estimate_qwen4_from_config(
     params_per_expert = 3 * hidden_size * moe_inter
     trunk_scale = (num_layers * hidden_size * hidden_size) / float(_QWEN4_REF_TRUNK_UNITS)
 
-    qcfg = cfg.get("quantization") or cfg.get("quantization_config")
-    qmap = qcfg if isinstance(qcfg, Mapping) else {}
-    bits = _pos_int(qmap.get("bits"))
-    if bits in (2, 3, 4, 5, 6, 8):
-        gs = _pos_int(qmap.get("group_size")) or 64
-        bpw = float(bits) + (32.0 / float(gs))
-    elif str(qmap.get("quant_method") or "").strip().lower() == "fp8":
-        bpw = 8.0
-    elif str(cfg.get("torch_dtype") or cfg.get("dtype") or "").strip().lower() in (
-        "bfloat16",
-        "float16",
-        "bf16",
-        "fp16",
-    ):
-        bpw = 16.0
+    omx = cfg.get("omx_xort")
+    if isinstance(omx, Mapping) and omx:
+        hot_fmt = str(omx.get("hot_format") or "none").strip().lower()
+        hot_bpw = _QWEN4_HOT_FORMAT_BPW.get(hot_fmt)
+        if hot_bpw is None:
+            return None
+        n_hot = omx.get("n_hot_per_layer")
+        if isinstance(n_hot, list) and len(n_hot) == num_layers and all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= num_experts for v in n_hot
+        ):
+            total_hot = sum(n_hot)
+        elif hot_fmt in _QWEN4_UNIFORM_HOT_FORMATS:
+            total_hot = 0
+        else:
+            return None
+        total_cold = (num_layers * num_experts) - total_hot
+        expert_bytes = int((total_hot * hot_bpw + total_cold * _QWEN4_COLD_XORT_BPW) * params_per_expert / 8.0)
+        cascaded = omx.get("cascaded_repack")
+        raw_trunk = cascaded.get("trunk_bytes") if isinstance(cascaded, Mapping) else None
+        trunk_bytes = _pos_int(raw_trunk) or int(_QWEN4_REF_TRUNK_BYTES * trunk_scale)
+        embed_bpw = 8.5
+        head_bpw = 6.5
     else:
-        return None
-    expert_bytes = int(num_layers * num_experts * params_per_expert * bpw / 8.0)
-    trunk_bpw_scale = (bpw / 4.5) if bpw > 8.5 else 1.0
-    trunk_bytes = int(_QWEN4_REF_TRUNK_BYTES * trunk_scale * trunk_bpw_scale)
-    embed_bpw = max(bpw, 8.5)
-    head_bpw = max(bpw, 6.5)
+        qcfg = cfg.get("quantization") or cfg.get("quantization_config")
+        qmap = qcfg if isinstance(qcfg, Mapping) else {}
+        bits = _pos_int(qmap.get("bits"))
+        if bits in (2, 3, 4, 5, 6, 8):
+            gs = _pos_int(qmap.get("group_size")) or 64
+            bpw = float(bits) + (32.0 / float(gs))
+        elif str(qmap.get("quant_method") or "").strip().lower() == "fp8":
+            bpw = 8.0
+        elif str(cfg.get("torch_dtype") or cfg.get("dtype") or "").strip().lower() in (
+            "bfloat16",
+            "float16",
+            "bf16",
+            "fp16",
+        ):
+            bpw = 16.0
+        else:
+            return None
+        expert_bytes = int(num_layers * num_experts * params_per_expert * bpw / 8.0)
+        trunk_bpw_scale = (bpw / 4.5) if bpw > 8.5 else 1.0
+        trunk_bytes = int(_QWEN4_REF_TRUNK_BYTES * trunk_scale * trunk_bpw_scale)
+        embed_bpw = max(bpw, 8.5)
+        head_bpw = max(bpw, 6.5)
+
+    if overlay.replaced_moe_layers:
+        replaced_cnt = sum(1 for li in overlay.replaced_moe_layers if 0 <= li < num_layers)
+        if replaced_cnt > 0:
+            expert_bytes = int(expert_bytes * (1.0 - (replaced_cnt / float(num_layers)))) + overlay.moe_overlay_bytes
+    elif overlay.moe_overlay_bytes > 0:
+        expert_bytes += overlay.moe_overlay_bytes
+
+    # Dense overlays replace existing trunk linear weights in place; avoid double-counting them
+    # when base shard headers are unavailable while staying conservative (never under-estimating).
+    if overlay.replaced_dense_stems and overlay.dense_overlay_bytes > 0:
+        trunk_bytes = max(trunk_bytes, overlay.dense_overlay_bytes)
+    if overlay.other_overlay_bytes > 0:
+        trunk_bytes += overlay.other_overlay_bytes
 
     embed_bytes = 0 if mmap_emb else int(vocab_size * hidden_size * embed_bpw / 8.0)
     if resident_head:
         head_bytes = int(vocab_size * hidden_size * head_bpw / 8.0)
+    elif bw_cfg is not None and hi4_resident:
+        head_bytes = int(vocab_size * hidden_size * 4.5 / 8.0)
     else:
         head_bytes = 0
 
-    extra_bytes = 0
-    if not ple_mmap:
-        ple_ids = cfg.get("ple_layer_ids")
-        if isinstance(ple_ids, list) and ple_ids:
-            n_ple = len(ple_ids)
-            ngram_base = _pos_int(cfg.get("ngram_vocab_size_base"))
-            ple_dim = _pos_int(cfg.get("ple_embed_dim"))
-            if ngram_base is not None and ple_dim is not None:
-                # 4-bit g=32 n-gram PLE tables with BF16 scales/biases (~5.0 bpw).
-                extra_bytes += int(n_ple * ngram_base * ple_dim * (5.0 / 8.0))
-            else:
-                extra_bytes += n_ple * _QWEN4_REF_PLE_BYTES
+    vision_bytes = 0
     if load_vision and isinstance(cfg.get("vision_config"), Mapping) and cfg["vision_config"]:
         if not bool(cfg.get("language_model_only", False)):
-            extra_bytes += _QWEN4_REF_VISION_BYTES
-    if load_mtp_eager and (cfg.get("mtp") or _pos_int(cfg.get("mtp_num_hidden_layers"))):
-        n_mtp = _pos_int(cfg.get("mtp_num_hidden_layers")) or 1
-        extra_bytes += n_mtp * _QWEN4_REF_MTP_BYTES
+            vision_bytes = _QWEN4_REF_VISION_BYTES
 
-    return expert_bytes + trunk_bytes + embed_bytes + head_bytes + extra_bytes
+    ple_bytes = 0
+    ple_ids = cfg.get("ple_layer_ids")
+    if isinstance(ple_ids, list) and ple_ids:
+        n_ple = len(ple_ids)
+        ngram_base = _pos_int(cfg.get("ngram_vocab_size_base"))
+        ple_dim = _pos_int(cfg.get("ple_embed_dim"))
+        if ngram_base is not None and ple_dim is not None:
+            # 4-bit g=32 n-gram PLE tables with BF16 scales/biases (~5.0 bpw).
+            ple_bytes = int(n_ple * ngram_base * ple_dim * (5.0 / 8.0))
+        else:
+            ple_bytes = n_ple * _QWEN4_REF_PLE_BYTES
+
+    mtp_bytes = 0
+    if cfg.get("mtp") or _pos_int(cfg.get("mtp_num_hidden_layers")):
+        n_mtp = _pos_int(cfg.get("mtp_num_hidden_layers")) or 1
+        mtp_bytes = n_mtp * _QWEN4_REF_MTP_BYTES
+
+    return expert_bytes + trunk_bytes + embed_bytes + head_bytes + vision_bytes, ple_bytes, mtp_bytes
+
+
+def _estimate_qwen4_from_config(
+    cfg: Mapping[str, Any],
+    *,
+    load_vision: bool,
+    load_mtp_eager: bool,
+    ple_mmap: bool,
+    mmap_emb: bool,
+    resident_head: bool,
+    hi4_resident: bool,
+    bw_cfg: Mapping[str, Any] | None,
+    overlay: _Qwen4OverlayInfo,
+) -> int | None:
+    """Estimate resident Qwen4 weight bytes analytically from `config.json` when shards are absent."""
+    comp = _estimate_qwen4_components_from_config(
+        cfg,
+        load_vision=load_vision,
+        mmap_emb=mmap_emb,
+        resident_head=resident_head,
+        hi4_resident=hi4_resident,
+        bw_cfg=bw_cfg,
+        overlay=overlay,
+    )
+    if comp is None:
+        return None
+    base_bytes, ple_bytes, mtp_bytes = comp
+    return base_bytes + (mtp_bytes if load_mtp_eager else 0) + (0 if ple_mmap else ple_bytes)
 
 
 def _estimate_qwen4_dir_approx_ram_gb(model_dir: Path, factory_kwargs: Mapping[str, Any]) -> float | None:
@@ -705,30 +1342,53 @@ def _estimate_qwen4_dir_approx_ram_gb(model_dir: Path, factory_kwargs: Mapping[s
     (
         load_vision,
         load_mtp_eager,
-        ple_mmap,
         mmap_emb,
         resident_head,
+        hi4_resident,
         low_mem,
-    ) = _qwen4_residency_flags(cfg, factory_kwargs)
-    resident_bytes = _estimate_qwen4_from_headers(
+        bw_cfg,
+    ) = _qwen4_non_ple_residency_flags(cfg, factory_kwargs)
+    overlay = _load_qwen4_overlay_info(factory_kwargs)
+    components = _estimate_qwen4_components_from_headers(
         model_dir,
         load_vision=load_vision,
-        load_mtp_eager=load_mtp_eager,
-        ple_mmap=ple_mmap,
         mmap_emb=mmap_emb,
         resident_head=resident_head,
+        hi4_resident=hi4_resident,
+        bw_cfg=bw_cfg,
+        overlay=overlay,
     )
-    if resident_bytes is None:
-        resident_bytes = _estimate_qwen4_from_config(
+    if components is None:
+        components = _estimate_qwen4_components_from_config(
             cfg,
             load_vision=load_vision,
-            load_mtp_eager=load_mtp_eager,
-            ple_mmap=ple_mmap,
             mmap_emb=mmap_emb,
             resident_head=resident_head,
+            hi4_resident=hi4_resident,
+            bw_cfg=bw_cfg,
+            overlay=overlay,
         )
-    if resident_bytes is None:
+    if components is None:
         return None
+    base_bytes, ple_bytes, mtp_bytes = components
+    (
+        _,
+        _,
+        ple_mmap,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = _qwen4_residency_flags(
+        cfg,
+        factory_kwargs,
+        weights_bytes=base_bytes,
+        ple_bytes=ple_bytes,
+        mtp_bytes=mtp_bytes,
+        overlay=overlay,
+    )
+    resident_bytes = base_bytes + (mtp_bytes if load_mtp_eager else 0) + (0 if ple_mmap else ple_bytes)
     overhead = _QWEN4_OVERHEAD_LOW_MEM_GIB if low_mem else _QWEN4_OVERHEAD_STANDARD_GIB
     return max(0.5, round((resident_bytes / _GIB) + overhead, 2))
 

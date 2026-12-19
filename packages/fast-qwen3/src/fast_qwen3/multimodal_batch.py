@@ -6,6 +6,7 @@ so neither duplicates ragged prefill, ViT frame bucketing, MRoPE decode, or cach
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 import inspect
 import math
@@ -24,6 +25,7 @@ from fast_shared.grammar import (
     compute_loop_breaker_penalties,
     consume_tokens_non_poisoning,
     detect_catastrophic_token_loop,
+    resolve_grammar_termination,
     safe_argmax_1d,
     sample_unconstrained,
 )
@@ -34,7 +36,16 @@ from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_in
 
 from .kernels import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
 from .model import DeltaSlotCache, GrowingKVCache, compact_hybrid_cache
+from .static_varlen import (
+    can_use_static_varlen_for_cache,
+    forward_hidden_static_varlen,
+    plan_static_varlen_step,
+    resolve_static_ff_coalesce_budget,
+    resolve_static_ff_coalesce_max,
+    static_cache_sparse_capacity,
+)
 from .multimodal_rolling import (
+    _encode_multimodal_vision_inputs,
     build_ragged_attn_mask,
     rollback_gdn_batched,
     rolling_multimodal_generate,
@@ -53,9 +64,19 @@ def default_wave_token_budget() -> int:
     return 16384 if host_phys_memory_gb() <= 28.0 else 24576
 
 
-def _stats_to_telemetry(top1_val: float, top2_val: float, lse: float) -> dict[str, float]:
-    """Convert `(top1_val, top2_val, lse)` GPU argmax scalars to a step telemetry dict."""
-    lp, margin = stats_to_logprob_margin(float(top1_val), float(top2_val), float(lse))
+def _stats_to_telemetry(
+    top1_val: float,
+    top2_val: float,
+    lse: float,
+    nll_top1: float | None = None,
+) -> dict[str, float]:
+    """Convert `(top1_val, top2_val, lse[, nll_top1])` GPU argmax scalars to a step telemetry dict."""
+    lp, margin = stats_to_logprob_margin(
+        float(top1_val),
+        float(top2_val),
+        float(lse),
+        None if nll_top1 is None else float(nll_top1),
+    )
     return {
         "logprob": lp,
         "prob": math.exp(max(-60.0, min(0.0, lp))),
@@ -365,7 +386,7 @@ def _make_hybrid_cache(
                         bits=qc.bits,
                         group_size=qc.group_size,
                         use_quarot=qc.use_quarot,
-                        bf16_window=(want_win),
+                        bf16_window=(want_win and entry.kv_sketch_k is None),
                     )
     if verify_strategy is not None and not (supports_vs or has_var_kw):
         from .gdn_kernels import ReplaySsmRingBuffer
@@ -468,8 +489,20 @@ def batched_multimodal_generate(
     mrope_section: tuple[int, int, int] | None = None,
     detect_loops: bool | Sequence[bool] = False,
     loop_check_interval: int = 64,
+    host_mem_gb: float | None = None,
+    release_images_post_vit: bool = False,
+    deterministic: bool = False,
+    ff_coalesce_max_tokens: int | None = None,
+    ff_coalesce_token_budget: int | None = None,
+    script_slice_eligible: Sequence[bool] | None = None,
+    script_head_k: int | None = None,
+    script_fallback_margin: float = 4.0,
+    script_byte_fallback_ids: AbstractSet[int] = frozenset(),
 ) -> tuple[list[BatchedMMItemResult], dict[str, Any]]:
     """Run grid-bucketed ViT + 3D MRoPE chunked prefill + active-compacted or rolling decode."""
+    eff_det = bool(deterministic) or bool(getattr(lm, "_deterministic_dispatch", False))
+    eff_ff_coalesce_max = resolve_static_ff_coalesce_max(ff_coalesce_max_tokens)
+    resolve_static_ff_coalesce_budget(ff_coalesce_token_budget, batch_size=max(1, int(batch_size)))
     n_items = len(images_per_item)
     if n_items == 0:
         return [], {
@@ -480,6 +513,10 @@ def batched_multimodal_generate(
             "prefill_ms": 0.0,
             "decode_ms": 0.0,
             "dropped_visual_tokens": 0,
+            "llm_steps": 0,
+            "ff_coalesced_tokens": 0,
+            "static_varlen_steps": 0,
+            "static_ff_coalesce_max": int(eff_ff_coalesce_max),
         }
 
     rolling_req = rolling is True or (isinstance(rolling, str) and rolling.strip().lower() == "auto")
@@ -521,96 +558,54 @@ def batched_multimodal_generate(
             max_pixels=max_pixels,
             min_pixels_per_item=min_pixels_per_item,
             max_pixels_per_item=max_pixels_per_item,
+            host_mem_gb=host_mem_gb,
             collect_telemetry=collect_telemetry,
             detect_loops=detect_loops,
             loop_check_interval=loop_check_interval,
+            release_images_post_vit=release_images_post_vit,
+            script_slice_eligible=script_slice_eligible,
+            script_head_k=script_head_k,
+            script_fallback_margin=script_fallback_margin,
+            script_byte_fallback_ids=script_byte_fallback_ids,
         )
+
+    if hasattr(lm, "set_leading_vocab_slice"):
+        lm.set_leading_vocab_slice(False)
 
     if min_pixels_per_item is not None and len(min_pixels_per_item) != n_items:
         raise ValueError(f"Expected {n_items} min_pixels_per_item entries, got {len(min_pixels_per_item)}")
     if max_pixels_per_item is not None and len(max_pixels_per_item) != n_items:
         raise ValueError(f"Expected {n_items} max_pixels_per_item entries, got {len(max_pixels_per_item)}")
+    if script_slice_eligible is not None and len(script_slice_eligible) != n_items:
+        raise ValueError(f"Expected {n_items} script_slice_eligible entries, got {len(script_slice_eligible)}")
 
     patch_sz = int(getattr(getattr(vision_model, "cfg", None), "patch_size", 16))
     tps = int(getattr(getattr(vision_model, "cfg", None), "temporal_patch_size", 2))
     merge_sz = int(getattr(getattr(vision_model, "cfg", None), "spatial_merge_size", 2))
-    block_sz = patch_sz * merge_sz
+    eff_host_gb = float(host_mem_gb) if host_mem_gb is not None else float(host_phys_memory_gb())
 
-    # 1. Preprocess every item's image list into CPU QwenVisionInputs
-    flat_slots: list[tuple[int, int, QwenVisionInputs]] = []
-    item_vins: list[list[QwenVisionInputs]] = [[] for _ in range(n_items)]
-    item_keep_masks: list[list[np.ndarray | None]] = [[] for _ in range(n_items)]
-    for i, imgs in enumerate(images_per_item):
-        if not imgs:
-            continue
-        item_min_px = (
-            int(min_pixels_per_item[i])
-            if (min_pixels_per_item is not None and min_pixels_per_item[i] is not None)
-            else int(min_pixels)
-        )
-        item_max_px = (
-            int(max_pixels_per_item[i])
-            if (max_pixels_per_item is not None and max_pixels_per_item[i] is not None)
-            else int(max_pixels)
-        )
-        for j, im in enumerate(imgs):
-            pil_im = load_image(im)
-            vi = build_qwen_vision_inputs(
-                pil_im,
-                patch_size=patch_sz,
-                temporal_patch_size=tps,
-                merge_size=merge_sz,
-                min_pixels=item_min_px,
-                max_pixels=item_max_px,
-            )
-            item_vins[i].append(vi)
-            flat_slots.append((i, j, vi))
-            km_or_none: np.ndarray | None = None
-            if (
-                drop_white_patches
-                and block_sz > 0
-                and vi.resized_height > 0
-                and vi.resized_width > 0
-                and (vi.resized_height % block_sz) == 0
-                and (vi.resized_width % block_sz) == 0
-                and ((vi.resized_height // block_sz) * (vi.resized_width // block_sz)) == vi.num_visual_tokens
-            ):
-                km = compute_safe_white_patch_keep_mask(
-                    pil_im,
-                    vi.resized_height,
-                    vi.resized_width,
-                    patch_size=patch_sz,
-                    merge_size=merge_sz,
-                )
-                if int(km.sum()) < vi.num_visual_tokens:
-                    km_or_none = km
-            item_keep_masks[i].append(km_or_none)
-
-    # 2. Uniform-grid batched ViT encoding (B <= 16 frames per call)
-    t_vit0 = time.perf_counter()
-    vis_feats: list[list[mx.array | None]] = [[None] * len(item_vins[i]) for i in range(n_items)]
-    if flat_slots:
-        if vision_model is None:
-            raise ValueError("vision_model is required when images are provided")
-        groups: dict[tuple[int, int, int], list[tuple[int, int, QwenVisionInputs]]] = {}
-        for rec in flat_slots:
-            groups.setdefault(rec[2].grid_thw, []).append(rec)
-        vit_sub_cap = max(1, min(int(batch_size), 16))
-        for recs in groups.values():
-            for s in range(0, len(recs), vit_sub_cap):
-                sub = recs[s : s + vit_sub_cap]
-                px_cat = mx.array(np.concatenate([r[2].pixel_values for r in sub], axis=0))
-                grids = [r[2].grid_thw for r in sub]
-                vf = vision_model(px_cat, grids)
-                mx.eval(vf)  # guard: allow-eval
-                cursor = 0
-                for it_i, im_j, vi in sub:
-                    nv = vi.num_visual_tokens
-                    vis_feats[it_i][im_j] = vf[cursor : cursor + nv, :]
-                    cursor += nv
-        mx.synchronize()
-    total_vit_ms = (time.perf_counter() - t_vit0) * 1000.0
-    total_vis_toks = max(1, sum(vi.num_visual_tokens for _, _, vi in flat_slots))
+    # 1-2. Grid-bucketed ViT with bounded sub-batches and immediate post-ViT pixel_values release
+    vis_feats, item_vis_meta, raw_keep_masks, total_vit_ms, total_vis_toks = _encode_multimodal_vision_inputs(
+        images_per_item=images_per_item,
+        vision_model=vision_model,
+        batch_size=batch_size,
+        host_mem_gb=eff_host_gb,
+        patch_sz=patch_sz,
+        tps=tps,
+        merge_sz=merge_sz,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+        min_pixels_per_item=min_pixels_per_item,
+        max_pixels_per_item=max_pixels_per_item,
+        drop_white_patches=drop_white_patches,
+        keep_mask_fn=compute_safe_white_patch_keep_mask,
+        release_images_post_vit=release_images_post_vit,
+        load_image_fn=load_image,
+        build_vision_inputs_fn=build_qwen_vision_inputs,
+    )
+    item_keep_masks: list[list[np.ndarray | None]] = (
+        raw_keep_masks if raw_keep_masks is not None else [[] for _ in range(n_items)]
+    )
 
     # 3. Expand prompts + fold upfront_ff BEFORE MRoPE & embedding assembly
     ans_all: list[list[int]] = [[] for _ in range(n_items)]
@@ -627,7 +622,7 @@ def batched_multimodal_generate(
 
     pending_meta: list[tuple[int, list[int], list[tuple[int, int]], int, mx.array, mx.array]] = []
     for i in range(n_items):
-        counts_i = [vi.num_visual_tokens for vi in item_vins[i]]
+        counts_i = [nv for nv, _grid in item_vis_meta[i]]
         p_ids, v_spans = prompt_builder(i, counts_i)
         raw_len_i = len(p_ids)
         prompt_len_raw[i] = raw_len_i
@@ -644,15 +639,25 @@ def batched_multimodal_generate(
                 up_clean.append(ti)
         if len(up_clean) >= max_tokens:
             ans_all[i] = up_clean[:max_tokens]
-            is_ok = len(up_clean) == max_tokens and (
-                hit_stop_up or (m_i is not None and m_i.is_stopped() and m_i.is_accepting())
+            term_up = resolve_grammar_termination(
+                m_i,
+                emitted_len=len(up_clean),
+                max_tokens=max_tokens,
+                hit_eos=hit_stop_up,
             )
-            hit_eos_all[i] = hit_stop_up
-            hit_max_all[i] = not is_ok
+            hit_max_all[i] = term_up != "stop"
+            hit_eos_all[i] = hit_stop_up and (not hit_max_all[i])
             continue
         if hit_stop_up or (m_i is not None and m_i.is_stopped()):
             ans_all[i] = up_clean
-            hit_eos_all[i] = hit_stop_up
+            term_up = resolve_grammar_termination(
+                m_i,
+                emitted_len=len(up_clean),
+                max_tokens=max_tokens,
+                hit_eos=hit_stop_up,
+            )
+            hit_max_all[i] = term_up != "stop"
+            hit_eos_all[i] = hit_stop_up and (not hit_max_all[i])
             continue
         if up_clean:
             ans_all[i] = list(up_clean)
@@ -660,7 +665,7 @@ def batched_multimodal_generate(
 
         pos_3d, rope_delta = compute_mrope_positions(
             p_ids,
-            image_grid_thw=[vi.grid_thw for vi in item_vins[i]],
+            image_grid_thw=[grid for _nv, grid in item_vis_meta[i]],
             image_token_id=int(image_token_id),
             spatial_merge_size=merge_sz,
         )
@@ -734,7 +739,9 @@ def batched_multimodal_generate(
     )
 
     rngs_all = [
-        np.random.default_rng(int(slot_seeds[i])) if (slot_seeds is not None and slot_seeds[i] is not None) else None
+        np.random.default_rng(int(slot_seeds[i]))
+        if (slot_seeds is not None and slot_seeds[i] is not None)
+        else (np.random.default_rng(i) if eff_det else None)
         for i in range(n_items)
     ]
     tels_all: list[list[dict[str, float]] | None] = [
@@ -745,6 +752,9 @@ def batched_multimodal_generate(
     pf_ms_total = 0.0
     dec_ms_total = 0.0
     compactions = 0
+    llm_steps_total = 0
+    ff_coalesced_tokens_total = 0
+    static_varlen_steps_total = 0
     detect_loops_all = _normalize_detect_loops(detect_loops, n_items)
     eff_loop_interval = max(16, int(loop_check_interval))
     next_loop_check_all = [eff_loop_interval] * n_items
@@ -908,7 +918,12 @@ def batched_multimodal_generate(
                         rows_tok[r] = int(new_to_old[top1])
                         if stats_rows is not None:
                             s_row = stats_rows[pos]
-                            rows_tel[r] = _stats_to_telemetry(s_row[0], s_row[1], s_row[2])
+                            rows_tel[r] = _stats_to_telemetry(
+                                s_row[0],
+                                s_row[1],
+                                s_row[2],
+                                s_row[3] if len(s_row) > 3 else None,
+                            )
                     else:
                         row_f32 = l_slice[pos].astype(mx.float32)  # guard: allow-fp32
                         mx.eval(row_f32)  # guard: allow-eval
@@ -929,11 +944,15 @@ def batched_multimodal_generate(
             pf_ms_item[r_w[0]] = pf_ms_w / max(1, b_sz)
 
         del wave_embeds, wave_cos, wave_sin, emb_rows, cos_rows, sin_rows, slot_cur_h
+        for r_w in wave:
+            vis_feats[r_w[0]] = []
 
         t_dec0 = time.perf_counter()
         done_w = [False] * b_sz
         pending_q: list[list[int]] = [[] for _ in range(b_sz)]
         true_pos = [len(r[1]) + int(r[3]) for r in wave]
+        kv_local_pos = list(prompt_lens)
+        cur_h_pos: dict[int, int] = {r: r for r in range(b_sz)}
         kv_cursor = max_s
         any_ragged_live = any_ragged
         suf_end_arr = (
@@ -941,6 +960,19 @@ def batched_multimodal_generate(
             if any_ragged_live
             else None
         )
+        wave_has_grammar = any(
+            matchers_all[r_w[0]] is not None or tgrams_all[r_w[0]] is not None for r_w in wave
+        )
+        eff_ff_coalesce_budget = resolve_static_ff_coalesce_budget(
+            ff_coalesce_token_budget, batch_size=b_sz
+        )
+        use_static_varlen = bool(
+            eff_ff_coalesce_max > 1
+            and b_sz > 1
+            and wave_has_grammar
+            and can_use_static_varlen_for_cache(cache, model=lm, any_ragged=any_ragged)
+        )
+        sparse_cap_w = static_cache_sparse_capacity(cache) if use_static_varlen else None
 
         def _advance_slot_token(
             w_i: int,
@@ -956,10 +988,27 @@ def batched_multimodal_generate(
             tg_i = tgrams_all[orig_i]
             if len(ans_all[orig_i]) >= max_tokens:
                 done_w[w_i] = True
-                hit_max_all[orig_i] = not (m_i is not None and m_i.is_stopped() and m_i.is_accepting())
+                hit_max_all[orig_i] = (
+                    resolve_grammar_termination(
+                        m_i,
+                        emitted_len=len(ans_all[orig_i]),
+                        max_tokens=max_tokens,
+                        hit_eos=False,
+                    )
+                    != "stop"
+                )
                 return
             if m_i is not None and m_i.is_stopped():
                 done_w[w_i] = True
+                hit_max_all[orig_i] = (
+                    resolve_grammar_termination(
+                        m_i,
+                        emitted_len=len(ans_all[orig_i]),
+                        max_tokens=max_tokens,
+                        hit_eos=False,
+                    )
+                    != "stop"
+                )
                 return
 
             if fast_tok is not None:
@@ -988,7 +1037,17 @@ def batched_multimodal_generate(
                 )
             if tid in stop_ids:
                 done_w[w_i] = True
-                hit_eos_all[orig_i] = True
+                if m_i is not None:
+                    hit_max_all[orig_i] = (
+                        resolve_grammar_termination(
+                            m_i,
+                            emitted_len=len(ans_all[orig_i]),
+                            max_tokens=max_tokens,
+                            hit_eos=True,
+                        )
+                        != "stop"
+                    )
+                hit_eos_all[orig_i] = not hit_max_all[orig_i]
                 return
             if tel is not None and tels_all[orig_i] is not None:
                 tels_all[orig_i].append(tel)  # type: ignore[union-attr]
@@ -1001,9 +1060,28 @@ def batched_multimodal_generate(
                     m_i, [tid], allow_guard_fail_open=True, vocab_size=vsz_mm
                 ):
                     done_w[w_i] = True
+                    hit_max_all[orig_i] = (
+                        resolve_grammar_termination(
+                            m_i,
+                            emitted_len=len(ans_all[orig_i]),
+                            max_tokens=max_tokens,
+                            hit_eos=False,
+                            consume_ok=False,
+                        )
+                        != "stop"
+                    )
                     return
                 if m_i.is_stopped():
                     done_w[w_i] = True
+                    hit_max_all[orig_i] = (
+                        resolve_grammar_termination(
+                            m_i,
+                            emitted_len=len(ans_all[orig_i]),
+                            max_tokens=max_tokens,
+                            hit_eos=False,
+                        )
+                        != "stop"
+                    )
                     return
                 if len(ans_all[orig_i]) >= max_tokens:
                     done_w[w_i] = True
@@ -1017,16 +1095,28 @@ def batched_multimodal_generate(
                     if len(ans_all[orig_i]) + len(ff_clean) >= max_tokens:
                         break
                     ff_clean.append(fti)
+                ff_consume_ok = True
                 if ff_clean:
                     if consume_tokens_non_poisoning(
                         m_i, ff_clean, allow_guard_fail_open=True, vocab_size=vsz_mm
                     ):
                         ans_all[orig_i].extend(ff_clean)
                     else:
+                        ff_consume_ok = False
                         ff_clean = []
                 if stopped_ff or m_i.is_stopped():
                     done_w[w_i] = True
-                    hit_eos_all[orig_i] = stopped_ff
+                    hit_max_all[orig_i] = (
+                        resolve_grammar_termination(
+                            m_i,
+                            emitted_len=len(ans_all[orig_i]),
+                            max_tokens=max_tokens,
+                            hit_eos=stopped_ff,
+                            consume_ok=ff_consume_ok,
+                        )
+                        != "stop"
+                    )
+                    hit_eos_all[orig_i] = stopped_ff and (not hit_max_all[orig_i])
                     return
             elif tg_i is not None:
                 delta_str = tokenizer.decode([tid], skip_special_tokens=False)
@@ -1067,7 +1157,7 @@ def batched_multimodal_generate(
                 _advance_slot_token(
                     live_rows[r],
                     cur_logits_map.get(r),
-                    cur_h[r],
+                    cur_h[cur_h_pos[r]],
                     fast_tok=cur_tok_map.get(r),
                     fast_tel=cur_tel_map.get(r),
                 )
@@ -1092,76 +1182,136 @@ def batched_multimodal_generate(
                     )
                     compactions += 1
 
-            step_w = min(len(pending_q[live_rows[r]]) for r in alive_r)
-            step_rows: list[list[int]] = []
-            for r in range(cur_b):
-                w_i = live_rows[r]
-                if done_w[w_i] or not pending_q[w_i]:
-                    step_rows.append([pad_token_id] * step_w)
-                else:
-                    step_rows.append(pending_q[w_i][:step_w])
-                    del pending_q[w_i][:step_w]
-
-            step_inp = mx.array(step_rows, dtype=mx.int32)
-            kv_prev = kv_cursor
-            kv_now = kv_prev + step_w
-            kv_cursor = kv_now
-
-            p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
-            r_trig_s = lm.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
-            if any_ragged_live:
-                assert suf_end_arr is not None
-                k_pos = mx.arange(kv_now, dtype=mx.int32)[None, None, None, :]
-                in_pad = (k_pos >= suf_end_arr) & (k_pos < max_s)
-                if step_w == 1:
-                    allow = ~in_pad
-                else:
-                    q_kv = mx.arange(step_w, dtype=mx.int32)[None, None, :, None] + kv_prev
-                    allow = (~in_pad) & (k_pos <= q_kv)
-                d_mask_s: str | mx.array = mx.where(
-                    allow,
-                    mx.array(0.0, dtype=mx.bfloat16),
-                    mx.array(-float("inf"), dtype=mx.bfloat16),
+            if use_static_varlen:
+                q_lens_act = [len(pending_q[live_rows[r]]) for r in alive_r]
+                row_caps_act = (
+                    [sparse_cap_w - kv_local_pos[live_rows[r]] for r in alive_r]
+                    if sparse_cap_w is not None
+                    else None
                 )
-            else:
-                d_mask_s = "causal"
-
-            v_scale_s = (
-                mx.array(
-                    [[[0.0] if done_w[live_rows[r]] else [1.0]] * step_w for r in range(cur_b)],
-                    dtype=mx.bfloat16,
+                step_lens = plan_static_varlen_step(
+                    q_lens_act,
+                    max_tokens_per_row=eff_ff_coalesce_max,
+                    token_budget=eff_ff_coalesce_budget,
+                    row_rem_caps=row_caps_act,
                 )
-                if len(alive_r) < cur_b
-                else None
-            )
-            sh = lm.forward_hidden(
-                step_inp,
-                cache,
-                valid_token_scale=v_scale_s,
-                attn_mask=d_mask_s,
-                rope_trig=r_trig_s,
-            )
-            cur_h = sh[:, -1, :]
-            need_next_r = [
-                r for r, w_i in enumerate(live_rows) if not done_w[w_i] and not pending_q[w_i]
-            ]
-            cur_tok_map = {}
-            cur_tel_map = {}
-            cur_logits_map = {}
-            if not need_next_r:
-                mx.eval(cur_h)  # guard: allow-eval
-            elif len(need_next_r) == cur_b:
-                sl_all = lm.project_logits(cur_h[:, None, :])[:, 0, :]
-                cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_all, need_next_r)
+                flat_toks: list[int] = []
+                for pos, r in enumerate(alive_r):
+                    w_i = live_rows[r]
+                    lr = step_lens[pos]
+                    flat_toks.extend(pending_q[w_i][:lr])
+                    del pending_q[w_i][:lr]
+                kv_ends_live = [kv_local_pos[w_i] for w_i in live_rows]
+                rope_starts_act = [true_pos[live_rows[r]] for r in alive_r]
+                cur_h = forward_hidden_static_varlen(
+                    lm,
+                    cache,
+                    flat_toks,
+                    active_rows=alive_r,
+                    step_lens=step_lens,
+                    kv_local_ends=kv_ends_live,
+                    rope_start_positions=rope_starts_act,
+                    cur_b=cur_b,
+                )
+                cur_h_pos = {r: pos for pos, r in enumerate(alive_r)}
+                llm_steps_total += 1
+                static_varlen_steps_total += 1
+                ff_coalesced_tokens_total += sum(lr - 1 for lr in step_lens)
+                for pos, r in enumerate(alive_r):
+                    w_i = live_rows[r]
+                    lr = step_lens[pos]
+                    kv_local_pos[w_i] += lr
+                    true_pos[w_i] += lr
+                need_next_r = [
+                    r for r in alive_r if not done_w[live_rows[r]] and not pending_q[live_rows[r]]
+                ]
+                cur_tok_map = {}
+                cur_tel_map = {}
+                cur_logits_map = {}
+                if not need_next_r:
+                    mx.eval(cur_h)  # guard: allow-eval
+                elif len(need_next_r) == len(alive_r):
+                    sl_all = lm.project_logits(cur_h[:, None, :])[:, 0, :]
+                    cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_all, need_next_r)
+                else:
+                    idx_mx = mx.array([cur_h_pos[r] for r in need_next_r], dtype=mx.int32)
+                    sub_h = mx.take(cur_h, idx_mx, axis=0)[:, None, :]
+                    sl_sub = lm.project_logits(sub_h)[:, 0, :]
+                    cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_sub, need_next_r)
             else:
-                idx_mx = mx.array(need_next_r, dtype=mx.int32)
-                sub_h = mx.take(cur_h, idx_mx, axis=0)[:, None, :]
-                sl_sub = lm.project_logits(sub_h)[:, 0, :]
-                cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_sub, need_next_r)
+                step_w = min(len(pending_q[live_rows[r]]) for r in alive_r)
+                step_rows: list[list[int]] = []
+                for r in range(cur_b):
+                    w_i = live_rows[r]
+                    if done_w[w_i] or not pending_q[w_i]:
+                        step_rows.append([pad_token_id] * step_w)
+                    else:
+                        step_rows.append(pending_q[w_i][:step_w])
+                        del pending_q[w_i][:step_w]
 
-            for w_i in live_rows:
-                if not done_w[w_i]:
-                    true_pos[w_i] += step_w
+                step_inp = mx.array(step_rows, dtype=mx.int32)
+                kv_prev = kv_cursor
+                kv_now = kv_prev + step_w
+                kv_cursor = kv_now
+
+                p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
+                r_trig_s = lm.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
+                if any_ragged_live:
+                    assert suf_end_arr is not None
+                    k_pos = mx.arange(kv_now, dtype=mx.int32)[None, None, None, :]
+                    in_pad = (k_pos >= suf_end_arr) & (k_pos < max_s)
+                    if step_w == 1:
+                        allow = ~in_pad
+                    else:
+                        q_kv = mx.arange(step_w, dtype=mx.int32)[None, None, :, None] + kv_prev
+                        allow = (~in_pad) & (k_pos <= q_kv)
+                    d_mask_s: str | mx.array = mx.where(
+                        allow,
+                        mx.array(0.0, dtype=mx.bfloat16),
+                        mx.array(-float("inf"), dtype=mx.bfloat16),
+                    )
+                else:
+                    d_mask_s = "causal"
+
+                v_scale_s = (
+                    mx.array(
+                        [[[0.0] if done_w[live_rows[r]] else [1.0]] * step_w for r in range(cur_b)],
+                        dtype=mx.bfloat16,
+                    )
+                    if len(alive_r) < cur_b
+                    else None
+                )
+                sh = lm.forward_hidden(
+                    step_inp,
+                    cache,
+                    valid_token_scale=v_scale_s,
+                    attn_mask=d_mask_s,
+                    rope_trig=r_trig_s,
+                )
+                cur_h = sh[:, -1, :]
+                cur_h_pos = {r: r for r in range(cur_b)}
+                llm_steps_total += 1
+                ff_coalesced_tokens_total += len(alive_r) * (step_w - 1)
+                need_next_r = [
+                    r for r, w_i in enumerate(live_rows) if not done_w[w_i] and not pending_q[w_i]
+                ]
+                cur_tok_map = {}
+                cur_tel_map = {}
+                cur_logits_map = {}
+                if not need_next_r:
+                    mx.eval(cur_h)  # guard: allow-eval
+                elif len(need_next_r) == cur_b:
+                    sl_all = lm.project_logits(cur_h[:, None, :])[:, 0, :]
+                    cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_all, need_next_r)
+                else:
+                    idx_mx = mx.array(need_next_r, dtype=mx.int32)
+                    sub_h = mx.take(cur_h, idx_mx, axis=0)[:, None, :]
+                    sl_sub = lm.project_logits(sub_h)[:, 0, :]
+                    cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_sub, need_next_r)
+
+                for w_i in live_rows:
+                    if not done_w[w_i]:
+                        true_pos[w_i] += step_w
 
         mx.synchronize()
         dec_ms_w = (time.perf_counter() - t_dec0) * 1000.0
@@ -1179,13 +1329,13 @@ def batched_multimodal_generate(
             hit_eos=hit_eos_all[i],
             hit_max_tokens=hit_max_all[i],
             vit_ms=(
-                total_vit_ms * (sum(vi.num_visual_tokens for vi in item_vins[i]) / total_vis_toks)
-                if item_vins[i]
+                total_vit_ms * (sum(nv for nv, _grid in item_vis_meta[i]) / total_vis_toks)
+                if item_vis_meta[i]
                 else 0.0
             ),
             prefill_ms=pf_ms_item[i],
             decode_ms=dec_ms_item[i],
-            image_grids=[vi.grid_thw for vi in item_vins[i]],
+            image_grids=[grid for _nv, grid in item_vis_meta[i]],
             telemetry=tels_all[i],
             dropped_visual_tokens=dropped_vis_all[i],
             evicted_loop=evicted_loop_all[i],
@@ -1205,6 +1355,10 @@ def batched_multimodal_generate(
         "prefill_ms": round(pf_ms_total, 2),
         "decode_ms": round(dec_ms_total, 2),
         "dropped_visual_tokens": int(sum(dropped_vis_all)),
+        "llm_steps": int(llm_steps_total),
+        "ff_coalesced_tokens": int(ff_coalesced_tokens_total),
+        "static_varlen_steps": int(static_varlen_steps_total),
+        "static_ff_coalesce_max": int(eff_ff_coalesce_max),
     }
 
 

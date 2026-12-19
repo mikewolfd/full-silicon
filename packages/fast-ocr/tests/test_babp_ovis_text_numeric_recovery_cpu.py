@@ -1,4 +1,17 @@
-'Pure-CPU tests for'
+"""Pure-CPU tests for `fs-babp` Part B: `fast-ocr` `ovis_engine.py` `output_format="text"` parity.
+
+Verifies that `--scenario verbatim-transcription` (`output_format="text"`) keeps:
+1. Compact-table auto-upscaling (`_resolve_ovis_min_pixels((300, 300), output_format="text") == 262144`)
+   while `output_format="raw"` remains `65536`.
+2. Adaptive `min_pixels` upscaling in both `ocr_image()` and `ocr_images()`.
+3. Apple Vision truncated-amount recovery (`recover_truncated_table_amounts`) in both `ocr_image()`
+   and `ocr_images()`, with `markdown_validation is None` (strictly markdown-only), untouched
+   `raw_text`, disclosed `metadata["table_qa_recovery"]`, and zero leaked HTML/Markdown table markup
+   after `render_plain_tables`.
+4. Vertical split-table detection & retry in both `ocr_image()` and `ocr_images()`, evaluating
+   `retry_res.raw_text` (not plain-rendered `retry_res.text`) so a still-split retry is never
+   falsely accepted and a repaired retry renders clean plain text with zero leaked markup.
+"""
 
 from __future__ import annotations
 

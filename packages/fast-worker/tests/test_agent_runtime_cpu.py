@@ -313,8 +313,13 @@ class FakeCoordinatorClient:
         *,
         older_than_sec: float = 7.0 * 86400.0,
         dry_run: bool = False,
+        vacuum: bool = False,
     ) -> GcResult:
-        return GcResult(dry_run=dry_run, older_than_sec=older_than_sec)
+        return GcResult(
+            dry_run=dry_run,
+            older_than_sec=older_than_sec,
+            vacuumed=bool(vacuum and not dry_run),
+        )
 
     def get_job(self, job_id: str) -> JobRecord:
         with self.lock:
@@ -569,7 +574,7 @@ class MockHandle:
             return [self._pgid]
 
     def pause(self) -> bool:
-        if not self.spec.pausable:
+        if not (self.spec.pausable or getattr(self.spec, "gpu_pausable", False)):
             raise RuntimeError(f"Job {self.spec.job_id} is not pausable")
         with self._lock:
             if not self._running:
@@ -2137,6 +2142,7 @@ def test_render_launchd_plist_and_systemd_unit_and_default_paths(
     assert parsed["Label"] == "com.fast-silicon.fast-worker.agent"
     assert parsed["RunAtLoad"] is True
     assert parsed["KeepAlive"] == {"SuccessfulExit": False}
+    assert parsed["SoftResourceLimits"] == {"NumberOfFiles": 8192}
     assert parsed["ThrottleInterval"] == 5
     assert parsed["ProgramArguments"] == program_args
     assert parsed["EnvironmentVariables"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
@@ -2157,6 +2163,7 @@ def test_render_launchd_plist_and_systemd_unit_and_default_paths(
     assert "Restart=on-failure" in unit_text
     assert "RestartSec=5" in unit_text
     assert "TimeoutStopSec=45" in unit_text
+    assert "LimitNOFILE=8192" in unit_text
     assert "WantedBy=default.target" in unit_text
     assert "OOMScoreAdjust=-" not in unit_text
     assert "OOMScoreAdjust" not in unit_text
@@ -3477,7 +3484,7 @@ def test_pausable_cpu_sigstop_strict_bench_and_sigcont_resume_real_store_and_exe
 def test_derive_node_id_leak_safe_slug_and_lazy_probe_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """leak-safe hardware slug, explicit override passthrough, lazy probe & fallback."""
+    """fs-sgkq: leak-safe hardware slug, explicit override passthrough, lazy probe & fallback."""
     from fast_worker import telemetry as telemetry_mod
 
     secret_host = "private-workstation-99.corp.local"
@@ -3530,7 +3537,7 @@ def test_derive_node_id_leak_safe_slug_and_lazy_probe_fallback(
 
 
 def test_zero_lock_preflight_fail_fast_timeout_and_success(tmp_path: Path) -> None:
-    """preflight fails fast BEFORE eviction, quiescence, or flock, and runs normally on exit 0."""
+    """fs-hv9y: preflight fails fast BEFORE eviction, quiescence, or flock, and runs normally on exit 0."""
     workdir = tmp_path / "job_wd"
     workdir.mkdir()
     lock_file = tmp_path / "held_gpu.lock"
@@ -3730,7 +3737,7 @@ def test_zero_lock_preflight_fail_fast_timeout_and_success(tmp_path: Path) -> No
 def test_discover_cached_weights_filters_readme_only_and_registers_on_boot(
     tmp_path: Path,
 ) -> None:
-    """discover_cached_weights detects real weights, rejects README-only/dangling snapshots."""
+    """fs-hv9y: discover_cached_weights detects real weights, rejects README-only/dangling snapshots."""
     hf_home = tmp_path / "hf_home"
     hub = hf_home / "hub"
 
@@ -3838,7 +3845,7 @@ def test_liveness_forwarding_overrun_cap_flock_holder_and_swap_free(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """overrun cap, flock holder inspection, swap_free_mib, and live heartbeat liveness."""
+    """fs-tvaw: overrun cap, flock holder inspection, swap_free_mib, and live heartbeat liveness."""
     from fast_worker import legacy_lock as legacy_lock_mod
 
     # 1. External flock holder + swap_free_mib forwarded into NodeTelemetry.
@@ -4005,7 +4012,7 @@ def test_liveness_forwarding_overrun_cap_flock_holder_and_swap_free(
 
 
 def test_row61_receipt_git_state_and_valid_row61(tmp_path: Path) -> None:
-    """_probe_git_state + JobReceipt git_head, git_dirty, and valid_row61."""
+    """fs-h6n7: _probe_git_state + JobReceipt git_head, git_dirty, and valid_row61."""
     # Non-git directory fails soft cleanly.
     non_git = tmp_path / "not_a_repo"
     non_git.mkdir()
@@ -4114,7 +4121,7 @@ def test_row61_receipt_git_state_and_valid_row61(tmp_path: Path) -> None:
 
 
 def test_apfs_cow_overlay_and_symlink_escape_rejection(tmp_path: Path) -> None:
-    """overlay_cow_artifacts clones packages/*/{artifacts,build}, rejects symlink escapes, wires into HttpBundleSyncer."""
+    """fs-hv9y: overlay_cow_artifacts clones packages/*/{artifacts,build}, rejects symlink escapes, wires into HttpBundleSyncer."""
     from fast_worker.sync import (
         BundleSecurityError,
         BundleWorkspaceSyncer,
@@ -4211,7 +4218,7 @@ def test_apfs_cow_overlay_and_symlink_escape_rejection(tmp_path: Path) -> None:
 
 
 def test_rsync_artifact_pull_sha256_verification_and_fail_closed_delete(tmp_path: Path) -> None:
-    """pull_artifacts_rsync + SHA-256 verification (pass, mismatch fail-closed, delete_remote)."""
+    """fs-hv9y: pull_artifacts_rsync + SHA-256 verification (pass, mismatch fail-closed, delete_remote)."""
     from fast_worker.sync import (
         ArtifactSyncError,
         BundleSecurityError,
@@ -4845,7 +4852,8 @@ def test_agent_p2_hardening_weights_log_shipper_flock_nonblocking_cltm_quiescenc
 def test_fs_zk8k_agent_strict_reservation_waits_for_cltm_cooldown_without_gpu_livelock(
     tmp_path: Path,
 ) -> None:
-    'Runtime helper.'
+    """fs-zk8k: WorkerAgent holds strict reservation across GPU drain + multi-slice CLTM cooldown
+    without pushing fake CONTENDED_EXTERNAL or allowing gpu_decode jobs to cut ahead and re-heat."""
     store = StateStore(tmp_path / "zk8k_agent.db")
     heartbeats_seen: list[NodeTelemetry] = []
 
@@ -5012,7 +5020,7 @@ def test_burden_loop_emits_rate_limited_warning_on_consecutive_heartbeat_failure
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """consecutive heartbeat failures emit a rate-limited stderr warning + recovery notice."""
+    """fs-jnfe: consecutive heartbeat failures emit a rate-limited stderr warning + recovery notice."""
     client = FakeCoordinatorClient()
     probe = FakeProbe()
     fail_mode = {"active": True, "calls": 0}
@@ -5055,7 +5063,7 @@ def test_burden_loop_emits_rate_limited_warning_on_consecutive_heartbeat_failure
 
 
 def test_legacy_gpu_queue_sjf_ticket_bridge_handoff_fs_5fq9(tmp_path: Path) -> None:
-    """fast-worker registers a pure-stdlib legacy SJF ticket while external flock is held and clears it on claim/shutdown."""
+    """fs-5fq9: fast-worker registers a pure-stdlib legacy SJF ticket while external flock is held and clears it on claim/shutdown."""
     from fast_worker.legacy_lock import (
         LegacyFlockGuard,
         LegacyQueueTicketBridge,
@@ -5325,7 +5333,7 @@ def test_burden_loop_skips_stale_pre_transition_heartbeat_after_status_push(
 def test_strict_quiescence_confirms_zero_agx_after_refresh_interval_fs_pw8p(
     tmp_path: Path,
 ) -> None:
-    """_wait_for_strict_quiescence confirms a 0.0% AGX read after one refresh interval."""
+    """fs-pw8p: _wait_for_strict_quiescence confirms a 0.0% AGX read after one refresh interval."""
     import dataclasses
 
     # Case 1: first read is a reset-on-read 0.0%, confirmatory read reveals true 28.0% GPU load -> rejected!
@@ -5459,7 +5467,7 @@ def test_strict_precheck_failure_clears_reserving_strict_before_release_heartbea
 def test_rotating_macos_contenders_degrade_admission_and_annotate_receipt_fs_y6o7(
     tmp_path: Path,
 ) -> None:
-    """rotating OS daemons degrade after max_strict_wait_sec and annotate receipt with quiesce_degraded + contender_samples."""
+    """fs-y6o7: rotating OS daemons degrade after max_strict_wait_sec and annotate receipt with quiesce_degraded + contender_samples."""
     client = FakeCoordinatorClient()
     probe = FakeProbe()
     mock_exec = MockExecutor()
@@ -5600,7 +5608,7 @@ def test_rotating_macos_contenders_degrade_admission_and_annotate_receipt_fs_y6o
 def test_agent_midrun_own_agx_valid_and_sustained_contender_invalidates_fs_k8ad(
     tmp_path: Path,
 ) -> None:
-    """managed GPU bench's own AGX util stays valid_row61=True; mid-run mediaanalysisd invalidates & heartbeats contended_midrun."""
+    """fs-k8ad: managed GPU bench's own AGX util stays valid_row61=True; mid-run mediaanalysisd invalidates & heartbeats contended_midrun."""
     # Subtest A: Managed GPU bench drives AGX to 95% with zero external contenders -> valid_row61=True, zero 'during' samples.
     client_clean = FakeCoordinatorClient()
     mock_exec_clean = MockExecutor()
@@ -5775,7 +5783,7 @@ def test_agent_external_flock_holder_age_ownership_and_cwd_basename_fs_u41c(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """tracks external flock holder first-seen/age, resets on PID change or release, detects orphan vs external ownership, and keeps cwd PII-safe."""
+    """fs-u41c: tracks external flock holder first-seen/age, resets on PID change or release, detects orphan vs external ownership, and keeps cwd PII-safe."""
     from fast_worker import agent as agent_mod
     from fast_worker import legacy_lock as ll
 
@@ -5866,7 +5874,7 @@ def test_agent_external_flock_holder_age_ownership_and_cwd_basename_fs_u41c(
 def test_agent_preemptible_victim_terminates_and_releases_lock_only_after_exit_fs_yard(
     tmp_path: Path,
 ) -> None:
-    """& $HOME fix: $HOME cwd redacts username; preempted victim receives cancel/SIGTERM, holds lock until PGID exits, then requeues via release_job."""
+    """fs-yard & $HOME fix: $HOME cwd redacts username; preempted victim receives cancel/SIGTERM, holds lock until PGID exits, then requeues via release_job."""
     from fast_worker import legacy_lock as ll
 
     # 1. $HOME redaction prevents OS username leaks in external_flock_holder_cwd.
@@ -6006,7 +6014,7 @@ def test_agent_preemptible_victim_terminates_and_releases_lock_only_after_exit_f
 def test_agent_midrun_mtl_compiler_service_preserves_valid_row61_fs_65t4(
     tmp_path: Path,
 ) -> None:
-    """MTLCompilerService XPC during strict GPU bench does not invalidate valid_row61."""
+    """fs-65t4: MTLCompilerService XPC during strict GPU bench does not invalidate valid_row61."""
     from fast_worker.models import compute_valid_row61, evaluate_midrun_contention
 
     mtl_xpc = ProcessInfo(
@@ -6095,7 +6103,7 @@ def test_agent_midrun_mtl_compiler_service_preserves_valid_row61_fs_65t4(
 def test_agent_aborts_reserving_strict_immediately_on_cancel_or_relax_fs_jkc4(
     tmp_path: Path,
 ) -> None:
-    """cancelling or tuning a reserved strict job exits reserving_strict immediately."""
+    """fs-jkc4: cancelling or tuning a reserved strict job exits reserving_strict immediately."""
     from fast_worker.store import StateStore
 
     store = StateStore(tmp_path / "fs_jkc4.db")
@@ -6334,7 +6342,7 @@ def test_agent_aborts_reserving_strict_immediately_on_cancel_or_relax_fs_jkc4(
 def test_agent_ships_fail_loud_logs_on_sync_launch_and_artifact_errors_fs_sm9y(
     tmp_path: Path,
 ) -> None:
-    """Verify WorkerAgent ships '[fast-worker]' diagnostics into job logs on sync/launch/artifact errors."""
+    """Verify WorkerAgent ships '[fast-worker]' diagnostics into job logs on sync/launch/artifact errors (fs-sm9y)."""
     from fast_worker.placement import HostPlacementCaps, NoopPlacement
 
     client = FakeCoordinatorClient()
@@ -6488,7 +6496,7 @@ def test_agent_ships_fail_loud_logs_on_sync_launch_and_artifact_errors_fs_sm9y(
 def test_agent_auto_discovers_and_evicts_registered_loopback_server_fs_dfwu(
     tmp_path: Path,
 ) -> None:
-    """Verify WorkerAgent auto-discovers and evicts loopback servers without manual --evict-server."""
+    """Verify WorkerAgent auto-discovers and evicts loopback servers without manual --evict-server (fs-dfwu)."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import json
     from fast_worker.eviction import SERVER_REGISTRY_SCHEMA
@@ -6620,7 +6628,7 @@ def test_agent_auto_discovers_and_evicts_registered_loopback_server_fs_dfwu(
 
 
 def test_agent_live_status_scheduler_pause_and_timeout_receipt_fs_d9i1(tmp_path: Path) -> None:
-    """End-to-end fake-clock test: live status identifies scheduler pause and timeout receipt splits exec vs paused time."""
+    """End-to-end fake-clock test: live status identifies scheduler pause and timeout receipt splits exec vs paused time (fs-d9i1)."""
     from fast_worker.cli import (
         _format_pause_timeout_detail,
         _format_receipt_text,
@@ -6875,7 +6883,8 @@ def test_agent_live_status_scheduler_pause_and_timeout_receipt_fs_d9i1(tmp_path:
             assert "paused=2m" in status_resumed
             assert "overrun" not in status_resumed
 
-            # 3. Run 30s -> scheduler pause #2 -> advance 400s to hit 600s wall deadline while paused.
+            # 3. Run 30s -> scheduler pause #2 -> advance 400s (wall=600s, paused=520s):
+            #    worker deadline is frozen while paused, so job stays alive past 600s wall!
             clock.advance(30.0)
             agent._pause_eligible_cpu_jobs(paused_handles)
             live_p2 = store.get_job(job_rec.job_id)
@@ -6894,10 +6903,18 @@ def test_agent_live_status_scheduler_pause_and_timeout_receipt_fs_d9i1(tmp_path:
             assert "pauses=2" in status_p2
 
             clock.advance(400.0)
+            time.sleep(0.08)
+            still_alive = store.get_job(job_rec.job_id)
+            assert still_alive.state == JobState.RUNNING
+            assert still_alive.phase == "paused"
+
+            # Advance past the cumulative pause safety cap (max(3600s, 4*600s) = 3600s -> +3080s)
+            # so orphaned-pause safety timeout finalizes with timed_out_while_paused=True.
+            clock.advance(3080.0)
             _wait_until(
                 lambda: store.get_job(job_rec.job_id).state == JobState.TIMED_OUT,
                 timeout=5.0,
-                message="job did not finalize as timed_out during second pause",
+                message="job did not finalize as timed_out after pause safety cap",
             )
 
             final = store.get_job(job_rec.job_id)
@@ -6908,25 +6925,25 @@ def test_agent_live_status_scheduler_pause_and_timeout_receipt_fs_d9i1(tmp_path:
             assert final.receipt is not None
 
             rec = JobReceipt.from_dict(final.receipt)
-            assert rec.duration_sec == pytest.approx(600.0, abs=0.1)
-            assert rec.paused_sec == pytest.approx(520.0, abs=0.1)
-            assert rec.exec_duration_sec == pytest.approx(80.0, abs=0.1)
+            assert rec.duration_sec == pytest.approx(3680.0, abs=0.5)
+            assert rec.paused_sec == pytest.approx(3600.0, abs=0.5)
+            assert rec.exec_duration_sec == pytest.approx(80.0, abs=0.2)
             assert rec.paused_count == 2
             assert rec.timed_out_while_paused is True
-            assert rec.extra["paused_sec"] == pytest.approx(520.0, abs=0.1)
-            assert rec.extra["exec_duration_sec"] == pytest.approx(80.0, abs=0.1)
+            assert rec.extra["paused_sec"] == pytest.approx(3600.0, abs=0.5)
+            assert rec.extra["exec_duration_sec"] == pytest.approx(80.0, abs=0.2)
             assert rec.extra["timed_out_while_paused"] is True
 
             receipt_txt = _format_receipt_text(final.receipt)
             assert "exec_duration_sec: 80.0" in receipt_txt
-            assert "paused_sec: 520.0" in receipt_txt
+            assert "paused_sec: 3600.0" in receipt_txt
             assert "paused_count: 2" in receipt_txt
             assert "timed_out_while_paused: True" in receipt_txt
 
             detail = _format_pause_timeout_detail(final)
             assert detail is not None
             assert "exec=80.0s" in detail
-            assert "scheduler_paused=520.0s" in detail
+            assert "scheduler_paused=3600.0s" in detail
             assert "2 pauses" in detail
             assert "timed out while paused" in detail
         finally:
@@ -6938,7 +6955,7 @@ def test_agent_live_status_scheduler_pause_and_timeout_receipt_fs_d9i1(tmp_path:
 def test_agent_recovers_from_stalled_pre_exec_timeout_and_cancellation_fs_badk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """WorkerAgent fails or cancels stalled pre-exec launches within deadline, reaps children, and runs the next CPU job."""
+    """WorkerAgent fails or cancels stalled pre-exec launches within deadline, reaps children, and runs the next CPU job (fs-badk)."""
     import fast_worker.executor as executor_mod
     from fast_worker.placement import CoreSetAllocator, HostPlacementCaps, LinuxAffinityPlacement
 
@@ -7108,7 +7125,7 @@ def test_agent_recovers_from_stalled_pre_exec_timeout_and_cancellation_fs_badk(
 def test_documented_non_pausable_cpu_job_waits_for_admission_and_never_suspends_fs_1qxd(
     tmp_path: Path,
 ) -> None:
-    """documented non-pausable CPU invocation waits on strict reservation and is never SIGSTOP-paused."""
+    """fs-1qxd: documented non-pausable CPU invocation waits on strict reservation and is never SIGSTOP-paused."""
     from fast_worker import cli
     from fast_worker.store import StateStore
 
@@ -7271,7 +7288,7 @@ def test_documented_non_pausable_cpu_job_waits_for_admission_and_never_suspends_
 
 
 def test_fs_hadt_legacy_queue_ticket_bridge_delegates_to_bopf_policy(tmp_path: Path) -> None:
-    """_sync_legacy_queue_ticket delegates to BoPFAgedSJFPolicy.score_job."""
+    """fs-hadt: _sync_legacy_queue_ticket delegates to BoPFAgedSJFPolicy.score_job."""
     import json
     from types import SimpleNamespace
 
@@ -7589,7 +7606,7 @@ def test_agent_prespawn_timed_assessment_external_demotion_and_receipt_grade(
     try:
         _wait_until(lambda: store.get_node("m4-grad") is not None, timeout=3.0)
 
-
+        # 2. Run a paired ABBA job with 1 steady external desktop contender -> executes & stamps
         #    receipt.extra['timing_grade'] == 'mild_noise' and paired_valid == True!
         probe.set_processes(
             [
@@ -7630,7 +7647,7 @@ def test_agent_prespawn_timed_assessment_external_demotion_and_receipt_grade(
         assert rec["extra"]["launch_assessment"]["suitable_for"]["paired"] is True
 
         # 3. Untimed demotable CPU job is automatically demoted under heavy external CPU load
-
+        #    and re-promoted once external load clears!
         probe.set_processes([])
         probe.update_sample(cpu_util_pct=10.0)
         store.submit_job(
@@ -7704,3 +7721,4393 @@ def test_agent_prespawn_timed_assessment_external_demotion_and_receipt_grade(
             h.finish()
         agent.shutdown(grace_sec=1.0)
         store.close()
+
+
+def test_agent_cpu_headroom_agx_prespawn_and_midrun_surge_fs_srvz(tmp_path: Path) -> None:
+    """fs-srvz: CPU headroom pre-spawn & admission reject 5%/18% external AGX, admit 4.9%
+    even with an unrelated 1-core task, requeue cleanly on a pre-spawn surge, and stamp
+    mid-run external AGX surges into the receipt."""
+    store = StateStore(tmp_path / "srvz_agent.db")
+    released_reasons: list[str] = []
+
+    class _StoreClient:
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            **kwargs: Any,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(
+                job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs
+            )
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            released_reasons.append(reason)
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    probe = FakeProbe()
+    probe.update_sample(
+        free_uma_gb=32.0,
+        total_mem_gb=64.0,
+        swap_used_mib=100.0,
+        swap_total_mib=4096.0,
+        swap_free_mib=3996.0,
+        swap_delta_10s_mib=0.0,
+        vm_pressure="normal",
+        thermal_state="nominal",
+        agx_device_util_pct=4.9,
+        gpu_cltm_clamped_frac=0.0,
+        cpu_util_pct=10.0,
+    )
+    mock_exec = MockExecutor()
+    agent = WorkerAgent(
+        _StoreClient(),  # type: ignore[arg-type]
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m4-srvz",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.08,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+
+    # 1. Direct _assess_prespawn_timed_blocker boundary checks for 4-thread CPU headroom.
+    cpu_hr_rec = _make_job(
+        "cpu-hr-check", profile=Profile.CPU, quiesce=QuiesceMode.HEADROOM, cpu_cores=4
+    )
+    snap_idle = {"active_gpu": 0, "active_cpu_cores": 0}
+    snap_gpu_busy = {"active_gpu": 1, "active_cpu_cores": 1}
+
+    probe.update_sample(agx_device_util_pct=4.9)
+    assert agent._assess_prespawn_timed_blocker(cpu_hr_rec, probe.sample_burden(), None, snap_idle) is None
+    probe.update_sample(agx_device_util_pct=5.0)
+    assert (
+        agent._assess_prespawn_timed_blocker(cpu_hr_rec, probe.sample_burden(), None, snap_idle)
+        == "external_agx_busy(5.0%)"
+    )
+    probe.update_sample(agx_device_util_pct=18.0)
+    assert (
+        agent._assess_prespawn_timed_blocker(cpu_hr_rec, probe.sample_burden(), None, snap_idle)
+        == "external_agx_busy(18.0%)"
+    )
+    assert (
+        agent._assess_prespawn_timed_blocker(cpu_hr_rec, probe.sample_burden(), None, snap_gpu_busy)
+        == "phasegate_headroom_during_gpu"
+    )
+    cpu_paired_rec = _make_job(
+        "cpu-paired-check", profile=Profile.CPU, quiesce=QuiesceMode.PAIRED, cpu_cores=4
+    )
+    assert (
+        agent._assess_prespawn_timed_blocker(
+            cpu_paired_rec, probe.sample_burden(), None, snap_gpu_busy
+        )
+        == "phasegate_paired_during_gpu"
+    )
+
+    # 2. Live agent: at 18% external GPU, untimed 1-core CPU task runs while 4-thread CPU headroom
+    #    stays queued; once GPU drops to 4.9% (with an unrelated 1-core external CPU task running),
+    #    CPU headroom runs cleanly and gets suitable_for["headroom"] == True.
+    probe.update_sample(agx_device_util_pct=18.0, cpu_util_pct=12.0)
+    probe.set_processes(
+        [
+            ProcessInfo(
+                pid=70001,
+                ppid=1,
+                pgid=70001,
+                cpu_pct=100.0,
+                rss_mib=128.0,
+                phys_footprint_mib=128.0,
+                command="python unrelated_1core.py",
+            )
+        ]
+    )
+
+    agent.start()
+    try:
+        _wait_until(lambda: store.get_node("m4-srvz") is not None, timeout=3.0)
+
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "retrieval_hr.py"], quiesce="headroom", cpu_cores=4
+            ),
+            job_id="cpu-hr-clean",
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "untimed_1c.py"], cpu_cores=1),
+            job_id="cpu-untimed-during-18",
+        )
+        _wait_until(lambda: "cpu-untimed-during-18" in mock_exec.handles, timeout=3.0)
+        assert "cpu-hr-clean" not in mock_exec.handles
+        assert store.get_job("cpu-hr-clean").state == JobState.QUEUED
+        mock_exec.handles["cpu-untimed-during-18"].finish()
+        _wait_until(
+            lambda: store.get_job("cpu-untimed-during-18").state == JobState.SUCCEEDED,
+            timeout=3.0,
+        )
+
+        # Boundary 5.0% still blocks CPU headroom.
+        probe.update_sample(agx_device_util_pct=5.0)
+        time.sleep(0.12)
+        assert "cpu-hr-clean" not in mock_exec.handles
+        assert store.get_job("cpu-hr-clean").state == JobState.QUEUED
+
+        # Drop to 4.9% with unrelated 1-core external task still running -> admits & succeeds cleanly!
+        probe.update_sample(agx_device_util_pct=4.9)
+        _wait_until(lambda: "cpu-hr-clean" in mock_exec.handles, timeout=3.0)
+        time.sleep(0.12)
+        mock_exec.handles["cpu-hr-clean"].finish()
+        _wait_until(
+            lambda: store.get_job("cpu-hr-clean").state == JobState.SUCCEEDED,
+            timeout=3.0,
+        )
+        clean_rec = store.get_job("cpu-hr-clean").receipt
+        assert clean_rec is not None
+        assert clean_rec["agx_util_start_pct"] == pytest.approx(4.9)
+        assert clean_rec["quiescence_contenders_start"] == 1
+        assert clean_rec["valid_row61"] is False
+        assert "during_external_agx_ticks" not in clean_rec["extra"]
+        clean_la = clean_rec["extra"]["launch_assessment"]
+        assert clean_la["suitable_for"]["headroom"] is True
+        assert not any(r.startswith("external_agx_start(") for r in clean_la["reasons"])
+        assert not any(r.startswith("midrun_external_agx(") for r in clean_la["reasons"])
+
+        # 3. Surge after admission BEFORE spawn (4.9% -> 18.0%): cleanly released with 0 attempts.
+        probe.set_processes([])
+        probe.update_sample(agx_device_util_pct=4.9, cpu_util_pct=10.0)
+        orig_materialize = agent._materialize_workdir
+
+        def _spike_agx_on_materialize(job: JobRecord) -> tuple[Any, Path]:
+            res = orig_materialize(job)
+            if job.job_id == "cpu-hr-prespawn-surge":
+                probe.update_sample(agx_device_util_pct=18.0)
+            return res
+
+        agent._materialize_workdir = _spike_agx_on_materialize  # type: ignore[method-assign]
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "retrieval_prespawn.py"], quiesce="headroom", cpu_cores=4
+            ),
+            job_id="cpu-hr-prespawn-surge",
+        )
+        _wait_until(
+            lambda: any(r.startswith("prespawn_external_agx_busy(") for r in released_reasons),
+            timeout=3.0,
+            message="expected CPU headroom job to release cleanly on pre-spawn AGX surge",
+        )
+        assert "cpu-hr-prespawn-surge" not in mock_exec.handles
+        assert store.get_job("cpu-hr-prespawn-surge").state == JobState.QUEUED
+        assert store.get_job("cpu-hr-prespawn-surge").attempts == 0
+        store.cancel_job("cpu-hr-prespawn-surge")
+
+        # 4. Surge after admission MID-RUN (admitted & spawned at 4.9%, then spikes to 18.0%):
+        #    receipt preserves genuine mid-run contention evidence and marks headroom unsuitable.
+        agent._materialize_workdir = orig_materialize  # type: ignore[method-assign]
+        probe.update_sample(agx_device_util_pct=4.9, cpu_util_pct=10.0)
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "retrieval_midrun.py"], quiesce="headroom", cpu_cores=4
+            ),
+            job_id="cpu-hr-midrun-surge",
+        )
+        _wait_until(lambda: "cpu-hr-midrun-surge" in mock_exec.handles, timeout=3.0)
+
+        # Trigger mid-run external GPU spike to 18.0% and wait until burden loop records it.
+        probe.update_sample(agx_device_util_pct=18.0)
+        _wait_until(
+            lambda: (
+                "cpu-hr-midrun-surge" in agent._active_jobs
+                and agent._active_jobs["cpu-hr-midrun-surge"].during_external_agx_ticks >= 1
+            ),
+            timeout=3.0,
+            message="expected burden loop to record mid-run external AGX spike",
+        )
+        mock_exec.handles["cpu-hr-midrun-surge"].finish()
+        _wait_until(
+            lambda: store.get_job("cpu-hr-midrun-surge").state == JobState.SUCCEEDED,
+            timeout=3.0,
+        )
+        surge_rec = store.get_job("cpu-hr-midrun-surge").receipt
+        assert surge_rec is not None
+        assert surge_rec["agx_util_start_pct"] == pytest.approx(4.9)
+        assert surge_rec["extra"]["during_external_agx_ticks"] >= 1
+        assert "external_agx" in surge_rec["extra"]["midrun_contender_categories"]
+        assert any(
+            s.get("phase") == "during" and s.get("external_agx") is True
+            for s in surge_rec["extra"].get("contender_samples", [])
+        )
+        assert surge_rec["extra"]["timing_grade"] == "contended"
+        surge_la = surge_rec["extra"]["launch_assessment"]
+        assert any(r.startswith("midrun_external_agx(") for r in surge_la["reasons"])
+        assert not any(r.startswith("external_agx_start(") for r in surge_la["reasons"])
+        assert surge_la["suitable_for"]["headroom"] is False
+        assert surge_la["suitable_for"]["untimed"] is True
+        assert surge_la["suitable_for"]["strict_row61"] is False
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+def test_agent_cpu_headroom_short_run_end_agx_and_strict_pause_no_livelock_fs_srvz(
+    tmp_path: Path,
+) -> None:
+    """fs-srvz review regressions:
+    1. Short CPU headroom run (0 during-ticks) spiking to 18% AGX before finish grades contended / headroom=False.
+    2. Strict GPU job arriving during a pausable CPU headroom job pauses it and runs cleanly (no gpu_slot_resumed livelock),
+       while a user-paused CPU headroom job still blocks GPU auto-resume.
+    """
+    store = StateStore(tmp_path / "srvz_review.db")
+    released_reasons: list[str] = []
+
+    class _StoreClient:
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            **kwargs: Any,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(
+                job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs
+            )
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            released_reasons.append(reason)
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    probe = FakeProbe()
+    probe.update_sample(
+        free_uma_gb=32.0,
+        total_mem_gb=64.0,
+        swap_used_mib=100.0,
+        swap_total_mib=4096.0,
+        swap_free_mib=3996.0,
+        swap_delta_10s_mib=0.0,
+        vm_pressure="normal",
+        thermal_state="nominal",
+        agx_device_util_pct=4.9,
+        gpu_cltm_clamped_frac=0.0,
+        cpu_util_pct=10.0,
+    )
+    mock_exec = MockExecutor()
+    agent = WorkerAgent(
+        _StoreClient(),  # type: ignore[arg-type]
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m4-srvz-rev",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=60.0,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.08,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+
+    agent.start()
+    try:
+        _wait_until(lambda: store.get_node("m4-srvz-rev") is not None, timeout=3.0)
+
+        # 1. Short CPU headroom run (0 during-ticks) that spikes to 18% external AGX before exit.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "short_hr.py"], quiesce="headroom", cpu_cores=4
+            ),
+            job_id="cpu-hr-short-end-spike",
+        )
+        _wait_until(lambda: "cpu-hr-short-end-spike" in mock_exec.handles, timeout=3.0)
+        probe.update_sample(agx_device_util_pct=18.0)
+        mock_exec.handles["cpu-hr-short-end-spike"].finish()
+        _wait_until(
+            lambda: store.get_job("cpu-hr-short-end-spike").state == JobState.SUCCEEDED,
+            timeout=3.0,
+        )
+        short_rec = store.get_job("cpu-hr-short-end-spike").receipt
+        assert short_rec is not None
+        assert short_rec["agx_util_start_pct"] == pytest.approx(4.9)
+        assert short_rec["agx_util_end_pct"] == pytest.approx(18.0)
+        assert short_rec["extra"].get("during_external_agx_ticks", 0) == 0
+        assert short_rec["extra"].get("end_external_agx") is True
+        assert any(
+            s.get("phase") == "end" and s.get("external_agx") is True
+            for s in short_rec["extra"].get("contender_samples", [])
+        )
+        short_la = short_rec["extra"]["launch_assessment"]
+        assert short_rec["extra"]["timing_grade"] == "contended"
+        assert short_la["suitable_for"]["headroom"] is False
+        assert short_la["suitable_for"]["paired"] is False
+        assert any(r.startswith("end_external_agx(") for r in short_la["reasons"])
+
+        # 2. Pausable CPU headroom job + incoming strict GPU job must NOT livelock on gpu_slot_resumed.
+        probe.update_sample(agx_device_util_pct=0.0, cpu_util_pct=10.0)
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["python", "pausable_hr.py"],
+                quiesce="headroom",
+                pausable=True,
+                cpu_cores=4,
+            ),
+            job_id="cpu-hr-pausable",
+        )
+        _wait_until(lambda: "cpu-hr-pausable" in mock_exec.handles, timeout=3.0)
+
+        # User-paused (not strict-paused) CPU headroom job still blocks other GPU launches/resumes.
+        cpu_entry = agent._active_jobs["cpu-hr-pausable"]
+        assert agent._pause_entry(cpu_entry, reason="user") is True
+        with agent._state_lock:
+            assert agent._has_other_active_gpu_job_locked("other-gpu-job") is True
+        agent._resume_entry_if_eligible(cpu_entry, clear_user=True)
+        _wait_until(
+            lambda: mock_exec.handles["cpu-hr-pausable"].is_paused is False,
+            timeout=3.0,
+        )
+
+        # Now submit a strict GPU benchmark: it should pause cpu-hr-pausable, spawn cleanly, and finish.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "strict_gpu.py"],
+                quiesce="strict",
+                cpu_cores=4,
+                mem_gb=5.5,
+            ),
+            job_id="gpu-strict-over-pausable-hr",
+        )
+        _wait_until(
+            lambda: "gpu-strict-over-pausable-hr" in mock_exec.handles,
+            timeout=5.0,
+            message="strict GPU job should spawn without gpu_slot_resumed livelock",
+        )
+        assert "gpu_slot_resumed" not in released_reasons
+        assert mock_exec.handles["cpu-hr-pausable"].is_paused is True
+        mock_exec.handles["gpu-strict-over-pausable-hr"].finish()
+        _wait_until(
+            lambda: store.get_job("gpu-strict-over-pausable-hr").state == JobState.SUCCEEDED,
+            timeout=5.0,
+        )
+        _wait_until(
+            lambda: mock_exec.handles["cpu-hr-pausable"].is_paused is False,
+            timeout=5.0,
+        )
+        mock_exec.handles["cpu-hr-pausable"].finish()
+        _wait_until(
+            lambda: store.get_job("cpu-hr-pausable").state == JobState.SUCCEEDED,
+            timeout=5.0,
+        )
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+def test_agent_headroom_gpu_cooperative_cpu_pause_prespawn_and_receipt_fs_l46p(
+    tmp_path: Path,
+) -> None:
+    """fs-l46p: end-to-end WorkerAgent verification for symmetric HEADROOM GPU admission:
+    1. _assess_prespawn_timed_blocker catches unpaused managed CPU / MEM_HEAVY (-> BUSY_MANAGED)
+       while ignoring paused CPU jobs and leaving CPU HEADROOM co-exec intact.
+    2. Non-pausable CPU and MEM_HEAVY block incoming HEADROOM GPU bench until they finish.
+    3. Active pausable=True CPU job (even 14/16 cores) cooperatively SIGSTOP-pauses, lets
+       back-to-back HEADROOM GPU benches run cleanly, and auto-resumes via SIGCONT afterwards.
+    4. User resume of a user-paused CPU job while HEADROOM GPU bench runs defers until bench exits.
+    5. Unclaimed-waiter auto-resume with exponential backoff prevents indefinite pause hang.
+    6. Untimed Profile.EXPRESS runs alongside pausable CPU without SIGSTOP-pausing it.
+    7. Overlapping unpaused managed CPU during a HEADROOM GPU bench stamps managed_coexec_cpu_jobs
+       and grades suitable_for['headroom'] = False / suitable_for['paired'] = False.
+    8. Node drain auto-resumes preempt-paused CPU jobs cleanly.
+    """
+    from fast_worker.agent import _ActiveJob
+
+    store = StateStore(tmp_path / "l46p_agent.db")
+    released_reasons: list[str] = []
+    block_claims_for_ids: set[str] = set()
+    pause_events: list[str] = []
+
+    class _StoreClient:
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def list_jobs(
+            self,
+            *,
+            state: str | None = None,
+            queue: str | None = None,
+            node_id: str | None = None,
+            group: str | None = None,
+            tag: str | None = None,
+            include_terminal: bool = True,
+            limit: int = 100,
+        ) -> list[JobRecord]:
+            return store.list_jobs(
+                state=state,
+                queue=queue,
+                node_id=node_id,
+                group=group,
+                tag=tag,
+                include_terminal=include_terminal,
+                limit=limit,
+            )
+
+        def list_queues(self) -> list[QueueConfig]:
+            return store.list_queues()
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            if block_claims_for_ids:
+                queued = store.list_jobs(state=str(JobState.QUEUED), include_terminal=False, limit=100)
+                if any(q.job_id in block_claims_for_ids for q in queued):
+                    return ClaimResult(job=None, retry_after_sec=0.02)
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            **kwargs: Any,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(
+                job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs
+            )
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            released_reasons.append(reason)
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    probe = FakeProbe()
+    probe.update_sample(
+        free_uma_gb=36.0,
+        total_mem_gb=64.0,
+        swap_used_mib=100.0,
+        swap_total_mib=4096.0,
+        swap_free_mib=3996.0,
+        swap_delta_10s_mib=0.0,
+        vm_pressure="normal",
+        thermal_state="nominal",
+        agx_device_util_pct=0.0,
+        gpu_cltm_clamped_frac=0.0,
+        cpu_util_pct=10.0,
+    )
+
+    class _TrackingExecutor(MockExecutor):
+        def launch(self, spec: ExecutionSpec) -> MockHandle:
+            h = super().launch(spec)
+            orig_pause = h.pause
+
+            def _tracked_pause() -> bool:
+                ok = orig_pause()
+                if ok:
+                    pause_events.append(f"pause:{spec.job_id}")
+                    if spec.job_id == "cpu-pausable-14c":
+                        # Pausing the 14-core CPU worker immediately drops host CPU util.
+                        probe.update_sample(cpu_util_pct=5.0)
+                return ok
+
+            h.pause = _tracked_pause  # type: ignore[method-assign]
+            return h
+
+    mock_exec = _TrackingExecutor()
+    agent = WorkerAgent(
+        _StoreClient(),  # type: ignore[arg-type]
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m4-l46p",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.08,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+
+    # 1. Direct _assess_prespawn_timed_blocker checks.
+    gpu_hr_rec = _make_job("gpu-hr-pre", profile=Profile.BENCH, quiesce=QuiesceMode.HEADROOM, cpu_cores=4)
+    cpu_hr_rec = _make_job("cpu-hr-pre", profile=Profile.CPU, quiesce=QuiesceMode.HEADROOM, cpu_cores=4)
+    clean_sample = probe.sample_burden()
+    assert (
+        agent._assess_prespawn_timed_blocker(
+            gpu_hr_rec, clean_sample, None, {"active_gpu": 0, "active_cpu": 1, "active_mem": 0, "active_cpu_cores": 1}
+        )
+        == "phasegate_headroom_active_cpu"
+    )
+    assert (
+        agent._assess_prespawn_timed_blocker(
+            gpu_hr_rec, clean_sample, None, {"active_gpu": 0, "active_cpu": 1, "active_mem": 1, "active_cpu_cores": 4}
+        )
+        == "phasegate_headroom_active_mem_heavy"
+    )
+    assert (
+        agent._assess_prespawn_timed_blocker(
+            gpu_hr_rec, clean_sample, None, {"active_gpu": 0, "active_cpu": 0, "active_mem": 0, "active_cpu_cores": 0}
+        )
+        is None
+    )
+    # CPU HEADROOM still co-executes with an unrelated 1-core CPU task (fs-srvz).
+    assert (
+        agent._assess_prespawn_timed_blocker(
+            cpu_hr_rec, clean_sample, None, {"active_gpu": 0, "active_cpu": 1, "active_mem": 0, "active_cpu_cores": 1}
+        )
+        is None
+    )
+
+    agent.start()
+    try:
+        _wait_until(lambda: store.get_node("m4-l46p") is not None, timeout=3.0)
+
+        # 2. Non-pausable CPU blocks incoming HEADROOM GPU bench until CPU finishes.
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "cpu_np.py"], cpu_cores=2, pausable=False),
+            job_id="cpu-nonpausable",
+        )
+        _wait_until(lambda: "cpu-nonpausable" in mock_exec.handles, timeout=3.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench_after_np.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-after-np",
+        )
+        time.sleep(0.15)
+        assert "bench-after-np" not in mock_exec.handles
+        assert store.get_job("bench-after-np").state == JobState.QUEUED
+        assert mock_exec.handles["cpu-nonpausable"].is_paused is False
+
+        mock_exec.handles["cpu-nonpausable"].finish()
+        _wait_until(lambda: "bench-after-np" in mock_exec.handles, timeout=3.0)
+        mock_exec.handles["bench-after-np"].finish()
+        _wait_until(lambda: store.get_job("bench-after-np").state == JobState.SUCCEEDED, timeout=3.0)
+        rec_np = store.get_job("bench-after-np").receipt
+        assert rec_np is not None
+        assert rec_np["extra"]["launch_assessment"]["suitable_for"]["headroom"] is True
+        assert "managed_coexec_cpu_jobs" not in rec_np["extra"]
+
+        # 3. MEM_HEAVY blocks incoming HEADROOM GPU bench until MEM_HEAVY finishes.
+        store.submit_job(
+            JobSpec.from_profile(Profile.MEM_HEAVY, ["lake", "build"], cpu_cores=4, mem_gb=6.0),
+            job_id="mem-heavy-active",
+        )
+        _wait_until(lambda: "mem-heavy-active" in mock_exec.handles, timeout=3.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench_after_mem.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-after-mem",
+        )
+        time.sleep(0.15)
+        assert "bench-after-mem" not in mock_exec.handles
+        assert store.get_job("bench-after-mem").state == JobState.QUEUED
+        mock_exec.handles["mem-heavy-active"].finish()
+        _wait_until(lambda: "bench-after-mem" in mock_exec.handles, timeout=3.0)
+        mock_exec.handles["bench-after-mem"].finish()
+        _wait_until(lambda: store.get_job("bench-after-mem").state == JobState.SUCCEEDED, timeout=3.0)
+
+        # 4. Active pausable=True 14-core CPU job (saturating CPU util to 87.5% -> 2.0 idle cores)
+        #    cooperatively SIGSTOP-pauses for back-to-back HEADROOM GPU benches and auto-resumes!
+        probe.update_sample(cpu_util_pct=87.5)
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=14, mem_gb=2.0, pausable=True),
+            job_id="cpu-pausable-14c",
+        )
+        _wait_until(lambda: "cpu-pausable-14c" in mock_exec.handles, timeout=3.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "b1.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-over-pausable-1",
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "b2.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-over-pausable-2",
+        )
+        _wait_until(lambda: "bench-over-pausable-1" in mock_exec.handles, timeout=4.0)
+        assert mock_exec.handles["cpu-pausable-14c"].is_paused is True
+        assert store.get_job("cpu-pausable-14c").paused is True
+
+        # Finish 1st bench -> 2nd bench claims cleanly while CPU stays paused.
+        mock_exec.handles["bench-over-pausable-1"].finish()
+        _wait_until(lambda: "bench-over-pausable-2" in mock_exec.handles, timeout=4.0)
+        assert mock_exec.handles["cpu-pausable-14c"].is_paused is True
+
+        # Finish 2nd bench -> CPU auto-resumes via SIGCONT cleanly!
+        mock_exec.handles["bench-over-pausable-2"].finish()
+        _wait_until(
+            lambda: store.get_job("bench-over-pausable-2").state == JobState.SUCCEEDED,
+            timeout=4.0,
+        )
+        _wait_until(lambda: mock_exec.handles["cpu-pausable-14c"].is_paused is False, timeout=4.0)
+        rec_b1 = store.get_job("bench-over-pausable-1").receipt
+        assert rec_b1 is not None
+        assert rec_b1["extra"]["launch_assessment"]["suitable_for"]["headroom"] is True
+        assert "managed_coexec_cpu_jobs" not in rec_b1["extra"]
+
+        # 5. Untimed Profile.EXPRESS runs alongside pausable CPU WITHOUT SIGSTOP-pausing it.
+        probe.update_sample(cpu_util_pct=10.0)
+        pause_count_before_exp = len(pause_events)
+        store.submit_job(
+            JobSpec.from_profile(Profile.EXPRESS, ["python", "express.py"], cpu_cores=1, mem_gb=4.0),
+            job_id="gpu-express-co",
+        )
+        _wait_until(lambda: "gpu-express-co" in mock_exec.handles, timeout=3.0)
+        assert mock_exec.handles["cpu-pausable-14c"].is_paused is False
+        assert len(pause_events) == pause_count_before_exp
+        mock_exec.handles["gpu-express-co"].finish()
+        _wait_until(lambda: store.get_job("gpu-express-co").state == JobState.SUCCEEDED, timeout=3.0)
+
+        # 6. User-paused CPU job: if user resumes it WHILE a HEADROOM GPU bench is running,
+        #    resume is deferred until the HEADROOM GPU bench finishes (no mid-run SIGCONT!).
+        cpu_entry = agent._active_jobs["cpu-pausable-14c"]
+        assert agent._pause_entry(cpu_entry, reason="user") is True
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "b_user_res.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-while-user-paused",
+        )
+        _wait_until(lambda: "bench-while-user-paused" in mock_exec.handles, timeout=4.0)
+        assert agent._resume_entry_if_eligible(cpu_entry, clear_user=True) is False
+        assert mock_exec.handles["cpu-pausable-14c"].is_paused is True
+        assert cpu_entry.resume_pending is True
+        mock_exec.handles["bench-while-user-paused"].finish()
+        _wait_until(
+            lambda: store.get_job("bench-while-user-paused").state == JobState.SUCCEEDED,
+            timeout=4.0,
+        )
+        _wait_until(lambda: mock_exec.handles["cpu-pausable-14c"].is_paused is False, timeout=4.0)
+
+        # 7. Unclaimed-waiter anti-deadlock backoff: if waiter cannot be claimed after pause,
+        #    CPU auto-resumes after 2 unclaimed polls with exponential backoff!
+        block_claims_for_ids.add("bench-unclaimable")
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "unclaimable.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-unclaimable",
+        )
+        _wait_until(lambda: cpu_entry.preempt_backoff_strikes >= 1, timeout=4.0)
+        _wait_until(lambda: mock_exec.handles["cpu-pausable-14c"].is_paused is False, timeout=4.0)
+        assert cpu_entry.preempt_cooldown_until > time.monotonic()
+        block_claims_for_ids.clear()
+        store.cancel_job("bench-unclaimable")
+
+        # 8. Mid-run receipt audit: if an unpaused managed CPU job overlaps a running HEADROOM
+        #    GPU bench, receipt stamps managed_coexec_cpu_jobs and marks headroom/paired False.
+        mock_exec.handles["cpu-pausable-14c"].finish()
+        _wait_until(lambda: store.get_job("cpu-pausable-14c").state == JobState.SUCCEEDED, timeout=3.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "b_overlap.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-overlap-audit",
+        )
+        _wait_until(lambda: "bench-overlap-audit" in mock_exec.handles, timeout=4.0)
+        rogue_cpu_job = _make_job("rogue-cpu", profile=Profile.CPU, cpu_cores=2, pausable=False)
+        rogue_handle = MockHandle(ExecutionSpec(job_id="rogue-cpu", cmd=["true"]), pgid=99991)
+        rogue_mem_job = _make_job("rogue-mem", profile=Profile.MEM_HEAVY, cpu_cores=2, pausable=False)
+        rogue_mem_handle = MockHandle(ExecutionSpec(job_id="rogue-mem", cmd=["true"]), pgid=99992)
+        with agent._state_lock:
+            agent._active_jobs["rogue-cpu"] = _ActiveJob(
+                job=rogue_cpu_job,
+                fencing_token=1,
+                handle=rogue_handle,  # type: ignore[arg-type]
+                phase="running",
+            )
+            agent._active_jobs["rogue-mem"] = _ActiveJob(
+                job=rogue_mem_job,
+                fencing_token=1,
+                handle=rogue_mem_handle,  # type: ignore[arg-type]
+                phase="running",
+            )
+        _wait_until(
+            lambda: (
+                agent._active_jobs["bench-overlap-audit"].managed_coexec_cpu_jobs >= 1
+                and agent._active_jobs["bench-overlap-audit"].managed_coexec_mem_jobs >= 1
+            ),
+            timeout=3.0,
+        )
+        with agent._state_lock:
+            agent._active_jobs.pop("rogue-cpu", None)
+            agent._active_jobs.pop("rogue-mem", None)
+        mock_exec.handles["bench-overlap-audit"].finish()
+        _wait_until(lambda: store.get_job("bench-overlap-audit").state == JobState.SUCCEEDED, timeout=4.0)
+        rec_ov = store.get_job("bench-overlap-audit").receipt
+        assert rec_ov is not None
+        assert rec_ov["extra"]["managed_coexec_cpu_jobs"] == 1
+        assert rec_ov["extra"]["managed_coexec_mem_jobs"] == 1
+        assert rec_ov["extra"]["timing_grade"] == "contended"
+        la_ov = rec_ov["extra"]["launch_assessment"]
+        assert la_ov["suitable_for"]["headroom"] is False
+        assert la_ov["suitable_for"]["paired"] is False
+        assert "managed_cpu_coexec(1)" in la_ov["reasons"]
+        assert "managed_mem_coexec(1)" in la_ov["reasons"]
+
+        # 9. Pre-spawn release backoff-resume (review #3): 2 consecutive pre-spawn CLTM spikes
+        #    must escalate preempt_backoff_strikes 1 -> 2 (backoff 2.0s -> 4.0s, not flat 2.0s),
+        #    and reset back to 0 once a HEADROOM GPU bench actually enters phase == "running".
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=2, pausable=True),
+            job_id="cpu-prespawn-backoff",
+        )
+        _wait_until(lambda: "cpu-prespawn-backoff" in mock_exec.handles, timeout=3.0)
+        pb_entry = agent._active_jobs["cpu-prespawn-backoff"]
+        orig_sample = probe.sample_burden
+        spike_armed = [True]
+
+        def _spike_on_claim_prespawn() -> HostBurdenSample:
+            s = orig_sample()
+            if spike_armed[0] and "bench-prespawn-fail" in agent._active_jobs:
+                return replace(s, gpu_cltm_clamped_frac=0.40)
+            return s
+
+        probe.sample_burden = _spike_on_claim_prespawn  # type: ignore[method-assign]
+        try:
+            store.submit_job(
+                JobSpec.from_profile(Profile.BENCH, ["python", "b_pre_fail.py"], cpu_cores=4, mem_gb=5.5),
+                job_id="bench-prespawn-fail",
+            )
+            _wait_until(
+                lambda: sum(1 for r in released_reasons if r.startswith("prespawn_cltm_clamped(")) >= 1,
+                timeout=4.0,
+            )
+            _wait_until(
+                lambda: mock_exec.handles["cpu-prespawn-backoff"].is_paused is False,
+                timeout=4.0,
+            )
+            assert pb_entry.preempt_backoff_strikes == 1
+            assert pb_entry.preempt_cooldown_until > time.monotonic()
+
+            # Expire cooldown artificially so 2nd pre-spawn failure runs immediately and escalates strikes -> 2.
+            with agent._state_lock:
+                pb_entry.preempt_cooldown_until = 0.0
+                agent._state_cv.notify_all()
+            _wait_until(
+                lambda: sum(1 for r in released_reasons if r.startswith("prespawn_cltm_clamped(")) >= 2,
+                timeout=4.0,
+            )
+            _wait_until(
+                lambda: mock_exec.handles["cpu-prespawn-backoff"].is_paused is False,
+                timeout=4.0,
+            )
+            t_after_2nd = time.monotonic()
+            assert pb_entry.preempt_backoff_strikes == 2
+            assert pb_entry.preempt_cooldown_until - t_after_2nd >= 3.0
+            assert "bench-prespawn-fail" not in mock_exec.handles
+            assert store.get_job("bench-prespawn-fail").attempts == 0
+
+            # Disarm CLTM spike & expire cooldown -> bench passes pre-spawn, reaches phase="running",
+            # and clears preempt_backoff_strikes back to 0!
+            spike_armed[0] = False
+            with agent._state_lock:
+                pb_entry.preempt_cooldown_until = 0.0
+                agent._state_cv.notify_all()
+            _wait_until(lambda: "bench-prespawn-fail" in mock_exec.handles, timeout=4.0)
+            _wait_until(lambda: pb_entry.preempt_backoff_strikes == 0, timeout=3.0)
+            mock_exec.handles["bench-prespawn-fail"].finish()
+            _wait_until(
+                lambda: store.get_job("bench-prespawn-fail").state == JobState.SUCCEEDED,
+                timeout=4.0,
+            )
+            _wait_until(
+                lambda: mock_exec.handles["cpu-prespawn-backoff"].is_paused is False,
+                timeout=4.0,
+            )
+        finally:
+            spike_armed[0] = False
+            probe.sample_burden = orig_sample  # type: ignore[method-assign]
+            if store.get_job("bench-prespawn-fail").state not in (
+                JobState.SUCCEEDED,
+                JobState.CANCELLED,
+            ):
+                store.cancel_job("bench-prespawn-fail")
+            mock_exec.handles["cpu-prespawn-backoff"].finish()
+            _wait_until(
+                lambda: store.get_job("cpu-prespawn-backoff").state == JobState.SUCCEEDED,
+                timeout=3.0,
+            )
+
+        # 10. Node drain auto-resumes preempt-paused CPU jobs so drain never hangs.
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=2, pausable=True),
+            job_id="cpu-drain-resume",
+        )
+        _wait_until(lambda: "cpu-drain-resume" in mock_exec.handles, timeout=3.0)
+        drain_entry = agent._active_jobs["cpu-drain-resume"]
+        assert agent._pause_entry(drain_entry, reason="preempt") is True
+        assert mock_exec.handles["cpu-drain-resume"].is_paused is True
+        store.update_node_config("m4-l46p", {"drain": True})
+        _wait_until(lambda: mock_exec.handles["cpu-drain-resume"].is_paused is False, timeout=4.0)
+        mock_exec.handles["cpu-drain-resume"].finish()
+        _wait_until(lambda: store.get_job("cpu-drain-resume").state == JobState.SUCCEEDED, timeout=3.0)
+    finally:
+        block_claims_for_ids.clear()
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+def test_agent_headroom_cpu_pause_review_regressions_fs_l46p(tmp_path: Path) -> None:
+    """fs-l46p review regressions (#2, #4, #5, #6):
+    1. (#2) P0-1 natural-drain fallback in _execute_strict_reservation clears preempt_paused
+       so a preempt_paused + strict_paused CPU job resumes & drains instead of deadlocking,
+       and immediately aborts if a handle stays frozen (e.g. user_paused).
+    2. (#4) _sync_headroom_cpu_pause skips Step B when paused_any=True on the same tick,
+       and Step B mixed-priority resume is all-or-nothing with zero spurious backoff strikes.
+    3. (#5) Post-SIGSTOP baseline + settle window clears 10 ms kernel CPU tick floor so a
+       100 Hz tick probe refreshes idle_cpu_cores before the first claim_job call.
+    4. (#6) _resume_entry_if_eligible defers CPU/MEM resume while _gpu_claim_in_flight=True
+       and drains resume_pending once the claim finishes without launching a HEADROOM GPU job.
+    """
+    from fast_worker.agent import _ActiveJob
+
+    store = StateStore(tmp_path / "l46p_rev.db")
+    p01_forced_drain_remaining = [0]
+    claim_idle_cores_seen: list[float | None] = []
+
+    class _RevClient:
+        def register_node(self, node_id: str, caps: Any, *, config: Any = None, telemetry: NodeTelemetry | None = None) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def list_jobs(self, **kwargs: Any) -> list[JobRecord]:
+            return store.list_jobs(**kwargs)
+
+        def list_queues(self) -> list[QueueConfig]:
+            return store.list_queues()
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            claim_idle_cores_seen.append(telemetry.idle_cpu_cores if telemetry is not None else None)
+            if p01_forced_drain_remaining[0] > 0:
+                p01_forced_drain_remaining[0] -= 1
+                return ClaimResult(job=None, needs_strict_drain=True, reserved_job_id="strict-p01", retry_after_sec=0.02)
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(self, job_id: str, node_id: str, fencing_token: int, *, lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC, **kwargs: Any) -> LeaseHeartbeatResult:
+            return LeaseHeartbeatResult.from_dict(
+                store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs)
+            )
+
+        def release_job(self, job_id: str, node_id: str, fencing_token: int, *, reason: str = "released") -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(self, job_id: str, node_id: str, fencing_token: int, *, state: str, exit_code: int | None = None, failure_reason: str | None = None, receipt: dict[str, Any] | JobReceipt | None = None, artifact_ids: list[str] | None = None) -> JobRecord:
+            return store.complete_job(
+                job_id, node_id, fencing_token, state=state, exit_code=exit_code,
+                failure_reason=failure_reason, receipt=receipt, artifact_ids=artifact_ids,
+            )
+
+    probe = FakeProbe()
+    probe.update_sample(
+        free_uma_gb=36.0,
+        total_mem_gb=64.0,
+        swap_used_mib=100.0,
+        swap_total_mib=4096.0,
+        swap_free_mib=3996.0,
+        swap_delta_10s_mib=0.0,
+        vm_pressure="normal",
+        thermal_state="nominal",
+        agx_device_util_pct=0.0,
+        gpu_cltm_clamped_frac=0.0,
+        cpu_util_pct=10.0,
+    )
+    mock_exec = MockExecutor()
+    agent = WorkerAgent(
+        _RevClient(),  # type: ignore[arg-type]
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m4-l46p-rev",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=60.0,
+            claim_poll_sec=0.02,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=0.1,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    store.register_node("m4-l46p-rev", agent._caps, config=agent._node_config, telemetry=NodeTelemetry(free_uma_gb=36.0, idle_cpu_cores=14.0))
+
+    try:
+        # 1a (#2): P0-1 natural-drain fallback clears preempt_paused so preempt+strict CPU resumes & exits!
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=2, pausable=True),
+            job_id="cpu-p01",
+        )
+        c_claim = store.claim_next_job("m4-l46p-rev")
+        assert c_claim.job is not None
+        h_p01 = mock_exec.launch(ExecutionSpec(job_id="cpu-p01", cmd=["pytest"], pausable=True))
+        e_p01 = _ActiveJob(job=c_claim.job, fencing_token=c_claim.job.fencing_token, handle=h_p01, phase="running")  # type: ignore[arg-type]
+        with agent._state_lock:
+            agent._active_jobs["cpu-p01"] = e_p01
+        assert agent._pause_entry(e_p01, reason="preempt") is True
+        assert e_p01.preempt_paused is True and h_p01.is_paused is True
+
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], quiesce="strict", cpu_cores=4, mem_gb=5.5),
+            job_id="strict-p01",
+        )
+        p01_forced_drain_remaining[0] = 1
+        resumed_event = threading.Event()
+        orig_resume = h_p01.resume
+
+        def _finish_once_resumed() -> bool:
+            ok = orig_resume()
+            if ok:
+                resumed_event.set()
+                # Simulate natural exit right after P0-1 resumes the CPU job.
+                h_p01.finish()
+                with agent._state_lock:
+                    agent._active_jobs.pop("cpu-p01", None)
+                    agent._state_cv.notify_all()
+                store.complete_job("cpu-p01", "m4-l46p-rev", e_p01.fencing_token, JobState.SUCCEEDED, exit_code=0)
+            return ok
+
+        h_p01.resume = _finish_once_resumed  # type: ignore[method-assign]
+        t_start = time.monotonic()
+        agent._execute_strict_reservation("strict-p01")
+        elapsed = time.monotonic() - t_start
+        assert resumed_event.is_set(), "P0-1 fallback must clear preempt_paused and resume cpu-p01"
+        assert elapsed < 3.0, f"P0-1 fallback deadlocked ({elapsed:.2f}s)"
+        _wait_until(lambda: "strict-p01" in mock_exec.handles, timeout=3.0)
+        mock_exec.handles["strict-p01"].finish()
+        _wait_until(lambda: store.get_job("strict-p01").state == JobState.SUCCEEDED, timeout=3.0)
+
+        # 1b (#2): P0-1 natural-drain fallback aborts promptly if handle remains frozen (user_paused).
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=2, pausable=True),
+            job_id="cpu-p01-user",
+        )
+        cu_claim = store.claim_next_job(
+            "m4-l46p-rev",
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.IDLE,
+                free_uma_gb=36.0,
+                idle_cpu_cores=14.0,
+            ),
+        )
+        assert cu_claim.job is not None
+        h_u = mock_exec.launch(ExecutionSpec(job_id="cpu-p01-user", cmd=["pytest"], pausable=True))
+        e_u = _ActiveJob(job=cu_claim.job, fencing_token=cu_claim.job.fencing_token, handle=h_u, phase="running")  # type: ignore[arg-type]
+        with agent._state_lock:
+            agent._active_jobs["cpu-p01-user"] = e_u
+        assert agent._pause_entry(e_u, reason="user") is True
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict2.py"], quiesce="strict", cpu_cores=4, mem_gb=5.5),
+            job_id="strict-p01-u",
+        )
+        p01_forced_drain_remaining[0] = 1
+        t_u0 = time.monotonic()
+        agent._execute_strict_reservation("strict-p01-u")
+        assert (time.monotonic() - t_u0) < 1.5, "P0-1 must abort instead of waiting on a user-paused handle"
+        assert h_u.is_paused is True and e_u.user_paused is True
+        with agent._state_lock:
+            agent._active_jobs.pop("cpu-p01-user", None)
+        h_u.finish()
+        store.cancel_job("strict-p01-u")
+        store.complete_job("cpu-p01-user", "m4-l46p-rev", e_u.fencing_token, JobState.SUCCEEDED, exit_code=0)
+
+        # 2a (#4): _sync_headroom_cpu_pause skips Step B when paused_any=True on the same tick.
+        idle_tel_reg = NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0, idle_cpu_cores=14.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=2, pausable=True, priority=0),
+            job_id="cpu-sib-paused",
+        )
+        j_paused_sib = store.claim_next_job("m4-l46p-rev", telemetry=idle_tel_reg).job
+        assert j_paused_sib is not None
+        h_paused_sib = mock_exec.launch(ExecutionSpec(job_id="cpu-sib-paused", cmd=["pytest"], pausable=True))
+        e_paused_sib = _ActiveJob(job=j_paused_sib, fencing_token=j_paused_sib.fencing_token, handle=h_paused_sib, phase="running")  # type: ignore[arg-type]
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=12, pausable=True, priority=0),
+            job_id="cpu-sib-run",
+        )
+        j_running_sib = store.claim_next_job("m4-l46p-rev", telemetry=idle_tel_reg).job
+        assert j_running_sib is not None
+        h_running_sib = mock_exec.launch(ExecutionSpec(job_id="cpu-sib-run", cmd=["pytest"], pausable=True))
+        e_running_sib = _ActiveJob(job=j_running_sib, fencing_token=j_running_sib.fencing_token, handle=h_running_sib, phase="running")  # type: ignore[arg-type]
+        with agent._state_lock:
+            agent._active_jobs["cpu-sib-paused"] = e_paused_sib
+            agent._active_jobs["cpu-sib-run"] = e_running_sib
+        assert agent._pause_entry(e_paused_sib, reason="preempt") is True
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "hr_sib.py"], cpu_cores=4, mem_gb=5.5, priority=0),
+            job_id="bench-hr-sib",
+        )
+        # Pre-Step-A stale telemetry has idle_cpu_cores=2.0 (< 4) due to cpu-sib-run; Step A pauses cpu-sib-run,
+        # and Step B MUST NOT run on stale idle_cpu_cores=2.0 and resume cpu-sib-paused!
+        stale_tel = NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            idle_cpu_cores=2.0,
+            active_cpu_cores=12,
+            active_jobs=1,
+            free_uma_gb=36.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=3996.0,
+            thermal_state="nominal",
+            vm_pressure="normal",
+        )
+        assert agent._sync_headroom_cpu_pause(telemetry=stale_tel) is True
+        assert h_running_sib.is_paused is True
+        assert h_paused_sib.is_paused is True, "Step B must not resume cpu-sib-paused on stale pre-Step-A telemetry"
+
+        # 2b (#4): Mixed-priority Step B resumes ALL paused CPU siblings together with ZERO spurious strikes.
+        with agent._state_lock:
+            e_paused_sib.job = replace(e_paused_sib.job, spec=replace(e_paused_sib.job.spec, priority=-5))
+            e_paused_sib.preempt_backoff_strikes = 0
+            e_running_sib.preempt_backoff_strikes = 0
+        fresh_tel = replace(stale_tel, burden_state=BurdenState.IDLE, idle_cpu_cores=14.0, active_cpu_cores=0, active_jobs=0)
+        assert agent._sync_headroom_cpu_pause(telemetry=fresh_tel) is False
+        assert h_paused_sib.is_paused is False and h_running_sib.is_paused is False
+        assert e_paused_sib.preempt_backoff_strikes == 0 and e_running_sib.preempt_backoff_strikes == 0
+        with agent._state_lock:
+            agent._active_jobs.pop("cpu-sib-paused", None)
+            agent._active_jobs.pop("cpu-sib-run", None)
+        h_paused_sib.finish()
+        h_running_sib.finish()
+        store.complete_job("cpu-sib-paused", "m4-l46p-rev", e_paused_sib.fencing_token, JobState.SUCCEEDED, exit_code=0)
+        store.complete_job("cpu-sib-run", "m4-l46p-rev", e_running_sib.fencing_token, JobState.SUCCEEDED, exit_code=0)
+        store.cancel_job("bench-hr-sib")
+
+        # 3 (#6): _gpu_claim_in_flight defers CPU (and defensively any paused MEM_HEAVY) resume cleanly via resume_pending.
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=2, pausable=True),
+            job_id="cpu-toctou",
+        )
+        j_toctou_cpu = store.claim_next_job("m4-l46p-rev", telemetry=idle_tel_reg).job
+        assert j_toctou_cpu is not None
+        h_toctou_cpu = mock_exec.launch(ExecutionSpec(job_id="cpu-toctou", cmd=["pytest"], pausable=True))
+        e_toctou_cpu = _ActiveJob(job=j_toctou_cpu, fencing_token=j_toctou_cpu.fencing_token, handle=h_toctou_cpu, phase="running")  # type: ignore[arg-type]
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["lake"], cpu_cores=2, pausable=True),
+            job_id="mem-toctou",
+        )
+        j_toctou_mem_raw = store.claim_next_job("m4-l46p-rev", telemetry=idle_tel_reg).job
+        assert j_toctou_mem_raw is not None
+        j_toctou_mem = replace(
+            j_toctou_mem_raw,
+            spec=replace(j_toctou_mem_raw.spec, workload_class=WorkloadClass.MEM_HEAVY),
+        )
+        h_toctou_mem = mock_exec.launch(ExecutionSpec(job_id="mem-toctou", cmd=["lake"], pausable=True))
+        e_toctou_mem = _ActiveJob(job=j_toctou_mem, fencing_token=j_toctou_mem_raw.fencing_token, handle=h_toctou_mem, phase="running")  # type: ignore[arg-type]
+        with agent._state_lock:
+            agent._active_jobs["cpu-toctou"] = e_toctou_cpu
+            agent._active_jobs["mem-toctou"] = e_toctou_mem
+        assert agent._pause_entry(e_toctou_cpu, reason="user") is True
+        assert agent._pause_entry(e_toctou_mem, reason="user") is True
+        with agent._state_lock:
+            agent._gpu_claim_in_flight = True
+        assert agent._resume_entry_if_eligible(e_toctou_cpu, clear_user=True) is False
+        assert agent._resume_entry_if_eligible(e_toctou_mem, clear_user=True) is False
+        assert e_toctou_cpu.resume_pending is True and h_toctou_cpu.is_paused is True
+        assert e_toctou_mem.resume_pending is True and h_toctou_mem.is_paused is True
+        with agent._state_lock:
+            agent._gpu_claim_in_flight = False
+        agent._resume_preempt_paused_cpu_jobs(clear_preempt=False)
+        assert h_toctou_cpu.is_paused is False and e_toctou_cpu.resume_pending is False
+        assert h_toctou_mem.is_paused is False and e_toctou_mem.resume_pending is False
+        with agent._state_lock:
+            agent._active_jobs.pop("cpu-toctou", None)
+            agent._active_jobs.pop("mem-toctou", None)
+        h_toctou_cpu.finish()
+        h_toctou_mem.finish()
+        store.complete_job("cpu-toctou", "m4-l46p-rev", e_toctou_cpu.fencing_token, JobState.SUCCEEDED, exit_code=0)
+        store.complete_job("mem-toctou", "m4-l46p-rev", e_toctou_mem.fencing_token, JobState.SUCCEEDED, exit_code=0)
+
+        # 4 (#5): Post-SIGSTOP 10 ms kernel CPU tick floor test — 100 Hz tick probe only drops
+        #    cpu_util_pct from stale 87.5% to 5.0% once a baseline sample AND >= 20 ms elapse after SIGSTOP!
+        pause_mono = [0.0]
+        baseline_after_pause_mono = [0.0]
+        orig_sample_fn = probe.sample_burden
+
+        def _tick_floor_sample() -> HostBurdenSample:
+            s = orig_sample_fn()
+            now_m = time.monotonic()
+            if pause_mono[0] <= 0.0:
+                return replace(s, cpu_util_pct=87.5)
+            if baseline_after_pause_mono[0] <= 0.0:
+                baseline_after_pause_mono[0] = now_m
+                return replace(s, cpu_util_pct=87.5)  # 1st post-SIGSTOP sample still spans pre-SIGSTOP ticks!
+            if (now_m - baseline_after_pause_mono[0]) < 0.02:
+                return replace(s, cpu_util_pct=87.5)  # < 20 ms: d_total == 0 reuses stale _last_cpu_util_pct
+            return replace(s, cpu_util_pct=5.0)
+
+        probe.sample_burden = _tick_floor_sample  # type: ignore[method-assign]
+        orig_launch = mock_exec.launch
+
+        def _track_pause_launch(spec: ExecutionSpec) -> MockHandle:
+            h = orig_launch(spec)
+            if spec.job_id == "cpu-tick-floor":
+                orig_p = h.pause
+
+                def _p() -> bool:
+                    ok = orig_p()
+                    if ok:
+                        pause_mono[0] = time.monotonic()
+                    return ok
+
+                h.pause = _p  # type: ignore[method-assign]
+            return h
+
+        mock_exec.launch = _track_pause_launch  # type: ignore[method-assign]
+        claim_idle_cores_seen.clear()
+        agent.start()
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], cpu_cores=14, mem_gb=2.0, pausable=True),
+            job_id="cpu-tick-floor",
+        )
+        _wait_until(lambda: "cpu-tick-floor" in mock_exec.handles, timeout=3.0)
+        claim_idle_cores_seen.clear()
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "b_tick.py"], cpu_cores=4, mem_gb=5.5),
+            job_id="bench-tick-floor",
+        )
+        _wait_until(lambda: "bench-tick-floor" in mock_exec.handles, timeout=4.0)
+        assert any(ic is not None and ic >= 14.0 for ic in claim_idle_cores_seen)
+        assert mock_exec.handles["cpu-tick-floor"].is_paused is True
+        mock_exec.handles["bench-tick-floor"].finish()
+        _wait_until(lambda: store.get_job("bench-tick-floor").state == JobState.SUCCEEDED, timeout=4.0)
+        _wait_until(lambda: mock_exec.handles["cpu-tick-floor"].is_paused is False, timeout=4.0)
+        mock_exec.handles["cpu-tick-floor"].finish()
+        _wait_until(lambda: store.get_job("cpu-tick-floor").state == JobState.SUCCEEDED, timeout=3.0)
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+def test_fs_pgqh_flock_ownership_classifies_managed_child_grandchild_and_subsession(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-pgqh: paused/running --pausable CPU child, PGID grandchild, and sub-session descendant classify as managed_paused/managed_running, while genuine external holders stay external."""
+    import shutil
+
+    from fast_worker import legacy_lock as ll
+    from fast_worker.agent import _ActiveJob
+    from fast_worker.executor import JobExecutor
+
+    if not shutil.which("lsof"):
+        pytest.skip("lsof binary unavailable on host")
+
+    def _wait_file_text(path: Path, timeout: float = 5.0) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists():
+                txt = path.read_text(encoding="utf-8").strip()
+                if txt:
+                    return txt
+            time.sleep(0.02)
+        raise TimeoutError(f"timed out waiting for {path}")
+
+    def _make_agent(lock_path: Path, name: str) -> WorkerAgent:
+        return WorkerAgent(
+            FakeCoordinatorClient(),
+            AgentConfig(
+                state_dir=tmp_path / f"state_{name}",
+                node_id=f"m4-{name}",
+                legacy_gpu_lock_path=str(lock_path),
+                burden_interval_sec=60.0,
+                claim_poll_sec=0.5,
+                auto_scan_weights=False,
+            ),
+            probe=FakeProbe(),
+            executor=JobExecutor(),
+        )
+
+    executor = JobExecutor()
+
+    # 1a. Direct child (--pausable CPU) holding the lock: running -> managed_running; SIGSTOP paused -> managed_paused.
+    lock_child = tmp_path / "pgqh_child.lock"
+    ready_child = tmp_path / "ready_child.txt"
+    child_code = (
+        "import fcntl, os, pathlib, sys, time; "
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o666); "
+        "fcntl.flock(fd, fcntl.LOCK_EX); "
+        "pathlib.Path(sys.argv[2]).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    h_child = executor.launch(
+        ExecutionSpec(
+            job_id="cpu-direct-holder",
+            cmd=[sys.executable, "-c", child_code, str(lock_child), str(ready_child)],
+            log_path=str(tmp_path / "child.log"),
+            pausable=True,
+        )
+    )
+    agent_child = _make_agent(lock_child, "child")
+    try:
+        child_pid = int(_wait_file_text(ready_child))
+        j_child = _make_job("cpu-direct-holder", profile=Profile.CPU, pausable=True)
+        e_child = _ActiveJob(job=j_child, fencing_token=1, handle=h_child, phase="running")
+        with agent_child._state_lock:  # noqa: SLF001
+            agent_child._active_jobs[j_child.job_id] = e_child  # noqa: SLF001
+
+        _, tel_run = agent_child._sample_and_assess_burden(  # noqa: SLF001
+            force_quiescence_scan=True,
+            allow_flock_holder_probe=True,
+        )
+        assert tel_run.external_flock_held is True
+        assert tel_run.external_flock_holder is not None
+        assert f"pid={child_pid}" in tel_run.external_flock_holder
+        assert tel_run.external_flock_holder_ownership == "managed_running"
+
+        # SIGSTOP-pause child: even with warm 10s cache, ownership immediately becomes managed_paused.
+        assert agent_child._pause_entry(e_child, reason="strict") is True  # noqa: SLF001
+        assert h_child.is_paused is True
+        _, tel_paused = agent_child._sample_and_assess_burden(  # noqa: SLF001
+            force_quiescence_scan=True,
+            allow_flock_holder_probe=True,
+        )
+        assert tel_paused.external_flock_held is True
+        assert tel_paused.external_flock_holder_ownership == "managed_paused"
+
+        # Multi-holder & mixed-holder classification checks against live paused job.
+        mixed_ext_first = ll.ExternalFlockHolderInfo(
+            summary="pid=999991 cmd=ext (+1)",
+            pid=999991,
+            cmd="ext",
+            ownership="external",
+            holder_pids=(999991, child_pid),
+        )
+        cls_mixed = agent_child._classify_flock_holder_info(mixed_ext_first)  # noqa: SLF001
+        assert [e.job.job_id for e in cls_mixed.paused_entries] == ["cpu-direct-holder"]
+        assert cls_mixed.unmatched_pids == (999991,)
+        assert cls_mixed.info is not None and cls_mixed.info.ownership == "external"
+
+        # 1b. Independent external process holding a separate lock classifies as "external" even with paused job active.
+        lock_ext = tmp_path / "pgqh_ext.lock"
+        ready_ext = tmp_path / "ready_ext.txt"
+        ext_proc = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(lock_ext), str(ready_ext)],
+            start_new_session=True,
+        )
+        try:
+            ext_pid = int(_wait_file_text(ready_ext))
+            agent_ext = _make_agent(lock_ext, "ext")
+            with agent_ext._state_lock:  # noqa: SLF001
+                agent_ext._active_jobs[j_child.job_id] = e_child  # noqa: SLF001
+            _, tel_ext = agent_ext._sample_and_assess_burden(  # noqa: SLF001
+                force_quiescence_scan=True,
+                allow_flock_holder_probe=True,
+            )
+            assert tel_ext.external_flock_held is True
+            assert tel_ext.external_flock_holder is not None
+            assert f"pid={ext_pid}" in tel_ext.external_flock_holder
+            assert tel_ext.external_flock_holder_ownership == "external"
+        finally:
+            try:
+                os.killpg(ext_proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            ext_proc.wait(timeout=5.0)
+    finally:
+        if h_child.is_paused:
+            h_child.resume()
+        h_child.cancel("cleanup")
+        h_child.wait(timeout=5.0)
+
+    # 1c. Grandchild in same process group holding the lock (parent does NOT open the lock).
+    lock_gc = tmp_path / "pgqh_gc.lock"
+    ready_gc = tmp_path / "ready_gc.txt"
+    gc_parent_code = (
+        "import subprocess, sys; "
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "\"import fcntl, os, pathlib, sys, time; "
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o666); "
+        "fcntl.flock(fd, fcntl.LOCK_EX); "
+        "pathlib.Path(sys.argv[2]).write_text(f'{os.getpid()} {os.getpgrp()}', encoding='utf-8'); "
+        "time.sleep(30)\", sys.argv[1], sys.argv[2]]); "
+        "gc.wait()"
+    )
+    h_gc = executor.launch(
+        ExecutionSpec(
+            job_id="cpu-pgid-grandchild",
+            cmd=[sys.executable, "-c", gc_parent_code, str(lock_gc), str(ready_gc)],
+            log_path=str(tmp_path / "gc.log"),
+            pausable=True,
+        )
+    )
+    agent_gc = _make_agent(lock_gc, "gc")
+    try:
+        gc_pid_s, gc_pgid_s = _wait_file_text(ready_gc).split()
+        gc_pid, gc_pgid = int(gc_pid_s), int(gc_pgid_s)
+        assert gc_pid != h_gc.pid
+        assert gc_pgid == h_gc.pgid
+        j_gc = _make_job("cpu-pgid-grandchild", profile=Profile.CPU, pausable=True)
+        e_gc = _ActiveJob(job=j_gc, fencing_token=1, handle=h_gc, phase="running")
+        with agent_gc._state_lock:  # noqa: SLF001
+            agent_gc._active_jobs[j_gc.job_id] = e_gc  # noqa: SLF001
+        assert agent_gc._pause_entry(e_gc, reason="strict") is True  # noqa: SLF001
+        _, tel_gc = agent_gc._sample_and_assess_burden(  # noqa: SLF001
+            force_quiescence_scan=True,
+            allow_flock_holder_probe=True,
+        )
+        assert tel_gc.external_flock_held is True
+        assert tel_gc.external_flock_holder is not None and f"pid={gc_pid}" in tel_gc.external_flock_holder
+        assert tel_gc.external_flock_holder_ownership == "managed_paused"
+    finally:
+        if h_gc.is_paused:
+            h_gc.resume()
+        h_gc.cancel("cleanup")
+        h_gc.wait(timeout=5.0)
+
+    # 1d. Sub-session grandchild (start_new_session=True, distinct PGID) resolved via bounded ppid ancestor walk.
+    lock_sub = tmp_path / "pgqh_subsess.lock"
+    ready_sub = tmp_path / "ready_subsess.txt"
+    sub_parent_code = (
+        "import subprocess, sys; "
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "\"import fcntl, os, pathlib, sys, time; "
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o666); "
+        "fcntl.flock(fd, fcntl.LOCK_EX); "
+        "pathlib.Path(sys.argv[2]).write_text(f'{os.getpid()} {os.getpgrp()}', encoding='utf-8'); "
+        "time.sleep(30)\", sys.argv[1], sys.argv[2]], start_new_session=True); "
+        "gc.wait()"
+    )
+    h_sub = executor.launch(
+        ExecutionSpec(
+            job_id="cpu-subsession-grandchild",
+            cmd=[sys.executable, "-c", sub_parent_code, str(lock_sub), str(ready_sub)],
+            log_path=str(tmp_path / "sub.log"),
+            pausable=True,
+        )
+    )
+    agent_sub = _make_agent(lock_sub, "sub")
+    try:
+        sub_pid_s, sub_pgid_s = _wait_file_text(ready_sub).split()
+        sub_pid, sub_pgid = int(sub_pid_s), int(sub_pgid_s)
+        assert sub_pid != h_sub.pid
+        assert sub_pgid != h_sub.pgid
+        j_sub = _make_job("cpu-subsession-grandchild", profile=Profile.CPU, pausable=True)
+        e_sub = _ActiveJob(job=j_sub, fencing_token=1, handle=h_sub, phase="running")
+        with agent_sub._state_lock:  # noqa: SLF001
+            agent_sub._active_jobs[j_sub.job_id] = e_sub  # noqa: SLF001
+        assert agent_sub._pause_entry(e_sub, reason="strict") is True  # noqa: SLF001
+
+        # Disable snapshot_detached_ids to prove the bounded ancestor ppid walk itself matches sub-session descendants.
+        monkeypatch.setattr(h_sub, "snapshot_detached_ids", lambda: (set(), set()))
+        _, tel_sub = agent_sub._sample_and_assess_burden(  # noqa: SLF001
+            force_quiescence_scan=True,
+            allow_flock_holder_probe=True,
+        )
+        assert tel_sub.external_flock_held is True
+        assert tel_sub.external_flock_holder is not None and f"pid={sub_pid}" in tel_sub.external_flock_holder
+        assert tel_sub.external_flock_holder_ownership == "managed_paused"
+
+        # Verify cycle-safety and hop bound (max 32 hops) on synthetic ancestor chains.
+        cycle_calls = {"n": 0}
+
+        def _cyclic_ppid(pid: int, *, timeout_sec: float = 0.5) -> tuple[int | None, int | None]:
+            cycle_calls["n"] += 1
+            if pid == 90003:
+                return 90002, 90003
+            if pid == 90002:
+                return 90003, 90002
+            return (pid - 1, pid) if pid > 100000 else (1, 1)
+
+        monkeypatch.setattr(ll, "read_process_ppid_pgid", _cyclic_ppid)
+        cyc_chain = WorkerAgent._walk_pid_ancestors(  # noqa: SLF001
+            90003, self_pid=os.getpid(), ppid_cache={}, allow_subprocess_walk=True
+        )
+        assert len(cyc_chain) == 2
+        assert cycle_calls["n"] == 2
+        long_chain = WorkerAgent._walk_pid_ancestors(  # noqa: SLF001
+            100100, self_pid=os.getpid(), ppid_cache={}, allow_subprocess_walk=True
+        )
+        assert len(long_chain) == 32
+    finally:
+        if h_sub.is_paused:
+            h_sub.resume()
+        h_sub.cancel("cleanup")
+        h_sub.wait(timeout=5.0)
+
+
+def test_fs_pgqh_strict_reservation_resolves_priority_inversion_release_and_exit(
+    tmp_path: Path,
+) -> None:
+    """fs-pgqh: strict reservation detects SIGSTOP-paused child/grandchild holding flock, resumes to release (both keep-running + re-pause AND exit-on-release), and runs strict bench without deadlocking."""
+    import shutil
+
+    from fast_worker.executor import JobExecutor
+
+    if not shutil.which("lsof"):
+        pytest.skip("lsof binary unavailable on host")
+
+    def _wait_file_exists(path: Path, timeout: float = 5.0) -> None:
+        _wait_until(lambda: path.exists(), timeout=timeout, message=f"missing sentinel {path}")
+
+    def _make_store_client(store: StateStore) -> Any:
+        class _StoreClient:
+            def register_node(self, node_id: str, caps: Any, *, config: Any = None, telemetry: NodeTelemetry | None = None) -> NodeRecord:
+                return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+            def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+                return store.heartbeat_node(node_id, telemetry)
+
+            def get_job(self, job_id: str) -> JobRecord:
+                return store.get_job(job_id)
+
+            def list_jobs(self, **kwargs: Any) -> list[JobRecord]:
+                return store.list_jobs(**kwargs)
+
+            def list_queues(self) -> list[QueueConfig]:
+                return store.list_queues()
+
+            def claim_job(self, node_id: str, *, lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC, telemetry: NodeTelemetry | None = None) -> ClaimResult:
+                return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+            def heartbeat_job(self, job_id: str, node_id: str, fencing_token: int, *, lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC, **kwargs: Any) -> LeaseHeartbeatResult:
+                return LeaseHeartbeatResult.from_dict(
+                    store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs)
+                )
+
+            def release_job(self, job_id: str, node_id: str, fencing_token: int, *, reason: str = "released") -> JobRecord:
+                return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+            def complete_job(self, job_id: str, node_id: str, fencing_token: int, *, state: str, exit_code: int | None = None, failure_reason: str | None = None, receipt: dict[str, Any] | JobReceipt | None = None, artifact_ids: list[str] | None = None) -> JobRecord:
+                return store.complete_job(
+                    job_id, node_id, fencing_token, state=state, exit_code=exit_code,
+                    failure_reason=failure_reason, receipt=receipt, artifact_ids=artifact_ids,
+                )
+
+            def append_job_logs(self, job_id: str, node_id: str, fencing_token: int, data: bytes | str) -> dict[str, Any]:
+                return {"ok": True, "next_offset": 0, "truncated": False}
+
+        return _StoreClient()
+
+    # 2a. Child releases flock and KEEPS RUNNING: resumed -> releases flock -> re-paused -> strict bench succeeds -> child resumes & succeeds.
+    store_keep = StateStore(tmp_path / "pgqh_keep.db")
+    lock_keep = tmp_path / "pgqh_keep.lock"
+    started_flag = tmp_path / "keep_started"
+    acquire_flag = tmp_path / "keep_acquire"
+    locked_flag = tmp_path / "keep_locked"
+    release_flag = tmp_path / "keep_release"
+    released_flag = tmp_path / "keep_released"
+    finish_flag = tmp_path / "keep_finish"
+    keep_code = (
+        "import fcntl, os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[2]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "while not os.path.exists(sys.argv[3]):\n"
+        "    time.sleep(0.01)\n"
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o666)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "pathlib.Path(sys.argv[4]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "while not os.path.exists(sys.argv[5]):\n"
+        "    time.sleep(0.01)\n"
+        "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "os.close(fd)\n"
+        "pathlib.Path(sys.argv[6]).write_text('released', encoding='utf-8')\n"
+        "while not os.path.exists(sys.argv[7]):\n"
+        "    time.sleep(0.01)\n"
+    )
+    probe_keep = FakeProbe()
+    probe_keep.update_sample(free_uma_gb=36.0, agx_device_util_pct=0.0, cpu_util_pct=5.0)
+    exec_keep = JobExecutor()
+    agent_keep = WorkerAgent(
+        _make_store_client(store_keep),
+        AgentConfig(
+            state_dir=tmp_path / "state_keep",
+            node_id="m4-pgqh-keep",
+            legacy_gpu_lock_path=str(lock_keep),
+            burden_interval_sec=60.0,
+            claim_poll_sec=0.05,
+            strict_drain_timeout_sec=10.0,
+            strict_quiesce_wait_sec=5.0,
+            auto_scan_weights=False,
+        ),
+        probe=probe_keep,
+        executor=exec_keep,
+    )
+    orig_pause_eligible_keep = agent_keep._pause_eligible_cpu_jobs  # noqa: SLF001
+    orig_pause_keep = agent_keep._pause_entry  # noqa: SLF001
+    pause_events_keep: list[str] = []
+
+    def _race_acquire_before_pause_keep(paused_handles: list[Any]) -> list[Any]:
+        # Reproduces the exact real-world race: child acquires the legacy flock right before SIGSTOP lands.
+        if not acquire_flag.exists():
+            acquire_flag.write_text("lock", encoding="utf-8")
+            _wait_file_exists(locked_flag, timeout=5.0)
+        return orig_pause_eligible_keep(paused_handles)
+
+    def _hooked_pause_keep(entry: Any, *, reason: str, ack_timeout_sec: float | None = None) -> bool:
+        ok = orig_pause_keep(entry, reason=reason, ack_timeout_sec=ack_timeout_sec)  # type: ignore[arg-type]
+        if ok and entry.job.job_id == "cpu-keep-holder":
+            pause_events_keep.append(reason)
+            # Trigger release_flag ONLY AFTER first SIGSTOP so the child is deterministically paused while holding flock.
+            if len(pause_events_keep) == 1:
+                release_flag.write_text("go", encoding="utf-8")
+        return ok
+
+    agent_keep._pause_eligible_cpu_jobs = _race_acquire_before_pause_keep  # type: ignore[method-assign]  # noqa: SLF001
+    agent_keep._pause_entry = _hooked_pause_keep  # type: ignore[method-assign]  # noqa: SLF001
+    agent_keep.start()
+    try:
+        store_keep.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                [
+                    sys.executable,
+                    "-c",
+                    keep_code,
+                    str(lock_keep),
+                    str(started_flag),
+                    str(acquire_flag),
+                    str(locked_flag),
+                    str(release_flag),
+                    str(released_flag),
+                    str(finish_flag),
+                ],
+                pausable=True,
+                cpu_cores=1,
+            ),
+            job_id="cpu-keep-holder",
+        )
+        _wait_file_exists(started_flag, timeout=5.0)
+
+        store_keep.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                [sys.executable, "-c", "print('strict-ok')"],
+                quiesce="strict",
+                cpu_cores=1,
+                mem_gb=2.0,
+                min_free_mem_gb=2.0,
+            ),
+            job_id="strict-keep-bench",
+        )
+        t0 = time.monotonic()
+        _wait_until(
+            lambda: store_keep.get_job("strict-keep-bench").state == JobState.SUCCEEDED,
+            timeout=8.0,
+            message="strict-keep-bench deadlocked instead of resolving paused-child flock inversion",
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 7.0
+        assert released_flag.exists()
+        # Child was paused initially (while holding flock) AND re-paused after releasing flock while strict bench ran.
+        assert len(pause_events_keep) == 2
+
+        # Strict bench finished -> child must be resumed cleanly and finish when finish_flag is set.
+        finish_flag.write_text("done", encoding="utf-8")
+        _wait_until(
+            lambda: store_keep.get_job("cpu-keep-holder").state == JobState.SUCCEEDED,
+            timeout=5.0,
+            message="cpu-keep-holder did not resume and finish after strict bench",
+        )
+        rec_cpu = store_keep.get_job("cpu-keep-holder")
+        assert rec_cpu.receipt is not None and int(rec_cpu.receipt.get("paused_count", 0)) >= 2
+    finally:
+        acquire_flag.write_text("lock", encoding="utf-8")
+        release_flag.write_text("go", encoding="utf-8")
+        finish_flag.write_text("done", encoding="utf-8")
+        agent_keep.shutdown(grace_sec=1.0)
+        store_keep.close()
+
+    # 2b. Grandchild in same PGID releases flock AND EXITS immediately -> strict bench proceeds without deadlock.
+    store_exit = StateStore(tmp_path / "pgqh_exit.db")
+    lock_exit = tmp_path / "pgqh_exit.lock"
+    exit_started = tmp_path / "exit_started"
+    exit_acquire = tmp_path / "exit_acquire"
+    exit_locked = tmp_path / "exit_locked"
+    exit_release = tmp_path / "exit_release"
+    gc_inner_code = (
+        "import fcntl, os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[2]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "while not os.path.exists(sys.argv[3]):\n"
+        "    time.sleep(0.01)\n"
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o666)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "pathlib.Path(sys.argv[4]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "while not os.path.exists(sys.argv[5]):\n"
+        "    time.sleep(0.01)\n"
+        "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "os.close(fd)\n"
+    )
+    gc_exit_code = (
+        "import subprocess, sys\n"
+        "gc = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]])\n"
+        "sys.exit(gc.wait())\n"
+    )
+    probe_exit = FakeProbe()
+    probe_exit.update_sample(free_uma_gb=36.0, agx_device_util_pct=0.0, cpu_util_pct=5.0)
+    agent_exit = WorkerAgent(
+        _make_store_client(store_exit),
+        AgentConfig(
+            state_dir=tmp_path / "state_exit",
+            node_id="m4-pgqh-exit",
+            legacy_gpu_lock_path=str(lock_exit),
+            burden_interval_sec=60.0,
+            claim_poll_sec=0.05,
+            strict_drain_timeout_sec=10.0,
+            strict_quiesce_wait_sec=5.0,
+            auto_scan_weights=False,
+        ),
+        probe=probe_exit,
+        executor=JobExecutor(),
+    )
+    orig_pause_eligible_exit = agent_exit._pause_eligible_cpu_jobs  # noqa: SLF001
+    orig_pause_exit = agent_exit._pause_entry  # noqa: SLF001
+
+    def _race_acquire_before_pause_exit(paused_handles: list[Any]) -> list[Any]:
+        if not exit_acquire.exists():
+            exit_acquire.write_text("lock", encoding="utf-8")
+            _wait_file_exists(exit_locked, timeout=5.0)
+        return orig_pause_eligible_exit(paused_handles)
+
+    def _hooked_pause_exit(entry: Any, *, reason: str, ack_timeout_sec: float | None = None) -> bool:
+        ok = orig_pause_exit(entry, reason=reason, ack_timeout_sec=ack_timeout_sec)  # type: ignore[arg-type]
+        if ok and entry.job.job_id == "cpu-gc-exit-holder" and not exit_release.exists():
+            exit_release.write_text("go", encoding="utf-8")
+        return ok
+
+    agent_exit._pause_eligible_cpu_jobs = _race_acquire_before_pause_exit  # type: ignore[method-assign]  # noqa: SLF001
+    agent_exit._pause_entry = _hooked_pause_exit  # type: ignore[method-assign]  # noqa: SLF001
+    agent_exit.start()
+    try:
+        store_exit.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                [
+                    sys.executable,
+                    "-c",
+                    gc_exit_code,
+                    gc_inner_code,
+                    str(lock_exit),
+                    str(exit_started),
+                    str(exit_acquire),
+                    str(exit_locked),
+                    str(exit_release),
+                ],
+                pausable=True,
+                cpu_cores=1,
+            ),
+            job_id="cpu-gc-exit-holder",
+        )
+        _wait_file_exists(exit_started, timeout=5.0)
+        store_exit.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                [sys.executable, "-c", "print('strict-exit-ok')"],
+                quiesce="strict",
+                cpu_cores=1,
+                mem_gb=2.0,
+                min_free_mem_gb=2.0,
+            ),
+            job_id="strict-exit-bench",
+        )
+        _wait_until(
+            lambda: (
+                store_exit.get_job("strict-exit-bench").state == JobState.SUCCEEDED
+                and store_exit.get_job("cpu-gc-exit-holder").state == JobState.SUCCEEDED
+            ),
+            timeout=8.0,
+            message="strict-exit-bench or cpu-gc-exit-holder failed to complete after grandchild inversion recovery",
+        )
+    finally:
+        exit_acquire.write_text("lock", encoding="utf-8")
+        exit_release.write_text("go", encoding="utf-8")
+        agent_exit.shutdown(grace_sec=1.0)
+        store_exit.close()
+
+
+def test_fs_pgqh_strict_quiescence_repause_cap_user_paused_direct_claim_and_external(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-pgqh: bounded re-pause cap prevents SIGSTOP/SIGCONT livelock, user_paused is never auto-resumed, stale cache is bypassed, direct strict claims recover preempt_paused holders, and genuine external holders still block cleanly."""
+    from fast_worker import agent as agent_mod
+    from fast_worker import legacy_lock as ll
+    from fast_worker.agent import _ActiveJob
+
+    lock_file = tmp_path / "pgqh_mock.lock"
+    lock_file.write_text("", encoding="utf-8")
+
+    # 3a. Re-pause cap bounds SIGSTOP/SIGCONT cycles and falls back to natural drain within drain_deadline.
+    #     Also verifies stale 10s cache (pointing to an unrelated PID) is bypassed inside _wait_for_strict_quiescence.
+    flock_state: dict[str, Any] = {"busy": True, "holder_pid": 0, "ownership": "external"}
+    monkeypatch.setattr(agent_mod, "is_lock_busy", lambda _p: bool(flock_state["busy"]))
+    monkeypatch.setattr(ll, "is_lock_busy", lambda _p: bool(flock_state["busy"]))
+
+    def _fake_details(_p: Any, timeout_sec: float = 2.0) -> ll.ExternalFlockHolderInfo | None:
+        if not flock_state["busy"]:
+            return None
+        hp = int(flock_state["holder_pid"])
+        return ll.ExternalFlockHolderInfo(
+            summary=f"pid={hp} cmd=python3",
+            pid=hp,
+            cmd="python3",
+            ownership=str(flock_state["ownership"]),
+            holder_pids=(hp,),
+        )
+
+    monkeypatch.setattr(ll, "inspect_external_flock_holder_details", _fake_details)
+
+    probe = FakeProbe()
+    probe.update_sample(free_uma_gb=36.0, agx_device_util_pct=0.0, cpu_util_pct=5.0)
+    mock_exec = MockExecutor()
+    client = FakeCoordinatorClient()
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state_cap",
+            node_id="m4-pgqh-cap",
+            legacy_gpu_lock_path=str(lock_file),
+            burden_interval_sec=60.0,
+            claim_poll_sec=0.05,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=0.5,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+
+    h_loop = mock_exec.launch(ExecutionSpec(job_id="cpu-reacquire-loop", cmd=["pytest"], pausable=True))
+    j_loop = _make_job("cpu-reacquire-loop", profile=Profile.CPU, pausable=True)
+    e_loop = _ActiveJob(job=j_loop, fencing_token=1, handle=h_loop, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_loop.job_id] = e_loop  # noqa: SLF001
+    flock_state["holder_pid"] = h_loop.pid
+    assert agent._pause_entry(e_loop, reason="strict") is True  # noqa: SLF001
+
+    # Seed a STALE (fresh-timestamp) 10s cache pointing to an unrelated external PID to verify bypass!
+    with agent._state_lock:  # noqa: SLF001
+        agent._cached_flock_holder_path = str(lock_file)  # noqa: SLF001
+        agent._cached_flock_holder_mono = time.monotonic()  # noqa: SLF001
+        agent._cached_flock_holder_info = ll.ExternalFlockHolderInfo(  # noqa: SLF001
+            summary="pid=888888 cmd=stale", pid=888888, cmd="stale", ownership="external"
+        )
+
+    orig_pause_loop = h_loop.pause
+    orig_resume_loop = h_loop.resume
+    resumes_seen = {"n": 0}
+
+    def _reacquire_on_repause() -> bool:
+        ok = orig_pause_loop()
+        if ok:
+            # Simulate racing and re-acquiring the flock right as SIGSTOP lands.
+            flock_state["busy"] = True
+        return ok
+
+    def _release_on_resume() -> bool:
+        ok = orig_resume_loop()
+        if ok:
+            resumes_seen["n"] += 1
+            if resumes_seen["n"] <= 2:
+                # Momentarily releases flock so agent attempts bounded re-pause.
+                flock_state["busy"] = False
+            else:
+                # On the 3rd resume (exceeded re-pause cap), finish naturally on a background thread.
+                def _finish_soon() -> None:
+                    time.sleep(0.05)
+                    flock_state["busy"] = False
+                    h_loop.finish()
+                    with agent._state_lock:  # noqa: SLF001
+                        agent._active_jobs.pop(j_loop.job_id, None)  # noqa: SLF001
+                        agent._state_cv.notify_all()  # noqa: SLF001
+
+                threading.Thread(target=_finish_soon, daemon=True).start()
+        return ok
+
+    h_loop.pause = _reacquire_on_repause  # type: ignore[method-assign]
+    h_loop.resume = _release_on_resume  # type: ignore[method-assign]
+
+    paused_handles_cap: list[Any] = [h_loop]
+    ok_cap, tel_cap = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=paused_handles_cap,
+        drain_deadline=time.monotonic() + 5.0,
+    )
+    assert ok_cap is True
+    assert tel_cap is not None and tel_cap.external_flock_held is False
+    # 1 initial pause + max 2 bounded re-pauses = 3 total pauses (no livelock!).
+    assert h_loop.pause_calls == 3
+    assert h_loop.resume_calls == 3
+    assert paused_handles_cap == []
+
+    # 3b. user_paused job holding flock is classified as managed_paused and NEVER auto-resumed.
+    h_user = mock_exec.launch(ExecutionSpec(job_id="cpu-user-paused", cmd=["pytest"], pausable=True))
+    j_user = _make_job("cpu-user-paused", profile=Profile.CPU, pausable=True)
+    e_user = _ActiveJob(job=j_user, fencing_token=1, handle=h_user, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_user.job_id] = e_user  # noqa: SLF001
+    assert agent._pause_entry(e_user, reason="user") is True  # noqa: SLF001
+    assert agent._pause_entry(e_user, reason="strict") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["holder_pid"] = h_user.pid
+    paused_handles_user: list[Any] = [h_user]
+    ok_user, tel_user = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=paused_handles_user,
+        drain_deadline=time.monotonic() + 0.35,
+    )
+    assert ok_user is False
+    assert h_user.is_paused is True
+    assert e_user.user_paused is True
+    assert h_user.resume_calls == 0
+    assert tel_user is not None and tel_user.external_flock_holder_ownership == "managed_paused"
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_user.job_id, None)  # noqa: SLF001
+    h_user.finish()
+
+    # 3c. Direct strict claim (_run_job Call site 2) resolves priority inversion on a preempt_paused CPU job
+    #     even while the quiescing strict job itself is already registered in _active_jobs.
+    h_pre = mock_exec.launch(ExecutionSpec(job_id="cpu-preempt-paused", cmd=["pytest"], pausable=True))
+    j_pre = _make_job("cpu-preempt-paused", profile=Profile.CPU, pausable=True)
+    e_pre = _ActiveJob(job=j_pre, fencing_token=1, handle=h_pre, phase="running")  # type: ignore[arg-type]
+    j_strict_direct = _make_job(
+        "strict-direct-job",
+        profile=Profile.BENCH,
+        quiesce="strict",
+        cpu_cores=1,
+        mem_gb=2.0,
+        min_free_mem_gb=2.0,
+    )
+    e_strict_direct = _ActiveJob(job=j_strict_direct, fencing_token=2, handle=None, phase="quiescing")
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_pre.job_id] = e_pre  # noqa: SLF001
+        agent._active_jobs[j_strict_direct.job_id] = e_strict_direct  # noqa: SLF001
+        agent._reserving_strict_job_id = j_strict_direct.job_id  # noqa: SLF001
+    assert agent._pause_entry(e_pre, reason="preempt") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["holder_pid"] = h_pre.pid
+
+    orig_resume_pre = h_pre.resume
+
+    def _release_pre_on_resume() -> bool:
+        ok = orig_resume_pre()
+        if ok:
+            flock_state["busy"] = False
+        return ok
+
+    h_pre.resume = _release_pre_on_resume  # type: ignore[method-assign]
+    ok_direct, tel_direct = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        exclude_job_id=j_strict_direct.job_id,
+        job=j_strict_direct,
+        entry=e_strict_direct,
+        paused_handles=e_strict_direct.paused_handles,
+        drain_deadline=time.monotonic() + 5.0,
+    )
+    assert ok_direct is True
+    assert tel_direct is not None and tel_direct.external_flock_held is False
+    assert h_pre.resume_calls == 1
+    assert h_pre.is_paused is True  # re-paused cleanly after releasing flock
+    assert e_strict_direct.paused_handles == [h_pre]
+    # Simulate _run_job finally setting phase="finishing" before resuming entry.paused_handles.
+    with agent._state_lock:  # noqa: SLF001
+        e_strict_direct.phase = "finishing"
+        paused_to_resume = list(e_strict_direct.paused_handles)
+        e_strict_direct.paused_handles.clear()
+    agent._resume_handles(paused_to_resume)  # noqa: SLF001
+    assert h_pre.is_paused is False
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_pre.job_id, None)  # noqa: SLF001
+        agent._active_jobs.pop(j_strict_direct.job_id, None)  # noqa: SLF001
+        agent._reserving_strict_job_id = None  # noqa: SLF001
+    h_pre.finish()
+
+    # 3d. Genuine external flock holder (independent PID outside managed jobs) keeps ownership="external"
+    #     and blocks strict quiescence WITHOUT spuriously resuming an unrelated paused CPU job.
+    h_bystander = mock_exec.launch(ExecutionSpec(job_id="cpu-bystander", cmd=["pytest"], pausable=True))
+    j_bystander = _make_job("cpu-bystander", profile=Profile.CPU, pausable=True)
+    e_bystander = _ActiveJob(job=j_bystander, fencing_token=1, handle=h_bystander, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_bystander.job_id] = e_bystander  # noqa: SLF001
+    assert agent._pause_entry(e_bystander, reason="strict") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["holder_pid"] = 777777
+    flock_state["ownership"] = "external"
+    paused_handles_ext: list[Any] = [h_bystander]
+
+    ok_ext, tel_ext = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=paused_handles_ext,
+        drain_deadline=time.monotonic() + 5.0,
+    )
+    assert ok_ext is False
+    assert h_bystander.is_paused is True
+    assert h_bystander.resume_calls == 0
+    assert paused_handles_ext == [h_bystander]
+    assert tel_ext is not None
+    assert tel_ext.external_flock_held is True
+    assert tel_ext.external_flock_holder_ownership == "external"
+
+    # Aborting strict reservation resumes the bystander cleanly.
+    agent._abort_strict_reservation(paused_handles_ext, push_contended_heartbeat=False)  # noqa: SLF001
+    assert h_bystander.is_paused is False
+    assert h_bystander.resume_calls == 1
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_bystander.job_id, None)  # noqa: SLF001
+    h_bystander.finish()
+
+    # 3e. Mixed holders (both a paused managed job AND an external process open the lock):
+    #     still resumes the paused job to break any inversion, yet bounds wait to strict_quiesce_wait_sec
+    #     (NOT drain_deadline) and reports ownership="external" when the external holder remains.
+    h_mix = mock_exec.launch(ExecutionSpec(job_id="cpu-mixed-holder", cmd=["pytest"], pausable=True))
+    j_mix = _make_job("cpu-mixed-holder", profile=Profile.CPU, pausable=True)
+    e_mix = _ActiveJob(job=j_mix, fencing_token=1, handle=h_mix, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_mix.job_id] = e_mix  # noqa: SLF001
+    assert agent._pause_entry(e_mix, reason="strict") is True  # noqa: SLF001
+
+    def _fake_mixed_details(_p: Any, timeout_sec: float = 2.0) -> ll.ExternalFlockHolderInfo | None:
+        return ll.ExternalFlockHolderInfo(
+            summary=f"pid=777778 cmd=ext (+1)",
+            pid=777778,
+            cmd="ext",
+            ownership="external",
+            holder_pids=(777778, h_mix.pid),
+        )
+
+    monkeypatch.setattr(ll, "inspect_external_flock_holder_details", _fake_mixed_details)
+    flock_state["busy"] = True
+    paused_handles_mix: list[Any] = [h_mix]
+    t_mix0 = time.monotonic()
+    ok_mix, tel_mix = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=paused_handles_mix,
+        drain_deadline=time.monotonic() + 30.0,
+    )
+    elapsed_mix = time.monotonic() - t_mix0
+    assert ok_mix is False
+    assert elapsed_mix < 2.0, f"mixed external holder must not wait for 30s drain_deadline ({elapsed_mix:.2f}s)"
+    assert h_mix.resume_calls == 1
+    assert h_mix.is_paused is False
+    assert paused_handles_mix == []
+    assert tel_mix is not None and tel_mix.external_flock_holder_ownership == "external"
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_mix.job_id, None)  # noqa: SLF001
+    h_mix.finish()
+
+
+def test_fs_pgqh_blind_review_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-pgqh blind-review regressions:
+    (a) mid-recovery user_paused / critical pressure_paused breaks immediately (no 300s drain stall),
+    (b) mixed user_paused + strict_paused co-holder caps recovery at strict_quiesce_wait_sec,
+    (c) resumed job exiting while external holder remains invalidates dead-PID cache and returns fresh external telemetry,
+    (d) single ancestor walk per probe (zero duplicate read_process_ppid_pgid walks) + async cache freshness guard,
+    (e) pressure_paused under _kernel_memory_critical=True never auto-resumed (TOCTOU-safe under _state_lock),
+    (g) paused_handles=None never re-pauses a resumed job into an untracked strict_paused orphan.
+    """
+    from fast_worker import agent as agent_mod
+    from fast_worker import legacy_lock as ll
+    from fast_worker.agent import _ActiveJob
+
+    lock_file = tmp_path / "pgqh_rev.lock"
+    lock_file.write_text("", encoding="utf-8")
+
+    flock_state: dict[str, Any] = {"busy": True, "info": None}
+    monkeypatch.setattr(agent_mod, "is_lock_busy", lambda _p: bool(flock_state["busy"]))
+    monkeypatch.setattr(ll, "is_lock_busy", lambda _p: bool(flock_state["busy"]))
+    monkeypatch.setattr(
+        ll,
+        "inspect_external_flock_holder_details",
+        lambda _p, timeout_sec=2.0: flock_state["info"] if flock_state["busy"] else None,
+    )
+
+    probe = FakeProbe()
+    probe.update_sample(free_uma_gb=36.0, agx_device_util_pct=0.0, cpu_util_pct=5.0)
+    mock_exec = MockExecutor()
+    client = FakeCoordinatorClient()
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state_rev",
+            node_id="m4-pgqh-rev",
+            legacy_gpu_lock_path=str(lock_file),
+            burden_interval_sec=60.0,
+            claim_poll_sec=0.05,
+            strict_drain_timeout_sec=30.0,
+            strict_quiesce_wait_sec=0.25,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+
+    # (a1) Mid-recovery user_paused breaks immediately instead of stalling until 30s drain_deadline.
+    h_mid_u = mock_exec.launch(ExecutionSpec(job_id="cpu-mid-user", cmd=["pytest"], pausable=True))
+    j_mid_u = _make_job("cpu-mid-user", profile=Profile.CPU, pausable=True)
+    e_mid_u = _ActiveJob(job=j_mid_u, fencing_token=1, handle=h_mid_u, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_mid_u.job_id] = e_mid_u  # noqa: SLF001
+    assert agent._pause_entry(e_mid_u, reason="strict") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["info"] = ll.ExternalFlockHolderInfo(
+        summary=f"pid={h_mid_u.pid} cmd=python3",
+        pid=h_mid_u.pid,
+        cmd="python3",
+        ownership="external",
+        holder_pids=(h_mid_u.pid,),
+    )
+    orig_res_mid_u = h_mid_u.resume
+
+    def _user_pause_right_after_resume() -> bool:
+        ok = orig_res_mid_u()
+        if ok:
+            def _pause_soon() -> None:
+                time.sleep(0.03)
+                agent._pause_entry(e_mid_u, reason="user")  # noqa: SLF001
+
+            threading.Thread(target=_pause_soon, daemon=True).start()
+        return ok
+
+    h_mid_u.resume = _user_pause_right_after_resume  # type: ignore[method-assign]
+    t_a1 = time.monotonic()
+    ok_a1, tel_a1 = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=[h_mid_u],
+        drain_deadline=time.monotonic() + 30.0,
+    )
+    assert ok_a1 is False
+    assert (time.monotonic() - t_a1) < 1.5, "mid-recovery user_paused must not stall until drain_deadline"
+    assert h_mid_u.is_paused is True and e_mid_u.user_paused is True
+    assert tel_a1 is not None and tel_a1.external_flock_holder_ownership == "managed_paused"
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_mid_u.job_id, None)  # noqa: SLF001
+    h_mid_u.finish()
+
+    # (a2) Mid-recovery critical pressure_paused during natural_drain breaks immediately (no 30s stall).
+    h_mid_p = mock_exec.launch(ExecutionSpec(job_id="cpu-mid-press", cmd=["pytest"], pausable=True))
+    j_mid_p = _make_job("cpu-mid-press", profile=Profile.CPU, pausable=True)
+    e_mid_p = _ActiveJob(job=j_mid_p, fencing_token=1, handle=h_mid_p, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_mid_p.job_id] = e_mid_p  # noqa: SLF001
+    assert agent._pause_entry(e_mid_p, reason="strict") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["info"] = ll.ExternalFlockHolderInfo(
+        summary=f"pid={h_mid_p.pid} cmd=python3",
+        pid=h_mid_p.pid,
+        cmd="python3",
+        ownership="external",
+        holder_pids=(h_mid_p.pid,),
+    )
+    orig_pause_mid_p = h_mid_p.pause
+    orig_res_mid_p = h_mid_p.resume
+    mid_p_resumes = {"n": 0}
+
+    def _reacq_mid_p() -> bool:
+        ok = orig_pause_mid_p()
+        if ok and not e_mid_p.pressure_paused:
+            flock_state["busy"] = True
+        return ok
+
+    def _res_mid_p() -> bool:
+        ok = orig_res_mid_p()
+        if ok:
+            mid_p_resumes["n"] += 1
+            if mid_p_resumes["n"] <= 2:
+                flock_state["busy"] = False
+            else:
+                # Enter natural_drain, release flock, then get hit by critical kernel memory pressure pause!
+                def _press_pause_soon() -> None:
+                    time.sleep(0.03)
+                    flock_state["busy"] = False
+                    probe.update_sample(vm_pressure="critical")
+                    with agent._state_lock:  # noqa: SLF001
+                        agent._kernel_memory_critical = True  # noqa: SLF001
+                    agent._pause_entry(e_mid_p, reason="pressure")  # noqa: SLF001
+
+                threading.Thread(target=_press_pause_soon, daemon=True).start()
+        return ok
+
+    h_mid_p.pause = _reacq_mid_p  # type: ignore[method-assign]
+    h_mid_p.resume = _res_mid_p  # type: ignore[method-assign]
+    t_a2 = time.monotonic()
+    ok_a2, _tel_a2 = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=[h_mid_p],
+        drain_deadline=time.monotonic() + 30.0,
+    )
+    assert ok_a2 is False
+    assert (time.monotonic() - t_a2) < 1.5, "mid-recovery critical pressure_paused in natural_drain must not stall"
+    assert h_mid_p.is_paused is True and e_mid_p.pressure_paused is True
+    probe.update_sample(vm_pressure="normal")
+    with agent._state_lock:  # noqa: SLF001
+        agent._kernel_memory_critical = False  # noqa: SLF001
+        agent._active_jobs.pop(j_mid_p.job_id, None)  # noqa: SLF001
+    h_mid_p.finish()
+
+    # (b) Mixed user_paused + strict_paused co-holders (no unmatched external PIDs):
+    #     resumes strict_paused, leaves user_paused untouched, and caps wait at strict_quiesce_wait_sec (NOT 30s drain_deadline).
+    h_co_strict = mock_exec.launch(ExecutionSpec(job_id="cpu-co-strict", cmd=["pytest"], pausable=True))
+    j_co_strict = _make_job("cpu-co-strict", profile=Profile.CPU, pausable=True)
+    e_co_strict = _ActiveJob(job=j_co_strict, fencing_token=1, handle=h_co_strict, phase="running")  # type: ignore[arg-type]
+    h_co_user = mock_exec.launch(ExecutionSpec(job_id="cpu-co-user", cmd=["pytest"], pausable=True))
+    j_co_user = _make_job("cpu-co-user", profile=Profile.CPU, pausable=True)
+    e_co_user = _ActiveJob(job=j_co_user, fencing_token=2, handle=h_co_user, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_co_strict.job_id] = e_co_strict  # noqa: SLF001
+        agent._active_jobs[j_co_user.job_id] = e_co_user  # noqa: SLF001
+    assert agent._pause_entry(e_co_strict, reason="strict") is True  # noqa: SLF001
+    assert agent._pause_entry(e_co_user, reason="user") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["info"] = ll.ExternalFlockHolderInfo(
+        summary=f"pid={h_co_strict.pid} cmd=python3 (+1)",
+        pid=h_co_strict.pid,
+        cmd="python3",
+        ownership="external",
+        holder_pids=(h_co_strict.pid, h_co_user.pid),
+    )
+    paused_co: list[Any] = [h_co_strict, h_co_user]
+    t_b = time.monotonic()
+    ok_b, _tel_b = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=paused_co,
+        drain_deadline=time.monotonic() + 30.0,
+    )
+    assert ok_b is False
+    assert (time.monotonic() - t_b) < 1.5, "unresumed user_paused co-holder must not stretch wait to 30s drain_deadline"
+    assert h_co_strict.resume_calls == 1 and h_co_strict.is_paused is False
+    assert h_co_user.resume_calls == 0 and h_co_user.is_paused is True
+    assert paused_co == [h_co_user]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_co_strict.job_id, None)  # noqa: SLF001
+        agent._active_jobs.pop(j_co_user.job_id, None)  # noqa: SLF001
+    h_co_strict.finish()
+    h_co_user.finish()
+
+    # (c) Resumed job exiting while an external holder remains (even past deadline) invalidates dead-PID cache
+    #     and returns fresh external telemetry instead of stale managed_paused for the exited PID.
+    h_exit_ext = mock_exec.launch(ExecutionSpec(job_id="cpu-exit-ext", cmd=["pytest"], pausable=True))
+    j_exit_ext = _make_job("cpu-exit-ext", profile=Profile.CPU, pausable=True)
+    e_exit_ext = _ActiveJob(job=j_exit_ext, fencing_token=1, handle=h_exit_ext, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_exit_ext.job_id] = e_exit_ext  # noqa: SLF001
+    assert agent._pause_entry(e_exit_ext, reason="strict") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["info"] = ll.ExternalFlockHolderInfo(
+        summary=f"pid={h_exit_ext.pid} cmd=python3",
+        pid=h_exit_ext.pid,
+        cmd="python3",
+        ownership="external",
+        holder_pids=(h_exit_ext.pid,),
+    )
+    orig_res_exit_ext = h_exit_ext.resume
+
+    def _exit_after_deadline_while_ext_takes_lock() -> bool:
+        ok = orig_res_exit_ext()
+        if ok:
+            def _handoff_and_exit() -> None:
+                # Wait past strict_quiesce_wait_sec (0.25s) so deadline is already expired on exit!
+                time.sleep(0.30)
+                flock_state["info"] = ll.ExternalFlockHolderInfo(
+                    summary="pid=666666 cmd=ext_holder",
+                    pid=666666,
+                    cmd="ext_holder",
+                    ownership="external",
+                    holder_pids=(666666,),
+                )
+                h_exit_ext.finish()
+                with agent._state_lock:  # noqa: SLF001
+                    agent._active_jobs.pop(j_exit_ext.job_id, None)  # noqa: SLF001
+                    agent._state_cv.notify_all()  # noqa: SLF001
+
+            threading.Thread(target=_handoff_and_exit, daemon=True).start()
+        return ok
+
+    h_exit_ext.resume = _exit_after_deadline_while_ext_takes_lock  # type: ignore[method-assign]
+    ok_c, tel_c = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=[h_exit_ext],
+        drain_deadline=time.monotonic() + 10.0,
+    )
+    assert ok_c is False
+    assert tel_c is not None
+    assert tel_c.external_flock_held is True
+    assert tel_c.external_flock_holder == "pid=666666 cmd=ext_holder"
+    assert tel_c.external_flock_holder_ownership == "external"
+    with agent._state_lock:  # noqa: SLF001
+        assert agent._cached_flock_holder_info is not None  # noqa: SLF001
+        assert agent._cached_flock_holder_info.pid == 666666  # noqa: SLF001
+
+    # (d1) Single ancestor walk per inversion probe (no redundant read_process_ppid_pgid walks).
+    h_walk = mock_exec.launch(ExecutionSpec(job_id="cpu-single-walk", cmd=["pytest"], pausable=True))
+    j_walk = _make_job("cpu-single-walk", profile=Profile.CPU, pausable=True)
+    e_walk = _ActiveJob(job=j_walk, fencing_token=1, handle=h_walk, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_walk.job_id] = e_walk  # noqa: SLF001
+        agent._invalidate_flock_holder_cache_locked()  # noqa: SLF001
+    assert agent._pause_entry(e_walk, reason="strict") is True  # noqa: SLF001
+
+    walk_calls: list[int] = []
+
+    def _spy_ppid_pgid(pid: int, *, timeout_sec: float = 0.5) -> tuple[int | None, int | None]:
+        walk_calls.append(pid)
+        if pid == 91003:
+            return 91002, 91003
+        if pid == 91002:
+            return h_walk.pid, 91002
+        return 1, 1
+
+    monkeypatch.setattr(ll, "read_process_ppid_pgid", _spy_ppid_pgid)
+    flock_state["busy"] = True
+    flock_state["info"] = ll.ExternalFlockHolderInfo(
+        summary="pid=91003 cmd=sub_gc",
+        pid=91003,
+        cmd="sub_gc",
+        ownership="external",
+        holder_pids=(91003,),
+    )
+    orig_res_walk = h_walk.resume
+
+    def _release_walk_on_resume() -> bool:
+        ok = orig_res_walk()
+        if ok:
+            flock_state["busy"] = False
+        return ok
+
+    h_walk.resume = _release_walk_on_resume  # type: ignore[method-assign]
+    paused_walk: list[Any] = [h_walk]
+    ok_d1, tel_d1 = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=paused_walk,
+        drain_deadline=time.monotonic() + 5.0,
+    )
+    assert ok_d1 is True
+    assert tel_d1 is not None and tel_d1.external_flock_held is False
+    # Exactly one ancestor walk (91003 -> 91002 -> h_walk.pid), zero duplicate walks!
+    assert walk_calls == [91003, 91002]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_walk.job_id, None)  # noqa: SLF001
+    h_walk.finish()
+
+    # (d2) Async freshness guard: older slow async probe cannot overwrite newer sync probe OR invalidation.
+    async_started = threading.Event()
+    async_release = threading.Event()
+    probe_mode = {"sync_next": False}
+
+    def _racy_probe(lock_path_str: str, *, timeout_sec: float | None = None) -> ll.ExternalFlockHolderInfo | None:
+        if not probe_mode["sync_next"]:
+            async_started.set()
+            async_release.wait(timeout=3.0)
+            return ll.ExternalFlockHolderInfo(
+                summary="pid=111111 cmd=stale_async",
+                pid=111111,
+                cmd="stale_async",
+                ownership="external",
+                holder_pids=(111111,),
+            )
+        return ll.ExternalFlockHolderInfo(
+            summary="pid=222222 cmd=fresh_sync",
+            pid=222222,
+            cmd="fresh_sync",
+            ownership="external",
+            holder_pids=(222222,),
+        )
+
+    orig_probe_info = agent._probe_flock_holder_info  # noqa: SLF001
+    monkeypatch.setattr(agent, "_probe_flock_holder_info", _racy_probe)
+    with agent._state_lock:  # noqa: SLF001
+        agent._invalidate_flock_holder_cache_locked()  # noqa: SLF001
+    agent._schedule_flock_holder_refresh_async(str(lock_file))  # noqa: SLF001
+    assert async_started.wait(timeout=2.0)
+
+    # Newer sync probe finishes BEFORE the older async probe returns.
+    probe_mode["sync_next"] = True
+    sync_info, _ = agent._probe_flock_holder_info_fresh(str(lock_file))  # noqa: SLF001
+    assert sync_info is not None and sync_info.pid == 222222
+    async_release.set()
+    _wait_until(lambda: not agent._flock_holder_refreshing, timeout=2.0)  # noqa: SLF001
+    with agent._state_lock:  # noqa: SLF001
+        assert agent._cached_flock_holder_info is not None  # noqa: SLF001
+        assert agent._cached_flock_holder_info.pid == 222222  # noqa: SLF001
+
+    # Cache invalidation while an older async probe is in flight must NOT be overwritten.
+    async_started.clear()
+    async_release.clear()
+    probe_mode["sync_next"] = False
+    with agent._state_lock:  # noqa: SLF001
+        agent._invalidate_flock_holder_cache_locked()  # noqa: SLF001
+    agent._schedule_flock_holder_refresh_async(str(lock_file))  # noqa: SLF001
+    assert async_started.wait(timeout=2.0)
+    with agent._state_lock:  # noqa: SLF001
+        agent._invalidate_flock_holder_cache_locked()  # noqa: SLF001
+    async_release.set()
+    _wait_until(lambda: not agent._flock_holder_refreshing, timeout=2.0)  # noqa: SLF001
+    with agent._state_lock:  # noqa: SLF001
+        assert agent._cached_flock_holder_info is None  # noqa: SLF001
+    monkeypatch.setattr(agent, "_probe_flock_holder_info", orig_probe_info)
+
+    # (e) pressure_paused under _kernel_memory_critical=True is NEVER auto-resumed
+    #     (both directly via _resume_entry_if_eligible TOCTOU guard and via _wait_for_strict_quiescence).
+    h_crit = mock_exec.launch(ExecutionSpec(job_id="cpu-crit-press", cmd=["pytest"], pausable=True))
+    j_crit = _make_job("cpu-crit-press", profile=Profile.CPU, pausable=True)
+    e_crit = _ActiveJob(job=j_crit, fencing_token=1, handle=h_crit, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_crit.job_id] = e_crit  # noqa: SLF001
+        agent._kernel_memory_critical = True  # noqa: SLF001
+    assert agent._pause_entry(e_crit, reason="pressure") is True  # noqa: SLF001
+    assert agent._pause_entry(e_crit, reason="strict") is True  # noqa: SLF001
+    assert (
+        agent._resume_entry_if_eligible(  # noqa: SLF001
+            e_crit,
+            clear_strict=True,
+            clear_preempt=True,
+            clear_pressure=True,
+            allow_during_strict_quiesce=True,
+        )
+        is False
+    )
+    assert e_crit.pressure_paused is True and e_crit.strict_paused is True
+    assert h_crit.is_paused is True and h_crit.resume_calls == 0
+
+    flock_state["busy"] = True
+    flock_state["info"] = ll.ExternalFlockHolderInfo(
+        summary=f"pid={h_crit.pid} cmd=python3",
+        pid=h_crit.pid,
+        cmd="python3",
+        ownership="external",
+        holder_pids=(h_crit.pid,),
+    )
+    ok_e, tel_e = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=[h_crit],
+        drain_deadline=time.monotonic() + 5.0,
+    )
+    assert ok_e is False
+    assert h_crit.is_paused is True and h_crit.resume_calls == 0
+    assert tel_e is not None and tel_e.external_flock_holder_ownership == "managed_paused"
+    with agent._state_lock:  # noqa: SLF001
+        agent._kernel_memory_critical = False  # noqa: SLF001
+        agent._active_jobs.pop(j_crit.job_id, None)  # noqa: SLF001
+    h_crit.finish()
+
+    # (g) paused_handles=None never re-pauses a resumed job into an untracked strict_paused orphan.
+    h_untr = mock_exec.launch(ExecutionSpec(job_id="cpu-untracked", cmd=["pytest"], pausable=True))
+    j_untr = _make_job("cpu-untracked", profile=Profile.CPU, pausable=True)
+    e_untr = _ActiveJob(job=j_untr, fencing_token=1, handle=h_untr, phase="running")  # type: ignore[arg-type]
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs[j_untr.job_id] = e_untr  # noqa: SLF001
+    assert agent._pause_entry(e_untr, reason="strict") is True  # noqa: SLF001
+    flock_state["busy"] = True
+    flock_state["info"] = ll.ExternalFlockHolderInfo(
+        summary=f"pid={h_untr.pid} cmd=python3",
+        pid=h_untr.pid,
+        cmd="python3",
+        ownership="external",
+        holder_pids=(h_untr.pid,),
+    )
+    orig_res_untr = h_untr.resume
+
+    def _rel_keep_untr() -> bool:
+        ok = orig_res_untr()
+        if ok:
+            flock_state["busy"] = False
+        return ok
+
+    h_untr.resume = _rel_keep_untr  # type: ignore[method-assign]
+    ok_g, _tel_g = agent._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=2.0,
+        paused_handles=None,
+        drain_deadline=time.monotonic() + 0.3,
+    )
+    assert ok_g is False
+    assert h_untr.resume_calls == 1
+    assert h_untr.pause_calls == 1  # initial pause only; never re-paused untracked!
+    assert h_untr.is_paused is False and e_untr.strict_paused is False
+    with agent._state_lock:  # noqa: SLF001
+        agent._active_jobs.pop(j_untr.job_id, None)  # noqa: SLF001
+    h_untr.finish()
+
+
+def test_fs_f3q3_real_subsession_grandchild_excluded_zero_extra_subprocesses_and_agent_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-f3q3: real setsid() grandchild of a managed mem_heavy job is excluded via single-ps ppid walk with 0 extra subprocesses, while an unmanaged same-binary process is still caught."""
+    import dataclasses
+    import subprocess as sp_mod
+    import fast_worker.telemetry as tel_mod
+    from fast_worker.agent import _ActiveJob
+    from fast_worker.executor import JobExecutor
+    from fast_worker.telemetry import create_telemetry_probe
+
+    def _wait_text(path: Path, timeout: float = 10.0) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists():
+                txt = path.read_text(encoding="utf-8").strip()
+                if txt:
+                    return txt
+            time.sleep(0.02)
+        raise AssertionError(f"timed out waiting for {path}")
+
+    real_probe = create_telemetry_probe(enable_ioreport=False)
+    executor = JobExecutor()
+    ready_gc = tmp_path / "f3q3_gc.txt"
+    ready_ext = tmp_path / "f3q3_ext.txt"
+
+    # Managed mem_heavy job spawns a child which spawns a setsid() grandchild (distinct PGID!).
+    parent_code = (
+        "import subprocess, sys; "
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "\"import os, pathlib, sys, time; "
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getpgrp()}', encoding='utf-8'); "
+        "time.sleep(30)\", sys.argv[1]], start_new_session=True); "
+        "gc.wait()"
+    )
+    ext_code = (
+        "import os, pathlib, sys, time; "
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getpgrp()}', encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+
+    h_managed = executor.launch(
+        ExecutionSpec(
+            job_id="mem-lake-f3q3",
+            cmd=[sys.executable, "-c", parent_code, str(ready_gc)],
+            log_path=str(tmp_path / "managed_f3q3.log"),
+        )
+    )
+    ext_proc = sp_mod.Popen(
+        [sys.executable, "-c", ext_code, str(ready_ext)],
+        start_new_session=True,
+    )
+    try:
+        gc_pid_s, gc_pgid_s = _wait_text(ready_gc).split()
+        gc_pid, gc_pgid = int(gc_pid_s), int(gc_pgid_s)
+        ext_pid_s, ext_pgid_s = _wait_text(ready_ext).split()
+        ext_pid, ext_pgid = int(ext_pid_s), int(ext_pgid_s)
+
+        assert gc_pid != h_managed.pid
+        assert gc_pgid != h_managed.pgid
+        assert ext_pid != h_managed.pid and ext_pgid != h_managed.pgid
+
+        # Wrap real_probe so it returns real OS (pid, ppid, pgid) rows with deterministic high CPU on
+        # our two test processes, plus a healthy sample_burden and subprocess-spawn counter.
+        base_sample = HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=32.0,
+            total_mem_gb=48.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            cpu_load_1m=1.0,
+            cpu_util_pct=15.0,
+            agx_device_util_pct=0.0,
+            gpu_cltm_clamped_frac=0.0,
+        )
+        mid_scan_hook: list[Callable[[], None]] = []
+
+        class _LivePidTableProbe:
+            agx_perf_min_interval_sec = 0.0
+
+            def probe_hardware(self) -> HostHardwareProfile:
+                return FakeProbe().probe_hardware()
+
+            def sample_burden(self) -> HostBurdenSample:
+                return base_sample
+
+            def list_processes(self) -> list[ProcessInfo]:
+                procs = real_probe.list_processes()
+                if mid_scan_hook:
+                    mid_scan_hook.pop(0)()
+                out: list[ProcessInfo] = []
+                for p in procs:
+                    if p.pid in (gc_pid, ext_pid, h_managed.pid):
+                        out.append(dataclasses.replace(p, cpu_pct=95.0))
+                    else:
+                        # Keep unrelated host processes quiet so assertions isolate gc_pid vs ext_pid.
+                        out.append(dataclasses.replace(p, cpu_pct=0.0))
+                return out
+
+        agent = WorkerAgent(
+            FakeCoordinatorClient(),  # type: ignore[arg-type]
+            AgentConfig(
+                state_dir=tmp_path / "agent_f3q3",
+                node_id="node-f3q3",
+                legacy_gpu_lock_path=None,
+                auto_scan_weights=False,
+                enable_kernel_events=False,
+            ),
+            probe=_LivePidTableProbe(),  # type: ignore[arg-type]
+            executor=executor,
+        )
+        j_managed = _make_job("mem-lake-f3q3", profile=Profile.MEM_HEAVY)
+        e_managed = _ActiveJob(job=j_managed, fencing_token=1, handle=h_managed, phase="running")
+        with agent._state_lock:  # noqa: SLF001
+            agent._active_jobs[j_managed.job_id] = e_managed  # noqa: SLF001
+
+        # 1. Disable snapshot_detached_ids to prove the single-ps in-memory ppid walk alone excludes gc_pid
+        #    with zero extra subprocesses beyond list_processes()'s single ps call (or 0 on Linux /proc).
+        orig_snap_det = h_managed.snapshot_detached_ids
+        monkeypatch.setattr(h_managed, "snapshot_detached_ids", lambda: (set(), set()))
+
+        ps_calls: list[list[str]] = []
+        orig_check_output = tel_mod.subprocess.check_output
+
+        def _counting_check_output(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            ps_calls.append(list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)])
+            return orig_check_output(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(tel_mod.subprocess, "check_output", _counting_check_output)
+
+        assessment, tel = agent._sample_and_assess_burden(force_quiescence_scan=True)  # noqa: SLF001
+        assert len(ps_calls) <= 1, f"expected <=1 single ps call, saw {ps_calls!r}"
+        contender_pids = [c.pid for c in assessment.quiescence.contenders]
+        assert gc_pid not in contender_pids
+        assert h_managed.pid not in contender_pids
+        # Independent unmanaged process with exact same python binary (and ppid == self_pid!) MUST be caught.
+        assert contender_pids == [ext_pid]
+        assert tel.external_contenders == 1
+
+        # 2. Terminate unmanaged external process -> managed mem_heavy job + setsid grandchild yield 0 contenders!
+        try:
+            os.killpg(ext_proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        ext_proc.wait(timeout=5.0)
+        ext_proc = None  # type: ignore[assignment]
+
+        ps_calls.clear()
+        assessment_clean, tel_clean = agent._sample_and_assess_burden(force_quiescence_scan=True)  # noqa: SLF001
+        assert len(ps_calls) <= 1
+        assert assessment_clean.quiescence.quiescent is True
+        assert assessment_clean.quiescence.contender_count == 0
+        assert assessment_clean.burden_state == "busy_managed"
+        assert tel_clean.external_contenders == 0
+
+        # 3. _snapshot_managed_state(exclude_job_id=...) excludes job from counts while KEEPING live PID/PGID
+        #    in managed_pids/managed_pgids, and filters out self_pid, self_pgid, and <=1 sentinels.
+        monkeypatch.setattr(h_managed, "snapshot_detached_ids", orig_snap_det)
+        snap_excl = agent._snapshot_managed_state(exclude_job_id=j_managed.job_id)  # noqa: SLF001
+        assert snap_excl["active_jobs"] == 0
+        assert snap_excl["active_mem"] == 0
+        assert h_managed.pid in snap_excl["managed_pids"]
+        assert h_managed.pgid in snap_excl["managed_pgids"]
+
+        self_pid = os.getpid()
+        self_pgid = os.getpgrp()
+
+        class _DirtyHandle:
+            pid = self_pid
+            pgid = self_pgid
+            is_running = True
+            is_paused = False
+            paused_gpu_uma_mib = 0.0
+
+            def snapshot_detached_ids(self) -> tuple[set[int], set[int]]:
+                return {self_pid, 0, 1, -2}, {self_pgid, 0, 1, -3}
+
+        j_dirty = _make_job("cpu-dirty-ids", profile=Profile.CPU)
+        pf_pid = self_pid + 333333
+        launch_pid = self_pid + 333334
+        with agent._state_lock:  # noqa: SLF001
+            agent._active_jobs[j_dirty.job_id] = _ActiveJob(  # noqa: SLF001
+                job=j_dirty,
+                fencing_token=1,
+                handle=_DirtyHandle(),  # type: ignore[arg-type]
+                phase="running",
+                preflight_pid=pf_pid,
+                preflight_pgid=pf_pid,
+            )
+        assert executor.snapshot_launching_ids() == (set(), set())
+        with executor._launching_lock:  # noqa: SLF001
+            executor._launching_pids.add(launch_pid)  # noqa: SLF001
+        try:
+            snap_dirty = agent._snapshot_managed_state()  # noqa: SLF001
+        finally:
+            with executor._launching_lock:  # noqa: SLF001
+                executor._launching_pids.discard(launch_pid)  # noqa: SLF001
+        assert self_pid not in snap_dirty["managed_pids"]
+        assert self_pgid not in snap_dirty["managed_pgids"]
+        assert pf_pid in snap_dirty["managed_pids"] and pf_pid in snap_dirty["managed_pgids"]
+        assert launch_pid in snap_dirty["managed_pids"] and launch_pid in snap_dirty["managed_pgids"]
+        assert all(p > 1 for p in snap_dirty["managed_pids"])
+        assert all(g > 1 for g in snap_dirty["managed_pgids"])
+
+        # 4. Mid-scan launch race: job registers into _active_jobs DURING list_processes() ->
+        #    managed_ids_refresh still excludes both the job root and its setsid() grandchild.
+        with agent._state_lock:  # noqa: SLF001
+            agent._active_jobs.clear()  # noqa: SLF001
+
+        def _register_mid_scan() -> None:
+            with agent._state_lock:  # noqa: SLF001
+                agent._active_jobs[j_managed.job_id] = e_managed  # noqa: SLF001
+
+        mid_scan_hook.append(_register_mid_scan)
+        assessment_mid, tel_mid = agent._sample_and_assess_burden(force_quiescence_scan=True)  # noqa: SLF001
+        assert assessment_mid.quiescence.contender_count == 0
+        assert tel_mid.external_contenders == 0
+    finally:
+        if ext_proc is not None:
+            try:
+                os.killpg(ext_proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                ext_proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        h_managed.cancel("cleanup")
+        h_managed.wait(timeout=5.0)
+        close_fn = getattr(real_probe, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def test_agent_local_update_drain_race_guard_and_operator_undrain_isolation(
+    tmp_path: Path,
+) -> None:
+    """Local --auto-update drain finishes active job untouched, blocks new claims, resists operator undrain, and guards _claim_in_flight."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    j1 = _make_job("upd-job-1", profile=Profile.CPU, fencing_token=1)
+    j2 = _make_job("upd-job-2", profile=Profile.CPU, fencing_token=2)
+    queue_jobs: list[JobRecord] = [j1, j2]
+    allow_j2 = threading.Event()
+    claim_lock = threading.Lock()
+
+    def _claim_handler(
+        node_id: str,
+        lease_ttl_sec: float,
+        telemetry: NodeTelemetry | None,
+    ) -> ClaimResult:
+        del node_id, lease_ttl_sec, telemetry
+        with claim_lock:
+            if queue_jobs and (queue_jobs[0].job_id == "upd-job-1" or allow_j2.is_set()):
+                return ClaimResult(job=queue_jobs.pop(0))
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client.claim_handler = _claim_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "agent_upd_drain",
+            node_id="m4-upd-test",
+            claim_poll_sec=0.02,
+            burden_interval_sec=0.05,
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,
+    )
+
+    try:
+        agent.start()
+        _wait_until(lambda: "upd-job-1" in mock_exec.handles, message="upd-job-1 did not start")
+        h1 = mock_exec.handles["upd-job-1"]
+
+        # Arm local auto-update drain while job 1 is running; allow job 2 in queue.
+        assert agent.begin_update_drain() is True
+        assert agent.begin_update_drain() is False  # idempotent
+        allow_j2.set()
+
+        assert agent.is_update_draining is True
+        assert agent.is_idle_for_update() is False
+        assert h1.cancel_reasons == []
+        assert h1.pause_calls == 0
+
+        # Heartbeat reports DRAINING locally.
+        _wait_until(
+            lambda: any(
+                tel is not None and tel.burden_state == BurdenState.DRAINING
+                for _nid, tel in client.node_heartbeats
+            ),
+            message="expected DRAINING heartbeat while update-draining",
+        )
+
+        # Operator undrain (rec.config.drain=False) MUST NOT clear local _update_draining!
+        undrain_rec = NodeRecord(
+            node_id="m4-upd-test",
+            caps=NodeCapabilities(),
+            config=NodeConfig(drain=False),
+        )
+        agent._apply_node_record(undrain_rec)  # noqa: SLF001
+        assert agent.is_update_draining is True
+
+        # Wait briefly and confirm job 2 is NOT claimed while update drain is active.
+        time.sleep(0.12)
+        assert "upd-job-2" not in mock_exec.handles
+        assert agent.is_idle_for_update() is False
+
+        # Finish job 1 -> agent becomes idle for update without claiming job 2.
+        h1.finish()
+        _wait_until(
+            lambda: agent.is_idle_for_update(),
+            message="agent did not become idle for update after job 1 completed",
+        )
+        assert "upd-job-2" not in mock_exec.handles
+        assert len(client.completions) == 1
+        assert client.completions[0]["job_id"] == "upd-job-1"
+        assert client.completions[0]["state"] == str(JobState.SUCCEEDED)
+
+        # Cancel update drain (e.g. symlink reverted) -> immediately claims and completes job 2!
+        assert agent.cancel_update_drain() is True
+        assert agent.cancel_update_drain() is False
+        assert agent.is_update_draining is False
+        assert agent.is_idle_for_update() is False
+        _wait_until(lambda: "upd-job-2" in mock_exec.handles, message="upd-job-2 did not start after cancel")
+        mock_exec.handles["upd-job-2"].finish()
+        _wait_until(lambda: len(client.completions) == 2, message="upd-job-2 did not complete")
+        assert client.completions[1]["job_id"] == "upd-job-2"
+    finally:
+        agent.shutdown(grace_sec=1.0)
+
+    # Subtest B: _claim_in_flight race guard — begin_update_drain() during in-flight claim_job RPC
+    # holds is_idle_for_update()==False until the returned job is released unspawned!
+    client_race = FakeCoordinatorClient()
+    mock_exec_race = MockExecutor()
+    j_race = _make_job("race-job", profile=Profile.CPU, fencing_token=9)
+    claim_entered = threading.Event()
+    release_claim = threading.Event()
+    returned_once = {"done": False}
+
+    def _blocking_claim(
+        node_id: str,
+        lease_ttl_sec: float,
+        telemetry: NodeTelemetry | None,
+    ) -> ClaimResult:
+        del node_id, lease_ttl_sec, telemetry
+        if not returned_once["done"]:
+            returned_once["done"] = True
+            claim_entered.set()
+            release_claim.wait(timeout=5.0)
+            return ClaimResult(job=j_race)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client_race.claim_handler = _blocking_claim
+    agent_race = WorkerAgent(
+        client_race,
+        AgentConfig(
+            state_dir=tmp_path / "agent_upd_race",
+            node_id="m4-upd-race",
+            claim_poll_sec=0.02,
+            burden_interval_sec=0.1,
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec_race,
+    )
+    try:
+        agent_race.start()
+        assert claim_entered.wait(timeout=3.0), "claim_job was never entered"
+
+        # Arm update drain while claim_job RPC is blocked in-flight!
+        assert agent_race.begin_update_drain() is True
+        assert agent_race.is_idle_for_update() is False
+
+        # Unblock claim_job returning j_race -> MUST release unspawned, NEVER spawn!
+        release_claim.set()
+        _wait_until(
+            lambda: agent_race.is_idle_for_update(),
+            message="agent did not become idle after releasing in-flight claimed job",
+        )
+        assert "race-job" not in mock_exec_race.handles
+        assert any(
+            jid == "race-job" and reason == "update_drain"
+            for jid, _nid, _tok, reason in client_race.releases
+        ), f"Expected update_drain release, got {client_race.releases}"
+    finally:
+        release_claim.set()
+        agent_race.shutdown(grace_sec=1.0)
+
+
+def test_safe_complete_job_retries_transient_errors_and_never_retries_permanent_errors(
+    tmp_path: Path,
+) -> None:
+    """_safe_complete_job retries transport/5xx errors across coordinator re-execs and fails fast on 4xx/FencingAbort."""
+    from fast_worker.agent import _ActiveJob
+    from fast_worker.client import CoordinatorUnreachableError
+    from fast_worker.protocol import AuthError, FastWorkerError
+
+    client = FakeCoordinatorClient()
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "agent_complete_retry",
+            node_id="m5-retry-test",
+            lease_ttl_sec=10.0,
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=MockExecutor(),
+    )
+    # Use short sleeps so unit tests run in milliseconds while preserving retry semantics.
+    agent._complete_retry_initial_sleep_sec = 0.01  # type: ignore[attr-defined]  # noqa: SLF001
+    agent._complete_retry_max_sleep_sec = 0.02  # type: ignore[attr-defined]  # noqa: SLF001
+    agent._complete_retry_budget_sec = 2.0  # type: ignore[attr-defined]  # noqa: SLF001
+
+    def _mk_entry(jid: str) -> _ActiveJob:
+        return _ActiveJob(job=_make_job(jid, profile=Profile.CPU, fencing_token=3), fencing_token=3)
+
+    # 1. Transient errors (ConnectionRefused, CoordinatorUnreachable, Timeout, 503) retry and succeed!
+    transient_plan: list[BaseException | None] = [
+        ConnectionRefusedError("coordinator re-execing"),
+        CoordinatorUnreachableError("connection refused"),
+        TimeoutError("socket timeout"),
+        FastWorkerError("service unavailable", status_code=503),
+        None,
+    ]
+    attempts = {"n": 0}
+    orig_complete = client.complete_job
+
+    def _flaky_complete(*args: Any, **kwargs: Any) -> JobRecord:
+        idx = attempts["n"]
+        attempts["n"] += 1
+        err = transient_plan[idx] if idx < len(transient_plan) else None
+        if err is not None:
+            raise err
+        return orig_complete(*args, **kwargs)
+
+    client.complete_job = _flaky_complete  # type: ignore[method-assign]
+    entry_ok = _mk_entry("job-transient-ok")
+    agent._safe_complete_job(  # noqa: SLF001
+        entry_ok,
+        state=JobState.SUCCEEDED,
+        exit_code=0,
+        failure_reason=None,
+        receipt=JobReceipt(),
+        artifact_ids=[],
+    )
+    assert attempts["n"] == 5
+    assert entry_ok.fencing_aborted is False
+    assert len(client.completions) == 1
+    assert client.completions[0]["job_id"] == "job-transient-ok"
+
+    # 2. Permanent / 4xx / FencingAbort errors MUST NOT retry (strictly 1 attempt each).
+    permanent_cases: list[tuple[str, BaseException, bool]] = [
+        ("job-fencing", FencingAbortError("stale fencing token"), True),
+        ("job-404", NotFoundError("job not found"), False),
+        ("job-400", ValidationError("bad receipt"), False),
+        ("job-401", AuthError("bad token"), False),
+        ("job-422", FastWorkerError("unprocessable", status_code=422), False),
+    ]
+    for jid, perm_exc, expect_fenced in permanent_cases:
+        calls = {"n": 0}
+
+        def _raise_perm(*args: Any, _exc: BaseException = perm_exc, _calls: dict[str, int] = calls, **kwargs: Any) -> JobRecord:
+            del args, kwargs
+            _calls["n"] += 1
+            raise _exc
+
+        client.complete_job = _raise_perm  # type: ignore[method-assign]
+        ent = _mk_entry(jid)
+        t0 = time.monotonic()
+        agent._safe_complete_job(  # noqa: SLF001
+            ent,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            failure_reason=None,
+            receipt=JobReceipt(),
+            artifact_ids=[],
+        )
+        elapsed = time.monotonic() - t0
+        assert calls["n"] == 1, f"{jid} retried unexpectedly ({calls['n']} calls)"
+        assert elapsed < 0.2, f"{jid} slept unexpectedly ({elapsed:.2f}s)"
+        assert ent.fencing_aborted is expect_fenced
+
+    # 3. Exhausted transient budget returns cleanly without hanging or raising.
+    agent._complete_retry_budget_sec = 0.05  # type: ignore[attr-defined]  # noqa: SLF001
+    always_fail_calls = {"n": 0}
+
+    def _always_503(*args: Any, **kwargs: Any) -> JobRecord:
+        del args, kwargs
+        always_fail_calls["n"] += 1
+        raise CoordinatorUnreachableError("still restarting")
+
+    client.complete_job = _always_503  # type: ignore[method-assign]
+    ent_exhaust = _mk_entry("job-exhaust")
+    agent._safe_complete_job(  # noqa: SLF001
+        ent_exhaust,
+        state=JobState.SUCCEEDED,
+        exit_code=0,
+        failure_reason=None,
+        receipt=JobReceipt(),
+        artifact_ids=[],
+    )
+    assert always_fail_calls["n"] >= 2
+    assert ent_exhaust.fencing_aborted is False
+
+
+def test_agent_update_drain_resumes_preempt_paused_gpu_pausable_job(tmp_path: Path) -> None:
+    """P1 regression (fs-jxyc): update/operator drain resumes preempt-paused gpu_pausable jobs instead of deadlocking."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    gpu_job = _make_job(
+        "gpu-pausable-drain-1",
+        profile=Profile.GPU,
+        gpu_pausable=True,
+        fencing_token=1,
+    )
+    dispatched = {"done": False}
+    client.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=gpu_job)
+        if not dispatched["done"] and not dispatched.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.02)
+    )
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "agent_gpu_drain",
+            node_id="m4-gpu-drain-test",
+            claim_poll_sec=0.5,
+            burden_interval_sec=0.05,
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,
+    )
+
+    try:
+        agent.start()
+        _wait_until(
+            lambda: (
+                "gpu-pausable-drain-1" in mock_exec.handles
+                and "gpu-pausable-drain-1" in agent._active_jobs  # noqa: SLF001
+                and agent._active_jobs["gpu-pausable-drain-1"].handle is not None  # noqa: SLF001
+            ),
+            message="gpu_pausable job did not start",
+        )
+        handle = mock_exec.handles["gpu-pausable-drain-1"]
+        with agent._state_lock:  # noqa: SLF001
+            entry = agent._active_jobs["gpu-pausable-drain-1"]  # noqa: SLF001
+
+        # Keep a higher-priority GPU waiter queued so normal _sync_gpu_pause_preemption holds the job paused.
+        urgent_waiter = replace(
+            _make_job("gpu-urgent-waiter", profile=Profile.GPU, priority=-5, fencing_token=2),
+            state=JobState.QUEUED,
+        )
+        with client.lock:
+            client.jobs[urgent_waiter.job_id] = urgent_waiter
+
+        # Simulate cooperative preemption pause of the gpu_pausable job for the urgent waiter.
+        assert agent._pause_entry(entry, reason="preempt") is True  # noqa: SLF001
+        assert handle.is_paused is True
+        assert entry.preempt_paused is True
+
+        # Arm local auto-update drain -> MUST immediately resume the preempt-paused GPU job!
+        t_drain = time.monotonic()
+        assert agent.begin_update_drain() is True
+        assert handle.is_paused is False and handle.resume_calls >= 1
+        assert (time.monotonic() - t_drain) < 0.3
+        assert entry.preempt_paused is False
+        assert agent.is_idle_for_update() is False
+
+        # Once resumed job finishes, agent reaches is_idle_for_update() == True cleanly.
+        handle.finish()
+        _wait_until(
+            lambda: agent.is_idle_for_update(),
+            timeout=2.0,
+            message="agent did not reach is_idle_for_update() after resumed GPU job finished",
+        )
+        assert len(client.completions) == 1
+        assert client.completions[0]["job_id"] == "gpu-pausable-drain-1"
+        assert client.completions[0]["state"] == str(JobState.SUCCEEDED)
+    finally:
+        agent.shutdown(grace_sec=1.0)
+
+    # Subtest B: A preempt-paused GPU job waiting behind an active urgent GPU job resumes once the
+    # urgent job finishes during update drain!
+    client2 = FakeCoordinatorClient()
+    mock_exec2 = MockExecutor()
+    j_low = _make_job("gpu-low-paused", profile=Profile.GPU, gpu_pausable=True, priority=0, fencing_token=1)
+    j_high = _make_job("gpu-high-active", profile=Profile.GPU, gpu_pausable=False, priority=-5, fencing_token=2)
+    j_high_queued = replace(j_high, state=JobState.QUEUED)
+    queue2 = [j_low, j_high]
+    allow_high = threading.Event()
+    qlock2 = threading.Lock()
+
+    def _claim2(n: str, ttl: float, tel: NodeTelemetry | None) -> ClaimResult:
+        del n, ttl, tel
+        with qlock2:
+            if queue2 and (queue2[0].job_id == "gpu-low-paused" or allow_high.is_set()):
+                claimed = queue2.pop(0)
+                if claimed.job_id == "gpu-high-active":
+                    with client2.lock:
+                        client2.jobs.pop("gpu-high-active", None)
+                return ClaimResult(job=claimed)
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client2.claim_handler = _claim2
+    agent2 = WorkerAgent(
+        client2,
+        AgentConfig(
+            state_dir=tmp_path / "agent_gpu_drain_pair",
+            node_id="m4-gpu-drain-pair",
+            claim_poll_sec=0.02,
+            burden_interval_sec=0.05,
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec2,
+    )
+    try:
+        agent2.start()
+        _wait_until(
+            lambda: (
+                "gpu-low-paused" in mock_exec2.handles
+                and "gpu-low-paused" in agent2._active_jobs  # noqa: SLF001
+                and agent2._active_jobs["gpu-low-paused"].handle is not None  # noqa: SLF001
+            )
+        )
+        h_low = mock_exec2.handles["gpu-low-paused"]
+        with agent2._state_lock:  # noqa: SLF001
+            e_low = agent2._active_jobs["gpu-low-paused"]  # noqa: SLF001
+        with client2.lock:
+            client2.jobs["gpu-high-active"] = j_high_queued
+        assert agent2._pause_entry(e_low, reason="preempt") is True  # noqa: SLF001
+        allow_high.set()
+        _wait_until(
+            lambda: (
+                "gpu-high-active" in mock_exec2.handles
+                and "gpu-high-active" in agent2._active_jobs  # noqa: SLF001
+                and agent2._active_jobs["gpu-high-active"].handle is not None  # noqa: SLF001
+            )
+        )
+        h_high = mock_exec2.handles["gpu-high-active"]
+
+        # Enter update drain while gpu-high-active holds GPU slot and gpu-low-paused is preempt_paused.
+        assert agent2.begin_update_drain() is True
+        assert h_low.is_paused is True  # cannot resume while gpu-high-active still runs
+
+        # Finish gpu-high-active -> gpu-low-paused MUST auto-resume and drain to idle!
+        h_high.finish()
+        _wait_until(
+            lambda: h_low.is_paused is False and h_low.resume_calls >= 1,
+            timeout=2.0,
+            message="gpu-low-paused did not resume after gpu-high-active finished during drain",
+        )
+        h_low.finish()
+        _wait_until(lambda: agent2.is_idle_for_update(), timeout=2.0)
+        assert {c["job_id"] for c in client2.completions} == {"gpu-low-paused", "gpu-high-active"}
+    finally:
+        agent2.shutdown(grace_sec=1.0)
+
+
+def test_agent_shutdown_interrupts_safe_complete_job_retry_loop_promptly(tmp_path: Path) -> None:
+    """P1 regression (fs-jxyc): agent.shutdown(grace_sec=0.0) interrupts _safe_complete_job retries in < 1.0s while graceful shutdown preserves retries within grace."""
+    from fast_worker.client import CoordinatorUnreachableError
+
+    # 1. Immediate shutdown(grace_sec=0.0) aborts a 5.0s retry loop in < 1.0s!
+    client = FakeCoordinatorClient()
+    mock_exec = MockExecutor()
+    job1 = _make_job("retry-abort-job", profile=Profile.CPU, fencing_token=1)
+    sent1 = {"done": False}
+    client.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job1)
+        if not sent1["done"] and not sent1.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+
+    first_attempt_seen = threading.Event()
+    attempt_count = {"n": 0}
+
+    def _unreachable_complete(*args: Any, **kwargs: Any) -> JobRecord:
+        del args, kwargs
+        attempt_count["n"] += 1
+        first_attempt_seen.set()
+        raise CoordinatorUnreachableError("coordinator down")
+
+    client.complete_job = _unreachable_complete  # type: ignore[method-assign]
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "agent_shutdown_retry",
+            node_id="m5-shutdown-retry",
+            claim_poll_sec=0.02,
+            burden_interval_sec=0.1,
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec,
+    )
+    agent._complete_retry_budget_sec = 5.0  # type: ignore[attr-defined]  # noqa: SLF001
+    agent._complete_retry_initial_sleep_sec = 0.5  # type: ignore[attr-defined]  # noqa: SLF001
+    agent._complete_retry_max_sleep_sec = 1.0  # type: ignore[attr-defined]  # noqa: SLF001
+
+    try:
+        agent.start()
+        _wait_until(lambda: "retry-abort-job" in mock_exec.handles)
+        mock_exec.handles["retry-abort-job"].finish()
+        assert first_attempt_seen.wait(timeout=3.0), "complete_job attempt 1 never started"
+
+        t0 = time.monotonic()
+        agent.shutdown(grace_sec=0.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"shutdown(grace_sec=0.0) stalled for {elapsed:.2f}s waiting on retry loop"
+        assert attempt_count["n"] >= 1
+    finally:
+        agent.shutdown(grace_sec=0.0)
+
+    # 2. Graceful shutdown(grace_sec=1.5) still allows completion retries during grace and delivers receipt on recovery!
+    client2 = FakeCoordinatorClient()
+    mock_exec2 = MockExecutor()
+    job2 = _make_job("retry-grace-job", profile=Profile.CPU, fencing_token=1)
+    sent2 = {"done": False}
+    client2.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job2)
+        if not sent2["done"] and not sent2.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+
+    first_attempt2 = threading.Event()
+    calls2 = {"n": 0}
+    orig_complete2 = client2.complete_job
+
+    def _recover_on_third(*args: Any, **kwargs: Any) -> JobRecord:
+        calls2["n"] += 1
+        first_attempt2.set()
+        if calls2["n"] < 3:
+            raise CoordinatorUnreachableError("brief coordinator restart")
+        return orig_complete2(*args, **kwargs)
+
+    client2.complete_job = _recover_on_third  # type: ignore[method-assign]
+    agent2 = WorkerAgent(
+        client2,
+        AgentConfig(
+            state_dir=tmp_path / "agent_shutdown_grace_retry",
+            node_id="m5-shutdown-grace",
+            claim_poll_sec=0.02,
+            burden_interval_sec=0.1,
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec2,
+    )
+    agent2._complete_retry_budget_sec = 5.0  # type: ignore[attr-defined]  # noqa: SLF001
+    agent2._complete_retry_initial_sleep_sec = 0.03  # type: ignore[attr-defined]  # noqa: SLF001
+    agent2._complete_retry_max_sleep_sec = 0.06  # type: ignore[attr-defined]  # noqa: SLF001
+    try:
+        agent2.start()
+        _wait_until(lambda: "retry-grace-job" in mock_exec2.handles)
+        mock_exec2.handles["retry-grace-job"].finish()
+        assert first_attempt2.wait(timeout=3.0)
+        agent2.shutdown(grace_sec=1.5)
+        assert len(client2.completions) == 1
+        assert client2.completions[0]["job_id"] == "retry-grace-job"
+        assert calls2["n"] == 3
+    finally:
+        agent2.shutdown(grace_sec=0.0)
+
+
+def test_fs_bhhg_assemble_receipt_mem_under_declared_warnings(tmp_path: Path) -> None:
+    """_assemble_receipt emits mem_under_declared on peak > max(4.0, 1.5*declared) across terminal states."""
+    from fast_worker.agent import _ActiveJob
+
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    agent = WorkerAgent(
+        client,
+        AgentConfig(state_dir=tmp_path / "state", legacy_gpu_lock_path=None),
+        probe=probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+
+    def _build_receipt(
+        *,
+        job_id: str,
+        mem_gb: float,
+        peak_gb: float | None,
+        state: str = "succeeded",
+        mem_gb_declared: float | None = None,
+        mem_gb_auto: bool = False,
+        mem_gb_calibrated_from: str | None = None,
+    ) -> JobReceipt:
+        overrides: dict[str, Any] = {"mem_gb": mem_gb, "mem_gb_auto": mem_gb_auto}
+        if mem_gb_declared is not None:
+            overrides["mem_gb_declared"] = mem_gb_declared
+        if mem_gb_calibrated_from is not None:
+            overrides["mem_gb_calibrated_from"] = mem_gb_calibrated_from
+        job = _make_job(job_id, profile=Profile.GPU, **overrides)
+        entry = _ActiveJob(job=job, fencing_token=1, handle=None)  # type: ignore[arg-type]
+        exec_rec = ExecutionReceipt(
+            schema_version=RECEIPT_SCHEMA_VERSION,
+            job_id=job_id,
+            state=state,
+            exit_code=0 if state == "succeeded" else 1,
+            started_at=100.0,
+            finished_at=110.0,
+            duration_s=10.0,
+            peak_pgrp_footprint_mib=(peak_gb * 1024.0) if peak_gb is not None else None,
+        )
+        return agent._assemble_receipt(  # noqa: SLF001
+            entry=entry,
+            exec_receipt=exec_rec,
+            state=state,
+            exit_code=0 if state == "succeeded" else 1,
+            failure_reason=None if state == "succeeded" else "wall_timeout",
+            pre_sample=None,
+            post_sample=None,
+            pre_contenders=0,
+            artifact_names=[],
+            pinned_cores=None,
+        )
+
+    # 1. Severe under-declaration on SUCCEEDED (declared 5.5 GiB, peak 36.64 GiB -> 6.66x).
+    r_big = _build_receipt(job_id="j-big", mem_gb=5.5, peak_gb=36.64, state="succeeded")
+    warn_big = r_big.extra.get("mem_under_declared")
+    assert isinstance(warn_big, dict)
+    assert warn_big["declared_mem_gb"] == pytest.approx(5.5)
+    assert warn_big["peak_phys_footprint_gb"] == pytest.approx(36.64)
+    assert warn_big["ratio"] == pytest.approx(6.66, abs=0.01)
+    assert warn_big["recommended_mem_gb"] == pytest.approx(40.4)
+
+    # 2. Also fires on non-succeeded terminal outcomes (e.g., timed_out, failed, mem_limit_exceeded).
+    for term_state in ("failed", "timed_out", "mem_limit_exceeded"):
+        r_term = _build_receipt(job_id=f"j-{term_state}", mem_gb=6.0, peak_gb=20.0, state=term_state)
+        assert "mem_under_declared" in r_term.extra
+        assert r_term.extra["mem_under_declared"]["recommended_mem_gb"] == pytest.approx(22.0)
+
+    # 3. Explicit --mem-gb (mem_gb_auto=False) still compares against mem_gb_declared even after
+    #    calibration so hardcoded under-declarations keep warning.
+    r_cal_explicit = _build_receipt(
+        job_id="j-cal-explicit",
+        mem_gb=22.0,
+        mem_gb_declared=5.5,
+        mem_gb_auto=False,
+        mem_gb_calibrated_from="label:m26b:n=2:peak=20.00g",
+        peak_gb=20.0,
+        state="succeeded",
+    )
+    assert "mem_under_declared" in r_cal_explicit.extra
+    assert r_cal_explicit.extra["mem_under_declared"]["declared_mem_gb"] == pytest.approx(5.5)
+
+    # 4. Finding 3 (P1): Omitted --mem-gb (mem_gb_auto=True) AFTER auto-calibration compares
+    #    against effective calibrated mem_gb (22.0 GiB), silencing perpetual nagging when peak fits!
+    r_cal_auto_ok = _build_receipt(
+        job_id="j-cal-auto-ok",
+        mem_gb=22.0,
+        mem_gb_declared=6.0,
+        mem_gb_auto=True,
+        mem_gb_calibrated_from="label:m26b:n=2:peak=20.00g",
+        peak_gb=20.5,
+        state="succeeded",
+    )
+    assert "mem_under_declared" not in r_cal_auto_ok.extra
+    # If peak later spikes > 1.5x above the calibrated floor itself (e.g., 35 GiB > 1.5 * 22 = 33),
+    # it warns against the calibrated floor (22.0).
+    r_cal_auto_spike = _build_receipt(
+        job_id="j-cal-auto-spike",
+        mem_gb=22.0,
+        mem_gb_declared=6.0,
+        mem_gb_auto=True,
+        mem_gb_calibrated_from="label:m26b:n=2:peak=20.00g",
+        peak_gb=35.0,
+        state="succeeded",
+    )
+    assert "mem_under_declared" in r_cal_auto_spike.extra
+    assert r_cal_auto_spike.extra["mem_under_declared"]["declared_mem_gb"] == pytest.approx(22.0)
+
+    # 5. Quiet when peak <= 1.5 * declared OR peak <= 4.0 GiB OR peak is None/NaN/<=0/bool.
+    r_within_ratio = _build_receipt(job_id="j-ok-ratio", mem_gb=10.0, peak_gb=15.0)
+    assert "mem_under_declared" not in r_within_ratio.extra
+    r_small_peak = _build_receipt(job_id="j-ok-small", mem_gb=1.0, peak_gb=4.0)
+    assert "mem_under_declared" not in r_small_peak.extra
+    r_none_peak = _build_receipt(job_id="j-none", mem_gb=5.5, peak_gb=None)
+    assert "mem_under_declared" not in r_none_peak.extra
+    r_nan_peak = _build_receipt(job_id="j-nan", mem_gb=5.5, peak_gb=float("nan"))
+    assert "mem_under_declared" not in r_nan_peak.extra
+    r_zero_peak = _build_receipt(job_id="j-zero", mem_gb=5.5, peak_gb=0.0)
+    assert "mem_under_declared" not in r_zero_peak.extra
+    # Boolean peak_pgrp_footprint_mib is safely ignored.
+    j_bool = _make_job("j-bool-fp", profile=Profile.GPU, mem_gb=5.5)
+    e_bool = _ActiveJob(job=j_bool, fencing_token=1, handle=None)  # type: ignore[arg-type]
+    er_bool = ExecutionReceipt(
+        schema_version=RECEIPT_SCHEMA_VERSION,
+        job_id="j-bool-fp",
+        state="succeeded",
+        exit_code=0,
+        started_at=100.0,
+        finished_at=110.0,
+        duration_s=10.0,
+        peak_pgrp_footprint_mib=True,  # type: ignore[arg-type]
+    )
+    r_bool = agent._assemble_receipt(  # noqa: SLF001
+        entry=e_bool,
+        exec_receipt=er_bool,
+        state="succeeded",
+        exit_code=0,
+        failure_reason=None,
+        pre_sample=None,
+        post_sample=None,
+        pre_contenders=0,
+        artifact_names=[],
+        pinned_cores=None,
+    )
+    assert "mem_under_declared" not in r_bool.extra
+
+
+def test_strict_reservation_drains_large_gpu_and_overbudget_pausable_cpu_fs_ttgn(
+    tmp_path: Path,
+) -> None:
+    """fs-ttgn: WorkerAgent + StateStore end-to-end strict reservation & drain on a 24 GiB node.
+
+    1. 6 GiB strict bench reserves and drains an active 14 GiB GPU job (even when live
+       free_uma_gb drops to 4.5 GiB while the GPU job is running) and runs ahead of
+       competing CPU jobs once the GPU job finishes.
+    2. When an active 14 GiB pausable=True CPU job exceeds the 18.72 GiB UMA cap alongside
+       the 6 GiB strict bench, _execute_strict_reservation refuses to SIGSTOP it (preventing
+       SIGSTOP/SIGCONT thrash on claim2) and instead drains it naturally to completion.
+    """
+    store = StateStore(tmp_path / "fs_ttgn_agent.db")
+
+    class _StoreClient:
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            **kwargs: Any,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs)
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    hw_24g = HostHardwareProfile(
+        os="darwin",
+        arch="arm64",
+        hostname="m5-24.local",
+        node_id="m5-ttgn",
+        brand="Apple M5",
+        chip_family="M5",
+        hw_model="Mac17,1",
+        mem_gb=24.0,
+        cpu_cores=10,
+        perf_cores=4,
+        eff_cores=6,
+        has_eff_cores=True,
+        gpu_cores=10,
+        has_nax=True,
+        ane_cores=16,
+        os_version="15.0",
+        has_weights=[],
+    )
+    probe = FakeProbe(
+        hw=hw_24g,
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=18.5,
+            total_mem_gb=24.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            agx_device_util_pct=0.0,
+            gpu_cltm_clamped_frac=0.0,
+        ),
+    )
+    mock_exec = MockExecutor()
+
+    agent = WorkerAgent(
+        _StoreClient(),  # type: ignore[arg-type]
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m5-ttgn",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=5.0,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: store.get_node("m5-ttgn") is not None, timeout=3.0)
+
+        # Part 1: 14 GiB GPU job running (live free_uma drops to 4.5 GiB) + 6 GiB strict bench + competing CPU job.
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "gpu14.py"], mem_gb=14.0),
+            job_id="gpu-14g",
+        )
+        _wait_until(lambda: "gpu-14g" in mock_exec.handles, timeout=3.0)
+        probe.update_sample(free_uma_gb=4.5, agx_device_util_pct=80.0)
+
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench6.py"],
+                quiesce=QuiesceMode.STRICT,
+                mem_gb=6.0,
+                min_free_mem_gb=6.0,
+            ),
+            job_id="strict-6g-1",
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], mem_gb=1.0, cpu_cores=1),
+            job_id="cpu-cutter",
+        )
+
+        _wait_until(
+            lambda: (n := store.get_node("m5-ttgn")) is not None
+            and n.reserved_strict_job_id == "strict-6g-1",
+            timeout=3.0,
+            message="expected strict reservation for strict-6g-1 while gpu-14g was active",
+        )
+        assert "cpu-cutter" not in mock_exec.handles
+
+        # Finish gpu-14g and restore UMA headroom -> strict-6g-1 runs FIRST, not cpu-cutter!
+        mock_exec.handles["gpu-14g"].finish()
+        probe.update_sample(free_uma_gb=18.5, agx_device_util_pct=0.0)
+        _wait_until(
+            lambda: "strict-6g-1" in mock_exec.handles,
+            timeout=5.0,
+            message="strict-6g-1 did not start after gpu-14g drained",
+        )
+        assert "cpu-cutter" not in mock_exec.handles
+
+        mock_exec.handles["strict-6g-1"].finish()
+        _wait_until(
+            lambda: store.get_job("strict-6g-1").state == JobState.SUCCEEDED,
+            timeout=5.0,
+        )
+        # Drain cpu-cutter before Part 2.
+        _wait_until(lambda: "cpu-cutter" in mock_exec.handles, timeout=3.0)
+        mock_exec.handles["cpu-cutter"].finish()
+        _wait_until(
+            lambda: store.get_job("cpu-cutter").state == JobState.SUCCEEDED,
+            timeout=5.0,
+        )
+
+        # Part 2: 14 GiB pausable=True CPU job on 24 GiB node + 6 GiB strict bench (14 + 6 > 18.72).
+        # Agent MUST reserve the node, NOT SIGSTOP the 14 GiB CPU job (pause_calls == 0), drain it
+        # naturally to completion, and then launch strict-6g-2 without SIGSTOP/SIGCONT thrash!
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "big_cpu.py"], mem_gb=14.0, pausable=True),
+            job_id="cpu-pausable-14g",
+        )
+        _wait_until(lambda: "cpu-pausable-14g" in mock_exec.handles, timeout=3.0)
+        probe.update_sample(free_uma_gb=4.5)
+
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench6_2.py"],
+                quiesce=QuiesceMode.STRICT,
+                mem_gb=6.0,
+                min_free_mem_gb=6.0,
+            ),
+            job_id="strict-6g-2",
+        )
+        _wait_until(
+            lambda: (n := store.get_node("m5-ttgn")) is not None
+            and n.reserved_strict_job_id == "strict-6g-2",
+            timeout=3.0,
+            message="expected strict reservation for strict-6g-2 while cpu-pausable-14g was active",
+        )
+        time.sleep(0.15)
+        assert mock_exec.handles["cpu-pausable-14g"].pause_calls == 0
+        assert mock_exec.handles["cpu-pausable-14g"].is_paused is False
+        assert "strict-6g-2" not in mock_exec.handles
+
+        mock_exec.handles["cpu-pausable-14g"].finish()
+        probe.update_sample(free_uma_gb=18.5)
+        _wait_until(
+            lambda: "strict-6g-2" in mock_exec.handles,
+            timeout=5.0,
+            message="strict-6g-2 did not start after over-budget pausable CPU job drained naturally",
+        )
+        assert mock_exec.handles["cpu-pausable-14g"].pause_calls == 0
+
+        mock_exec.handles["strict-6g-2"].finish()
+        _wait_until(
+            lambda: store.get_job("strict-6g-2").state == JobState.SUCCEEDED,
+            timeout=5.0,
+        )
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+def test_fs_ttgn_round1_review_probes_live_uma_user_paused_greedy_and_repause(
+    tmp_path: Path,
+) -> None:
+    """fs-ttgn Round-1 blind-review regressions across Probes 1, 2, 3b, multi-CPU greedy,
+    preempt-only resume, Step-5 UMA defense-in-depth, and fs-pgqh can_repause UMA-fit."""
+    from fast_worker.agent import _ActiveJob
+
+    def _hw_24g(node_id: str) -> HostHardwareProfile:
+        return HostHardwareProfile(
+            os="darwin",
+            arch="arm64",
+            hostname=f"{node_id}.local",
+            node_id=node_id,
+            brand="Apple M5",
+            chip_family="M5",
+            hw_model="Mac17,1",
+            mem_gb=24.0,
+            cpu_cores=10,
+            perf_cores=4,
+            eff_cores=6,
+            has_eff_cores=True,
+            gpu_cores=10,
+            has_nax=True,
+            ane_cores=16,
+            os_version="15.0",
+            has_weights=[],
+        )
+
+    def _make_store_client(store: StateStore, heartbeats: list[NodeTelemetry]) -> Any:
+        class _StoreClient:
+            def register_node(
+                self,
+                node_id: str,
+                caps: Any,
+                *,
+                config: Any = None,
+                telemetry: NodeTelemetry | None = None,
+            ) -> NodeRecord:
+                return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+            def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+                heartbeats.append(telemetry)
+                return store.heartbeat_node(node_id, telemetry)
+
+            def get_job(self, job_id: str) -> JobRecord:
+                return store.get_job(job_id)
+
+            def claim_job(
+                self,
+                node_id: str,
+                *,
+                lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+                telemetry: NodeTelemetry | None = None,
+            ) -> ClaimResult:
+                return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+            def heartbeat_job(
+                self,
+                job_id: str,
+                node_id: str,
+                fencing_token: int,
+                *,
+                lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+                **kwargs: Any,
+            ) -> LeaseHeartbeatResult:
+                raw = store.renew_lease(
+                    job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs
+                )
+                return LeaseHeartbeatResult.from_dict(raw)
+
+            def release_job(
+                self,
+                job_id: str,
+                node_id: str,
+                fencing_token: int,
+                *,
+                reason: str = "released",
+            ) -> JobRecord:
+                return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+            def complete_job(
+                self,
+                job_id: str,
+                node_id: str,
+                fencing_token: int,
+                *,
+                state: str,
+                exit_code: int | None = None,
+                failure_reason: str | None = None,
+                receipt: dict[str, Any] | JobReceipt | None = None,
+                artifact_ids: list[str] | None = None,
+            ) -> JobRecord:
+                return store.complete_job(
+                    job_id,
+                    node_id,
+                    fencing_token,
+                    state=state,
+                    exit_code=exit_code,
+                    failure_reason=failure_reason,
+                    receipt=receipt,
+                    artifact_ids=artifact_ids,
+                )
+
+        return _StoreClient()
+
+    # ------------------------------------------------------------------
+    # Probe 1: BUSY_MANAGED 24 GiB M5, cpu-6g pausable=True, tight live
+    # free_uma_gb=8.0, strict-12g (min_free=12.0) -> MUST NOT SIGSTOP cpu-6g
+    # and MUST NOT push bogus CONTENDED_EXTERNAL; drains naturally!
+    # ------------------------------------------------------------------
+    store_p1 = StateStore(tmp_path / "probe1.db")
+    hb_p1: list[NodeTelemetry] = []
+    probe_p1 = FakeProbe(
+        hw=_hw_24g("m5-p1"),
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=14.0,
+            total_mem_gb=24.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            agx_device_util_pct=0.0,
+            gpu_cltm_clamped_frac=0.0,
+        ),
+    )
+    exec_p1 = MockExecutor()
+    agent_p1 = WorkerAgent(
+        _make_store_client(store_p1, hb_p1),
+        AgentConfig(
+            state_dir=tmp_path / "st_p1",
+            node_id="m5-p1",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=0.25,
+            auto_scan_weights=False,
+        ),
+        probe=probe_p1,
+        executor=exec_p1,  # type: ignore[arg-type]
+    )
+    agent_p1.start()
+    try:
+        _wait_until(lambda: store_p1.get_node("m5-p1") is not None, timeout=3.0)
+        store_p1.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "cpu6.py"], mem_gb=6.0, pausable=True),
+            job_id="cpu-6g-p1",
+        )
+        _wait_until(lambda: "cpu-6g-p1" in exec_p1.handles, timeout=3.0)
+        probe_p1.update_sample(free_uma_gb=8.0)
+
+        store_p1.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "strict12.py"],
+                quiesce=QuiesceMode.STRICT,
+                mem_gb=12.0,
+                min_free_mem_gb=12.0,
+            ),
+            job_id="strict-12g-p1",
+        )
+        _wait_until(
+            lambda: (n := store_p1.get_node("m5-p1")) is not None
+            and n.reserved_strict_job_id == "strict-12g-p1",
+            timeout=3.0,
+        )
+        time.sleep(0.15)
+        assert exec_p1.handles["cpu-6g-p1"].pause_calls == 0
+        assert exec_p1.handles["cpu-6g-p1"].is_paused is False
+        assert not any(t.burden_state == BurdenState.CONTENDED_EXTERNAL for t in hb_p1)
+
+        exec_p1.handles["cpu-6g-p1"].finish()
+        probe_p1.update_sample(free_uma_gb=14.0)
+        _wait_until(lambda: "strict-12g-p1" in exec_p1.handles, timeout=5.0)
+        assert exec_p1.handles["cpu-6g-p1"].pause_calls == 0
+        assert not any(t.burden_state == BurdenState.CONTENDED_EXTERNAL for t in hb_p1)
+        exec_p1.handles["strict-12g-p1"].finish()
+        _wait_until(lambda: store_p1.get_job("strict-12g-p1").state == JobState.SUCCEEDED, timeout=5.0)
+    finally:
+        for h in list(exec_p1.handles.values()):
+            h.finish()
+        agent_p1.shutdown(grace_sec=1.0)
+        store_p1.close()
+
+    # ------------------------------------------------------------------
+    # Probe 2: PRESSURED uma_over_cap (free_uma_gb=4.5 -> 0.8125 > 0.78),
+    # cpu-6g pausable=True, strict-4g -> MUST NOT enter zero-cooldown
+    # SIGSTOP/SIGCONT thrash loop; drains naturally!
+    # ------------------------------------------------------------------
+    store_p2 = StateStore(tmp_path / "probe2.db")
+    hb_p2: list[NodeTelemetry] = []
+    probe_p2 = FakeProbe(
+        hw=_hw_24g("m5-p2"),
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=10.5,
+            total_mem_gb=24.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            agx_device_util_pct=0.0,
+            gpu_cltm_clamped_frac=0.0,
+        ),
+    )
+    exec_p2 = MockExecutor()
+    agent_p2 = WorkerAgent(
+        _make_store_client(store_p2, hb_p2),
+        AgentConfig(
+            state_dir=tmp_path / "st_p2",
+            node_id="m5-p2",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=0.15,
+            auto_scan_weights=False,
+        ),
+        probe=probe_p2,
+        executor=exec_p2,  # type: ignore[arg-type]
+    )
+    agent_p2.start()
+    try:
+        _wait_until(lambda: store_p2.get_node("m5-p2") is not None, timeout=3.0)
+        store_p2.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "cpu6.py"], mem_gb=6.0, pausable=True),
+            job_id="cpu-6g-p2",
+        )
+        _wait_until(lambda: "cpu-6g-p2" in exec_p2.handles, timeout=3.0)
+        probe_p2.update_sample(free_uma_gb=4.5)  # 19.5/24 = 0.8125 > 0.78 -> PRESSURED uma_over_cap
+
+        store_p2.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "strict4.py"],
+                quiesce=QuiesceMode.STRICT,
+                mem_gb=4.0,
+                min_free_mem_gb=4.0,
+            ),
+            job_id="strict-4g-p2",
+        )
+        _wait_until(
+            lambda: (n := store_p2.get_node("m5-p2")) is not None
+            and n.reserved_strict_job_id == "strict-4g-p2",
+            timeout=3.0,
+        )
+        time.sleep(0.25)
+        assert exec_p2.handles["cpu-6g-p2"].pause_calls == 0
+        assert exec_p2.handles["cpu-6g-p2"].is_paused is False
+        assert not any(t.burden_state == BurdenState.CONTENDED_EXTERNAL for t in hb_p2)
+
+        exec_p2.handles["cpu-6g-p2"].finish()
+        probe_p2.update_sample(free_uma_gb=10.5)
+        _wait_until(lambda: "strict-4g-p2" in exec_p2.handles, timeout=5.0)
+        assert exec_p2.handles["cpu-6g-p2"].pause_calls == 0
+        exec_p2.handles["strict-4g-p2"].finish()
+        _wait_until(lambda: store_p2.get_job("strict-4g-p2").state == JobState.SUCCEEDED, timeout=5.0)
+    finally:
+        for h in list(exec_p2.handles.values()):
+            h.finish()
+        agent_p2.shutdown(grace_sec=1.0)
+        store_p2.close()
+
+    # ------------------------------------------------------------------
+    # Probe 3b: WorkerAgent + StateStore E2E with user-paused cpu-up-14g
+    # (paused=True, pause_requested=True), queued strict-6g + cpu-comp ->
+    # strict-6g stays blocked as uma_budget_exceeded, zero claim2 loop,
+    # zero bogus CONTENDED_EXTERNAL, cpu-comp runs & succeeds cleanly!
+    # ------------------------------------------------------------------
+    store_p3 = StateStore(tmp_path / "probe3b.db")
+    hb_p3: list[NodeTelemetry] = []
+    probe_p3 = FakeProbe(
+        hw=_hw_24g("m5-p3"),
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=18.0,
+            total_mem_gb=24.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            agx_device_util_pct=0.0,
+            gpu_cltm_clamped_frac=0.0,
+        ),
+    )
+    exec_p3 = MockExecutor()
+    agent_p3 = WorkerAgent(
+        _make_store_client(store_p3, hb_p3),
+        AgentConfig(
+            state_dir=tmp_path / "st_p3",
+            node_id="m5-p3",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            lease_heartbeat_sec=0.05,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=0.25,
+            auto_scan_weights=False,
+        ),
+        probe=probe_p3,
+        executor=exec_p3,  # type: ignore[arg-type]
+    )
+    agent_p3.start()
+    try:
+        _wait_until(lambda: store_p3.get_node("m5-p3") is not None, timeout=3.0)
+        store_p3.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "up14.py"], mem_gb=14.0, pausable=True),
+            job_id="cpu-up-14g",
+        )
+        _wait_until(lambda: "cpu-up-14g" in exec_p3.handles, timeout=3.0)
+        probe_p3.update_sample(free_uma_gb=8.0)
+        store_p3.request_pause_job("cpu-up-14g", paused=True)
+        _wait_until(
+            lambda: exec_p3.handles["cpu-up-14g"].is_paused is True
+            and store_p3.get_job("cpu-up-14g").paused is True,
+            timeout=3.0,
+        )
+
+        store_p3.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "strict6.py"],
+                quiesce=QuiesceMode.STRICT,
+                priority=-5,
+                mem_gb=6.0,
+                min_free_mem_gb=6.0,
+            ),
+            job_id="strict-6g-p3",
+        )
+        store_p3.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["pytest"], mem_gb=1.0, cpu_cores=1),
+            job_id="cpu-comp-p3",
+        )
+        _wait_until(lambda: "cpu-comp-p3" in exec_p3.handles, timeout=3.0)
+        exec_p3.handles["cpu-comp-p3"].finish()
+        _wait_until(
+            lambda: store_p3.get_job("cpu-comp-p3").state == JobState.SUCCEEDED,
+            timeout=5.0,
+        )
+        time.sleep(0.15)
+        assert store_p3.get_job("strict-6g-p3").state == JobState.QUEUED
+        assert store_p3.get_node("m5-p3").reserved_strict_job_id is None
+        assert not any(t.burden_state == BurdenState.CONTENDED_EXTERNAL for t in hb_p3)
+    finally:
+        for h in list(exec_p3.handles.values()):
+            h.finish()
+        agent_p3.shutdown(grace_sec=1.0)
+        store_p3.close()
+
+    # ------------------------------------------------------------------
+    # Multi-CPU greedy pause (10 GiB + 6 GiB pausable CPU jobs with 6 GiB
+    # strict bench on 24 GiB M5) + preempt-only over-budget resume!
+    # ------------------------------------------------------------------
+    probe_g = FakeProbe(
+        hw=_hw_24g("m5-greedy"),
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=12.0,
+            total_mem_gb=24.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+        ),
+    )
+    agent_g = WorkerAgent(
+        FakeCoordinatorClient(),
+        AgentConfig(
+            state_dir=tmp_path / "st_greedy",
+            node_id="m5-greedy",
+            legacy_gpu_lock_path=None,
+            auto_scan_weights=False,
+        ),
+        probe=probe_g,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    strict_6g_rec = JobRecord(
+        "strict-6g-g",
+        JobSpec.from_profile(
+            Profile.BENCH, ["python", "b.py"], quiesce=QuiesceMode.STRICT, mem_gb=6.0, min_free_mem_gb=6.0
+        ),
+    )
+    agent_g._reserving_strict_job_id = strict_6g_rec.job_id  # noqa: SLF001
+    agent_g._reserving_strict_job = strict_6g_rec  # noqa: SLF001
+
+    class _SimpleCpuHandle:
+        def __init__(self, job_id: str, *, paused: bool = False) -> None:
+            self.job_id = job_id
+            self.pid = 12345
+            self.pgid = 12345
+            self.is_running = True
+            self.is_paused = paused
+            self.is_demoted = False
+            self.pause_calls = 0
+            self.resume_calls = 0
+
+        def pause(self) -> bool:
+            self.pause_calls += 1
+            self.is_paused = True
+            return True
+
+        def resume(self) -> bool:
+            self.resume_calls += 1
+            self.is_paused = False
+            return True
+
+    h_10g = _SimpleCpuHandle("cpu-10g")
+    h_6g = _SimpleCpuHandle("cpu-6g")
+    e_10g = _ActiveJob(
+        job=JobRecord("cpu-10g", JobSpec.from_profile(Profile.CPU, ["true"], mem_gb=10.0, pausable=True)),
+        fencing_token=1,
+        handle=h_10g,  # type: ignore[arg-type]
+    )
+    e_6g = _ActiveJob(
+        job=JobRecord("cpu-6g", JobSpec.from_profile(Profile.CPU, ["true"], mem_gb=6.0, pausable=True)),
+        fencing_token=1,
+        handle=h_6g,  # type: ignore[arg-type]
+    )
+    agent_g._active_jobs = {"cpu-10g": e_10g, "cpu-6g": e_6g}  # noqa: SLF001
+    paused_list: list[Any] = []
+    remaining = agent_g._pause_eligible_cpu_jobs(paused_list)  # noqa: SLF001
+    # 6 + 6 = 12 <= 18.72 pauses cpu-6g; 12 + 10 = 22 > 18.72 leaves cpu-10g draining naturally!
+    assert h_6g.is_paused is True and h_6g.pause_calls == 1
+    assert h_10g.is_paused is False and h_10g.pause_calls == 0
+    assert [e.job.job_id for e in remaining] == ["cpu-10g"]
+    assert paused_list == [h_6g]
+
+    # Preempt-only already-paused 14 GiB CPU job MUST be resumed to drain naturally instead of
+    # being stamped strict_paused=True (14 + 6 = 20 > 18.72).
+    h_pre = _SimpleCpuHandle("cpu-preempt-14g", paused=True)
+    e_pre = _ActiveJob(
+        job=JobRecord("cpu-preempt-14g", JobSpec.from_profile(Profile.CPU, ["true"], mem_gb=14.0, pausable=True)),
+        fencing_token=1,
+        handle=h_pre,  # type: ignore[arg-type]
+        preempt_paused=True,
+    )
+    agent_g._active_jobs = {"cpu-preempt-14g": e_pre}  # noqa: SLF001
+    paused_pre: list[Any] = []
+    rem_pre = agent_g._pause_eligible_cpu_jobs(paused_pre)  # noqa: SLF001
+    assert h_pre.resume_calls == 1 and h_pre.is_paused is False
+    assert e_pre.strict_paused is False and e_pre.preempt_paused is False
+    assert [e.job.job_id for e in rem_pre] == ["cpu-preempt-14g"]
+    assert paused_pre == []
+
+    # ------------------------------------------------------------------
+    # Step-5 Defense-in-depth: under-declared CPU job (declared 2 GiB,
+    # paused while free_uma was briefly 10 GiB) dips free_uma to 4.0 < 6.0
+    # during quiescence -> agent resumes it once, drains naturally, re-quiesces,
+    # and runs strict-6g without CONTENDED_EXTERNAL!
+    # ------------------------------------------------------------------
+    probe_def = FakeProbe(
+        hw=_hw_24g("m5-def"),
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=10.0,
+            total_mem_gb=24.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+        ),
+    )
+    client_def = FakeCoordinatorClient()
+    strict_def = JobRecord(
+        "strict-def",
+        JobSpec.from_profile(
+            Profile.BENCH, ["python", "b.py"], quiesce=QuiesceMode.STRICT, mem_gb=6.0, min_free_mem_gb=6.0
+        ),
+    )
+    client_def.jobs["strict-def"] = strict_def
+    claim_def_n = {"n": 0}
+    client_def.claim_handler = lambda _nid, _ttl, _tel: (  # type: ignore[assignment]
+        claim_def_n.__setitem__("n", claim_def_n["n"] + 1) or ClaimResult(job=strict_def)
+    )
+    exec_def = MockExecutor()
+    agent_def = WorkerAgent(
+        client_def,
+        AgentConfig(
+            state_dir=tmp_path / "st_def",
+            node_id="m5-def",
+            legacy_gpu_lock_path=None,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=0.08,
+            auto_scan_weights=False,
+        ),
+        probe=probe_def,
+        executor=exec_def,  # type: ignore[arg-type]
+    )
+    h_under = _SimpleCpuHandle("cpu-under-2g")
+    orig_resume_under = h_under.resume
+
+    def _resume_and_finish_under() -> bool:
+        ok = orig_resume_under()
+        # Simulate CPU job finishing naturally right after resume and releasing its RSS!
+        h_under.is_running = False
+        agent_def._active_jobs.pop("cpu-under-2g", None)  # noqa: SLF001
+        probe_def.update_sample(free_uma_gb=14.0)
+        return ok
+
+    h_under.resume = _resume_and_finish_under  # type: ignore[method-assign]
+    e_under = _ActiveJob(
+        job=JobRecord("cpu-under-2g", JobSpec.from_profile(Profile.CPU, ["true"], mem_gb=2.0, pausable=True)),
+        fencing_token=1,
+        handle=h_under,  # type: ignore[arg-type]
+    )
+    agent_def._active_jobs = {"cpu-under-2g": e_under}  # noqa: SLF001
+    orig_pause_def = agent_def._pause_eligible_cpu_jobs  # noqa: SLF001
+
+    def _pause_then_dip_uma(ph: list[Any]) -> list[Any]:
+        rem = orig_pause_def(ph)
+        # Simulate live UMA dipping to 4.0 < 6.0 after SIGSTOP (under-declared RSS).
+        probe_def.update_sample(free_uma_gb=4.0)
+        return rem
+
+    agent_def._pause_eligible_cpu_jobs = _pause_then_dip_uma  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        agent_def._execute_strict_reservation("strict-def")  # noqa: SLF001
+        assert h_under.pause_calls == 1
+        assert h_under.resume_calls == 1
+        assert claim_def_n["n"] == 1
+        _wait_until(lambda: "strict-def" in exec_def.handles, timeout=3.0)
+        assert not any(
+            t.burden_state == BurdenState.CONTENDED_EXTERNAL
+            for _nid, t in client_def.node_heartbeats
+        )
+    finally:
+        for h in list(exec_def.handles.values()):
+            h.finish()
+        agent_def.shutdown(grace_sec=1.0)
+
+    # ------------------------------------------------------------------
+    # P2 #3: fs-pgqh priority-inversion can_repause UMA-fit guard!
+    # When a paused CPU job is resumed to release the legacy flock and
+    # now fails _can_keep_cpu_paused_for_strict (14 GiB + 6 GiB > 18.72 GiB),
+    # can_repause MUST NOT re-pause it; it drains naturally instead!
+    # ------------------------------------------------------------------
+    lock_inv = str(tmp_path / "inv.lock")
+    probe_inv = FakeProbe(
+        hw=_hw_24g("m5-inv"),
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=14.0,
+            total_mem_gb=24.0,
+            swap_used_mib=0.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            agx_device_util_pct=0.0,
+            gpu_cltm_clamped_frac=0.0,
+        ),
+    )
+    agent_inv = WorkerAgent(
+        FakeCoordinatorClient(),
+        AgentConfig(
+            state_dir=tmp_path / "st_inv",
+            node_id="m5-inv",
+            legacy_gpu_lock_path=lock_inv,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=1.0,
+            auto_scan_weights=False,
+        ),
+        probe=probe_inv,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    strict_inv = JobRecord(
+        "strict-inv",
+        JobSpec.from_profile(
+            Profile.BENCH, ["python", "b.py"], quiesce=QuiesceMode.STRICT, mem_gb=6.0, min_free_mem_gb=6.0
+        ),
+    )
+    agent_inv._reserving_strict_job_id = strict_inv.job_id  # noqa: SLF001
+    agent_inv._reserving_strict_job = strict_inv  # noqa: SLF001
+
+    h_inv = _SimpleCpuHandle("cpu-inv-14g", paused=True)
+    e_inv = _ActiveJob(
+        job=JobRecord("cpu-inv-14g", JobSpec.from_profile(Profile.CPU, ["true"], mem_gb=14.0, pausable=True)),
+        fencing_token=1,
+        handle=h_inv,  # type: ignore[arg-type]
+        strict_paused=True,
+    )
+    flock_state = {"held": True}
+    orig_inv_resume = h_inv.resume
+
+    def _inv_resume() -> bool:
+        ok = orig_inv_resume()
+        # Releasing the flock immediately, then finishing naturally on a background thread.
+        flock_state["held"] = False
+
+        def _finish_soon() -> None:
+            time.sleep(0.06)
+            h_inv.is_running = False
+            with agent_inv._state_lock:  # noqa: SLF001
+                agent_inv._active_jobs.pop("cpu-inv-14g", None)  # noqa: SLF001
+                agent_inv._state_cv.notify_all()  # noqa: SLF001
+
+        threading.Thread(target=_finish_soon, daemon=True).start()
+        return ok
+
+    h_inv.resume = _inv_resume  # type: ignore[method-assign]
+    agent_inv._active_jobs = {"cpu-inv-14g": e_inv}  # noqa: SLF001
+    agent_inv._probe_external_flock = lambda **_kw: flock_state["held"]  # type: ignore[method-assign]  # noqa: SLF001
+
+    fake_holder_info = SimpleNamespace(
+        summary="pid=12345",
+        cwd_basename=None,
+        ownership="managed_paused",
+    )
+    agent_inv._probe_flock_holder_info_fresh = lambda *_a, **_kw: (fake_holder_info, {})  # type: ignore[method-assign]  # noqa: SLF001
+    agent_inv._classify_flock_holder_info = lambda info, **_kw: SimpleNamespace(  # type: ignore[method-assign]  # noqa: SLF001
+        info=info,
+        paused_entries=[e_inv],
+        unmatched_pids=[],
+    )
+    paused_inv: list[Any] = [h_inv]
+    q_ok, _q_tel = agent_inv._wait_for_strict_quiescence(  # noqa: SLF001
+        min_free_mem_gb=6.0,
+        job=strict_inv,
+        paused_handles=paused_inv,
+        drain_deadline=time.monotonic() + 5.0,
+    )
+    assert q_ok is True
+    assert h_inv.resume_calls == 1
+    assert h_inv.pause_calls == 0  # can_repause refused to re-pause 14 GiB CPU job!
+    assert "cpu-inv-14g" not in agent_inv._active_jobs  # noqa: SLF001
+    assert paused_inv == []

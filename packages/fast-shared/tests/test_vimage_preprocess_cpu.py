@@ -1,4 +1,4 @@
-"""Pure-CPU tests for shared native Accelerate `vImage` / `CVPixelBuffer` preprocessing."""
+"""Pure-CPU tests for shared native Accelerate `vImage` / `CVPixelBuffer` preprocessing (`fs-u5ae` & `fs-yc0j`)."""
 
 from __future__ import annotations
 

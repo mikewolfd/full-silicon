@@ -1,5 +1,10 @@
-"""Pure-CPU unit tests for `fast_shared.self_consistency`"""
+"""Pure-CPU unit tests for `fast_shared.self_consistency` (`fs-23pf`).
 
+Verifies exact unbeatable-majority stopping (0% winner-flip parity across tiebreaks,
+`incomplete_weight`, and `None` answers), progressive windowed ESC, Row-21 anti-hopeless
+diffuse-tail early give-up, anytime-valid CITE half-Beta betting E-processes + Dead-End #43
+small-k vacuity guard, and full backward compatibility — with zero MLX import.
+"""
 
 from __future__ import annotations
 

@@ -674,7 +674,7 @@ def test_extract_parquet_and_jsonl_per_doc_grammars_and_fallback_cpu(tmp_path: P
         progress_every=0,
     )
     assert res.docs_processed == 4
-
+    # Two unique groups (schema A and schema B); row 3 dedups ONLY with row 1 (schema B)
     assert len(eng.calls) == 2
     out_tbl = pq.read_table(out_pq)
     parsed_out = [json.loads(s) for s in out_tbl.column("response_text").to_pylist()]
@@ -1134,3 +1134,7 @@ def test_embed_parquet_header_col_and_text_chunking(tmp_path: Path) -> None:
     assert all(vocab["title:"] in ids and vocab["|"] in ids and vocab["text:"] in ids for ids in flat_calls_t)
     assert any(vocab["DocA"] in ids for ids in flat_calls_t)
     assert any(vocab["FallbackHdr"] in ids for ids in flat_calls_t)
+
+
+
+

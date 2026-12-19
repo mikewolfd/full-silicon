@@ -1,4 +1,4 @@
-"""MSL, routing, and guarded GPU parity regression tests for VarA_v3c_T8 TILE_T=8 v_sys & adaptive splits."""
+"""MSL, routing, and guarded GPU parity regression tests for fs-6mte VarA_v3c_T8 TILE_T=8 v_sys & adaptive splits."""
 
 from __future__ import annotations
 

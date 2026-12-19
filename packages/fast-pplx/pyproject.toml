@@ -27,6 +27,9 @@ fast-shared = { workspace = true }
 dev = [
     "pytest>=8.0.0",
 ]
+ane-build = [
+    "coremltools>=8.0",
+]
 vision = [
     "pillow>=10.0",
 ]
@@ -35,15 +38,8 @@ vision = [
 fast-pplx = "fast_pplx.cli:main"
 pplx-embed = "fast_pplx.cli:main"
 
-[tool.setuptools]
-packages = ["fast_pplx", "fast_pplx._native"]
-
-[tool.setuptools.package-dir]
-"" = "src"
-"fast_pplx._native" = "native"
-
-[tool.setuptools.package-data]
-"fast_pplx._native" = ["*.mm", "*.cpp", "*.h", "*.hpp"]
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.pytest.ini_options]
 markers = [

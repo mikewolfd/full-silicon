@@ -1,5 +1,23 @@
+"""Pure-CPU unit & HTTP E2E tests for `fs-tzm2` Part B1 & Part B2:
 
+Part B1 — Pre-evict `flush_to_disk()` continuity:
+  - Worker shutdown calls `flush_to_disk()` BEFORE emitting `"bye"` / `engine.close()`,
+    yielding 100.0% pinned prefix recovery across idle-evict respawn via real `PrefixDiskStore`
+    (`F_NOCACHE` 16 KiB-aligned + CRC32 checksummed, 0 corruptions, 0 zombies, teardown < 150 ms).
+  - Non-disk-backed trees pay 0 ms no-op overhead on shutdown (`< 150 ms` teardown).
 
+Part B2 — Subprocess IPC pinning & session relay:
+  - `SubprocessIdleEngineManager` exposes `prefix_tree` proxy discovered by
+    `_collect_engine_prefix_trees` and `_collect_all_engine_prefix_trees`, plus direct
+    `pin_tokens`, `pin_session`, `release_session`, `prefix_tree_stats`, `encode_prompts`.
+  - End-to-end HTTP over `RollingChatHTTPServer` + `RollingOpenAIChatAdapter` (using
+    `http.client.HTTPConnection`, never `urllib.request`) proves:
+      * Anthropic `POST /v1/messages` (`cache_control` + `metadata.user_id`) pins & supersedes across IPC (both JSON and SSE).
+      * OpenAI `POST /v1/chat/completions` (`prompt_cache_key` / `session_id`) pins & tags session across IPC (both JSON and SSE).
+      * `DELETE /v1/sessions/{id}?evict=true` reclaims RAM/SSD/drafters across live worker IPC while preserving shared/pinned prefixes.
+      * `DELETE /v1/sessions/{id}` and `GET /health` when worker is `UNLOADED` return cleanly WITHOUT spawning a cold worker (0 spurious spawns, PII-free `prefix_disk` stats).
+  - `fast_shared.idle_evict` preserves zero eager MLX import (`mlx` blocked).
+"""
 
 from __future__ import annotations
 
@@ -709,3 +727,5 @@ def test_flush_engine_prefix_trees_discovers_single_and_rolling_cache_trees_cpu(
     flushed = _flush_engine_prefix_trees(eng)
     assert flushed == 4
     assert calls == ["main_disk", "rolling_disk"]
+
+

@@ -1,4 +1,14 @@
-'Pure-CPU unit tests for'
+"""Pure-CPU unit tests for fs-lzrb ([S1] T2B 3-fix OCR guard cleanup).
+
+Covers all 36+ verified adversarial boundary cases plus defensive input/threshold contracts
+with strictly zero MLX / zero GPU:
+  (a) Contraction- and part-number-aware `is_math_exempt_line` (`[A-Za-z0-9]+(?:['\\u2019][A-Za-z]+)*`).
+  (b) `table_qa.detect_row_alignment_drift` Check-3 wrapped-row guard (with strict voucher/date,
+      band-amount, adjacency, and anchor-overlap protections).
+  (c) Optical Nyquist sub-9px pixel-height guard (`med_line_px_h < (min_med_px_h - 1e-6)`),
+      IEEE-754 9.0px boundary tolerance, 90°/180°/270° CW rotation, and non-suppression of
+      `table_row_alignment_drift` and `flagged_truncation`.
+"""
 
 from __future__ import annotations
 

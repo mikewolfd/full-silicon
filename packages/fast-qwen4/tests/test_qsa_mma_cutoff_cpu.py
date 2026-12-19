@@ -1,4 +1,4 @@
-"""Pure-CPU dispatch & boundary tests for bf16 QSA sparse MMA cutoff (3072) and `_GQA8_MMA_MIN_BT=16`."""
+"""Pure-CPU dispatch & boundary tests for `fs-gty4` bf16 QSA sparse MMA cutoff (3072) and `_GQA8_MMA_MIN_BT=16`."""
 
 from __future__ import annotations
 
@@ -22,8 +22,8 @@ def _force_cpu_device() -> Iterator[None]:
         mx.set_default_device(prev)
 
 
-def test_cutoff_constants_and_mma_source_cpu() -> None:
-    """Verify Part A/B default constants and MMA codegen invariants on pure CPU."""
+def test_fs_gty4_cutoff_constants_and_mma_source_cpu() -> None:
+    """Verify `fs-gty4` Part A/B default constants and MMA codegen invariants on pure CPU."""
     assert qsa_mod._MASKED_SDPA_MAX_KEYS == 8192
     assert qsa_mod._BF16_SMALL_T_SPARSE_MAX_T == 16
     assert qsa_mod._BF16_MMA_SPARSE_MIN_KEYS == 3072

@@ -2776,8 +2776,13 @@ def mqa8_sdpa_prefix_ragged_slot(
     return _reduce_split_kv(o_part, ml_part, B, L_q, D, vec4_reduce=vec4_reduce, n_q=n_q)
 
 
+# ---------------------------------------------------------------------------
+# Single-buffer `k_eq_v` V-only Global KV Kernels (`fs-eats`, `VarA_v3c_T8`)
+# ---------------------------------------------------------------------------
+
+
 def quantize_v_only_i8(v_new: mx.array) -> tuple[mx.array, mx.array]:
-    """Quantize single-buffer V `[..., D]` bfloat16 -> `(v_q int8, v_s fp16)`."""
+    """Quantize single-buffer V `[..., D]` bfloat16 -> `(v_q int8, v_s fp16)` (`fs-eats`)."""
     D = int(v_new.shape[-1])
     if D <= 0 or D % 128 != 0:
         raise ValueError(f"quantize_v_only_i8 requires head_dim divisible by 128, got {D}")
@@ -2895,7 +2900,7 @@ def scatter_v_only_slot_precomputed(
     slot_idx: mx.array,
     pos_slot: mx.array,
 ) -> None:
-    """Zero-overhead single-buffer BF16 V-only scatter using precomputed `slot_idx` and `pos_slot`."""
+    """Zero-overhead single-buffer BF16 V-only scatter using precomputed `slot_idx` and `pos_slot` (`fs-eats`)."""
     B, L_q = int(v_new.shape[0]), int(v_new.shape[1])
     T_cap = int(v_doc.shape[1])
     if L_q > T_cap:
@@ -2972,7 +2977,7 @@ def reconstruct_k_from_v_norm(
     *,
     rotary_dims: int = 128,
 ) -> mx.array:
-    """Exact `K_t = RoPE_t(w_kn * V_t)` reconstruction for chunked prefill on V-only `k_eq_v` layers."""
+    """Exact `K_t = RoPE_t(w_kn * V_t)` reconstruction for chunked prefill on V-only `k_eq_v` layers (`fs-eats`)."""
     D = int(v_bhtd.shape[-1])
     L = int(v_bhtd.shape[-2])
     half_d = D // 2
@@ -2992,7 +2997,7 @@ def reconstruct_k_from_v_norm(
 
 
 def _resolve_keqv_v_only_splits(n_splits: int, rows: int, n_kv: int) -> int:
-    """Cap split-K overhead when `rows * n_kv >= 64` (e.g. `B=32, n_kv=2` or `B=16, n_kv=4`,."""
+    """Cap split-K overhead when `rows * n_kv >= 64` (e.g. `B=32, n_kv=2` or `B=16, n_kv=4`, `fs-6mte`)."""
     eff = _validate_n_splits(n_splits)
     if eff > 4 and int(rows) * int(n_kv) >= 64:
         return 4
@@ -3009,6 +3014,8 @@ def _build_keqv_v_only_v3c_source(
     single_pass: bool,
     override_n_splits: int = 0,
 ) -> tuple[str, int]:
+    """Winning `VarA_v3c_T8` Metal kernel (`fs-eats`, `fs-6mte`): `-50%` global KV RAM,
+    12 KB bank-conflict-free `TILE_T=8` TG staging across BOTH `v_sys` and `v_doc`, plus hoisted `w_kn`/`inv_freq`."""
     if head_dim != 512 or n_kv <= 0 or (n_q % n_kv) != 0 or (n_q // n_kv) != 8 or rotary_dims != 128:
         raise ValueError(
             f"mqa_sdpa_keqv_v_only_slot requires D=512, GQA=8, rotary_dims=128; "
@@ -3419,7 +3426,7 @@ def mqa_sdpa_keqv_v_only_slot(
     rotary_dims: int = 128,
     vec4_reduce: bool = True,
 ) -> mx.array:
-    """Single-buffer `k_eq_v` V-only SDPA (`-50%` global KV RAM, online 25% RoPE, `VarA_v3c_T8`,,."""
+    """Single-buffer `k_eq_v` V-only SDPA (`-50%` global KV RAM, online 25% RoPE, `VarA_v3c_T8`, `fs-eats`, `fs-6mte`)."""
     B, L_q, n_q, D = (int(x) for x in q.shape)
     n_kv = int(v_doc.shape[2]) if v_doc.ndim == 4 else 1
     rows = B * L_q

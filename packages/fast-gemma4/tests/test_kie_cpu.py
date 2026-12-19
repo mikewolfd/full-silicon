@@ -1,9 +1,11 @@
-"""CPU tests pinning the joint-KIE prompt contract."""
+"""CPU tests pinning the fs-nglf joint-KIE prompt contract."""
 
 from __future__ import annotations
 
 from fast_gemma4 import JOINT_KIE_PREFIX, build_joint_kie_prompt
 
+# The exact template the fs-nglf M5 confirm gate measured (+8.91 pp on 100 CORD receipts).
+# A byte change here invalidates those numbers, so any edit needs a new pre-registered gate.
 _MEASURED_TEMPLATE = (
     "A dedicated OCR model produced the verbatim transcript of this same image shown below. "
     "Use the image for layout (which value belongs to which label, row, column, subtotal or total) "

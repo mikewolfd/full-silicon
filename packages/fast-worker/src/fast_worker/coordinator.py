@@ -30,6 +30,7 @@ import uuid
 
 from .models import (
     MAX_JOB_TAG_LENGTH,
+    MAX_OWNER_LENGTH,
     TERMINAL_JOB_STATES,
     JobSpec,
     JobState,
@@ -40,6 +41,7 @@ from .models import (
     QueueConfig,
     compute_code_fingerprint,
 )
+from .ownership import live_daemon, read_daemon_info, try_lock
 from .protocol import (
     API_VERSION,
     CONTENT_TYPE_JSON,
@@ -52,6 +54,7 @@ from .protocol import (
     MAX_LOG_READ_LIMIT,
     ROUTE_GC,
     ROUTE_RESTART,
+    ROUTE_STATS,
     AuthError,
     ClaimResult,
     ConflictError,
@@ -64,9 +67,24 @@ from .protocol import (
     NotFoundError,
     SubmitJobResult,
     ValidationError,
+    validate_owner_prefix,
 )
+from .redaction import scrub_observer_mapping, scrub_observer_text
 from .scheduler import BoPFAgedSJFPolicy, SchedulingPolicy
-from .store import StateStore
+from .stats import (
+    DEFAULT_STATS_RETENTION_SEC,
+    DEFAULT_STATS_SAMPLE_INTERVAL_SEC,
+    MAX_STATS_SAMPLE_DT_SEC,
+    MAX_STATS_WINDOW_SEC,
+)
+from .store import (
+    DEFAULT_COMPACT_BATCH_LIMIT,
+    DEFAULT_COMPACT_TERMINAL_AFTER_SEC,
+    DEFAULT_MAX_TERMINAL_JOBS,
+    MAX_ACTIVE_LIST_LIMIT,
+    MAX_TERMINAL_LIST_LIMIT,
+    StateStore,
+)
 
 _LOGGER = logging.getLogger("fast_worker.coordinator")
 
@@ -76,14 +94,33 @@ HEADER_NODE_ID = "X-Fast-Worker-Node"
 HEADER_FENCING_TOKEN = "X-Fast-Worker-Fencing-Token"
 HEADER_ARTIFACT_NAME = "X-Fast-Worker-Artifact-Name"
 HEADER_SHA256 = "X-Fast-Worker-Sha256"
+HEADER_LONG_POLL_DEGRADED = "X-Fast-Worker-Long-Poll-Degraded"
 
 MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 MAX_LOG_CHUNK_BYTES = 1 * 1024 * 1024
 MAX_LOG_READ_CLAMP = 1 * 1024 * 1024
 MAX_LOG_WAIT_MS = 30_000
+DEFAULT_MAX_HTTP_CONCURRENCY = 128
+DEFAULT_MAX_LONG_POLL_CONCURRENCY = 48
 _STREAM_CHUNK_BYTES = 65_536
 _DRAIN_SMALL_BODY_LIMIT = 65_536
 _SOCKET_TIMEOUT_SEC = 35.0
+
+_OVERLOADED_BODY = json.dumps(
+    {
+        "error": "coordinator_overloaded",
+        "message": "Coordinator HTTP concurrency limit reached; retry shortly",
+    },
+    separators=(",", ":"),
+).encode("utf-8")
+_OVERLOADED_HTTP_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json; charset=utf-8\r\n"
+    b"Retry-After: 1\r\n"
+    b"Connection: close\r\n"
+    + f"Content-Length: {len(_OVERLOADED_BODY)}\r\n\r\n".encode("ascii")
+    + _OVERLOADED_BODY
+)
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _BUNDLE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -204,6 +241,20 @@ def _parse_query_int(params: dict[str, list[str]], key: str, default: int) -> in
         raise ValidationError(f"query parameter {key!r} must be an integer") from exc
 
 
+def _parse_query_float(params: dict[str, list[str]], key: str, default: float) -> float:
+    values = params.get(key)
+    if not values:
+        return default
+    raw = values[-1].strip()
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValidationError(f"query parameter {key!r} must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValidationError(f"query parameter {key!r} must be a finite number")
+    return val
+
+
 def _parse_query_tag(params: dict[str, list[str]]) -> str | None:
     raw_tag = params.get("tag", [None])[-1]
     if raw_tag is None:
@@ -216,6 +267,30 @@ def _parse_query_tag(params: dict[str, list[str]]) -> str | None:
     ):
         raise ValidationError("invalid tag filter")
     return cleaned
+
+
+def _parse_query_owner(params: dict[str, list[str]]) -> str | None:
+    raw_owner = params.get("owner", [None])[-1]
+    if raw_owner is None:
+        return None
+    cleaned = raw_owner.strip()
+    if not cleaned:
+        return None
+    if (
+        len(cleaned) > MAX_OWNER_LENGTH
+        or "/" in cleaned
+        or "\\" in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        raise ValidationError("invalid owner filter")
+    return cleaned
+
+
+def _parse_query_owner_prefix(params: dict[str, list[str]]) -> str | None:
+    if "owner_prefix" not in params:
+        return None
+    raw_prefix = params["owner_prefix"][-1]
+    return validate_owner_prefix(raw_prefix)
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -306,12 +381,17 @@ class CoordinatorConfig:
     max_job_log_bytes: int = 50 * 1024 * 1024
     max_total_log_mib: float = 1024.0
     retention_days: float = 14.0
+    max_terminal_jobs: int = DEFAULT_MAX_TERMINAL_JOBS
+    compact_terminal_after_sec: float = DEFAULT_COMPACT_TERMINAL_AFTER_SEC
     max_bundle_bytes: int = MAX_BUNDLE_BYTES
     max_artifact_bytes: int = MAX_BUNDLE_BYTES
     reap_interval_sec: float = 2.0
     node_stale_sec: float = 15.0
     gc_interval_sec: float = 60.0
+    stats_sample_interval_sec: float = DEFAULT_STATS_SAMPLE_INTERVAL_SEC
     advertise_bonjour: bool | None = None
+    max_http_concurrency: int = DEFAULT_MAX_HTTP_CONCURRENCY
+    max_long_poll_concurrency: int = DEFAULT_MAX_LONG_POLL_CONCURRENCY
 
     def __post_init__(self) -> None:
         if isinstance(self.state_dir, str):
@@ -434,6 +514,9 @@ class _LogHub:
         wait_ms: int,
         is_terminal_fn: Callable[[], bool],
         shutdown_event: threading.Event,
+        acquire_long_poll: Callable[[], bool] | None = None,
+        release_long_poll: Callable[[], None] | None = None,
+        on_degraded: Callable[[], None] | None = None,
     ) -> LogChunk:
         """Read a UTF-8 boundary-safe log chunk, long-polling up to ``wait_ms``."""
         clamped_offset = max(0, int(offset))
@@ -453,6 +536,22 @@ class _LogHub:
         path = self._log_path(job_id)
         deadline = time.monotonic() + (clamped_wait_ms / 1000.0)
         min_size = clamped_offset
+        long_poll_acquired = False
+
+        def _wait_or_degrade(remaining: float) -> str:
+            nonlocal long_poll_acquired
+            if shutdown_event.is_set():
+                return "shutdown"
+            if not long_poll_acquired:
+                if acquire_long_poll is not None and not acquire_long_poll():
+                    if on_degraded is not None:
+                        on_degraded()
+                    return "degraded"
+                long_poll_acquired = True
+            if shutdown_event.is_set():
+                return "shutdown"
+            state.cond.wait(timeout=min(remaining, 0.25))
+            return "waited"
 
         try:
             with state.cond:
@@ -507,8 +606,8 @@ class _LogHub:
                             remaining = deadline - time.monotonic()
                             if not shutdown_event.is_set() and remaining > 0.0:
                                 min_size = file_size
-                                state.cond.wait(timeout=min(remaining, 0.25))
-                                continue
+                                if _wait_or_degrade(remaining) == "waited":
+                                    continue
                             return LogChunk(
                                 offset=clamped_offset,
                                 next_offset=clamped_offset,
@@ -539,8 +638,8 @@ class _LogHub:
                         remaining = deadline - time.monotonic()
                         if not shutdown_event.is_set() and remaining > 0.0:
                             min_size = file_size
-                            state.cond.wait(timeout=min(remaining, 0.25))
-                            continue
+                            if _wait_or_degrade(remaining) == "waited":
+                                continue
 
                         return LogChunk(
                             offset=clamped_offset,
@@ -569,8 +668,18 @@ class _LogHub:
                             truncated=is_truncated,
                         )
 
-                    state.cond.wait(timeout=min(remaining, 0.25))
+                    wait_outcome = _wait_or_degrade(remaining)
+                    if wait_outcome != "waited":
+                        return LogChunk(
+                            offset=clamped_offset,
+                            next_offset=clamped_offset,
+                            data="",
+                            eof=False,
+                            truncated=(False if wait_outcome == "shutdown" else is_truncated),
+                        )
         finally:
+            if long_poll_acquired and release_long_poll is not None:
+                release_long_poll()
             self._release_state(job_id, state)
 
     def notify_job(self, job_id: str) -> None:
@@ -589,12 +698,12 @@ class _LogHub:
 
 
 class _FastWorkerHTTPServer(ThreadingHTTPServer):
-    """Multi-threaded HTTP server tuned for concurrent bursts and <1s clean shutdown."""
+    """Multi-threaded HTTP server with bounded two-lane concurrency and <1s clean shutdown."""
 
     daemon_threads = True
     block_on_close = False
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(
         self,
@@ -603,11 +712,170 @@ class _FastWorkerHTTPServer(ThreadingHTTPServer):
         coordinator: CoordinatorServer,
     ) -> None:
         self.coordinator = coordinator
+        self.max_http_concurrency: int = int(coordinator._config.max_http_concurrency)
+        self.max_long_poll_concurrency: int = int(coordinator._config.max_long_poll_concurrency)
+        self._http_sem = threading.BoundedSemaphore(self.max_http_concurrency)
+        self._long_poll_sem = threading.BoundedSemaphore(self.max_long_poll_concurrency)
+        self._metrics_lock = threading.Lock()
+        self._long_poll_drained_cond = threading.Condition(self._metrics_lock)
+        self._active_http_requests: int = 0
+        self._peak_http_requests: int = 0
+        self._active_long_polls: int = 0
+        self._peak_long_polls: int = 0
+        self._http_rejected_503: int = 0
+        self._long_poll_degraded: int = 0
+        self.request_queue_size = max(128, self.max_http_concurrency)
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
         else:
             self.address_family = socket.AF_INET
         super().__init__(server_address, handler_cls)
+
+    @property
+    def active_http_requests(self) -> int:
+        with self._metrics_lock:
+            return self._active_http_requests
+
+    @property
+    def peak_http_requests(self) -> int:
+        with self._metrics_lock:
+            return self._peak_http_requests
+
+    @property
+    def active_long_polls(self) -> int:
+        with self._metrics_lock:
+            return self._active_long_polls
+
+    @property
+    def peak_long_polls(self) -> int:
+        with self._metrics_lock:
+            return self._peak_long_polls
+
+    @property
+    def http_rejected_503(self) -> int:
+        with self._metrics_lock:
+            return self._http_rejected_503
+
+    @property
+    def long_poll_degraded(self) -> int:
+        with self._metrics_lock:
+            return self._long_poll_degraded
+
+    def concurrency_stats(self) -> dict[str, int]:
+        with self._metrics_lock:
+            return {
+                "max_http_concurrency": self.max_http_concurrency,
+                "max_long_poll_concurrency": self.max_long_poll_concurrency,
+                "active_http_requests": self._active_http_requests,
+                "peak_http_requests": self._peak_http_requests,
+                "active_long_polls": self._active_long_polls,
+                "peak_long_polls": self._peak_long_polls,
+                "http_rejected_503": self._http_rejected_503,
+                "long_poll_degraded": self._long_poll_degraded,
+            }
+
+    def try_acquire_long_poll(self) -> bool:
+        """Non-blocking acquisition of a long-poll slot; returns False when saturated."""
+        if not self._long_poll_sem.acquire(blocking=False):
+            with self._metrics_lock:
+                self._long_poll_degraded += 1
+            return False
+        with self._metrics_lock:
+            self._active_long_polls += 1
+            if self._active_long_polls > self._peak_long_polls:
+                self._peak_long_polls = self._active_long_polls
+        return True
+
+    def release_long_poll(self) -> None:
+        """Release a previously acquired long-poll slot and notify shutdown drain waiters."""
+        with self._long_poll_drained_cond:
+            self._active_long_polls = max(0, self._active_long_polls - 1)
+            if self._active_long_polls == 0:
+                self._long_poll_drained_cond.notify_all()
+        self._long_poll_sem.release()
+
+    def wait_long_polls_drained(self, timeout: float = 0.3) -> bool:
+        """Wait up to ``timeout`` seconds for active long-polls to exit cleanly."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._long_poll_drained_cond:
+            while self._active_long_polls > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._long_poll_drained_cond.wait(timeout=rem)
+            return True
+
+    def _release_http_slot(self) -> None:
+        with self._metrics_lock:
+            self._active_http_requests = max(0, self._active_http_requests - 1)
+        self._http_sem.release()
+
+    def _reject_overloaded_request(self, request: Any, client_address: Any) -> None:
+        """Send a non-blocking HTTP 503 response and close without stalling the accept loop."""
+        try:
+            request.setblocking(False)
+            try:
+                request.recv(8192)
+            except OSError:
+                pass
+            view = memoryview(_OVERLOADED_HTTP_RESPONSE)
+            sent = 0
+            while sent < len(view):
+                try:
+                    n = request.send(view[sent:])
+                    if n <= 0:
+                        break
+                    sent += n
+                except OSError:
+                    break
+            try:
+                request.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                request.recv(8192)
+            except OSError:
+                pass
+        except OSError:
+            _LOGGER.debug("Failed writing 503 overload response to %s", client_address)
+        finally:
+            try:
+                self.close_request(request)
+            except OSError:
+                pass
+
+    def _process_request_thread_bounded(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._release_http_slot()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Acquire a bounded concurrency slot before spawning a handler thread, or shed with 503."""
+        if not self._http_sem.acquire(blocking=False):
+            with self._metrics_lock:
+                self._http_rejected_503 += 1
+            self._reject_overloaded_request(request, client_address)
+            return
+
+        with self._metrics_lock:
+            self._active_http_requests += 1
+            if self._active_http_requests > self._peak_http_requests:
+                self._peak_http_requests = self._active_http_requests
+
+        try:
+            t = threading.Thread(
+                target=self._process_request_thread_bounded,
+                args=(request, client_address),
+                name="fw-coord-req",
+                daemon=self.daemon_threads,
+            )
+            if self.block_on_close:
+                self._threads.append(t)
+            t.start()
+        except BaseException:
+            self._release_http_slot()
+            raise
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc_value, _ = _sys_exc_info()
@@ -632,6 +900,14 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.connection.settimeout(_SOCKET_TIMEOUT_SEC)
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            store = self.server.coordinator._store
+            if store is not None:
+                store.close_thread_connection()
 
     def log_message(self, format: str, *args: Any) -> None:
         _LOGGER.debug("http %s - " + format, self.address_string(), *args)
@@ -966,11 +1242,18 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             self._handle_status(query)
             return
 
+        # /v1/stats
+        if f"/{parts[0]}/{section}" == ROUTE_STATS and n == 2:
+            if method != "GET":
+                raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+            self._handle_stats(query)
+            return
+
         # /v1/gc
         if f"/{parts[0]}/{section}" == ROUTE_GC and n == 2:
             if method != "POST":
                 raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
-            self._handle_gc()
+            self._handle_gc(query)
             return
 
         # /v1/restart
@@ -1048,6 +1331,12 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
             if n == 3:
                 seg = unquote(parts[2])
+                if seg == "states" and method == "POST":
+                    self._handle_job_states()
+                    return
+                if seg == "history" and method == "GET":
+                    self._handle_job_history(query)
+                    return
                 if seg == "claim" and method == "POST":
                     self._handle_claim_job()
                     return
@@ -1168,9 +1457,18 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         limit = _parse_query_int(query, "limit", 100)
         if limit < 0:
             raise ValidationError("limit must be >= 0")
+        limit_cap = MAX_TERMINAL_LIST_LIMIT if include_terminal else MAX_ACTIVE_LIST_LIMIT
+        if limit == 0 or limit > limit_cap:
+            limit = limit_cap
         raw_queue = query.get("queue", [None])[-1]
         queue_name = _validate_segment(raw_queue, "queue") if raw_queue else None
         tag = _parse_query_tag(query)
+        owner = _parse_query_owner(query)
+        owner_prefix = _parse_query_owner_prefix(query)
+        if ("owner" in query and "owner_prefix" in query) or (
+            owner is not None and owner_prefix is not None
+        ):
+            raise ValidationError("cannot specify both owner and owner_prefix")
 
         restart_info = coord.restart_drain_info()
         status = coord.store.build_cluster_status(
@@ -1179,6 +1477,8 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             include_terminal=include_terminal,
             queue=queue_name,
             tag=tag,
+            owner=owner,
+            owner_prefix=owner_prefix,
             limit=limit,
             pending_restart_when_idle=bool(restart_info["pending_restart_when_idle"]),
             restart_remaining_timeout_sec=restart_info["restart_remaining_timeout_sec"],
@@ -1192,7 +1492,27 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         for node in status.nodes:
             if node.status == "online" and (status.server_time - node.last_heartbeat_at) > stale_sec:
                 node.status = "stale"
-        self._send_json(200, status.to_dict())
+        self._send_json(200, status.to_observer_dict())
+
+    def _handle_stats(self, query: dict[str, list[str]]) -> None:
+        coord = self.server.coordinator
+        since_sec = _parse_query_float(query, "since_sec", 86400.0)
+        if since_sec <= 0.0 or since_sec > MAX_STATS_WINDOW_SEC:
+            raise ValidationError(
+                f"since_sec must be > 0 and <= {int(MAX_STATS_WINDOW_SEC)}"
+            )
+        raw_queue = query.get("queue", [None])[-1]
+        queue_name = _validate_segment(raw_queue, "queue") if raw_queue else None
+        raw_node = query.get("node_id", [None])[-1]
+        node_id = _validate_segment(raw_node, "node_id") if raw_node else None
+        report = coord.store.build_cluster_stats(
+            since_sec=since_sec,
+            queue=queue_name,
+            node_id=node_id,
+            policy=coord._policy,
+        )
+        report["source"] = "coordinator"
+        self._send_json(200, report)
 
     def _handle_restart(self) -> None:
         body = self._read_json_body(allow_empty=True)
@@ -1217,15 +1537,48 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         )
         self._send_json(200, result)
 
-    def _handle_gc(self) -> None:
+    def _handle_gc(self, query: dict[str, list[str]]) -> None:
         body = self._read_json_body(allow_empty=True)
+        if "vacuum" in query:
+            q_vacuum = _parse_query_bool(query, "vacuum", False)
+            if "vacuum" not in body:
+                body["vacuum"] = q_vacuum
         req = GcRequest.from_dict(body)
         coord = self.server.coordinator
+
+        initial_db_bytes: int | None = None
+        if req.vacuum:
+            preflight = coord.store.check_vacuum_preflight()
+            initial_db_bytes = int(preflight["db_bytes"])
+
         raw_res = coord.store.gc_terminal_jobs(
             req.older_than_sec,
             state_dir=coord._state_dir,
             dry_run=req.dry_run,
+            max_terminal_jobs=coord._config.max_terminal_jobs,
+            cap_grace_sec=300.0,
         )
+        compact_res = coord.store.compact_terminal_jobs(
+            older_than_sec=coord._config.compact_terminal_after_sec,
+            batch_limit=None if req.vacuum else DEFAULT_COMPACT_BATCH_LIMIT,
+            dry_run=req.dry_run,
+        )
+        raw_res["compacted_jobs"] = int(compact_res.get("compacted_jobs", 0))
+        raw_res["compacted_bytes_saved"] = int(compact_res.get("bytes_saved", 0))
+
+        if req.vacuum:
+            vac_res = coord.store.vacuum_if_idle(dry_run=req.dry_run)
+            raw_res["vacuumed"] = bool(vac_res["vacuumed"])
+            raw_res["db_bytes_before"] = (
+                max(initial_db_bytes, int(vac_res["db_bytes_before"]))
+                if initial_db_bytes is not None
+                else int(vac_res["db_bytes_before"])
+            )
+            raw_res["db_bytes_after"] = int(vac_res["db_bytes_after"])
+            raw_res["auto_vacuum_mode"] = str(vac_res["auto_vacuum_mode"])
+        elif not req.dry_run and int(compact_res.get("compacted_jobs", 0)) > 0:
+            coord.store.maybe_checkpoint_and_vacuum(force_checkpoint=True)
+
         result = GcResult.from_dict(raw_res)
         self._send_json(200, result.to_dict())
 
@@ -1258,12 +1611,12 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
     def _handle_list_nodes(self) -> None:
         coord = self.server.coordinator
         nodes = coord.store.list_nodes(stale_after_sec=coord._config.node_stale_sec)
-        self._send_json(200, {"nodes": [n.to_dict() for n in nodes]})
+        self._send_json(200, {"nodes": [n.to_observer_dict() for n in nodes]})
 
     def _handle_update_node(self, node_id: str) -> None:
         body = self._read_json_body()
         record = self.server.coordinator.store.update_node_config(node_id, body)
-        self._send_json(200, record.to_dict())
+        self._send_json(200, record.to_observer_dict())
 
     def _handle_list_queues(self) -> None:
         queues = self.server.coordinator.store.list_queues()
@@ -1300,7 +1653,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
 
         job, deduped = coord.store.submit_job_with_dedupe(spec)
         result = SubmitJobResult(job=job, deduped=deduped)
-        self._send_json(200 if deduped else 201, result.to_dict())
+        self._send_json(200 if deduped else 201, result.to_observer_dict())
 
     def _handle_list_jobs(self, query: dict[str, list[str]]) -> None:
         raw_state = query.get("state", [None])[-1]
@@ -1320,33 +1673,61 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         raw_group = query.get("group", [None])[-1]
         group = raw_group if raw_group else None
         tag = _parse_query_tag(query)
+        owner = _parse_query_owner(query)
+        owner_prefix = _parse_query_owner_prefix(query)
+        if ("owner" in query and "owner_prefix" in query) or (
+            owner is not None and owner_prefix is not None
+        ):
+            raise ValidationError("cannot specify both owner and owner_prefix")
 
         include_terminal = _parse_query_bool(query, "include_terminal", True)
         limit = _parse_query_int(query, "limit", 100)
         if limit < 0:
             raise ValidationError("limit must be >= 0")
+        limit_cap = MAX_TERMINAL_LIST_LIMIT if include_terminal else MAX_ACTIVE_LIST_LIMIT
+        if limit == 0 or limit > limit_cap:
+            limit = limit_cap
 
         jobs = self.server.coordinator.store.list_jobs(
             state=state,
             queue=queue_name,
             node_id=node_id,
+            owner=owner,
+            owner_prefix=owner_prefix,
             group=group,
             tag=tag,
             include_terminal=include_terminal,
             limit=limit,
         )
-        self._send_json(200, {"jobs": [j.to_dict() for j in jobs]})
+        self._send_json(200, {"jobs": [j.to_observer_dict() for j in jobs]})
+
+    def _handle_job_history(self, query: dict[str, list[str]]) -> None:
+        history = self.server.coordinator.store.job_history(
+            limit=_parse_query_int(query, "limit", 50),
+            before=query.get("before", [None])[-1],
+        )
+        scrubbed_jobs = [
+            scrub_observer_mapping(row) if isinstance(row, Mapping) else row
+            for row in history.get("jobs", ())
+        ]
+        self._send_json(
+            200,
+            {
+                **history,
+                "jobs": scrubbed_jobs,
+            },
+        )
 
     def _handle_get_job(self, job_id: str) -> None:
         job = self.server.coordinator.store.get_job(job_id)
-        self._send_json(200, job.to_dict())
+        self._send_json(200, job.to_observer_dict())
 
     def _handle_tune_job(self, job_id: str) -> None:
         body = self._read_json_body()
         if "queue" in body and isinstance(body["queue"], str):
             _validate_segment(body["queue"], "queue")
         job = self.server.coordinator.store.tune_job(job_id, body)
-        self._send_json(200, job.to_dict())
+        self._send_json(200, job.to_observer_dict())
 
     def _handle_list_owners(self) -> None:
         owners = self.server.coordinator.store.list_owners()
@@ -1374,7 +1755,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         if job.state in TERMINAL_JOB_STATES:
             coord._log_hub.notify_all()
             coord._notify_job_state_change()
-        self._send_json(200, job.to_dict())
+        self._send_json(200, job.to_observer_dict())
 
     def _handle_cancel_job(self, job_id: str) -> None:
         body = self._read_json_body(allow_empty=True)
@@ -1386,14 +1767,14 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         if job.state in TERMINAL_JOB_STATES:
             coord._log_hub.notify_all()
             coord._notify_job_state_change()
-        self._send_json(200, job.to_dict())
+        self._send_json(200, job.to_observer_dict())
 
     def _handle_pause_job(self, job_id: str, *, paused: bool) -> None:
         self._read_json_body(allow_empty=True)
         coord = self.server.coordinator
         job = coord.store.request_pause_job(job_id, paused=paused)
         coord._notify_job_state_change()
-        self._send_json(200, job.to_dict())
+        self._send_json(200, job.to_observer_dict())
 
     def _handle_claim_job(self) -> None:
         coord = self.server.coordinator
@@ -1402,7 +1783,11 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         lease_ttl_sec = body.get("lease_ttl_sec", DEFAULT_LEASE_TTL_SEC)
         raw_tel = body.get("telemetry")
         telemetry = NodeTelemetry.from_dict(raw_tel) if raw_tel is not None else None
-        if coord.draining_for_restart:
+        with coord._lifecycle_lock:
+            is_draining = bool(coord._draining_for_restart or coord._update_draining)
+            if not is_draining:
+                coord._claims_in_flight += 1
+        if is_draining:
             if telemetry is not None:
                 try:
                     coord.store.heartbeat_node(node_id, telemetry)
@@ -1416,16 +1801,21 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, res.to_dict())
             return
-        result = coord.store.claim_next_job(
-            node_id,
-            lease_ttl_sec=lease_ttl_sec,
-            policy=coord._policy,
-            telemetry=telemetry,
-            protected_fingerprint=(
-                coord.code_fingerprint if body.get("protected_fingerprint") == coord.code_fingerprint else None
-            ),
-        )
-        self._send_json(200, result.to_dict())
+        try:
+            result = coord.store.claim_next_job(
+                node_id,
+                lease_ttl_sec=lease_ttl_sec,
+                policy=coord._policy,
+                telemetry=telemetry,
+                protected_fingerprint=(
+                    coord.code_fingerprint if body.get("protected_fingerprint") == coord.code_fingerprint else None
+                ),
+            )
+            self._send_json(200, result.to_dict())
+        finally:
+            with coord._lifecycle_lock:
+                coord._claims_in_flight = max(0, coord._claims_in_flight - 1)
+                coord._restart_cond.notify_all()
 
     def _handle_heartbeat_job(self, job_id: str) -> None:
         body = self._read_json_body()
@@ -1453,6 +1843,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             preempted_by=res.get("preempted_by"),
             lease_expires_at=res["lease_expires_at"],
             pause_requested=bool(res.get("pause_requested", False)),
+            timeout_sec=res.get("timeout_sec"),
         )
         self._send_json(200, payload.to_dict())
 
@@ -1548,9 +1939,58 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         res = coord._log_hub.append(job_id, chunk)
         self._send_json(200, res)
 
+    def _handle_job_states(self) -> None:
+        coord = self.server.coordinator
+        body = self._read_json_body(max_bytes=64 * 1024)
+        ids = body.get("job_ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 256:
+            raise ValidationError("job_ids must contain 1..256 job IDs")
+        validated_ids = [_validate_segment(jid, "job_id") for jid in ids]
+        raw_wait_ms = body.get("wait_ms", 0)
+        if type(raw_wait_ms) is not int or not 0 <= raw_wait_ms <= 5000:
+            raise ValidationError("wait_ms must be an integer in 0..5000")
+        effective_wait_ms = 0 if coord._shutdown_event.is_set() else raw_wait_ms
+
+        degraded = False
+
+        def _mark_degraded() -> None:
+            nonlocal degraded
+            degraded = True
+
+        try:
+            result = coord.store.job_states(
+                validated_ids,
+                wait_ms=effective_wait_ms,
+                shutdown_event=coord._shutdown_event,
+                acquire_long_poll=self.server.try_acquire_long_poll,
+                release_long_poll=self.server.release_long_poll,
+                on_degraded=_mark_degraded,
+            )
+        except (RuntimeError, sqlite3.ProgrammingError):
+            if coord._shutdown_event.is_set():
+                raise FastWorkerError(
+                    "Coordinator is shutting down",
+                    status_code=503,
+                    error_code="coordinator_shutting_down",
+                ) from None
+            raise
+
+        scrubbed_jobs: list[dict[str, Any]] = []
+        for row in result.get("jobs", ()):
+            if isinstance(row, Mapping):
+                item = dict(row)
+                if isinstance(item.get("failure_reason"), str):
+                    item["failure_reason"] = scrub_observer_text(item["failure_reason"])
+                scrubbed_jobs.append(item)
+            else:
+                scrubbed_jobs.append(row)
+        payload = {**result, "jobs": scrubbed_jobs}
+        extra_headers = {HEADER_LONG_POLL_DEGRADED: "1"} if degraded else None
+        self._send_json(200, payload, extra_headers=extra_headers)
+
     def _handle_read_job_logs(self, job_id: str, query: dict[str, list[str]]) -> None:
         coord = self.server.coordinator
-        coord.store.get_job(job_id)
+        coord.store.get_job_state(job_id)
         offset = _parse_query_int(query, "offset", 0)
         limit = _parse_query_int(query, "limit", MAX_LOG_READ_LIMIT)
         wait_ms = _parse_query_int(query, "wait_ms", 0)
@@ -1559,13 +1999,19 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             if coord._shutdown_event.is_set():
                 return False
             try:
-                return coord.store.get_job(job_id).state in TERMINAL_JOB_STATES
+                return coord.store.get_job_state(job_id) in TERMINAL_JOB_STATES
             except NotFoundError:
                 return True
             except (RuntimeError, sqlite3.ProgrammingError):
                 if coord._shutdown_event.is_set():
                     return False
                 raise
+
+        degraded = False
+
+        def _mark_degraded() -> None:
+            nonlocal degraded
+            degraded = True
 
         chunk = coord._log_hub.read_chunk(
             job_id,
@@ -1574,8 +2020,12 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             wait_ms=wait_ms,
             is_terminal_fn=_is_terminal,
             shutdown_event=coord._shutdown_event,
+            acquire_long_poll=self.server.try_acquire_long_poll,
+            release_long_poll=self.server.release_long_poll,
+            on_degraded=_mark_degraded,
         )
-        self._send_json(200, chunk.to_dict())
+        extra_headers = {HEADER_LONG_POLL_DEGRADED: "1"} if degraded else None
+        self._send_json(200, chunk.to_dict(), extra_headers=extra_headers)
 
     def _handle_upload_bundle(self) -> None:
         coord = self.server.coordinator
@@ -1761,14 +2211,19 @@ class CoordinatorServer:
         self._restart_cond = threading.Condition(self._lifecycle_lock)
         self._restart_event = threading.Event()
         self._draining_for_restart: bool = False
+        self._update_draining: bool = False
+        self._update_drain_epoch: int = 0
+        self._claims_in_flight: int = 0
         self._restart_deadline_mono: float | None = None
         self._restart_requested: bool = False
         self._restart_force: bool = False
+        self._owner_fd: int | None = None
         self._started: bool = False
         self._closed: bool = False
         self._wrote_daemon_json: bool = False
         self._local_node_id: str | None = None
         self._bonjour_advertiser: Any | None = None
+        self._last_concurrency_stats: dict[str, int] | None = None
 
     @staticmethod
     def _validate_config(config: CoordinatorConfig) -> None:
@@ -1798,6 +2253,16 @@ class CoordinatorServer:
             raise CoordinatorConfigError("max_total_log_mib must be a finite number >= 0")
         if not _is_finite_nonneg(config.retention_days):
             raise CoordinatorConfigError("retention_days must be a finite number >= 0")
+        if (
+            isinstance(config.max_terminal_jobs, bool)
+            or not isinstance(config.max_terminal_jobs, int)
+            or config.max_terminal_jobs < 0
+        ):
+            raise CoordinatorConfigError("max_terminal_jobs must be an integer >= 0")
+        if not _is_finite_nonneg(config.compact_terminal_after_sec):
+            raise CoordinatorConfigError(
+                "compact_terminal_after_sec must be a finite number >= 0"
+            )
         if isinstance(config.max_bundle_bytes, bool) or not isinstance(config.max_bundle_bytes, int) or config.max_bundle_bytes < 1:
             raise CoordinatorConfigError("max_bundle_bytes must be an integer >= 1")
         if isinstance(config.max_artifact_bytes, bool) or not isinstance(config.max_artifact_bytes, int) or config.max_artifact_bytes < 1:
@@ -1808,8 +2273,32 @@ class CoordinatorServer:
             raise CoordinatorConfigError("node_stale_sec must be a finite number > 0")
         if not _is_finite_positive(config.gc_interval_sec):
             raise CoordinatorConfigError("gc_interval_sec must be a finite number > 0")
+        if not _is_finite_positive(config.stats_sample_interval_sec):
+            raise CoordinatorConfigError("stats_sample_interval_sec must be a finite number > 0")
         if config.advertise_bonjour is not None and not isinstance(config.advertise_bonjour, bool):
             raise CoordinatorConfigError("advertise_bonjour must be a boolean or None")
+        if (
+            isinstance(config.max_http_concurrency, bool)
+            or not isinstance(config.max_http_concurrency, int)
+            or config.max_http_concurrency < 1
+        ):
+            raise CoordinatorConfigError("max_http_concurrency must be an integer >= 1")
+        if (
+            isinstance(config.max_long_poll_concurrency, bool)
+            or not isinstance(config.max_long_poll_concurrency, int)
+            or config.max_long_poll_concurrency < 1
+        ):
+            raise CoordinatorConfigError("max_long_poll_concurrency must be an integer >= 1")
+        if config.max_http_concurrency == 1:
+            if config.max_long_poll_concurrency > 1:
+                raise CoordinatorConfigError(
+                    "max_long_poll_concurrency must be <= max_http_concurrency"
+                )
+        elif config.max_long_poll_concurrency >= config.max_http_concurrency:
+            raise CoordinatorConfigError(
+                "max_long_poll_concurrency must be < max_http_concurrency when max_http_concurrency > 1 "
+                "so control-plane requests retain headroom"
+            )
 
     def __enter__(self) -> CoordinatorServer:
         self.start()
@@ -1845,12 +2334,93 @@ class CoordinatorServer:
     @property
     def draining_for_restart(self) -> bool:
         with self._lifecycle_lock:
-            return bool(self._draining_for_restart)
+            return bool(self._draining_for_restart or self._update_draining)
+
+    @property
+    def is_update_draining(self) -> bool:
+        with self._lifecycle_lock:
+            return bool(self._update_draining)
+
+    @property
+    def active_running_job_count(self) -> int:
+        with self._lifecycle_lock:
+            store = self._store
+        if store is None:
+            return 0
+        return len(store.list_jobs(state=JobState.RUNNING, limit=1000))
+
+    def begin_update_drain(self) -> bool:
+        """Stop admitting new job claims while waiting for running jobs to finish before auto-update."""
+        with self._lifecycle_lock:
+            if self._update_draining:
+                return False
+            self._update_draining = True
+            self._update_drain_epoch += 1
+            self._restart_cond.notify_all()
+            return True
+
+    def cancel_update_drain(self) -> bool:
+        """Cancel local auto-update drain (e.g. if release symlink reverted) and resume admitting claims."""
+        with self._lifecycle_lock:
+            if not self._update_draining:
+                return False
+            self._update_draining = False
+            self._update_drain_epoch += 1
+            self._restart_cond.notify_all()
+            return True
+
+    def wait_claims_drained(
+        self,
+        timeout_sec: float = 2.0,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """Wait up to ``timeout_sec`` for in-flight ``claim_job`` RPCs to finish sending responses."""
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        with self._restart_cond:
+            while (
+                self._claims_in_flight > 0
+                and not self._shutdown_event.is_set()
+                and not (stop_event is not None and stop_event.is_set())
+            ):
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._restart_cond.wait(timeout=min(rem, 0.05))
+            return self._claims_in_flight == 0
+
+    def quiesce_claims_for_update(
+        self,
+        timeout_sec: float = 2.0,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """Pause new claim admissions and wait for all in-flight claim RPCs to complete."""
+        self.begin_update_drain()
+        return self.wait_claims_drained(timeout_sec=timeout_sec, stop_event=stop_event)
+
+    def is_idle_for_update(self) -> bool:
+        """Return True iff coordinator update drain is armed and zero jobs or claim RPCs are active."""
+        with self._lifecycle_lock:
+            if not self._update_draining or self._claims_in_flight > 0:
+                return False
+            epoch = self._update_drain_epoch
+            store = self._store
+        if store is None:
+            return False
+        running = store.list_jobs(state=JobState.RUNNING, limit=1)
+        with self._lifecycle_lock:
+            return bool(
+                self._update_draining
+                and self._update_drain_epoch == epoch
+                and self._claims_in_flight == 0
+                and not running
+            )
 
     def restart_drain_info(self) -> dict[str, Any]:
-        """Return coordinator restart-drain metadata for ``GET /v1/status``."""
+        """Return coordinator restart-drain metadata for ``GET /v1/status`` (fs-d0qz)."""
         with self._lifecycle_lock:
-            draining = bool(self._draining_for_restart)
+            draining = bool(self._draining_for_restart or self._update_draining)
             deadline = self._restart_deadline_mono
         if not draining:
             return {
@@ -1887,6 +2457,24 @@ class CoordinatorServer:
     def restart_event(self) -> threading.Event:
         return self._restart_event
 
+    def concurrency_stats(self) -> dict[str, int]:
+        """Return live (or final post-shutdown) two-lane HTTP concurrency counters."""
+        httpd = self._httpd
+        if httpd is not None:
+            return httpd.concurrency_stats()
+        if self._last_concurrency_stats is not None:
+            return dict(self._last_concurrency_stats)
+        return {
+            "max_http_concurrency": int(self._config.max_http_concurrency),
+            "max_long_poll_concurrency": int(self._config.max_long_poll_concurrency),
+            "active_http_requests": 0,
+            "peak_http_requests": 0,
+            "active_long_polls": 0,
+            "peak_long_polls": 0,
+            "http_rejected_503": 0,
+            "long_poll_degraded": 0,
+        }
+
     def _notify_job_state_change(self) -> None:
         with self._restart_cond:
             self._restart_cond.notify_all()
@@ -1898,7 +2486,7 @@ class CoordinatorServer:
         timeout_sec: float = 600.0,
         force: bool = False,
     ) -> dict[str, Any]:
-        """Stop admitting new jobs, optionally wait for active jobs to finish, then signal restart."""
+        """Stop admitting new jobs, optionally wait for active jobs to finish, then signal restart (fs-bj2o)."""
         start_mono = time.monotonic()
         running = self.store.list_jobs(state=JobState.RUNNING, limit=1000)
         if not when_idle and not force and running:
@@ -1909,6 +2497,8 @@ class CoordinatorServer:
 
         deadline = start_mono + max(0.0, float(timeout_sec)) if (when_idle and not force) else None
         with self._lifecycle_lock:
+            if when_idle and not force and self._draining_for_restart:
+                raise ConflictError("coordinator is already draining for restart")
             self._draining_for_restart = True
             self._restart_deadline_mono = deadline
 
@@ -1929,6 +2519,8 @@ class CoordinatorServer:
                             f"{len(running)} running job(s) to finish; running jobs were not interrupted"
                         )
                     with self._restart_cond:
+                        if self._shutdown_event.is_set():
+                            break
                         self._restart_cond.wait(timeout=min(rem, 0.1))
             except BaseException:
                 with self._lifecycle_lock:
@@ -2138,19 +2730,49 @@ class CoordinatorServer:
                 pass
 
     def _maintenance_loop(self) -> None:
-        next_gc_mono = time.monotonic() + self._config.gc_interval_sec
+        start_mono = time.monotonic()
+        next_reap_mono = start_mono + self._config.reap_interval_sec
+        next_stats_mono = start_mono + self._config.stats_sample_interval_sec
+        last_stats_mono = start_mono
+        next_gc_mono = start_mono + self._config.gc_interval_sec
+        wake_sec = min(
+            self._config.reap_interval_sec,
+            self._config.stats_sample_interval_sec,
+            self._config.gc_interval_sec,
+        )
+
         while not self._shutdown_event.is_set():
-            if self._shutdown_event.wait(timeout=self._config.reap_interval_sec):
+            if self._shutdown_event.wait(timeout=wake_sec):
                 break
-            try:
-                reaped = self.store.reap_expired_leases(now=time.time())
-                if reaped:
-                    self._notify_job_state_change()
-                if any(job.state in TERMINAL_JOB_STATES for job in reaped):
-                    self._log_hub.notify_all()
-            except Exception:
-                if not self._shutdown_event.is_set():
-                    _LOGGER.exception("Background lease reaper sweep failed")
+            now_mono = time.monotonic()
+            if now_mono >= next_reap_mono:
+                next_reap_mono = now_mono + self._config.reap_interval_sec
+                try:
+                    reaped = self.store.reap_expired_leases(now=time.time())
+                    if reaped:
+                        self._notify_job_state_change()
+                    if any(job.state in TERMINAL_JOB_STATES for job in reaped):
+                        self._log_hub.notify_all()
+                except Exception:
+                    if not self._shutdown_event.is_set():
+                        _LOGGER.exception("Background lease reaper sweep failed")
+
+            now_mono = time.monotonic()
+            if now_mono >= next_stats_mono:
+                dt_sec = min(MAX_STATS_SAMPLE_DT_SEC, max(0.05, now_mono - last_stats_mono))
+                last_stats_mono = now_mono
+                next_stats_mono = now_mono + self._config.stats_sample_interval_sec
+                try:
+                    self.store.record_stats_sample(
+                        policy=self._policy,
+                        dt_sec=dt_sec,
+                        now=time.time(),
+                        node_stale_sec=self._config.node_stale_sec,
+                        coordinator_draining_for_restart=self.draining_for_restart,
+                    )
+                except Exception:
+                    if not self._shutdown_event.is_set():
+                        _LOGGER.exception("Background stats rollup sample failed")
 
             now_mono = time.monotonic()
             if now_mono >= next_gc_mono:
@@ -2161,6 +2783,24 @@ class CoordinatorServer:
                     if not self._shutdown_event.is_set():
                         _LOGGER.exception("Background disk GC sweep failed")
 
+    @staticmethod
+    def _raise_nofile_limit(target_soft: int = 8192) -> None:
+        """Best-effort bump of RLIMIT_NOFILE so macOS launchd's 256 soft cap never starves SQLite/HTTP."""
+        try:
+            import resource
+
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft >= target_soft:
+                return
+            if hard == resource.RLIM_INFINITY:
+                new_soft = target_soft
+            else:
+                new_soft = min(target_soft, hard)
+            if new_soft > soft:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+        except (ImportError, OSError, ValueError):
+            pass
+
     def start(self) -> None:
         """Initialize storage, bind socket, start server/maintenance threads, write daemon.json."""
         with self._lifecycle_lock:
@@ -2168,97 +2808,117 @@ class CoordinatorServer:
                 return
             if self._closed:
                 raise RuntimeError("CoordinatorServer cannot be restarted after shutdown")
+            self._raise_nofile_limit()
 
             # 1. Canonicalize state_dir & create storage layout with 0o700.
             self._state_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(self._state_dir, 0o700)
-            for subdir in (self._logs_dir, self._artifacts_dir, self._bundles_dir):
-                subdir.mkdir(parents=True, exist_ok=True)
-                os.chmod(subdir, 0o700)
-
-            # 2. Fail-closed bind/token validation & loopback token resolution.
-            self._validate_config(self._config)
-            self._resolve_or_create_token()
-
-            # 3. Open SQLite WAL StateStore.
-            store = StateStore(self._db_path)
-            httpd: _FastWorkerHTTPServer | None = None
-            http_thread_started = False
-            maint_thread_started = False
+            self._owner_fd = try_lock(self._state_dir, create=True)
+            if self._owner_fd is None:
+                raise CoordinatorConfigError("A coordinator already owns this state directory")
             try:
-                # 4. Bind & listen strictly BEFORE writing daemon.json.
-                httpd = _FastWorkerHTTPServer(
-                    (self._bind_host, int(self._config.port)),
-                    _CoordinatorRequestHandler,
-                    self,
-                )
-                self._actual_port = int(httpd.server_address[1])
-                self._store = store
-                self._httpd = httpd
-                self._started_at = time.time()
-                self._started_mono = time.monotonic()
-                self._shutdown_event.clear()
-
-                # 5. Start HTTP serving thread and maintenance thread.
-                http_thread = threading.Thread(
-                    target=httpd.serve_forever,
-                    kwargs={"poll_interval": 0.1},
-                    name="fw-coord-http",
-                    daemon=True,
-                )
-                self._http_thread = http_thread
-                http_thread.start()
-                http_thread_started = True
-
-                maint_thread = threading.Thread(
-                    target=self._maintenance_loop,
-                    name="fw-coord-maint",
-                    daemon=True,
-                )
-                self._maint_thread = maint_thread
-                maint_thread.start()
-                maint_thread_started = True
-
-                # 6. Post-bind only: atomically write 0o600 daemon.json and start Bonjour if enabled.
-                if self._config.write_daemon_json:
-                    self._write_daemon_json()
-                self._start_bonjour()
-
-                self._started = True
+                if live_daemon(read_daemon_info(self._state_dir)):
+                    raise CoordinatorConfigError("A live coordinator is recorded in daemon.json")
+                self._start_owned()
             except BaseException:
-                self._stop_bonjour()
-                self._shutdown_event.set()
-                self._log_hub.notify_all()
-                if httpd is not None:
-                    if http_thread_started:
-                        try:
-                            httpd.shutdown()
-                        except Exception:
-                            pass
+                self._release_owner()
+                raise
+
+    def _release_owner(self) -> None:
+        if self._owner_fd is not None:
+            os.close(self._owner_fd)
+            self._owner_fd = None
+
+    def _start_owned(self) -> None:
+        for subdir in (self._logs_dir, self._artifacts_dir, self._bundles_dir):
+            subdir.mkdir(parents=True, exist_ok=True)
+            os.chmod(subdir, 0o700)
+
+        # 2. Fail-closed bind/token validation & loopback token resolution.
+        self._validate_config(self._config)
+        self._resolve_or_create_token()
+
+        # 3. Open SQLite WAL StateStore.
+        store = StateStore(self._db_path)
+        httpd: _FastWorkerHTTPServer | None = None
+        http_thread_started = False
+        maint_thread_started = False
+        try:
+            # 4. Bind & listen strictly BEFORE writing daemon.json.
+            httpd = _FastWorkerHTTPServer(
+                (self._bind_host, int(self._config.port)),
+                _CoordinatorRequestHandler,
+                self,
+            )
+            self._actual_port = int(httpd.server_address[1])
+            self._store = store
+            self._httpd = httpd
+            self._started_at = time.time()
+            self._started_mono = time.monotonic()
+            self._shutdown_event.clear()
+
+            # 5. Start HTTP serving thread and maintenance thread.
+            http_thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                name="fw-coord-http",
+                daemon=True,
+            )
+            self._http_thread = http_thread
+            http_thread.start()
+            http_thread_started = True
+
+            maint_thread = threading.Thread(
+                target=self._maintenance_loop,
+                name="fw-coord-maint",
+                daemon=True,
+            )
+            self._maint_thread = maint_thread
+            maint_thread.start()
+            maint_thread_started = True
+
+            # 6. Post-bind only: atomically write 0o600 daemon.json and start Bonjour if enabled.
+            if self._config.write_daemon_json:
+                self._write_daemon_json()
+            self._start_bonjour()
+
+            self._started = True
+        except BaseException:
+            self._stop_bonjour()
+            self._shutdown_event.set()
+            self._log_hub.notify_all()
+            self._notify_job_state_change()
+            store.wake_job_waiters()
+            if httpd is not None:
+                if http_thread_started:
                     try:
-                        httpd.server_close()
+                        httpd.shutdown()
                     except Exception:
                         pass
-                if (
-                    http_thread_started
-                    and self._http_thread is not None
-                    and self._http_thread.is_alive()
-                ):
-                    self._http_thread.join(timeout=1.0)
-                if (
-                    maint_thread_started
-                    and self._maint_thread is not None
-                    and self._maint_thread.is_alive()
-                ):
-                    self._maint_thread.join(timeout=1.0)
-                self._unlink_daemon_json_if_owned()
-                self._wrote_daemon_json = False
-                self._http_thread = None
-                self._maint_thread = None
-                self._httpd = None
-                store.close()
-                self._store = None
-                raise
+                try:
+                    httpd.server_close()
+                except Exception:
+                    pass
+            if (
+                http_thread_started
+                and self._http_thread is not None
+                and self._http_thread.is_alive()
+            ):
+                self._http_thread.join(timeout=1.0)
+            if (
+                maint_thread_started
+                and self._maint_thread is not None
+                and self._maint_thread.is_alive()
+            ):
+                self._maint_thread.join(timeout=1.0)
+            self._unlink_daemon_json_if_owned()
+            self._wrote_daemon_json = False
+            self._http_thread = None
+            self._maint_thread = None
+            self._httpd = None
+            store.close()
+            self._store = None
+            raise
 
     def serve_forever(self) -> None:
         """Start the coordinator and block until ``shutdown()`` or ``KeyboardInterrupt``."""
@@ -2271,14 +2931,66 @@ class CoordinatorServer:
         finally:
             self.shutdown()
 
-    def run_disk_gc(self, *, now: float | None = None) -> dict[str, Any]:
-        """Run soldered-flash disk GC via ``StateStore.gc_completed_artifacts``."""
-        return self.store.gc_completed_artifacts(
+    def run_disk_gc(
+        self,
+        *,
+        now: float | None = None,
+        vacuum: bool = False,
+    ) -> dict[str, Any]:
+        """Run soldered-flash disk GC, prune/cap/compact terminal jobs, and optionally vacuum when idle."""
+        if not isinstance(vacuum, bool):
+            raise ValidationError("vacuum must be a boolean")
+        initial_db_bytes: int | None = None
+        if vacuum:
+            preflight = self.store.check_vacuum_preflight()
+            initial_db_bytes = int(preflight["db_bytes"])
+        res = self.store.gc_completed_artifacts(
             self._state_dir,
             max_total_mib=self._config.max_total_log_mib,
             retention_days=self._config.retention_days,
             now=now,
         )
+        # Keep a minimum 5-minute grace window on automatic background DB-row pruning so
+        # retention_days=0.0 never deletes freshly finished rows mid-client receipt/status poll.
+        job_age = max(300.0, max(0.0, float(self._config.retention_days)) * 86400.0)
+        job_gc = self.store.gc_terminal_jobs(
+            older_than_sec=job_age,
+            state_dir=self._state_dir,
+            now=now,
+            max_terminal_jobs=self._config.max_terminal_jobs,
+            cap_grace_sec=300.0,
+        )
+        compact_gc = self.store.compact_terminal_jobs(
+            older_than_sec=self._config.compact_terminal_after_sec,
+            batch_limit=None if vacuum else DEFAULT_COMPACT_BATCH_LIMIT,
+            now=now,
+        )
+        res["pruned_jobs"] = int(job_gc.get("pruned_jobs", 0))
+        res["deleted_items"] = int(res.get("deleted_items", 0)) + int(job_gc.get("removed_files", 0))
+        res["freed_bytes"] = int(res.get("freed_bytes", 0)) + int(job_gc.get("freed_bytes", 0))
+        res["pruned_stat_rollups"] = int(job_gc.get("pruned_stat_rollups", 0))
+        res["compacted_jobs"] = int(compact_gc.get("compacted_jobs", 0))
+        res["compacted_bytes_saved"] = int(compact_gc.get("bytes_saved", 0))
+        if vacuum:
+            vac_res = self.store.vacuum_if_idle(dry_run=False)
+            res["vacuumed"] = bool(vac_res["vacuumed"])
+            res["db_bytes_before"] = (
+                max(initial_db_bytes, int(vac_res["db_bytes_before"]))
+                if initial_db_bytes is not None
+                else int(vac_res["db_bytes_before"])
+            )
+            res["db_bytes_after"] = int(vac_res["db_bytes_after"])
+            res["auto_vacuum_mode"] = str(vac_res["auto_vacuum_mode"])
+        else:
+            res["vacuumed"] = False
+            self.store.maybe_checkpoint_and_vacuum(
+                force_checkpoint=bool(
+                    res["pruned_jobs"] > 0
+                    or res["pruned_stat_rollups"] > 0
+                    or res["compacted_jobs"] > 0
+                )
+            )
+        return res
 
     def shutdown(self) -> None:
         """Stop HTTP server, wake all log pollers, unlink owned daemon.json, close store (<1s)."""
@@ -2302,9 +3014,12 @@ class CoordinatorServer:
             except Exception:
                 pass
 
-        # 1. Signal shutdown and immediately wake every active log long-poller.
+        # 1. Signal shutdown and immediately wake every active log/state/restart waiter.
         self._shutdown_event.set()
         self._log_hub.notify_all()
+        self._notify_job_state_change()
+        if store is not None:
+            store.wake_job_waiters()
 
         # 2. Stop accepting new HTTP connections and close listening socket.
         if httpd is not None:
@@ -2317,11 +3032,14 @@ class CoordinatorServer:
             except Exception:
                 pass
 
-        # 3. Join background threads with bounded timeout.
+        # 3. Join background threads with bounded timeout and let woken long-polls drain.
         if http_thread is not None and http_thread.is_alive():
-            http_thread.join(timeout=1.0)
+            http_thread.join(timeout=0.5)
         if maint_thread is not None and maint_thread.is_alive():
-            maint_thread.join(timeout=1.0)
+            maint_thread.join(timeout=0.5)
+        if httpd is not None:
+            httpd.wait_long_polls_drained(timeout=0.3)
+            self._last_concurrency_stats = httpd.concurrency_stats()
 
         # 4. Guarded daemon.json unlink (only if pid & instance_id still match).
         if was_started:
@@ -2334,6 +3052,7 @@ class CoordinatorServer:
         self._httpd = None
         self._http_thread = None
         self._maint_thread = None
+        self._release_owner()
 
     def stop(self) -> None:
         """Alias for ``shutdown()``."""
@@ -2348,5 +3067,8 @@ __all__ = [
     "CoordinatorConfig",
     "CoordinatorConfigError",
     "CoordinatorServer",
+    "DEFAULT_MAX_HTTP_CONCURRENCY",
+    "DEFAULT_MAX_LONG_POLL_CONCURRENCY",
+    "HEADER_LONG_POLL_DEGRADED",
     "is_loopback_host",
 ]

@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -483,3 +484,160 @@ def test_hybrid_pipeline_rrf_bit_identical_and_tmm_cc_opt_in() -> None:
     assert pipe_zero_rrf.fusion_mode == "rrf"
     z_idx, z_sc = pipe_zero_rrf.search(query, q_vec, k=5, mode="hybrid")
     assert z_idx.shape == (5,) and z_sc.shape == (5,)
+
+
+def test_tmm_cc_fuse_cpu_latency_budget() -> None:
+    rng = np.random.default_rng(20261207)
+    n_queries = 400
+    k = 100
+    d_ids = np.vstack([rng.choice(5000, size=k, replace=False).astype(np.int32) for _ in range(n_queries)])
+    d_sc = np.sort(rng.uniform(0.45, 0.85, size=(n_queries, k)).astype(np.float32), axis=1)[:, ::-1].copy()
+    b_ids = np.vstack([rng.choice(5000, size=k, replace=False).astype(np.int32) for _ in range(n_queries)])
+    b_sc = np.sort(rng.uniform(0.5, 18.0, size=(n_queries, k)).astype(np.float32), axis=1)[:, ::-1].copy()
+
+    # Warmup
+    for qi in range(10):
+        _ = tmm_cc_fuse([(d_ids[qi], d_sc[qi]), (b_ids[qi], b_sc[qi])], weights=[1.0, 0.25], top_k=20)
+
+    t0 = time.process_time()
+    out = tmm_cc_fuse_batch([(d_ids, d_sc), (b_ids, b_sc)], weights=[1.0, 0.25], top_k=20)
+    elapsed_cpu_ms_per_q = (time.process_time() - t0) * 1000.0 / float(n_queries)
+
+    assert len(out) == n_queries
+    assert all(len(row) == 20 for row in out)
+    assert elapsed_cpu_ms_per_q < 0.5, (
+        f"tmm_cc_fuse took {elapsed_cpu_ms_per_q:.4f} CPU ms/q (budget < 0.5 ms/q)"
+    )
+
+
+def test_tmm_cc_beats_rrf_on_cached_real_corpora() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    emb_cache = repo_root / "scratch" / "steal_p1_mrl_waterfill" / "cache" / "emb2"
+    subsets = (
+        "NanoSciFact",
+        "NanoArguAna",
+        "NanoHotpotQA",
+        "NanoMSMARCO",
+        "NanoNFCorpus",
+        "NanoFiQA2018",
+    )
+    required_npz = [emb_cache / f"{name}.npz" for name in subsets] + [emb_cache / "legalbench_tier2.npz"]
+    if not all(p.is_file() for p in required_npz):
+        pytest.skip("Cached real NanoBEIR/LegalBench embedding vectors not present on disk")
+
+    from fast_shared.outcome_eval import (
+        chunk_document_char_spans,
+        dcg_at_k,
+        load_legalbench_rag,
+        load_lockfile,
+        load_nanobeir_subset,
+    )
+
+    def _ndcg10(ranked_ids: Sequence[str], qrel: Mapping[str, float]) -> float:
+        gains = [float(qrel.get(did, 0.0)) for did in ranked_ids[:10]]
+        ideal = sorted((float(v) for v in qrel.values() if float(v) > 0.0), reverse=True)[:10]
+        idcg = dcg_at_k(ideal, 10)
+        return 0.0 if idcg <= 0.0 else dcg_at_k(gains, 10) / idcg
+
+    try:
+        lock, _ = load_lockfile(None)
+        corpora: dict[str, dict[str, Any]] = {}
+        lb = load_legalbench_rag(tier="tier2", lock=lock, local_files_only=True)
+        lb_doc_ids = sorted(lb["corpus_texts"].keys())
+        flat_chunks = [
+            ch
+            for did in lb_doc_ids
+            for ch in chunk_document_char_spans(did, lb["corpus_texts"][did], chunk_chars=1024, overlap_chars=0)
+        ]
+        chunk_ids = [f"{ch.doc_id}:{ch.chunk_index}" for ch in flat_chunks]
+        chunk_qrels: dict[str, dict[str, float]] = {}
+        for q in lb["queries"]:
+            qid = q["id"]
+            for cid, ch in zip(chunk_ids, flat_chunks, strict=True):
+                for fp, a, b in q["gold_spans"]:
+                    if ch.doc_id == fp and min(ch.end_char, b) > max(ch.start_char, a):
+                        chunk_qrels.setdefault(qid, {})[cid] = 1.0
+                        break
+        corpora["legalbench_tier2"] = {
+            "doc_ids": chunk_ids,
+            "doc_texts": [ch.text for ch in flat_chunks],
+            "query_ids": [q["id"] for q in lb["queries"]],
+            "query_texts": [q["query"] for q in lb["queries"]],
+            "qrels": chunk_qrels,
+        }
+        for sub in subsets:
+            pack = load_nanobeir_subset(sub, lock=lock, local_files_only=True)
+            q_ids = sorted(qid for qid in pack["queries"] if pack["qrels"].get(qid))
+            d_ids = sorted(pack["corpus"].keys())
+            corpora[sub] = {
+                "doc_ids": d_ids,
+                "doc_texts": [pack["corpus"][did] for did in d_ids],
+                "query_ids": q_ids,
+                "query_texts": [pack["queries"][qid] for qid in q_ids],
+                "qrels": pack["qrels"],
+            }
+    except Exception as exc:
+        pytest.skip(f"Offline local datasets unavailable: {exc}")
+
+    rrf_ndcgs: list[float] = []
+    tmm_ndcgs: list[float] = []
+    rrf_tax_dense: list[float] = []
+    tmm_tax_dense: list[float] = []
+
+    for name, sp in corpora.items():
+        with np.load(emb_cache / f"{name}.npz") as npz:
+            dv = np.ascontiguousarray(npz["docs_f32"], dtype=np.float32)
+            qv = np.ascontiguousarray(npz["queries_f32"], dtype=np.float32)
+        dv /= np.maximum(np.linalg.norm(dv, axis=1, keepdims=True), 1e-12)
+        qv /= np.maximum(np.linalg.norm(qv, axis=1, keepdims=True), 1e-12)
+
+        pipe = HybridRetrievalPipeline.from_corpus(
+            sp["doc_texts"],
+            vectors=dv,
+            doc_ids=sp["doc_ids"],
+            index_mode="fp32",
+            use_neon=False,
+            dense_weight=1.0,
+            bm25_weight=0.25,
+            dense_top_k=100,
+            bm25_top_k=100,
+        )
+        d_idx, _ = pipe.search(sp["query_texts"], qv, k=10, mode="dense")
+        rrf_idx, _ = pipe.search(sp["query_texts"], qv, k=10, mode="hybrid", fusion_mode="rrf")
+        tmm_idx, _ = pipe.search(sp["query_texts"], qv, k=10, mode="hybrid", fusion_mode="tmm_cc")
+
+        doc_ids_list = sp["doc_ids"]
+        qrels = sp["qrels"]
+        ds_rrf: list[float] = []
+        ds_tmm: list[float] = []
+        ds_rrf_tax: list[float] = []
+        ds_tmm_tax: list[float] = []
+        for qi, qid in enumerate(sp["query_ids"]):
+            rel = qrels.get(qid, {})
+            if not rel:
+                continue
+            d_n = _ndcg10([doc_ids_list[int(i)] for i in d_idx[qi] if int(i) >= 0], rel)
+            r_n = _ndcg10([doc_ids_list[int(i)] for i in rrf_idx[qi] if int(i) >= 0], rel)
+            t_n = _ndcg10([doc_ids_list[int(i)] for i in tmm_idx[qi] if int(i) >= 0], rel)
+            ds_rrf.append(r_n)
+            ds_tmm.append(t_n)
+            ds_rrf_tax.append(1.0 if r_n < d_n - 1e-12 else 0.0)
+            ds_tmm_tax.append(1.0 if t_n < d_n - 1e-12 else 0.0)
+        rrf_ndcgs.append(float(np.mean(ds_rrf)))
+        tmm_ndcgs.append(float(np.mean(ds_tmm)))
+        rrf_tax_dense.append(float(np.mean(ds_rrf_tax)))
+        tmm_tax_dense.append(float(np.mean(ds_tmm_tax)))
+
+    macro_rrf = float(np.mean(rrf_ndcgs))
+    macro_tmm = float(np.mean(tmm_ndcgs))
+    macro_rrf_tax = float(np.mean(rrf_tax_dense))
+    macro_tmm_tax = float(np.mean(tmm_tax_dense))
+
+    assert macro_tmm - macro_rrf >= 0.005, (
+        f"Expected TMM+CC to beat RRF by >= +0.5 pp macro nDCG@10 on Core-7, "
+        f"got TMM={macro_tmm:.5f} vs RRF={macro_rrf:.5f}"
+    )
+    assert macro_tmm_tax <= macro_rrf_tax * 0.75, (
+        f"Expected TMM+CC to cut TaxDense by >= 25% relative on Core-7, "
+        f"got TMM={macro_tmm_tax:.4f} vs RRF={macro_rrf_tax:.4f}"
+    )

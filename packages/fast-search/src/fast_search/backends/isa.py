@@ -355,6 +355,8 @@ def parse_linux_x86_cpuinfo(
         "has_cxx": bool(has_cxx),
         "arm_dotprod": False,
         "arm_i8mm": False,
+        "arm_sme2": False,
+        "arm_sme2p1": False,
         "x86_vendor": vendor,
         "x86_family": family,
         "x86_model": model,
@@ -577,6 +579,8 @@ def detect_cpu_isa(*, refresh: bool = False) -> dict[str, Any]:
 
         arm_dotprod = False
         arm_i8mm = False
+        arm_sme2 = False
+        arm_sme2p1 = False
 
         x86_vendor = ""
         x86_family = 0
@@ -609,6 +613,8 @@ def detect_cpu_isa(*, refresh: bool = False) -> dict[str, Any]:
                     p_cores = p_val
                 arm_dotprod = _sysctl_int("hw.optional.arm.FEAT_DotProd", 0) == 1
                 arm_i8mm = _sysctl_int("hw.optional.arm.FEAT_I8MM", 0) == 1
+                arm_sme2 = _sysctl_int("hw.optional.arm.FEAT_SME2", 0) == 1
+                arm_sme2p1 = _sysctl_int("hw.optional.arm.FEAT_SME2p1", 0) == 1
             elif is_x86_64:
                 p_val = _sysctl_int("hw.physicalcpu", 0)
                 if p_val > 0:
@@ -733,6 +739,8 @@ def detect_cpu_isa(*, refresh: bool = False) -> dict[str, Any]:
             "cxx_compiler": cxx or "",
             "arm_dotprod": arm_dotprod,
             "arm_i8mm": arm_i8mm,
+            "arm_sme2": arm_sme2,
+            "arm_sme2p1": arm_sme2p1,
             "x86_vendor": x86_vendor,
             "x86_family": x86_family,
             "x86_model": x86_model,

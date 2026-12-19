@@ -1,4 +1,15 @@
-"""CPU / tiny-MLX unit tests for `fast_gemma4.block_isolated` Part A)."""
+"""CPU / tiny-MLX unit tests for `fast_gemma4.block_isolated` (`fs-lscu` Part A).
+
+Runs strictly with tiny synthetic MLX tensors (zero multi-GB weights, zero GPU lock).
+Verifies:
+  1. Hard architecture guard: passes Gemma-4 / pure-attention Qwen3; hard-rejects hybrid GDN (Qwen3.5/Qwen4/Kev).
+  2. Quadratic RAM guard: `MAX_BLOCK_ISOLATED_TOTAL_TOKENS = 4096` rejects oversized `B=32` long-file packs.
+  3. Exact BF16 `-inf` masks (never `-65504.0`), zero sibling bleed, logical-position SWA visibility, `BK=64`
+     branch alignment, and per-branch RoPE `position_ids` reset.
+  4. Exact `TPT=head_dim//2` fused `pos_ids` Metal kernel parity (`0.0` ULP vs `fast_gemma4.kernels`).
+  5. Tiny 4-layer synthetic Gemma-4 model (2 KV-storing SWA/Full + 2 KV-shared double-wide MLP + PLE):
+     100% permutation invariance across reversed/shuffled branches, `B2` == `B1`, and exact parity vs independent.
+"""
 
 from __future__ import annotations
 
@@ -540,7 +551,7 @@ def test_prefill_return_modes_and_readout_position_guards() -> None:
 
 
 def test_block_isolated_candidate_ids_zero_ulp_and_score_multi_question_cpu() -> None:
-    """Verify: `candidate_ids` slices `O(K)` rows at `0.0 ULP` (dense/Q4/Q8) and preserves None compat."""
+    """Verify `fs-3mg8`: `candidate_ids` slices `O(K)` rows at `0.0 ULP` (dense/Q4/Q8) and preserves None compat."""
     import threading
     from types import SimpleNamespace
 
@@ -726,3 +737,4 @@ def test_block_isolated_candidate_ids_zero_ulp_and_score_multi_question_cpu() ->
         assert got_2d.shape == (2, 1, 3)
     finally:
         mx.set_default_device(prev_dev)
+

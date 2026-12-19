@@ -50,6 +50,7 @@ def derived_cache_dir(default):
 
 _CHAT = {"fast_gemma4", "fast_qwen3", "fast_qwen4", "fast_gpt_oss"}
 _EMBED = {"fast_bge_small", "fast_embeddinggemma_2", "fast_pplx"}
+_CODECS = ("l5", "e8", "xort")
 
 
 def digest(value):
@@ -74,7 +75,7 @@ def _file_hash(path, version):
             f_nocache = getattr(fcntl, "F_NOCACHE", None)
             if f_nocache is not None:
                 try:
-
+                    # Row 247: avoid flooding the unified buffer cache when hashing multi-GB
                     # shards; apply F_NOCACHE alone without stacking F_RDADVISE or F_RDAHEAD=0.
                     fcntl.fcntl(fd, f_nocache, 1)
                 except (OSError, ValueError):
@@ -169,6 +170,28 @@ def _native_sources(package, kwargs):
             yield "ane", paths.ane_models_dir
 
 
+def _pack_files(codec, directory):
+    root = Path(directory).expanduser().resolve(strict=True)
+    manifest = root / (codec + "_manifest.json")
+    yield "manifest", manifest
+    layers = json.loads(manifest.read_bytes())["layer_files"]
+    if not isinstance(layers, dict) or not layers:
+        raise ValueError("Missing pack layers")
+    receipts = []
+    for receipt in (root / "receipt.json", root.parent / "receipt.json"):
+        if receipt.exists():
+            yield "receipt/" + str(len(receipts)), receipt
+            receipts.append(json.loads(receipt.read_bytes())["sha256"])
+    for key, rel in sorted(layers.items()):
+        path = (root / rel).resolve(strict=True)
+        if not path.is_relative_to(root) or path.suffix != ".safetensors":
+            raise ValueError("Invalid pack layer")
+        for checksums in receipts:
+            if checksums[rel] != _file_hash(path, _version(path.stat())):
+                raise ValueError("Stale pack receipt")
+        yield "layer/" + key, path
+
+
 def _sources(factory, kwargs, engine):
     package = factory.partition(".")[0]
     if package in _CHAT | _EMBED:
@@ -178,6 +201,10 @@ def _sources(factory, kwargs, engine):
     for key in ("lora_adapter", "playbook_adapter", "proud_basis", "openinfinity_dir"):
         if kwargs.get(key):
             yield key, kwargs[key]
+    for codec in _CODECS:
+        if directory := kwargs.get(codec + "_dir"):
+            for name, path in _pack_files(codec, directory):
+                yield codec + "/" + name, path
     if engine is not None:
         for label, owner in (("engine", engine), ("model", getattr(engine, "model", None))):
             if owner is None:
@@ -186,12 +213,23 @@ def _sources(factory, kwargs, engine):
                 path = getattr(owner, key, None)
                 if isinstance(path, (str, Path)) and path:
                     yield label + "/" + key, path
+                    if key == "layer":
+                        root = Path(path).parent
+                        for codec in _CODECS:
+                            if (root / (codec + "_manifest.json")).is_file():
+                                for name, item in _pack_files(codec, root):
+                                    yield label + "/" + codec + "/" + name, item
             paths = getattr(owner, "paths", None)
             if isinstance(getattr(paths, "weights_npz", None), Path):
                 yield label + "/weights", paths.weights_npz.parent
                 yield label + "/tokenizer", paths.tokenizer_dir
                 if paths.ane_models_dir.exists():
                     yield label + "/ane", paths.ane_models_dir
+            for codec in _CODECS:
+                directory = getattr(owner, "_" + codec + "_dir", None)
+                if directory:
+                    for name, path in _pack_files(codec, directory):
+                        yield label + "/" + codec + "/" + name, path
 
 
 def _files(root):
@@ -228,7 +266,8 @@ def model_proof(factory="", kwargs=None, engine=None, *, content=True):
             for owner in (engine, getattr(engine, "model", None)):
                 if owner is not None:
                     policy.append({k: getattr(owner, k, None) for k in (
-                        "batch_model_identity",
+                        "pack_policy", "_pack_policy", "_l5_backend", "_e8_backend",
+                        "_xort_installed_layers", "batch_model_identity",
                     )})
         files = []
         for key, source in _sources(factory, kwargs, engine):

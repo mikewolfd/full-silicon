@@ -8,11 +8,35 @@ from .hw_check import supports_apple10_nax, supports_metal4_bf16
 from .metal_mpp import HEADER_MPP
 
 _GEGLU_SPLIT_CACHE: dict[tuple[mx.Dtype, int], object] = {}
-_MPP_BF16_LINEAR_CACHE: dict[tuple[int, int, bool], object] = {}
-_MPP_BF16_GEGLU_CACHE: dict[tuple[int, int, bool], object] = {}
+_MPP_BF16_LINEAR_CACHE: dict[tuple[int, int, bool, bool], object] = {}
+_MPP_BF16_GEGLU_CACHE: dict[tuple[int, int, bool, bool, int], object] = {}
 
 _MPP_BF16_SUPPORTED: bool | None = None
 _APPLE10_NAX: bool | None = None
+_CHIP_SLC_BYTES_CACHE: int | None = None
+_SWAP_2D_MIN_GRID_Y_TILES: int = 32
+
+
+def _chip_slc_bytes(slc_bytes: int | None = None) -> int:
+    """Return cached System Level Cache size in bytes (defaults conservatively to 16 MiB)."""
+    if slc_bytes is not None:
+        return max(0, int(slc_bytes))
+    global _CHIP_SLC_BYTES_CACHE
+    if _CHIP_SLC_BYTES_CACHE is not None:
+        return _CHIP_SLC_BYTES_CACHE
+    eff_mib = 16
+    try:
+        from .hw_check import resolve_chip_slc_mib
+
+        slc_mib = resolve_chip_slc_mib()
+        if slc_mib is not None:
+            parsed_mib = int(slc_mib)
+            if parsed_mib > 0:
+                eff_mib = parsed_mib
+    except Exception:
+        eff_mib = 16
+    _CHIP_SLC_BYTES_CACHE = eff_mib * 1024 * 1024
+    return _CHIP_SLC_BYTES_CACHE
 
 
 def _mpp_bf16_supported() -> bool:
@@ -104,12 +128,101 @@ def fused_geglu_split(gate_up: mx.array) -> mx.array:
     )[0]
 
 
-def make_mpp_bf16_linear_kernel(tm: int = 32, tn: int = 32, *, relaxed: bool = False):
+def should_swap_2d_bf16_linear(
+    m: int,
+    k: int,
+    n: int,
+    *,
+    tm: int = 32,
+    tn: int = 32,
+    apple10_nax: bool | None = None,
+    slc_bytes: int | None = None,
+) -> bool:
+    """Return True when Apple10 BF16 MPP linear should swap 2D grid axes to `(m_tiles, n_tiles)`.
+
+    Empirically (`fs-6pnc`), Apple10 direct-device `MPP::matmul2d` (`0 B` TG staging) stalls ~1.7x-2.1x
+    when `grid.y = m_tiles < 32` AND the BF16 working set `2 * (Mp*K + K*N + Mp*N)` exceeds on-chip
+    `SLC + L2` (`> 1.25 * slc_bytes`), whereas swapping regresses on SLC-resident shapes (`2048x2048`,
+    `2560x3072 M<=256`) and once `m_tiles >= 32` (`2560x3072`, `5376x16384 M=2048`) where AGX's Y-fast
+    rasterizer already satisfies `grid.y >= 32` and reuses weights across `M`. Keeps dispatch strictly
+    2D (never 1D-flattened) and leaves Apple9 untouched.
+    """
+    eff_apple10 = _is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
+    if not eff_apple10:
+        return False
+    m_i, k_i, n_i, tm_i, tn_i = int(m), int(k), int(n), int(tm), int(tn)
+    if m_i <= 0 or k_i <= 0 or n_i <= 0 or tm_i <= 0 or tn_i <= 0:
+        return False
+    pad_m = (tm_i - (m_i % tm_i)) % tm_i
+    mp = m_i + pad_m
+    m_tiles = (mp + tm_i - 1) // tm_i
+    n_tiles = (n_i + tn_i - 1) // tn_i
+    if m_tiles >= _SWAP_2D_MIN_GRID_Y_TILES or n_tiles < _SWAP_2D_MIN_GRID_Y_TILES:
+        return False
+    eff_slc = _chip_slc_bytes(slc_bytes)
+    if eff_slc <= 0:
+        return False
+    working_set_bytes = 2 * (mp * k_i + k_i * n_i + mp * n_i)
+    return working_set_bytes > ((5 * eff_slc) // 4)
+
+
+def should_swap_2d_bf16_geglu(
+    m: int,
+    k: int,
+    h: int,
+    *,
+    tm: int = 64,
+    tn: int = 32,
+    apple10_nax: bool | None = None,
+    slc_bytes: int | None = None,
+) -> bool:
+    """Return True when Apple10 BF16 MPP fused GeGLU should swap 2D grid axes to `(m_tiles, n_tiles)`.
+
+    Empirically (`fs-aa4t`), on Apple10 NAX:
+    - Multi-TG/core tiles (`2 * tm * tn * 4 < 32 KiB`, i.e. `32x32` `8 KiB` and `64x32` `16 KiB`)
+      hit the `grid.y = m_tiles < 32` stall when the BF16 working set `2 * (Mp*K + 2*K*H + Mp*H)`
+      exceeds on-chip `SLC + L2` (`> 1.25 * slc_bytes`), so swapping to 2D `(m_tiles, n_tiles)`
+      recovers `1.24x-1.46x` on `64x32` while keeping dispatch strictly 2D.
+    - Single-TG/core tiles (`2 * tm * tn * 4 >= 32 KiB`, e.g. `64x64` `32 KiB`) are immune to the
+      multi-TG `grid.y < 32` cliff and reuse `Wg+Wu` across `M` under unswapped `(n_tiles, m_tiles)`;
+      swapping `64x64` forces `m_tiles / 2` DRAM weight passes (`0.76x-0.81x` regression).
+    - Leaves Apple9 untouched (`False`).
+    """
+    eff_apple10 = _is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
+    if not eff_apple10:
+        return False
+    m_i, k_i, h_i, tm_i, tn_i = int(m), int(k), int(h), int(tm), int(tn)
+    if m_i <= 0 or k_i <= 0 or h_i <= 0 or tm_i <= 0 or tn_i <= 0:
+        return False
+    if 2 * tm_i * tn_i * 4 >= 32 * 1024:
+        return False
+    pad_m = (tm_i - (m_i % tm_i)) % tm_i
+    mp = m_i + pad_m
+    m_tiles = (mp + tm_i - 1) // tm_i
+    n_tiles = (h_i + tn_i - 1) // tn_i
+    if m_tiles >= _SWAP_2D_MIN_GRID_Y_TILES or n_tiles < _SWAP_2D_MIN_GRID_Y_TILES:
+        return False
+    eff_slc = _chip_slc_bytes(slc_bytes)
+    if eff_slc <= 0:
+        return False
+    working_set_bytes = 2 * (mp * k_i + 2 * k_i * h_i + mp * h_i)
+    return working_set_bytes > ((5 * eff_slc) // 4)
+
+
+def make_mpp_bf16_linear_kernel(
+    tm: int = 32,
+    tn: int = 32,
+    *,
+    relaxed: bool = False,
+    swap_2d: bool = False,
+):
     """Build or fetch cached Metal 4 MPP::matmul2d BF16 kernel computing `A @ B^T`.
 
     Uses `relaxed=false` by default; `relaxed=True` is opt-in only.
+    When `swap_2d=True`, expects 2D `grid=(m_tiles * 128, n_tiles, 1)` (`m` on `grid.x`,
+    `n` on `grid.y`) instead of `grid=(n_tiles * 128, m_tiles, 1)`.
     """
-    key = (tm, tn, bool(relaxed))
+    key = (tm, tn, bool(relaxed), bool(swap_2d))
     kern = _MPP_BF16_LINEAR_CACHE.get(key)
     if kern is None:
         relaxed_str = "true" if relaxed else "false"
@@ -152,18 +265,24 @@ inline void _fs_mpp_bf16_lin_{tm}x{tn}_{int(bool(relaxed))}(
     }}
 }}
 """
+        if swap_2d:
+            tg_coord_src = f"""    int tg_y = (int)(threadgroup_position_in_grid.x * {tm});
+    int tg_x = (int)(threadgroup_position_in_grid.y * {tn});"""
+        else:
+            tg_coord_src = f"""    int tg_y = (int)(threadgroup_position_in_grid.y * {tm});
+    int tg_x = (int)(threadgroup_position_in_grid.x * {tn});"""
         src = f"""
     int M = (int)A_shape[0];
     int K = (int)A_shape[1];
     int N = (int)B_shape[0];
-    int tg_y = (int)(threadgroup_position_in_grid.y * {tm});
-    int tg_x = (int)(threadgroup_position_in_grid.x * {tn});
+{tg_coord_src}
     if (tg_y >= M || tg_x >= N) return;
     _fs_mpp_bf16_lin_{tm}x{tn}_{int(bool(relaxed))}(A, B, C, M, K, N, tg_y, tg_x, thread_index_in_threadgroup);
         """
+        swap_suffix = "_swap2d" if swap_2d else ""
         suffix = "_rel" if relaxed else ""
         kern = mx.fast.metal_kernel(
-            name=f"fs_mpp_mm_bf16_{tm}x{tn}{suffix}",
+            name=f"fs_mpp_mm_bf16_{tm}x{tn}{swap_suffix}{suffix}",
             input_names=["A", "B"],
             output_names=["C"],
             header=hdr,
@@ -173,79 +292,107 @@ inline void _fs_mpp_bf16_lin_{tm}x{tn}_{int(bool(relaxed))}(
     return kern
 
 
-def make_mpp_bf16_geglu_kernel(tm: int = 64, tn: int = 32, *, relaxed: bool = False):
-    """Build or fetch cached Metal 4 MPP::matmul2d fused Gate+Up+GeGLU BF16 kernel.
+def make_mpp_bf16_geglu_kernel(
+    tm: int = 64,
+    tn: int = 32,
+    *,
+    relaxed: bool = False,
+    swap_2d: bool = False,
+    sgs: int = 4,
+):
+    """Build or fetch cached zero-spill Metal 4 MPP::matmul2d fused Gate+Up+GeGLU BF16 kernel.
 
+    Stages exact FP32 Gate/Up tile outputs directly in threadgroup SRAM (`tG`, `tU`: `8 KiB` for
+    `32x32`, `16 KiB` for `64x32`, `32 KiB` for `64x64`) and applies `precise::tanh` in a coalesced
+    `vec<bfloat, 4>` epilogue, eliminating the `144 B` dual-cooperative-tensor stack spill on both
+    Apple9 and Apple10 with `0.0 ULP` FP32 intermediate parity.
     Uses `relaxed=false` by default; `relaxed=True` is opt-in only.
+    When `swap_2d=True`, expects 2D `grid=(m_tiles * (sgs * 32), n_tiles, 1)` (`m` on `grid.x`,
+    `n` on `grid.y`) instead of `grid=(n_tiles * (sgs * 32), m_tiles, 1)`.
     """
-    key = (tm, tn, bool(relaxed))
+    if isinstance(tm, bool) or isinstance(tn, bool) or isinstance(sgs, bool):
+        raise ValueError(f"Expected integer tm/tn/sgs (not bool), got tm={tm!r}, tn={tn!r}, sgs={sgs!r}")
+    tm_i, tn_i, sgs_i = int(tm), int(tn), int(sgs)
+    if tm_i <= 0 or tn_i <= 0 or (tn_i % 4 != 0):
+        raise ValueError(f"Expected positive tm and tn divisible by 4, got tm={tm}, tn={tn}")
+    if sgs_i not in (1, 2, 4, 8):
+        raise ValueError(f"Expected sgs in (1, 2, 4, 8), got sgs={sgs}")
+    if 2 * tm_i * tn_i * 4 > 32 * 1024:
+        raise ValueError(f"tG+tU FP32 threadgroup tile {tm_i}x{tn_i} exceeds 32 KiB TG SRAM limit")
+    key = (tm_i, tn_i, bool(relaxed), bool(swap_2d), sgs_i)
     kern = _MPP_BF16_GEGLU_CACHE.get(key)
     if kern is None:
         relaxed_str = "true" if relaxed else "false"
+        nthr = sgs_i * 32
+        fn_tag = f"_fs_mpp_bf16_geglu_{tm_i}x{tn_i}_sg{sgs_i}_{int(bool(relaxed))}"
         hdr = HEADER_MPP + f"""
-inline void _fs_mpp_bf16_geglu_{tm}x{tn}_{int(bool(relaxed))}(
+inline void {fn_tag}(
     const device bfloat* A,
     const device bfloat* Wg,
     const device bfloat* Wu,
     device bfloat* Out,
-    threadgroup bfloat* tg_o,
+    threadgroup float* tg_g,
+    threadgroup float* tg_u,
     int M, int K, int H, int tg_y, int tg_x, uint tid
 ) {{
     auto tA  = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(A),  dextents<int32_t, 2>(K, M));
     auto tWg = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(Wg), dextents<int32_t, 2>(K, H));
     auto tWu = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(Wu), dextents<int32_t, 2>(K, H));
-    constexpr auto desc = matmul2d_descriptor({tm}, {tn}, static_cast<int>(dynamic_extent), false, true, {relaxed_str}, matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tG  = tensor<threadgroup float, extents<int32_t, {tn_i}, {tm_i}>, tensor_inline>(tg_g, extents<int32_t, {tn_i}, {tm_i}>());
+    auto tU  = tensor<threadgroup float, extents<int32_t, {tn_i}, {tm_i}>, tensor_inline>(tg_u, extents<int32_t, {tn_i}, {tm_i}>());
+    constexpr auto desc = matmul2d_descriptor({tm_i}, {tn_i}, static_cast<int>(dynamic_extent), false, true, {relaxed_str}, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<{sgs_i}>> op;
     auto mA = tA.slice(0, tg_y);
     auto mG = tWg.slice(0, tg_x);
     auto mU = tWu.slice(0, tg_x);
-    auto cG = op.get_destination_cooperative_tensor<decltype(mA), decltype(mG), float>();
-    auto cU = op.get_destination_cooperative_tensor<decltype(mA), decltype(mU), float>();
-    op.run(mA, mG, cG);
-    op.run(mA, mU, cU);
-    #pragma unroll
-    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {{
-        if (cG.is_valid_element(i)) {{
-            auto idx = cG.get_multidimensional_index(i);
-            float g = cG[i];
-            float u = cU[i];
-            float t = metal::precise::tanh(0.7978845608f * g * (1.0f + 0.044715f * g * g));
-            tg_o[uint(idx[1]) * {tn}u + uint(idx[0])] = static_cast<bfloat>(0.5f * g * (1.0f + t) * u);
-        }}
-    }}
+    op.run(mA, mG, tG);
+    op.run(mA, mU, tU);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    constexpr uint TN_V4 = {tn}u / 4u;
-    constexpr uint N_V4 = ({tm}u * {tn}u) / 4u;
-    #pragma unroll
-    for (uint vi = tid; vi < N_V4; vi += 128u) {{
+    constexpr uint TN_V4 = {tn_i}u / 4u;
+    constexpr uint N_V4 = ({tm_i}u * {tn_i}u) / 4u;
+    for (uint vi = tid; vi < N_V4; vi += {nthr}u) {{
         uint rr = vi / TN_V4;
         uint cc = (vi % TN_V4) * 4u;
         int r = tg_y + int(rr);
         int col = tg_x + int(cc);
-        if (r < M && (H & 3) == 0 && col + 3 < H) {{
-            *(device uint2*)(Out + (size_t)r * (size_t)H + (size_t)col) =
-                *(threadgroup uint2*)(tg_o + rr * {tn}u + cc);
-        }} else if (r < M) {{
-            for (uint j = 0u; j < 4u && col + int(j) < H; ++j) {{
-                Out[(size_t)r * (size_t)H + (size_t)(col + int(j))] = tg_o[rr * {tn}u + cc + j];
+        if (r < M) {{
+            uint base = rr * {tn_i}u + cc;
+            float4 g4 = float4(tg_g[base], tg_g[base + 1u], tg_g[base + 2u], tg_g[base + 3u]);
+            float4 u4 = float4(tg_u[base], tg_u[base + 1u], tg_u[base + 2u], tg_u[base + 3u]);
+            float4 t4 = metal::precise::tanh(0.7978845608f * g4 * (1.0f + 0.044715f * g4 * g4));
+            float4 y4 = 0.5f * g4 * (1.0f + t4) * u4;
+            vec<bfloat, 4> out4 = vec<bfloat, 4>(
+                static_cast<bfloat>(y4.x),
+                static_cast<bfloat>(y4.y),
+                static_cast<bfloat>(y4.z),
+                static_cast<bfloat>(y4.w)
+            );
+            if ((H & 3) == 0 && col + 3 < H) {{
+                *(device vec<bfloat, 4>*)(Out + (size_t)r * (size_t)H + (size_t)col) = out4;
+            }} else {{
+                for (uint j = 0u; j < 4u && col + int(j) < H; ++j) {{
+                    Out[(size_t)r * (size_t)H + (size_t)(col + int(j))] = out4[j];
+                }}
             }}
         }}
     }}
 }}
 
 template <typename PtrA, typename PtrG, typename PtrU>
-inline void _fs_mpp_bf16_geglu_{tm}x{tn}_{int(bool(relaxed))}(
+inline void {fn_tag}(
     PtrA A,
     PtrG Wg,
     PtrU Wu,
     device bfloat* Out,
-    threadgroup bfloat* tg_o,
+    threadgroup float* tg_g,
+    threadgroup float* tg_u,
     int M, int K, int H, int tg_y, int tg_x, uint tid
 ) {{
-    (void)tg_o;
-    for (uint idx = tid; idx < {tm}u * {tn}u; idx += 128u) {{
-        int r = tg_y + int(idx / {tn}u);
-        int col = tg_x + int(idx % {tn}u);
+    (void)tg_g;
+    (void)tg_u;
+    for (uint idx = tid; idx < {tm_i}u * {tn_i}u; idx += {nthr}u) {{
+        int r = tg_y + int(idx / {tn_i}u);
+        int col = tg_x + int(idx % {tn_i}u);
         if (r < M && col < H) {{
             float g = 0.0f;
             float u = 0.0f;
@@ -260,19 +407,27 @@ inline void _fs_mpp_bf16_geglu_{tm}x{tn}_{int(bool(relaxed))}(
     }}
 }}
 """
+        if swap_2d:
+            tg_coord_src = f"""    int tg_y = (int)(threadgroup_position_in_grid.x * {tm_i});
+    int tg_x = (int)(threadgroup_position_in_grid.y * {tn_i});"""
+        else:
+            tg_coord_src = f"""    int tg_y = (int)(threadgroup_position_in_grid.y * {tm_i});
+    int tg_x = (int)(threadgroup_position_in_grid.x * {tn_i});"""
         src = f"""
     int M = (int)A_shape[0];
     int K = (int)A_shape[1];
     int H = (int)Wg_shape[0];
-    int tg_y = (int)(threadgroup_position_in_grid.y * {tm});
-    int tg_x = (int)(threadgroup_position_in_grid.x * {tn});
+{tg_coord_src}
     if (tg_y >= M || tg_x >= H) return;
-    threadgroup bfloat tg_o[{tm} * {tn}];
-    _fs_mpp_bf16_geglu_{tm}x{tn}_{int(bool(relaxed))}(A, Wg, Wu, Out, tg_o, M, K, H, tg_y, tg_x, thread_index_in_threadgroup);
+    threadgroup float tg_g[{tm_i} * {tn_i}];
+    threadgroup float tg_u[{tm_i} * {tn_i}];
+    {fn_tag}(A, Wg, Wu, Out, tg_g, tg_u, M, K, H, tg_y, tg_x, thread_index_in_threadgroup);
         """
-        suffix = "_rel" if relaxed else ""
+        sg_suffix = "" if sgs_i == 4 else f"_sg{sgs_i}"
+        swap_suffix = "_swap2d" if swap_2d else ""
+        rel_suffix = "_rel" if relaxed else ""
         kern = mx.fast.metal_kernel(
-            name=f"fs_mpp_fused_geglu_bf16_{tm}x{tn}{suffix}",
+            name=f"fs_mpp_fused_geglu_bf16_{tm_i}x{tn_i}{sg_suffix}{swap_suffix}{rel_suffix}",
             input_names=["A", "Wg", "Wu"],
             output_names=["Out"],
             header=hdr,
@@ -320,12 +475,16 @@ def mpp_linear_bf16(
     if pad_m:
         a2 = _ensure_contiguous(mx.pad(a2, [(0, pad_m), (0, 0)]))
     Mp = M + pad_m
-    kern = make_mpp_bf16_linear_kernel(tm, tn)
+    m_tiles = (Mp + tm - 1) // tm
+    n_tiles = (N + tn - 1) // tn
+    use_swap_2d = should_swap_2d_bf16_linear(M, K, N, tm=tm, tn=tn)
+    kern = make_mpp_bf16_linear_kernel(tm, tn, swap_2d=use_swap_2d)
+    grid = (m_tiles * 128, n_tiles, 1) if use_swap_2d else (n_tiles * 128, m_tiles, 1)
     out = kern(
         inputs=[a2, w_c],
         output_shapes=[(Mp, N)],
         output_dtypes=[mx.bfloat16],
-        grid=(((N + tn - 1) // tn) * 128, (Mp + tm - 1) // tm, 1),
+        grid=grid,
         threadgroup=(128, 1, 1),
     )[0]
     if pad_m:
@@ -342,7 +501,12 @@ def mpp_fused_geglu_bf16(
     *,
     min_m: int | None = None,
 ) -> mx.array:
-    """Adaptive Metal 4 MPP BF16 fused Gate+Up+GeGLU projection (`32x32` up to `m32_cutoff`, `64x32` above).
+    """Adaptive zero-spill Metal 4 MPP BF16 fused Gate+Up+GeGLU projection.
+
+    Tile & 2D grid routing (`fs-aa4t`, `0 B` spill on Apple9 & Apple10):
+    - Apple9: `32x32` (`8 KiB` TG) up to `m32_cutoff`, `64x32` (`16 KiB` TG) above, unswapped 2D grid.
+    - Apple10 (NAX): `64x64` (`32 KiB` TG, `1,024` elems/SG, unswapped 2D) for `M >= 64` and `H % 64 == 0`;
+      falls back to `32x32`/`64x32` with `should_swap_2d_bf16_geglu` 2D axis swap otherwise.
 
     Validates macOS >= 26.1 BF16 MPP support, matching `bfloat16` dtypes, `K % 32 == 0`,
     `H % 32 == 0`, contiguous storage, and Apple9 vs Apple10 M-threshold gates before
@@ -375,8 +539,15 @@ def mpp_fused_geglu_bf16(
         u = (x @ w_u.T).astype(mx.float32)
         t = mx.tanh(0.7978845608 * g * (1.0 + 0.044715 * g * g))
         return (0.5 * g * (1.0 + t) * u).astype(x.dtype)
-    tm = 32 if M <= m32_cutoff else 64
-    tn = 32
+    is_apple10 = _is_apple10_nax()
+    if is_apple10 and M >= 64 and (H % 64 == 0):
+        tm, tn = 64, 64
+    else:
+        tm = 32 if M <= m32_cutoff else 64
+        tn = 32
+    sgs = 4
+    nthr = sgs * 32
+    use_swap_2d = should_swap_2d_bf16_geglu(M, K, H, tm=tm, tn=tn, apple10_nax=is_apple10)
     a2 = _ensure_contiguous(x.reshape(M, K))
     wg_c = _ensure_contiguous(w_g)
     wu_c = _ensure_contiguous(w_u)
@@ -384,13 +555,16 @@ def mpp_fused_geglu_bf16(
     if pad_m:
         a2 = _ensure_contiguous(mx.pad(a2, [(0, pad_m), (0, 0)]))
     Mp = M + pad_m
-    kern = make_mpp_bf16_geglu_kernel(tm, tn)
+    m_tiles = (Mp + tm - 1) // tm
+    n_tiles = (H + tn - 1) // tn
+    kern = make_mpp_bf16_geglu_kernel(tm, tn, swap_2d=use_swap_2d, sgs=sgs)
+    grid = (m_tiles * nthr, n_tiles, 1) if use_swap_2d else (n_tiles * nthr, m_tiles, 1)
     out = kern(
         inputs=[a2, wg_c, wu_c],
         output_shapes=[(Mp, H)],
         output_dtypes=[mx.bfloat16],
-        grid=(((H + tn - 1) // tn) * 128, (Mp + tm - 1) // tm, 1),
-        threadgroup=(128, 1, 1),
+        grid=grid,
+        threadgroup=(nthr, 1, 1),
     )[0]
     if pad_m:
         out = out[:M]

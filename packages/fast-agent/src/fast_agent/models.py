@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import json
+import math
 import os
 from pathlib import Path
 import re
 from typing import Any, Callable
+
+from .hw import DEFAULT_HW_PARK_PROFILES, fast_worker_priority_for_node
+from .watchdog import WatchdogConfig
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -45,6 +50,7 @@ class ExecTag(StrEnum):
     WAITING_DEPS = "WAITING_DEPS"
     READY = "READY"
     PAUSED = "PAUSED"
+    WAITING_HW = "WAITING_HW"
     RUNNING = "RUNNING"
     PROCEED = "PROCEED"
     KILL = "KILL"
@@ -101,8 +107,10 @@ TERMINAL_REVIEW_TAGS: frozenset[ReviewTag] = frozenset(
 class FixTag(StrEnum):
     WAITING_REVIEW = "WAITING_REVIEW"
     PAUSED = "PAUSED"
+    WAITING_HW = "WAITING_HW"
     RUNNING = "RUNNING"
     FIXED = "FIXED"
+    REFUTED = "REFUTED"
     PARTIAL = "PARTIAL"
     NO_FIX_NEEDED = "NO_FIX_NEEDED"
     SKIPPED = "SKIPPED"
@@ -116,6 +124,7 @@ class FixTag(StrEnum):
 TERMINAL_FIX_TAGS: frozenset[FixTag] = frozenset(
     {
         FixTag.FIXED,
+        FixTag.REFUTED,
         FixTag.PARTIAL,
         FixTag.NO_FIX_NEEDED,
         FixTag.SKIPPED,
@@ -124,11 +133,30 @@ TERMINAL_FIX_TAGS: frozenset[FixTag] = frozenset(
 )
 
 
+class StopStatus(StrEnum):
+    """Why the run stopped (kept distinct from what is deliverable)."""
+
+    LOCAL_CONVERGENCE = "LOCAL_CONVERGENCE"
+    BOUNDED_STOP = "BOUNDED_STOP"
+    PAUSED = "PAUSED"
+    STOPPED = "STOPPED"
+
+
+class Deliverability(StrEnum):
+    """What can honestly be delivered from the run's frozen outputs."""
+
+    CONVERGED = "CONVERGED"
+    QUALIFIED_PARTIAL = "QUALIFIED_PARTIAL"
+    INCUMBENT_FALLBACK = "INCUMBENT_FALLBACK"
+    WITHHELD = "WITHHELD"
+
+
 class StealTag(StrEnum):
     """Outcome of the optional `/steal` forensic follow-up that runs after a node's review/fix settles."""
 
     WAITING = "WAITING"
     PAUSED = "PAUSED"
+    WAITING_HW = "WAITING_HW"
     RUNNING = "RUNNING"
     HARVESTED = "HARVESTED"  # found salvageable juice / transferable mechanisms
     RIND = "RIND"  # nothing salvageable; the outcome is a true dead end
@@ -150,6 +178,7 @@ DEFAULT_STEAL_ON: tuple[ExecTag, ...] = (ExecTag.PROCEED, ExecTag.KILL, ExecTag.
 class ProviderKind(StrEnum):
     CODEX = "codex"
     CLAUDE = "claude"
+    AGY = "agy"
     COMMAND = "command"
     MOCK = "mock"
 
@@ -171,6 +200,62 @@ class EffortLevel(StrEnum):
 
 
 @dataclass(frozen=True)
+class FallbackTarget:
+    """Caliber-matched failover peer target for quota exhaustion or rolling-window limits."""
+
+    provider: ProviderKind
+    model: str = ""
+    effort: EffortLevel | None = None
+    extra_args: tuple[str, ...] = ()
+    binary: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"provider": self.provider.value, "model": self.model}
+        if self.effort is not None:
+            out["effort"] = self.effort.value
+        if self.extra_args:
+            out["extra_args"] = list(self.extra_args)
+        if self.binary:
+            out["binary"] = self.binary
+        return out
+
+
+@dataclass(frozen=True)
+class FailoverConfig:
+    """Automatic quota / rolling-window (e.g. 5h) failover & context handoff policy."""
+
+    enabled: bool = True
+    auto_peers: bool = True
+    default_cooldown_s: float = 1800.0
+    window_limit_cooldown_s: float = 18000.0
+    proactive_rotate_after_s: float = 16200.0
+    max_failovers_per_turn: int = 3
+    failover_on_transient_exhausted: bool = True
+    # "prefer": rank cross-family critics first, allow same-family only if no cross-family peer is healthy;
+    # "strict": never fail a critic over onto the executor's model family;
+    # "off": ignore family preference during critic failover (defense_audit still honors audit.defense_audit_enforce_family_disjoint).
+    preserve_critic_family_disjoint: str = "prefer"
+    sticky_lane_switch: bool = True
+    handoff_tail_chars: int = 2500
+    peers: dict[str, tuple[FallbackTarget, ...]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "auto_peers": self.auto_peers,
+            "default_cooldown_s": self.default_cooldown_s,
+            "window_limit_cooldown_s": self.window_limit_cooldown_s,
+            "proactive_rotate_after_s": self.proactive_rotate_after_s,
+            "max_failovers_per_turn": self.max_failovers_per_turn,
+            "failover_on_transient_exhausted": self.failover_on_transient_exhausted,
+            "preserve_critic_family_disjoint": self.preserve_critic_family_disjoint,
+            "sticky_lane_switch": self.sticky_lane_switch,
+            "handoff_tail_chars": self.handoff_tail_chars,
+            "peers": {k: [t.to_dict() for t in v] for k, v in self.peers.items()},
+        }
+
+
+@dataclass(frozen=True)
 class RoleConfig:
     """Provider, model, effort, and isolation configuration for exec/review/fix roles."""
 
@@ -189,9 +274,10 @@ class RoleConfig:
     skill_names: tuple[str, ...] = ()
     lens_skills: tuple[Path, ...] = ()  # offered with descriptions; the agent reads only those that fit the node
     lens_names: tuple[str, ...] = ()
+    fallbacks: tuple[FallbackTarget, ...] = ()  # explicit ordered failover peers for quota/5h-limit transitions
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "provider": self.provider.value,
             "model": self.model,
             "effort": self.effort.value,
@@ -206,6 +292,9 @@ class RoleConfig:
             "skills": [str(p) for p in self.skills],
             "lens_skills": [str(p) for p in self.lens_skills],
         }
+        if self.fallbacks:
+            d["fallbacks"] = [fb.to_dict() for fb in self.fallbacks]
+        return d
 
 
 @dataclass(frozen=True)
@@ -219,6 +308,64 @@ class AuditPolicy:
     fail_closed_on_hard_invariants: bool = True
     verify_cmd: tuple[str, ...] = ()
     verify_timeout_s: int = 120
+    require_review_anchors: bool = False
+    enforce_capability_parity: bool = False
+    defense_audit_on_kill: bool = False
+    defense_audit_on_kill_cli: bool = False
+    defense_audit_require_anchors: bool = True
+    defense_audit_enforce_capability_parity: bool = True
+    defense_audit_enforce_family_disjoint: bool = True
+    defense_audit_strict_family_attestation: bool = False
+    defense_calibration_path: Path | None = None
+    defense_calibration_path_cli: bool = False
+    defense_calibration_manifest_path: Path | None = None
+    defense_witness_cmd: tuple[str, ...] = ()
+    defense_witness_timeout_s: int = 60
+    defense_monitor_enabled: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "forbid_repo_edits": self.forbid_repo_edits,
+            "allow_git_paths": list(self.allow_git_paths),
+            "required_artifacts": list(self.required_artifacts),
+            "check_python_syntax": self.check_python_syntax,
+            "fail_closed_on_hard_invariants": self.fail_closed_on_hard_invariants,
+            "verify_cmd_configured": bool(self.verify_cmd),
+            "verify_cmd_argc": len(self.verify_cmd),
+            "verify_timeout_s": self.verify_timeout_s,
+            "require_review_anchors": self.require_review_anchors,
+            "enforce_capability_parity": self.enforce_capability_parity,
+            "defense_audit_on_kill": self.defense_audit_on_kill,
+            "defense_audit_on_kill_cli": self.defense_audit_on_kill_cli,
+            "defense_audit_require_anchors": self.defense_audit_require_anchors,
+            "defense_audit_enforce_capability_parity": self.defense_audit_enforce_capability_parity,
+            "defense_audit_enforce_family_disjoint": self.defense_audit_enforce_family_disjoint,
+            "defense_audit_strict_family_attestation": self.defense_audit_strict_family_attestation,
+            "defense_calibration_path": (
+                str(self.defense_calibration_path) if self.defense_calibration_path is not None else None
+            ),
+            "defense_calibration_path_cli": self.defense_calibration_path_cli,
+            "defense_calibration_manifest_path": (
+                str(self.defense_calibration_manifest_path)
+                if self.defense_calibration_manifest_path is not None
+                else None
+            ),
+            "defense_witness_cmd_configured": bool(self.defense_witness_cmd),
+            "defense_witness_timeout_s": self.defense_witness_timeout_s,
+            "defense_monitor_enabled": self.defense_monitor_enabled,
+        }
+
+
+VALID_FIX_RESET_SCOPES: frozenset[str] = frozenset({"semantic_only", "all"})
+
+
+def validate_fix_reset_every(raw: Any, *, field_name: str = "concurrency.fix_reset_every") -> int:
+    """Validate a clean-slate fix-reset cadence: null/0 (disabled) or positive integer >= 1."""
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise DagValidationError(f"{field_name} must be 0/null (disabled) or an integer >= 1, got {raw!r}")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -235,6 +382,93 @@ class ConcurrencyConfig:
     # "declared": nodes wait for the reviews listed in their wait_review_of. "none": reviews never gate anything
     # (fully async); a later fix that flips a verdict only flags dependents with upstream_invalidated_by.
     review_gating: str = "declared"
+    fresh_confirm_gates: bool = False
+    # Clean-slate fix reset cadence (0 = disabled/warm-only; K >= 1 resets every K rounds per scope).
+    fix_reset_every: int = 0
+    # "semantic_only": fix_reset_every counts only blind-LLM semantic fix rounds; "all": counts all fix rounds jointly.
+    fix_reset_scope: str = "semantic_only"
+    # Separate clean-slate reset cadence for deterministic pre_audit-triggered fix rounds (0 = disabled).
+    det_fix_reset_every: int = 3
+    # Opt-in deterministic-first screening: skip blind LLM review on rc==0 failed pre_audit and route directly to FIX.
+    short_circuit_failed_pre_audit: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "fix_reset_every",
+            validate_fix_reset_every(self.fix_reset_every, field_name="concurrency.fix_reset_every"),
+        )
+        object.__setattr__(
+            self,
+            "det_fix_reset_every",
+            validate_fix_reset_every(self.det_fix_reset_every, field_name="concurrency.det_fix_reset_every"),
+        )
+        if not isinstance(self.fix_reset_scope, str) or self.fix_reset_scope not in VALID_FIX_RESET_SCOPES:
+            raise DagValidationError(
+                f"concurrency.fix_reset_scope must be one of {sorted(VALID_FIX_RESET_SCOPES)}, "
+                f"got {self.fix_reset_scope!r}"
+            )
+        if not isinstance(self.short_circuit_failed_pre_audit, bool):
+            raise DagValidationError(
+                "concurrency.short_circuit_failed_pre_audit must be a JSON boolean, "
+                f"got {self.short_circuit_failed_pre_audit!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_plan": self.max_plan,
+            "max_exec": self.max_exec,
+            "max_review": self.max_review,
+            "max_fix": self.max_fix,
+            "max_fix_rounds": self.max_fix_rounds,
+            "recheck_after_fix": self.recheck_after_fix,
+            "abort_on_plan_abort": self.abort_on_plan_abort,
+            "review_gating": self.review_gating,
+            "fresh_confirm_gates": self.fresh_confirm_gates,
+            "fix_reset_every": self.fix_reset_every,
+            "fix_reset_scope": self.fix_reset_scope,
+            "det_fix_reset_every": self.det_fix_reset_every,
+            "short_circuit_failed_pre_audit": self.short_circuit_failed_pre_audit,
+        }
+
+
+@dataclass(frozen=True)
+class NodeFixState:
+    """Persisted per-node fix-reset and short-circuit counters for `--resume` and `WAITING_HW` idempotency."""
+
+    semantic_fix_round: int = 0
+    det_fix_round: int = 0
+    reset_cycle: int = 0
+    review_short_circuited: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> NodeFixState:
+        """Backward-compatible deserialization defaulting missing fields on pre-change state files to 0 / False."""
+        if not isinstance(data, Mapping):
+            return cls()
+
+        def _nonneg_int(key: str) -> int:
+            raw = data.get(key, 0)
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                return 0
+            return raw
+
+        return cls(
+            semantic_fix_round=_nonneg_int("semantic_fix_round"),
+            det_fix_round=_nonneg_int("det_fix_round"),
+            reset_cycle=_nonneg_int("reset_cycle"),
+            review_short_circuited=bool(
+                data.get("review_short_circuited") or data.get("pre_audit_short_circuit") or False
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "semantic_fix_round": self.semantic_fix_round,
+            "det_fix_round": self.det_fix_round,
+            "reset_cycle": self.reset_cycle,
+            "review_short_circuited": self.review_short_circuited,
+        }
 
 
 @dataclass(frozen=True)
@@ -250,6 +484,193 @@ class StealConfig:
     template_file: Path | None = None
     create_tickets: bool = False
     max_concurrent: int = 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "disabled": self.disabled,
+            "on": [tag.value for tag in self.on],
+            "template_file": str(self.template_file) if self.template_file is not None else None,
+            "create_tickets": self.create_tickets,
+            "max_concurrent": self.max_concurrent,
+        }
+
+@dataclass(frozen=True)
+class HwParkConfig:
+    """Default-on hardware submit-and-park policy: park agent turns while fast-worker jobs run."""
+
+    enabled: bool = True
+    park_profiles: tuple[str, ...] = DEFAULT_HW_PARK_PROFILES
+    sync_threshold_s: float = 60.0
+    auto_park_after_s: float = 45.0
+    poll_s: float = 5.0
+    max_wait_s: float = 14400.0
+    max_park_cycles: int = 8
+    log_tail_bytes: int = 4096
+    base_fw_priority: int = 0
+    allow_negative_fw_priority: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.base_fw_priority, bool) or not isinstance(self.base_fw_priority, int):
+            raise ValueError(f"base_fw_priority must be an integer, got {self.base_fw_priority!r}")
+        if not isinstance(self.allow_negative_fw_priority, bool):
+            raise ValueError(
+                f"allow_negative_fw_priority must be a boolean, got {self.allow_negative_fw_priority!r}"
+            )
+        if self.base_fw_priority < 0 and not self.allow_negative_fw_priority:
+            raise ValueError("hw_park.base_fw_priority < 0 requires hw_park.allow_negative_fw_priority=true")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "park_profiles": list(self.park_profiles),
+            "sync_threshold_s": self.sync_threshold_s,
+            "auto_park_after_s": self.auto_park_after_s,
+            "poll_s": self.poll_s,
+            "max_wait_s": self.max_wait_s,
+            "max_park_cycles": self.max_park_cycles,
+            "log_tail_bytes": self.log_tail_bytes,
+            "base_fw_priority": self.base_fw_priority,
+            "allow_negative_fw_priority": self.allow_negative_fw_priority,
+        }
+
+
+@dataclass(frozen=True)
+class TicketSyncConfig:
+    """Native `tk` ticket synchronization policy for a DAG run."""
+
+    enabled: bool = False
+    tickets_dir: str = ".tickets"
+    sync_status: bool = True
+    sync_notes: bool = True
+    auto_close: bool = False
+    allow_agent_edits: bool = False
+    redact_home_paths: bool = True
+
+    @property
+    def writes_enabled(self) -> bool:
+        return self.enabled and (
+            self.sync_status or self.sync_notes or self.auto_close or self.allow_agent_edits
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "tickets_dir": self.tickets_dir,
+            "sync_status": self.sync_status,
+            "sync_notes": self.sync_notes,
+            "auto_close": self.auto_close,
+            "allow_agent_edits": self.allow_agent_edits,
+            "redact_home_paths": self.redact_home_paths,
+            "writes_enabled": self.writes_enabled,
+        }
+
+
+@dataclass(frozen=True)
+class ReuseBudgetConfig:
+    """Declarative adaptive holdout REUSE budget & promotion cap policy."""
+
+    max_promotions: int | None = None
+    max_queries: int | None = None
+    global_max_queries: int | None = None
+    global_max_promotions: int | None = None
+    n_items: int | None = None
+    eps: float | None = None
+    delta: float = 0.05
+    sigma2: float | None = None
+    protocol: str = "halt_on_k"
+    bits_per_query: int = 1
+    value_range: float = 2.0
+    binary_paired: bool = False
+    two_sided: bool | None = None
+    continuous_scores: bool = False
+    n_metrics: int = 1
+    warn_ratio: float = 0.80
+
+    @property
+    def has_certified_params(self) -> bool:
+        return self.n_items is not None or self.eps is not None
+
+    def compute_certified_budget(self) -> Any:
+        """Compute exact `CertifiedReuseBudget` when certified parameters are set, else `None`."""
+        if not self.has_certified_params:
+            return None
+        if self.n_items is None or self.eps is None or self.max_promotions is None:
+            raise DagValidationError(
+                "Certified REUSE budget requires n_items, eps (min_margin), and max_promotions"
+            )
+        from .tournament import certified_reuse_budget
+
+        return certified_reuse_budget(
+            self.n_items,
+            self.max_promotions,
+            self.eps,
+            alpha=self.delta,
+            score_range=self.value_range,
+            feedback_bits=self.bits_per_query,
+            paired_variance=self.sigma2,
+            protocol=self.protocol,
+            mode="binary_paired_one_sided" if self.binary_paired else "general",
+            two_sided=self.two_sided,
+            continuous_scores=self.continuous_scores,
+            n_metrics=self.n_metrics,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_promotions": self.max_promotions,
+            "max_queries": self.max_queries,
+            "global_max_queries": self.global_max_queries,
+            "global_max_promotions": self.global_max_promotions,
+            "n_items": self.n_items,
+            "eps": self.eps,
+            "delta": self.delta,
+            "sigma2": self.sigma2,
+            "protocol": self.protocol,
+            "bits_per_query": self.bits_per_query,
+            "value_range": self.value_range,
+            "binary_paired": self.binary_paired,
+            "two_sided": self.two_sided,
+            "continuous_scores": self.continuous_scores,
+            "n_metrics": self.n_metrics,
+            "warn_ratio": self.warn_ratio,
+        }
+
+
+@dataclass(frozen=True)
+class HoldoutVaultConfig:
+    """Declarative sealed holdout vault & REUSE enforcement configuration (never holds raw key bytes)."""
+
+    vault_dir: Path
+    key_env: str | None = None
+    key_file: Path | None = None
+    partition: str = "holdout"
+    reuse_budget: ReuseBudgetConfig | None = None
+    fail_closed: bool = True
+
+    @property
+    def key_source(self) -> str:
+        if self.key_env is not None:
+            return f"env:{self.key_env}"
+        if self.key_file is not None:
+            return f"file:{self.key_file}"
+        return "vault_default"
+
+    def to_sanitized_dict(self, *, include_certified: bool = False) -> dict[str, Any]:
+        """Return a sanitized metadata dict (guaranteed zero secret key values or plaintext payloads)."""
+        out: dict[str, Any] = {
+            "vault_dir": str(self.vault_dir),
+            "key_source": self.key_source,
+            "key_env": self.key_env,
+            "key_file": str(self.key_file) if self.key_file is not None else None,
+            "partition": self.partition,
+            "fail_closed": self.fail_closed,
+            "reuse_budget": self.reuse_budget.to_dict() if self.reuse_budget is not None else None,
+        }
+        if include_certified and self.reuse_budget is not None and self.reuse_budget.has_certified_params:
+            out["certified_budget"] = self.reuse_budget.compute_certified_budget().to_dict()
+        return out
+
 
 @dataclass(frozen=True)
 class NodeSpec:
@@ -273,9 +694,12 @@ class NodeSpec:
     plan_enabled: bool = False
     review_enabled: bool = True
     fix_enabled: bool = True
+    fresh_confirm: bool = False
+    defense_audit_on_kill: bool | None = None  # None inherits AuditPolicy.defense_audit_on_kill
     steal_enabled: bool | None = None  # None inherits StealConfig.enabled
     verify_cmd: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    worktree: Path | None = None
 
     @property
     def all_deps(self) -> tuple[str, ...]:
@@ -300,6 +724,7 @@ class LaneSpec:
     fixer: RoleConfig | None = None
     stealer: RoleConfig | None = None
     fork_from: str | None = None  # saved executor briefing, shared read-only by sibling turns
+    worktree: Path | None = None
 
     def exec_session_key(self, node_id: str) -> str:
         return f"exec:{node_id}" if self.fork_from else "exec"
@@ -331,6 +756,16 @@ class DagSpec:
     default_stealer_skills: tuple[Path, ...] = ()
     survey: bool = False
     fix_with: str = "executor"  # "executor": the agent that did the work fixes it in its warm session; "fixer": independent
+    watchdog: WatchdogConfig = field(default_factory=WatchdogConfig)
+    hw_park: HwParkConfig = field(default_factory=HwParkConfig)
+    failover: FailoverConfig = field(default_factory=FailoverConfig)
+    tickets: TicketSyncConfig = field(default_factory=TicketSyncConfig)
+    holdout_vault: HoldoutVaultConfig | None = None
+    resolved_manifest_dict: dict[str, Any] | None = None
+
+    @property
+    def reuse_budget(self) -> ReuseBudgetConfig | None:
+        return self.holdout_vault.reuse_budget if self.holdout_vault is not None else None
 
     @property
     def node_by_id(self) -> dict[str, NodeSpec]:
@@ -339,6 +774,28 @@ class DagSpec:
     @property
     def lane_by_id(self) -> dict[str, LaneSpec]:
         return {lane.id: lane for lane in self.lanes}
+
+    @property
+    def max_node_priority(self) -> int:
+        return max((n.priority for n in self.nodes), default=0)
+
+    def fast_worker_priority_for(
+        self,
+        node: NodeSpec | str,
+        *,
+        base_fw_priority: int | None = None,
+        allow_negative: bool | None = None,
+    ) -> int:
+        """Map a DAG node's higher-is-more-urgent priority to fast-worker's lower-is-more-urgent -p."""
+        target = self.node_by_id[node] if isinstance(node, str) else node
+        eff_base = self.hw_park.base_fw_priority if base_fw_priority is None else base_fw_priority
+        eff_allow_neg = self.hw_park.allow_negative_fw_priority if allow_negative is None else allow_negative
+        return fast_worker_priority_for_node(
+            target.priority,
+            self.max_node_priority,
+            base_fw_priority=eff_base,
+            allow_negative=eff_allow_neg,
+        )
 
     def effective_planner(self, lane: LaneSpec) -> RoleConfig | None:
         return lane.planner if lane.planner is not None else self.planner
@@ -406,6 +863,17 @@ class DagSpec:
     def steal_enabled_for(self, node: NodeSpec) -> bool:
         return not self.steal.disabled and (node.steal_enabled if node.steal_enabled is not None else self.steal.enabled)
 
+    def defense_audit_enabled_for(self, node: NodeSpec) -> bool:
+        if node.defense_audit_on_kill is not None:
+            return node.defense_audit_on_kill
+        if isinstance(node.metadata, dict) and "defense_audit_on_kill" in node.metadata:
+            raw = node.metadata["defense_audit_on_kill"]
+            if raw is not None:
+                if not isinstance(raw, bool):
+                    raise DagValidationError(f"Node {node.id!r}: metadata.defense_audit_on_kill must be a bool")
+                return raw
+        return self.audit.defense_audit_on_kill
+
     def cold_start_savings(self) -> dict[str, int]:
         """Potential session continuations, excluding commands and forks. Cache hits are unknown."""
         def continuations(role: RoleConfig | None, count: int) -> int:
@@ -456,6 +924,8 @@ class Verdict:
     metrics: dict[str, Any] = field(default_factory=dict)
     kill_reason: str | None = None
     forfeit_diagnosis: str | None = None
+    ticket_note: str | None = None
+    ticket_updates_suggested: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -470,6 +940,10 @@ class ReviewVerdict:
     critical_errors: tuple[str, ...] = ()
     major_gaps: tuple[str, ...] = ()
     minor_gaps: tuple[str, ...] = ()
+    p0_blockers: tuple[str, ...] = ()
+    p1_findings: tuple[str, ...] = ()
+    inspection_anchors: tuple[str, ...] = ()
+    refutation_verdicts: tuple[dict[str, Any], ...] = ()
     rerun_required: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -482,6 +956,8 @@ class FixVerdict:
     status: FixTag
     summary: str
     addressed_errors: tuple[str, ...] = ()
+    refutations: tuple[dict[str, Any], ...] = ()
+    accepted_p1_tradeoffs: tuple[str, ...] = ()
     rerun_executed: bool = False
     new_verdict_tag: ExecTag | None = None
     raw: dict[str, Any] = field(default_factory=dict)
@@ -511,10 +987,13 @@ def validate_safe_id(raw: Any, kind: str) -> str:
     if kind == "lane" and (key in {"all", "detach"} or key.startswith("immediate_") or key.endswith((".beacon", ".beacon.json"))):
         raise DagValidationError(f"Reserved pause control name for lane {raw!r}")
     if kind == "node" and (
-        key in {"beacons", "lanes", "history", "transcripts", "runner.lock", "runner.pid", "events.jsonl",
+        key in {"beacons", "lanes", "history", "transcripts", "defense_audits", "runner.lock", "runner.pid", "events.jsonl",
                 "git_baseline.json", "lane_sessions.json", "status.md", "dag_manifest.snapshot.json",
-                "empty_mcp.json", "steal_index.md", "worker_jobs.json"}
-        or key.endswith((".plan", ".review", ".recheck", ".fix", ".steal", ".override"))
+                "empty_mcp.json", "steal_index.md", "worker_jobs.json", "state.md",
+                "board.jsonl", "board_cursors.json", "board.lock",
+                "ticket_sync_ledger.json", "dag.json", "prompts", "from_tickets.resolved.json",
+                "experiments.jsonl", "experiments.lock", "lineage.md", "lineage.json"}
+        or key.endswith((".plan", ".review", ".recheck", ".confirm", ".fix", ".steal", ".defense", ".override"))
     ):
         raise DagValidationError(f"Reserved control name for node {raw!r}")
     return raw
@@ -522,7 +1001,7 @@ def validate_safe_id(raw: Any, kind: str) -> str:
 
 def _resolve_path(raw: str | Path, *, base_dir: Path, repo_dir: Path) -> Path:
     expanded = os.path.expandvars(str(raw))
-    if expanded.startswith("~" + os.sep):
+    if expanded.startswith("~/"):
         p = Path.home() / expanded[2:]
     else:
         p = Path(expanded)
@@ -538,7 +1017,7 @@ def _resolve_path(raw: str | Path, *, base_dir: Path, repo_dir: Path) -> Path:
 # "skills" are always preloaded on the role's cold turn; "lens_skills" are offered with their descriptions and the
 # agent reads only the ones that fit the node in front of it.
 DEFAULT_ROLE_SKILLS: dict[str, tuple[str, ...]] = {
-    "stealer": ("steal",),
+    "stealer": ("steal", "apple-silicon-ml-optimizer", "frontier-ml-architect", "frontier-math-prover"),
 }
 DEFAULT_ROLE_LENSES: dict[str, tuple[str, ...]] = {
     "reviewer": ("semi-formal-code-review", "semi-formal-architecture-review", "etl-workflow", "greybeard"),
@@ -613,6 +1092,106 @@ def _flag(settings: dict[str, Any], name: str, default: bool) -> bool:
     return value
 
 
+def _parse_fallback_targets(raw: Any, *, owner: str) -> tuple[FallbackTarget, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise DagValidationError(f"{owner}: must be a JSON list of fallback target objects")
+    out: list[FallbackTarget] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise DagValidationError(f"{owner}[{idx}]: must be a JSON object")
+        prov_raw = item.get("provider") or item.get("tool")
+        if not prov_raw:
+            raise DagValidationError(f"{owner}[{idx}]: requires 'provider' (codex|claude|agy|mock)")
+        try:
+            provider = ProviderKind(str(prov_raw).strip().lower())
+        except ValueError as exc:
+            raise DagValidationError(f"{owner}[{idx}]: unsupported provider {prov_raw!r}") from exc
+        if provider == ProviderKind.COMMAND:
+            raise DagValidationError(f"{owner}[{idx}]: command provider cannot be used as an LLM failover target")
+        effort: EffortLevel | None = None
+        if item.get("effort") is not None:
+            try:
+                effort = EffortLevel(str(item["effort"]).strip().lower())
+            except ValueError as exc:
+                raise DagValidationError(f"{owner}[{idx}]: unsupported effort {item.get('effort')!r}") from exc
+        out.append(
+            FallbackTarget(
+                provider=provider,
+                model=str(item.get("model", "")).strip(),
+                effort=effort,
+                extra_args=_strings(item, "extra_args"),
+                binary=str(item["binary"]).strip() if item.get("binary") else None,
+            )
+        )
+    return tuple(out)
+
+
+def _parse_failover_config(raw: Any) -> FailoverConfig:
+    if raw is None:
+        return FailoverConfig()
+    if isinstance(raw, bool):
+        return FailoverConfig(enabled=raw)
+    if not isinstance(raw, dict):
+        raise DagValidationError("'failover' must be a boolean or JSON object")
+    for num_k in (
+        "default_cooldown_s",
+        "window_limit_cooldown_s",
+        "proactive_rotate_after_s",
+        "max_failovers_per_turn",
+        "handoff_tail_chars",
+    ):
+        if num_k in raw and isinstance(raw[num_k], bool):
+            raise DagValidationError(f"failover.{num_k} cannot be a boolean")
+    try:
+        default_cooldown_s = float(raw.get("default_cooldown_s", 1800.0))
+        window_limit_cooldown_s = float(raw.get("window_limit_cooldown_s", 18000.0))
+        proactive_rotate_after_s = float(raw.get("proactive_rotate_after_s", 16200.0))
+        max_failovers_per_turn = int(raw.get("max_failovers_per_turn", 3))
+        handoff_tail_chars = int(raw.get("handoff_tail_chars", 2500))
+    except (TypeError, ValueError) as exc:
+        raise DagValidationError(f"Invalid numeric field in 'failover': {exc}") from exc
+    if (
+        not all(math.isfinite(x) for x in (default_cooldown_s, window_limit_cooldown_s, proactive_rotate_after_s))
+        or default_cooldown_s <= 0
+        or window_limit_cooldown_s <= 0
+        or proactive_rotate_after_s < 0
+        or max_failovers_per_turn < 0
+        or handoff_tail_chars < 0
+    ):
+        raise DagValidationError(
+            "failover timings must be finite (cooldowns > 0, proactive_rotate_after_s/max_failovers_per_turn/handoff_tail_chars >= 0)"
+        )
+    disjoint_mode = str(raw.get("preserve_critic_family_disjoint", "prefer")).strip().lower()
+    if disjoint_mode not in {"prefer", "strict", "off"}:
+        raise DagValidationError(
+            f"failover.preserve_critic_family_disjoint must be 'prefer', 'strict', or 'off', got {disjoint_mode!r}"
+        )
+    peers_raw = raw.get("peers") or {}
+    if not isinstance(peers_raw, dict):
+        raise DagValidationError("'failover.peers' must be a JSON object mapping tier/profile names to fallback lists")
+    peers: dict[str, tuple[FallbackTarget, ...]] = {}
+    for k, v in peers_raw.items():
+        key = str(k).strip().lower()
+        if not key:
+            raise DagValidationError("failover.peers keys must be non-empty strings")
+        peers[key] = _parse_fallback_targets(v, owner=f"failover.peers.{key}")
+    return FailoverConfig(
+        enabled=_flag(raw, "enabled", True),
+        auto_peers=_flag(raw, "auto_peers", True),
+        default_cooldown_s=default_cooldown_s,
+        window_limit_cooldown_s=window_limit_cooldown_s,
+        proactive_rotate_after_s=proactive_rotate_after_s,
+        max_failovers_per_turn=max_failovers_per_turn,
+        failover_on_transient_exhausted=_flag(raw, "failover_on_transient_exhausted", True),
+        preserve_critic_family_disjoint=disjoint_mode,
+        sticky_lane_switch=_flag(raw, "sticky_lane_switch", True),
+        handoff_tail_chars=handoff_tail_chars,
+        peers=peers,
+    )
+
+
 def _parse_role(
     raw: dict[str, Any] | None,
     *,
@@ -680,6 +1259,11 @@ def _parse_role(
     lenses = _skill_set("lens_skills", DEFAULT_ROLE_LENSES, (inherit.lens_skills, inherit.lens_names) if inherit else None)
     # A skill that is always preloaded need not also be offered as a lens.
     lens_pairs = [(p, n) for p, n in zip(*lenses) if p not in skills[0]]
+    fallbacks = (
+        _parse_fallback_targets(raw.get("fallbacks"), owner=f"Role {role_name!r} fallbacks")
+        if "fallbacks" in raw
+        else (inherit.fallbacks if inherit is not None else ())
+    )
     return RoleConfig(
         provider=provider,
         model=str(raw.get("model", "")),
@@ -696,6 +1280,7 @@ def _parse_role(
         skill_names=skills[1],
         lens_skills=tuple(p for p, _ in lens_pairs),
         lens_names=tuple(n for _, n in lens_pairs),
+        fallbacks=fallbacks,
     )
 
 
@@ -731,6 +1316,354 @@ def _parse_steal_config(raw: Any, *, base_dir: Path, repo_dir: Path, check_files
         template_file=template,
         create_tickets=_flag(raw, "create_tickets", False),
         max_concurrent=max_conc,
+    )
+
+
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HOLDOUT_FORBIDDEN_RAW_KEYS = frozenset({"secret_key", "key", "hmac_key", "raw_key", "vault_key", "secret"})
+_VALID_VAULT_PARTITIONS = frozenset({"holdout", "reserve"})
+_VALID_REUSE_PROTOCOLS = frozenset({"halt_on_k", "continue_after_k"})
+_REUSE_BUDGET_KEYS = frozenset(
+    {
+        "max_promotions",
+        "max_queries",
+        "global_max_queries",
+        "global_max_promotions",
+        "n_items",
+        "eps",
+        "min_margin",
+        "delta",
+        "alpha",
+        "sigma2",
+        "paired_variance",
+        "protocol",
+        "bits_per_query",
+        "feedback_bits",
+        "value_range",
+        "score_range",
+        "binary_paired",
+        "mode",
+        "two_sided",
+        "continuous_scores",
+        "n_metrics",
+        "warn_ratio",
+        "warn_fraction",
+    }
+)
+_HOLDOUT_VAULT_KEYS = frozenset({"vault_dir", "key_env", "key_file", "partition", "fail_closed", "reuse_budget"}) | _REUSE_BUDGET_KEYS
+
+
+def _strict_opt_int(raw: dict[str, Any], key: str, *, min_val: int = 1, owner: str) -> int | None:
+    if key not in raw or raw[key] is None:
+        return None
+    val = raw[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        raise DagValidationError(f"{owner}.{key} must be a non-bool integer >= {min_val}, got {val!r}")
+    return val
+
+
+def _strict_opt_float(raw: dict[str, Any], key: str, *, owner: str) -> float | None:
+    if key not in raw or raw[key] is None:
+        return None
+    val = raw[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise DagValidationError(f"{owner}.{key} must be a finite number (not bool), got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise DagValidationError(f"{owner}.{key} must be finite (no NaN/Inf), got {val!r}")
+    return fval
+
+
+def _resolve_no_symlink_path(
+    raw: Any,
+    *,
+    base_dir: Path,
+    repo_dir: Path,
+    label: str,
+    fallback_to_repo: bool = False,
+) -> Path:
+    if not isinstance(raw, (str, Path)) or not str(raw).strip():
+        raise DagValidationError(f"{label} must be a non-empty path string")
+    expanded = os.path.expandvars(str(raw).strip())
+    if expanded.startswith("~/"):
+        p = Path.home() / expanded[2:]
+    else:
+        p = Path(expanded)
+    if p.is_absolute():
+        cand = p
+    else:
+        cand_base = base_dir / p
+        if fallback_to_repo and not cand_base.exists() and not cand_base.is_symlink():
+            cand_repo = repo_dir / p
+            cand = cand_repo if (cand_repo.exists() or cand_repo.is_symlink()) else cand_base
+        else:
+            cand = cand_base
+    from .tournament import assert_no_symlink_components
+
+    try:
+        return assert_no_symlink_components(cand, label=label)
+    except ValueError as exc:
+        raise DagValidationError(str(exc)) from exc
+
+
+def _same_typed_value(a: Any, b: Any) -> bool:
+    return type(a) is type(b) and a == b  # noqa: E721
+
+
+def _resolve_aliased_value(raw: dict[str, Any], primary: str, alias: str, *, owner: str) -> Any:
+    has_p = primary in raw and raw[primary] is not None
+    has_a = alias in raw and raw[alias] is not None
+    if has_p and has_a and not _same_typed_value(raw[primary], raw[alias]):
+        raise DagValidationError(f"{owner}: conflicting values for {primary!r} and alias {alias!r}")
+    if has_p:
+        return raw[primary]
+    if has_a:
+        return raw[alias]
+    return None
+
+
+def _parse_reuse_budget_config(raw: Any, *, owner: str = "reuse_budget") -> ReuseBudgetConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise DagValidationError(f"'{owner}' must be a JSON object")
+    unknown = sorted(set(raw.keys()) - _REUSE_BUDGET_KEYS)
+    if unknown:
+        raise DagValidationError(f"{owner}: unknown key(s): {', '.join(unknown)}")
+    if not raw:
+        return None
+
+    protocol_raw = raw.get("protocol", "halt_on_k")
+    if not isinstance(protocol_raw, str) or protocol_raw.strip() not in _VALID_REUSE_PROTOCOLS:
+        raise DagValidationError(
+            f"{owner}.protocol must be one of {sorted(_VALID_REUSE_PROTOCOLS)}, got {protocol_raw!r}"
+        )
+    protocol = protocol_raw.strip()
+
+    promo_min = 0 if protocol == "continue_after_k" else 1
+    max_promotions = _strict_opt_int(raw, "max_promotions", min_val=promo_min, owner=owner)
+    max_queries = _strict_opt_int(raw, "max_queries", min_val=1, owner=owner)
+    global_max_queries = _strict_opt_int(raw, "global_max_queries", min_val=1, owner=owner)
+    global_max_promotions = _strict_opt_int(raw, "global_max_promotions", min_val=promo_min, owner=owner)
+    n_items = _strict_opt_int(raw, "n_items", min_val=1, owner=owner)
+
+    eps_val = _resolve_aliased_value(raw, "eps", "min_margin", owner=owner)
+    eps = _strict_opt_float({"eps": eps_val}, "eps", owner=owner) if eps_val is not None else None
+    delta_val = _resolve_aliased_value(raw, "delta", "alpha", owner=owner)
+    delta = _strict_opt_float({"delta": delta_val}, "delta", owner=owner) if delta_val is not None else 0.05
+    assert delta is not None
+    if delta <= 0.0 or delta >= 1.0:
+        raise DagValidationError(f"{owner}.delta must be strictly in (0, 1), got {delta!r}")
+
+    sigma2_val = _resolve_aliased_value(raw, "sigma2", "paired_variance", owner=owner)
+    sigma2 = _strict_opt_float({"sigma2": sigma2_val}, "sigma2", owner=owner) if sigma2_val is not None else None
+
+    bits_val = _resolve_aliased_value(raw, "bits_per_query", "feedback_bits", owner=owner)
+    bits_per_query = (
+        _strict_opt_int({"bits_per_query": bits_val}, "bits_per_query", min_val=1, owner=owner)
+        if bits_val is not None
+        else 1
+    )
+    assert bits_per_query is not None
+
+    range_val = _resolve_aliased_value(raw, "value_range", "score_range", owner=owner)
+    value_range = (
+        _strict_opt_float({"value_range": range_val}, "value_range", owner=owner) if range_val is not None else 2.0
+    )
+    assert value_range is not None
+    if value_range <= 0.0:
+        raise DagValidationError(f"{owner}.value_range must be positive, got {value_range!r}")
+
+    mode_raw = raw.get("mode")
+    if mode_raw is not None and (not isinstance(mode_raw, str) or mode_raw not in {"general", "binary_paired_one_sided"}):
+        raise DagValidationError(f"{owner}.mode must be 'general' or 'binary_paired_one_sided', got {mode_raw!r}")
+    has_bp = "binary_paired" in raw and raw["binary_paired"] is not None
+    if has_bp and not isinstance(raw["binary_paired"], bool):
+        raise DagValidationError(f"{owner}.binary_paired must be a JSON boolean")
+    if has_bp and mode_raw is not None:
+        if bool(raw["binary_paired"]) != (mode_raw == "binary_paired_one_sided"):
+            raise DagValidationError(f"{owner}: conflicting binary_paired={raw['binary_paired']!r} and mode={mode_raw!r}")
+    binary_paired = bool(raw["binary_paired"]) if has_bp else (mode_raw == "binary_paired_one_sided")
+
+    two_sided_raw = raw.get("two_sided")
+    if two_sided_raw is not None and not isinstance(two_sided_raw, bool):
+        raise DagValidationError(f"{owner}.two_sided must be a JSON boolean or null")
+    continuous_scores = _flag(raw, "continuous_scores", False)
+    n_metrics_val = _strict_opt_int(raw, "n_metrics", min_val=1, owner=owner)
+    n_metrics = n_metrics_val if n_metrics_val is not None else 1
+
+    warn_val = _resolve_aliased_value(raw, "warn_ratio", "warn_fraction", owner=owner)
+    warn_ratio = (
+        _strict_opt_float({"warn_ratio": warn_val}, "warn_ratio", owner=owner) if warn_val is not None else 0.80
+    )
+    assert warn_ratio is not None
+    if warn_ratio <= 0.0 or warn_ratio > 1.0:
+        raise DagValidationError(f"{owner}.warn_ratio must be in (0, 1], got {warn_ratio!r}")
+
+    cfg = ReuseBudgetConfig(
+        max_promotions=max_promotions,
+        max_queries=max_queries,
+        global_max_queries=global_max_queries,
+        global_max_promotions=global_max_promotions,
+        n_items=n_items,
+        eps=eps,
+        delta=delta,
+        sigma2=sigma2,
+        protocol=protocol,
+        bits_per_query=bits_per_query,
+        value_range=value_range,
+        binary_paired=binary_paired,
+        two_sided=two_sided_raw,
+        continuous_scores=continuous_scores,
+        n_metrics=n_metrics,
+        warn_ratio=warn_ratio,
+    )
+    # Any certified-only parameter requires the full certified triple (n_items, eps, max_promotions).
+    has_any_certified = (
+        n_items is not None
+        or eps is not None
+        or sigma2 is not None
+        or binary_paired
+        or bits_per_query != 1
+        or two_sided_raw is not None
+        or continuous_scores
+        or n_metrics != 1
+    )
+    if has_any_certified:
+        if n_items is None or eps is None or max_promotions is None:
+            raise DagValidationError(
+                f"{owner}: certified REUSE parameters require n_items, eps (min_margin), and max_promotions"
+            )
+        try:
+            cfg.compute_certified_budget()
+        except (ValueError, OverflowError) as exc:
+            raise DagValidationError(f"{owner}: invalid certified REUSE parameters: {exc}") from exc
+    return cfg
+
+
+def _parse_holdout_vault_config(
+    raw_vault: Any,
+    raw_top_budget: Any,
+    *,
+    base_dir: Path,
+    repo_dir: Path,
+    run_dir: Path,
+    add_dirs: tuple[Path, ...],
+    check_files: bool,
+) -> HoldoutVaultConfig | None:
+    if raw_vault is None:
+        if raw_top_budget is not None:
+            raise DagValidationError("Top-level 'reuse_budget' requires a 'holdout_vault' configuration")
+        return None
+    if not isinstance(raw_vault, dict):
+        raise DagValidationError("'holdout_vault' must be a JSON object")
+    for bad_k in sorted(_HOLDOUT_FORBIDDEN_RAW_KEYS & set(raw_vault.keys())):
+        raise DagValidationError(
+            f"holdout_vault.{bad_k} is forbidden: NEVER store raw vault keys in manifests; use 'key_env' or 'key_file'"
+        )
+    unknown = sorted(set(raw_vault.keys()) - _HOLDOUT_VAULT_KEYS)
+    if unknown:
+        raise DagValidationError(f"holdout_vault: unknown key(s): {', '.join(unknown)}")
+    if "vault_dir" not in raw_vault or raw_vault["vault_dir"] is None:
+        raise DagValidationError("holdout_vault requires 'vault_dir'")
+    vault_dir = _resolve_no_symlink_path(
+        raw_vault["vault_dir"],
+        base_dir=base_dir,
+        repo_dir=repo_dir,
+        label="holdout_vault.vault_dir",
+        fallback_to_repo=False,
+    )
+    if repo_dir.is_relative_to(vault_dir) or vault_dir.is_relative_to(repo_dir):
+        raise DagValidationError("holdout_vault.vault_dir must not overlap repo_dir")
+    if run_dir.is_relative_to(vault_dir) or vault_dir.is_relative_to(run_dir):
+        raise DagValidationError("holdout_vault.vault_dir must not overlap run_dir")
+    for ad in add_dirs:
+        ad_res = ad.resolve()
+        if vault_dir.is_relative_to(ad_res) or ad_res.is_relative_to(vault_dir):
+            raise DagValidationError(
+                f"holdout_vault.vault_dir ({vault_dir}) must stay outside agent add_dirs ({ad})"
+            )
+    if vault_dir.exists() and not vault_dir.is_dir():
+        raise DagValidationError(f"holdout_vault.vault_dir is not a directory: {vault_dir}")
+    if check_files and not vault_dir.is_dir():
+        raise DagValidationError(f"holdout_vault.vault_dir does not exist: {vault_dir}")
+
+    key_env_raw = raw_vault.get("key_env")
+    key_env: str | None = None
+    if key_env_raw is not None:
+        if not isinstance(key_env_raw, str) or not _ENV_VAR_NAME_RE.fullmatch(key_env_raw.strip()):
+            raise DagValidationError(
+                f"holdout_vault.key_env must be a valid environment variable name, got {key_env_raw!r}"
+            )
+        key_env = key_env_raw.strip()
+
+    key_file_raw = raw_vault.get("key_file")
+    key_file: Path | None = None
+    if key_file_raw is not None:
+        key_file = _resolve_no_symlink_path(
+            key_file_raw,
+            base_dir=base_dir,
+            repo_dir=repo_dir,
+            label="holdout_vault.key_file",
+            fallback_to_repo=False,
+        )
+        if key_file.is_relative_to(repo_dir) or repo_dir.is_relative_to(key_file):
+            raise DagValidationError("holdout_vault.key_file must stay outside repo_dir")
+        if key_file.is_relative_to(run_dir) or run_dir.is_relative_to(key_file):
+            raise DagValidationError("holdout_vault.key_file must stay outside run_dir")
+        for ad in add_dirs:
+            ad_res = ad.resolve()
+            if key_file.is_relative_to(ad_res) or ad_res.is_relative_to(key_file):
+                raise DagValidationError(
+                    f"holdout_vault.key_file ({key_file}) must stay outside agent add_dirs ({ad})"
+                )
+        if key_file.exists() and not key_file.is_file():
+            raise DagValidationError(f"holdout_vault.key_file is not a regular file: {key_file}")
+        if check_files and not key_file.is_file():
+            raise DagValidationError(f"holdout_vault.key_file does not exist: {key_file}")
+
+    if key_env is not None and key_file is not None:
+        raise DagValidationError("Specify at most one of holdout_vault.key_env or holdout_vault.key_file")
+
+    part_raw = raw_vault.get("partition", "holdout")
+    if not isinstance(part_raw, str) or part_raw.strip() not in _VALID_VAULT_PARTITIONS:
+        raise DagValidationError(
+            f"holdout_vault.partition must be one of {sorted(_VALID_VAULT_PARTITIONS)}, got {part_raw!r}"
+        )
+    partition = part_raw.strip()
+    fail_closed = _flag(raw_vault, "fail_closed", True)
+
+    # Combine nested holdout_vault.reuse_budget, inline reuse_budget keys, and optional top-level reuse_budget.
+    merged_rb: dict[str, Any] = {}
+    sources: list[tuple[str, dict[str, Any]]] = []
+    if raw_top_budget is not None:
+        if not isinstance(raw_top_budget, dict):
+            raise DagValidationError("'reuse_budget' must be a JSON object")
+        sources.append(("reuse_budget", raw_top_budget))
+    nested_rb = raw_vault.get("reuse_budget")
+    if nested_rb is not None:
+        if not isinstance(nested_rb, dict):
+            raise DagValidationError("'holdout_vault.reuse_budget' must be a JSON object")
+        sources.append(("holdout_vault.reuse_budget", nested_rb))
+    inline_rb = {k: raw_vault[k] for k in _REUSE_BUDGET_KEYS if k in raw_vault}
+    if inline_rb:
+        sources.append(("holdout_vault", inline_rb))
+    for src_name, src_dict in sources:
+        for k, v in src_dict.items():
+            if k in merged_rb and not _same_typed_value(merged_rb[k], v):
+                raise DagValidationError(
+                    f"Conflicting REUSE budget parameter {k!r} in {src_name}: {merged_rb[k]!r} vs {v!r}"
+                )
+            merged_rb[k] = v
+
+    reuse_budget = _parse_reuse_budget_config(merged_rb or None, owner="holdout_vault.reuse_budget")
+    return HoldoutVaultConfig(
+        vault_dir=vault_dir,
+        key_env=key_env,
+        key_file=key_file,
+        partition=partition,
+        reuse_budget=reuse_budget,
+        fail_closed=fail_closed,
     )
 
 
@@ -819,6 +1752,12 @@ def load_dag_spec(
     check_files: bool = True,
     async_reviews_for: Callable[[Path], bool] | None = None,
     survey_for: Callable[[Path], bool] | None = None,
+    defense_audit_on_kill_for: Callable[[Path], bool] | None = None,
+    defense_calibration_path_for: Callable[[Path], Path | str | None] | None = None,
+    defense_calibration_cli_explicit: bool = False,
+    defense_calibration_saved_manifest_for: Callable[[Path], Path | None] | None = None,
+    resume: bool = False,
+    tickets_override: dict[str, Any] | None = None,
 ) -> DagSpec:
     """Parse and strictly validate a DAG manifest from a JSON file path or dict."""
     source_path: Path | None = None
@@ -845,6 +1784,177 @@ def load_dag_spec(
     repo_dir = _resolve_path(repo_raw, base_dir=eff_base, repo_dir=eff_base)
     if check_files and not repo_dir.is_dir():
         raise DagValidationError(f"repo_dir does not exist: {repo_dir}")
+    resolved_manifest_dict: dict[str, Any] | None = None
+    if "from_tickets" in data and data["from_tickets"] is not None:
+        # Fast-path resume when run_dir is explicitly known: reload frozen snapshot BEFORE re-querying
+        # dynamic ticket selectors like `tk:ready` (whose tickets may all be closed after Run 1).
+        explicit_prelim_run: Path | None = None
+        if run_dir_override is not None:
+            explicit_prelim_run = run_dir_override.expanduser().resolve()
+        elif "run_dir" in data and data["run_dir"] is not None:
+            explicit_prelim_run = _resolve_path(data["run_dir"], base_dir=eff_base, repo_dir=eff_base)
+
+        frozen_loaded = False
+        if resume and explicit_prelim_run is not None:
+            frozen_path = explicit_prelim_run / "from_tickets.resolved.json"
+            if frozen_path.is_file():
+                try:
+                    frozen_data = json.loads(frozen_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise DagValidationError(f"Invalid frozen from_tickets snapshot {frozen_path}: {exc}") from exc
+                if not isinstance(frozen_data, dict):
+                    raise DagValidationError(f"Frozen snapshot {frozen_path} must be a JSON object")
+                data = frozen_data
+                resolved_manifest_dict = dict(frozen_data)
+                name = str(data.get("name", "")).strip() or "fast-agent-dag"
+                frozen_loaded = True
+
+        if not frozen_loaded:
+            ft = data["from_tickets"]
+            if isinstance(ft, str):
+                ft_dict: dict[str, Any] = {"selector": ft}
+            elif isinstance(ft, list):
+                ft_dict = {"ids": [str(x) for x in ft]}
+            elif isinstance(ft, dict):
+                ft_dict = dict(ft)
+            else:
+                raise DagValidationError("'from_tickets' must be a ticket selector string, list of IDs, or object")
+            from .tickets import build_dag_from_tickets, default_tk_run_dir, find_tickets_dir, load_tickets, parse_ticket_selector
+
+            tdir_ft = str(ft_dict.get("tickets_dir", ".tickets"))
+            find_tickets_dir(repo_dir, tdir_ft)  # enforce strict containment before reading anything
+            inc_closed = _flag(ft_dict, "include_closed", False)
+            all_tk = load_tickets(repo_dir, tickets_dir=tdir_ft)
+            if ft_dict.get("selector"):
+                eids = parse_ticket_selector(str(ft_dict["selector"]), all_tk, include_closed=inc_closed or resume)
+            elif ft_dict.get("tag"):
+                eids = parse_ticket_selector(f"tk:tag={ft_dict['tag']}", all_tk, include_closed=inc_closed or resume)
+            else:
+                raw_ids = ft_dict.get("ids") or ()
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    raise DagValidationError("'from_tickets' requires 'ids', 'selector', or 'tag'")
+                eids = [str(x) for x in raw_ids]
+
+            prelim_run = explicit_prelim_run if explicit_prelim_run is not None else default_tk_run_dir(repo_dir, eids)
+            frozen_path = prelim_run / "from_tickets.resolved.json"
+            if resume and frozen_path.is_file():
+                try:
+                    frozen_data = json.loads(frozen_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise DagValidationError(f"Invalid frozen from_tickets snapshot {frozen_path}: {exc}") from exc
+                if not isinstance(frozen_data, dict):
+                    raise DagValidationError(f"Frozen snapshot {frozen_path} must be a JSON object")
+                data = frozen_data
+                resolved_manifest_dict = dict(frozen_data)
+                name = str(data.get("name", "")).strip() or "fast-agent-dag"
+            else:
+                # Respect top-level audit/tickets overlays BEFORE rendering prompts so prompts match effective policy.
+                top_audit = data.get("audit") if isinstance(data.get("audit"), dict) else {}
+                eff_read_only = (
+                    _flag(top_audit, "forbid_repo_edits", False)
+                    if "forbid_repo_edits" in top_audit
+                    else _flag(ft_dict, "read_only", False)
+                )
+                top_tk = data.get("tickets")
+                eff_tk_enabled = _flag(ft_dict, "tickets_enabled", True)
+                eff_sync_status = _flag(ft_dict, "sync_status", True)
+                eff_sync_notes = _flag(ft_dict, "sync_notes", True)
+                eff_auto_close = _flag(ft_dict, "auto_close", False)
+                eff_agent_edits = _flag(ft_dict, "allow_agent_edits", False)
+                if isinstance(top_tk, bool):
+                    eff_tk_enabled = top_tk
+                elif isinstance(top_tk, dict):
+                    eff_tk_enabled = _flag(top_tk, "enabled", eff_tk_enabled)
+                    eff_sync_status = _flag(top_tk, "sync_status", eff_sync_status)
+                    eff_sync_notes = _flag(top_tk, "sync_notes", eff_sync_notes)
+                    eff_auto_close = _flag(top_tk, "auto_close", eff_auto_close)
+                    eff_agent_edits = _flag(top_tk, "allow_agent_edits", eff_agent_edits)
+                if tickets_override:
+                    if "enabled" in tickets_override:
+                        eff_tk_enabled = bool(tickets_override["enabled"])
+                    if "auto_close" in tickets_override:
+                        eff_auto_close = bool(tickets_override["auto_close"])
+                compiled, _ = build_dag_from_tickets(
+                    repo_dir,
+                    eids,
+                    run_dir=prelim_run,
+                    tickets_dir=tdir_ft,
+                    include_deps=_flag(ft_dict, "include_deps", True),
+                    include_children=_flag(ft_dict, "include_children", True),
+                    include_closed=inc_closed,
+                    include_parent_gate=_flag(ft_dict, "include_parent_gate", True),
+                    provider=str(ft_dict.get("provider", "agy")),
+                    model=str(ft_dict["model"]) if ft_dict.get("model") else None,
+                    workflow_mode=_flag(ft_dict, "workflow_mode", False),
+                    plan_enabled=_flag(ft_dict, "plan_enabled", True),
+                    review_enabled=_flag(ft_dict, "review_enabled", True),
+                    fresh_confirm=_flag(ft_dict, "fresh_confirm", False),
+                    steal_enabled=_flag(ft_dict, "steal_enabled", False),
+                    read_only=eff_read_only,
+                    tickets_enabled=eff_tk_enabled,
+                    sync_status=eff_sync_status,
+                    sync_notes=eff_sync_notes,
+                    auto_close=eff_auto_close,
+                    allow_agent_edits=eff_agent_edits,
+                    require_review_anchors=_flag(ft_dict, "require_review_anchors", True),
+                    prompts_as_files=False,
+                )
+                # Overlay explicit manifest keys on top of compiled ticket defaults, normalizing all relative paths
+                # to absolute paths so <run_dir>/from_tickets.resolved.json reloads cleanly from any base_dir.
+                merged = dict(compiled)
+                for k, v in data.items():
+                    if k == "from_tickets":
+                        continue
+                    if k in {"models", "concurrency", "audit", "steal", "tickets", "watchdog", "hw_park"} and isinstance(v, dict) and isinstance(merged.get(k), dict):
+                        merged[k] = {**merged[k], **v}
+                    else:
+                        merged[k] = v
+                merged["repo_dir"] = str(repo_dir)
+                merged["run_dir"] = str(prelim_run)
+                for pkey in ("plan_path", "planner_template_file", "review_template_file", "fixer_template_file"):
+                    if merged.get(pkey):
+                        merged[pkey] = str(_resolve_path(merged[pkey], base_dir=eff_base, repo_dir=repo_dir))
+                for lkey in ("skill_dirs", "add_dirs"):
+                    if merged.get(lkey):
+                        merged[lkey] = [str(_resolve_path(d, base_dir=eff_base, repo_dir=repo_dir)) for d in _strings(merged, lkey)]
+                if isinstance(merged.get("steal"), dict) and merged["steal"].get("template_file"):
+                    merged["steal"] = {
+                        **merged["steal"],
+                        "template_file": str(_resolve_path(merged["steal"]["template_file"], base_dir=eff_base, repo_dir=repo_dir)),
+                    }
+                if isinstance(merged.get("holdout_vault"), dict):
+                    hv_m = dict(merged["holdout_vault"])
+                    for hv_pk in ("vault_dir", "key_file"):
+                        if hv_m.get(hv_pk):
+                            hv_m[hv_pk] = str(
+                                _resolve_no_symlink_path(
+                                    hv_m[hv_pk],
+                                    base_dir=eff_base,
+                                    repo_dir=repo_dir,
+                                    label=f"holdout_vault.{hv_pk}",
+                                )
+                            )
+                    merged["holdout_vault"] = hv_m
+                if isinstance(merged.get("audit"), dict) and merged["audit"].get("defense_calibration_path"):
+                    merged["audit"] = {
+                        **merged["audit"],
+                        "defense_calibration_path": str(
+                            _resolve_no_symlink_path(
+                                merged["audit"]["defense_calibration_path"],
+                                base_dir=eff_base,
+                                repo_dir=repo_dir,
+                                label="audit.defense_calibration_path",
+                                fallback_to_repo=True,
+                            )
+                        ),
+                    }
+                data = merged
+                resolved_manifest_dict = dict(merged)
+                name = str(data.get("name", "")).strip() or "fast-agent-dag"
+
+    from .tournament import expand_variant_manifest
+
+    data = expand_variant_manifest(data, base_dir=eff_base, repo_dir=repo_dir)
 
     if run_dir_override is not None:
         run_dir = run_dir_override.expanduser().resolve()
@@ -930,6 +2040,32 @@ def load_dag_spec(
     conc_raw = data.get("concurrency", {})
     if not isinstance(conc_raw, dict):
         raise DagValidationError("concurrency must be a JSON object")
+    audit_raw = data.get("audit", {})
+    if not isinstance(audit_raw, dict):
+        raise DagValidationError("audit must be a JSON object")
+    has_conc_sc = "short_circuit_failed_pre_audit" in conc_raw
+    has_audit_sc = "short_circuit_failed_pre_audit" in audit_raw
+    if has_conc_sc and has_audit_sc:
+        c_sc = _flag(conc_raw, "short_circuit_failed_pre_audit", False)
+        a_sc = _flag(audit_raw, "short_circuit_failed_pre_audit", False)
+        if c_sc != a_sc:
+            raise DagValidationError(
+                "Conflicting values for concurrency.short_circuit_failed_pre_audit "
+                "and audit.short_circuit_failed_pre_audit"
+            )
+        short_circuit_failed_pre_audit = c_sc
+    elif has_conc_sc:
+        short_circuit_failed_pre_audit = _flag(conc_raw, "short_circuit_failed_pre_audit", False)
+    elif has_audit_sc:
+        short_circuit_failed_pre_audit = _flag(audit_raw, "short_circuit_failed_pre_audit", False)
+    else:
+        short_circuit_failed_pre_audit = False
+    raw_fix_reset_scope = conc_raw.get("fix_reset_scope", "semantic_only")
+    if not isinstance(raw_fix_reset_scope, str) or raw_fix_reset_scope not in VALID_FIX_RESET_SCOPES:
+        raise DagValidationError(
+            f"concurrency.fix_reset_scope must be one of {sorted(VALID_FIX_RESET_SCOPES)}, "
+            f"got {raw_fix_reset_scope!r}"
+        )
     concurrency = ConcurrencyConfig(
         max_plan=int(conc_raw.get("max_plan", 3)),
         max_exec=int(conc_raw.get("max_exec", 6)),
@@ -939,6 +2075,15 @@ def load_dag_spec(
         recheck_after_fix=_flag(conc_raw, "recheck_after_fix", True),
         abort_on_plan_abort=_flag(conc_raw, "abort_on_plan_abort", False),
         review_gating=str(conc_raw.get("review_gating", "declared")),
+        fresh_confirm_gates=_flag(conc_raw, "fresh_confirm_gates", False),
+        fix_reset_every=validate_fix_reset_every(
+            conc_raw.get("fix_reset_every", 0), field_name="concurrency.fix_reset_every"
+        ),
+        fix_reset_scope=raw_fix_reset_scope,
+        det_fix_reset_every=validate_fix_reset_every(
+            conc_raw.get("det_fix_reset_every", 3), field_name="concurrency.det_fix_reset_every"
+        ),
+        short_circuit_failed_pre_audit=short_circuit_failed_pre_audit,
     )
     if concurrency.review_gating not in {"declared", "none"}:
         raise DagValidationError("concurrency.review_gating must be 'declared' or 'none'")
@@ -954,9 +2099,72 @@ def load_dag_spec(
     if concurrency.max_fix_rounds < 0:
         raise DagValidationError("concurrency.max_fix_rounds must be >= 0")
 
-    audit_raw = data.get("audit", {})
-    if not isinstance(audit_raw, dict):
-        raise DagValidationError("audit must be a JSON object")
+    manifest_defense_on_kill = _flag(audit_raw, "defense_audit_on_kill", False)
+    cli_defense_on_kill = bool(defense_audit_on_kill_for and defense_audit_on_kill_for(run_dir))
+
+    manifest_cal_raw = audit_raw.get("defense_calibration_path")
+    manifest_cal_path: Path | None = (
+        _resolve_no_symlink_path(
+            manifest_cal_raw,
+            base_dir=eff_base,
+            repo_dir=repo_dir,
+            label="audit.defense_calibration_path",
+            fallback_to_repo=True,
+        )
+        if manifest_cal_raw is not None
+        else None
+    )
+    cli_cal_raw = defense_calibration_path_for(run_dir) if defense_calibration_path_for else None
+    cli_cal_path: Path | None = (
+        _resolve_no_symlink_path(
+            cli_cal_raw,
+            base_dir=Path.cwd().resolve(),
+            repo_dir=repo_dir,
+            label="--defense-calibration",
+            fallback_to_repo=False,
+        )
+        if cli_cal_raw is not None
+        else None
+    )
+    if cli_cal_path is not None:
+        if not resume or defense_calibration_cli_explicit:
+            eff_cal_path: Path | None = cli_cal_path
+            eff_cal_cli = cli_cal_path != manifest_cal_path
+        else:
+            saved_manifest_cal = (
+                defense_calibration_saved_manifest_for(run_dir)
+                if defense_calibration_saved_manifest_for is not None
+                else None
+            )
+            if manifest_cal_path == saved_manifest_cal:
+                eff_cal_path = cli_cal_path
+                eff_cal_cli = True
+            else:
+                # Manifest was edited while resuming without explicit CLI override: let manifest drive
+                # input_digest so validate_resume() fails closed symmetrically.
+                eff_cal_path = manifest_cal_path
+                eff_cal_cli = False
+    else:
+        eff_cal_path = manifest_cal_path
+        eff_cal_cli = False
+
+    if eff_cal_path is not None and (check_files or eff_cal_path.exists()):
+        from .defense_audit import load_negative_control_calibration
+
+        try:
+            load_negative_control_calibration(eff_cal_path)
+        except (ValueError, OSError) as exc:
+            raise DagValidationError(f"Invalid defense calibration file: {exc}") from exc
+
+    raw_witness_timeout = audit_raw.get("defense_witness_timeout_s", 60)
+    if isinstance(raw_witness_timeout, bool) or not isinstance(raw_witness_timeout, int) or raw_witness_timeout < 1:
+        raise DagValidationError(
+            f"audit.defense_witness_timeout_s must be a positive integer (not bool), got {raw_witness_timeout!r}"
+        )
+    raw_witness_cmd = _strings(audit_raw, "defense_witness_cmd")
+    if any(not tok.strip() for tok in raw_witness_cmd):
+        raise DagValidationError("audit.defense_witness_cmd entries must be non-empty strings")
+
     audit = AuditPolicy(
         forbid_repo_edits=_flag(audit_raw, "forbid_repo_edits", True),
         allow_git_paths=_strings(audit_raw, "allow_git_paths"),
@@ -965,6 +2173,20 @@ def load_dag_spec(
         fail_closed_on_hard_invariants=_flag(audit_raw, "fail_closed_on_hard_invariants", True),
         verify_cmd=_strings(audit_raw, "verify_cmd"),
         verify_timeout_s=int(audit_raw.get("verify_timeout_s", 120)),
+        require_review_anchors=_flag(audit_raw, "require_review_anchors", False),
+        enforce_capability_parity=_flag(audit_raw, "enforce_capability_parity", False),
+        defense_audit_on_kill=manifest_defense_on_kill or cli_defense_on_kill,
+        defense_audit_on_kill_cli=(not manifest_defense_on_kill) and cli_defense_on_kill,
+        defense_audit_require_anchors=_flag(audit_raw, "defense_audit_require_anchors", True),
+        defense_audit_enforce_capability_parity=_flag(audit_raw, "defense_audit_enforce_capability_parity", True),
+        defense_audit_enforce_family_disjoint=_flag(audit_raw, "defense_audit_enforce_family_disjoint", True),
+        defense_audit_strict_family_attestation=_flag(audit_raw, "defense_audit_strict_family_attestation", False),
+        defense_calibration_path=eff_cal_path,
+        defense_calibration_path_cli=eff_cal_cli,
+        defense_calibration_manifest_path=manifest_cal_path,
+        defense_witness_cmd=raw_witness_cmd,
+        defense_witness_timeout_s=raw_witness_timeout,
+        defense_monitor_enabled=_flag(audit_raw, "defense_monitor_enabled", False),
     )
 
     if audit.verify_timeout_s <= 0:
@@ -1013,6 +2235,35 @@ def load_dag_spec(
         timeout_s = int(item.get("timeout_s", executor.timeout_s))
         if timeout_s <= 0:
             raise DagValidationError(f"Node {nid!r}: timeout_s must be > 0, got {timeout_s}")
+        raw_meta = item.get("metadata", {})
+        if raw_meta is None:
+            raw_meta = {}
+        if not isinstance(raw_meta, dict):
+            raise DagValidationError(f"Node {nid!r}: metadata must be a JSON object")
+        if "defense_audit_on_kill" in raw_meta and raw_meta["defense_audit_on_kill"] is not None:
+            if not isinstance(raw_meta["defense_audit_on_kill"], bool):
+                raise DagValidationError(f"Node {nid!r}: metadata.defense_audit_on_kill must be a JSON boolean")
+        for wt_meta_key in ("worktree", "worktree_dir"):
+            if wt_meta_key in raw_meta and raw_meta[wt_meta_key] is not None:
+                if (
+                    not isinstance(raw_meta[wt_meta_key], str)
+                    or not raw_meta[wt_meta_key].strip()
+                    or "\x00" in raw_meta[wt_meta_key]
+                ):
+                    raise DagValidationError(
+                        f"Node {nid!r}: metadata.{wt_meta_key} must be a non-empty string without NUL bytes"
+                    )
+        raw_node_wt = item.get("worktree", item.get("worktree_dir"))
+        if raw_node_wt is not None:
+            if not isinstance(raw_node_wt, str) or not raw_node_wt.strip() or "\x00" in raw_node_wt:
+                raise DagValidationError(f"Node {nid!r}: worktree must be a non-empty string without NUL bytes")
+            node_wt: Path | None = _resolve_path(raw_node_wt.strip(), base_dir=eff_base, repo_dir=repo_dir)
+        else:
+            node_wt = None
+        raw_prio = item.get("priority", item.get("prio", 10))
+        if isinstance(raw_prio, bool) or not isinstance(raw_prio, int):
+            raise DagValidationError(f"Node {nid!r}: priority must be an integer, got {raw_prio!r}")
+        node_prio = int(raw_prio)
         nodes_list.append(
             NodeSpec(
                 id=nid,
@@ -1022,17 +2273,24 @@ def load_dag_spec(
                 prompt_text=ptext,
                 command=cmd,
                 wave=int(item.get("wave", 0)),
-                priority=int(item.get("priority", item.get("prio", 10))),
-                tickets=tuple(str(t) for t in item.get("tickets", ())),
+                priority=node_prio,
+                tickets=_strings(item, "tickets"),
                 hard_deps=hard_deps,
                 soft_deps=soft_deps,
                 wait_review_of=wait_rev,
                 plan_after=plan_after,
                 wait_plan_before_exec=_flag(item, "wait_plan_before_exec", True),
                 timeout_s=timeout_s,
+                fresh_confirm=_flag(item, "fresh_confirm", False),
+                defense_audit_on_kill=(
+                    _flag(item, "defense_audit_on_kill", False)
+                    if "defense_audit_on_kill" in item and item["defense_audit_on_kill"] is not None
+                    else None
+                ),
                 steal_enabled=_flag(item, "steal_enabled", False) if "steal_enabled" in item else None,
                 verify_cmd=_strings(item, "verify_cmd"),
-                metadata=dict(item.get("metadata", {})),
+                metadata=dict(raw_meta),
+                worktree=node_wt,
             )
         )
 
@@ -1098,6 +2356,13 @@ def load_dag_spec(
                 extra_roots=skill_dirs,
             )
             skill_names = _strings(lraw, "skill_names") or resolved_names
+            raw_lane_wt = lraw.get("worktree", lraw.get("worktree_dir"))
+            if raw_lane_wt is not None:
+                if not isinstance(raw_lane_wt, str) or not raw_lane_wt.strip() or "\x00" in raw_lane_wt:
+                    raise DagValidationError(f"Lane {lid!r}: worktree must be a non-empty string without NUL bytes")
+                lane_wt: Path | None = _resolve_path(raw_lane_wt.strip(), base_dir=eff_base, repo_dir=repo_dir)
+            else:
+                lane_wt = None
 
             lanes_list.append(
                 LaneSpec(
@@ -1107,6 +2372,7 @@ def load_dag_spec(
                     fork_from=base.lower() if base else None,
                     skills=skill_paths,
                     skill_names=skill_names,
+                    worktree=lane_wt,
                     planner=_parse_role(
                         lraw.get("planner"),
                         role_name=f"lane.{lid}.planner",
@@ -1194,6 +2460,8 @@ def load_dag_spec(
             if not isinstance(value, bool) or (value and role is None):
                 raise DagValidationError(f"Node {node.id!r}: {key} requires a boolean and an available role when enabled")
             flags[key] = value
+        if node.fresh_confirm and (not flags["review_enabled"] or effective["review_enabled"] is None):
+            raise DagValidationError(f"Node {node.id!r}: fresh_confirm requires review_enabled=true and a configured reviewer")
         nodes_list[i] = replace(node, **flags, timeout_s=int(raw_node.get("timeout_s", ex.timeout_s)))
 
     nodes_tuple = tuple(nodes_list)
@@ -1240,6 +2508,142 @@ def load_dag_spec(
     add_dirs = tuple(_resolve_path(d, base_dir=eff_base, repo_dir=repo_dir) for d in _strings(data, "add_dirs"))
     steal = _parse_steal_config(data.get("steal"), base_dir=eff_base, repo_dir=repo_dir, check_files=check_files)
 
+    wd_raw = data.get("watchdog") or {}
+    if not isinstance(wd_raw, dict):
+        raise DagValidationError("'watchdog' must be a JSON object")
+    watchdog = WatchdogConfig(
+        enabled=_flag(wd_raw, "enabled", False),
+        soft_stall_s=float(wd_raw.get("soft_stall_s", 180.0)),
+        poll_s=float(wd_raw.get("poll_s", 5.0)),
+        max_nudges=int(wd_raw.get("max_nudges", 1)),
+        check_fast_worker=_flag(wd_raw, "check_fast_worker", True),
+    )
+    if watchdog.soft_stall_s <= 0 or watchdog.poll_s <= 0 or watchdog.max_nudges < 0:
+        raise DagValidationError("watchdog timings must be positive and max_nudges >= 0")
+
+    hw_park_raw = data.get("hw_park")
+    if hw_park_raw is None:
+        hw_park = HwParkConfig()
+    elif isinstance(hw_park_raw, bool):
+        hw_park = HwParkConfig(enabled=hw_park_raw)
+    elif isinstance(hw_park_raw, dict):
+        raw_profiles = hw_park_raw.get("park_profiles")
+        if raw_profiles is None:
+            profiles = DEFAULT_HW_PARK_PROFILES
+        else:
+            if not isinstance(raw_profiles, list) or not all(isinstance(p, str) and p.strip() for p in raw_profiles):
+                raise DagValidationError("'hw_park.park_profiles' must be a list of non-empty strings")
+            profiles = tuple(dict.fromkeys(p.strip().lower() for p in raw_profiles))
+        try:
+            for num_k in (
+                "sync_threshold_s",
+                "auto_park_after_s",
+                "poll_s",
+                "max_wait_s",
+                "max_park_cycles",
+                "log_tail_bytes",
+                "base_fw_priority",
+            ):
+                if num_k in hw_park_raw and isinstance(hw_park_raw[num_k], bool):
+                    raise TypeError(f"{num_k} cannot be a boolean")
+            if "base_fw_priority" in hw_park_raw and (
+                isinstance(hw_park_raw["base_fw_priority"], bool)
+                or not isinstance(hw_park_raw["base_fw_priority"], int)
+            ):
+                raise TypeError("base_fw_priority must be an integer")
+            sync_threshold_s = float(hw_park_raw.get("sync_threshold_s", 60.0))
+            auto_park_after_s = float(hw_park_raw.get("auto_park_after_s", 45.0))
+            poll_s = float(hw_park_raw.get("poll_s", 5.0))
+            max_wait_s = float(hw_park_raw.get("max_wait_s", 14400.0))
+            max_park_cycles = int(hw_park_raw.get("max_park_cycles", 8))
+            log_tail_bytes = int(hw_park_raw.get("log_tail_bytes", 4096))
+            base_fw_priority = int(hw_park_raw.get("base_fw_priority", 0))
+        except (TypeError, ValueError) as exc:
+            raise DagValidationError(f"Invalid numeric field in 'hw_park': {exc}") from exc
+        allow_negative_fw_priority = _flag(hw_park_raw, "allow_negative_fw_priority", False)
+        if base_fw_priority < 0 and not allow_negative_fw_priority:
+            raise DagValidationError(
+                "hw_park.base_fw_priority < 0 requires hw_park.allow_negative_fw_priority=true"
+            )
+        hw_park = HwParkConfig(
+            enabled=_flag(hw_park_raw, "enabled", True),
+            park_profiles=profiles,
+            sync_threshold_s=sync_threshold_s,
+            auto_park_after_s=auto_park_after_s,
+            poll_s=poll_s,
+            max_wait_s=max_wait_s,
+            max_park_cycles=max_park_cycles,
+            log_tail_bytes=log_tail_bytes,
+            base_fw_priority=base_fw_priority,
+            allow_negative_fw_priority=allow_negative_fw_priority,
+        )
+    else:
+        raise DagValidationError("'hw_park' must be a boolean or JSON object")
+    if (
+        not all(math.isfinite(x) for x in (hw_park.sync_threshold_s, hw_park.auto_park_after_s, hw_park.poll_s, hw_park.max_wait_s))
+        or hw_park.sync_threshold_s < 0
+        or hw_park.auto_park_after_s <= 0
+        or hw_park.poll_s <= 0
+        or hw_park.max_wait_s <= 0
+        or hw_park.max_park_cycles < 1
+        or hw_park.log_tail_bytes < 0
+    ):
+        raise DagValidationError("hw_park timings must be finite and positive (sync_threshold_s/log_tail_bytes >= 0, max_park_cycles >= 1)")
+
+    failover_cfg = _parse_failover_config(data.get("failover"))
+
+    tk_raw = data.get("tickets")
+    if tk_raw is None:
+        tickets_cfg = TicketSyncConfig()
+    elif isinstance(tk_raw, bool):
+        tickets_cfg = TicketSyncConfig(enabled=tk_raw)
+    elif isinstance(tk_raw, dict):
+        tdir_str = str(tk_raw.get("tickets_dir", ".tickets")).strip()
+        tickets_cfg = TicketSyncConfig(
+            enabled=_flag(tk_raw, "enabled", True),
+            tickets_dir=tdir_str,
+            sync_status=_flag(tk_raw, "sync_status", True),
+            sync_notes=_flag(tk_raw, "sync_notes", True),
+            auto_close=_flag(tk_raw, "auto_close", False),
+            allow_agent_edits=_flag(tk_raw, "allow_agent_edits", False),
+            redact_home_paths=_flag(tk_raw, "redact_home_paths", True),
+        )
+    else:
+        raise DagValidationError("'tickets' must be a boolean or JSON object")
+
+    if tickets_override:
+        ov: dict[str, Any] = {}
+        for k in ("enabled", "sync_status", "sync_notes", "auto_close", "allow_agent_edits", "redact_home_paths"):
+            if k in tickets_override and tickets_override[k] is not None:
+                ov[k] = bool(tickets_override[k])
+        if ov:
+            tickets_cfg = replace(tickets_cfg, **ov)
+
+    if tickets_cfg.enabled:
+        from .tickets import find_tickets_dir, load_tickets
+
+        tdir_resolved = find_tickets_dir(repo_dir, tickets_cfg.tickets_dir)
+        for n in nodes_tuple:
+            for tid in n.tickets:
+                validate_safe_id(tid, "ticket")
+        if check_files:
+            all_tk = load_tickets(repo_dir, tickets_dir=tickets_cfg.tickets_dir)
+            missing_tk = sorted({tid for n in nodes_tuple for tid in n.tickets if tid not in all_tk})
+            if missing_tk:
+                raise DagValidationError(
+                    f"Unknown tk ticket ID(s) under {tdir_resolved}: {', '.join(missing_tk)}"
+                )
+
+    holdout_vault = _parse_holdout_vault_config(
+        data.get("holdout_vault"),
+        data.get("reuse_budget"),
+        base_dir=eff_base,
+        repo_dir=repo_dir,
+        run_dir=run_dir,
+        add_dirs=add_dirs,
+        check_files=check_files,
+    )
+
     survey = _flag(data, "survey", False) or bool(survey_for and survey_for(run_dir))
     if survey and any(lane.fork_from for lane in lanes_tuple):
         raise DagValidationError("Choose an initial survey or an explicit fork_from briefing")
@@ -1266,7 +2670,142 @@ def load_dag_spec(
         steal=steal,
         default_stealer_skills=default_stealer_skills,
         fix_with=fix_with,
+        watchdog=watchdog,
+        hw_park=hw_park,
+        failover=failover_cfg,
+        tickets=tickets_cfg,
+        holdout_vault=holdout_vault,
+        resolved_manifest_dict=resolved_manifest_dict,
     )
     if survey:
         spec.survey_lane()
+    if audit.enforce_capability_parity:
+        warnings = check_capability_parity(spec)
+        if warnings:
+            raise DagValidationError("Capability parity check failed: " + "; ".join(warnings))
     return spec
+
+
+LIGHT_HELPER_RE = re.compile(
+    r"(?:^|[-_/.:@\s0-9])(flash[_-]?lite|flash|haiku|mini|nano|lite)(?:[0-9]*(?:$|[-_/.:@\s]))",
+    re.IGNORECASE,
+)
+_OPENAI_O_RE = re.compile(r"(?:^|[-_/.])o[134](?:$|[-_/.])", re.IGNORECASE)
+
+
+def _model_family(role: RoleConfig | None) -> str:
+    if role is None or role.provider in {ProviderKind.COMMAND, ProviderKind.MOCK}:
+        return "unknown"
+    m = role.model.strip().lower()
+    # Check model-name keywords before provider fallback to avoid misclassifying cross-family hosted models.
+    if any(k in m for k in ("gpt", "astra", "codex")) or _OPENAI_O_RE.search(m):
+        return "openai"
+    if any(k in m for k in ("claude", "fable", "opus", "sonnet", "haiku")):
+        return "anthropic"
+    if any(k in m for k in ("gemini", "neon", "carbon", "hydrogen")):
+        return "google"
+    if role.provider == ProviderKind.CODEX:
+        return "openai"
+    if role.provider == ProviderKind.CLAUDE:
+        return "anthropic"
+    if role.provider == ProviderKind.AGY:
+        return "google"
+    return role.provider.value
+
+
+def check_capability_parity(spec: DagSpec) -> list[str]:
+    """Flag epistemic roles downgraded to light helper tiers (`flash`, `haiku`, `mini`, `nano`, `lite`)."""
+    warnings: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    checks: list[tuple[str, RoleConfig | None]] = [
+        ("planner", spec.planner),
+        ("reviewer", spec.reviewer),
+        ("stealer", spec.stealer),
+    ]
+    if spec.fix_with == "fixer":
+        checks.append(("fixer", spec.fixer))
+    for lane in spec.lanes:
+        if lane.planner is not None:
+            checks.append((f"lane:{lane.id}.planner", lane.planner))
+        if lane.reviewer is not None:
+            checks.append((f"lane:{lane.id}.reviewer", lane.reviewer))
+        if spec.fix_with == "fixer" and lane.fixer is not None:
+            checks.append((f"lane:{lane.id}.fixer", lane.fixer))
+        if lane.stealer is not None:
+            checks.append((f"lane:{lane.id}.stealer", lane.stealer))
+        elif spec.steal.enabled and not spec.steal.disabled:
+            eff_st = spec.effective_stealer(lane)
+            checks.append((f"lane:{lane.id}.stealer(effective)", eff_st))
+    for label, cfg in checks:
+        if cfg is None or cfg.provider in {ProviderKind.COMMAND, ProviderKind.MOCK}:
+            continue
+        model = cfg.model.strip() if cfg.model else ""
+        if model and LIGHT_HELPER_RE.search(model):
+            key = (label, model)
+            if key not in seen:
+                seen.add(key)
+                warnings.append(f"{label} uses light helper tier model {model!r} (provider={cfg.provider.value})")
+        for idx, fb in enumerate(cfg.fallbacks):
+            if fb.provider in {ProviderKind.COMMAND, ProviderKind.MOCK}:
+                continue
+            fb_model = fb.model.strip() if fb.model else ""
+            if fb_model and LIGHT_HELPER_RE.search(fb_model):
+                key = (f"{label}.fallbacks[{idx}]", fb_model)
+                if key not in seen:
+                    seen.add(key)
+                    warnings.append(
+                        f"{label}.fallbacks[{idx}] uses light helper tier model {fb_model!r} (provider={fb.provider.value})"
+                    )
+    for tier, targets in spec.failover.peers.items():
+        if tier == "light" or tier.startswith("light:"):
+            continue
+        for idx, fb in enumerate(targets):
+            if fb.provider in {ProviderKind.COMMAND, ProviderKind.MOCK}:
+                continue
+            fb_model = fb.model.strip() if fb.model else ""
+            if fb_model and LIGHT_HELPER_RE.search(fb_model):
+                key = (f"failover.peers.{tier}[{idx}]", fb_model)
+                if key not in seen:
+                    seen.add(key)
+                    warnings.append(
+                        f"failover.peers.{tier}[{idx}] uses light helper tier model {fb_model!r} (provider={fb.provider.value})"
+                    )
+    return warnings
+
+
+def compute_provenance(spec: DagSpec) -> dict[str, Any]:
+    """Record requested role models, per-lane critic-family disjointness, and capability-parity warnings."""
+    roles: dict[str, dict[str, str]] = {}
+    for name, cfg in (
+        ("planner", spec.planner),
+        ("executor", spec.executor),
+        ("reviewer", spec.reviewer),
+        ("fixer", spec.fixer),
+        ("stealer", spec.stealer),
+    ):
+        if cfg is not None:
+            roles[name] = {
+                "provider": cfg.provider.value,
+                "model": cfg.model or "(default)",
+                "effort": cfg.effort.value,
+                "mode": cfg.mode.value,
+            }
+    # Evaluate disjointness across all review-enabled lanes using effective executor vs effective reviewer.
+    lane_disjoints: list[bool] = []
+    for lane in spec.lanes:
+        has_reviewable = any(spec.node_by_id[nid].review_enabled for nid in lane.nodes if nid in spec.node_by_id)
+        if not has_reviewable:
+            continue
+        ef = _model_family(spec.effective_executor(lane))
+        rf = _model_family(spec.effective_reviewer(lane))
+        if ef != "unknown" and rf != "unknown":
+            lane_disjoints.append(ef != rf)
+    if not lane_disjoints:
+        disjoint = "unknown"
+    else:
+        disjoint = "true" if all(lane_disjoints) else "false"
+    return {
+        "roles": roles,
+        "critic_family_disjoint": disjoint,
+        "capability_parity_warnings": check_capability_parity(spec),
+    }

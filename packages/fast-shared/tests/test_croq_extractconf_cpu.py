@@ -476,3 +476,4 @@ def test_extractconf_step_list_telemetry_normalization_cpu() -> None:
     assert abs(feats[1] - 0.30) < 1e-6
     risk = compute_extractconf_risk(parsed={"name": "ok"}, valid_json=True, valid_schema=True, telemetry=step_list)
     assert 0.0 <= risk <= 1.0
+

@@ -16,6 +16,112 @@ from .tokenizer import Qwen4Tokenizer
 
 PROFILE_SIZES = {"full": 248_077, "ascii_128k": 128_190, "latin_141k": 140_586}
 _PROFILE_VERSION = b"qwen4-vocab-v1"
+_WIRED_AFFINE_MODE_BITS = {
+    "wired_q4_g64": 4,
+    "q4_g64": 4,
+    "q4": 4,
+    "wired_q6_g64": 6,
+    "q6_g64": 6,
+    "q6": 6,
+    "wired_q8_g64": 8,
+    "q8_g64": 8,
+    "q8": 8,
+}
+
+
+def normalize_vocab_profile(profile: str | None) -> str:
+    """Validate and canonicalize a Qwen4 output vocabulary profile name."""
+    if profile is None:
+        return "full"
+    if not isinstance(profile, str):
+        raise ValueError(
+            f"Unknown Qwen4 vocabulary profile {profile!r}; expected one of {tuple(PROFILE_SIZES)}"
+        )
+    norm = profile.strip().lower()
+    if norm in ("full", "off"):
+        return "full"
+    if norm in PROFILE_SIZES:
+        return norm
+    raise ValueError(
+        f"Unknown Qwen4 vocabulary profile {profile!r}; expected one of {tuple(PROFILE_SIZES)}"
+    )
+
+
+def estimate_lm_head_wired_bytes(
+    profile: str = "full",
+    *,
+    vocab_size: int | None = None,
+    hidden_size: int = 2048,
+    mode: str = "wired_q4_g64",
+    bits: int | None = None,
+    group_size: int = 64,
+    scale_itemsize: int = 2,
+    qmv_align: int = 8,
+    hi4_resident: bool = True,
+) -> int:
+    """Compute exact integer wired GPU bytes for a Qwen4 output LM head configuration.
+
+    Zero MLX import: safe to call from packagers, CLI validators, and CPU tests.
+    """
+    norm_profile = normalize_vocab_profile(profile)
+    if vocab_size is None:
+        rows = int(PROFILE_SIZES[norm_profile])
+    else:
+        if isinstance(vocab_size, bool) or not isinstance(vocab_size, (int, np.integer)) or int(vocab_size) <= 0:
+            raise ValueError(f"vocab_size must be a positive int, got {vocab_size!r}")
+        rows = int(vocab_size)
+    if isinstance(hidden_size, bool) or not isinstance(hidden_size, (int, np.integer)) or int(hidden_size) <= 0:
+        raise ValueError(f"hidden_size must be a positive int, got {hidden_size!r}")
+    d_dim = int(hidden_size)
+    if isinstance(group_size, bool) or not isinstance(group_size, (int, np.integer)) or int(group_size) <= 0:
+        raise ValueError(f"group_size must be a positive int, got {group_size!r}")
+    gs = int(group_size)
+    if isinstance(scale_itemsize, bool) or not isinstance(scale_itemsize, (int, np.integer)) or int(scale_itemsize) <= 0:
+        raise ValueError(f"scale_itemsize must be a positive int, got {scale_itemsize!r}")
+    s_item = int(scale_itemsize)
+    if isinstance(qmv_align, bool) or not isinstance(qmv_align, (int, np.integer)) or int(qmv_align) < 1:
+        raise ValueError(f"qmv_align must be >= 1, got {qmv_align!r}")
+    align = int(qmv_align)
+    if not isinstance(mode, str):
+        raise ValueError(f"Unsupported lm_head mode {mode!r}")
+    norm_mode = mode.strip().lower()
+
+    if norm_mode == "cold_disk":
+        return 0
+    if norm_mode in ("bf16", "f16", "fp16", "float16"):
+        return rows * d_dim * 2
+    if norm_mode in ("fp32", "f32", "float32"):
+        return rows * d_dim * 4
+    if norm_mode in ("bitwoven", "bitwoven_hybrid", "bitwoven_ssd"):
+        eff_hi4 = False if norm_mode == "bitwoven_ssd" else (True if norm_mode == "bitwoven_hybrid" else bool(hi4_resident))
+        if not eff_hi4:
+            # Pure-SSD keeps only +2 B/row upward-rounded `r_norm_ceil_f16`.
+            return rows * 2
+        if d_dim % gs != 0 or (d_dim * 4) % 32 != 0:
+            raise ValueError(f"Incompatible bitwoven hidden_size={d_dim} for group_size={gs}")
+        w_row = ((d_dim * 4) // 32) * 4
+        sb_row = 2 * (d_dim // gs) * s_item
+        return rows * (w_row + sb_row + 2)
+
+    if norm_mode in _WIRED_AFFINE_MODE_BITS:
+        eff_bits = _WIRED_AFFINE_MODE_BITS[norm_mode]
+        if bits is not None and (isinstance(bits, bool) or int(bits) != eff_bits):
+            raise ValueError(f"Conflicting bits={bits!r} for mode={mode!r}")
+    elif norm_mode == "wired_affine":
+        if bits is None or isinstance(bits, bool) or int(bits) not in (4, 6, 8):
+            raise ValueError(f"wired_affine mode requires bits in (4, 6, 8), got {bits!r}")
+        eff_bits = int(bits)
+    else:
+        raise ValueError(f"Unsupported lm_head mode {mode!r}")
+
+    if d_dim % gs != 0 or (d_dim * eff_bits) % 32 != 0:
+        raise ValueError(
+            f"Incompatible affine lm_head shape ({rows}, {d_dim}) for Q{eff_bits}_g{gs}"
+        )
+    padded_rows = ((rows + align - 1) // align) * align if align > 1 else rows
+    w_row = ((d_dim * eff_bits) // 32) * 4
+    sb_row = 2 * (d_dim // gs) * s_item
+    return padded_rows * (w_row + sb_row)
 _SYMBOLS = (
     (0x2000, 0x206F),
     (0x2200, 0x22FF),

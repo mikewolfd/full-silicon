@@ -272,7 +272,7 @@ def write_model_sha256_manifest(
     manifest_name: str = DEFAULT_SHA256_MANIFEST_FILENAME,
     complete_validator: Callable[[Path], bool] | None = None,
 ) -> Path:
-    """Compute SHA-256 checksums for core model files and atomically write ``sha256_manifest.json``"""
+    """Compute SHA-256 checksums for core model files and atomically write ``sha256_manifest.json`` (`fs-ahy3`)."""
     root = Path(model_dir).expanduser().resolve()
     validator = complete_validator if complete_validator is not None else is_complete_model_dir
     if not validator(root):

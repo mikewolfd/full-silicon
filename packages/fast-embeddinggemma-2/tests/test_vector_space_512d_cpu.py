@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests for Q_512 vs MRL-512D vector-space propagation & fail-closed guards.
+"""Pure-CPU regression tests for `fs-1esg`: Q_512 vs MRL-512D vector-space propagation & fail-closed guards.
 
 Exercises the REAL `FastEmbeddingGemma2` encode/index/search/image methods (where `vector_space="auto"`
 resolves `dim=512` to `Q_512` whenever `W_proj` is present) backed by a deterministic pure-CPU linear
@@ -29,7 +29,7 @@ from fast_embeddinggemma_2._qr_subspace import (
 )
 from fast_embeddinggemma_2.engine import EMBED_DIM, HIDDEN_SIZE, FastEmbeddingGemma2
 from fast_search.hybrid import build_contextual_subchunk_index, encode_contextual_subchunks
-from fast_search._math import truncate_and_normalize as l2_normalize_f32
+from fast_search.codecs.common import l2_normalize_f32
 from fast_shared.cli_common import (
     add_embed_arguments,
     add_parquet_arguments,
@@ -309,8 +309,198 @@ def _recall_at_1(pred_ids: list[str] | np.ndarray, expected: list[str] | np.ndar
     return float(hits) / max(len(expected), 1)
 
 
+def test_build_compressed_index_mrl_512_and_q512_all_input_paths_r1_100() -> None:
+    """Regression for P0 `fs-1esg`: `build_compressed_index(vector_space='mrl', mrl_dim=512|None)` preserves R@1=1.0."""
+    w_proj = _make_non_axis_aligned_w_proj(2026)
+    eng = _make_real_emb2_cpu_engine(w_proj)
+
+    # Confirm the real engine's default auto at dim=512 genuinely produces Q_512 != MRL-512D!
+    docs = [f"contract provision section {i} covering obligation {i * 7}" for i in range(64)]
+    doc_ids = [f"doc-{i}" for i in range(64)]
+    v_auto_512 = eng.encode_documents(docs[:8], dimensions=512)
+    v_mrl_512 = eng.encode_documents(docs[:8], dimensions=512, vector_space="mrl")
+    v_q512 = eng.encode_documents(docs[:8], dimensions=512, vector_space="q512_qr")
+    assert float(np.max(np.abs(v_auto_512 - v_q512))) < 1e-6
+    assert abs(float(np.mean(np.sum(v_mrl_512 * v_q512, axis=1)))) < 0.2
+
+    # 1. Raw document strings: vector_space="mrl" with BOTH mrl_dim=512 and mrl_dim=None
+    for mrl_opt in (512, None):
+        idx_mrl = eng.build_compressed_index(
+            docs,
+            codec="e8_2b",
+            doc_ids=doc_ids,
+            mrl_dim=mrl_opt,
+            vector_space="mrl",
+            use_metal=False,
+        )
+        assert idx_mrl.dim == 512 and idx_mrl.vector_space is None
+        hit_ids, hit_sc = eng.search_compressed(
+            idx_mrl,
+            docs,
+            k=1,
+            add_query_prefix=False,
+            return_doc_ids=True,
+            use_metal=False,
+        )
+        top1 = [row[0] for row in hit_ids]
+        assert _recall_at_1(top1, doc_ids) == 1.0
+        assert float(np.min(hit_sc[:, 0])) > 0.99
+
+    # 2. Pre-tokenized token lists with vector_space="mrl", mrl_dim=512
+    tok_lists = eng.tokenizer.encode_batch(docs)
+    idx_tok_mrl = eng.build_compressed_index(
+        tok_lists,
+        codec="e8_2b",
+        doc_ids=doc_ids,
+        mrl_dim=512,
+        vector_space="mrl",
+        use_metal=False,
+    )
+    assert idx_tok_mrl.dim == 512 and idx_tok_mrl.vector_space is None
+    tok_hits, tok_sc = eng.search_compressed(
+        idx_tok_mrl,
+        docs,
+        k=1,
+        add_query_prefix=False,
+        return_doc_ids=True,
+        use_metal=False,
+    )
+    assert _recall_at_1([r[0] for r in tok_hits], doc_ids) == 1.0
+    assert float(np.min(tok_sc[:, 0])) > 0.99
+
+    # 3. Sub-chunk multi-vector corpus with vector_space="mrl", mrl_dim=512
+    long_docs = [f"clause_{i}: " + (" ".join(f"token_{i}_{j}" for j in range(18))) for i in range(16)]
+    long_ids = [f"long-{i}" for i in range(16)]
+    from fast_search.hybrid import split_subchunk_spans
+
+    sub_texts, sub_offs = split_subchunk_spans(long_docs, sub_chunk_chars=64)
+    idx_sub_mrl = eng.build_compressed_index(
+        long_docs,
+        codec="e8_2b",
+        doc_ids=long_ids,
+        sub_chunk_chars=64,
+        mrl_dim=512,
+        vector_space="mrl",
+        use_metal=False,
+    )
+    assert idx_sub_mrl.is_multi_vector and idx_sub_mrl.dim == 512 and idx_sub_mrl.vector_space is None
+    sub_queries = [sub_texts[int(sub_offs[i])] for i in range(len(long_docs))]
+    sub_hits, sub_sc = eng.search_compressed(
+        idx_sub_mrl,
+        sub_queries,
+        k=1,
+        add_query_prefix=False,
+        return_doc_ids=True,
+        use_metal=False,
+    )
+    assert _recall_at_1([r[0] for r in sub_hits], long_ids) == 1.0
+    assert float(np.min(sub_sc[:, 0])) > 0.99
+
+    # 4. Default vector_space="auto" preserves lossless emb2_q512_qr_v1 + fail-closed mismatch guards
+    idx_auto = eng.build_compressed_index(docs, codec="e8_2b", doc_ids=doc_ids, use_metal=False)
+    assert idx_auto.dim == 512 and idx_auto.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+    auto_hits, auto_sc = eng.search_compressed(
+        idx_auto, docs, k=1, add_query_prefix=False, return_doc_ids=True, use_metal=False
+    )
+    assert _recall_at_1([r[0] for r in auto_hits], doc_ids) == 1.0
+    assert float(np.min(auto_sc[:, 0])) > 0.99
+
+    # Fail closed on Q_512 vs MRL-512D mismatch in BOTH directions
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        eng.search_compressed(idx_auto, v_mrl_512[0], k=3, use_metal=False)
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        eng.search_compressed(
+            idx_mrl, v_q512[0], k=3, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE
+        )
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        eng.search_compressed(
+            idx_mrl, docs[0], k=3, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE
+        )
 
 
+def test_build_ivf_subchunks_encode_corpus_single_and_hybrid_vector_space() -> None:
+    """Verify `build_ivf_index` (incl. `sub_chunk_chars`), `encode_corpus` 1-doc fast path, and `hybrid.py`."""
+    w_proj = _make_non_axis_aligned_w_proj(4242)
+    eng = _make_real_emb2_cpu_engine(w_proj)
+
+    # 1. Single-document encode_corpus(..., mode="gpu", dimensions=512, vector_space="mrl") must NOT flip to Q_512!
+    single_tok = eng.tokenizer.encode("single document corpus fast path check")
+    v_single_mrl = eng.encode_corpus([single_tok], mode="gpu", dimensions=512, vector_space="mrl")
+    v_single_ref = eng.encode_query(single_tok, prefer_ane=False, dimensions=512, vector_space="mrl")[None, :]
+    v_single_q512 = eng.encode_query(single_tok, prefer_ane=False, dimensions=512, vector_space="q512_qr")[None, :]
+    assert float(np.max(np.abs(v_single_mrl - v_single_ref))) < 1e-6
+    assert float(np.max(np.abs(v_single_mrl - v_single_q512))) > 0.1
+
+    # 2. build_ivf_index with sub_chunk_chars + vector_space="mrl" preserves R@1 == 1.000
+    long_docs = [f"ivf_doc_{i}: " + (" ".join(f"term_{i}_{j}" for j in range(18))) for i in range(16)]
+    from fast_search.hybrid import split_subchunk_spans
+
+    sub_texts, sub_offs = split_subchunk_spans(long_docs, sub_chunk_chars=64)
+    sub_queries = [sub_texts[int(sub_offs[i])] for i in range(len(long_docs))]
+
+    ivf_mrl = eng.build_ivf_index(
+        long_docs,
+        sub_chunk_chars=64,
+        nlist=4,
+        mrl_dim=512,
+        vector_space="mrl",
+    )
+    assert ivf_mrl.dim == 512 and ivf_mrl.vector_space is None
+    ivf_i, ivf_s = eng.search_ivf(ivf_mrl, sub_queries, k=1, nprobe=4, add_query_prefix=False)
+    assert list(ivf_i[:, 0]) == list(range(len(long_docs)))
+    assert float(np.min(ivf_s[:, 0])) > 0.99
+
+    # 3. build_ivf_index with sub_chunk_chars + vector_space="auto" -> emb2_q512_qr_v1 + fail-closed guard
+    ivf_q = eng.build_ivf_index(long_docs, sub_chunk_chars=64, nlist=4, vector_space="auto")
+    assert ivf_q.dim == 512 and ivf_q.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+    ivf_qi, ivf_qs = eng.search_ivf(ivf_q, sub_queries, k=1, nprobe=4, add_query_prefix=False)
+    assert list(ivf_qi[:, 0]) == list(range(len(long_docs)))
+    assert float(np.min(ivf_qs[:, 0])) > 0.99
+
+    untagged_mrl = eng.encode_texts(sub_queries[:2], dimensions=512, vector_space="mrl")
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        eng.search_ivf(ivf_q, untagged_mrl, k=1, nprobe=4)
+    tagged_q512 = eng.encode_texts(sub_queries[:2], dimensions=512, vector_space="q512_qr")
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        eng.search_ivf(ivf_mrl, tagged_q512, k=1, nprobe=4, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+
+    # 4. Direct encode_contextual_subchunks & build_contextual_subchunk_index propagation & fail-closed checks
+    vecs_default, _ = encode_contextual_subchunks(eng, long_docs[:3], sub_chunk_chars=64, dimensions=512)
+    vecs_mrl, _ = encode_contextual_subchunks(
+        eng, long_docs[:3], sub_chunk_chars=64, dimensions=512, vector_space="mrl"
+    )
+    vecs_q512, _ = encode_contextual_subchunks(
+        eng, long_docs[:3], sub_chunk_chars=64, dimensions=512, vector_space="q512_qr"
+    )
+    assert float(np.max(np.abs(vecs_default - vecs_mrl))) < 1e-6
+    assert float(np.max(np.abs(vecs_mrl - vecs_q512))) > 0.1
+
+    # Engine with dim=512 passed to build_contextual_subchunk_index(vector_space=None) stays MRL-512D
+    eng_512 = _make_real_emb2_cpu_engine(w_proj, dim=512)
+    cidx_mrl = build_contextual_subchunk_index(eng_512, long_docs[:4], sub_chunk_chars=64, index_mode="fp32")
+    assert cidx_mrl.dim == 512 and cidx_mrl.vector_space is None
+    q_sub_mrl = eng.encode_texts([sub_texts[int(sub_offs[2])]], dimensions=512, vector_space="mrl")
+    ci, cs = cidx_mrl.search(q_sub_mrl, k=1)
+    assert int(ci[0, 0]) == 2 and float(cs[0, 0]) > 0.99
+
+    cidx_q = build_contextual_subchunk_index(
+        eng, long_docs[:4], sub_chunk_chars=64, index_mode="fp32", vector_space=EMB2_Q512_QR_VECTOR_SPACE
+    )
+    assert cidx_q.dim == 512 and cidx_q.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        cidx_q.search(q_sub_mrl, k=1)
+    q_sub_q512 = eng.encode_texts([sub_texts[int(sub_offs[2])]], dimensions=512, vector_space="q512_qr")
+    cqi, cqs = cidx_q.search(q_sub_q512, k=1, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+    assert int(cqi[0, 0]) == 2 and float(cqs[0, 0]) > 0.99
+
+    # Non-Emb2 engine rejects explicit q512_qr fail-closed
+    simple_eng = _make_non_emb2_engine(384)
+    with pytest.raises(ValueError, match="vector_space"):
+        encode_contextual_subchunks(simple_eng, long_docs[:2], sub_chunk_chars=64, vector_space="q512_qr")
+    with pytest.raises(ValueError, match="requires dim=512"):
+        build_contextual_subchunk_index(
+            eng, long_docs[:2], sub_chunk_chars=64, mrl_dim=256, vector_space=EMB2_Q512_QR_VECTOR_SPACE
+        )
 
 
 def test_server_cli_and_parquet_512d_mrl_default_and_explicit_q512_opt_in(

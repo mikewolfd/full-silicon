@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
@@ -32,12 +33,14 @@ from fast_shared.grammar import (
     _token_tail_repeat_4gram_rate,
     detect_catastrophic_token_loop,
     normalize_json_schema,
+    resolve_grammar_termination,
     rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
     supports_deep_copy,
     supports_zero_clone_rollback,
     take_ff_prefix,
+    validate_json_against_schema,
 )
 try:
     from fast_shared.grammar import _effective_rollback_cap
@@ -90,6 +93,14 @@ from .paths import (
     resolve_ocr_model_dir,
     resolve_v7final_local_dir,
 )
+from .pipeline import (
+    _DEFAULT_BATCH_SUFFIX_MAX_BYTES_TOTAL,
+    _DEFAULT_BATCH_SUFFIX_MAX_SLOTS,
+    _MAX_BATCH_SUFFIX_SLOTS,
+    _validate_batch_suffix_limits,
+    _validate_tenant_id,
+    structured_suffix_cache_key,
+)
 from .pld_drafter import OCRPLDDrafter
 from .preprocess import (
     build_qwen_vision_inputs,
@@ -102,6 +113,25 @@ from .preprocess import (
     smart_resize_qwen,
     strip_running_headers_footers,
 )
+
+_DEFAULT_OVIS_LOAD_IMAGE = load_image
+
+
+def _reuse_or_load_rgb_image(src: Any) -> Image.Image:
+    """Reuse an already-normalized RGB `PIL.Image` without allocating a duplicate `exif_transpose` copy."""
+    if (
+        load_image is _DEFAULT_OVIS_LOAD_IMAGE
+        and isinstance(src, Image.Image)
+        and src.mode == "RGB"
+        and "transparency" not in (src.info or {})
+    ):
+        try:
+            orient = int(src.getexif().get(0x0112, 1))
+        except Exception:
+            orient = 2
+        if orient not in (2, 3, 4, 5, 6, 7, 8):
+            return src
+    return load_image(src)
 from .table_qa import (
     audit_table_alignment,
     detect_row_alignment_drift,
@@ -153,7 +183,12 @@ def build_ovis_prompt_parts(
     *,
     prompt_first: bool = False,
 ) -> tuple[str, str]:
-    'Return `(prefix_before_image_tokens, suffix_after_image_tokens)` for OvisOCR.'
+    """Return `(prefix_before_image_tokens, suffix_after_image_tokens)` for OvisOCR.
+
+    ``prompt_first=False`` (default) keeps legacy image-first order; ``prompt_first=True``
+    (opt-in, ``fs-xzgh``) moves ``instruction`` ahead of ``<|vision_start|>`` so same-prompt /
+    different-page batches share ``>=80%`` of instruction tokens as a common prefix.
+    """
     if prompt_first:
         return (
             f"<|im_start|>user\n{instruction}\n<|vision_start|>",
@@ -166,7 +201,9 @@ def build_ovis_prompt_parts(
 
 
 def _default_instruction(strict_md: bool, table_mode: MarkdownTableMode) -> str:
-    'Prompt when the caller gives none. The strict grammar is a GFM column lock, so it keeps its GFM prompt'
+    """Prompt when the caller gives none. The strict grammar is a GFM column lock, so it keeps its GFM prompt
+    under the hybrid default and only an explicit html mode opts out (fs-i1hm: strict_markdown_grammar=True
+    behaves as it did when gfm was the default)."""
     return DEFAULT_GFM_STRICT_PROMPT if (strict_md and table_mode != "html") else DEFAULT_OVIS_PROMPT
 
 
@@ -345,7 +382,13 @@ def resolve_ovis_gdn_state_mode(
     hidden_size: int,
     host_gb: float | None = None,
 ) -> str:
-    """Keep compact OCR models in FP32 where memory permits, then use the shared policy."""
+    """Resolve GDN state mode for Ovis OCR, keeping compact VLMs in `fp32` where RAM allows and `int8_ef4` otherwise.
+
+    Preserves explicit caller overrides and non-`'auto'` `FAST_QWEN3_GDN_STATE_MODE` env overrides.
+    Compact OCR VLMs (`~19 MB/slot` FP32 GDN state) keep exact `fp32` through `B <= 8` on all hosts
+    and through `B <= 32` (`304-608 MiB`) on `>= 36 GB` UMA hosts; larger batches or larger models
+    defer to `'auto'` (`int8_ef4` with Layer-0 FP32 protected when quantized, never silent `int8_blk32`).
+    """
     raw = "" if gdn_state_mode is None else str(gdn_state_mode).strip()
     if raw and raw.lower() != "auto":
         return raw
@@ -849,11 +892,23 @@ class _BypassFilteredFFMatcher:
         return getattr(self._inner, name)
 
 
-_DEFAULT_PDF_SUFFIX_MAX_BYTES: int = 4 * 1024 * 1024
+_DEFAULT_PDF_SUFFIX_MAX_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard cap (fs-xg7a)
 
 
 class _DocumentSessionPLDDrafter:
-    'Composite per-page `OCRPLDDrafter` + bounded per-PDF `SessionSuffixTree`'
+    """Composite per-page `OCRPLDDrafter` + bounded per-PDF `SessionSuffixTree` (`fs-xg7a`).
+
+    Priority & ReCue safety invariants (`arXiv:2611.40301v1`):
+      1. Always queries the page-local `OCRPLDDrafter` (Vision/native hints + current-page self)
+         FIRST so visual content on the current page is never overridden by prior-page text.
+      2. Falls back to the document-scoped `SessionSuffixTree` (`linear_only=True`,
+         `auto_sync=False`, `adaptive_gate=True`) ONLY when the page-local drafter returns `[]`,
+         capturing recurring cross-page table/form/header markup at base `max_k` (`K=4`).
+      3. Never mutates `session_tree` with speculative or unverified tokens (`auto_sync=False`);
+         completed pages are ingested only after clean decode via `add_session_tokens()`.
+      4. Routes `record_outcome()` to `session_tree` strictly when the last draft originated from
+         `session_tree`, letting `adaptive_gate=True` drop heterogeneous pages to `K=0`.
+    """
 
     __slots__ = (
         "local",
@@ -1694,7 +1749,7 @@ class FastOvisOCREngine:
         deskew: bool | str = "auto",
         speculative: SpeculativeMode = "auto",
         draft_k: int = 4,
-        cross_page_suffix: bool = True,
+        cross_page_suffix: bool = False,
         session_suffix_max_bytes: int = _DEFAULT_PDF_SUFFIX_MAX_BYTES,
         vocab_size: int | None = None,
         vit_quant_bits: int | None = None,
@@ -1772,6 +1827,11 @@ class FastOvisOCREngine:
             )
             self._doc_suffix_tree: SessionSuffixTree | None = None
             self._doc_suffix_active: bool = False
+            self._batch_suffix_tenant_id: str | None = None
+            self._batch_suffix_depth: int = 0
+            self._batch_suffix_max_slots: int = _DEFAULT_BATCH_SUFFIX_MAX_SLOTS
+            self._batch_suffix_max_bytes_per_tree: int = self.session_suffix_max_bytes
+            self._batch_suffix_pool: OrderedDict[tuple[str, str, str, str, bool], SessionSuffixTree] = OrderedDict()
             self.vit_quant_bits: int | None = vit_quant_bits
             self.prefill_chunk_size: int = max(0, int(prefill_chunk_size))
             self.max_tokens: int = max(1, int(max_tokens))
@@ -1784,7 +1844,13 @@ class FastOvisOCREngine:
             self.gdn_state_mode: str = str(gdn_state_mode)
             self.prompt_first: bool = bool(prompt_first)
             self.drop_white_patches: bool = bool(drop_white_patches)
-            # Use the full output head unless the caller selects a Latin-only vocabulary.
+            # Full output head by default: an owner decision of 2026-11-28, measured on OvisOCR3.
+            # - CJK pages: 13W/0L, mean 0.21 -> 0.70.
+            # - Latin pages: text near-identical (byte-identical on FinTabNet 30/30 and 148/148, 22/23 OmniDoc, 38/42 olmOCR,
+            #   each changed page within +-0.004); wall 1.045-1.096x; MLX peak slightly lower (no separate subset head).
+            # The same switch governs the OvisOCR2 fallback, which shows the same trade: FinTabNet(30) 30/30 byte-identical,
+            # wall 1.075x, MLX peak 1.97 -> 1.82 GB; CJK 0.10 -> 0.55 (11W/0L/2T); cap-length pages 4 -> 2.
+            # The 140K Latin subset stays opt-in (latin_only=True) for known Latin-only corpora. A pruned vocab_size implies it.
             self.latin_only: bool = _resolve_latin_only(latin_only, vocab_size)
             self.script_head_routing: bool = bool(script_head_routing)
             self.low_confidence_escape: bool = bool(low_confidence_escape)
@@ -1920,7 +1986,7 @@ class FastOvisOCREngine:
         return pre_ids + ([self.image_token_id] * int(num_visual_tokens)) + suf_ids
 
     def _resolve_uma_cand_view(self) -> Any:
-        """Return a lazy-cached zero-copy UMA candidate head view when supported."""
+        """Return a lazy-cached zero-copy UMA candidate head view when supported (`fs-9pxn`)."""
         if getattr(self.lm, "_cold_lm_head", None) is not None:
             return None
         tie = bool(getattr(getattr(self.lm, "cfg", None), "tie_word_embeddings", True))
@@ -1944,7 +2010,7 @@ class FastOvisOCREngine:
     def _score_full_vocab_candidates(
         self, hidden_1d: mx.array, valid_ids: np.ndarray
     ) -> np.ndarray | None:
-        """Score `O(K)` full-vocab grammar candidates without scanning all `V` rows."""
+        """Score `O(K)` full-vocab grammar candidates without scanning all `V` rows (`fs-9pxn`)."""
         cids = np.asarray(valid_ids, dtype=np.int64).reshape(-1)
         if cids.size == 0:
             return np.empty(0, dtype=np.float32)
@@ -1980,13 +2046,174 @@ class FastOvisOCREngine:
         out[in_bounds] = scored
         return out
 
+    def _is_structured_batch_suffix_active(self) -> bool:
+        return (
+            getattr(self, "_batch_suffix_tenant_id", None) is not None
+            and int(getattr(self, "_batch_suffix_depth", 0)) > 0
+        )
+
+    def _shed_structured_batch_suffix_pool(self) -> None:
+        """Reset and drop all pooled batch suffix trees under memory pressure while keeping scope guards intact."""
+        pool = getattr(self, "_batch_suffix_pool", None)
+        if pool:
+            for tree in list(pool.values()):
+                tree.reset_session()
+            pool.clear()
+
+    def reset_structured_batch_suffix_pool(self) -> None:
+        """Reset and clear all pooled structured-batch suffix trees and deactivate the batch scope."""
+        self._shed_structured_batch_suffix_pool()
+        self._batch_suffix_tenant_id = None
+        self._batch_suffix_depth = 0
+
+    def _get_or_create_batch_suffix_tree(
+        self,
+        key: tuple[str, str, str, str, bool],
+    ) -> SessionSuffixTree:
+        pool = getattr(self, "_batch_suffix_pool", None)
+        if not isinstance(pool, OrderedDict):
+            pool = OrderedDict()
+            self._batch_suffix_pool = pool
+        existing = pool.get(key)
+        if existing is not None:
+            pool.move_to_end(key)
+            return existing
+        max_slots = int(getattr(self, "_batch_suffix_max_slots", _DEFAULT_BATCH_SUFFIX_MAX_SLOTS))
+        max_slots = max(1, min(_MAX_BATCH_SUFFIX_SLOTS, max_slots))
+        while len(pool) >= max_slots:
+            _, evicted = pool.popitem(last=False)
+            evicted.reset_session()
+        per_tree_cap = min(
+            _DEFAULT_PDF_SUFFIX_MAX_BYTES,
+            _DEFAULT_BATCH_SUFFIX_MAX_BYTES_TOTAL // max_slots,
+        )
+        raw_max_b = int(getattr(self, "_batch_suffix_max_bytes_per_tree", per_tree_cap))
+        max_b = min(per_tree_cap, max(65_536, raw_max_b))
+        tree = SessionSuffixTree(
+            max_bytes=max_b,
+            max_ngram=4,
+            min_ngram=2,
+            adaptive_gate=True,
+        )
+        pool[key] = tree
+        return tree
+
+    @contextmanager
+    def structured_batch_suffix_scope(
+        self,
+        *,
+        tenant_id: str,
+        max_slots: int = _DEFAULT_BATCH_SUFFIX_MAX_SLOTS,
+        max_bytes_per_tree: int | None = None,
+    ) -> Iterator[OrderedDict[tuple[str, str, str, str, bool], SessionSuffixTree]]:
+        """Single-tenant bounded LRU `SessionSuffixTree` pool keyed by `(tenant_id, schema_sha256, mode)` (`fs-0a77`).
+
+        Guarantees:
+          - Fail-closed tenant validation (rejects `None`, empty, whitespace-only, or non-`str`).
+          - Re-entrant strictly for the identical `tenant_id`; nested mismatched `tenant_id` raises `ValueError`.
+          - Hard RAM ceiling: `<= 4 MiB` per key and `<= max_slots * 4 MiB <= 16 MiB` total, with LRU
+            eviction calling `reset_session()` before dropping evicted trees.
+          - Inner `document_suffix_scope()` / `ocr_pdf()` calls preserve the outer keyed pool; all pooled
+            trees are unconditionally reset and cleared on outer exit (`finally:`), `_on_memory_shed()`, or `close()`.
+          - JSON-schema (`schema is not None`) and `strict_markdown_grammar=True` suffix drafting runs on
+            `B=1` (`ocr_image` or `ocr_images(..., batch_size=1)` / `ff_splice=False`); `B >= 2` rolling
+            PLD applies to unconstrained table/document waves (`schema=None, strict_markdown_grammar=False`),
+            and `B >= 2` waves with `use_batch_pld=False` skip pool allocation and ingestion cleanly.
+        """
+        norm_tenant = _validate_tenant_id(tenant_id)
+        eff_slots, eff_max_b_req = _validate_batch_suffix_limits(
+            max_slots=max_slots,
+            max_bytes_per_tree=max_bytes_per_tree,
+        )
+        active_tenant = getattr(self, "_batch_suffix_tenant_id", None)
+        depth = int(getattr(self, "_batch_suffix_depth", 0))
+        if active_tenant is not None or depth > 0:
+            if active_tenant != norm_tenant:
+                raise ValueError(
+                    f"Cannot nest structured_batch_suffix_scope for tenant {norm_tenant!r} "
+                    f"inside active tenant {active_tenant!r}"
+                )
+            self._batch_suffix_depth = depth + 1
+            pool = getattr(self, "_batch_suffix_pool", None)
+            if not isinstance(pool, OrderedDict):
+                pool = OrderedDict()
+                self._batch_suffix_pool = pool
+            try:
+                yield pool
+            finally:
+                self._batch_suffix_depth = max(0, int(getattr(self, "_batch_suffix_depth", 1)) - 1)
+            return
+
+        per_tree_cap = min(
+            _DEFAULT_PDF_SUFFIX_MAX_BYTES,
+            _DEFAULT_BATCH_SUFFIX_MAX_BYTES_TOTAL // eff_slots,
+        )
+        raw_per_tree = (
+            eff_max_b_req
+            if eff_max_b_req is not None
+            else int(getattr(self, "session_suffix_max_bytes", _DEFAULT_PDF_SUFFIX_MAX_BYTES))
+        )
+        eff_per_tree = min(per_tree_cap, max(65_536, int(raw_per_tree)))
+
+        self._shed_structured_batch_suffix_pool()
+        pool = OrderedDict()
+        self._batch_suffix_pool = pool
+        self._batch_suffix_tenant_id = norm_tenant
+        self._batch_suffix_depth = 1
+        self._batch_suffix_max_slots = eff_slots
+        self._batch_suffix_max_bytes_per_tree = eff_per_tree
+        try:
+            yield pool
+        finally:
+            self.reset_structured_batch_suffix_pool()
+
+    def _resolve_suffix_tree_for_item(
+        self,
+        *,
+        schema: Any,
+        output_format: str,
+        table_mode: str,
+        strict_markdown_grammar: bool,
+        temperature: float,
+    ) -> tuple[SessionSuffixTree | None, tuple[str, str, str, str, bool] | None]:
+        """Resolve the active `SessionSuffixTree` for one greedy (`temperature == 0.0`) item.
+
+        Explicit single-tenant `structured_batch_suffix_scope` works independently of the
+        per-PDF `cross_page_suffix` opt-in default (`False`); per-PDF suffix reuse still
+        requires `cross_page_suffix=True`. Both strictly fail closed for `temperature != 0.0`.
+        """
+        if float(temperature) != 0.0:
+            return None, None
+        if self._is_structured_batch_suffix_active():
+            active_tenant = str(getattr(self, "_batch_suffix_tenant_id"))
+            key = structured_suffix_cache_key(
+                tenant_id=active_tenant,
+                schema=schema,
+                output_format=output_format,
+                table_mode=table_mode,
+                strict_markdown_grammar=strict_markdown_grammar,
+            )
+            return self._get_or_create_batch_suffix_tree(key), key
+        if not bool(getattr(self, "cross_page_suffix", False)):
+            return None, None
+        return self._active_document_suffix_tree(), None
+
+    @staticmethod
+    def _ingest_suffix_tokens_into(tree: SessionSuffixTree | None, gen_ids: Sequence[int]) -> None:
+        if tree is not None and len(gen_ids) >= tree.min_ngram:
+            tree.add_session_tokens(gen_ids)
+
     def begin_document(self, *, reset: bool = True) -> SessionSuffixTree | None:
         """Open a per-PDF bounded `SessionSuffixTree` scope (<= 4 MiB, `adaptive_gate=True`).
 
         Always resets prior document state when `reset=True` (default) so there is zero
-        cross-PDF leakage across back-to-back documents (ReCue invariant).
+        cross-PDF leakage across back-to-back documents (ReCue invariant). When an outer
+        `structured_batch_suffix_scope` is active, preserves the keyed batch pool instead of
+        allocating a separate per-PDF tree.
         """
-        if not bool(getattr(self, "cross_page_suffix", True)):
+        if self._is_structured_batch_suffix_active():
+            return None
+        if not bool(getattr(self, "cross_page_suffix", False)):
             self._doc_suffix_active = False
             self._doc_suffix_tree = None
             return None
@@ -2018,6 +2245,9 @@ class FastOvisOCREngine:
     @contextmanager
     def document_suffix_scope(self) -> Iterator[SessionSuffixTree | None]:
         """Re-entrant per-PDF scope that always resets the suffix tree on outer exit."""
+        if self._is_structured_batch_suffix_active():
+            yield None
+            return
         if bool(getattr(self, "_doc_suffix_active", False)):
             yield getattr(self, "_doc_suffix_tree", None)
             return
@@ -2028,7 +2258,7 @@ class FastOvisOCREngine:
             self.reset_document_suffix_tree()
 
     def _active_document_suffix_tree(self) -> SessionSuffixTree | None:
-        if not bool(getattr(self, "cross_page_suffix", True)):
+        if not bool(getattr(self, "cross_page_suffix", False)):
             return None
         if not bool(getattr(self, "_doc_suffix_active", False)):
             return None
@@ -2036,8 +2266,7 @@ class FastOvisOCREngine:
 
     def _ingest_document_suffix_tokens(self, gen_ids: Sequence[int]) -> None:
         st = self._active_document_suffix_tree()
-        if st is not None and len(gen_ids) >= st.min_ngram:
-            st.add_session_tokens(gen_ids)
+        self._ingest_suffix_tokens_into(st, gen_ids)
 
     def ocr_image(
         self,
@@ -2415,7 +2644,7 @@ class FastOvisOCREngine:
         def _eval_logits_argmax(
             logits_mx: mx.array,
             h_keep: mx.array,
-        ) -> tuple[int, tuple[float, float, float] | None, mx.array]:
+        ) -> tuple[int, tuple[float, float, float, float] | None, mx.array]:
             nonlocal page_slice_active, slice_fallback_steps, slice_tail_latched
             l2d = logits_mx[0]
             if vocab_limit is not None and int(l2d.shape[-1]) > vocab_limit:
@@ -2425,7 +2654,12 @@ class FastOvisOCREngine:
                 mx.eval(h_keep, i_mx, s_mx)  # guard: allow-eval
                 i_val = int(i_mx.tolist()[0])  # guard: allow-sync
                 s_row = s_mx.tolist()[0]  # guard: allow-sync
-                st: tuple[float, float, float] | None = (float(s_row[0]), float(s_row[1]), float(s_row[2]))
+                st: tuple[float, float, float, float] | None = (
+                    float(s_row[0]),
+                    float(s_row[1]),
+                    float(s_row[2]),
+                    float(s_row[3]) if len(s_row) > 3 else float("nan"),
+                )
                 if page_slice_active and (
                     (float(s_row[0]) - float(s_row[1])) < _SCRIPT_HEAD_FALLBACK_MARGIN or i_val in byte_fb_ids
                 ):
@@ -2439,7 +2673,12 @@ class FastOvisOCREngine:
                         mx.eval(fi_mx, fs_mx)  # guard: allow-eval
                         i_val = int(fi_mx.tolist()[0])  # guard: allow-sync
                         fs_row = fs_mx.tolist()[0]  # guard: allow-sync
-                        st = (float(fs_row[0]), float(fs_row[1]), float(fs_row[2]))
+                        st = (
+                            float(fs_row[0]),
+                            float(fs_row[1]),
+                            float(fs_row[2]),
+                            float(fs_row[3]) if len(fs_row) > 3 else float("nan"),
+                        )
                     else:
                         fi_mx = gpu_argmax_nan(full_l2d)
                         mx.eval(fi_mx)  # guard: allow-eval
@@ -2514,7 +2753,13 @@ class FastOvisOCREngine:
         else:
             eff_spec = spec_req
 
-        doc_suffix_tree = self._active_document_suffix_tree()
+        doc_suffix_tree, batch_suffix_key = self._resolve_suffix_tree_for_item(
+            schema=schema,
+            output_format=fmt,
+            table_mode=tmode,
+            strict_markdown_grammar=strict_md,
+            temperature=temperature,
+        )
         if doc_suffix_tree is not None:
             doc_suffix_tree.begin_request(())
 
@@ -2628,7 +2873,7 @@ class FastOvisOCREngine:
 
         def _pick_token_gpu(
             top1_idx: int,
-            stats: tuple[float, float, float] | None,
+            stats: tuple[float, float, float, float] | tuple[float, float, float] | None,
             lazy_logits_fn: Callable[[], np.ndarray],
             *,
             hidden_1d: mx.array | None,
@@ -2701,7 +2946,12 @@ class FastOvisOCREngine:
 
             chosen_tok = int(self._new_to_old[top1_idx])
             if conf_session is not None and chosen_tok not in stop_ids and stats is not None:
-                lp, margin = stats_to_logprob_margin(stats[0], stats[1], stats[2])
+                lp, margin = stats_to_logprob_margin(
+                    stats[0],
+                    stats[1],
+                    stats[2],
+                    stats[3] if len(stats) > 3 else None,
+                )
                 conf_session.record_direct(lp, margin)
             return chosen_tok
 
@@ -2710,6 +2960,7 @@ class FastOvisOCREngine:
         accepted_draft_tokens = 0
         verify_passes = 0
         hit_eos = False
+        grammar_consume_ok = True
 
         # Fold any deterministic upfront JSON grammar prefix before sampling first token
         has_full_vocab_fb = bool(getattr(self.lm, "has_full_vocab_fallback", False))
@@ -2771,13 +3022,15 @@ class FastOvisOCREngine:
                 gen_ids.append(first_tok)
                 pending_tokens = [first_tok]
                 if json_matcher is not None:
-                    consume_tokens_non_poisoning(
+                    if not consume_tokens_non_poisoning(
                         json_matcher,
                         [first_tok],
                         allow_guard_fail_open=True,
                         vocab_size=self.tokenizer.vocab_size,
-                    )
-                    if not json_matcher.is_stopped():
+                    ):
+                        grammar_consume_ok = False
+                        pending_tokens = []
+                    elif not json_matcher.is_stopped():
                         if eff_ff_splice:
                             ff = _take_bypassable_ovis_ff(
                                 json_matcher,
@@ -2937,7 +3190,12 @@ class FastOvisOCREngine:
                             raw_idx = int(idx_list[slot_j])
                             raw_row = stats_list[slot_j] if stats_list is not None else None
                             st_i = (
-                                (float(raw_row[0]), float(raw_row[1]), float(raw_row[2]))
+                                (
+                                    float(raw_row[0]),
+                                    float(raw_row[1]),
+                                    float(raw_row[2]),
+                                    float(raw_row[3]) if len(raw_row) > 3 else float("nan"),
+                                )
                                 if (need_conf and raw_row is not None)
                                 else None
                             )
@@ -3068,7 +3326,7 @@ class FastOvisOCREngine:
                     def _pick_spec_gpu(
                         step_idx: int,
                         top1_idx: int,
-                        stats: tuple[float, float, float] | None,
+                        stats: tuple[float, float, float, float] | tuple[float, float, float] | None,
                         lazy_fn: Callable[[], np.ndarray],
                     ) -> int:
                         nonlocal spec_json_stopped_early, spec_json_consumed
@@ -3139,12 +3397,15 @@ class FastOvisOCREngine:
                         gen_ids.append(etok)
                         next_pending = [etok]
                         if json_matcher is not None:
-                            consume_tokens_non_poisoning(
+                            if not consume_tokens_non_poisoning(
                                 json_matcher,
                                 [etok],
                                 allow_guard_fail_open=True,
                                 vocab_size=self.tokenizer.vocab_size,
-                            )
+                            ):
+                                grammar_consume_ok = False
+                                next_pending = []
+                                break
                             if json_matcher.is_stopped():
                                 if last_e:
                                     next_pending = []
@@ -3222,12 +3483,15 @@ class FastOvisOCREngine:
             gen_ids.append(nxt_tok)
             pending_tokens = [nxt_tok]
             if json_matcher is not None:
-                consume_tokens_non_poisoning(
+                if not consume_tokens_non_poisoning(
                     json_matcher,
                     [nxt_tok],
                     allow_guard_fail_open=True,
                     vocab_size=self.tokenizer.vocab_size,
-                )
+                ):
+                    grammar_consume_ok = False
+                    pending_tokens = []
+                    break
                 if json_matcher.is_stopped():
                     pending_tokens = []
                     break
@@ -3268,7 +3532,16 @@ class FastOvisOCREngine:
         if hasattr(self.lm, "set_leading_vocab_slice"):
             self.lm.set_leading_vocab_slice(False)
         peak_gb = float(mx.get_peak_memory() / 1e9)
-        hit_length = (not hit_eos) and not (json_matcher is not None and json_matcher.is_stopped())
+        hit_length = (
+            resolve_grammar_termination(
+                json_matcher,
+                emitted_len=len(gen_ids),
+                max_tokens=tok_cap,
+                hit_eos=hit_eos,
+                consume_ok=grammar_consume_ok,
+            )
+            != "stop"
+        )
         tail_rep4 = max(
             _token_tail_repeat_4gram_rate(gen_ids, tail_len=256),
             _token_tail_repeat_4gram_rate(gen_ids, tail_len=128),
@@ -3736,21 +4009,32 @@ class FastOvisOCREngine:
             }
 
         if (
-            aborted_loop is None
+            doc_suffix_tree is not None
+            and aborted_loop is None
             and int(_loop_retry_depth) == 0
             and int(_continuation_depth) == 0
             and int(_vertical_split_retry_depth) == 0
             and gen_ids
         ):
-            self._ingest_document_suffix_tokens(gen_ids)
+            self._ingest_suffix_tokens_into(doc_suffix_tree, gen_ids)
 
         if isinstance(drafter, _DocumentSessionPLDDrafter):
-            metadata["speculative_session_suffix"] = drafter.summary()
+            sess_summary = drafter.summary()
+            if batch_suffix_key is not None:
+                sess_summary["scope"] = "structured_batch"
+                sess_summary["schema_sha256"] = batch_suffix_key[1]
+            metadata["speculative_session_suffix"] = sess_summary
 
         finish_reason = (
             "stop"
-            if (hit_eos or loop_trim is not None or (json_matcher is not None and json_matcher.is_stopped()))
-            else "length"
+            if loop_trim is not None
+            else resolve_grammar_termination(
+                json_matcher,
+                emitted_len=len(gen_ids),
+                max_tokens=tok_cap,
+                hit_eos=hit_eos,
+                consume_ok=grammar_consume_ok,
+            )
         )
         if schema is None and finish_reason == "stop" and loop_trim is None and not raw_text.strip():
             metadata["empty_read"] = _empty_scan_status(oriented_img)
@@ -4166,10 +4450,20 @@ class FastOvisOCREngine:
         ff_splice: bool | None = None,
         same_document: bool = False,
     ) -> list[OCRResult]:
-        """Process multiple images: true `B >= 2` batched VLM waves or double-buffered ANE+PLD when `B=1`."""
+        """Process multiple images: true `B >= 2` batched VLM waves or double-buffered ANE+PLD when `B=1`.
+
+        Under `structured_batch_suffix_scope`, JSON-schema and `strict_markdown_grammar=True` suffix
+        drafting runs on the `B=1` path (`batch_size=1` or `ff_splice=False`), while `B >= 2` rolling
+        PLD reuses keyed suffix trees for unconstrained table/document waves (`schema=None,
+        strict_markdown_grammar=False`) and skips unused tree allocation when `use_batch_pld` is `False`.
+        """
         if not sources:
             return []
-        if same_document and not bool(getattr(self, "_doc_suffix_active", False)):
+        if (
+            same_document
+            and not bool(getattr(self, "_doc_suffix_active", False))
+            and not self._is_structured_batch_suffix_active()
+        ):
             with self.document_suffix_scope():
                 return self.ocr_images(
                     sources,
@@ -4408,12 +4702,14 @@ class FastOvisOCREngine:
             mx.clear_cache()
 
         t_load0 = time.perf_counter()
-        raw_imgs = [load_image(src) for src in sources]
+        raw_imgs: list[Image.Image | None] = [_reuse_or_load_rgb_image(src) for src in sources]
         deskew_metas: list[dict[str, Any] | None] = [None] * n_items
         if eff_deskew != "off":
             for i in range(n_items):
                 try:
-                    warped_i, d_meta = deskew_document_image(raw_imgs[i], mode=eff_deskew)
+                    cur_raw_i = raw_imgs[i]
+                    assert cur_raw_i is not None
+                    warped_i, d_meta = deskew_document_image(cur_raw_i, mode=eff_deskew)
                     if d_meta.get("applied"):
                         deskew_metas[i] = d_meta
                         raw_imgs[i] = warped_i
@@ -4456,7 +4752,7 @@ class FastOvisOCREngine:
                         [raw_imgs[p] for p in missing_pos],
                         [indices[p] for p in missing_pos],
                         output_format="raw",
-                        workers=4,
+                        workers=None,
                     )
                 except Exception:
                     par_res = None
@@ -4475,7 +4771,8 @@ class FastOvisOCREngine:
                         except Exception:
                             pre_seq[pos_i] = None
 
-        oriented_imgs: list[Image.Image] = []
+        oriented_imgs: list[Image.Image | None] = []
+        oriented_sizes: list[tuple[int, int]] = []
         proc_imgs: list[Image.Image] = []
         rot_cws: list[int] = []
         crop_boxes: list[tuple[int, int, int, int] | None] = []
@@ -4487,6 +4784,7 @@ class FastOvisOCREngine:
         for i in range(n_items):
             t_p0 = time.perf_counter()
             im = raw_imgs[i]
+            assert im is not None
             pre_i = pre_seq[i]
             vision_ms_arr.append(float(pre_i.timings.apple_vision_ms) if pre_i is not None else 0.0)
             rot_cw = resolve_vision_rotation_cw(pre_i, auto_orient=do_orient)
@@ -4496,7 +4794,10 @@ class FastOvisOCREngine:
             if do_norm_scan:
                 im, norm_meta_i = normalize_faded_scan_image(im)
             norm_scan_metas.append(norm_meta_i)
-            oriented_imgs.append(im)
+            oriented_sizes.append(im.size)
+            # Only keep `oriented_imgs[i]` when it aliases `raw_imgs[i]` (zero extra RAM);
+            # rotated/faded copies are dropped before decode and rebuilt lazily only if recovery runs.
+            oriented_imgs.append(im if im is raw_imgs[i] else None)
             crop_box: tuple[int, int, int, int] | None = None
             if do_crop:
                 im, crop_box = crop_to_ink(im, pad_px=self.crop_pad_px)
@@ -4504,7 +4805,7 @@ class FastOvisOCREngine:
             if max_px_scalar is None and max_px_per_item is None and do_adaptive and pre_i is not None and pre_i.analysis is not None:
                 apx = compute_adaptive_max_pixels(
                     pre_i.analysis,
-                    oriented_imgs[i].size,
+                    oriented_sizes[i],
                     cropped_size=im.size,
                     low_confidence_escape=bool(getattr(self, "low_confidence_escape", False)),
                 )
@@ -4515,6 +4816,8 @@ class FastOvisOCREngine:
             crop_boxes.append(crop_box)
             adaptive_caps.append(adap_cap)
             prep_ms_arr.append(load_ms_each + (time.perf_counter() - t_p0) * 1000.0)
+        if n_items > 0:
+            del im
 
         default_instruction = _default_instruction(strict_md, tmode)
         use_prompt_first = bool(getattr(self, "prompt_first", False))
@@ -4606,7 +4909,7 @@ class FastOvisOCREngine:
                     item_cap = adaptive_caps[i] if adaptive_caps[i] is not None else eff_max_pixels
                     up_min = compute_adaptive_min_pixels(
                         pre_seq[i].analysis,
-                        oriented_imgs[i].size,
+                        oriented_sizes[i],
                         cropped_size=proc_imgs[i].size,
                         max_pixels=item_cap,
                     )
@@ -4688,9 +4991,45 @@ class FastOvisOCREngine:
 
         has_any_native = any(bool(n and str(n).strip()) for n in native_seq)
         batch_k_draft = max(k_draft, 6) if (draft_k is None and has_any_native) else k_draft
-        doc_suffix_tree_batch = self._active_document_suffix_tree()
-        if doc_suffix_tree_batch is not None:
-            doc_suffix_tree_batch.begin_request(())
+        greedy_suffix_ok = float(temperature) == 0.0
+        batch_scope_active = self._is_structured_batch_suffix_active()
+        can_use_doc_suffix_batch = bool(getattr(self, "cross_page_suffix", False)) and greedy_suffix_ok
+        use_batch_scope_suffix = bool(greedy_suffix_ok and batch_scope_active and use_batch_pld)
+        can_use_suffix_batch = use_batch_scope_suffix or (can_use_doc_suffix_batch and not batch_scope_active)
+        item_suffix_keys: list[tuple[str, str, str, str, bool] | None] = [None] * n_items
+        doc_suffix_tree_batch: SessionSuffixTree | None = None
+        wave_suffix_trees: dict[tuple[str, str, str, str, bool], SessionSuffixTree] = {}
+        if can_use_suffix_batch:
+            if batch_scope_active:
+                if use_batch_scope_suffix:
+                    active_tenant = str(getattr(self, "_batch_suffix_tenant_id"))
+                    for i in range(n_items):
+                        item_suffix_keys[i] = structured_suffix_cache_key(
+                            tenant_id=active_tenant,
+                            schema=schema_seq[i],
+                            output_format=fmt,
+                            table_mode=tmode,
+                            strict_markdown_grammar=strict_md,
+                        )
+                    max_slots_wave = max(
+                        1,
+                        min(
+                            _MAX_BATCH_SUFFIX_SLOTS,
+                            int(getattr(self, "_batch_suffix_max_slots", _DEFAULT_BATCH_SUFFIX_MAX_SLOTS)),
+                        ),
+                    )
+                    for key_i in item_suffix_keys:
+                        if key_i is None or key_i in wave_suffix_trees:
+                            continue
+                        if len(wave_suffix_trees) >= max_slots_wave:
+                            break
+                        st_i = self._get_or_create_batch_suffix_tree(key_i)
+                        st_i.begin_request(())
+                        wave_suffix_trees[key_i] = st_i
+            else:
+                doc_suffix_tree_batch = self._active_document_suffix_tree()
+                if doc_suffix_tree_batch is not None:
+                    doc_suffix_tree_batch.begin_request(())
         batch_drafters: list[Any | None] | None = None
         batch_spec_modes: list[str] | None = None
         if use_batch_pld:
@@ -4719,9 +5058,14 @@ class FastOvisOCREngine:
                     min_ngram=2,
                     max_k=batch_k_draft,
                 )
+                item_tree = (
+                    wave_suffix_trees.get(item_suffix_keys[i])
+                    if (use_batch_scope_suffix and item_suffix_keys[i] is not None)
+                    else doc_suffix_tree_batch
+                )
                 batch_drafters.append(
-                    _DocumentSessionPLDDrafter(local_dr, doc_suffix_tree_batch, max_k=batch_k_draft)
-                    if doc_suffix_tree_batch is not None
+                    _DocumentSessionPLDDrafter(local_dr, item_tree, max_k=batch_k_draft)
+                    if item_tree is not None
                     else local_dr
                 )
 
@@ -4735,48 +5079,114 @@ class FastOvisOCREngine:
             for i in range(n_items)
         ]
 
+        # Drop duplicate full-frame PIL loads (path/ndarray/EXIF/non-RGB not deskewed) and
+        # hand `proc_imgs` into a transient list released post-ViT before prefill/decode.
+        for i in range(n_items):
+            if raw_imgs[i] is not None and raw_imgs[i] is not sources[i] and deskew_metas[i] is None:
+                if oriented_imgs[i] is raw_imgs[i]:
+                    oriented_imgs[i] = None
+                raw_imgs[i] = None
+        mm_images: list[list[Any]] = [[im] for im in proc_imgs]
+        proc_imgs.clear()
+        del proc_imgs
+
+        script_head_k = getattr(self, "_script_head_k", None)
+        can_batch_script_slice = bool(
+            script_head_k is not None
+            and getattr(self, "vocab_remap", None) is None
+            and getattr(self, "script_head_routing", False)
+            and hasattr(getattr(self, "lm", None), "set_leading_vocab_slice")
+        )
+        batch_script_eligible: list[bool] | None = (
+            [
+                bool(
+                    schema_seq[i] is None
+                    and should_use_latin_head_slice(
+                        pre_seq[i],
+                        native_pdf_text=native_seq[i],
+                        schema=schema_seq[i],
+                        temperature=temperature,
+                    )
+                )
+                for i in range(n_items)
+            ]
+            if can_batch_script_slice
+            else None
+        )
+        batch_byte_fb_ids: frozenset[int] = getattr(self, "_script_byte_fallback_ids", frozenset())
+
         if hasattr(getattr(self, "lm", None), "set_leading_vocab_slice"):
             self.lm.set_leading_vocab_slice(False)
-        mm_results, mm_stats = batched_multimodal_generate(
-            lm=self.lm,
-            vision_model=self.vision_model,
-            tokenizer=self.tokenizer,
-            images_per_item=[[im] for im in proc_imgs],
-            prompt_builder=_prompt_builder,
-            image_token_id=self.image_token_id,
-            new_to_old=self._new_to_old,
-            old_to_new=self._old_to_new,
-            grammars=json_grams,
-            table_grammars=table_grammars,
-            drafters=batch_drafters,
-            spec_modes=batch_spec_modes,
-            draft_k=batch_k_draft,
-            rolling=("auto" if rolling_eligible else False),
-            rolling_max_batch_size=eff_rolling_max,
-            max_tokens=tok_cap,
-            temperature=temperature,
-            repeat_penalty=eff_loop_breaker,
-            collect_telemetry=(eff_conf_mode == "on" or (eff_conf_mode == "auto" and can_auto_conf)),
-            batch_size=eff_bs,
-            kv_step=512,
-            kv_i8_resolver=_ovis_kv_i8,
-            compact_active=compact_active,
-            max_pad_ratio=max_pad_ratio,
-            max_wave_tokens=max_wave_tokens,
-            min_pixels=eff_min_pixels,
-            max_pixels=eff_max_pixels,
-            drop_white_patches=eff_drop_white,
-            min_pixels_per_item=eff_min_px_per_item,
-            max_pixels_per_item=eff_max_px_per_item,
-            gdn_state_mode=use_gdn_mode,
-            stop_ids=self.tokenizer.stop_token_ids,
-            pad_token_id=self.tokenizer.eos_token_id,
-            prefill_chunk_size=min(512, int(self.prefill_chunk_size)) if self.prefill_chunk_size > 0 else 512,
-            mrope_section=(int(mrope_sec[0]), int(mrope_sec[1]), int(mrope_sec[2])),
-            detect_loops=can_loop_recover_per_item,
-            loop_check_interval=64,
-        )
+        try:
+            mm_results, mm_stats = batched_multimodal_generate(
+                lm=self.lm,
+                vision_model=self.vision_model,
+                tokenizer=self.tokenizer,
+                images_per_item=mm_images,
+                prompt_builder=_prompt_builder,
+                image_token_id=self.image_token_id,
+                new_to_old=self._new_to_old,
+                old_to_new=self._old_to_new,
+                grammars=json_grams,
+                table_grammars=table_grammars,
+                drafters=batch_drafters,
+                spec_modes=batch_spec_modes,
+                draft_k=batch_k_draft,
+                rolling=("auto" if rolling_eligible else False),
+                rolling_max_batch_size=eff_rolling_max,
+                max_tokens=tok_cap,
+                temperature=temperature,
+                repeat_penalty=eff_loop_breaker,
+                collect_telemetry=(eff_conf_mode == "on" or (eff_conf_mode == "auto" and can_auto_conf)),
+                batch_size=eff_bs,
+                kv_step=512,
+                kv_i8_resolver=_ovis_kv_i8,
+                compact_active=compact_active,
+                max_pad_ratio=max_pad_ratio,
+                max_wave_tokens=max_wave_tokens,
+                min_pixels=eff_min_pixels,
+                max_pixels=eff_max_pixels,
+                drop_white_patches=eff_drop_white,
+                min_pixels_per_item=eff_min_px_per_item,
+                max_pixels_per_item=eff_max_px_per_item,
+                gdn_state_mode=use_gdn_mode,
+                stop_ids=self.tokenizer.stop_token_ids,
+                pad_token_id=self.tokenizer.eos_token_id,
+                prefill_chunk_size=min(512, int(self.prefill_chunk_size)) if self.prefill_chunk_size > 0 else 512,
+                mrope_section=(int(mrope_sec[0]), int(mrope_sec[1]), int(mrope_sec[2])),
+                detect_loops=can_loop_recover_per_item,
+                loop_check_interval=64,
+                release_images_post_vit=True,
+                script_slice_eligible=batch_script_eligible,
+                script_head_k=script_head_k,
+                script_fallback_margin=_SCRIPT_HEAD_FALLBACK_MARGIN,
+                script_byte_fallback_ids=batch_byte_fb_ids,
+            )
+        finally:
+            if hasattr(getattr(self, "lm", None), "set_leading_vocab_slice"):
+                self.lm.set_leading_vocab_slice(False)
+        del mm_images
         batch_peak_gb = float(mx.get_peak_memory() / 1e9)
+
+        def _get_raw_img(idx_i: int) -> Image.Image:
+            cached = raw_imgs[idx_i]
+            if cached is not None:
+                return cached
+            loaded = _reuse_or_load_rgb_image(sources[idx_i])
+            raw_imgs[idx_i] = loaded
+            return loaded
+
+        def _get_oriented_img(idx_i: int) -> Image.Image:
+            cached = oriented_imgs[idx_i]
+            if cached is not None:
+                return cached
+            im_i = _get_raw_img(idx_i)
+            if rot_cws[idx_i] != 0:
+                im_i = rotate_image_cw(im_i, rot_cws[idx_i])
+            if norm_scan_metas[idx_i] is not None:
+                im_i, _ = normalize_faded_scan_image(im_i)
+            oriented_imgs[idx_i] = im_i
+            return im_i
         vocab_n = int(getattr(self.lm, "vocab_n", len(self._new_to_old)))
         decode_fn = lambda tids: self.tokenizer.decode(tids, skip_special_tokens=True)
 
@@ -4797,12 +5207,45 @@ class FastOvisOCREngine:
                     aborted_loop = detect_catastrophic_token_loop(gen_ids, decode_fn=decode_fn)
             else:
                 aborted_loop = None
-            hit_length = bool(mm_res.hit_max_tokens) or (
-                (not mm_res.hit_eos)
+            schema_cap_clean_stop = False
+            if (
+                schema_seq[i] is not None
+                and (not mm_res.hit_max_tokens)
+                and mm_finish_reason != "length"
+                and (not mm_res.hit_eos)
                 and evicted_loop is None
                 and mm_finish_reason != "loop"
-                and len(gen_ids) >= tok_cap
-                and schema_seq[i] is None
+                and len(gen_ids) == tok_cap
+            ):
+                g_i = json_grams[i]
+                val_seq_fn = getattr(g_i, "validate_token_sequence", None) if g_i is not None else None
+                if callable(val_seq_fn):
+                    schema_cap_clean_stop = bool(val_seq_fn(gen_ids))
+                elif initial_raw.strip():
+                    try:
+                        parsed_cap = json.loads(initial_raw)
+                        sch_obj_i = getattr(g_i, "schema_obj", None) if g_i is not None else None
+                        if sch_obj_i is None:
+                            sch_obj_i = (
+                                json.loads(schema_seq[i])
+                                if isinstance(schema_seq[i], str)
+                                else schema_seq[i]
+                            )
+                        if isinstance(sch_obj_i, dict):
+                            validate_json_against_schema(parsed_cap, sch_obj_i)
+                        schema_cap_clean_stop = True
+                    except Exception:
+                        schema_cap_clean_stop = False
+            hit_length = (
+                bool(mm_res.hit_max_tokens)
+                or mm_finish_reason == "length"
+                or (
+                    (not mm_res.hit_eos)
+                    and evicted_loop is None
+                    and mm_finish_reason != "loop"
+                    and len(gen_ids) >= tok_cap
+                    and not schema_cap_clean_stop
+                )
             )
             post_cap_abort = False
             if aborted_loop is None and can_loop_recover and hit_length and _MAX_POST_CAP_RETRIES > 0:
@@ -4819,7 +5262,7 @@ class FastOvisOCREngine:
                 attempts.append(vision_res.attempt("vision_prepass", selected=False, page_index=indices[i]))
             if aborted_loop is not None and can_loop_recover:
                 retry_rot_reset = rot_cws[i] != 0
-                retry_src = raw_imgs[i] if retry_rot_reset else oriented_imgs[i]
+                retry_src = _get_raw_img(i) if retry_rot_reset else _get_oriented_img(i)
                 retry_crop = False
                 retry_lb = (crop_boxes[i] is None) and (not retry_rot_reset)
                 if retry_rot_reset:
@@ -4944,7 +5387,7 @@ class FastOvisOCREngine:
                 )
                 if tail_rep4_item < 0.15:
                     rendered, raw_text, c_res, cont_meta = self._continue_truncated_ocr_image(
-                        oriented_imgs[i],
+                        _get_oriented_img(i),
                         vision_res,
                         rot_cw=rot_cws[i],
                         rendered=rendered,
@@ -4997,7 +5440,7 @@ class FastOvisOCREngine:
                 if cont_meta and cont_meta.get("stripped_furniture"):
                     all_stripped_furniture_i.extend(str(x) for x in cont_meta["stripped_furniture"])
                 rendered, raw_text, z_res, zoom_meta = self._run_zoom_recovery(
-                    oriented_imgs[i],
+                    _get_oriented_img(i),
                     vision_res,
                     rot_cw=rot_cws[i],
                     rendered=rendered,
@@ -5052,7 +5495,7 @@ class FastOvisOCREngine:
                 ):
                     try:
                         upright_vis = self._get_vision_prepass().recognize_image(
-                            oriented_imgs[i],
+                            _get_oriented_img(i),
                             page_index=indices[i],
                             output_format="raw",
                         )
@@ -5099,7 +5542,7 @@ class FastOvisOCREngine:
                         self.gdn_state_mode = "fp32"
                     try:
                         b1_res = self.ocr_image(
-                            raw_imgs[i],
+                            _get_raw_img(i),
                             page_index=indices[i],
                             prompt=prompt_seq[i],
                             schema=None,
@@ -5219,7 +5662,7 @@ class FastOvisOCREngine:
                 metadata["field_boxes"] = align_json_values_to_lines(
                     raw_text,
                     vision_res.lines,
-                    image_size=oriented_imgs[i].size,
+                    image_size=oriented_sizes[i],
                     rotation_cw=line_rot,
                 )
             if zoom_meta is not None:
@@ -5240,14 +5683,24 @@ class FastOvisOCREngine:
                 )
             if conf_summary_i is not None:
                 metadata["logprob_confidence"] = conf_summary_i.to_dict()
-            if doc_suffix_tree_batch is not None and aborted_loop is None and gen_ids:
-                self._ingest_document_suffix_tokens(gen_ids)
+            if can_use_suffix_batch and aborted_loop is None and gen_ids:
+                if use_batch_scope_suffix:
+                    key_i = item_suffix_keys[i]
+                    if key_i is not None and self._is_structured_batch_suffix_active():
+                        st_ingest = self._get_or_create_batch_suffix_tree(key_i)
+                        self._ingest_suffix_tokens_into(st_ingest, gen_ids)
+                elif (not batch_scope_active) and doc_suffix_tree_batch is not None:
+                    self._ingest_suffix_tokens_into(doc_suffix_tree_batch, gen_ids)
             if batch_drafters is not None and i < len(batch_drafters) and isinstance(batch_drafters[i], _DocumentSessionPLDDrafter):
-                metadata["speculative_session_suffix"] = batch_drafters[i].summary()
+                sess_summary = batch_drafters[i].summary()
+                if use_batch_scope_suffix and item_suffix_keys[i] is not None:
+                    sess_summary["scope"] = "structured_batch"
+                    sess_summary["schema_sha256"] = item_suffix_keys[i][1]
+                metadata["speculative_session_suffix"] = sess_summary
 
             item_total_ms = prep_ms + vision_ms_arr[i] + vit_ms + prefill_ms + dec_ms + post_ms
             if schema_seq[i] is None and eff_finish_reason == "stop" and not raw_text.strip():
-                metadata["empty_read"] = _empty_scan_status(oriented_imgs[i])
+                metadata["empty_read"] = _empty_scan_status(_get_oriented_img(i))
                 if metadata["empty_read"] == "ink_detected":
                     eff_finish_reason = "unreadable"
             results.append(
@@ -5334,13 +5787,15 @@ class FastOvisOCREngine:
             )
 
     def _on_memory_shed(self, *_args: Any) -> None:
-        """Drop transient cross-page suffix state under Mach VM memory pressure."""
+        """Drop transient cross-page/batch suffix state under Mach VM memory pressure (`fs-ae3e`, `fs-0a77`)."""
         if not getattr(self, "_doc_suffix_active", False):
             self.reset_document_suffix_tree()
+        self._shed_structured_batch_suffix_pool()
 
     def close(self) -> None:
         """Clear MLX caches and restore any host memory/cache/wired limits applied at init."""
         self.reset_document_suffix_tree()
+        self.reset_structured_batch_suffix_pool()
         worker = getattr(self, "_confidence_worker", None)
         if worker is not None:
             worker.close()

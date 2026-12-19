@@ -1,5 +1,11 @@
-
-
+"""Pure-CPU regression tests for `fs-hbdx`:
+  1. Silent telemetry bug #1 (`fast-qwen4` B=1 & B=16 + compact 4-float rows <-> `extractconf`).
+  2. Silent telemetry bug #2 (`fast-qwen3` B=1 & B=16 GPU-native `gpu_argmax_conf`, zero FP32 copy <-> `extractconf`).
+  3. Gemma-4 step telemetry parity at B=1 & B=16 (`has_telemetry == 1.0`).
+  4. Generalized pure-CPU nested-JSON span aligner (`locate_json_value_spans` + `review_queue` delegation).
+  5. Localized JSON value-span confidence (`val_min_window_margin`, `val_min_field_margin`, `worst_field_path`, `val_min_first_tok_margin`) + latency check (`<= 0.05 ms/doc`).
+  6. Zero-MLX eager import check for `fast_shared.extractconf` and `fast_decision_models.review_queue`.
+"""
 
 from __future__ import annotations
 
@@ -504,7 +510,8 @@ def test_qwen3_gpu_argmax_conf_zero_fp32_copy_and_extractconf_b1_b16_cpu(
         real_mx.eval(idx_mx, st_mx)
         assert int(idx_mx.tolist()[0]) == top1_idx
         st0 = st_mx.tolist()[0]
-        t_gpu = _gpu_stats_to_step_telemetry(st0[0], st0[1], st0[2], was_masked=False)
+        assert len(st0) == 4
+        t_gpu = _gpu_stats_to_step_telemetry(st0[0], st0[1], st0[2], st0[3], was_masked=False)
     finally:
         real_mx.synchronize()
         real_mx.set_default_device(prev_dev)

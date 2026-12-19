@@ -20,6 +20,8 @@ from fast_search.backends.cpu import (
     e8_2b_topk_dense_fastscan,
     gw1b_4bq_score_dense_fast,
     gw1b_4bq_topk_dense_fast,
+    l5_r4_score_dense_fastscan,
+    l5_r4_topk_dense_fastscan,
     pack_allow_bitset,
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_score_dense_fastscan,
@@ -37,9 +39,12 @@ from fast_search.index import (
     resolve_index_spec,
 )
 from fast_search.vpack import (
+    _HAS_L5_CODEC,
     CompressedVPackIndex,
     e8_2b_score_dense_cpu,
     gw1b_4bq_score_dense_cpu,
+    l5_r4_score_dense_cpu,
+    l5_r4_words_per_vec,
     maxsim_aggregate_cpu,
     open_vpack_v3,
     pq4d_c16_score_dense_cpu,
@@ -561,6 +566,7 @@ def test_nf4_resolve_spec_guards_empty_and_engine_helper() -> None:
 
 
 # ---------------------------------------------------------------------------
+# fs-p7wq: Multi-ISA C++17 SIMD FastScan + allow_bitset for e8_2b & l5_r4
 # ---------------------------------------------------------------------------
 
 
@@ -676,16 +682,108 @@ def test_e8_2b_fastscan_tails_batched_q_and_allow_bitset(dim: int, n_vecs: int) 
     assert ti1.shape == (min(4, n_vecs),) and ts1.shape == (min(4, n_vecs),)
 
 
-def test_e8_2b_vpack_v3_end_to_end_mmap_q32_and_guards(tmp_path: Path) -> None:
+@pytest.mark.skipif(not _HAS_L5_CODEC, reason="l5_r4 codec not included in this build")
+@pytest.mark.parametrize("compand_mode", ["none", "dg_55_75", "dg_65_75"])
+@pytest.mark.parametrize("dim", [128, 384, 512, 1024])
+@pytest.mark.parametrize("n_vecs", [0, 1, 15, 17, 31, 33, 133])
+def test_l5_r4_fastscan_all_compand_modes_tails_and_allow_bitset(
+    compand_mode: str, dim: int, n_vecs: int
+) -> None:
+    """Verify l5_r4 FastScan across all compand modes, non-multiple-of-32 tails, Q=1/16, and allow_bitset."""
+    rng = np.random.default_rng(9200 + dim + n_vecs * 13 + len(compand_mode) * 7)
+    q_n = 16 if (n_vecs == 133 and dim in (512, 1024)) else 3
+    qs = _unit_vecs(rng, q_n, dim)
+    q_const = rng.uniform(0.2, 0.8, size=q_n).astype(np.float32)
+
+    if n_vecs == 0:
+        empty_c = np.empty((0, l5_r4_words_per_vec(dim)), dtype=np.uint32)
+        empty_sb = np.empty((0, 2), dtype=np.float16)
+        assert l5_r4_score_dense_fastscan(qs, q_const, empty_c, empty_sb, compand_mode=compand_mode).shape == (q_n, 0)
+        ti, ts = l5_r4_topk_dense_fastscan(qs, q_const, empty_c, empty_sb, k=5, compand_mode=compand_mode)
+        assert ti.shape == (q_n, 5) and np.all(ti == -1) and np.all(ts == -1e30)
+        return
+
+    codes_u32 = rng.integers(0, 2**32, size=(n_vecs, l5_r4_words_per_vec(dim)), dtype=np.uint32)
+    sb_f16 = np.empty((n_vecs, 2), dtype=np.float16)
+    sb_f16[:, 0] = rng.uniform(0.004, 0.015, size=n_vecs).astype(np.float16)
+    sb_f16[:, 1] = rng.uniform(-0.6, -0.3, size=n_vecs).astype(np.float16)
+    codes_u32.setflags(write=False)
+    sb_f16.setflags(write=False)
+
+    ref = l5_r4_score_dense_cpu(qs, q_const, codes_u32, sb_f16, compand_mode=compand_mode, use_fastscan=False)
+    sc_auto = l5_r4_score_dense_fastscan(
+        qs, q_const, codes_u32, sb_f16, compand_mode=compand_mode, cpu_backend="auto"
+    )
+    sc_port = l5_r4_score_dense_fastscan(
+        qs, q_const, codes_u32, sb_f16, compand_mode=compand_mode, cpu_backend="portable_cpp"
+    )
+    sc_np = l5_r4_score_dense_fastscan(
+        qs, q_const, codes_u32, sb_f16, compand_mode=compand_mode, cpu_backend="numpy", use_neon=False
+    )
+
+    assert sc_auto.shape == (q_n, n_vecs)
+    assert float(np.max(np.abs(sc_auto - ref))) <= 2e-5
+    assert float(np.max(np.abs(sc_port - ref))) <= 2e-5
+    assert float(np.max(np.abs(sc_np - ref))) <= 2e-5
+    assert float(np.max(np.abs(sc_auto - sc_port))) <= 1e-6
+
+    # Empty & sparse allow_bitset
+    bs_empty = np.zeros((0,), dtype=np.uint64)
+    assert np.all(
+        l5_r4_score_dense_fastscan(qs, q_const, codes_u32, sb_f16, compand_mode=compand_mode, allow_bitset=bs_empty)
+        == np.float32(-1e30)
+    )
+    ti_em, ts_em = l5_r4_topk_dense_fastscan(
+        qs, q_const, codes_u32, sb_f16, k=4, compand_mode=compand_mode, allow_bitset=bs_empty
+    )
+    assert np.all(ti_em == -1) and np.all(ts_em == np.float32(-1e30))
+
+    sparse = np.zeros((n_vecs,), dtype=np.bool_)
+    sparse[0] = True
+    sparse[-1] = True
+    if n_vecs > 20:
+        sparse[16] = True
+        sparse[n_vecs - 2] = True
+    bs_sp = pack_allow_bitset(sparse, n_vecs)
+    allowed_ids = np.flatnonzero(sparse).astype(np.int32)
+
+    sc_sp = l5_r4_score_dense_fastscan(
+        qs, q_const, codes_u32, sb_f16, compand_mode=compand_mode, allow_bitset=bs_sp, cpu_backend="auto"
+    )
+    assert np.all(sc_sp[:, ~sparse] == np.float32(-1e30))
+    assert float(np.max(np.abs(sc_sp[:, sparse] - ref[:, sparse]))) <= 2e-5
+
+    k = min(6, n_vecs + 2)
+    ti_sp, ts_sp = l5_r4_topk_dense_fastscan(
+        qs, q_const, codes_u32, sb_f16, k=k, compand_mode=compand_mode, allow_bitset=bs_sp, cpu_backend="auto"
+    )
+    ti_sp_p, ts_sp_p = l5_r4_topk_dense_fastscan(
+        qs, q_const, codes_u32, sb_f16, k=k, compand_mode=compand_mode, allow_bitset=bs_sp, cpu_backend="portable_cpp"
+    )
+    assert np.array_equal(ti_sp, ti_sp_p)
+    assert float(np.max(np.abs(ts_sp - ts_sp_p))) <= 1e-6
+    eff_k = min(k, int(allowed_ids.size))
+    for qi in range(q_n):
+        assert set(ti_sp[qi, :eff_k].tolist()).issubset(set(allowed_ids.tolist()))
+        assert np.all(ti_sp[qi, eff_k:] == -1)
+        assert np.all(ts_sp[qi, eff_k:] == np.float32(-1e30))
+        exp = allowed_ids[np.lexsort((allowed_ids, -ref[qi, allowed_ids]))[:eff_k]]
+        assert float(np.max(np.abs(ts_sp[qi, :eff_k] - ref[qi, exp]))) <= 2e-5
+
+
+def test_l5_r4_and_e8_2b_vpack_v3_end_to_end_mmap_q32_and_guards(tmp_path: Path) -> None:
     """End-to-end .vpack v3 mmap roundtrip, Q=32 batched search, allow_mask/allow_ids, and fail-closed guards."""
     rng = np.random.default_rng(7742)
     n_vecs, dim = 197, 256
     docs = _unit_vecs(rng, n_vecs, dim)
     qs = _unit_vecs(rng, 32, dim)
 
-    for codec, cm in (("e8_2b", "none"),):
+    codec_cases = (("e8_2b", "none"),)
+    if _HAS_L5_CODEC:
+        codec_cases = (("e8_2b", "none"), ("l5_r4", "none"), ("l5_r4", "dg_55_75"), ("l5_r4", "dg_65_75"))
+    for codec, cm in codec_cases:
         vp = CompressedVPackIndex.build(
-            docs, codec=codec, include_rerank_fp16=False, use_metal=False
+            docs, codec=codec, l5_compand_mode=cm, include_rerank_fp16=False, use_metal=False
         )
         vp_path = tmp_path / f"v3_{codec}_{cm}.vpack"
         write_vpack_v3(vp_path, vp, list(range(n_vecs)))
@@ -695,6 +793,10 @@ def test_e8_2b_vpack_v3_end_to_end_mmap_q32_and_guards(tmp_path: Path) -> None:
             q_rot, _, _, q_const = prepare_queries_cpu(qs, idx.mu_f32, idx._r1_f32, idx._r2_f32)
             if codec == "e8_2b":
                 ref = e8_2b_score_dense_cpu(q_rot, q_const, idx.codes_u32, idx.scale_bias_f16, use_fastscan=False)
+            else:
+                ref = l5_r4_score_dense_cpu(
+                    q_rot, q_const, idx.codes_u32, idx.scale_bias_f16, compand_mode=cm, use_fastscan=False
+                )
 
             sc = idx.score_dense(qs, use_metal=False, query_cone_proj="off")
             assert sc.shape == (32, n_vecs)
@@ -721,7 +823,25 @@ def test_e8_2b_vpack_v3_end_to_end_mmap_q32_and_guards(tmp_path: Path) -> None:
             ti_e, ts_e = idx.search_dense(qs[:2], k=5, allow_ids=[], use_metal=False)
             assert np.all(ti_e == -1) and np.all(ts_e == np.float32(-1e30))
 
-def test_e8_2b_fastscan_temp_ram_under_8mib() -> None:
+    if _HAS_L5_CODEC:
+        # Asymmetric l5_r4 (symmetric=False, compand_mode="none") parity + dual-grid guard
+        c_l5 = rng.integers(0, 2**32, size=(67, l5_r4_words_per_vec(128)), dtype=np.uint32)
+        sb_l5 = np.empty((67, 2), dtype=np.float16)
+        sb_l5[:, 0] = rng.uniform(0.005, 0.015, size=67).astype(np.float16)
+        sb_l5[:, 1] = rng.uniform(-0.5, -0.2, size=67).astype(np.float16)
+        q128 = _unit_vecs(rng, 4, 128)
+        qc4 = rng.uniform(0.2, 0.7, size=4).astype(np.float32)
+        ref_asym = l5_r4_score_dense_cpu(q128, qc4, c_l5, sb_l5, symmetric=False, compand_mode="none", use_fastscan=False)
+        got_asym = l5_r4_score_dense_cpu(q128, qc4, c_l5, sb_l5, symmetric=False, compand_mode="none", use_fastscan=True)
+        assert float(np.max(np.abs(got_asym - ref_asym))) <= 2e-5
+
+        with pytest.raises(ValueError, match="requires symmetric=True"):
+            l5_r4_score_dense_fastscan(q128, qc4, c_l5, sb_l5, symmetric=False, compand_mode="dg_55_75")
+        with pytest.raises(ValueError, match="Unsupported l5_r4 compand_mode"):
+            l5_r4_topk_dense_fastscan(q128, qc4, c_l5, sb_l5, compand_mode="invalid_mode")
+
+
+def test_l5_r4_and_e8_2b_fastscan_temp_ram_under_8mib() -> None:
     """Verify FastScan eliminates giant dense FP32 unpack spikes (temp RAM << 8 MiB)."""
     import tracemalloc
 
@@ -744,12 +864,21 @@ def test_e8_2b_fastscan_temp_ram_under_8mib() -> None:
 
     assert pk_e8 < 8 * 1024 * 1024, f"e8_2b temp RAM exceeded 8 MiB: {pk_e8 / 1048576:.2f} MiB"
 
+    if _HAS_L5_CODEC:
+        l5_c = rng.integers(0, 2**32, size=(n_vecs, l5_r4_words_per_vec(dim)), dtype=np.uint32)
+        _ = l5_r4_score_dense_cpu(q1, qc1, l5_c[:64], sb[:64], compand_mode="dg_55_75")
+        tracemalloc.start()
+        _ = l5_r4_score_dense_cpu(q1, qc1, l5_c, sb, compand_mode="dg_55_75")
+        _, pk_l5 = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert pk_l5 < 8 * 1024 * 1024, f"l5_r4 temp RAM exceeded 8 MiB: {pk_l5 / 1048576:.2f} MiB"
+
 
 def test_vpack_filtered_dense_in_scan_bitset_over_2048_with_and_without_rerank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise CompressedVPackIndex._search_dense_filtered C++ in-scan allow_bitset path (n_allowed > 2048)
-    for both rr_store is None and rr_store is not None on e8_2b."""
+    for both rr_store is None and rr_store is not None on e8_2b and l5_r4(dg_55_75)."""
     import fast_search.vpack as vc
 
     rng = np.random.default_rng(8801)
@@ -761,20 +890,26 @@ def test_vpack_filtered_dense_in_scan_bitset_over_2048_with_and_without_rerank(
     allow_mask[allowed_ids] = True
     allowed_set = set(allowed_ids.tolist())
 
-    for codec, cm in (("e8_2b", "none"),):
+    filtered_cases = (("e8_2b", "none"), ("l5_r4", "dg_55_75")) if _HAS_L5_CODEC else (("e8_2b", "none"),)
+    for codec, cm in filtered_cases:
         for include_rr in (False, True):
             idx = CompressedVPackIndex.build(
                 docs,
                 codec=codec,
+                l5_compand_mode=cm,
                 include_rerank_fp16=include_rr,
                 use_metal=False,
             )
             q_rot, _, _, q_const = prepare_queries_cpu(qs, idx.mu_f32, idx._r1_f32, idx._r2_f32)
             if codec == "e8_2b":
                 ref_s1 = e8_2b_score_dense_cpu(q_rot, q_const, idx.codes_u32, idx.scale_bias_f16, use_fastscan=False)
+            else:
+                ref_s1 = l5_r4_score_dense_cpu(
+                    q_rot, q_const, idx.codes_u32, idx.scale_bias_f16, compand_mode=cm, use_fastscan=False
+                )
 
             calls: list[bool] = []
-            fn_name = "e8_2b_topk_dense_fastscan"
+            fn_name = "e8_2b_topk_dense_fastscan" if codec == "e8_2b" else "l5_r4_topk_dense_fastscan"
             orig_fn = getattr(vc, fn_name)
 
             def _spy(*args, _orig=orig_fn, **kwargs):
@@ -832,12 +967,31 @@ def test_fastscan_q_chunk_boundary_and_parallel_topk_heap_merge() -> None:
         exp_f = allowed_ids[np.lexsort((allowed_ids, -e8_ref[qi, allowed_ids]))[:k]]
         assert float(np.max(np.abs(e8_fs[qi] - e8_ref[qi, exp_f]))) <= 2e-5
 
+    if _HAS_L5_CODEC:
+        # l5_r4(dg_55_75): Q=71 crosses Q_CHUNK=64; N=4099 * Q=71 * B=4 = 1.16M > 2^17 forces n_tasks=4!
+        l5_c = rng.integers(0, 2**32, size=(n_vecs, l5_r4_words_per_vec(dim)), dtype=np.uint32)
+        l5_ref = l5_r4_score_dense_cpu(qs, qc, l5_c, sb, compand_mode="dg_55_75", use_fastscan=False)
+        l5_sc = l5_r4_score_dense_fastscan(qs, qc, l5_c, sb, compand_mode="dg_55_75", max_threads=4)
+        assert float(np.max(np.abs(l5_sc - l5_ref))) <= 2e-5
+        l5_ti, l5_ts = l5_r4_topk_dense_fastscan(qs, qc, l5_c, sb, k=k, compand_mode="dg_55_75", max_threads=4)
+        l5_fi, l5_fs = l5_r4_topk_dense_fastscan(
+            qs, qc, l5_c, sb, k=k, compand_mode="dg_55_75", allow_bitset=allow_bs, max_threads=4
+        )
+        for qi in (0, 31, 32, 63, 64, 70):
+            exp = np.lexsort((np.arange(n_vecs, dtype=np.int32), -l5_ref[qi]))[:k]
+            assert float(np.max(np.abs(l5_ts[qi] - l5_ref[qi, exp]))) <= 2e-5
+            assert set(l5_fi[qi].tolist()).issubset(set(allowed_ids.tolist()))
+            exp_f = allowed_ids[np.lexsort((allowed_ids, -l5_ref[qi, allowed_ids]))[:k]]
+            assert float(np.max(np.abs(l5_fs[qi] - l5_ref[qi, exp_f]))) <= 2e-5
+
+
 def test_fastscan_nan_and_inf_query_propagation_and_topk_safety(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify NaN/±Inf queries never trigger llrint/comparator UB, propagate NaN in dense scores,
     and produce empty (-1, -1e30) Top-K results with zero bogus finite hits across all backends."""
     rng = np.random.default_rng(8803)
     n_vecs, dim = 67, 128
     e8_c = rng.integers(0, 2**32, size=(n_vecs, dim // 16), dtype=np.uint32)
+    l5_c = rng.integers(0, 2**32, size=(n_vecs, l5_r4_words_per_vec(dim)), dtype=np.uint32) if _HAS_L5_CODEC else None
     sb = np.empty((n_vecs, 2), dtype=np.float16)
     sb[:, 0] = rng.uniform(0.005, 0.02, size=n_vecs).astype(np.float16)
     sb[:, 1] = rng.uniform(-0.5, -0.1, size=n_vecs).astype(np.float16)
@@ -854,17 +1008,33 @@ def test_fastscan_nan_and_inf_query_propagation_and_topk_safety(monkeypatch: pyt
     allow_bs = pack_allow_bitset(allow_mask, n_vecs)
 
     e8_ref_valid = e8_2b_score_dense_cpu(qs[[0, 5]], qc[[0, 5]], e8_c, sb, use_fastscan=False)
+    l5_ref_valid = (
+        l5_r4_score_dense_cpu(qs[[0, 5]], qc[[0, 5]], l5_c, sb, compand_mode="dg_55_75", use_fastscan=False)
+        if l5_c is not None
+        else None
+    )
 
     for backend in ("auto", "portable_cpp", "numpy"):
         e8_sc = e8_2b_score_dense_fastscan(qs, qc, e8_c, sb, cpu_backend=backend)
         assert float(np.max(np.abs(e8_sc[[0, 5]] - e8_ref_valid))) <= 2e-5
+        l5_sc = (
+            l5_r4_score_dense_fastscan(qs, qc, l5_c, sb, compand_mode="dg_55_75", cpu_backend=backend)
+            if l5_c is not None
+            else None
+        )
+        if l5_sc is not None and l5_ref_valid is not None:
+            assert float(np.max(np.abs(l5_sc[[0, 5]] - l5_ref_valid))) <= 2e-5
         # NaN in q_c_rot or q_const must propagate to all NaN scores
         for bad_q in (1, 4):
             assert np.all(np.isnan(e8_sc[bad_q]))
+            if l5_sc is not None:
+                assert np.all(np.isnan(l5_sc[bad_q]))
         if backend != "numpy":
             # C++ LUT builders also map ±Inf queries cleanly to NaN without llrint(Inf) UB
             for inf_q in (2, 3):
                 assert np.all(np.isnan(e8_sc[inf_q]))
+                if l5_sc is not None:
+                    assert np.all(np.isnan(l5_sc[inf_q]))
 
         # Filtered dense scores keep -1e30 on disallowed docs and NaN on allowed docs
         e8_fsc = e8_2b_score_dense_fastscan(qs, qc, e8_c, sb, allow_bitset=allow_bs, cpu_backend=backend)
@@ -877,11 +1047,19 @@ def test_fastscan_nan_and_inf_query_propagation_and_topk_safety(monkeypatch: pyt
             assert np.all(e8_ti[bad_q] == -1) and np.all(e8_ts[bad_q] == np.float32(-1e30))
         for ok_q in (0, 5):
             assert np.all(e8_ti[ok_q] >= 0) and np.all(np.isfinite(e8_ts[ok_q]))
+        if l5_c is not None:
+            l5_ti, l5_ts = l5_r4_topk_dense_fastscan(qs, qc, l5_c, sb, k=5, compand_mode="dg_55_75", cpu_backend=backend)
+            for bad_q in (1, 2, 3, 4):
+                assert np.all(l5_ti[bad_q] == -1) and np.all(l5_ts[bad_q] == np.float32(-1e30))
+            for ok_q in (0, 5):
+                assert np.all(l5_ti[ok_q] >= 0) and np.all(np.isfinite(l5_ts[ok_q]))
 
     # End-to-end CompressedVPackIndex.search_dense with rerank_fp16 when stage-1 q_rot is NaN:
     # must drop -1 candidates instead of indexing rr_store[-1]!
     docs = _unit_vecs(rng, 48, 128)
-    idx_rr = CompressedVPackIndex.build(docs, codec="e8_2b", include_rerank_fp16=True, use_metal=False)
+    idx_rr = CompressedVPackIndex.build(
+        docs, codec="l5_r4" if _HAS_L5_CODEC else "e8_2b", include_rerank_fp16=True, use_metal=False
+    )
     import fast_search.vpack as vc
     original_rotate = vc.fwht128x2
 
@@ -917,7 +1095,7 @@ def test_fastscan_small_dim_fallback_c_abi_guards_and_1d_query_consistency() -> 
         ref = e8_2b_score_dense_cpu(qs, qc, codes, sb, allow_bitset=allow_bs, use_fastscan=False)
         assert np.array_equal(got, ref)
 
-    # 2. Direct C ABI invalid-D guards (D=32 for e8_2b): zero over-read, clean return/fill_empty
+    # 2. Direct C ABI invalid-D guards (D=32 for e8_2b, D=64 for l5_r4): zero over-read, clean return/fill_empty
     _, lib = get_cpu_retrieval_lib(cpu_backend="auto")
     assert lib is not None
     q_dummy = np.zeros((2, 64), dtype=np.float32)
@@ -932,11 +1110,25 @@ def test_fastscan_small_dim_fallback_c_abi_guards_and_1d_query_consistency() -> 
     )
     assert np.all(sentinel_sc == np.float32(123.5))
 
+    lib.fast_cpu_l5_r4_scores(
+        q_dummy.ctypes.data, qc_dummy.ctypes.data, c_dummy.ctypes.data, sb_dummy.ctypes.data,
+        2, 4, 64, 1, 0, 1, sentinel_sc.ctypes.data,
+    )
+    assert np.all(sentinel_sc == np.float32(123.5))
+
     tk_i = np.full((2, 3), 99, dtype=np.int32)
     tk_s = np.full((2, 3), 99.0, dtype=np.float32)
     lib.fast_cpu_e8_2b_topk(
         q_dummy.ctypes.data, qc_dummy.ctypes.data, c_dummy.ctypes.data, sb_dummy.ctypes.data,
         2, 4, 32, 1, 3, 1, tk_i.ctypes.data, tk_s.ctypes.data,
+    )
+    assert np.all(tk_i == -1) and np.all(tk_s == np.float32(-1e30))
+
+    tk_i.fill(99)
+    tk_s.fill(99.0)
+    lib.fast_cpu_l5_r4_topk(
+        q_dummy.ctypes.data, qc_dummy.ctypes.data, c_dummy.ctypes.data, sb_dummy.ctypes.data,
+        2, 4, 64, 1, 0, 3, 1, tk_i.ctypes.data, tk_s.ctypes.data,
     )
     assert np.all(tk_i == -1) and np.all(tk_s == np.float32(-1e30))
 
@@ -963,6 +1155,21 @@ def test_fastscan_small_dim_fallback_c_abi_guards_and_1d_query_consistency() -> 
 
     with pytest.raises(ValueError, match="1D or 2D"):
         e8_2b_score_dense_cpu(np.zeros((1, 2, dim), dtype=np.float32), np.array([0.5], dtype=np.float32), e8_c16, sb16)
+
+    if _HAS_L5_CODEC:
+        l5_empty = np.empty((0, l5_r4_words_per_vec(dim)), dtype=np.uint32)
+        for use_fs in (True, False):
+            assert l5_r4_score_dense_cpu(q1d, qc_scalar, l5_empty, sb_empty, use_fastscan=use_fs).shape == (0,)
+            assert l5_r4_score_dense_cpu(q1d[None, :], np.array([0.5], dtype=np.float32), l5_empty, sb_empty, use_fastscan=use_fs).shape == (1, 0)
+
+        l5_c16 = rng.integers(0, 2**32, size=(19, l5_r4_words_per_vec(dim)), dtype=np.uint32)
+        l5_1d_fs = l5_r4_score_dense_cpu(q1d, qc_scalar, l5_c16, sb16, compand_mode="dg_65_75", use_fastscan=True)
+        l5_1d_np = l5_r4_score_dense_cpu(q1d, qc_scalar, l5_c16, sb16, compand_mode="dg_65_75", use_fastscan=False)
+        assert l5_1d_fs.shape == (19,) and l5_1d_np.shape == (19,)
+        assert float(np.max(np.abs(l5_1d_fs - l5_1d_np))) <= 2e-5
+
+        with pytest.raises(ValueError, match="q_const size"):
+            l5_r4_score_dense_cpu(q1d[None, :], np.array([0.5, 0.6], dtype=np.float32), l5_c16, sb16)
 
 
 def test_compact_retrieval_index_allow_bitset_fastpath_parity_and_dispatch_cpu(
@@ -1017,7 +1224,6 @@ def test_compact_retrieval_index_allow_bitset_fastpath_parity_and_dispatch_cpu(
             be: CompactRetrievalIndex(
                 docs,
                 mode=mode,  # type: ignore[arg-type]
-                quantize_queries=True,
                 use_neon=(be == "neon"),
                 cpu_backend=be,  # type: ignore[arg-type]
                 max_threads=2,
@@ -1158,8 +1364,7 @@ def test_compact_retrieval_index_nan_safety_and_dense_boundary_ties_cpu() -> Non
         nan_docs[:] = np.nan
         nan_docs[10] = base_docs[10]
         nan_docs[30] = base_docs[30]
-        idx_nan = CompactRetrievalIndex(base_docs, mode=mode, cpu_backend="numpy", use_neon=False)
-        idx_nan.dense_vecs[:] = nan_docs
+        idx_nan = CompactRetrievalIndex(nan_docs, mode=mode, cpu_backend="numpy", use_neon=False)  # type: ignore[arg-type]
         ui, us = idx_nan.search(base_docs[10], k=k)
         assert int(ui[0]) == 10 and int(ui[1]) == 30
         assert np.all(ui[2:] == -1) and np.all(us[2:] == np.float32(-1e30))

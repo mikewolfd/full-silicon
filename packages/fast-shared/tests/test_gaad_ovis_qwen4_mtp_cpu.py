@@ -1,5 +1,9 @@
-"""Pure-CPU exact token parity & 500-trial rollback equivalence tests for OvisOCR & Qwen4 MTP GaaD."""
+"""Pure-CPU exact token parity & 500-trial rollback equivalence tests for OvisOCR & Qwen4 MTP GaaD (`fs-7inb`).
 
+Zero GPU, zero MLX kernel execution: directly exercises production GaaD planning,
+in-place verification, FF-splicing, and rollback paths in `fast_ocr.ovis_engine` and
+`fast_qwen4.mtp` across 22 representative JSON/OCR schemas and 500 randomized rollback checks.
+"""
 
 from __future__ import annotations
 
@@ -1816,7 +1820,7 @@ def test_500_random_rollback_vs_deepcopy_equivalence_cpu() -> None:
 
 
 def test_ff_splice_policy_t0_default_on_t_gt_0_logprob_audit_and_probe3_scope_fence_cpu() -> None:
-
+    """Verify `arXiv:2605.07698v1` `T=0` default-on / `T>0` & logprob-audit disablement & Probe #3 Scope Fence."""
     # 1. OvisOCR FF-splice policy (aligned with `_resolve_mtp_ff_splice`)
     assert _resolve_ovis_ff_splice(None, temperature=0.0, conf_mode="auto") is True
     assert _resolve_ovis_ff_splice(None, temperature=0.0, conf_mode="off") is True
@@ -2340,25 +2344,27 @@ def test_ovis_ocr_image_end_to_end_gaad_zero_clone_and_ff_splice_cpu(
     assert pld_rep._cursor >= 200  # strictly monotonic forward!
 
     # J. P2-2 regression: `upfront_ff` containing trailing stop token at exact `tok_cap` sets `hit_eos=False` (`hit_length=True`)!
+    int_sch = {"type": "integer"}
+
     class _UpfrontStopGH(orig_gh_cls):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
-            self.upfront_ff = [tok.encode("{")[0], tok.encode('"')[0], tok.eos_token_id]
+            self.upfront_ff = [tok.encode("1")[0], tok.encode("2")[0], tok.eos_token_id]
 
         def new_matcher(self) -> Any:
             m = llguidance.LLMatcher(self.ltok, self.gram)
-            m.consume_tokens(self.upfront_ff[:2])
+            m.consume_tokens(self.upfront_ff)
             return _DeepCopySpyMatcher(m)
 
     monkeypatch.setattr(ovis_mod, "GrammarHelper", _UpfrontStopGH)
     lm.expected_gt = list(gt_ids)
     lm.active_logits_fn = logits_fn
-    res_cap_up = eng.ocr_image(img, schema=sch, speculative="off", max_tokens=2, ff_splice=True, pre_analysis=pre_vis)
-    assert res_cap_up.raw_text == '{"'
+    res_cap_up = eng.ocr_image(img, schema=int_sch, speculative="off", max_tokens=2, ff_splice=True, pre_analysis=pre_vis)
+    assert res_cap_up.raw_text == "12"
     assert res_cap_up.timings.generated_tokens == 2
     assert res_cap_up.finish_reason == "length"
-    res_stop_up = eng.ocr_image(img, schema=sch, speculative="off", max_tokens=3, ff_splice=True, pre_analysis=pre_vis)
-    assert res_stop_up.raw_text == '{"'
+    res_stop_up = eng.ocr_image(img, schema=int_sch, speculative="off", max_tokens=3, ff_splice=True, pre_analysis=pre_vis)
+    assert res_stop_up.raw_text == "12"
     assert res_stop_up.timings.generated_tokens == 3  # 2 decoded tokens + 1 stop token (`hit_eos=True`)
     assert res_stop_up.finish_reason == "stop"
     monkeypatch.setattr(ovis_mod, "GrammarHelper", _SpyGrammarHelper)

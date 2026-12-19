@@ -6,7 +6,7 @@ import atexit
 import base64
 import binascii
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 import ctypes
 from dataclasses import dataclass, field
@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import math
+import operator
 import os
 from pathlib import Path
 import platform
@@ -37,14 +38,14 @@ from .hw_check import host_phys_memory_bytes
 from .serving_options import (
     GENERATION_COMPLETIONS, StopBuffer, apply_stop_sequences, check_requirements, checked_kwargs, client, settings,
 )
-from .runtime_lessons import resolve_safe_wired_limit_bytes
+from .runtime_lessons import recommended_safe_wired_limit_bytes, resolve_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB decoded per image
 DEFAULT_MAX_TOTAL_IMAGE_BYTES = 24 * 1024 * 1024  # 24 MiB decoded across one request
 DEFAULT_MAX_IMAGES_PER_REQUEST = 16
 DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb ceiling
-DEFAULT_MAX_SOFT_TOKENS = 280
+DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
 SERVER_REGISTRY_SCHEMA = "fast-worker.server.v1"
 SERVER_REGISTRY_DISABLE_ENV = "FAST_WORKER_DISABLE_SERVER_REGISTRY"
 _REGISTRY_DISABLE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -192,6 +193,110 @@ def extract_json_schema(req: dict[str, Any]) -> Any | None:
     if schema is not None and not isinstance(schema, dict):
         raise ValueError("json_schema must be a JSON Schema object")
     return schema
+
+
+def extract_unordered_object_keys(req: Mapping[str, Any]) -> bool | None:
+    """Extract and strictly validate opt-in `unordered_object_keys` from request or `response_format`."""
+    found: list[tuple[str, bool]] = []
+
+    def _record(source: str, val: Any) -> None:
+        if val is None:
+            return
+        if not isinstance(val, bool):
+            raise ValueError(f"`{source}` must be a boolean")
+        found.append((source, val))
+
+    if "unordered_object_keys" in req:
+        _record("unordered_object_keys", req["unordered_object_keys"])
+    extra = req.get("extra_body")
+    if isinstance(extra, Mapping) and "unordered_object_keys" in extra:
+        _record("extra_body.unordered_object_keys", extra["unordered_object_keys"])
+
+    rf_sources: list[tuple[str, Any]] = []
+    if "response_format" in req and req["response_format"] is not None:
+        rf_sources.append(("response_format", req["response_format"]))
+    if isinstance(extra, Mapping) and "response_format" in extra and extra["response_format"] is not None:
+        rf_sources.append(("extra_body.response_format", extra["response_format"]))
+    for prefix, rf in rf_sources:
+        if isinstance(rf, Mapping):
+            if "unordered_object_keys" in rf:
+                _record(f"{prefix}.unordered_object_keys", rf["unordered_object_keys"])
+            js = rf.get("json_schema")
+            if isinstance(js, Mapping) and "unordered_object_keys" in js:
+                _record(f"{prefix}.json_schema.unordered_object_keys", js["unordered_object_keys"])
+
+    if not found:
+        return None
+    first_val = found[0][1]
+    for _src, val in found[1:]:
+        if val is not first_val:
+            raise ValueError("Conflicting unordered_object_keys values")
+    return first_val
+
+
+def extract_deer_early_exit(req: Mapping[str, Any]) -> bool | None:
+    """Extract and strictly validate opt-in `deer_early_exit` from top-level request or `extra_body`."""
+    found: list[tuple[str, bool]] = []
+
+    def _record(source: str, val: Any) -> None:
+        if val is None:
+            return
+        if not isinstance(val, bool):
+            raise ValueError(f"`{source}` must be a boolean")
+        found.append((source, val))
+
+    if "deer_early_exit" in req:
+        _record("deer_early_exit", req["deer_early_exit"])
+    extra = req.get("extra_body")
+    if isinstance(extra, Mapping) and "deer_early_exit" in extra:
+        _record("extra_body.deer_early_exit", extra["deer_early_exit"])
+
+    if not found:
+        return None
+    first_val = found[0][1]
+    for _src, val in found[1:]:
+        if val is not first_val:
+            raise ValueError("Conflicting deer_early_exit values")
+    return first_val
+
+
+def extract_budget_closure(req: Mapping[str, Any]) -> bool | None:
+    """Extract and strictly validate opt-in `budget_closure` from request, `extra_body`, or `response_format`."""
+    found: list[tuple[str, bool]] = []
+
+    def _record(source: str, val: Any) -> None:
+        if val is None:
+            return
+        if not isinstance(val, bool):
+            raise ValueError(f"`{source}` must be a boolean")
+        found.append((source, val))
+
+    if "budget_closure" in req:
+        _record("budget_closure", req["budget_closure"])
+    extra = req.get("extra_body")
+    if isinstance(extra, Mapping) and "budget_closure" in extra:
+        _record("extra_body.budget_closure", extra["budget_closure"])
+
+    rf_sources: list[tuple[str, Any]] = []
+    if "response_format" in req and req["response_format"] is not None:
+        rf_sources.append(("response_format", req["response_format"]))
+    if isinstance(extra, Mapping) and "response_format" in extra and extra["response_format"] is not None:
+        rf_sources.append(("extra_body.response_format", extra["response_format"]))
+    for prefix, rf in rf_sources:
+        if isinstance(rf, Mapping):
+            if "budget_closure" in rf:
+                _record(f"{prefix}.budget_closure", rf["budget_closure"])
+            js = rf.get("json_schema")
+            if isinstance(js, Mapping) and "budget_closure" in js:
+                _record(f"{prefix}.json_schema.budget_closure", js["budget_closure"])
+
+    if not found:
+        return None
+    first_val = found[0][1]
+    for _src, val in found[1:]:
+        if val is not first_val:
+            raise ValueError("Conflicting budget_closure values")
+    return first_val
 
 
 _LOOPBACK_CORS_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -1623,8 +1728,81 @@ def schema_cache_key(schema: Any) -> str | None:
     return json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
 
 
-def _completion_kwargs(req: dict[str, Any], engine: Any, default_ws: Any) -> dict[str, Any]:
-    kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+def _engine_thinking_defaults(engine: Any) -> tuple[bool, int, bool]:
+    """Return `(default_enable_thinking, default_thinking_budget, has_unknown_delegated_defaults)`."""
+    raw_dre = getattr(engine, "default_reasoning_effort", None)
+    det_from_eff = bool(
+        isinstance(raw_dre, str)
+        and raw_dre.strip()
+        and raw_dre.strip().lower() not in ("off", "none", "skip")
+    )
+    det = bool(getattr(engine, "default_enable_thinking", False)) or det_from_eff
+    raw_dtb = getattr(engine, "default_thinking_budget", 0)
+    dtb = int(raw_dtb) if isinstance(raw_dtb, int) and not isinstance(raw_dtb, bool) and raw_dtb > 0 else 0
+    unknown_delegated = bool(
+        getattr(engine, "_delegates_generation", False)
+        and not det
+        and dtb <= 0
+        and not bool(getattr(engine, "_discovered_thinking_defaults", False))
+    )
+    return det, dtb, unknown_delegated
+
+
+def _is_deer_thinking_active(
+    kw: Mapping[str, Any],
+    *,
+    default_enable_thinking: bool = False,
+    default_thinking_budget: int = 0,
+    unknown_delegated_defaults: bool = False,
+) -> bool:
+    """Return True iff `kw` activates thinking without a JSON schema (eligible for B=1 DEER)."""
+    if kw.get("json_schema") is not None:
+        return False
+    en = kw.get("enable_thinking")
+    if en is False:
+        return False
+    if en is True:
+        return True
+    raw_eff = kw.get("reasoning_effort")
+    if isinstance(raw_eff, str) and raw_eff.strip():
+        return raw_eff.strip().lower() not in ("off", "none", "skip")
+    raw_tb = kw.get("thinking_budget_tokens")
+    raw_rb = kw.get("reasoning_budget")
+    req_budget = raw_tb if raw_tb is not None else raw_rb
+    if isinstance(req_budget, int) and not isinstance(req_budget, bool):
+        if req_budget > 0:
+            return True
+        if req_budget == 0:
+            return False
+    if bool(default_enable_thinking):
+        return True
+    if (
+        isinstance(default_thinking_budget, int)
+        and not isinstance(default_thinking_budget, bool)
+        and default_thinking_budget > 0
+    ):
+        return True
+    return bool(unknown_delegated_defaults)
+
+
+def _completion_kwargs(
+    req: dict[str, Any],
+    engine: Any,
+    default_ws: Any,
+    *,
+    default_deer_early_exit: bool = False,
+    default_budget_closure: bool = False,
+) -> dict[str, Any]:
+    det, dtb, unk_del = _engine_thinking_defaults(engine)
+    kw = _gen_kwargs(
+        req,
+        default_whitespace_flexible=default_ws,
+        default_deer_early_exit=default_deer_early_exit,
+        default_budget_closure=default_budget_closure,
+        default_enable_thinking=det,
+        default_thinking_budget=dtb,
+        unknown_delegated_defaults=unk_del,
+    )
     kw.pop("max_soft_tokens", None)
     kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
     suffix = req.get("suffix")
@@ -1637,7 +1815,20 @@ def _completion_kwargs(req: dict[str, Any], engine: Any, default_ws: Any) -> dic
     return kw
 
 
-def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSET) -> dict[str, Any]:
+def _gen_kwargs(
+    req: dict[str, Any],
+    *,
+    default_whitespace_flexible: Any = _UNSET,
+    default_deer_early_exit: bool = False,
+    default_budget_closure: bool = False,
+    default_enable_thinking: bool = False,
+    default_thinking_budget: int = 0,
+    unknown_delegated_defaults: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(default_deer_early_exit, bool):
+        raise ValueError(f"`default_deer_early_exit` must be a boolean, got {default_deer_early_exit!r}")
+    if not isinstance(default_budget_closure, bool):
+        raise ValueError(f"`default_budget_closure` must be a boolean, got {default_budget_closure!r}")
     extra = req.get("extra_body")
     if isinstance(extra, Mapping):
         for key in ("enable_thinking", "reasoning_effort", "reasoning_budget", "thinking_budget_tokens",
@@ -1675,6 +1866,9 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
         default_whitespace_flexible,
         allow_none=True,
     )
+    unordered_keys = extract_unordered_object_keys(req)
+    deer_early_exit = extract_deer_early_exit(req)
+    budget_closure = extract_budget_closure(req)
     kw: dict[str, Any] = {
         "json_schema": extract_json_schema(req),
         "max_tokens": max_tokens if max_tokens is not None else (limit if limit is not None else 512),
@@ -1691,6 +1885,14 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
         kw["preserve_thinking"] = extract_request_param(req, "preserve_thinking")
     if whitespace is not _UNSET:
         kw["whitespace_flexible"] = None if whitespace is None else bool(whitespace)
+    if unordered_keys is not None:
+        kw["unordered_object_keys"] = unordered_keys
+    if deer_early_exit is not None:
+        kw["deer_early_exit"] = deer_early_exit
+    if budget_closure is not None:
+        kw["budget_closure"] = budget_closure
+    elif default_budget_closure and kw.get("json_schema") is not None:
+        kw["budget_closure"] = True
     sys_prompt = extract_request_param(req, "system_prompt")
     if sys_prompt is not None:
         kw["system_prompt"] = str(sys_prompt)
@@ -1709,6 +1911,17 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
     thinking_budget_tokens = extract_request_param(req, "thinking_budget_tokens")
     if thinking_budget_tokens is not None:
         kw["thinking_budget_tokens"] = int(thinking_budget_tokens)
+    if (
+        deer_early_exit is None
+        and default_deer_early_exit
+        and _is_deer_thinking_active(
+            kw,
+            default_enable_thinking=default_enable_thinking,
+            default_thinking_budget=default_thinking_budget,
+            unknown_delegated_defaults=unknown_delegated_defaults,
+        )
+    ):
+        kw["deer_early_exit"] = True
     answer_max_tokens = extract_request_param(req, "answer_max_tokens")
     if answer_max_tokens is not None:
         kw["answer_max_tokens"] = int(answer_max_tokens)
@@ -2428,6 +2641,99 @@ def collect_prefix_disk_health(engine_or_adapter: Any) -> dict[str, Any] | None:
     return totals
 
 
+def _is_bool_like(val: Any) -> bool:
+    if isinstance(val, bool):
+        return True
+    cls = type(val)
+    return cls.__name__ in ("bool", "bool_") and cls.__module__.startswith("numpy")
+
+
+def extract_omx_xort_health(engine: Any) -> dict[str, Any] | None:
+    """Extract active `omx_xort` codec metadata from an engine for `/health`, or `None` on standard models.
+
+    Supports both `Qwen4LanguageModel` (`model.config.omx_xort` / `model.args.omx_xort` with
+    `num_experts`) and `FastGptOssModel` (`model.omx_xort_meta` / `model.raw_config['omx_xort']`
+    with `num_local_experts`). Returns `None` for non-`omx_xort` models so standard `/health`
+    payloads remain free of extra keys.
+    """
+    model = getattr(engine, "model", None)
+    if model is None:
+        return None
+    cfg = getattr(model, "config", None) or getattr(model, "args", None)
+    raw_cfg = getattr(model, "raw_config", None)
+
+    omx: Mapping[str, Any] | None = None
+    for cand in (
+        getattr(model, "omx_xort_meta", None),
+        getattr(cfg, "omx_xort", None) if cfg is not None else None,
+        raw_cfg.get("omx_xort") if isinstance(raw_cfg, Mapping) else None,
+    ):
+        if isinstance(cand, Mapping) and cand:
+            omx = cand
+            break
+    if omx is None:
+        return None
+
+    raw_cc = omx.get("cold_codec")
+    cold_codec = str(raw_cc) if raw_cc is not None else "xort_g128"
+    raw_hf = omx.get("hot_format")
+    hot_format = str(raw_hf) if raw_hf is not None else "none"
+    raw_fmt = omx.get("format")
+    fmt_str = str(raw_fmt) if raw_fmt is not None else "omx_xort_v1"
+    default_l = 0 if cold_codec == "e8cw_1500_ufp8" else (8 if cold_codec == "xort1_l8_ufp8" else 12)
+    raw_l = omx.get("xort_L")
+    if raw_l is None:
+        raw_l = omx.get("cold_xort_L")
+    if raw_l is None or _is_bool_like(raw_l):
+        xort_l = default_l
+    else:
+        try:
+            xort_l = operator.index(raw_l)
+        except TypeError:
+            xort_l = default_l
+    raw_fwht = omx.get("use_fwht")
+    use_fwht = bool(raw_fwht) if _is_bool_like(raw_fwht) else (cold_codec != "xort_g128")
+    payload: dict[str, Any] = {
+        "format": fmt_str,
+        "hot_format": hot_format,
+        "cold_codec": cold_codec,
+        "xort_L": xort_l,
+        "use_fwht": use_fwht,
+    }
+    n_hot_raw = omx.get("n_hot_per_layer")
+    if isinstance(n_hot_raw, (list, tuple)) and n_hot_raw:
+        try:
+            n_hot_vals = [max(0, operator.index(v)) for v in n_hot_raw if not _is_bool_like(v)]
+        except TypeError:
+            n_hot_vals = []
+        if len(n_hot_vals) == len(n_hot_raw):
+            n_hot_total = sum(n_hot_vals)
+            payload["n_hot_total"] = n_hot_total
+            n_exp: int | None = None
+            for raw_ne in (
+                getattr(cfg, "num_experts", None) if cfg is not None else None,
+                getattr(cfg, "num_local_experts", None) if cfg is not None else None,
+                getattr(model, "num_experts", None),
+                getattr(model, "num_local_experts", None),
+                omx.get("num_experts"),
+                omx.get("num_local_experts"),
+                raw_cfg.get("num_experts") if isinstance(raw_cfg, Mapping) else None,
+                raw_cfg.get("num_local_experts") if isinstance(raw_cfg, Mapping) else None,
+            ):
+                if raw_ne is None or _is_bool_like(raw_ne):
+                    continue
+                try:
+                    cand_ne = operator.index(raw_ne)
+                except TypeError:
+                    continue
+                if cand_ne > 0:
+                    n_exp = cand_ne
+                    break
+            if n_exp is not None:
+                payload["n_cold_total"] = max(0, len(n_hot_vals) * n_exp - n_hot_total)
+    return payload
+
+
 def _safe_model_subdir_name(model_id: str) -> str:
     clean = _SAFE_SUBDIR_RE.sub("_", str(model_id).strip()).strip("._-") or "model"
     digest = hashlib.sha256(str(model_id).encode("utf-8")).hexdigest()[:8]
@@ -2478,13 +2784,31 @@ def attach_prefix_disk_store(
     created: list[Any] = []
     for idx, tree in enumerate(unattached):
         target_dir = base_dir if len(unattached) == 1 else (base_dir / f"tree_{idx}")
-        store = PrefixDiskStore(
-            target_dir,
-            disk_byte_budget=budget_bytes,
-            snapshot_codec=prefix_disk_snapshot_codec,
-        )
-        tree.disk_store = store
-        created.append(store)
+        tree_lock = getattr(tree, "_lock", None)
+        lock_ctx = tree_lock if tree_lock is not None else nullcontext()
+        with lock_ctx:
+            if getattr(tree, "disk_store", None) is not None:
+                continue
+            ram_nodes = getattr(tree, "_nodes", None)
+            keep_keys = (
+                tuple(
+                    k
+                    for k, n in ram_nodes.items()
+                    if bool(getattr(n, "snapshot_on_disk", False))
+                )
+                if isinstance(ram_nodes, Mapping) and ram_nodes
+                else ()
+            )
+            store = PrefixDiskStore(
+                target_dir,
+                disk_byte_budget=budget_bytes,
+                snapshot_codec=prefix_disk_snapshot_codec,
+                prune_orphan_snapshots=not keep_keys,
+            )
+            if keep_keys and callable(getattr(store, "prune_orphan_snapshots", None)):
+                store.prune_orphan_snapshots(keep_keys=keep_keys)
+            tree.disk_store = store
+            created.append(store)
     if created and getattr(engine, "prefix_disk_store", None) is None:
         try:
             setattr(engine, "prefix_disk_store", created[0])
@@ -2826,11 +3150,62 @@ def _fn_has_explicit_kwarg(fn: Any, name: str) -> bool:
     )
 
 
+def _fn_supports_generation_option(fn: Any, option_name: str) -> bool:
+    """Return True iff `fn` explicitly accepts `option_name` or declares it via `supported_generation_options`."""
+    if _fn_has_explicit_kwarg(fn, option_name):
+        return True
+    obj = getattr(fn, "__self__", None)
+    if getattr(obj, "_delegates_generation", False):
+        return True
+    if fn is None or not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw and "_ignored_kwargs" not in params:
+        return option_name in getattr(obj, "supported_generation_options", ())
+    return False
+
+
+def _fn_supports_unordered_object_keys(fn: Any) -> bool:
+    """Return True iff `fn` explicitly accepts `unordered_object_keys` or declares it via `supported_generation_options`."""
+    return _fn_supports_generation_option(fn, "unordered_object_keys")
+
+
+def _fn_supports_deer_early_exit(fn: Any) -> bool:
+    """Return True iff `fn` explicitly accepts `deer_early_exit` or declares it via `supported_generation_options`."""
+    return _fn_supports_generation_option(fn, "deer_early_exit")
+
+
+def _fn_supports_budget_closure(fn: Any) -> bool:
+    """Return True iff `fn` explicitly accepts `budget_closure` or declares it via `supported_generation_options`."""
+    return _fn_supports_generation_option(fn, "budget_closure")
+
+
 def _prepare_generation_batch(
     fn: Any, prompts: list[Any], kw: dict[str, Any], requested: Sequence[str] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Shared concrete dispatch boundary for isolated workers and batch jobs."""
     call_kw = dict(kw)
+    for opt_name, support_fn in (
+        ("unordered_object_keys", _fn_supports_unordered_object_keys),
+        ("deer_early_exit", _fn_supports_deer_early_exit),
+        ("budget_closure", _fn_supports_budget_closure),
+    ):
+        if opt_name in call_kw:
+            raw_opt = call_kw[opt_name]
+            if raw_opt is None:
+                call_kw.pop(opt_name, None)
+            elif not isinstance(raw_opt, bool):
+                raise ValueError(f"`{opt_name}` must be a boolean")
+            elif raw_opt and not support_fn(fn):
+                raise ValueError(
+                    f"Unsupported generation options for {getattr(fn, '__name__', 'generate')}: {opt_name}"
+                )
+            elif not raw_opt and not support_fn(fn):
+                call_kw.pop(opt_name, None)
     if requested is not None:
         call_kw["_requested_options"] = list(requested)
     check_requirements(call_kw)
@@ -2852,9 +3227,13 @@ def _prepare_generation_batch(
 
 def _requested_options(req: Mapping[str, Any], kw: Mapping[str, Any]) -> list[str]:
     """Keep requested fields distinct from parser and adapter defaults through IPC."""
-    requested = {k for k in kw if extract_request_param(req, k) is not None}
+    _opt_bool_flags = ("unordered_object_keys", "deer_early_exit", "budget_closure")
+    requested = {k for k in kw if k not in _opt_bool_flags and extract_request_param(req, k) is not None}
     if kw.get("json_schema") is not None:
         requested.add("json_schema")
+    for flag in _opt_bool_flags:
+        if kw.get(flag) is True:
+            requested.add(flag)
     if extract_request_param(req, "max_completion_tokens") is not None:
         requested.add("max_tokens")
     return sorted(requested)
@@ -2866,16 +3245,36 @@ def _preflight_generation(fn: Any, req: dict[str, Any], kw: dict[str, Any]) -> d
         raise ValueError("max_soft_tokens requires an image")
     if req.get("prompt") is not None and extract_request_param(req, "tools"):
         raise ValueError("Tool definitions require chat messages")
+    for opt_name in ("unordered_object_keys", "deer_early_exit", "budget_closure"):
+        if opt_name in kw:
+            raw_opt = kw[opt_name]
+            if raw_opt is not None and not isinstance(raw_opt, bool):
+                raise ValueError(f"`{opt_name}` must be a boolean")
     owner = getattr(fn, "__self__", None)
     if getattr(owner, "dispatcher", None) is not None:
         # The dispatcher validates its chosen slot backend, not the wrapper.
         return {**kw, "_requested_options": requested}
+    for opt_name, support_fn in (
+        ("unordered_object_keys", _fn_supports_unordered_object_keys),
+        ("deer_early_exit", _fn_supports_deer_early_exit),
+        ("budget_closure", _fn_supports_budget_closure),
+    ):
+        if kw.get(opt_name) is True and not support_fn(fn):
+            raise ValueError(
+                f"Unsupported generation options for {getattr(fn, '__name__', 'generate')}: {opt_name}"
+            )
     call_kw = checked_kwargs(fn, {**kw, "_requested_options": requested})
     if getattr(owner, "_delegates_generation", False):
         return call_kw
     # Micro-batching needs the default columns even on legacy, strict engines.
     # Filter these at the final call after validating all explicit options.
-    for key in ("thinking_budget_tokens", "reasoning_budget"):
+    for key in (
+        "thinking_budget_tokens",
+        "reasoning_budget",
+        "unordered_object_keys",
+        "deer_early_exit",
+        "budget_closure",
+    ):
         if key not in call_kw:
             kw.pop(key, None)
     return {**kw, **call_kw}
@@ -2949,6 +3348,11 @@ def _prepare_openai_chat_request(
     )
     if eff_session_id and _fn_has_explicit_kwarg(target_fn, "session_id"):
         kw["session_id"] = eff_session_id
+    if should_pin:
+        if "cache_control" not in kw and _fn_has_explicit_kwarg(target_fn, "cache_control"):
+            kw["cache_control"] = {"type": "ephemeral", "ttl": str(pin_ttl or "5m")}
+        if "pin_session" not in kw and _fn_has_explicit_kwarg(target_fn, "pin_session"):
+            kw["pin_session"] = True
 
     prefix_hash = _compute_openai_prefix_hash(
         eff_msgs,
@@ -2981,12 +3385,17 @@ def _openai_pin_prefix_best_effort(
     ctx: Mapping[str, Any],
     *,
     phase: str,
+    added_pins_out: list[tuple[Any, str]] | None = None,
 ) -> None:
     """Best-effort SALT-bounded `PrefixTree` / `PrefixDiskStore` pinning for OpenAI requests."""
     if not ctx.get("should_pin"):
         return
     try:
-        from .anthropic_api import _collect_engine_prefix_trees, _encode_engine_prompt_ids
+        from .anthropic_api import (
+            _collect_engine_prefix_trees,
+            _encode_engine_prompt_ids,
+            _pre_pin_tree_first_chunk,
+        )
         from .prefix_tree import ROOT_KEY, chain_key
 
         trees = _collect_engine_prefix_trees(engine)
@@ -3036,10 +3445,8 @@ def _openai_pin_prefix_best_effort(
             if ct <= 0 or len(ids) < ct:
                 continue
             if phase == "pre":
-                pin_sess = getattr(ptree, "pin_session", None)
-                if callable(pin_sess) and getattr(ptree, "disk_store", None) is not None:
-                    first_key = chain_key(ROOT_KEY, tuple(int(t) for t in ids[:ct]))
-                    pin_sess(first_key, pinned=True)
+                first_key = chain_key(ROOT_KEY, tuple(int(t) for t in ids[:ct]))
+                _pre_pin_tree_first_chunk(ptree, first_key, added_pins_out)
             else:
                 pin_fn = getattr(ptree, "pin_tokens", None)
                 if callable(pin_fn):
@@ -3168,6 +3575,9 @@ class ChatMicroBatcher:
         mode: str | None = None,
         speculative: bool | None = None,
         whitespace_flexible: bool | None = _UNSET,
+        unordered_object_keys: bool | None = None,
+        deer_early_exit: bool | None = None,
+        budget_closure: bool | None = None,
         use_chat_template: bool = _UNSET,
         enable_thinking: bool | None = None,
         system_prompt: str | None = None,
@@ -3175,6 +3585,17 @@ class ChatMicroBatcher:
         images_list: list[list[Any]] | None = None,
         **extra_kwargs: Any,
     ) -> _PendingChatRequest:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
+            raise ValueError("`max_tokens` must be an integer")
+        if unordered_object_keys is not None and not isinstance(unordered_object_keys, bool):
+            raise ValueError("`unordered_object_keys` must be a boolean")
+        if deer_early_exit is not None and not isinstance(deer_early_exit, bool):
+            raise ValueError("`deer_early_exit` must be a boolean")
+        if budget_closure is not None and not isinstance(budget_closure, bool):
+            raise ValueError("`budget_closure` must be a boolean")
+        eff_unordered = bool(unordered_object_keys)
+        eff_deer = bool(deer_early_exit)
+        eff_budget_closure = bool(budget_closure)
         eff_seed = 0 if float(temperature) == 0.0 else int(seed)
         requested = extra_kwargs.pop("_requested_options", None)
         clean_extra = {k: v for k, v in extra_kwargs.items() if v is not None}
@@ -3197,6 +3618,9 @@ class ChatMicroBatcher:
             mode,
             speculative,
             whitespace_flexible,
+            eff_unordered,
+            eff_deer,
+            eff_budget_closure,
             bool(use_chat_template),
             enable_thinking,
             system_prompt,
@@ -3221,12 +3645,36 @@ class ChatMicroBatcher:
         if system_prompt is not None:
             kwargs["system_prompt"] = system_prompt
         target = _multimodal_target(self.engine) if images_list is not None else self.engine.generate_batch
+        for opt_name, raw_val, eff_val, support_fn in (
+            ("unordered_object_keys", unordered_object_keys, eff_unordered, _fn_supports_unordered_object_keys),
+            ("deer_early_exit", deer_early_exit, eff_deer, _fn_supports_deer_early_exit),
+            ("budget_closure", budget_closure, eff_budget_closure, _fn_supports_budget_closure),
+        ):
+            if eff_val:
+                kwargs[opt_name] = True
+            elif raw_val is False and support_fn(target):
+                kwargs[opt_name] = False
         if requested is None:
             # Direct Python submissions have not been through adapter preflight.
-            requested = sorted(k for k, value in kwargs.items() if k not in implicit and value is not None)
+            requested = sorted(
+                k
+                for k, value in kwargs.items()
+                if k not in implicit
+                and value is not None
+                and not (k in ("unordered_object_keys", "deer_early_exit", "budget_closure") and value is False)
+            )
             prompts, kwargs = _prepare_generation_batch(target, prompts, kwargs, requested)
         else:
             # Adapters already chose native tools or their prompt fallback.
+            for opt_name, support_fn in (
+                ("unordered_object_keys", _fn_supports_unordered_object_keys),
+                ("deer_early_exit", _fn_supports_deer_early_exit),
+                ("budget_closure", _fn_supports_budget_closure),
+            ):
+                if kwargs.get(opt_name) is True and not support_fn(target):
+                    raise ValueError(
+                        f"Unsupported generation options for {getattr(target, '__name__', 'generate')}: {opt_name}"
+                    )
             kwargs = checked_kwargs(target, {**kwargs, "_requested_options": requested})
         if "_requested_options" in kwargs:
             key += (tuple(kwargs["_requested_options"]),)
@@ -3289,6 +3737,9 @@ class ChatMicroBatcher:
         mode: str | None = None,
         speculative: bool | None = None,
         whitespace_flexible: bool | None = _UNSET,
+        unordered_object_keys: bool | None = None,
+        deer_early_exit: bool | None = None,
+        budget_closure: bool | None = None,
         use_chat_template: bool = _UNSET,
         enable_thinking: bool | None = None,
         system_prompt: str | None = None,
@@ -3308,6 +3759,9 @@ class ChatMicroBatcher:
             mode=mode,
             speculative=speculative,
             whitespace_flexible=whitespace_flexible,
+            unordered_object_keys=unordered_object_keys,
+            deer_early_exit=deer_early_exit,
+            budget_closure=budget_closure,
             use_chat_template=use_chat_template,
             enable_thinking=enable_thinking,
             system_prompt=system_prompt,
@@ -3330,6 +3784,9 @@ class ChatMicroBatcher:
         mode: str | None = None,
         speculative: bool | None = None,
         whitespace_flexible: bool | None = _UNSET,
+        unordered_object_keys: bool | None = None,
+        deer_early_exit: bool | None = None,
+        budget_closure: bool | None = None,
         use_chat_template: bool = _UNSET,
         enable_thinking: bool | None = None,
         system_prompt: str | None = None,
@@ -3348,6 +3805,9 @@ class ChatMicroBatcher:
             mode=mode,
             speculative=speculative,
             whitespace_flexible=whitespace_flexible,
+            unordered_object_keys=unordered_object_keys,
+            deer_early_exit=deer_early_exit,
+            budget_closure=budget_closure,
             use_chat_template=use_chat_template,
             enable_thinking=enable_thinking,
             system_prompt=system_prompt,
@@ -3376,11 +3836,26 @@ class ChatMicroBatcher:
                 head = self._pending.pop(0)
                 batch = [head]
                 total_prompts = len(head.prompts)
+                det_mb, dtb_mb, unk_mb = _engine_thinking_defaults(self.engine)
+                deer_active_head = bool(
+                    head.kwargs.get("deer_early_exit")
+                    and _is_deer_thinking_active(
+                        head.kwargs,
+                        default_enable_thinking=det_mb,
+                        default_thinking_budget=dtb_mb,
+                        unknown_delegated_defaults=unk_mb,
+                    )
+                )
                 keep: list[_PendingChatRequest] = []
                 for req in self._pending:
-                    # Cancelling a fallback must not fail an unrelated interactive request.
-                    if (total_prompts + len(req.prompts) <= self.max_batch_size and req.key == head.key
-                            and req.before_dispatch is head.before_dispatch):
+                    # Cancelling a fallback must not fail an unrelated interactive request,
+                    # and opt-in B=1 DEER requests must never be silently coalesced into B>1.
+                    if (
+                        not deer_active_head
+                        and total_prompts + len(req.prompts) <= self.max_batch_size
+                        and req.key == head.key
+                        and req.before_dispatch is head.before_dispatch
+                    ):
                         batch.append(req)
                         total_prompts += len(req.prompts)
                     else:
@@ -3461,12 +3936,20 @@ class OpenAIChatAdapter:
         max_images_per_request: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
         max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
         default_max_soft_tokens: int | None = None,
+        default_deer_early_exit: bool = False,
+        default_budget_closure: bool = False,
     ) -> None:
+        if not isinstance(default_deer_early_exit, bool):
+            raise ValueError(f"default_deer_early_exit must be a boolean, got {default_deer_early_exit!r}")
+        if not isinstance(default_budget_closure, bool):
+            raise ValueError(f"default_budget_closure must be a boolean, got {default_budget_closure!r}")
         self.engine = engine
         self.model_name = model_name or getattr(engine, "model_name", "fast-chat")
         self.owned_by = owned_by
         self.extra_key = extra_key
         self.default_whitespace_flexible = default_whitespace_flexible
+        self.default_deer_early_exit: bool = default_deer_early_exit
+        self.default_budget_closure: bool = default_budget_closure
         self._extra_health = extra_health
         self.include_agx_telemetry: bool = bool(include_agx_telemetry)
         self.allow_local_image_files: bool = bool(allow_local_image_files)
@@ -3565,7 +4048,16 @@ class OpenAIChatAdapter:
         else:
             stream_sig_fn = stream_fn
         try:
-            kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
+            det_ad, dtb_ad, unk_ad = _engine_thinking_defaults(self.engine)
+            kw = _gen_kwargs(
+                req,
+                default_whitespace_flexible=self.default_whitespace_flexible,
+                default_deer_early_exit=self.default_deer_early_exit,
+                default_budget_closure=self.default_budget_closure,
+                default_enable_thinking=det_ad,
+                default_thinking_budget=dtb_ad,
+                unknown_delegated_defaults=unk_ad,
+            )
             stops = kw.pop("stop", [])
             kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
             norm_msgs, images = parse_openai_multimodal_messages(
@@ -3609,8 +4101,16 @@ class OpenAIChatAdapter:
             _set_openai_response_headers(None)
             return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
 
+        added_pre_pins: list[tuple[Any, str]] = []
         if not has_images:
-            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="pre")
+            _openai_pin_prefix_best_effort(
+                self.engine,
+                eff_msgs,
+                kw,
+                ctx,
+                phase="pre",
+                added_pins_out=added_pre_pins,
+            )
         t0 = time.perf_counter()
 
         if is_stream:
@@ -3637,17 +4137,24 @@ class OpenAIChatAdapter:
 
                 def _pinned_stream() -> Iterator[Any]:
                     yielded = False
-                    stream = stream_fn(eff_msgs, **stream_kw)
+                    stream: Any = None
                     try:
+                        stream = stream_fn(eff_msgs, **stream_kw)
                         for chunk in stream:
                             yielded = True
                             yield chunk
                     finally:
-                        close = getattr(stream, "close", None)
-                        if callable(close):
-                            close()
-                        if yielded and not has_images:
-                            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+                        try:
+                            close = getattr(stream, "close", None)
+                            if callable(close):
+                                close()
+                        finally:
+                            if yielded and not has_images:
+                                _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+                            elif not yielded and added_pre_pins:
+                                from .anthropic_api import _release_unconsumed_disk_pre_pins
+
+                                _release_unconsumed_disk_pre_pins(added_pre_pins)
 
                 return (
                     200,
@@ -3663,7 +4170,14 @@ class OpenAIChatAdapter:
                     True,
                 )
         kw.setdefault("_requested_options", _requested_options(req, kw))
-        item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
+        try:
+            item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
+        except BaseException:
+            if added_pre_pins:
+                from .anthropic_api import _release_unconsumed_disk_pre_pins
+
+                _release_unconsumed_disk_pre_pins(added_pre_pins)
+            raise
         if not has_images:
             _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -3728,7 +4242,13 @@ class OpenAIChatAdapter:
             return 400, {"error": {"message": "`prompt` must be a non-empty string or list of strings", "type": "invalid_request_error"}}, False
 
         req_model = str(req.get("model") or model_name or self.model_name)
-        kw = _completion_kwargs(req, self.engine, self.default_whitespace_flexible)
+        kw = _completion_kwargs(
+            req,
+            self.engine,
+            self.default_whitespace_flexible,
+            default_deer_early_exit=self.default_deer_early_exit,
+            default_budget_closure=self.default_budget_closure,
+        )
         stops = kw.pop("stop", [])
         kw = _preflight_generation(self.engine.generate_batch, req, kw)
         kw.setdefault("_requested_options", _requested_options(req, kw))
@@ -3877,7 +4397,16 @@ def dispatch_chat_completion(
     stream = bool(req.get("stream", False))
     stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None) if stream else None
     try:
-        kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+        det_dc, dtb_dc, unk_dc = _engine_thinking_defaults(engine_or_adapter)
+        kw = _gen_kwargs(
+            req,
+            default_whitespace_flexible=default_ws,
+            default_deer_early_exit=getattr(engine_or_adapter, "default_deer_early_exit", False),
+            default_budget_closure=getattr(engine_or_adapter, "default_budget_closure", False),
+            default_enable_thinking=det_dc,
+            default_thinking_budget=dtb_dc,
+            unknown_delegated_defaults=unk_dc,
+        )
         stops = kw.pop("stop", [])
         kw["use_chat_template"] = extract_request_param(req, "use_chat_template", True)
         norm_msgs, images = parse_openai_multimodal_messages(
@@ -3912,8 +4441,16 @@ def dispatch_chat_completion(
         _set_openai_response_headers(None)
         return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
 
+    added_pre_pins: list[tuple[Any, str]] = []
     if not has_images:
-        _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="pre")
+        _openai_pin_prefix_best_effort(
+            engine_or_adapter,
+            eff_msgs,
+            kw,
+            ctx,
+            phase="pre",
+            added_pins_out=added_pre_pins,
+        )
     if stream:
         t0 = time.perf_counter()
         sopts = req.get("stream_options") or {}
@@ -3941,6 +4478,10 @@ def dispatch_chat_completion(
                     finally:
                         if yielded and not has_images:
                             _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
+                        elif not yielded and added_pre_pins:
+                            from .anthropic_api import _release_unconsumed_disk_pre_pins
+
+                            _release_unconsumed_disk_pre_pins(added_pre_pins)
                         clear_mlx_arena(256)
 
             return 200, iter_chat_sse_events(eff_model, _locked_gen(), include_usage=include_usage,
@@ -3950,13 +4491,21 @@ def dispatch_chat_completion(
 
     t0_batch = time.perf_counter()
     with eng_lock:
-        if has_images and images is not None:
-            res = _dispatch_multimodal_engine_batch(engine_or_adapter, [eff_msgs], [images], kw)
-        else:
-            fn = engine_or_adapter.generate_batch
-            res = fn([eff_msgs], **_filter_supported_kwargs(fn, kw))
-            _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
-        clear_mlx_arena(256)
+        try:
+            if has_images and images is not None:
+                res = _dispatch_multimodal_engine_batch(engine_or_adapter, [eff_msgs], [images], kw)
+            else:
+                fn = engine_or_adapter.generate_batch
+                res = fn([eff_msgs], **_filter_supported_kwargs(fn, kw))
+                _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
+        except BaseException:
+            if added_pre_pins:
+                from .anthropic_api import _release_unconsumed_disk_pre_pins
+
+                _release_unconsumed_disk_pre_pins(added_pre_pins)
+            raise
+        finally:
+            clear_mlx_arena(256)
     elapsed_ms = (time.perf_counter() - t0_batch) * 1000.0
     item = res.items[0]
     eff_stats = _batch_stats(getattr(res, "stats", {}) or {}, ctx, item, stream=stream)
@@ -4014,7 +4563,13 @@ def dispatch_completion(
 
     eff_model = str(req.get("model") or model_name or getattr(engine_or_adapter, "model_name", "fast-chat"))
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", _UNSET)
-    kw = _completion_kwargs(req, engine_or_adapter, default_ws)
+    kw = _completion_kwargs(
+        req,
+        engine_or_adapter,
+        default_ws,
+        default_deer_early_exit=getattr(engine_or_adapter, "default_deer_early_exit", False),
+        default_budget_closure=getattr(engine_or_adapter, "default_budget_closure", False),
+    )
     stops = kw.pop("stop", [])
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
     fn = engine_or_adapter.generate_batch
@@ -4536,8 +5091,12 @@ __all__ = [
     "dispatch_completion",
     "dispatch_delete_session_http",
     "embedding_health_payload",
+    "extract_budget_closure",
+    "extract_deer_early_exit",
     "extract_json_schema",
+    "extract_omx_xort_health",
     "extract_request_param",
+    "extract_unordered_object_keys",
     "get_engine_lock",
     "iter_chat_sse_events",
     "iter_completion_sse_events",

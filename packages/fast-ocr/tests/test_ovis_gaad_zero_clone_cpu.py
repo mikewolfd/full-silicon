@@ -1,4 +1,4 @@
-"""Pure-CPU unit & integration tests for `OvisOCR` GaaD zero-clone speculative grammar (Part B)."""
+"""Pure-CPU unit & integration tests for `OvisOCR` GaaD zero-clone speculative grammar (`fs-h1fl` Part B)."""
 
 from __future__ import annotations
 

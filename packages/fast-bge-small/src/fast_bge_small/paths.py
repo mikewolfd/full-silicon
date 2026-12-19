@@ -77,11 +77,11 @@ def require_runtime_paths(home: str | Path | None = None, require_ane: bool = Fa
     p = resolve_paths(home)
     if not p.weights_npz.exists():
         raise FileNotFoundError(
-            f"Missing weights file: {p.weights_npz}. Run `bge-small setup-weights`."
+            f"Missing weights file: {p.weights_npz}. Run `bge-small setup-weights` or `scripts/export_weights.py`."
         )
     if not p.tokenizer_json.exists():
         raise FileNotFoundError(
-            f"Missing tokenizer file: {p.tokenizer_json}. Run `bge-small setup-weights`."
+            f"Missing tokenizer file: {p.tokenizer_json}. Run `bge-small setup-weights` or `scripts/export_weights.py`."
         )
     if require_ane:
         if not p.ane_dylib.exists():

@@ -1,6 +1,6 @@
-# Fast Search
+# fast-search
 
-Search document embeddings with NumPy. The library supports cosine similarity, multi-vector document ranking, BM25 lexical search, sparse vectors, hybrid ranking and optional reranking. BM25 uses native CPU acceleration when available.
+Cross-platform compressed vector, IVF, MaxSim, lexical BM25, PoTAS, and hybrid retrieval engine (`.vpack v3`, `ivf_mmap_v1`, `OSQ-2b/4b`, `PQ4D-C16`, `GW1B`, `E8-2b`, `L5-R4`, `Packed10`, `Grouped9`, `Adaptive z*sigma`) with runtime-compiled C++17 SIMD (`NEON` / `AVX2` / `AVX-512` / portable) and optional Apple Silicon Metal acceleration.
 
 ## Install
 
@@ -12,73 +12,37 @@ pip install -e packages/fast-search
 pip install -e "packages/fast-search[metal]"
 ```
 
-## Search existing vectors
-
-Use a two-dimensional NumPy array of document embeddings and the matching query embedding space.
-
-```sh
-fast-search index vectors.npy documents
-fast-search inspect documents
-fast-search search documents queries.npy -k 5
-```
-
-## Add more documents
+## Quickstart
 
 ```python
 import numpy as np
-from fast_search import CompactRetrievalIndex
+import fast_search
 
-index = CompactRetrievalIndex(np.eye(2, dtype=np.float32))
-index.append([[1, 1]])
-index.save_mmap("example-index")
-loaded = CompactRetrievalIndex.load_mmap("example-index")
-try:
-    print(loaded.search([0, 1], k=2))
-finally:
-    loaded.close()
+docs = np.random.default_rng(0).standard_normal((10_000, 384)).astype(np.float32)
+qs = np.random.default_rng(1).standard_normal((4, 384)).astype(np.float32)
+
+# Preset-driven index selection
+profile = fast_search.vpack_profile("web_search")
+idx = fast_search.OsqIndex.build(docs, codec="osq_4b")
+ids, scores = idx.search_dense(qs, k=10)
+
+# CLI
+# fast-search isa
+# fast-search profiles
+# fast-search inspect path/to/index.vpack
 ```
 
-Append changes an in-memory index. Save to a fresh directory to persist the result. The default stores normalized float32 vectors at four bytes per dimension. Budget for these arrays and any document sidecars before rebuilding. Rebuild incompatible index formats from source documents or ordinary embedding arrays.
+## Package Layout
 
-Use the model-specific embedding commands for text input and query encoding. Their `index` and `search` commands share this format. Dense retrieval works without a text sidecar. Lexical, hybrid and reranking modes require corpus text.
-
-## Compressed search
-
-For an index that can stay compressed on disk and during the first pass, write a VPack file. Use the same embedding model for documents and queries. This example builds a four-bit scalar index with 128 dimensions and checks that searching with a stored vector returns it.
-
-```python
-import numpy as np
-from fast_search import open_vpack_v3, write_vpack_v3
-
-docs = np.random.default_rng(7).standard_normal((256, 128)).astype(np.float32)
-write_vpack_v3("documents.vpack", docs, codec="osq_4b", include_rerank_fp16=False)
-with open_vpack_v3("documents.vpack") as handle:
-    ids, scores = handle.index.search_dense(docs[:1], k=5, use_metal=False)
-    assert ids[0, 0] == 0
-```
-
-Use `fast-search profiles` to list presets and `fast-search inspect documents.vpack` to inspect a file. Check recall against the full-precision baseline on your own queries. A smaller payload can also need a codebook, vector scales, or a separate reranking file.
-
-| Search format | Representation | When to try it |
-|---|---|---|
-| `gw1b_fwht` | One sign bit per rotated coordinate | Minimize scan size, then rerank |
-| `osq_2b`, `osq_4b` | Two or four bits per coordinate | Start with the four-bit option for dense search |
-| `pq4d_c16` | One of 16 centroids per four coordinates | Dense or multi-vector search with lookup tables |
-| `e8_2b` | Bounded eight-dimensional lattice | Two-bit dense or multi-vector search |
-| `e8q_c4` | One of 16 directions per eight coordinates | Compact dense-only indexes |
-
-For PQ4D you can store FP16, Packed10 or Grouped9 values for a second pass over the best candidates. Packed10 uses a scale per row. Grouped9 uses one per 16 values. Adaptive rescoring is probabilistic. Use fixed-depth reranking for predictable candidate counts.
-
-The NumPy directory and VPack are distinct formats. The `index` and `search` commands use NumPy directories. Use the Python API for compressed files. An unsupported codec requires rebuilding from the original embeddings. For an ordinary INT8 index, queries keep their full precision by default. Set `quantize_queries=True` to opt into quantized query scoring. Use `save_mmap(path, compact=True)` for an aligned binary shard. Save into a new directory.
-
-## Native and browser clients
-
-- The [Rust core](crates/vpack-core/README.md) reads VPack files and provides CPU and WebAssembly kernels.
-- The optional [native Python wheel](crates/vpack-py/README.md) supports dense OSQ and PQ4D without compiling C++ on the client.
-- The [browser example](examples/vpack-webgpu/README.md) uses WebGPU and WebAssembly. It includes offline search, range reads and worker recovery.
-
-## Implementation references
-
-The implementations use established techniques including [rotated scalar quantization](https://proceedings.mlr.press/v162/vargaftik22a.html), [RaBitQ](https://arxiv.org/abs/2405.12497), [product quantization with lookup tables](https://github.com/facebookresearch/faiss/wiki/Fast-accumulation-of-PQ-and-AQ-codes-%28FastScan%29), [E8 decoding](https://neilsloane.com/doc/Me83.pdf) and [E8Q](https://arxiv.org/abs/2612.06162).
-
-Licensed under MIT.
+- `fast_search.vpack` — `.vpack v3` (`RFVP0001`) compressed container writer, mmap reader, and Metal/CPU search kernels
+- `fast_search.ivf` — Sublinear `IVFPQ4DIndex` and `IVFMaxSimIndex` (`ivf_mmap_v1`)
+- `fast_search.profiles` — Named hardware- and scale-calibrated retrieval presets (`VPACK_PROFILES`, `vpack_profile`)
+- `fast_search.index` — `CompactRetrievalIndex` (`INT8`, `MRL+INT8`, `Binary+INT8`, `MaxSim`) and unified index builders
+- `fast_search.hybrid` — `BM25Index`, `MmapTextStore`, `HybridRetrievalPipeline`, `TMM+CC` / `RRF` fusion, and contextual subchunking
+- `fast_search.bm25_wire` / `fast_search.sparse_v2` / `fast_search.seekable_text` — 2-plane RGP-reordered lossless BM25 (`FSBM0002`), learned-sparse v2 (`FSSP0002`), compact BPE (`FSBPE001`), SAFE-QE `StaticLutExpander`, and zero-WASM RFC-1951 `zdict32k` seekable text (`FSTX0001 v2`)
+- `fast_search.range_bundle` — Static-CDN 2-RTT HTTP Range bundle packer & reader (`pack_range_bundle`, `RangeBundleReader`, `FSRSLM01` `IVF-RSLM` + `delta_rad` + `nprobe="auto"`)
+- `fast_search.potas` — Zero-reindex post-hoc tail score alignment (`PoTASCalibrator`)
+- `fast_search.codecs.*` — `common`, `osq`, `pq4d`, `pq4d_builder`, `gw1b`, `e8`, `e8_metal`, `e8q_c4`, `l5`, `packed10`, `grouped9`, `adaptive_rescore`
+- `fast_search.backends.*` — `isa`, `cpu`, `bm25_cpp`, `ivf_native`, `ivf_metal`, `metal_topk`, `metal_d8`
+- `examples/vpack-webgpu/` — Browser Dedicated Worker + OPFS + 2-RTT Range + Top-`R` WebGPU demo & `.fsq1` build/pack/serve guide ([README](examples/vpack-webgpu/README.md))
+- `crates/` — Shared `#![no_std]` Rust retrieval core (`vpack-core`), opt-in Python CPU wheel (`vpack-py`), and Safari-safe WASM crates (`vpack-wasm`, `vpack-enc-wasm`)

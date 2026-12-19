@@ -1,4 +1,4 @@
-
+"""Pure-CPU and guarded Metal GPU parity/VJP tests for fs-0z0j fused RMS-norm & MolDisagreementClampedAdapter."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def test_rms_normalize_msl_invariants() -> None:
     assert "isfinite(xv)" in bwd
     assert "(gv * inv_rms) * (eps / m2)" in bwd
 
-
+    # Also verify residual-norm-clamp MSL avoids `const device` on <=4 KiB constant-promoted inputs
     clamp_fwd, clamp_bwd = _build_residual_norm_clamp_msl_sources()
     for src in (clamp_fwd, clamp_bwd):
         assert "const device" not in src
@@ -307,7 +307,7 @@ def test_apply_rms_normalize_gpu_vjp_parity_and_edge_cases() -> None:
     prev = mx.default_device()
     mx.set_default_device(mx.gpu)
     try:
-
+        # 0. Tiny <= 4 KiB / N=1 Metal constant-promoted buffers (P0-1 regression check for BOTH kernels!)
         for x_dt in (mx.bfloat16, mx.float16, mx.float32):
             for shape in ((1, 1), (1, 4), (4,)):
                 x_tiny = mx.array((rng.standard_normal(shape) * 1.2 + 0.5).astype(np.float32), dtype=x_dt)
@@ -381,7 +381,7 @@ def test_apply_rms_normalize_gpu_vjp_parity_and_edge_cases() -> None:
         ) >= 0.999999
         # MLX casts mx.vjp cotangents to primal output dtype before entering custom_function.vjp; also
         # instantiate bwd_kern directly with mixed T_X != T_G (BF16/FP16 primal, FP32 cotangent) across
-
+        # normal and tiny <= 4 KiB constant-promoted shapes to verify exact unrounded FP32 cotangent VJP.
         rms_ops = _get_rms_normalize_ops()
         for x_mix_dt in (mx.bfloat16, mx.float16):
             for rows_m, d_m in ((1, 4), (12, 133)):

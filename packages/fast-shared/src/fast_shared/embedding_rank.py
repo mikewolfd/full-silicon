@@ -1,4 +1,30 @@
-"""Rank diagnostics for embedding vectors and pairwise similarities."""
+"""Zero-label embedding parity, cross-dim / codec drift gate & spectral rank diagnostic.
+
+Pure-NumPy (`FP64`), zero-MLX, zero-SciPy implementation promoted from `fs-79mn` Part B:
+
+  1. **`embedding_rank` (`arXiv:2612.02850` Eq. 3-4, Nemotron 3.5):**
+     Zero-label, tie-aware Spearman rank correlation of all `C(n, 2)` pairwise cosine
+     similarities between reference and candidate embeddings (or between two `[N, N]` /
+     `[Q, D]` compressed similarity matrices when `input_is_similarity=True`, e.g.,
+     `.vpack v3` codecs `gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`). Invariant to orthogonal
+     rotations, positive global scaling, and dimension changes (e.g., MRL truncation).
+  2. **Paired Cosine Fidelity (`compute_paired_cosine_stats`):**
+     Per-vector cosine summary matching `evaluate_multi_batch_calibration_gate` semantics,
+     returning `defined=False` (`min_cosine=None`) cleanly on cross-dim comparisons unless
+     `allow_zero_pad_for_mrl=True`.
+  3. **Combined Drift Gate (`evaluate_embedding_drift`):**
+     Additive companion alongside `min_cosine` for quantized, MRL-truncated, rotated, or
+     compressed embedding indexes, with optional single-matrix spectral effective-rank
+     collapse gating (`max_spectral_rank_drop_pct`).
+  4. **Spectral Effective Rank Companion (`compute_spectral_effective_rank`):**
+     Single-matrix Gram-eigenvalue spectral effective rank (`exp(H(lambda / sum(lambda)))`)
+     in `O(min(N, D)^2)` `FP64` for dimensional / anisotropic collapse telemetry.
+
+Prior-Art Guardrail (`arXiv:2610.09227`, *Quantize by Drift*):
+  Do NOT use `embedding_rank` drift to drive mixed-bit encoder weight PTQ (proven
+  `-0.85..-1.01` pts worse than uniform quantization at main budgets across 3/3 held-out
+  embedders). Use strictly as a zero-label parity and index-drift health diagnostic.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +47,7 @@ _DEFAULT_EPS: float = 1e-12
 
 @dataclass(frozen=True)
 class EmbeddingRankReport:
-
+    """Result of `arXiv:2612.02850` Eq. 3-4 pairwise-similarity rank correlation."""
 
     embedding_rank: float
     pairwise_pearson: float
@@ -297,7 +323,7 @@ def pearson_corr(x: Sequence[float] | np.ndarray, y: Sequence[float] | np.ndarra
 
 
 # ---------------------------------------------------------------------------
-
+# 1. `embedding_rank` Zero-Label Parity Diagnostic (arXiv:2612.02850 Eq. 3-4)
 # ---------------------------------------------------------------------------
 
 
@@ -429,8 +455,19 @@ def compute_embedding_rank(
     input_is_similarity: bool = False,
     eps: float = _DEFAULT_EPS,
 ) -> EmbeddingRankReport:
+    """Compute `embedding_rank` (`arXiv:2612.02850` Eq. 3-4): Spearman rank correlation of pairwise cosines.
 
+    Works seamlessly across:
+      - Same-dimension quantized / ANE / perturbed embeddings `[N, D]` vs `[N, D]`
+      - Cross-dimension MRL / projected embeddings `[N, D_ref]` vs `[N, D_cand]`
+      - Compressed similarity matrices (`input_is_similarity=True`) such as `.vpack v3` codecs
+        (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`), supporting both square `[N, N]` probe matrices
+        (strict upper triangle `C(N, 2)` pairs) and rectangular `[Q, D]` query-doc score matrices.
 
+    Invariants:
+      - Invariant to orthogonal rotations (`cand = ref @ Q`) and positive global scaling.
+      - Strictly a parity/drift diagnostic; never use to drive mixed-bit PTQ (`arXiv:2610.09227`).
+    """
     eff_eps = _validate_eps(eps)
     a = _as_2d_finite_f64(ref, "ref")
     b = _as_2d_finite_f64(cand, "cand")
@@ -636,7 +673,7 @@ def evaluate_embedding_drift(
     - Cross-dim MRL / projected embeddings (`ref.shape[1] != cand.shape[1]`):
       `min_cosine` is `None` (unless `allow_zero_pad_for_mrl=True` for telemetry) and the same-dim
       cosine check is cleanly skipped while `embedding_rank` enforces geometry preservation.
-    - Precomputed similarities with input_is_similarity=True.
+    - Compressed similarity codecs (`input_is_similarity=True`, e.g., `.vpack v3`):
       `min_cosine` is `None` and `embedding_rank` gates pairwise ranking fidelity directly on the
       similarity matrices.
     - Optional dimensional collapse guard: pass `max_spectral_rank_drop_pct` (e.g., `5.0`) or

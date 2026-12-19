@@ -11,17 +11,6 @@ from typing import Any
 __version__ = "0.1.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "build_engine_index": ("fast_search.index", "build_engine_index"),
-    "pack_allow_bitset": ("fast_search.index", "pack_allow_bitset"),
-    "score_document_windows": ("fast_search.index", "score_document_windows"),
-    "quantize_int8_symmetric": ("fast_search.index", "quantize_int8_symmetric"),
-    "dequantize_int8_symmetric": ("fast_search.index", "dequantize_int8_symmetric"),
-    "HybridSearchHit": ("fast_search.hybrid", "HybridSearchHit"),
-    "tokenize_lexical": ("fast_search.hybrid", "tokenize_lexical"),
-    "rrf_fuse": ("fast_search.hybrid", "rrf_fuse"),
-    "rrf_fuse_batch": ("fast_search.hybrid", "rrf_fuse_batch"),
-    "tmm_cc_fuse": ("fast_search.hybrid", "tmm_cc_fuse"),
-    "tmm_cc_fuse_batch": ("fast_search.hybrid", "tmm_cc_fuse_batch"),
     # Math & ISA
     "truncate_and_normalize": ("fast_search._math", "truncate_and_normalize"),
     "CpuBackendMode": ("fast_search.backends.isa", "CpuBackendMode"),
@@ -48,6 +37,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CompactRetrievalIndex": ("fast_search.index", "CompactRetrievalIndex"),
     "CompressedCodec": ("fast_search.index", "CompressedCodec"),
     "IndexMode": ("fast_search.index", "IndexMode"),
+    "L5EncoderMode": ("fast_search.index", "L5EncoderMode"),
     "WindowAgg": ("fast_search.index", "WindowAgg"),
     "VALID_COMPRESSED_CODECS": ("fast_search.index", "VALID_COMPRESSED_CODECS"),
     "VALID_INDEX_MODES": ("fast_search.index", "VALID_INDEX_MODES"),
@@ -92,6 +82,24 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "fit_potas_tail_calibration": ("fast_search.potas", "fit_potas_tail_calibration"),
     "potas_align_and_merge": ("fast_search.potas", "potas_align_and_merge"),
     "potas_align_and_merge_multi": ("fast_search.potas", "potas_align_and_merge_multi"),
+    # Exact SHA-256 verbatim span store & deterministic FSTX0001 scans (fs-3n29 / fs-b2ob)
+    "BookmarkBudgetError": ("fast_search.verbatim_store", "BookmarkBudgetError"),
+    "BookmarkIntegrityError": ("fast_search.verbatim_store", "BookmarkIntegrityError"),
+    "BookmarkSpanError": ("fast_search.verbatim_store", "BookmarkSpanError"),
+    "ChunkSpanRecord": ("fast_search.verbatim_store", "ChunkSpanRecord"),
+    "ContextBookmarkError": ("fast_search.verbatim_store", "ContextBookmarkError"),
+    "ContextBookmarkIndex": ("fast_search.verbatim_store", "ContextBookmarkIndex"),
+    "FullDocScanResult": ("fast_search.verbatim_store", "FullDocScanResult"),
+    "ManifestSizeComparison": ("fast_search.verbatim_store", "ManifestSizeComparison"),
+    "ScanMatch": ("fast_search.verbatim_store", "ScanMatch"),
+    "SectionScanEntry": ("fast_search.verbatim_store", "SectionScanEntry"),
+    "SectionScanResult": ("fast_search.verbatim_store", "SectionScanResult"),
+    "SourceSpanBookmark": ("fast_search.verbatim_store", "SourceSpanBookmark"),
+    "StructuralToc": ("fast_search.verbatim_store", "StructuralToc"),
+    "StructuralTocEntry": ("fast_search.verbatim_store", "StructuralTocEntry"),
+    "VerifiedSpan": ("fast_search.verbatim_store", "VerifiedSpan"),
+    "build_structural_toc": ("fast_search.verbatim_store", "build_structural_toc"),
+    "chunk_document_exact": ("fast_search.verbatim_store", "chunk_document_exact"),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
@@ -110,6 +118,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "seekable_text",
         "sparse",
         "sparse_v2",
+        "verbatim_store",
         "vpack",
     }
 )

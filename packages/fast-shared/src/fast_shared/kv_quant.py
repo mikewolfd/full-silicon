@@ -1,4 +1,17 @@
-"""MLX affine KV caches and tiled attention for long contexts."""
+"""Shared quantized KV cache (`q8` / `q4_quarot`) and online `FWHT-64` `QuaRot` rotations for MLX LLMs.
+
+Key empirical invariants on Apple Silicon (`MLX 0.32.4+`):
+  1. Fused `mx.quantized_matmul` directly on packed `(k_w, k_s, k_b)` and `(v_w, v_s, v_b)`
+     runs `4.72x` faster than Python-dequant `INT8` SDPA at `B=4, T=16,384` (`2.53 ms` vs `11.94 ms`)
+     and `4.42x` faster for `4-bit g64` (`2.70 ms`), with `< 1e-3` strided-slice max diff.
+  2. Raw `4-bit` KV (`88.9%` passkey) and `K-only QuaRot` (`55.6%` passkey) drop needles at `>=4K`,
+     whereas online `(Q, K, V)` block-64 Walsh-Hadamard `QuaRot` (`kv_q4_quarot`, `3.56x-3.8x` smaller)
+     recovers `100%` (`27/27`) multi-depth passkeys and `100%` exact greedy matches.
+  3. On gated-attention layers (`Qwen3.5` `FullAttentionLayer` with `q_norm`/`k_norm` + `sigmoid(gate)`),
+     Hadamard rotation does NOT commute with `RMSNorm` (`rel_frob 0.12-0.28`) or `sigmoid(gate)`:
+     apply `FWHT-64` to `(Q, K, V)` *post-RoPE*, and invert `FWHT-64` on `attn_out` *immediately before*
+     the elementwise `sigmoid(gate)` multiply.
+"""
 
 from __future__ import annotations
 
@@ -86,9 +99,12 @@ def estimate_uma_headroom_bytes(
     available_bytes: int | None = None,
     respect_env: bool | None = None,
 ) -> int:
-    """Estimate safe unified-memory headroom (bytes) without spawning subprocesses."""
+    """Estimate safe unified-memory headroom (bytes) without spawning subprocesses (`fs-3u0l`).
 
-
+    Bounds headroom by both the ``<= 72–75%`` wired-memory ceiling (honoring
+    ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES``) and live Darwin Mach VM healthy/available memory,
+    returning ``0`` immediately under ``"warning"`` or ``"critical"`` OS memory pressure.
+    """
     if host_bytes is not None and int(host_bytes) <= 0:
         return 0
     eff_respect_env = (host_bytes is None) if respect_env is None else bool(respect_env)
@@ -146,7 +162,7 @@ def should_defer_seal_bf16_kv(
     uma_headroom_bytes: int | None = None,
     headroom_mult: float = DEFAULT_DEFER_SEAL_HEADROOM_MULT,
 ) -> bool:
-
+    """Return True iff `uma_headroom >= headroom_mult * bf16_kv_bytes` (`2.5x` default, `fs-3u0l`)."""
     if kv_defer_seal_disabled():
         return False
     req = int(bf16_kv_bytes)
@@ -177,33 +193,38 @@ def _apply_learned_sinks_log2(
     if sinks_f32.ndim == 1:
         sinks_f32 = sinks_f32.reshape(1, -1, 1, 1)
     zero_f = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
-    valid = lse_f32 > mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+    valid = (lse_f32 > mx.array(-1e37, dtype=mx.float32)) | mx.isnan(lse_f32)  # guard: allow-fp32
     lse_ln = lse_f32 * mx.array(_LN2, dtype=mx.float32)  # guard: allow-fp32
     delta = mx.where(valid, lse_ln - sinks_f32, zero_f)
     gate = mx.where(valid, mx.sigmoid(delta), zero_f)
-    return (out.astype(mx.float32) * gate).astype(out.dtype)  # guard: allow-fp32
+    scaled = mx.where(valid, out.astype(mx.float32) * gate, zero_f)  # guard: allow-fp32
+    return scaled.astype(out.dtype)
 
 
 def _merge_lse_log2(lse1: mx.array, lse2: mx.array) -> mx.array:
-    """Combine two base-2 LSE tensors safely across `-1e38` empty-row sentinels."""
+    """Combine two base-2 LSE tensors safely across `-1e38` empty-row sentinels while propagating NaN."""
     l1 = lse1.astype(mx.float32)  # guard: allow-fp32
     l2 = lse2.astype(mx.float32)  # guard: allow-fp32
     if l1.ndim == 3:
         l1 = mx.expand_dims(l1, axis=-1)
     if l2.ndim == 3:
         l2 = mx.expand_dims(l2, axis=-1)
-    thresh = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+    thresh = mx.array(-1e37, dtype=mx.float32)  # guard: allow-fp32
     neg_big = mx.array(-1e38, dtype=mx.float32)  # guard: allow-fp32
+    zero_f = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
     safe_neg = mx.array(-100.0, dtype=mx.float32)  # guard: allow-fp32
+    nan_f = mx.array(math.nan, dtype=mx.float32)  # guard: allow-fp32
+    any_nan = mx.isnan(l1) | mx.isnan(l2)
     v1 = l1 > thresh
     v2 = l2 > thresh
     both = v1 & v2
     m = mx.maximum(l1, l2)
-    d1 = mx.where(both, l1 - m, safe_neg)
-    d2 = mx.where(both, l2 - m, safe_neg)
+    d1 = mx.where(both, mx.where(l1 == m, zero_f, l1 - m), safe_neg)
+    d2 = mx.where(both, mx.where(l2 == m, zero_f, l2 - m), safe_neg)
     ln2 = mx.array(_LN2, dtype=mx.float32)  # guard: allow-fp32
     both_lse = m + mx.log(mx.exp(d1 * ln2) + mx.exp(d2 * ln2)) * mx.array(_LOG2E, dtype=mx.float32)  # guard: allow-fp32
-    return mx.where(both, both_lse, mx.where(v1, l1, mx.where(v2, l2, neg_big)))
+    merged = mx.where(both, both_lse, mx.where(v1, l1, mx.where(v2, l2, neg_big)))
+    return mx.where(any_nan, nan_f, merged)
 
 
 def _sdpa_prefill_maybe_qtiled(
@@ -218,7 +239,12 @@ def _sdpa_prefill_maybe_qtiled(
     target_bytes: int = DEFAULT_SDPA_QTILE_TARGET_BYTES,
     sinks: mx.array | None = None,
 ) -> mx.array:
-    """Run prefill with bounded score-matrix memory for large unfused calls."""
+    """Run prefill SDPA, sub-tiling `Q` on large unfused Apple9 `D>=256` calls to cap score-matrix RAM.
+
+    On Apple9 (`MLX 0.32.4`), `D=256` causal SDPA falls back to materialized `O(S_q * L)` score
+    matrices (`2.4 GB` at `S_q=2048, L=32K`; `4.8 GB` at `L=65K`). Sub-tiling `Q` into `256/512`
+    causal tiles cuts peak SDPA RAM `5.2x-5.4x` while preserving exact `0.0` ULP causal parity.
+    """
     sinks_dt = None if sinks is None else (sinks if sinks.dtype == q.dtype else sinks.astype(q.dtype))
     if force_fused_d256:
         _, h_q_ff, s_len_ff, d_ff = map(int, q.shape)
@@ -609,25 +635,122 @@ def _scores_softmax_and_lse(
     valid_bool: mx.array | None,
     out_dtype: mx.Dtype,
 ) -> tuple[mx.array, mx.array]:
-    """Compute exact FP32 softmax probabilities + base-2 `lse` (safe on empty rows with 0 valid tokens)."""
+    """Compute exact FP32 softmax probabilities + base-2 `lse` (safe on empty rows, propagates unmasked NaN)."""
     scores_f32 = scores.astype(mx.float32)  # guard: allow-fp32
     zero_f = mx.array([0.0], dtype=mx.float32)  # guard: allow-fp32
     neg_big = mx.array([-1e38], dtype=mx.float32)  # guard: allow-fp32
+    neg_inf = mx.array([-math.inf], dtype=mx.float32)  # guard: allow-fp32
     eps_f = mx.array([1e-38], dtype=mx.float32)  # guard: allow-fp32
+    nan_f = mx.array([math.nan], dtype=mx.float32)  # guard: allow-fp32
     if valid_bool is not None:
-        scores_masked = mx.where(valid_bool, scores_f32, neg_big)
+        row_has_nan = mx.any(mx.isnan(scores_f32) & valid_bool, axis=-1, keepdims=True)
+        scores_masked = mx.where(valid_bool, scores_f32, neg_inf)
         any_valid = mx.any(valid_bool, axis=-1, keepdims=True)
     else:
+        row_has_nan = mx.any(mx.isnan(scores_f32), axis=-1, keepdims=True)
         scores_masked = scores_f32
         any_valid = None
     m_f32 = mx.max(scores_masked, axis=-1, keepdims=True)
-    shifted = scores_masked - m_f32
+    m_finite_or_pos = m_f32 > neg_inf
+    shifted = mx.where(
+        m_finite_or_pos,
+        mx.where(scores_masked == m_f32, zero_f, scores_masked - m_f32),
+        neg_inf,
+    )
     exp_s = mx.where(valid_bool, mx.exp(shifted), zero_f) if valid_bool is not None else mx.exp(shifted)
     l_f32 = mx.sum(exp_s, axis=-1, keepdims=True)
     has_mass = (l_f32 > zero_f) if any_valid is None else (any_valid & (l_f32 > zero_f))
     probs_f32 = mx.where(has_mass, exp_s / mx.maximum(l_f32, eps_f), zero_f)
     lse_log2 = mx.where(has_mass, (m_f32 + mx.log(mx.maximum(l_f32, eps_f))) * _LOG2E, neg_big)
+    probs_f32 = mx.where(row_has_nan, nan_f, probs_f32)
+    lse_log2 = mx.where(row_has_nan, nan_f, lse_log2)
     return probs_f32.astype(out_dtype), lse_log2
+
+
+def _normalize_gqa_mask(
+    mask: mx.array,
+    *,
+    b: int,
+    n_kv: int,
+    n_rep: int,
+) -> mx.array:
+    """Normalize 2D/3D/4D/5D attention masks cleanly into GQA layout `(B, n_kv, 1|n_rep, l_q, l_k)`."""
+    m = mask
+    n_q = n_kv * n_rep
+    if m.ndim == 2:
+        return m[None, None, None, :, :] if n_rep > 1 else m[None, None, :, :]
+    if m.ndim == 3:
+        d0 = int(m.shape[0])
+        if d0 == 1 or d0 == b:
+            return m[:, None, None, :, :] if n_rep > 1 else m[:, None, :, :]
+        if n_rep > 1 and d0 == n_q:
+            return m.reshape(1, n_kv, n_rep, int(m.shape[1]), int(m.shape[2]))
+        if d0 == n_kv:
+            return m[None, :, None, :, :] if n_rep > 1 else m[None, :, :, :]
+        if n_rep > 1 and d0 == n_rep:
+            return m[None, None, :, :, :]
+        return m[:, None, None, :, :] if n_rep > 1 else m[:, None, :, :]
+    if m.ndim == 4 and n_rep > 1:
+        if int(m.shape[1]) == n_q:
+            return m.reshape(int(m.shape[0]), n_kv, n_rep, int(m.shape[2]), int(m.shape[3]))
+        return mx.expand_dims(m, axis=2)
+    return m
+
+
+def _apply_sdpa_mask(
+    scores: mx.array,
+    mask: mx.array,
+    valid_bool: mx.array | None,
+    *,
+    b: int,
+    n_kv: int,
+    n_rep: int,
+) -> tuple[mx.array, mx.array]:
+    """Apply normalized boolean or additive float mask without masked K/V NaN or zero-collapse."""
+    m = _normalize_gqa_mask(mask, b=b, n_kv=n_kv, n_rep=n_rep)
+    if m.dtype == mx.bool_:
+        valid_out = m if valid_bool is None else (valid_bool & m)
+        return scores, valid_out
+    m_cast = m.astype(scores.dtype)
+    neg_inf_s = mx.array(-math.inf, dtype=scores.dtype)
+    m_valid = m_cast != neg_inf_s
+    valid_out = m_valid if valid_bool is None else (valid_bool & m_valid)
+    safe_mask = mx.where(m_valid, m_cast, mx.array(0.0, dtype=scores.dtype))
+    scores_out = mx.where(valid_out, scores + safe_mask, neg_inf_s)
+    return scores_out, valid_out
+
+
+def _mask_v_slice_for_sdpa(
+    v_slice: mx.array,
+    v_valid: mx.array | None,
+    *,
+    n_kv: int,
+    n_rep: int,
+) -> mx.array:
+    """Zero value columns masked for all queries on a row to prevent `0.0 * NaN` leaks."""
+    if v_valid is None or int(v_slice.shape[-2]) == 0:
+        return v_slice
+    vv = v_valid
+    if n_rep > 1 and vv.ndim == 4 and v_slice.ndim == 5:
+        if int(vv.shape[1]) == n_kv * n_rep:
+            vv = vv.reshape(int(vv.shape[0]), n_kv, n_rep, int(vv.shape[2]), int(vv.shape[3]))
+        else:
+            vv = mx.expand_dims(vv, axis=2)
+    while vv.ndim < v_slice.ndim:
+        vv = mx.expand_dims(vv, axis=0)
+    if vv.ndim != v_slice.ndim:
+        return v_slice
+    # Reduce query (and broadcast batch/head/rep) axes so columns masked for all queries
+    # on a row cannot poison active rows via `0.0 * NaN`.
+    reduce_axes: list[int] = [vv.ndim - 2]
+    if n_rep > 1:
+        reduce_axes.append(2)
+    if int(v_slice.shape[0]) == 1 and int(vv.shape[0]) > 1:
+        reduce_axes.append(0)
+    if int(v_slice.shape[1]) == 1 and int(vv.shape[1]) > 1:
+        reduce_axes.append(1)
+    col_any = mx.any(vv, axis=tuple(sorted(set(reduce_axes))), keepdims=True).swapaxes(-1, -2)
+    return mx.where(col_any, v_slice, mx.array(0.0, dtype=v_slice.dtype))
 
 
 def _bf16_sdpa_with_lse(
@@ -686,14 +809,22 @@ def _bf16_sdpa_with_lse(
         valid_bool = cb[None, None, None, :, :] if n_rep > 1 else cb[None, None, :, :]
 
     if mask is not None and not isinstance(mask, str):
-        m = mx.expand_dims(mask, axis=2) if (n_rep > 1 and mask.ndim == 4) else mask
-        if m.dtype == mx.bool_:
-            valid_bool = m if valid_bool is None else (valid_bool & m)
-        else:
-            scores = scores + m.astype(scores.dtype)
+        scores, valid_bool = _apply_sdpa_mask(
+            scores, mask, valid_bool, b=b, n_kv=n_kv, n_rep=n_rep
+        )
 
-    probs, lse_log2 = _scores_softmax_and_lse(scores, valid_bool=valid_bool, out_dtype=queries.dtype)
-    out = mx.matmul(probs, ve)
+    neg_inf_s = mx.array(-math.inf, dtype=scores.dtype)
+    eff_valid: mx.array | None = (
+        valid_bool & (scores != neg_inf_s) if valid_bool is not None else (scores != neg_inf_s)
+    )
+    probs, lse_log2 = _scores_softmax_and_lse(scores, valid_bool=eff_valid, out_dtype=queries.dtype)
+    safe_ve = _mask_v_slice_for_sdpa(ve, eff_valid, n_kv=n_kv, n_rep=n_rep)
+    out = mx.matmul(probs, safe_ve)
+    out = mx.where(
+        (lse_log2 > mx.array(-1e37, dtype=mx.float32)) | mx.isnan(lse_log2),  # guard: allow-fp32
+        out,
+        mx.array(0.0, dtype=out.dtype),
+    )
     if n_rep > 1:
         out = out.reshape(b, n_q, l_q, d)
         lse_log2 = lse_log2.reshape(b, n_q, l_q, 1)
@@ -723,12 +854,61 @@ def fused_quantized_sdpa(
     return_lse: bool = False,
     sinks: mx.array | None = None,
 ) -> mx.array | tuple[mx.array, mx.array]:
-    """Zero-dequantized-KV SDPA using Split-K Metal FlashDecoding."""
+    """Zero-dequantized-KV SDPA using Split-K Metal FlashDecoding (`fs-1dob`, `fs-k7w2`) or `mx.quantized_matmul`."""
     if seq_lens is not None and row_ends is not None:
         raise ValueError("Pass either seq_lens or row_ends, not both")
     if sinks is not None and return_lse:
         raise ValueError("return_lse=True cannot be combined with sinks (apply sinks after LSE merge)")
     need_lse = bool(return_lse or sinks is not None)
+
+    from ._kv_decode_metal import (  # noqa: PLC0415
+        can_use_flash_decode_quant_gqa_metal,
+        flash_decode_quant_gqa_metal,
+    )
+
+    metal_q_causal_ok = not (
+        row_q_lens is not None and isinstance(mask, str) and mask == "causal" and int(queries.shape[2]) > 1
+    )
+    if metal_q_causal_ok and can_use_flash_decode_quant_gqa_metal(
+        queries,
+        q_keys,
+        q_values,
+        mask=mask,
+        k_bits=k_bits,
+        k_group_size=k_group_size,
+        v_bits=v_bits,
+        v_group_size=v_group_size,
+        k_sink_bf16=k_sink_bf16,
+        k_hot_bf16=k_hot_bf16,
+        seq_lens=seq_lens,
+        row_starts=row_starts,
+        row_ends=row_ends,
+        row_hot_lens=row_hot_lens,
+        return_lse=need_lse,
+    ):
+        m_res = flash_decode_quant_gqa_metal(
+            queries,
+            q_keys,
+            q_values,
+            scale=scale,
+            mask=mask if isinstance(mask, str) else None,
+            k_bits=k_bits,
+            v_bits=v_bits,
+            group_size=k_group_size,
+            k_sink_bf16=k_sink_bf16,
+            v_sink_bf16=v_sink_bf16,
+            k_hot_bf16=k_hot_bf16,
+            v_hot_bf16=v_hot_bf16,
+            seq_lens=seq_lens,
+            row_starts=row_starts,
+            row_ends=row_ends,
+            row_hot_lens=row_hot_lens,
+            return_lse=need_lse,
+        )
+        if sinks is not None:
+            assert isinstance(m_res, tuple)
+            return _apply_learned_sinks_log2(m_res[0], m_res[1], sinks)
+        return m_res
 
     b, n_q, l_q, d = map(int, queries.shape)
     n_kv = int(q_keys[0].shape[1])
@@ -815,45 +995,90 @@ def fused_quantized_sdpa(
         valid_bool = cb[None, None, None, :, :] if n_rep > 1 else cb[None, None, :, :]
 
     if mask is not None and not isinstance(mask, str):
-        m = mx.expand_dims(mask, axis=2) if (n_rep > 1 and mask.ndim == 4) else mask
-        if m.dtype == mx.bool_:
-            valid_bool = m if valid_bool is None else (valid_bool & m)
-        else:
-            scores = scores + m.astype(scores.dtype)
+        scores, valid_bool = _apply_sdpa_mask(
+            scores, mask, valid_bool, b=b, n_kv=n_kv, n_rep=n_rep
+        )
 
     if need_lse or has_ragged:
-        probs, lse_log2 = _scores_softmax_and_lse(scores, valid_bool=valid_bool, out_dtype=queries.dtype)
+        eff_valid = (
+            valid_bool & (scores != mx.array(-math.inf, dtype=scores.dtype))
+            if valid_bool is not None
+            else None
+        )
+        probs, lse_log2 = _scores_softmax_and_lse(scores, valid_bool=eff_valid, out_dtype=queries.dtype)
     else:
         if valid_bool is not None:
-            neg_inf = mx.array(MASK_NEG_VAL_FP16, dtype=scores.dtype)
-            scores = mx.where(valid_bool, scores, neg_inf)
-        probs = mx.softmax(scores, axis=-1, precise=True)
+            neg_inf = mx.array(-math.inf, dtype=scores.dtype)
+            eff_valid = valid_bool & (scores != neg_inf)
+            any_valid = mx.any(eff_valid, axis=-1, keepdims=True)
+            zero_s = mx.array(0.0, dtype=scores.dtype)
+            scores = mx.where(eff_valid, scores, mx.where(any_valid, neg_inf, zero_s))
+            probs = mx.softmax(scores, axis=-1, precise=True)
+            probs = mx.where(any_valid, probs, mx.array(0.0, dtype=probs.dtype))
+        else:
+            eff_valid = None
+            probs = mx.softmax(scores, axis=-1, precise=True)
         lse_log2 = None
+
+    zero_p = mx.array(0.0, dtype=probs.dtype)
+    zero_o = mx.array(0.0, dtype=queries.dtype)
+
+    def _mask_bf16_v_slice(v_slice: mx.array, v_valid: mx.array | None) -> mx.array:
+        return _mask_v_slice_for_sdpa(v_slice, v_valid, n_kv=n_kv, n_rep=n_rep)
 
     if n_sinks > 0 or n_hot > 0:
         probs_q = probs[..., n_sinks : n_sinks + l_sealed]
+        has_q = mx.any((probs_q > zero_p) | mx.isnan(probs_q), axis=-1, keepdims=True)
+        q_valid = None if eff_valid is None else eff_valid[..., n_sinks : n_sinks + l_sealed]
+        safe_vq1 = _mask_bf16_v_slice(vq[1], q_valid)
+        safe_vq2 = _mask_bf16_v_slice(vq[2], q_valid)
         out = mx.quantized_matmul(
             probs_q,
             vq[0],
-            vq[1],
-            vq[2],
+            safe_vq1,
+            safe_vq2,
             transpose=False,
             group_size=v_group_size,
             bits=v_bits,
         )
+        out = mx.where(has_q, out, zero_o)
         if vsink_e is not None:
-            out = out + mx.matmul(probs[..., :n_sinks], vsink_e)
+            probs_sink = probs[..., :n_sinks]
+            has_sink = mx.any((probs_sink > zero_p) | mx.isnan(probs_sink), axis=-1, keepdims=True)
+            safe_vsink = _mask_bf16_v_slice(
+                vsink_e, None if eff_valid is None else eff_valid[..., :n_sinks]
+            )
+            out = out + mx.where(has_sink, mx.matmul(probs_sink, safe_vsink), zero_o)
         if vhot_e is not None:
-            out = out + mx.matmul(probs[..., n_sinks + l_sealed :], vhot_e)
+            probs_hot = probs[..., n_sinks + l_sealed :]
+            has_hot = mx.any((probs_hot > zero_p) | mx.isnan(probs_hot), axis=-1, keepdims=True)
+            safe_vhot = _mask_bf16_v_slice(
+                vhot_e, None if eff_valid is None else eff_valid[..., n_sinks + l_sealed :]
+            )
+            out = out + mx.where(has_hot, mx.matmul(probs_hot, safe_vhot), zero_o)
     else:
+        safe_vq1 = _mask_bf16_v_slice(vq[1], eff_valid)
+        safe_vq2 = _mask_bf16_v_slice(vq[2], eff_valid)
         out = mx.quantized_matmul(
             probs,
             vq[0],
-            vq[1],
-            vq[2],
+            safe_vq1,
+            safe_vq2,
             transpose=False,
             group_size=v_group_size,
             bits=v_bits,
+        )
+    if lse_log2 is not None:
+        out = mx.where(
+            (lse_log2 > mx.array(-1e37, dtype=mx.float32)) | mx.isnan(lse_log2),  # guard: allow-fp32
+            out,
+            mx.array(0.0, dtype=out.dtype),
+        )
+    elif eff_valid is not None:
+        out = mx.where(
+            mx.any(eff_valid, axis=-1, keepdims=True),
+            out,
+            mx.array(0.0, dtype=out.dtype),
         )
     if n_rep > 1:
         out = out.reshape(b, n_q, l_q, d)
@@ -890,6 +1115,8 @@ def fused_quantized_sdpa_shared_prefix(
     suffix_k_hot_bf16: mx.array | None = None,
     suffix_v_hot_bf16: mx.array | None = None,
     shared_seq_len: int | None = None,
+    shared_row_starts: mx.array | Sequence[int] | None = None,
+    shared_row_ends: mx.array | Sequence[int] | None = None,
     suffix_seq_lens: mx.array | Sequence[int] | None = None,
     suffix_row_starts: mx.array | Sequence[int] | None = None,
     suffix_row_ends: mx.array | Sequence[int] | None = None,
@@ -897,26 +1124,136 @@ def fused_quantized_sdpa_shared_prefix(
     suffix_row_q_lens: mx.array | Sequence[int] | None = None,
     sinks: mx.array | None = None,
 ) -> mx.array:
-    """Zero-copy 2-pass Hydragen decode attention over `[1, H_kv, L_shared, ...]` prefix + `[B, H_kv, L_suf, ...]` suffix."""
+    """Zero-copy 2-pass Hydragen decode attention over `[1, H_kv, L_shared, ...]` prefix + `[B, H_kv, L_suf, ...]` suffix.
 
-
+    Reads the shared prefix once without `mx.repeat` (`B*x` shared-prefix KV RAM savings) and combines
+    prefix + per-slot suffix via exact FP32 online-softmax base-2 LSE merge (`fs-k7w2`). When
+    `sinks` is provided, both passes run with `sinks=None, return_lse=True` and `_apply_learned_sinks_log2`
+    is applied strictly ONCE to the merged `(out, lse_merged_log2)` (zero double-counting).
+    """
     from ._kv_decode_metal import merge_attention_lse_log2  # noqa: PLC0415
 
-    b = int(queries.shape[0])
-    has_shared_q = shared_q_keys is not None and shared_q_values is not None and int(shared_q_keys[0].shape[2]) > 0
-    has_shared_sink = shared_k_sink_bf16 is not None and int(shared_k_sink_bf16.shape[2]) > 0
-    has_shared_hot = shared_k_hot_bf16 is not None and int(shared_k_hot_bf16.shape[2]) > 0
-    has_shared = has_shared_q or has_shared_sink or has_shared_hot
+    if shared_seq_len is not None and shared_row_ends is not None:
+        raise ValueError("Pass either shared_seq_len or shared_row_ends, not both")
 
-    has_suffix_q = suffix_q_keys is not None and suffix_q_values is not None and int(suffix_q_keys[0].shape[2]) > 0
-    has_suffix_sink = suffix_k_sink_bf16 is not None and int(suffix_k_sink_bf16.shape[2]) > 0
-    has_suffix_hot = suffix_k_hot_bf16 is not None and int(suffix_k_hot_bf16.shape[2]) > 0
+    b = int(queries.shape[0])
+    pre_q_len = int(shared_q_keys[0].shape[2]) if (shared_q_keys is not None and shared_q_values is not None) else 0
+    pre_sink_len = int(shared_k_sink_bf16.shape[2]) if shared_k_sink_bf16 is not None else 0
+    pre_hot_len = int(shared_k_hot_bf16.shape[2]) if shared_k_hot_bf16 is not None else 0
+    has_shared_q = pre_q_len > 0
+    has_shared_sink = pre_sink_len > 0
+    has_shared_hot = pre_hot_len > 0
+    has_shared = has_shared_q or has_shared_sink or has_shared_hot
+    pre_len = pre_sink_len + pre_q_len + pre_hot_len
+
+    suf_q_len = int(suffix_q_keys[0].shape[2]) if (suffix_q_keys is not None and suffix_q_values is not None) else 0
+    suf_sink_len = int(suffix_k_sink_bf16.shape[2]) if suffix_k_sink_bf16 is not None else 0
+    suf_hot_len = int(suffix_k_hot_bf16.shape[2]) if suffix_k_hot_bf16 is not None else 0
+    has_suffix_q = suf_q_len > 0
+    has_suffix_sink = suf_sink_len > 0
+    has_suffix_hot = suf_hot_len > 0
     has_suffix = has_suffix_q or has_suffix_sink or has_suffix_hot
+    suf_len = suf_sink_len + suf_q_len + suf_hot_len
 
     if not has_shared and not has_suffix:
         return mx.zeros_like(queries)
 
-    # Pass 1: Shared Prefix (`B_kv == 1`, zero-copy broadcast, strictly unmasked since prefix precedes suffix)
+    l_q = int(queries.shape[2])
+    mask_pre: str | mx.array | None
+    mask_suf: str | mx.array | None
+    if isinstance(mask, mx.array):
+        m_last = int(mask.shape[-1])
+        if m_last == 1:
+            mask_pre = mask if has_shared else None
+            mask_suf = mask if has_suffix else None
+        else:
+            if m_last != pre_len + suf_len:
+                raise ValueError(
+                    f"Explicit shared-prefix mask key width {m_last} != pre_len({pre_len}) + suf_len({suf_len})"
+                )
+            mask_pre = mask[..., :pre_len] if has_shared else None
+            mask_suf = mask[..., pre_len : pre_len + suf_len] if has_suffix else None
+    elif isinstance(mask, str):
+        if mask == "causal" and has_shared and has_suffix and l_q > 1:
+            raw_se = suffix_seq_lens if suffix_seq_lens is not None else suffix_row_ends
+            need_global_causal = (
+                shared_row_ends is not None
+                or (shared_seq_len is not None and int(shared_seq_len) < pre_len)
+                or suf_len < l_q
+                or isinstance(raw_se, mx.array)
+                or (raw_se is not None and any(int(x) < l_q for x in raw_se))
+            )
+            if need_global_causal:
+                if shared_row_ends is not None:
+                    pe = mx.clip(_to_1d_int32(shared_row_ends, b, pre_len), 0, pre_len)
+                elif shared_seq_len is not None:
+                    pe = mx.full((b,), max(0, min(int(shared_seq_len), pre_len)), dtype=mx.int32)
+                else:
+                    pe = mx.full((b,), pre_len, dtype=mx.int32)
+                if raw_se is not None:
+                    se = mx.clip(_to_1d_int32(raw_se, b, suf_len), 0, suf_len)
+                else:
+                    se = mx.full((b,), suf_len, dtype=mx.int32)
+                global_ends = pe + se
+                sq_idx = mx.arange(l_q, dtype=mx.int32)[None, :]
+                if suffix_row_q_lens is not None:
+                    v_q = mx.minimum(_to_1d_int32(suffix_row_q_lens, b, l_q), l_q)
+                    prev_ends = mx.maximum(global_ends - v_q, 0)
+                    valid_end_g = mx.minimum(global_ends[:, None], prev_ends[:, None] + sq_idx + 1)
+                else:
+                    valid_end_g = mx.where(
+                        global_ends[:, None] > l_q,
+                        global_ends[:, None] - l_q + sq_idx + 1,
+                        mx.minimum(global_ends[:, None], sq_idx + 1),
+                    )
+                k_pre = mx.arange(pre_len, dtype=mx.int32)[None, None, :]
+                mask_pre = (k_pre < mx.minimum(valid_end_g, pe[:, None])[:, :, None])[:, None, :, :]
+                valid_end_suf = mx.where(
+                    se[:, None] > 0, mx.maximum(valid_end_g - pe[:, None], 0), 0
+                )
+                if suffix_row_hot_lens is not None and (suf_sink_len > 0 or suf_hot_len > 0):
+                    r_hot = _to_1d_int32(suffix_row_hot_lens, b, suf_hot_len)
+                    s_b = mx.minimum(se, suf_sink_len)
+                    rem = se - s_b
+                    h_b = mx.minimum(mx.minimum(r_hot, suf_hot_len), rem)
+                    q_len_b = mx.minimum(rem - h_b, suf_q_len)
+                    hot_off = s_b + q_len_b
+                    suf_parts: list[mx.array] = []
+                    if suf_sink_len > 0:
+                        j_s = mx.arange(suf_sink_len, dtype=mx.int32)[None, None, :]
+                        suf_parts.append(j_s < mx.minimum(s_b[:, None], valid_end_suf)[:, :, None])
+                    if suf_q_len > 0:
+                        j_q = mx.arange(suf_q_len, dtype=mx.int32)[None, None, :]
+                        q_hi = mx.where(
+                            valid_end_suf > s_b[:, None],
+                            mx.minimum(q_len_b[:, None], valid_end_suf - s_b[:, None]),
+                            0,
+                        )[:, :, None]
+                        suf_parts.append(j_q < q_hi)
+                    if suf_hot_len > 0:
+                        j_h = mx.arange(suf_hot_len, dtype=mx.int32)[None, None, :]
+                        h_hi = mx.where(
+                            valid_end_suf > hot_off[:, None],
+                            mx.minimum(h_b[:, None], valid_end_suf - hot_off[:, None]),
+                            0,
+                        )[:, :, None]
+                        suf_parts.append(j_h < h_hi)
+                    suf_m = suf_parts[0] if len(suf_parts) == 1 else mx.concatenate(suf_parts, axis=-1)
+                    mask_suf = suf_m[:, None, :, :]
+                else:
+                    k_suf = mx.arange(suf_len, dtype=mx.int32)[None, None, :]
+                    mask_suf = (k_suf < valid_end_suf[:, :, None])[:, None, :, :]
+            else:
+                mask_pre = None
+                mask_suf = mask
+        else:
+            mask_pre = None if has_suffix else mask
+            mask_suf = mask if has_suffix else None
+    else:
+        mask_pre = None
+        mask_suf = None
+
+    # Pass 1: Shared Prefix (`B_kv == 1`, zero-copy broadcast, honors sliced explicit mask & prefix row_starts/ends)
     o_pre: mx.array | None = None
     lse_pre: mx.array | None = None
     if has_shared:
@@ -929,7 +1266,7 @@ def fused_quantized_sdpa_shared_prefix(
                 shared_q_keys,
                 shared_q_values,
                 scale=scale,
-                mask=None,
+                mask=mask_pre,
                 k_bits=k_bits,
                 k_group_size=k_group_size,
                 v_bits=v_bits,
@@ -939,6 +1276,8 @@ def fused_quantized_sdpa_shared_prefix(
                 k_hot_bf16=shared_k_hot_bf16 if has_shared_hot else None,
                 v_hot_bf16=shared_v_hot_bf16 if has_shared_hot else None,
                 seq_lens=pre_seq_lens,
+                row_starts=shared_row_starts,
+                row_ends=shared_row_ends,
                 return_lse=need_pre_lse,
                 sinks=None,
             )
@@ -961,13 +1300,15 @@ def fused_quantized_sdpa_shared_prefix(
                 k_bf,
                 v_bf,
                 scale=scale,
-                mask=None,
+                mask=mask_pre,
                 seq_lens=pre_seq_lens,
+                row_starts=shared_row_starts,
+                row_ends=shared_row_ends,
             )
             if not has_suffix:
                 return _apply_learned_sinks_log2(o_pre, lse_pre, sinks) if sinks is not None else o_pre
 
-    # Pass 2: Per-Slot Suffix (`B` slots, ragged & causal aware)
+    # Pass 2: Per-Slot Suffix (`B` slots, ragged, sliced explicit mask & causal aware)
     need_suf_lse = bool(has_shared or sinks is not None)
     if has_suffix_q:
         assert suffix_q_keys is not None and suffix_q_values is not None
@@ -976,7 +1317,7 @@ def fused_quantized_sdpa_shared_prefix(
             suffix_q_keys,
             suffix_q_values,
             scale=scale,
-            mask=mask,
+            mask=mask_suf,
             k_bits=k_bits,
             k_group_size=k_group_size,
             v_bits=v_bits,
@@ -1011,7 +1352,7 @@ def fused_quantized_sdpa_shared_prefix(
             k_bf,
             v_bf,
             scale=scale,
-            mask=mask,
+            mask=mask_suf,
             seq_lens=suffix_seq_lens,
             row_starts=suffix_row_starts,
             row_ends=suffix_row_ends,
@@ -1026,6 +1367,21 @@ def fused_quantized_sdpa_shared_prefix(
         lse_merged_log2 = _merge_lse_log2(lse_pre, lse_suf)
         return _apply_learned_sinks_log2(merged, lse_merged_log2, sinks)
     return merged
+
+
+from .sparse_kv import (
+    _FAST_INT_SEQ_TYPES as _FAST_SPARSE_SEQ_TYPES,
+    _IS_ALL_EXACT_INTS,
+    collapse_uniform_positive_span as _collapse_uniform_positive_span,
+    defer_pending_zero_flushes as _defer_pending_zero_flushes,
+    planes_all_hit_writable_window as _sparse_planes_all_hit_writable_window,
+    prune_pending_zero_targets as _prune_pending_zero_targets,
+    release_sparse_shared_pins as _release_sparse_shared_pins,
+    rollback_sparse_targets as _rollback_sparse_targets,
+    snapshot_sparse_targets as _snapshot_sparse_targets,
+    unmap_sparse_trailing_pages as _unmap_sparse_trailing_pages,
+    validate_and_normalize_sparse_args as _validate_and_normalize_sparse_args,
+)
 
 
 class _SparseQuantizedStorage:
@@ -1074,44 +1430,140 @@ class _SparseQuantizedStorage:
         self,
         slots: Sequence[int],
         positions: Sequence[int],
-        spans: Sequence[int],
+        spans: int | Sequence[int],
     ) -> None:
         """Map all planes for per-slot spans in one fence before any row scatter or metadata mutation."""
-        if not slots:
-            return
-        for pos, span in zip(positions, spans, strict=True):
-            if pos < 0 or span < 0 or pos + span > self.capacity:
+        if not self.planes:
+            raise RuntimeError("Sparse quantized KV storage is closed")
+        n_slots = len(slots)
+        if n_slots == 0:
+            _, _, norm_spans0 = _validate_and_normalize_sparse_args(slots, positions, spans)
+            if type(norm_spans0) is int and norm_spans0 < 0:
                 raise ValueError("Packed KV write exceeds sparse capacity")
+            if self.pool.closed or any(p._closed for p in self.planes):
+                raise RuntimeError("Sparse quantized KV storage is closed")
+            return
+        if len(positions) != n_slots:
+            raise ValueError("slots and positions length mismatch")
+        eff_spans = _collapse_uniform_positive_span(spans, n_slots)
+        fast_int_args = (
+            type(slots) in _FAST_SPARSE_SEQ_TYPES
+            and type(positions) in _FAST_SPARSE_SEQ_TYPES
+            and _IS_ALL_EXACT_INTS(map(type, slots))
+            and _IS_ALL_EXACT_INTS(map(type, positions))
+            and (
+                type(eff_spans) is int
+                or (
+                    type(eff_spans) in _FAST_SPARSE_SEQ_TYPES
+                    and len(eff_spans) == n_slots
+                    and _IS_ALL_EXACT_INTS(map(type, eff_spans))
+                )
+            )
+        )
+        if fast_int_args:
+            norm_slots: Sequence[int] = slots
+            norm_positions: Sequence[int] = positions
+            norm_spans: int | Sequence[int] = eff_spans
+        else:
+            norm_slots, norm_positions, norm_spans = _validate_and_normalize_sparse_args(
+                slots, positions, eff_spans
+            )
+        if type(norm_spans) is int:
+            if norm_spans < 0:
+                raise ValueError("Packed KV write exceeds sparse capacity")
+            if norm_spans == 0:
+                for pos in norm_positions:
+                    if pos < 0 or pos > self.capacity:
+                        raise ValueError("Packed KV write exceeds sparse capacity")
+                if self.pool.closed or any(p._closed for p in self.planes):
+                    raise RuntimeError("Sparse quantized KV storage is closed")
+                return
+            for pos in norm_positions:
+                if pos < 0 or pos + norm_spans > self.capacity:
+                    raise ValueError("Packed KV write exceeds sparse capacity")
+        else:
+            any_pos = False
+            for pos, span in zip(norm_positions, norm_spans, strict=True):
+                if pos < 0 or span < 0 or pos + span > self.capacity:
+                    raise ValueError("Packed KV write exceeds sparse capacity")
+                if span > 0:
+                    any_pos = True
+            if not any_pos:
+                if self.pool.closed or any(p._closed for p in self.planes):
+                    raise RuntimeError("Sparse quantized KV storage is closed")
+                return
+        if _sparse_planes_all_hit_writable_window(
+            self.planes, norm_slots, norm_positions, norm_spans
+        ):
+            return
+        if self.pool.closed or any(p._closed for p in self.planes):
+            raise RuntimeError("Sparse quantized KV storage is closed")
+        pre_unmapped, pre_deferred, pre_shared = _snapshot_sparse_targets(
+            self.planes, norm_slots, norm_positions, norm_spans, pin_shared=True
+        )
+        total_new = 0
+        failed = False
         try:
-            for plane in self.planes:
-                plane.ensure_mapped_batch_for_write(slots, positions, spans, deferred_fence=True)
+            with _defer_pending_zero_flushes((self.pool,)):
+                for plane in self.planes:
+                    total_new += plane.ensure_mapped_batch_for_write(
+                        norm_slots, norm_positions, norm_spans, deferred_fence=True
+                    )
+        except BaseException:
+            failed = True
+            raise
         finally:
-            if self.pool.has_uncommitted_fence:
-                self.pool.commit_map_fence()
+            try:
+                if failed:
+                    _prune_pending_zero_targets(pre_unmapped)
+                try:
+                    with self.pool._lock:
+                        if not self.pool.closed and (
+                            total_new > 0 or self.pool.has_uncommitted_fence
+                        ):
+                            self.pool.commit_map_fence()
+                except Exception:
+                    if not failed:
+                        failed = True
+                        raise
+                except BaseException:
+                    failed = True
+                    raise
+            finally:
+                try:
+                    if failed and not self.pool.closed:
+                        try:
+                            _rollback_sparse_targets(
+                                pre_unmapped, pre_deferred, pre_shared=pre_shared
+                            )
+                        except Exception:
+                            pass
+                finally:
+                    _release_sparse_shared_pins(pre_shared)
 
     def write(
         self, start: int, values: tuple[mx.array, ...], row: int | None,
         valid_lens: Sequence[int] | None,
+        *,
+        already_mapped: bool = False,
     ) -> None:
+        if not self.planes:
+            raise RuntimeError("Sparse quantized KV storage is closed")
         length = int(values[0].shape[2])
         if start < 0 or start + length > self.capacity:
             raise ValueError("Packed KV write exceeds sparse capacity")
-        slots = self.slots if row is None else [row]
+        slots = self.slots if row is None else [int(row)]
         ids = self.ids if row is None else self.ids[row:row + 1]
         for src, dst in zip(values, self.arrays(), strict=True):
             if src.dtype != dst.dtype or src.shape != (len(slots), self.heads, length, dst.shape[-1]):
                 raise ValueError("Sparse packed KV source shape or dtype mismatch")
-        # Commit one mapping fence across all planes. Never enqueue a partial K/V
-        # update on allocation failure, or leave a pending map fence on the pool.
-        positions = [start] * len(slots)
-        spans = length if valid_lens is None else valid_lens
         mask = None if valid_lens is None else mx.array(valid_lens, dtype=mx.int32)
-        try:
-            for plane in self.planes:
-                plane.ensure_mapped_batch_for_write(slots, positions, spans, deferred_fence=True)
-        finally:
-            if self.pool.has_uncommitted_fence:
-                self.pool.commit_map_fence()
+        if not already_mapped:
+            # Commit one mapping fence across all planes with atomic mid-plane rollback.
+            # Never enqueue a partial K/V update on allocation failure or leave a pending map fence.
+            positions = [int(start)] * len(slots)
+            spans: int | Sequence[int] = length if valid_lens is None else valid_lens
+            self.ensure_mapped(slots, positions, spans)
         for i, plane in enumerate(self.planes):
             plane.scatter_prefill(
                 slots, values[i], values[i + 3], start_pos=start, slot_ids_arr=ids, already_mapped=True,
@@ -1137,14 +1589,40 @@ class _SparseQuantizedStorage:
             raise
 
     def close(self) -> None:
-        for plane in self.planes:
-            plane.close()
-        self.planes.clear()
+        first_err: BaseException | None = None
+        planes = list(self.planes)
+        try:
+            for plane in planes:
+                try:
+                    plane.close()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+        finally:
+            self.planes.clear()
+        if first_err is not None:
+            raise first_err
 
 
 class QuantizedKVCache:
-    """Chunk-allocated `O(1)` affine quantized KV cache (`bits=8` or `4`, `group_size=64`) with fused SDPA."""
+    """Chunk-allocated `O(1)` affine quantized KV cache (`bits=8` or `4`, `group_size=64`) with fused SDPA.
 
+    Pass `bf16_window=True` (defaults to `Sink8+Hot32`, `n_sinks=8, n_hot=32, page_size=32`, `fs-k7w2`,
+    or explicit `n_sinks=4` for `Sink4+Hot32`, `fs-hnqq`) to protect the first attention sinks and
+    rolling 32-token hot tail in BF16 (fused inline into `flash_decode_quant_gqa_metal`). Default
+    `bf16_window=False` keeps flat 1-to-1 packed indexing for direct callers, `SketchKVCache`, and rolling.
+
+    Pass a caller-owned `sparse_pool` and `sparse_capacity` (maximum local packed tokens)
+    to opt into Metal placement-sparse storage. Only used pages are mapped. Scales
+    must be BF16 or FP16. Finish evaluating consumers before closing the cache.
+
+    Supports:
+      - `fs-iw0g`: batch-and-length-gated (`B * needed >= 8192` or byte-budgeted) per-layer materialization
+        & batch-chunked native Apple10 NAX FlashAttention prefill (bounding transient BF16 dequant scratch).
+      - `fs-k7w2`: zero-copy `[1, H_kv, L_shared, ...]` shared-prefix attachment (`attach_shared_prefix`),
+        right-padded per-slot ragged writes (`write_ragged` / `append_ragged`) with 0 PAD sink corruption
+        and per-slot `Hot32`, and `Sink8+Hot32` / `Sink4+Hot32` full compatibility.
+    """
 
     def __init__(
         self,
@@ -1207,7 +1685,7 @@ class QuantizedKVCache:
         self.dequant_eval_bytes_threshold: int = max(1, int(dequant_eval_bytes_threshold))
         self.dequant_batch_chunk_bytes: int = max(1, int(dequant_batch_chunk_bytes))
 
-
+        # Optional zero-copy read-only B=1 shared prefix (`fs-k7w2`)
         self._shared_prefix: QuantizedKVCache | None = None
 
         # BF16 Sink buffer `[0, sink_len)`
@@ -1236,7 +1714,7 @@ class QuantizedKVCache:
         # Tiny 1-page BF16 backup for exact `0.0`-drift speculative rollback across a seal boundary
         self._last_seal_backup: tuple[int, int, mx.array, mx.array] | None = None
 
-
+        # Deferred-seal BF16 prefill staging (`fs-3u0l`): eliminates O(L^2 / C) dequant + eval churn
         self._defer_seal: bool = False
         self._defer_k: mx.array | None = None
         self._defer_v: mx.array | None = None
@@ -1284,7 +1762,7 @@ class QuantizedKVCache:
         return max(0, self.n_sinks - int(self._shared_prefix.offset))
 
     def attach_shared_prefix(self, prefix_cache: "QuantizedKVCache") -> None:
-
+        """Attach a read-only `B=1` shared prefix cache with zero copies (`0` `mx.repeat`, `fs-k7w2`)."""
         if self._defer_seal:
             self.seal_deferred_prefill()
         if prefix_cache._defer_seal:
@@ -1323,9 +1801,13 @@ class QuantizedKVCache:
         self.offset = local_off
 
     def begin_deferred_prefill(self, *, expected_total_tokens: int = 0) -> bool:
-        """Stage prefill tokens in contiguous BF16 and seal once at prefill end."""
+        """Stage prefill tokens in contiguous BF16 and seal once at prefill end (`fs-3u0l`).
 
-
+        Eliminates repeated `O(L^2 / C)` `fetch_dequantized()` + `mx.concatenate` + per-layer
+        `mx.eval` barriers during multi-chunk prefill. Any already-committed prefix tokens
+        `[0 : offset)` are materialized once on the first write and left untouched when
+        `seal_deferred_prefill()` commits only the newly appended tail (`0` double-quantization).
+        """
         if self._defer_seal:
             self._defer_expected_total = max(self._defer_expected_total, int(expected_total_tokens))
             return True
@@ -1439,6 +1921,7 @@ class QuantizedKVCache:
         orig_n_sealed = int(self.n_sealed)
         orig_hot_len = int(self.hot_len)
         orig_backup = self._last_seal_backup
+        had_sparse = self._sparse is not None
 
         stripe = max(1, int(seal_stripe))
         pos = 0
@@ -1455,31 +1938,50 @@ class QuantizedKVCache:
                     self._eval_live_buffers()
                 pos = end
         except BaseException:
-            if (
-                self.has_bf16_window
-                and orig_hot_len > 0
-                and self.k_hot is not None
-                and self.v_hot is not None
-            ):
-                hot_start = orig_sink_len + orig_n_sealed
-                hk_orig = dk[:, :, hot_start:base_off, :]
-                hv_orig = dv[:, :, hot_start:base_off, :]
-                if hk_orig.dtype != self.k_hot.dtype:
-                    hk_orig = hk_orig.astype(self.k_hot.dtype)
-                if hv_orig.dtype != self.v_hot.dtype:
-                    hv_orig = hv_orig.astype(self.v_hot.dtype)
-                self.k_hot[:, :, :orig_hot_len, :] = hk_orig
-                self.v_hot[:, :, :orig_hot_len, :] = hv_orig
-                del hk_orig, hv_orig
-                try:
-                    mx.eval(self.k_hot, self.v_hot)  # guard: allow-eval
-                except Exception:
-                    pass
-            self.sink_len = orig_sink_len
-            self.n_sealed = orig_n_sealed
-            self.hot_len = orig_hot_len
-            self.offset = base_off
-            self._last_seal_backup = orig_backup
+            try:
+                if (
+                    self.has_bf16_window
+                    and orig_hot_len > 0
+                    and self.k_hot is not None
+                    and self.v_hot is not None
+                ):
+                    hot_start = orig_sink_len + orig_n_sealed
+                    hk_orig = dk[:, :, hot_start:base_off, :]
+                    hv_orig = dv[:, :, hot_start:base_off, :]
+                    if hk_orig.dtype != self.k_hot.dtype:
+                        hk_orig = hk_orig.astype(self.k_hot.dtype)
+                    if hv_orig.dtype != self.v_hot.dtype:
+                        hv_orig = hv_orig.astype(self.v_hot.dtype)
+                    self.k_hot[:, :, :orig_hot_len, :] = hk_orig
+                    self.v_hot[:, :, :orig_hot_len, :] = hv_orig
+                    del hk_orig, hv_orig
+                    try:
+                        mx.eval(self.k_hot, self.v_hot)  # guard: allow-eval
+                    except Exception:
+                        pass
+            finally:
+                self.sink_len = orig_sink_len
+                self.n_sealed = orig_n_sealed
+                self.hot_len = orig_hot_len
+                self.offset = base_off
+                self._last_seal_backup = orig_backup
+                if self._sparse is not None:
+                    if not had_sparse and orig_n_sealed == 0:
+                        try:
+                            self._sparse.close()
+                        except Exception:
+                            pass
+                        finally:
+                            self._sparse = None
+                            self._set_packed((None,) * 6)
+                    else:
+                        try:
+                            _unmap_sparse_trailing_pages(
+                                self._sparse.planes, orig_n_sealed, deferred_fence=False
+                            )
+                            self._set_packed(self._sparse.arrays())
+                        except Exception:
+                            pass
             raise
         finally:
             del dk, dv
@@ -1557,18 +2059,24 @@ class QuantizedKVCache:
 
     def _store_packed(
         self, start: int, values: tuple[mx.array, ...], *, row: int | None = None,
-        valid_lens: Sequence[int] | None = None,
+        valid_lens: Sequence[int] | None = None, already_mapped: bool = False,
     ) -> tuple[mx.array, ...]:
         """Update one row or the whole batch without copying a sparse virtual allocation."""
         if self._sparse is not None:
             try:
-                self._sparse.write(start, values, row, valid_lens)
-            except MemoryError:
-                # A new cache has no live pages to preserve if a later plane failed.
+                self._sparse.write(
+                    start, values, row, valid_lens, already_mapped=already_mapped
+                )
+            except BaseException:
+                # A new cache has no live pages to preserve if a later plane failed or was interrupted.
                 if not self.n_sealed:
-                    self._sparse.close()
-                    self._sparse = None
-                    self._set_packed((None,) * 6)
+                    try:
+                        self._sparse.close()
+                    except Exception:
+                        pass
+                    finally:
+                        self._sparse = None
+                        self._set_packed((None,) * 6)
                 raise
             arrays = self._sparse.arrays()
             self._set_packed(arrays)
@@ -1585,15 +2093,18 @@ class QuantizedKVCache:
         """Release owned sparse buffers. The pool and any shared prefix belong to the caller."""
         if self._sparse_pool is None:
             return
-        if self._sparse is not None:
-            self._sparse.close()
+        sparse = self._sparse
+        try:
+            if sparse is not None:
+                sparse.close()
+        finally:
             self._sparse = None
             self._set_packed((None,) * 6)
-        self.k_hot = self.v_hot = self.k_sink = self.v_sink = None
-        self.discard_deferred_prefill()
-        self.n_sealed = self.hot_len = self.sink_len = 0
-        self.offset = self.shared_prefix_len
-        self.row_ends = self.row_hot_lens = self._last_seal_backup = None
+            self.k_hot = self.v_hot = self.k_sink = self.v_sink = None
+            self.discard_deferred_prefill()
+            self.n_sealed = self.hot_len = self.sink_len = 0
+            self.offset = self.shared_prefix_len
+            self.row_ends = self.row_hot_lens = self._last_seal_backup = None
 
     def _ensure_capacity(self, b: int, h_kv: int, needed: int, d: int, dtype: mx.Dtype) -> int:
         if d % self.group_size != 0:
@@ -1694,74 +2205,179 @@ class QuantizedKVCache:
             return self.offset
         if not self.has_bf16_window:
             needed = self.suffix_offset + s
+            orig_n_sealed = int(self.n_sealed)
+            orig_offset = int(self.offset)
+            had_sparse = self._sparse is not None
             prev = self._ensure_capacity(b, h_kv, needed, d, k.dtype)
             assert self.k_w is not None and self.k_s is not None and self.k_b is not None
             assert self.v_w is not None and self.v_s is not None and self.v_b is not None
-            kw, ks, kb = mx.quantize(k, group_size=self.group_size, bits=self.bits)
-            vw, vs, vb = mx.quantize(v, group_size=self.group_size, bits=self.bits)
-            self._store_packed(prev, (kw, ks, kb, vw, vs, vb))
-            self.n_sealed = needed
-            self.offset = self.shared_prefix_len + needed
+            pre_u: list[Any] = []
+            pre_d: list[Any] = []
+            pre_s: list[Any] = []
+            if self._sparse is not None and had_sparse:
+                w_slots = list(range(b))
+                w_starts = [prev] * b
+                if not _sparse_planes_all_hit_writable_window(
+                    self._sparse.planes, w_slots, w_starts, s
+                ):
+                    pre_u, pre_d, pre_s = _snapshot_sparse_targets(
+                        self._sparse.planes, w_slots, w_starts, s, pin_shared=True
+                    )
+            try:
+                kw, ks, kb = mx.quantize(k, group_size=self.group_size, bits=self.bits)
+                vw, vs, vb = mx.quantize(v, group_size=self.group_size, bits=self.bits)
+                self._store_packed(prev, (kw, ks, kb, vw, vs, vb))
+                self.n_sealed = needed
+                self.offset = self.shared_prefix_len + needed
+            except BaseException:
+                self.n_sealed = orig_n_sealed
+                self.offset = orig_offset
+                if self._sparse is not None:
+                    if not had_sparse and orig_n_sealed == 0:
+                        try:
+                            self._sparse.close()
+                        except Exception:
+                            pass
+                        finally:
+                            self._sparse = None
+                            self._set_packed((None,) * 6)
+                    elif pre_u or pre_d or pre_s:
+                        try:
+                            _rollback_sparse_targets(pre_u, pre_d, pre_shared=pre_s)
+                            self._set_packed(self._sparse.arrays())
+                        except Exception:
+                            pass
+                raise
+            finally:
+                if pre_s:
+                    _release_sparse_shared_pins(pre_s)
             return self.offset
 
         eff_sinks = self._effective_local_n_sinks()
-        # 1. Fill BF16 attention-sink region `[0, eff_sinks)`
-        if self.sink_len < eff_sinks:
-            take = min(s, eff_sinks - self.sink_len)
-            self._ensure_sink_buffer(b, h_kv, d, k.dtype)
-            assert self.k_sink is not None and self.v_sink is not None
-            self.k_sink[:, :, self.sink_len : self.sink_len + take, :] = k[:, :, :take, :]
-            self.v_sink[:, :, self.sink_len : self.sink_len + take, :] = v[:, :, :take, :]
-            self.sink_len += take
-            self.offset = self.shared_prefix_len + self.sink_len + self.n_sealed + self.hot_len
-            if take == s:
-                return self.offset
-            k = k[:, :, take:, :]
-            v = v[:, :, take:, :]
-            s -= take
+        orig_sink_len = int(self.sink_len)
+        orig_n_sealed = int(self.n_sealed)
+        orig_hot_len = int(self.hot_len)
+        orig_offset = int(self.offset)
+        orig_backup = self._last_seal_backup
+        had_sparse = self._sparse is not None
 
-        # 2. Remaining incoming tokens enter hot tail and seal exact `page_size` pages
-        total_unsealed = self.hot_len + s
+        take_sink = min(s, max(0, eff_sinks - orig_sink_len))
+        rem_s = s - take_sink
+        total_unsealed = orig_hot_len + rem_s
         avail = total_unsealed - self.n_hot
-        n_to_seal = (avail // self.page_size) * self.page_size if avail >= self.page_size else 0
-
-        if n_to_seal == 0:
-            self._ensure_hot_capacity(b, h_kv, total_unsealed, d, k.dtype)
-            assert self.k_hot is not None and self.v_hot is not None
-            self.k_hot[:, :, self.hot_len : total_unsealed, :] = k
-            self.v_hot[:, :, self.hot_len : total_unsealed, :] = v
-            self.hot_len = total_unsealed
-            self.offset = self.shared_prefix_len + self.sink_len + self.n_sealed + self.hot_len
-            return self.offset
-
-        if self.hot_len > 0:
-            assert self.k_hot is not None and self.v_hot is not None
-            u_k = mx.concatenate([self.k_hot[:, :, : self.hot_len, :], k], axis=2)
-            u_v = mx.concatenate([self.v_hot[:, :, : self.hot_len, :], v], axis=2)
-        else:
-            u_k, u_v = k, v
-
-        seal_k = u_k[:, :, :n_to_seal, :]
-        seal_v = u_v[:, :, :n_to_seal, :]
+        n_to_seal = (avail // self.page_size) * self.page_size if (rem_s > 0 and avail >= self.page_size) else 0
         rem_len = total_unsealed - n_to_seal
 
-        prev_hot = self.hot_len
-        self.hot_len = 0
+        # Hoist BF16 sink & hot buffer allocations BEFORE mutating metadata or mapping sparse pages.
+        if take_sink > 0:
+            self._ensure_sink_buffer(b, h_kv, d, k.dtype)
+        if rem_s > 0 and (n_to_seal == 0 or rem_len > 0):
+            need_hot = total_unsealed if n_to_seal == 0 else rem_len
+            self._ensure_hot_capacity(b, h_kv, need_hot, d, k.dtype)
+
+        pre_u = []
+        pre_d = []
+        pre_s = []
+        if n_to_seal > 0 and self._sparse is not None and had_sparse:
+            w_slots = list(range(b))
+            w_starts = [orig_n_sealed] * b
+            if not _sparse_planes_all_hit_writable_window(
+                self._sparse.planes, w_slots, w_starts, n_to_seal
+            ):
+                pre_u, pre_d, pre_s = _snapshot_sparse_targets(
+                    self._sparse.planes,
+                    w_slots,
+                    w_starts,
+                    n_to_seal,
+                    pin_shared=True,
+                )
+
+        u_k: mx.array | None = None
+        u_v: mx.array | None = None
+        hot_overwritten = False
         try:
+            # 1. Fill BF16 attention-sink region `[0, eff_sinks)`
+            if take_sink > 0:
+                assert self.k_sink is not None and self.v_sink is not None
+                self.k_sink[:, :, orig_sink_len : orig_sink_len + take_sink, :] = k[:, :, :take_sink, :]
+                self.v_sink[:, :, orig_sink_len : orig_sink_len + take_sink, :] = v[:, :, :take_sink, :]
+                self.sink_len = orig_sink_len + take_sink
+                if rem_s == 0:
+                    self.offset = self.shared_prefix_len + self.sink_len + self.n_sealed + self.hot_len
+                    return self.offset
+                k_rem = k[:, :, take_sink:, :]
+                v_rem = v[:, :, take_sink:, :]
+            else:
+                k_rem, v_rem = k, v
+
+            # 2. Remaining incoming tokens enter hot tail and seal exact `page_size` pages
+            if n_to_seal == 0:
+                assert self.k_hot is not None and self.v_hot is not None
+                self.k_hot[:, :, orig_hot_len : total_unsealed, :] = k_rem
+                self.v_hot[:, :, orig_hot_len : total_unsealed, :] = v_rem
+                self.hot_len = total_unsealed
+                self.offset = self.shared_prefix_len + self.sink_len + self.n_sealed + self.hot_len
+                return self.offset
+
+            if orig_hot_len > 0:
+                assert self.k_hot is not None and self.v_hot is not None
+                u_k = mx.concatenate([self.k_hot[:, :, :orig_hot_len, :], k_rem], axis=2)
+                u_v = mx.concatenate([self.v_hot[:, :, :orig_hot_len, :], v_rem], axis=2)
+            else:
+                u_k, u_v = k_rem, v_rem
+
+            seal_k = u_k[:, :, :n_to_seal, :]
+            seal_v = u_v[:, :, :n_to_seal, :]
+            self.hot_len = 0
             self._quantize_and_append_sealed(seal_k, seal_v)
+
+            if rem_len > 0:
+                assert self.k_hot is not None and self.v_hot is not None
+                if orig_hot_len > 0:
+                    hot_overwritten = True
+                self.k_hot[:, :, :rem_len, :] = u_k[:, :, n_to_seal:, :]
+                self.v_hot[:, :, :rem_len, :] = u_v[:, :, n_to_seal:, :]
+                self.hot_len = rem_len
+
+            self.offset = self.shared_prefix_len + self.sink_len + self.n_sealed + self.hot_len
+            return self.offset
         except BaseException:
-            self.hot_len = prev_hot
+            try:
+                if (
+                    hot_overwritten
+                    and orig_hot_len > 0
+                    and u_k is not None
+                    and u_v is not None
+                    and self.k_hot is not None
+                    and self.v_hot is not None
+                ):
+                    self.k_hot[:, :, :orig_hot_len, :] = u_k[:, :, :orig_hot_len, :]
+                    self.v_hot[:, :, :orig_hot_len, :] = u_v[:, :, :orig_hot_len, :]
+            finally:
+                self.sink_len = orig_sink_len
+                self.n_sealed = orig_n_sealed
+                self.hot_len = orig_hot_len
+                self.offset = orig_offset
+                self._last_seal_backup = orig_backup
+                if self._sparse is not None:
+                    if not had_sparse and orig_n_sealed == 0:
+                        try:
+                            self._sparse.close()
+                        except Exception:
+                            pass
+                        finally:
+                            self._sparse = None
+                            self._set_packed((None,) * 6)
+                    elif pre_u or pre_d or pre_s:
+                        try:
+                            _rollback_sparse_targets(pre_u, pre_d, pre_shared=pre_s)
+                            self._set_packed(self._sparse.arrays())
+                        except Exception:
+                            pass
             raise
-
-        if rem_len > 0:
-            self._ensure_hot_capacity(b, h_kv, rem_len, d, k.dtype)
-            assert self.k_hot is not None and self.v_hot is not None
-            self.k_hot[:, :, :rem_len, :] = u_k[:, :, n_to_seal:, :]
-            self.v_hot[:, :, :rem_len, :] = u_v[:, :, n_to_seal:, :]
-            self.hot_len = rem_len
-
-        self.offset = self.shared_prefix_len + self.sink_len + self.n_sealed + self.hot_len
-        return self.offset
+        finally:
+            if pre_s:
+                _release_sparse_shared_pins(pre_s)
 
     def write_ragged(
         self,
@@ -1795,16 +2411,65 @@ class QuantizedKVCache:
             if ln < 0 or ln > l_pad:
                 raise ValueError(f"seq_lens[{idx_i}]={ln} out of bounds for L_pad={l_pad}")
 
+        orig_sink_len = int(self.sink_len)
+        orig_n_sealed = int(self.n_sealed)
+        orig_hot_len = int(self.hot_len)
+        orig_offset = int(self.offset)
+        orig_row_ends = self.row_ends
+        orig_row_hot_lens = self.row_hot_lens
+        orig_backup = self._last_seal_backup
+        had_sparse = self._sparse is not None
+
         self.head_dim = int(d)
         if not self.has_bf16_window:
-            if self._sparse_pool is not None:
-                length = max(lens, default=0)
-                self._quantize_and_append_sealed(k[:, :, :length], v[:, :, :length], valid_lens=lens)
-            elif l_pad > 0:
-                self.write(k, v)
-            self.row_ends = lens
-            self.row_hot_lens = None
-            self.offset = self.shared_prefix_len + (max(lens) if lens else 0)
+            pre_u: list[Any] = []
+            pre_d: list[Any] = []
+            pre_s: list[Any] = []
+            if self._sparse is not None and had_sparse and any(lens):
+                wr_slots = list(range(b))
+                wr_starts = [orig_n_sealed] * b
+                if not _sparse_planes_all_hit_writable_window(
+                    self._sparse.planes, wr_slots, wr_starts, lens
+                ):
+                    pre_u, pre_d, pre_s = _snapshot_sparse_targets(
+                        self._sparse.planes, wr_slots, wr_starts, lens, pin_shared=True
+                    )
+            try:
+                if self._sparse_pool is not None:
+                    length = max(lens, default=0)
+                    self._quantize_and_append_sealed(k[:, :, :length], v[:, :, :length], valid_lens=lens)
+                elif l_pad > 0:
+                    self.write(k, v)
+                self.row_ends = lens
+                self.row_hot_lens = None
+                self.offset = self.shared_prefix_len + (max(lens) if lens else 0)
+            except BaseException:
+                self.sink_len = orig_sink_len
+                self.n_sealed = orig_n_sealed
+                self.hot_len = orig_hot_len
+                self.offset = orig_offset
+                self.row_ends = orig_row_ends
+                self.row_hot_lens = orig_row_hot_lens
+                self._last_seal_backup = orig_backup
+                if self._sparse is not None:
+                    if not had_sparse and orig_n_sealed == 0:
+                        try:
+                            self._sparse.close()
+                        except Exception:
+                            pass
+                        finally:
+                            self._sparse = None
+                            self._set_packed((None,) * 6)
+                    elif pre_u or pre_d or pre_s:
+                        try:
+                            _rollback_sparse_targets(pre_u, pre_d, pre_shared=pre_s)
+                            self._set_packed(self._sparse.arrays())
+                        except Exception:
+                            pass
+                raise
+            finally:
+                if pre_s:
+                    _release_sparse_shared_pins(pre_s)
             return self.offset
 
         eff_sinks = self._effective_local_n_sinks()
@@ -1826,37 +2491,82 @@ class QuantizedKVCache:
         max_q = max(q_lens) if q_lens else 0
         max_h = max(h_lens) if h_lens else 0
 
+        # Hoist BF16 sink & hot buffer allocations BEFORE mutating metadata or mapping sparse pages.
         if max_s > 0:
             self._ensure_sink_buffer(b, h_kv, d, k.dtype)
-            assert self.k_sink is not None and self.v_sink is not None
-            self.k_sink[:, :, :max_s, :] = k[:, :, :max_s, :]
-            self.v_sink[:, :, :max_s, :] = v[:, :, :max_s, :]
-            self.sink_len = max_s
-
-        if max_q > 0:
-            # Invariant: whenever q_i > 0, ln > eff_sinks so s_i == eff_sinks identically across rows!
-            k_q_src = k[:, :, eff_sinks : eff_sinks + max_q, :]
-            v_q_src = v[:, :, eff_sinks : eff_sinks + max_q, :]
-            self._quantize_and_append_sealed(k_q_src, v_q_src, valid_lens=q_lens)
-            self._last_seal_backup = None
-
         if max_h > 0:
             self._ensure_hot_capacity(b, h_kv, max_h, d, k.dtype)
-            assert self.k_hot is not None and self.v_hot is not None
-            # Single vectorized gather of each slot's own hot tail `[s_i + q_i : s_i + q_i + h_i]`
-            idx_rows: list[list[int]] = []
-            for s_i, q_i, h_i in zip(s_lens, q_lens, h_lens):
-                start_h = s_i + q_i
-                idx_rows.append([(start_h + j) if j < h_i else 0 for j in range(max_h)])
-            idx_mx = mx.array(idx_rows, dtype=mx.int32)[:, None, :, None]
-            self.k_hot[:, :, :max_h, :] = mx.take_along_axis(k, idx_mx, axis=2)
-            self.v_hot[:, :, :max_h, :] = mx.take_along_axis(v, idx_mx, axis=2)
-            self.hot_len = max_h
 
-        self.row_ends = lens
-        self.row_hot_lens = h_lens
-        self.offset = self.shared_prefix_len + (max(lens) if lens else 0)
-        return self.offset
+        pre_u = []
+        pre_d = []
+        pre_s = []
+        if max_q > 0 and self._sparse is not None and had_sparse:
+            wr_slots = list(range(b))
+            wr_starts = [orig_n_sealed] * b
+            if not _sparse_planes_all_hit_writable_window(
+                self._sparse.planes, wr_slots, wr_starts, q_lens
+            ):
+                pre_u, pre_d, pre_s = _snapshot_sparse_targets(
+                    self._sparse.planes, wr_slots, wr_starts, q_lens, pin_shared=True
+                )
+
+        try:
+            if max_s > 0:
+                assert self.k_sink is not None and self.v_sink is not None
+                self.k_sink[:, :, :max_s, :] = k[:, :, :max_s, :]
+                self.v_sink[:, :, :max_s, :] = v[:, :, :max_s, :]
+                self.sink_len = max_s
+
+            if max_q > 0:
+                # Invariant: whenever q_i > 0, ln > eff_sinks so s_i == eff_sinks identically across rows!
+                k_q_src = k[:, :, eff_sinks : eff_sinks + max_q, :]
+                v_q_src = v[:, :, eff_sinks : eff_sinks + max_q, :]
+                self._quantize_and_append_sealed(k_q_src, v_q_src, valid_lens=q_lens)
+                self._last_seal_backup = None
+
+            if max_h > 0:
+                assert self.k_hot is not None and self.v_hot is not None
+                # Single vectorized gather of each slot's own hot tail `[s_i + q_i : s_i + q_i + h_i]`
+                idx_rows: list[list[int]] = []
+                for s_i, q_i, h_i in zip(s_lens, q_lens, h_lens):
+                    start_h = s_i + q_i
+                    idx_rows.append([(start_h + j) if j < h_i else 0 for j in range(max_h)])
+                idx_mx = mx.array(idx_rows, dtype=mx.int32)[:, None, :, None]
+                self.k_hot[:, :, :max_h, :] = mx.take_along_axis(k, idx_mx, axis=2)
+                self.v_hot[:, :, :max_h, :] = mx.take_along_axis(v, idx_mx, axis=2)
+                self.hot_len = max_h
+
+            self.row_ends = lens
+            self.row_hot_lens = h_lens
+            self.offset = self.shared_prefix_len + (max(lens) if lens else 0)
+            return self.offset
+        except BaseException:
+            self.sink_len = orig_sink_len
+            self.n_sealed = orig_n_sealed
+            self.hot_len = orig_hot_len
+            self.offset = orig_offset
+            self.row_ends = orig_row_ends
+            self.row_hot_lens = orig_row_hot_lens
+            self._last_seal_backup = orig_backup
+            if self._sparse is not None:
+                if not had_sparse and orig_n_sealed == 0:
+                    try:
+                        self._sparse.close()
+                    except Exception:
+                        pass
+                    finally:
+                        self._sparse = None
+                        self._set_packed((None,) * 6)
+                elif pre_u or pre_d or pre_s:
+                    try:
+                        _rollback_sparse_targets(pre_u, pre_d, pre_shared=pre_s)
+                        self._set_packed(self._sparse.arrays())
+                    except Exception:
+                        pass
+            raise
+        finally:
+            if pre_s:
+                _release_sparse_shared_pins(pre_s)
 
     def append_ragged(
         self,
@@ -1902,37 +2612,79 @@ class QuantizedKVCache:
 
         if not self.has_bf16_window:
             max_new = max(r + vi for r, vi in zip(self.row_ends, v_lens))
+            had_sparse = self._sparse is not None
+            orig_n_sealed = int(self.n_sealed)
             self._ensure_capacity(b, h_kv, max_new, d, k_step.dtype)
             assert self.k_w is not None and self.k_s is not None and self.k_b is not None
             assert self.v_w is not None and self.v_s is not None and self.v_b is not None
-            kw, ks, kb = mx.quantize(k_step, group_size=self.group_size, bits=self.bits)
-            vw, vs, vb = mx.quantize(v_step, group_size=self.group_size, bits=self.bits)
             active_rows = [(i, self.row_ends[i], vi) for i, vi in enumerate(v_lens) if vi > 0]
+            pre_u: list[Any] = []
+            pre_d: list[Any] = []
+            pre_s: list[Any] = []
             if self._sparse is not None:
-                try:
-                    self._sparse.ensure_mapped(
-                        [i for i, _, _ in active_rows],
-                        [p0 for _, p0, _ in active_rows],
-                        [vi for _, _, vi in active_rows],
+                a_slots = [i for i, _, _ in active_rows]
+                a_starts = [p0 for _, p0, _ in active_rows]
+                a_spans = [vi for _, _, vi in active_rows]
+                a_first = a_spans[0]
+                eff_a_spans: int | list[int] = (
+                    a_first if all(sp == a_first for sp in a_spans) else a_spans
+                )
+                if had_sparse and not _sparse_planes_all_hit_writable_window(
+                    self._sparse.planes, a_slots, a_starts, eff_a_spans
+                ):
+                    pre_u, pre_d, pre_s = _snapshot_sparse_targets(
+                        self._sparse.planes, a_slots, a_starts, eff_a_spans, pin_shared=True
                     )
-                except MemoryError:
-                    if not self.n_sealed:
-                        self._sparse.close()
-                        self._sparse = None
-                        self._set_packed((None,) * 6)
-                    raise
-            for i, p0, vi in active_rows:
-                parts = tuple(a[i:i + 1, :, :vi, :] for a in (kw, ks, kb, vw, vs, vb))
-                self._store_packed(p0, parts, row=i)
-                self.row_ends[i] = p0 + vi
-                self.n_sealed = max(self.n_sealed, p0 + vi)
-                self.offset = self.shared_prefix_len + self.n_sealed
+            try:
+                kw, ks, kb = mx.quantize(k_step, group_size=self.group_size, bits=self.bits)
+                vw, vs, vb = mx.quantize(v_step, group_size=self.group_size, bits=self.bits)
+                if self._sparse is not None:
+                    self._sparse.ensure_mapped(a_slots, a_starts, eff_a_spans)
+                next_row_ends = list(self.row_ends)
+                next_n_sealed = orig_n_sealed
+                for i, p0, vi in active_rows:
+                    parts = tuple(a[i:i + 1, :, :vi, :] for a in (kw, ks, kb, vw, vs, vb))
+                    self._store_packed(p0, parts, row=i, already_mapped=(self._sparse is not None))
+                    next_row_ends[i] = p0 + vi
+                    next_n_sealed = max(next_n_sealed, p0 + vi)
+            except BaseException:
+                if self._sparse is not None:
+                    if not had_sparse and not orig_n_sealed:
+                        try:
+                            self._sparse.close()
+                        except Exception:
+                            pass
+                        finally:
+                            self._sparse = None
+                            self._set_packed((None,) * 6)
+                    elif pre_u or pre_d or pre_s:
+                        try:
+                            _rollback_sparse_targets(pre_u, pre_d, pre_shared=pre_s)
+                            self._set_packed(self._sparse.arrays())
+                        except Exception:
+                            pass
+                raise
+            finally:
+                if pre_s:
+                    _release_sparse_shared_pins(pre_s)
+            self.row_ends = next_row_ends
+            self.n_sealed = next_n_sealed
+            self.offset = self.shared_prefix_len + self.n_sealed
             return self.offset
 
         eff_sinks = self._effective_local_n_sinks()
         assert self.row_hot_lens is not None
-        new_ends = list(self.row_ends)
-        new_hots = list(self.row_hot_lens)
+        orig_sink_len = int(self.sink_len)
+        orig_n_sealed = int(self.n_sealed)
+        orig_hot_len = int(self.hot_len)
+        orig_offset = int(self.offset)
+        orig_row_ends = list(self.row_ends)
+        orig_row_hot_lens = list(self.row_hot_lens)
+        orig_backup = self._last_seal_backup
+        had_sparse = self._sparse is not None
+
+        new_ends = list(orig_row_ends)
+        new_hots = list(orig_row_hot_lens)
 
         # Compute exact post-seal hot capacity needed (avoids over-allocating k_hot on chunked prefill)
         max_h_after = 0
@@ -1955,22 +2707,8 @@ class QuantizedKVCache:
                 max_h_after = max(max_h_after, tot_u - n_seal_i)
             else:
                 max_h_after = max(max_h_after, tot_u)
-        if seal_rows and self._sparse_pool is not None:
-            max_seal = max(q_i + n_seal_i for _, q_i, n_seal_i in seal_rows)
-            self._ensure_capacity(b, h_kv, max_seal, d, k_step.dtype)
-            assert self._sparse is not None
-            try:
-                self._sparse.ensure_mapped(
-                    [i for i, _, _ in seal_rows],
-                    [q_i for _, q_i, _ in seal_rows],
-                    [n_seal_i for _, _, n_seal_i in seal_rows],
-                )
-            except MemoryError:
-                if not self.n_sealed:
-                    self._sparse.close()
-                    self._sparse = None
-                    self._set_packed((None,) * 6)
-                raise
+        if eff_sinks > 0 and any(vi > 0 and ln < eff_sinks for ln, vi in zip(new_ends, v_lens)):
+            self._ensure_sink_buffer(b, h_kv, d, k_step.dtype)
         if max_h_after > 0:
             self._ensure_hot_capacity(b, h_kv, max_h_after, d, k_step.dtype)
 
@@ -1993,55 +2731,120 @@ class QuantizedKVCache:
             self.offset = self.shared_prefix_len + max(self.row_ends)
             return self.offset
 
-        for i in range(b):
-            rem_s = v_lens[i]
-            if rem_s <= 0:
-                continue
-            ki = k_step[i : i + 1, :, :rem_s, :]
-            vi = v_step[i : i + 1, :, :rem_s, :]
-            ln_i = new_ends[i]
-            if ln_i < eff_sinks:
-                take = min(rem_s, eff_sinks - ln_i)
-                self._ensure_sink_buffer(b, h_kv, d, k_step.dtype)
-                assert self.k_sink is not None and self.v_sink is not None
-                self.k_sink[i : i + 1, :, ln_i : ln_i + take, :] = ki[:, :, :take, :]
-                self.v_sink[i : i + 1, :, ln_i : ln_i + take, :] = vi[:, :, :take, :]
-                ln_i += take
-                self.sink_len = max(self.sink_len, ln_i)
-                rem_s -= take
-                if rem_s == 0:
-                    new_ends[i] = ln_i
+        pre_u = []
+        pre_d = []
+        pre_s = []
+        s_slots: list[int] = []
+        s_starts: list[int] = []
+        eff_s_spans: int | list[int] = 0
+        if seal_rows:
+            max_seal = max(q_i + n_seal_i for _, q_i, n_seal_i in seal_rows)
+            self._ensure_capacity(b, h_kv, max_seal, d, k_step.dtype)
+            if self._sparse is not None:
+                s_slots = [i for i, _, _ in seal_rows]
+                s_starts = [q_i for _, q_i, _ in seal_rows]
+                s_spans = [n_seal_i for _, _, n_seal_i in seal_rows]
+                s_first = s_spans[0]
+                eff_s_spans = s_first if all(sp == s_first for sp in s_spans) else s_spans
+                if had_sparse and not _sparse_planes_all_hit_writable_window(
+                    self._sparse.planes, s_slots, s_starts, eff_s_spans
+                ):
+                    pre_u, pre_d, pre_s = _snapshot_sparse_targets(
+                        self._sparse.planes, s_slots, s_starts, eff_s_spans, pin_shared=True
+                    )
+
+        hot_backups: list[tuple[int, int, mx.array, mx.array]] = []
+        next_sink_len = orig_sink_len
+        next_n_sealed = orig_n_sealed
+        try:
+            if seal_rows and self._sparse is not None:
+                self._sparse.ensure_mapped(s_slots, s_starts, eff_s_spans)
+            for i in range(b):
+                rem_s = v_lens[i]
+                if rem_s <= 0:
                     continue
-                ki = ki[:, :, take:, :]
-                vi = vi[:, :, take:, :]
+                ki = k_step[i : i + 1, :, :rem_s, :]
+                vi = v_step[i : i + 1, :, :rem_s, :]
+                ln_i = new_ends[i]
+                if ln_i < eff_sinks:
+                    take = min(rem_s, eff_sinks - ln_i)
+                    assert self.k_sink is not None and self.v_sink is not None
+                    self.k_sink[i : i + 1, :, ln_i : ln_i + take, :] = ki[:, :, :take, :]
+                    self.v_sink[i : i + 1, :, ln_i : ln_i + take, :] = vi[:, :, :take, :]
+                    ln_i += take
+                    next_sink_len = max(next_sink_len, ln_i)
+                    rem_s -= take
+                    if rem_s == 0:
+                        new_ends[i] = ln_i
+                        continue
+                    ki = ki[:, :, take:, :]
+                    vi = vi[:, :, take:, :]
 
-            h_i = new_hots[i]
-            tot_u = h_i + rem_s
-            avail = tot_u - self.n_hot
-            n_seal_i = (avail // self.page_size) * self.page_size if avail >= self.page_size else 0
-            assert self.k_hot is not None and self.v_hot is not None
-            if n_seal_i == 0:
-                self.k_hot[i : i + 1, :, h_i:tot_u, :] = ki
-                self.v_hot[i : i + 1, :, h_i:tot_u, :] = vi
-                new_hots[i] = tot_u
-            else:
-                u_k = mx.concatenate([self.k_hot[i : i + 1, :, :h_i, :], ki], axis=2) if h_i > 0 else ki
-                u_v = mx.concatenate([self.v_hot[i : i + 1, :, :h_i, :], vi], axis=2) if h_i > 0 else vi
-                q_i = ln_i - min(eff_sinks, ln_i) - h_i
-                self._ensure_capacity(b, h_kv, q_i + n_seal_i, d, k_step.dtype)
-                assert self.k_w is not None and self.k_s is not None and self.k_b is not None
-                assert self.v_w is not None and self.v_s is not None and self.v_b is not None
-                kw, ks, kb = mx.quantize(u_k[:, :, :n_seal_i, :], group_size=self.group_size, bits=self.bits)
-                vw, vs, vb = mx.quantize(u_v[:, :, :n_seal_i, :], group_size=self.group_size, bits=self.bits)
-                self._store_packed(q_i, (kw, ks, kb, vw, vs, vb), row=i)
-                self.n_sealed = max(self.n_sealed, q_i + n_seal_i)
-                rem_h = tot_u - n_seal_i
-                if rem_h > 0:
-                    self.k_hot[i : i + 1, :, :rem_h, :] = u_k[:, :, n_seal_i:, :]
-                    self.v_hot[i : i + 1, :, :rem_h, :] = u_v[:, :, n_seal_i:, :]
-                new_hots[i] = rem_h
-            new_ends[i] = ln_i + rem_s
+                h_i = new_hots[i]
+                tot_u = h_i + rem_s
+                avail = tot_u - self.n_hot
+                n_seal_i = (avail // self.page_size) * self.page_size if avail >= self.page_size else 0
+                assert self.k_hot is not None and self.v_hot is not None
+                if n_seal_i == 0:
+                    self.k_hot[i : i + 1, :, h_i:tot_u, :] = ki
+                    self.v_hot[i : i + 1, :, h_i:tot_u, :] = vi
+                    new_hots[i] = tot_u
+                else:
+                    u_k = mx.concatenate([self.k_hot[i : i + 1, :, :h_i, :], ki], axis=2) if h_i > 0 else ki
+                    u_v = mx.concatenate([self.v_hot[i : i + 1, :, :h_i, :], vi], axis=2) if h_i > 0 else vi
+                    q_i = ln_i - min(eff_sinks, ln_i) - h_i
+                    assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+                    assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+                    kw, ks, kb = mx.quantize(u_k[:, :, :n_seal_i, :], group_size=self.group_size, bits=self.bits)
+                    vw, vs, vb = mx.quantize(u_v[:, :, :n_seal_i, :], group_size=self.group_size, bits=self.bits)
+                    self._store_packed(
+                        q_i, (kw, ks, kb, vw, vs, vb), row=i, already_mapped=(self._sparse is not None)
+                    )
+                    next_n_sealed = max(next_n_sealed, q_i + n_seal_i)
+                    rem_h = tot_u - n_seal_i
+                    if rem_h > 0:
+                        if h_i > 0:
+                            hot_backups.append((i, h_i, u_k[:, :, :h_i, :], u_v[:, :, :h_i, :]))
+                        self.k_hot[i : i + 1, :, :rem_h, :] = u_k[:, :, n_seal_i:, :]
+                        self.v_hot[i : i + 1, :, :rem_h, :] = u_v[:, :, n_seal_i:, :]
+                    new_hots[i] = rem_h
+                new_ends[i] = ln_i + rem_s
+        except BaseException:
+            try:
+                if hot_backups and self.k_hot is not None and self.v_hot is not None:
+                    for row_i, h_len_i, hk_prev, hv_prev in hot_backups:
+                        self.k_hot[row_i : row_i + 1, :, :h_len_i, :] = hk_prev
+                        self.v_hot[row_i : row_i + 1, :, :h_len_i, :] = hv_prev
+            finally:
+                self.sink_len = orig_sink_len
+                self.n_sealed = orig_n_sealed
+                self.hot_len = orig_hot_len
+                self.offset = orig_offset
+                self.row_ends = orig_row_ends
+                self.row_hot_lens = orig_row_hot_lens
+                self._last_seal_backup = orig_backup
+                if self._sparse is not None:
+                    if not had_sparse and orig_n_sealed == 0:
+                        try:
+                            self._sparse.close()
+                        except Exception:
+                            pass
+                        finally:
+                            self._sparse = None
+                            self._set_packed((None,) * 6)
+                    elif pre_u or pre_d or pre_s:
+                        try:
+                            _rollback_sparse_targets(pre_u, pre_d, pre_shared=pre_s)
+                            self._set_packed(self._sparse.arrays())
+                        except Exception:
+                            pass
+            raise
+        finally:
+            if pre_s:
+                _release_sparse_shared_pins(pre_s)
 
+        self.sink_len = next_sink_len
+        self.n_sealed = next_n_sealed
         self.row_ends = new_ends
         self.row_hot_lens = new_hots
         self.hot_len = max(new_hots) if new_hots else 0
@@ -2619,9 +3422,12 @@ class QuantizedKVCache:
         valid_lengths: mx.array | Sequence[int] | None = None,
         sinks: mx.array | None = None,
     ) -> mx.array:
-        """Write `(k_new, v_new)` and execute fused FlashDecoding for `s_len <= max_fused_q_len` else NAX Flash SDPA."""
+        """Write `(k_new, v_new)` and execute fused FlashDecoding for `s_len <= max_fused_q_len` else NAX Flash SDPA.
 
-
+        On prefill (`s_len > max_fused_q_len`), enforces the `fs-iw0g` batch-and-length-gated (`B * needed >= 8192`
+        or `>= 32 MiB` transient BF16 dequant) per-layer materialization & batch-chunking guard so multi-layer
+        graphs never stack gigabytes of transient BF16 `(k_dq, v_dq)` scratch.
+        """
         if seq_lens is not None and row_ends is not None:
             raise ValueError("Pass either seq_lens or row_ends, not both")
         b, _, s_len, d = map(int, q.shape)
@@ -2690,12 +3496,21 @@ class QuantizedKVCache:
             if self.suffix_offset == 0:
                 needed = self.write_ragged(k_new, v_new, v_lens_list, page_align_hot=True)
             else:
+                prev_seal_backup = self._last_seal_backup
+                prev_row_ends = self.row_ends
+                prev_row_hot_lens = self.row_hot_lens
                 self._last_seal_backup = None
                 self.row_ends = [self.suffix_offset] * b
                 self.row_hot_lens = [self.hot_len] * b if self.has_bf16_window else None
-                needed = self.append_ragged(
-                    k_new, v_new, active_mask=active_mask, valid_lengths=v_lens_list
-                )
+                try:
+                    needed = self.append_ragged(
+                        k_new, v_new, active_mask=active_mask, valid_lengths=v_lens_list
+                    )
+                except BaseException:
+                    self._last_seal_backup = prev_seal_backup
+                    self.row_ends = prev_row_ends
+                    self.row_hot_lens = prev_row_hot_lens
+                    raise
         else:
             needed = self.write(k_new, v_new)
         eff_mask: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
@@ -2711,14 +3526,30 @@ class QuantizedKVCache:
                 pre_q_k, pre_q_v, pre_k_sk, pre_v_sk, pre_k_ht, pre_v_ht = self._shared_prefix._local_fused_parts()
                 suf_q_k, suf_q_v, suf_k_sk, suf_v_sk, suf_k_ht, suf_v_ht = self._local_fused_parts()
                 pre_len = self.shared_prefix_len
+                eff_pre_starts: mx.array | Sequence[int] | None = None
+                eff_suf_starts: mx.array | Sequence[int] | None = None
+                if row_starts is not None:
+                    if isinstance(row_starts, mx.array):
+                        rs_i32 = row_starts.astype(mx.int32)
+                        eff_pre_starts = mx.clip(rs_i32, 0, pre_len)
+                        eff_suf_starts = mx.maximum(rs_i32 - pre_len, 0)
+                    else:
+                        eff_pre_starts = [max(0, min(int(x), pre_len)) for x in row_starts]
+                        eff_suf_starts = [max(0, int(x) - pre_len) for x in row_starts]
+                eff_pre_ends: mx.array | Sequence[int] | None = None
                 eff_suf_ends: mx.array | Sequence[int] | None
                 if seq_lens is not None or row_ends is not None:
                     raw_e = seq_lens if seq_lens is not None else row_ends
                     if isinstance(raw_e, mx.array):
-                        eff_suf_ends = mx.maximum(raw_e.astype(mx.int32) - pre_len, 0)
+                        re_i32 = raw_e.astype(mx.int32)
+                        eff_pre_ends = mx.clip(re_i32, 0, pre_len)
+                        eff_suf_ends = mx.maximum(re_i32 - pre_len, 0)
                     else:
                         assert raw_e is not None
-                        eff_suf_ends = [max(0, int(x) - pre_len) for x in raw_e]
+                        re_list = [int(x) for x in raw_e]
+                        if any(x < pre_len for x in re_list):
+                            eff_pre_ends = [max(0, min(x, pre_len)) for x in re_list]
+                        eff_suf_ends = [max(0, x - pre_len) for x in re_list]
                 else:
                     eff_suf_ends = self.row_ends
                 eff_suf_hot = row_hot_lens if row_hot_lens is not None else self.row_hot_lens
@@ -2742,7 +3573,9 @@ class QuantizedKVCache:
                     suffix_v_sink_bf16=suf_v_sk,
                     suffix_k_hot_bf16=suf_k_ht,
                     suffix_v_hot_bf16=suf_v_ht,
-                    suffix_row_starts=row_starts,
+                    shared_row_starts=eff_pre_starts,
+                    shared_row_ends=eff_pre_ends,
+                    suffix_row_starts=eff_suf_starts,
                     suffix_row_ends=eff_suf_ends,
                     suffix_row_hot_lens=eff_suf_hot,
                     suffix_row_q_lens=eff_row_q_lens,
@@ -2833,8 +3666,9 @@ class QuantizedKVCache:
             return res
 
         # Prefill path (`s_len > max_fused_q_len`): 100% native Apple10 NAX FlashAttention
-
+        # with `fs-iw0g` batch-and-length-gated (`B * needed >= 8192` or byte-budgeted) scratch cap.
         prefill_mask: str | mx.array | None = eff_mask
+        any_valid_pf: mx.array | None = None
         eff_ends_pf = (
             seq_lens
             if seq_lens is not None
@@ -2870,8 +3704,10 @@ class QuantizedKVCache:
                     row_ends=eff_ends_pf,
                     row_q_lens=eff_row_q_lens,
                 )
+            valid_pf_4d = valid_pf[:, None, :, :]
+            any_valid_pf = mx.any(valid_pf_4d, axis=-1, keepdims=True)
             add_mask = mx.where(
-                valid_pf[:, None, :, :],
+                valid_pf_4d,
                 mx.array(0.0, dtype=q.dtype),
                 mx.array(MASK_NEG_VAL_FP16, dtype=q.dtype),
             )
@@ -2883,7 +3719,11 @@ class QuantizedKVCache:
                         mx.array(MASK_NEG_VAL_FP16, dtype=q.dtype),
                     )
                 else:
-                    add_mask = add_mask + eff_mask.astype(q.dtype)
+                    add_mask = mx.where(
+                        valid_pf_4d,
+                        eff_mask.astype(q.dtype),
+                        mx.array(-mx.inf, dtype=q.dtype),
+                    )
             prefill_mask = add_mask
 
         elem_bytes = 4 if q.dtype == mx.float32 else 2
@@ -2930,6 +3770,10 @@ class QuantizedKVCache:
                     force_fused_d256=force_fused_d256,
                     sinks=sinks,
                 )
+                if any_valid_pf is not None:
+                    out_ch = mx.where(
+                        any_valid_pf[b0:b1], out_ch, mx.zeros((), dtype=out_ch.dtype)
+                    )
                 del k_ch, v_ch
                 mx.eval(out_ch)  # guard: allow-eval
                 out_chunks.append(out_ch)
@@ -2945,6 +3789,8 @@ class QuantizedKVCache:
             force_fused_d256=force_fused_d256,
             sinks=sinks,
         )
+        if any_valid_pf is not None:
+            out = mx.where(any_valid_pf, out, mx.zeros((), dtype=out.dtype))
         if should_flush:
             del k_dq, v_dq
             mx.eval(out)  # guard: allow-eval
@@ -3599,6 +4445,12 @@ def _resolve_bucketable_adapter(
     if isinstance(lin, BucketableLinear):
         cls = type(lin)
         return (("proto", cls.__module__, cls.__qualname__, lin.bucket_spec_key()), cls.concat_bucket, int(lin.out_features))
+    if type(lin).__name__ in ("L5Linear", "L5D8Linear"):
+        from . import l5_io as _l5_io  # noqa: F401
+        adapter = _lookup_bucketable_registry(lin)
+        if adapter is not None:
+            spec_key_fn, concat_fn, out_fn = adapter
+            return (("custom", spec_key_fn(lin)), concat_fn, int(out_fn(lin)))
     raise TypeError(f"Unsupported linear module for spec-bucketing: {type(lin)}")
 
 
@@ -3655,6 +4507,7 @@ class SpecBucketedLinearGroup(nn.Module):
                 self._bucket_meta.append((sub_names, stops))
 
         self._lora_stacked_A: mx.array | None = None
+        self._lora_stacked_A_T: mx.array | None = None
         self._lora_meta: list[tuple[str, int, int, mx.array, float]] = []
 
     @property
@@ -3663,13 +4516,20 @@ class SpecBucketedLinearGroup(nn.Module):
 
     def clear_lora(self) -> None:
         self._lora_stacked_A = None
+        self._lora_stacked_A_T = None
         self._lora_meta = []
 
     def set_lora_slices(
         self,
         entries: Sequence[tuple[str, mx.array, mx.array, float]],
     ) -> None:
-        """Attach hot-swappable `lora_accel` adapters (`(target_name, lora_A[r, in], lora_B[out, r], scale)`)."""
+        """Attach hot-swappable `lora_accel` adapters (`(target_name, lora_A[r, in], lora_B[out, r], scale)`).
+
+        Stores stacked `A` in canonical row-major `(R_total, in)` contiguous BF16 (viewed via `.T`
+        so MLX dispatches the coalesced transposed-RHS GEMV instead of the 5.35x slower col-major
+        `(in, R_total)` path on Apple9/Apple10) and keeps each `B` in contiguous `(r, out)` BF16
+        (stride-1 along `out`, avoiding a 2.1x `B=2..8` regression vs `(out, r).T`).
+        """
         self.clear_lora()
         if not entries:
             return
@@ -3680,13 +4540,23 @@ class SpecBucketedLinearGroup(nn.Module):
         for nm, la, lb, scale in entries:
             if nm not in valid_names:
                 raise KeyError(f"Unknown target {nm!r} for SpecBucketedLinearGroup({self.names})")
+            if la.ndim != 2 or lb.ndim != 2 or int(la.shape[0]) != int(lb.shape[1]):
+                raise ValueError(
+                    f"SpecBucketedLinearGroup({nm!r}) expects 2D LoRA tensors (r, in) and (out, r) "
+                    f"with matching rank; got A={tuple(la.shape)} and B={tuple(lb.shape)}"
+                )
             la_bf = la.astype(mx.bfloat16)
-            lb_t = mx.contiguous(lb.astype(mx.bfloat16).T)
             r = int(la_bf.shape[0])
+            if r == 0:
+                continue
+            lb_t = mx.contiguous(lb.astype(mx.bfloat16).T)
             a_list.append(la_bf)
             meta.append((nm, offset, offset + r, lb_t, float(scale)))
             offset += r
-        self._lora_stacked_A = mx.contiguous(mx.concatenate(a_list, axis=0).T)
+        if not a_list:
+            return
+        self._lora_stacked_A = mx.contiguous(mx.concatenate(a_list, axis=0))
+        self._lora_stacked_A_T = self._lora_stacked_A.T
         self._lora_meta = meta
 
     def __call__(self, x: mx.array, *, project_fn=None) -> dict[str, mx.array]:
@@ -3701,8 +4571,20 @@ class SpecBucketedLinearGroup(nn.Module):
                     outputs[nm] = part
 
         if self._lora_stacked_A is not None:
-            low = mx.matmul(x.astype(mx.bfloat16), self._lora_stacked_A)
+            a_t = self._lora_stacked_A_T if self._lora_stacked_A_T is not None else self._lora_stacked_A.T
+            low = mx.matmul(x.astype(mx.bfloat16), a_t)
             for nm, s0, s1, lb_t, sc in self._lora_meta:
                 delta = (mx.matmul(low[..., s0:s1], lb_t) * sc).astype(outputs[nm].dtype)
                 outputs[nm] = outputs[nm] + delta
         return outputs
+
+
+from .kv_ood_gate import (  # noqa: E402
+    ETA_RANGE_DEFAULT_THRESHOLD,
+    ETA_RANGE_METAL_INPUT_NAMES,
+    ETA_RANGE_METAL_KERNEL_NAME,
+    ETA_RANGE_METAL_OUTPUT_NAMES,
+    compute_post_hadamard_range_ratio,
+    get_eta_range_metal_kernel_sources,
+    should_admit_centered_kv,
+)

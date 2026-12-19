@@ -20,6 +20,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -383,10 +384,10 @@ def is_lock_busy(lock_path: str | Path) -> bool:
                 pass
 
 
-def _parse_lsof_flock_output(stdout: str, *, self_pid: int) -> str | None:
-    """Parse ``lsof -n -P -F pc`` output into a concise sanitized external holder summary."""
+def _parse_lsof_flock_holders(stdout: str, *, self_pid: int) -> list[tuple[int, str]]:
+    """Parse ``lsof -n -P -F pc`` output into deduplicated ``[(pid, sanitized_cmd), ...]``."""
     if not stdout:
-        return None
+        return []
 
     holders: list[tuple[int, str]] = []
     seen_pids: set[int] = set()
@@ -422,10 +423,13 @@ def _parse_lsof_flock_output(stdout: str, *, self_pid: int) -> str | None:
         elif tag == "c" and cur_pid is not None:
             cur_cmd = val
     _flush()
+    return holders
 
+
+def _format_lsof_flock_holders(holders: Sequence[tuple[int, str]]) -> str | None:
+    """Format parsed ``(pid, cmd)`` holder tuples into a concise sanitized summary."""
     if not holders:
         return None
-
     first_pid, first_cmd = holders[0]
     summary = f"pid={first_pid} cmd={first_cmd}"
     if len(holders) > 1:
@@ -434,33 +438,37 @@ def _parse_lsof_flock_output(stdout: str, *, self_pid: int) -> str | None:
     return cleaned or None
 
 
-def inspect_external_flock_holder(
+def _parse_lsof_flock_output(stdout: str, *, self_pid: int) -> str | None:
+    """Parse ``lsof -n -P -F pc`` output into a concise sanitized external holder summary."""
+    return _format_lsof_flock_holders(_parse_lsof_flock_holders(stdout, self_pid=self_pid))
+
+
+def inspect_external_flock_holders(
     lock_path: str | Path,
     *,
     timeout_sec: float = 2.0,
-) -> str | None:
-    """Best-effort, strictly non-blocking inspection of external holder(s) of ``lock_path``.
+) -> list[tuple[int, str]]:
+    """Best-effort, bounded inspection returning all ``(pid, cmd)`` holders of ``lock_path``.
 
     Canonicalizes ``lock_path`` via ``os.path.realpath`` and runs
     ``lsof -n -P -w [-a -u <uid>] -F pc -- <real_path>`` bounded by ``timeout_sec``
-    when ``lsof`` is available. Skips ``os.getpid()`` and formats a concise sanitized
-    string such as ``"pid=12345 cmd=python3"`` (or ``"pid=12345 cmd=python3 (+2)"``).
-    Never raises and never hangs past ``timeout_sec``.
+    when ``lsof`` is available. Skips ``os.getpid()``. Never raises and never hangs
+    past ``timeout_sec``.
     """
     try:
         if not lock_path:
-            return None
+            return []
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
-            return None
+            return []
         eff_timeout = float(timeout_sec)
         if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
-            return None
+            return []
         real_path = canonical_lock_path(lock_path)
         if not os.path.exists(real_path):
-            return None
+            return []
         lsof_bin = shutil.which("lsof")
         if not lsof_bin:
-            return None
+            return []
         cmd = [lsof_bin, "-n", "-P", "-w"]
         if hasattr(os, "getuid"):
             uid = os.getuid()
@@ -476,10 +484,31 @@ def inspect_external_flock_holder(
             timeout=eff_timeout,
         )
         if not res.stdout:
-            return None
-        return _parse_lsof_flock_output(res.stdout, self_pid=os.getpid())
+            return []
+        return _parse_lsof_flock_holders(res.stdout, self_pid=os.getpid())
     except Exception:
-        return None
+        return []
+
+
+def inspect_external_flock_holder(
+    lock_path: str | Path,
+    *,
+    timeout_sec: float = 2.0,
+) -> str | None:
+    """Best-effort, strictly non-blocking inspection of external holder(s) of ``lock_path``.
+
+    Canonicalizes ``lock_path`` via ``os.path.realpath`` and runs
+    ``lsof -n -P -w [-a -u <uid>] -F pc -- <real_path>`` bounded by ``timeout_sec``
+    when ``lsof`` is available. Skips ``os.getpid()`` and formats a concise sanitized
+    string such as ``"pid=12345 cmd=python3"`` (or ``"pid=12345 cmd=python3 (+2)"``).
+    Never raises and never hangs past ``timeout_sec``.
+    """
+    return _format_lsof_flock_holders(
+        inspect_external_flock_holders(lock_path, timeout_sec=timeout_sec)
+    )
+
+
+_ORIG_INSPECT_EXTERNAL_FLOCK_HOLDER = inspect_external_flock_holder
 
 
 _HOLDER_PID_RE = re.compile(r"\bpid=(\d+)\b")
@@ -489,13 +518,31 @@ _ENV_TOKEN_RE = re.compile(r"(?:^|\s)[A-Z_][A-Z0-9_]{1,40}=")
 
 @dataclass(frozen=True)
 class ExternalFlockHolderInfo:
-    """Sanitized inspection details for an external legacy-flock holder."""
+    """Sanitized inspection details for a legacy-flock holder (fs-u41c, fs-pgqh)."""
 
     summary: str
     pid: int | None = None
     cmd: str | None = None
     cwd_basename: str | None = None
-    ownership: str = "unknown"  # "orphaned fast-worker child" | "external" | "unknown"
+    ownership: str = "unknown"  # "managed_paused" | "managed_running" | "orphaned fast-worker child" | "external" | "unknown"
+    holder_pids: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        cleaned: list[int] = []
+        seen: set[int] = set()
+        if isinstance(self.pid, int) and not isinstance(self.pid, bool) and self.pid > 0:
+            seen.add(self.pid)
+            cleaned.append(self.pid)
+        for raw_p in self.holder_pids or ():
+            if (
+                isinstance(raw_p, int)
+                and not isinstance(raw_p, bool)
+                and raw_p > 0
+                and raw_p not in seen
+            ):
+                seen.add(raw_p)
+                cleaned.append(raw_p)
+        object.__setattr__(self, "holder_pids", tuple(cleaned))
 
 
 def extract_primary_holder_pid_cmd(holder_summary: str | None) -> tuple[int | None, str | None]:
@@ -630,16 +677,73 @@ def inspect_process_lock_ownership(pid: int, *, timeout_sec: float = 1.0) -> str
     return "unknown"
 
 
+def read_process_ppid_pgid(
+    pid: int,
+    *,
+    timeout_sec: float = 0.5,
+) -> tuple[int | None, int | None]:
+    """Return ``(ppid, pgid)`` for ``pid`` via ``/proc/<pid>/stat`` (Linux) or ``ps`` (macOS/POSIX)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None, None
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen >= 0:
+                rest = raw[rparen + 1 :].split()
+                if len(rest) >= 3:
+                    ppid = int(rest[1])
+                    pgid = int(rest[2])
+                    return (ppid if ppid >= 0 else None), (pgid if pgid > 0 else None)
+        except (OSError, ValueError):
+            return None, None
+        return None, None
+    try:
+        ps_bin = shutil.which("ps") or "/bin/ps"
+        res = subprocess.run(
+            [ps_bin, "-o", "ppid=,pgid=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(0.05, float(timeout_sec)),
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None, None
+        parts = res.stdout.strip().split()
+        if len(parts) >= 2:
+            ppid = int(parts[0])
+            pgid = int(parts[1])
+            return (ppid if ppid >= 0 else None), (pgid if pgid > 0 else None)
+    except Exception:
+        return None, None
+    return None, None
+
+
+_ORIG_READ_PROCESS_PPID_PGID = read_process_ppid_pgid
+
+
 def inspect_external_flock_holder_details(
     lock_path: str | Path,
     *,
     timeout_sec: float = 2.0,
 ) -> ExternalFlockHolderInfo | None:
-    """Inspect external holder summary plus PII-safe cwd basename and ownership when readable."""
-    summary = inspect_external_flock_holder(lock_path, timeout_sec=timeout_sec)
-    if not summary:
-        return None
-    pid, cmd = extract_primary_holder_pid_cmd(summary)
+    """Inspect external holder summary plus all holder PIDs, PII-safe cwd basename, and ownership (fs-u41c, fs-pgqh)."""
+    if inspect_external_flock_holder is not _ORIG_INSPECT_EXTERNAL_FLOCK_HOLDER:
+        summary = inspect_external_flock_holder(lock_path, timeout_sec=timeout_sec)
+        if not summary:
+            return None
+        pid, cmd = extract_primary_holder_pid_cmd(summary)
+        holder_pids: tuple[int, ...] = (pid,) if pid is not None else ()
+    else:
+        holders = inspect_external_flock_holders(lock_path, timeout_sec=timeout_sec)
+        if not holders:
+            return None
+        summary = _format_lsof_flock_holders(holders)
+        if not summary:
+            return None
+        pid, cmd = holders[0]
+        holder_pids = tuple(p for p, _ in holders)
     sub_timeout = min(1.0, max(0.2, float(timeout_sec) * 0.5))
     cwd_base = inspect_process_cwd_basename(pid, timeout_sec=sub_timeout) if pid is not None else None
     ownership = inspect_process_lock_ownership(pid, timeout_sec=sub_timeout) if pid is not None else "unknown"
@@ -649,6 +753,7 @@ def inspect_external_flock_holder_details(
         cmd=cmd,
         cwd_basename=cwd_base,
         ownership=ownership,
+        holder_pids=holder_pids,
     )
 
 
@@ -811,6 +916,7 @@ __all__ = [
     "DEFAULT_LEGACY_QUEUE_ROOT",
     "DEFAULT_M4_LOCK_PATH",
     "DEFAULT_M5_LOCK_PATH",
+    "ExternalFlockHolderInfo",
     "GENERIC_GPU_LOCK_HELD_ENV",
     "GPU_LOCK_HELD_PATH_ENV",
     "GPU_PROOF_ENV",
@@ -818,11 +924,16 @@ __all__ = [
     "LegacyLockBusyError",
     "LegacyQueueTicketBridge",
     "M4_LOCK_HELD_ENV",
+    "_parse_lsof_flock_holders",
     "_parse_lsof_flock_output",
     "canonical_lock_path",
+    "extract_primary_holder_pid_cmd",
     "has_legacy_queue_tickets",
     "inspect_external_flock_holder",
+    "inspect_external_flock_holder_details",
+    "inspect_external_flock_holders",
     "is_lock_busy",
     "legacy_queue_dir_for_lock",
+    "read_process_ppid_pgid",
     "verified_gpu_reservation",
 ]

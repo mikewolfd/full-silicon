@@ -19,6 +19,7 @@ from fast_shared.gdn_kernels import (
     gdn_delta_update,
     gdn_delta_update_slot_indexed,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
 )
 
 
@@ -79,7 +80,7 @@ def test_gdn_chunkwise_wy_parity_cpu(t_len: int, with_state: bool) -> None:
         mx.set_default_device(prev)
 
 
-@pytest.mark.parametrize("state_mode", ["fp32", "bf16", "int8_blk32"])
+@pytest.mark.parametrize("state_mode", ["fp32", "bf16", "int8_blk32", "int8_ef4"])
 def test_gdn_chunkwise_wy_state_modes_and_slices_cpu(state_mode: str) -> None:
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
@@ -88,6 +89,8 @@ def test_gdn_chunkwise_wy_state_modes_and_slices_cpu(state_mode: str) -> None:
         if state_mode == "int8_blk32":
             st_in = quantize_gdn_state_blk32(s0)
             st_ref_in = dequantize_gdn_state(st_in, dtype=mx.float32)
+        elif state_mode == "int8_ef4":
+            st_in = quantize_gdn_state_ef4(s0)
             st_ref_in = dequantize_gdn_state(st_in, dtype=mx.float32)
         elif state_mode == "bf16":
             st_in = s0.astype(mx.bfloat16)
@@ -120,7 +123,7 @@ def test_gdn_chunkwise_wy_state_modes_and_slices_cpu(state_mode: str) -> None:
         if isinstance(s_wy, tuple):
             s_wy_f32 = dequantize_gdn_state(s_wy, dtype=mx.float32)
             mx.eval(s_wy_f32)
-            assert len(s_wy) == 2
+            assert len(s_wy) == (3 if state_mode == "int8_ef4" else 2)
         else:
             s_wy_f32 = s_wy.astype(mx.float32)
             mx.eval(s_wy_f32)
@@ -139,11 +142,13 @@ def test_gdn_chunkwise_wy_state_modes_and_slices_cpu(state_mode: str) -> None:
 def test_resolve_gdn_chunkwise_wy_policy_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FAST_SILICON_GDN_CHUNKWISE_WY", raising=False)
     monkeypatch.delenv("FAST_SILICON_GDN_WY", raising=False)
-    # Auto mode remains disabled until the backend explicitly enables it.
+    # Default "auto" stays fail-closed on both Apple9 (M4 Pro: 0.400x-0.713x across 37 shapes) and
+    # Apple10 (Base M5, macOS 27.2.1, MLX 0.32.5, fs-3b5m Part B: 0 B spill across 14/14 kernels,
+    # 0/117 configs >= 1.15x, 0.16x-0.90x vs GdnDecodeShared, 0.46x-0.69x vs mx.fast.gated_delta_update).
     assert resolve_gdn_chunkwise_wy("auto", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128) is False
     for b_sz in (1, 4, 8, 16):
         for t_len in (128, 256, 512, 1024, 2048, 4096):
-            for st_mode in ("fp32", "bf16", "int8_blk32"):
+            for st_mode in ("fp32", "bf16", "int8_blk32", "int8_ef4"):
                 for nax in (False, True, None):
                     for seg_flags in (False, True):
                         assert (

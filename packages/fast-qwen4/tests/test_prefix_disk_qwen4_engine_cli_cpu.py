@@ -1,4 +1,4 @@
-"""Pure-CPU tests for: `FastQwen4Engine` `PrefixDiskStore` wiring & `fast-qwen4` CLI flags."""
+"""Pure-CPU tests for `fs-ezpa`: `FastQwen4Engine` `PrefixDiskStore` wiring & `fast-qwen4` CLI flags."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def test_fast_qwen4_engine_prefix_disk_default_none_zero_overhead_cpu(
         model=_fresh_model("m_none"),
         tokenizer=tok,
         prefill_chunk_size=256,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
     ) as eng:
         assert eng.prefix_disk_store is None
         assert "prefix_disk" not in eng.prefix_tree_stats()
@@ -63,7 +63,7 @@ def test_fast_qwen4_engine_prefix_disk_default_none_zero_overhead_cpu(
         model=_fresh_model("m_off"),
         tokenizer=tok,
         prefill_chunk_size=256,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         prefix_cache_mb=0,
         prefix_disk_dir=off_dir,
     ) as eng_off:
@@ -123,7 +123,7 @@ def test_fast_qwen4_engine_prefix_disk_unpinned_turn1_zero_write_and_pin_cpu(
         model=_fresh_model("m_unpinned"),
         tokenizer=tok,
         prefill_chunk_size=256,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         prefix_disk_dir=tmp_path / "q4_unpinned",
         prefix_disk_budget_mb=64,
         prefix_disk_min_tokens=1024,
@@ -144,7 +144,7 @@ def test_fast_qwen4_engine_prefix_disk_unpinned_turn1_zero_write_and_pin_cpu(
         model=_fresh_model("m_pinned"),
         tokenizer=tok,
         prefill_chunk_size=256,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         prefix_disk_dir=tmp_path / "q4_explicit_pin",
         prefix_disk_budget_mb=64,
         prefix_disk_min_tokens=1024,
@@ -185,7 +185,7 @@ def test_fast_qwen4_engine_prefix_disk_zero_ulp_restart_reload_and_crc32_corrupt
         model=_fresh_model("m_ref"),
         tokenizer=tok,
         prefill_chunk_size=256,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         prefix_cache_mb=0,
     ) as ref_eng:
         cold_t2 = ref_eng.generate_batch(
@@ -200,7 +200,7 @@ def test_fast_qwen4_engine_prefix_disk_zero_ulp_restart_reload_and_crc32_corrupt
         model=_fresh_model("m_eng1"),
         tokenizer=tok,
         prefill_chunk_size=256,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         prefix_disk_dir=disk_dir,
         prefix_disk_budget_mb=64,
         prefix_disk_min_tokens=1024,
@@ -220,7 +220,7 @@ def test_fast_qwen4_engine_prefix_disk_zero_ulp_restart_reload_and_crc32_corrupt
         model=_fresh_model("m_eng2"),
         tokenizer=tok,
         prefill_chunk_size=256,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         prefix_disk_dir=disk_dir,
         prefix_disk_budget_mb=64,
         prefix_disk_min_tokens=1024,
@@ -469,7 +469,7 @@ def test_fs_2uef_qwen4_eager_tree_restore_tracker_strided_edit_and_format_guard_
         model=_fresh_model("m_ref"),
         tokenizer=tok,
         prefill_chunk_size=512,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         prefix_cache_mb=0,
     ) as ref_eng:
         cold_base = ref_eng.generate_batch([p_base], max_tokens=6, use_chat_template=False, loop_abort=False)
@@ -480,7 +480,7 @@ def test_fs_2uef_qwen4_eager_tree_restore_tracker_strided_edit_and_format_guard_
         model=_fresh_model("m_attach"),
         tokenizer=tok,
         prefill_chunk_size=512,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
     ) as eng_attach:
         assert eng_attach.prefix_tree is not None
         attached = attach_prefix_disk_store(eng_attach, tmp_path / "attached_disk", prefix_disk_budget_mb=32)
@@ -492,7 +492,7 @@ def test_fs_2uef_qwen4_eager_tree_restore_tracker_strided_edit_and_format_guard_
         model=_fresh_model("m_e1"),
         tokenizer=tok,
         prefill_chunk_size=512,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         kv_mode="bf16",
         indexer_mode="bf16",
         prefix_disk_dir=disk_dir,
@@ -518,7 +518,7 @@ def test_fs_2uef_qwen4_eager_tree_restore_tracker_strided_edit_and_format_guard_
         model=_fresh_model("m_e2"),
         tokenizer=tok,
         prefill_chunk_size=512,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         kv_mode="bf16",
         indexer_mode="bf16",
         prefix_disk_dir=disk_dir,
@@ -580,7 +580,7 @@ def test_fs_2uef_qwen4_eager_tree_restore_tracker_strided_edit_and_format_guard_
         model=_fresh_model("m_mismatch"),
         tokenizer=tok,
         prefill_chunk_size=512,
-        gdn_state_mode="int8_blk32",
+        gdn_state_mode="int8_ef4",
         kv_mode="bf16",
         indexer_mode="bf16",
         prefix_disk_dir=disk_dir,

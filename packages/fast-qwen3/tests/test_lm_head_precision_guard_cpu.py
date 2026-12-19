@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests for untied `lm_head` `>= 8-bit` runtime quantization clamp."""
+"""Pure-CPU regression tests for untied `lm_head` `>= 8-bit` runtime quantization clamp (`fs-8n7v`)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,26 @@
-"""Block-isolated single-pass multi-question prefill for full-attention / SWA Gemma-4 models."""
+"""Block-isolated single-pass multi-question prefill for full-attention / SWA Gemma-4 models (`fs-lscu`).
+
+Clean-room implementation of block-isolated prefix + parallel branch attention masking
+(`arXiv:2611.15592` Sec. 9 & `arXiv:2611.39947` Level-2 Parallel Mask) hardened for Apple Silicon MLX:
+
+  1. **Hard Architecture Guard (`validate_model_or_config_for_2d_block_mask`):**
+     Allows pure full-attention / sliding-window-attention (SWA) backbones (`Gemma-4`, pure-attention
+     `Qwen3`) and raises `UnsupportedHybridArchitectureError` (`ValueError`) on hybrid GDN / linear-attention
+     / recurrent models (`Qwen3.5`, `Qwen4`, `Kev`), directing callers to `owner_idx` branched GDN fan-out.
+  2. **Quadratic Mask RAM Guard (`MAX_BLOCK_ISOLATED_TOTAL_TOKENS = 4096`):**
+     Prevents `O((L_s + B * L_f)^2)` 2D mask RAM and SDPA blow-ups on large `B=16..32` long-file batches;
+     packs `L_tot <= 4096` waves cleanly and directs oversized batches to length-bucketed KV-cache reuse.
+  3. **Exact BF16 `-inf` Additive Masks + Logical-Position SWA + `BK=64` Branch Alignment:**
+     Uses exact `mx.bfloat16` `-inf` (never `-65504.0`, which rounds to finite `-65536.0` in BF16 and adds
+     `+0.0078/layer` SWA tile drift in MLX `steel_attention`), computes SWA distance in logical `position_ids`
+     so every branch `Q_1..Q_K` sees the exact same `[State]` tail, and aligns each branch to `BK=64` tiles
+     for `100.0%` permutation invariance (`0/144` flips, `0.0` bit-exact perm diff at `BK=64`).
+  4. **Wild-Card `B2` KV-Shared State Drop (`drop_state_after_kv_layers=True`):**
+     On KV-sharing Gemma-4 checkpoints (`E2B` `L14`, `E4B` `L23`), drops `[State]` tokens from the residual
+     and PLE streams immediately after computing `K, V` on the last KV-owning layer so all double-wide
+     KV-shared upper layers run strictly on branch tokens `Q_1..Q_K` (`4.9x-16.7x` vs separate prefills,
+     `1.43x-2.37x` vs padded batched KV-reuse on skewed branch lengths).
+"""
 
 from __future__ import annotations
 

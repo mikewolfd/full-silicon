@@ -1,5 +1,29 @@
-"""Static MLX Python / Metal 4 kernel and CoreML MIL Program IR dtype & regression guard."""
+"""Static MLX Python / Metal 4 kernel and CoreML MIL Program IR dtype & regression guard.
 
+Targets known Apple Silicon M4 (Apple9) / M5+ (Apple10/NAX) silent performance & accuracy regressions:
+  1. Integer (`int32`/`int64`/`bool`) or `float32` SDPA masks and Q/K/V-vs-mask dtype mismatches.
+  2. Mixed `bfloat16` x `float16` or `bf16/fp16` x `float32` scale/bias/weight implicit upcasts,
+     including unpacked `mx.quantize(...)` tuples and `gather_qmm` missing `lhs_indices` / `sorted_indices=True`.
+  3. Unintended `mx.float32` outputs, mutable `device float*` pointers, Metal 4 `tensor<device ...>`
+     mismatches, and `const device` half/bfloat mismatches in custom Metal kernels.
+  4. `0D` scalar arrays (`reshape(())`, `mx.zeros(())`, `mx.ones(())`, `mx.full((), ...)`, scalar `mx.array(x)`)
+     and non-contiguous transposed views (`.T`, `mx.transpose`) passed to `mx.fast.metal_kernel`.
+  5. `mx.compile` inside loops, synchronous offset/layer/while-loop `mx.eval`, and implicit host-GPU syncs.
+  6. CoreML MIL `Program` `cast(..., dtype="fp32")`, `common::add_fp16_cast` pass artifacts,
+     non-FP16 I/O, FP32 compute ops, non-FP16 SDPA masks, static-weight `mb.matmul`/`mb.linear`
+     ANE warnings, FP16/ANE subnormal `< 2^-14` `clamp`/`rsqrt`/`layer_norm` eps constants,
+     FP16 attention mask constants `< -65504.0` (`-1e9`, `-inf`), and uncast Python float literals
+     in FP16 MIL builder ops.
+  7. MSL/PTQ safety rules (`fs-xh68`): lane-divergent `simd_shuffle*` (`METAL_DIVERGENT_SIMD_SHUFFLE`),
+     FP16 horizontal-add overflow before widening (`METAL_HALF_HADD_OVERFLOW`), inactive-lane zero-mask
+     scale multiplies (`METAL_INACTIVE_LANE_ZERO_MUL`), truncated `uint32` RNG in MLX benchmarks
+     (`MLX_BENCH_TRUNCATED_UINT32_RNG`), FP16 Viterbi state-0 anchoring (`METAL_FP16_VITERBI_STATE0_SHIFT`),
+     and curvature-weighted pre-Viterbi scale RMS init (`PTQ_CURVATURE_WEIGHTED_PRE_VITERBI_RMS`).
+  8. Signed 32-bit MSL pointer-offset wrap rule (`fs-ummu`, clean-room port of Blaze `TV-ADDR-WIDTH`):
+     catches unguarded signed `int`/`int32_t` multiplicative pointer indexing (`Buf[r * N + c]`,
+     `auto p = Buf + r * N;`, `int off = r * N + c; Buf[off]`) without 64-bit `size_t`/`ulong`/`uint64_t`
+     widening (`MSL_INT32_INDEX_WRAP`).
+"""
 
 from __future__ import annotations
 
@@ -100,7 +124,7 @@ _SMALL_ROW_BUF_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-
+# Consolidated MSL / PTQ safety rule patterns (`fs-xh68`)
 _MSL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _MSL_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 _MSL_SIMD_SHUFFLE_RE = re.compile(
@@ -140,6 +164,8 @@ _MSL_INACTIVE_MASK_VAR_DEF_RE = re.compile(
     r"\(?\s*(?:g_valid|gv|col_valid|lane_valid|k_valid|\bg\s*<\s*\w+|\bcol_base\s*<\s*\w+)\s*\)?\s*\?\s*1\.0[fh]?\s*:\s*0\.0[fh]?"
     r"|(?:float|half)\s*\(\s*(?:g_valid|gv|col_valid|lane_valid|k_valid)\s*\))"
 )
+_MSL_TG_HALF_BUF_DECL_RE = re.compile(r"\bthreadgroup\s+half\s+([A-Za-z_]\w*)\s*\[")
+_MSL_TG_FLOAT_BUF_DECL_RE = re.compile(r"\bthreadgroup\s+float\s+([A-Za-z_]\w*)\s*\[")
 _MSL_A_BUF_STATE0_SHIFT_FRAG_RE = re.compile(
     r"(?:\bfloat\s+[A-Za-z_]\w*\s*=\s*(?:static_cast\s*<\s*float\s*>|\(\s*float\s*\)|\bfloat)\s*\(\s*a_buf\s*\[[^\]]+\]\s*\[\s*0u?\s*\]\s*\)"
     r"|-\s*(?:static_cast\s*<\s*float\s*>|\(\s*float\s*\)|\bfloat)\s*\(\s*a_buf\s*\[[^\]]+\]\s*\[\s*0u?\s*\]\s*\))"
@@ -152,6 +178,15 @@ _MSL_SYNTAX_HINT_RE = re.compile(
 _EMBEDDED_PYTHON_FIXTURE_RE = re.compile(
     r"(?:^|\n)\s*(?:import\s+\w+|from\s+\w+\s+import\s+|def\s+\w+\s*\(|class\s+\w+|mx\.fast\.metal_kernel\s*\()"
 )
+_CURVATURE_VAR_RE = re.compile(
+    r"^(?:om|om_\w+|omega\w*|h_diag\w*|h_eff\w*|hess\w*|curv\w*)$",
+    re.IGNORECASE,
+)
+_CURVATURE_SUM_VAR_RE = re.compile(
+    r"^(?:om_sum\w*|omega_sum\w*|sum_om\w*|h_sum\w*|curv_sum\w*|hess_sum\w*|om_e_sum\w*)$",
+    re.IGNORECASE,
+)
+_VITERBI_CONTEXT_RE = re.compile(r"(?:viterbi|trellis|xort)", re.IGNORECASE)
 _SKIP_MSL_CALL_CHAINS = frozenset(
     {
         "re.compile",
@@ -169,6 +204,18 @@ _SKIP_MSL_CALL_CHAINS = frozenset(
         "ir_dtype_guard.check_mlx_source",
         "pytest.raises",
     }
+)
+# Wave 4/5/5b certified dead-end macOS UMA & cold-NVMe APIs (zero-false-positive code-only rules)
+_DEAD_UMA_PURGEABLE_IDENTS = frozenset({"MTLPurgeableStateEmpty", "setPurgeableState"})
+_DEAD_PLAIN_MADV_FREE_IDENT = "MADV_FREE"
+_DEAD_COLD_NVME_FCNTL_IDENTS = frozenset({"F_RDADVISE", "F_RDADVISEV", "F_NOCACHE_EXT", "F_BARRIERFSYNC"})
+_NATIVE_C_OBJC_HINT_RE = re.compile(
+    r"(?:#include\s*<|@autoreleasepool\b|\bid\s*<\s*MTL|extern\s+\"C\")"
+)
+_NATIVE_PURGEABLE_RE = re.compile(r"\bMTLPurgeableStateEmpty\b|\bsetPurgeableState\s*:")
+_NATIVE_PLAIN_MADV_FREE_RE = re.compile(r"\bmadvise\s*\([^;]*\bMADV_FREE\b(?!_REUSABLE)")
+_NATIVE_DEAD_FCNTL_RE = re.compile(
+    r"\bfcntl\s*\([^;]*\b(F_RDADVISEV|F_RDADVISE|F_NOCACHE_EXT|F_BARRIERFSYNC)\b"
 )
 
 
@@ -589,6 +636,62 @@ def _find_msl_inactive_lane_zero_mul(clean_src: str) -> list[tuple[int, str]]:
     return hits
 
 
+def _find_msl_fp16_viterbi_state0_shift(clean_src: str) -> list[tuple[int, str]]:
+    """Detect FP16 Viterbi DP kernels anchoring cost shifts to state 0 (`a_buf[...][0]`) instead of global `simd_min`."""
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+
+    half_bufs = {m.group(1) for m in _MSL_TG_HALF_BUF_DECL_RE.finditer(clean_src)}
+    float_bufs = {m.group(1) for m in _MSL_TG_FLOAT_BUF_DECL_RE.finditer(clean_src)}
+    opt_float_open = r"(?:(?:static_cast\s*<\s*float\s*>|\(\s*float\s*\)|\bfloat)\s*\(\s*)?"
+
+    for buf in sorted(half_bufs):
+        esc = re.escape(buf)
+        sub_re = re.compile(rf"-\s*{opt_float_open}\b{esc}\s*(?:\[[^\]]+\])?\s*\[\s*0u?\s*\]")
+        for m in sub_re.finditer(clean_src):
+            rel_line = clean_src.count("\n", 0, m.start())
+            if rel_line not in seen_lines:
+                seen_lines.add(rel_line)
+                hits.append(
+                    (
+                        rel_line,
+                        f"FP16 Viterbi buffer `{buf}` subtracts state-0 cost `{buf}[...][0]` instead of true global `simd_min` `step_min`, which pushes winning states into coarse FP16 exponents / clipping under outlier curvature.",
+                    )
+                )
+        assign_re = re.compile(
+            rf"\b(?:float|half)\s+([A-Za-z_]\w*)\s*=\s*{opt_float_open}\b{esc}\s*(?:\[[^\]]+\])?\s*\[\s*0u?\s*\]"
+        )
+        for m in assign_re.finditer(clean_src):
+            vname = m.group(1)
+            vlow = vname.lower()
+            used_as_sub = bool(re.search(rf"-\s*\b{re.escape(vname)}\b", clean_src))
+            is_shift_name = any(tok in vlow for tok in ("shift", "base", "anchor", "ref", "off", "min"))
+            if used_as_sub or is_shift_name:
+                rel_line = clean_src.count("\n", 0, m.start())
+                if rel_line not in seen_lines:
+                    seen_lines.add(rel_line)
+                    hits.append(
+                        (
+                            rel_line,
+                            f"FP16 Viterbi buffer `{buf}` anchors `{vname}` to state 0 (`{buf}[...][0]`) instead of global `simd_min` `step_min`; compute per-step global minimum via `simd_min`.",
+                        )
+                    )
+
+    if "a_buf" not in float_bufs:
+        for m in _MSL_A_BUF_STATE0_SHIFT_FRAG_RE.finditer(clean_src):
+            rel_line = clean_src.count("\n", 0, m.start())
+            if rel_line not in seen_lines:
+                seen_lines.add(rel_line)
+                hits.append(
+                    (
+                        rel_line,
+                        "FP16 Viterbi DP anchors shift to `float(a_buf[...][0])` instead of true global `simd_min` `step_min`; replace state-0 subtraction with per-step global `simd_min`.",
+                    )
+                )
+    return hits
+
+
+# Signed 32-bit MSL pointer-offset wrap patterns (`fs-ummu`, Blaze `TV-ADDR-WIDTH`)
 _MSL_CPP_HOST_RE = re.compile(
     r"(?:\bstd::|#include\s*<(?:vector|cstdio|cmath|cstring|cstdint|algorithm|arm_neon\.h|immintrin\.h)>|\bextern\s+\"C\"|\bint\s+main\s*\()"
 )
@@ -1340,6 +1443,138 @@ def _find_msl_int32_index_wraps(clean_src: str) -> list[tuple[int, str]]:
     return hits
 
 
+def _flatten_mult_factors(node: ast.AST) -> list[ast.AST]:
+    """Flatten nested `a * b * c` binary multiplications into a list of multiplicative factors."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        return _flatten_mult_factors(node.left) + _flatten_mult_factors(node.right)
+    return [node]
+
+
+def _strip_reshape_or_subscript(node: ast.AST) -> ast.AST:
+    cur = node
+    while True:
+        if isinstance(cur, ast.Subscript):
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute) and cur.func.attr in ("reshape", "astype", "squeeze"):
+            cur = cur.func.value
+            continue
+        return cur
+
+
+def _is_curvature_var_expr(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    base = _strip_reshape_or_subscript(node)
+    if isinstance(base, ast.Name):
+        return bool(_CURVATURE_VAR_RE.match(base.id))
+    return False
+
+
+def _extract_sum_inner(node: ast.AST | None) -> ast.AST | None:
+    """Return the summed expression if `node` is `mx.sum(x, ...)` / `np.sum(x, ...)` / `x.sum(...)`."""
+    if not isinstance(node, ast.Call):
+        return None
+    chain = _attr_chain(node.func)
+    if chain in ("mx.sum", "np.sum", "torch.sum"):
+        return _kw_arg(node, "a", 0) or _kw_arg(node, "x", 0) or (node.args[0] if node.args else None)
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "sum":
+        return node.func.value
+    return None
+
+
+def _is_residual_expr(node: ast.AST | None) -> bool:
+    """Return True if `node` is a difference/residual expression like `(w - w_hat)` or `abs(w - w_hat)`."""
+    if node is None:
+        return False
+    base = _strip_reshape_or_subscript(node)
+    if isinstance(base, ast.BinOp) and isinstance(base.op, ast.Sub):
+        return True
+    if isinstance(base, ast.Call) and _attr_chain(base.func) in ("mx.abs", "np.abs", "torch.abs", "abs"):
+        return bool(base.args and _is_residual_expr(base.args[0]))
+    return False
+
+
+def _is_curv_weighted_wsq_sum(node: ast.AST | None) -> bool:
+    """Return True if `node` computes `sum(om * w^2)` / `sum(om * w * w)` with curvature weight `om`.
+
+    Rejects difference/residual bases like `(w - w_hat) ** 2` so weighted RMSE evaluation metrics do not false-trigger.
+    """
+    inner = _extract_sum_inner(node)
+    if inner is None:
+        return False
+    factors = _flatten_mult_factors(inner)
+    if len(factors) < 2:
+        return False
+    has_curv = False
+    has_w_sq = False
+    non_curv_dumps: list[str] = []
+    for fac in factors:
+        if _is_curvature_var_expr(fac):
+            has_curv = True
+            continue
+        if isinstance(fac, ast.BinOp) and isinstance(fac.op, ast.Pow):
+            if (
+                isinstance(fac.right, ast.Constant)
+                and fac.right.value in (2, 2.0)
+                and not _is_curvature_var_expr(fac.left)
+                and not _is_residual_expr(fac.left)
+            ):
+                has_w_sq = True
+                continue
+        if isinstance(fac, ast.Call) and _attr_chain(fac.func) in ("mx.square", "np.square", "torch.square"):
+            if fac.args and not _is_curvature_var_expr(fac.args[0]) and not _is_residual_expr(fac.args[0]):
+                has_w_sq = True
+                continue
+        if not _is_residual_expr(fac):
+            non_curv_dumps.append(ast.dump(fac, include_attributes=False))
+    if not has_w_sq and len(non_curv_dumps) >= 2:
+        seen_d: set[str] = set()
+        for d in non_curv_dumps:
+            if d in seen_d:
+                has_w_sq = True
+                break
+            seen_d.add(d)
+    return has_curv and has_w_sq
+
+
+def _is_curv_sum_expr(node: ast.AST | None, curv_sum_vars: set[str]) -> bool:
+    """Return True if `node` represents `sum(om)` (optionally wrapped in `maximum(..., eps)` / `+ eps`)."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Name):
+        return node.id in curv_sum_vars or bool(_CURVATURE_SUM_VAR_RE.match(node.id))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _is_curv_sum_expr(node.left, curv_sum_vars) or _is_curv_sum_expr(node.right, curv_sum_vars)
+    if isinstance(node, ast.Call):
+        inner = _extract_sum_inner(node)
+        if inner is not None and _is_curvature_var_expr(inner):
+            return True
+        chain = _attr_chain(node.func)
+        if chain in ("mx.maximum", "np.maximum", "torch.maximum", "mx.clip", "np.clip", "max"):
+            return any(_is_curv_sum_expr(a, curv_sum_vars) for a in node.args)
+    return False
+
+
+def _unwrap_sqrt_div(node: ast.AST | None) -> tuple[ast.AST, ast.AST] | None:
+    """Extract `(num, den)` from `num / den`, `num / den + eps`, or `maximum(num / den, eps)`."""
+    if node is None:
+        return None
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Div):
+            return node.left, node.right
+        if isinstance(node.op, ast.Add):
+            return _unwrap_sqrt_div(node.left) or _unwrap_sqrt_div(node.right)
+    if isinstance(node, ast.Call):
+        chain = _attr_chain(node.func)
+        if chain in ("mx.maximum", "np.maximum", "torch.maximum", "mx.clip", "np.clip"):
+            for arg in node.args:
+                res = _unwrap_sqrt_div(arg)
+                if res is not None:
+                    return res
+    return None
+
+
 def _metal_const_device_ptr_bind(src_text: str, iname: str) -> tuple[bool, bool]:
     """Return `(has_reinterpret_cast, has_any_const_device_bind)` for Metal input `iname`.
 
@@ -1752,6 +1987,9 @@ class _MlxAstChecker(ast.NodeVisitor):
         self._assign_lhs_names: dict[int, list[str]] = {}
         self._skip_msl_str_ids: set[int] = set()
         self._test_fixture_vars: set[str] = set()
+        self._curv_wsq_sum_stack: list[set[str]] = [set()]
+        self._curv_sum_stack: list[set[str]] = [set()]
+        self._in_viterbi_fn_stack: list[bool] = [bool(_VITERBI_CONTEXT_RE.search(filename))]
         self.loop_stack: list[ast.AST] = []
         self._loop_iter_src_cache: dict[int, str] = {}
         self._layer_loop_cache: dict[int, bool] = {}
@@ -1834,6 +2072,14 @@ class _MlxAstChecker(ast.NodeVisitor):
         self._emitted_keys.add(key)
         self._emit(rule_id, severity, lineno, message)
 
+    @property
+    def _curv_wsq_sum_vars(self) -> set[str]:
+        return self._curv_wsq_sum_stack[-1]
+
+    @property
+    def _curv_sum_vars(self) -> set[str]:
+        return self._curv_sum_stack[-1]
+
     def _mark_subtree_skip_msl(self, node: ast.AST | None) -> None:
         if node is None:
             return
@@ -1848,7 +2094,7 @@ class _MlxAstChecker(ast.NodeVisitor):
                 self._skip_msl_str_ids.add(id(val))
 
     def _check_msl_safety_text(self, text: str, base_lineno: int, end_lineno: int | None = None) -> None:
-        """Run consolidated MSL safety rules."""
+        """Run consolidated MSL safety rules (`fs-xh68`) on a Metal shader string or fragment."""
         if not text or _EMBEDDED_PYTHON_FIXTURE_RE.search(text):
             return
         if not _MSL_SYNTAX_HINT_RE.search(text):
@@ -1880,6 +2126,15 @@ class _MlxAstChecker(ast.NodeVisitor):
                     or self._line_has_ignore(base_lineno, "inactive-lane-mul")
                 ):
                     self._emit_once("METAL_INACTIVE_LANE_ZERO_MUL", "error", ln, msg)
+
+        if "a_buf" in clean or ("threadgroup" in clean and "half" in clean):
+            for rel, msg in _find_msl_fp16_viterbi_state0_shift(clean):
+                ln = _eff_line(rel)
+                if not (
+                    self._line_has_ignore(ln, "fp16-viterbi-shift")
+                    or self._line_has_ignore(base_lineno, "fp16-viterbi-shift")
+                ):
+                    self._emit_once("METAL_FP16_VITERBI_STATE0_SHIFT", "error", ln, msg)
 
         if "*" in clean and ("[" in clean or "+" in clean) and ("int " in clean or "int32_t " in clean):
             for rel, msg in _find_msl_int32_index_wraps(clean):
@@ -2868,6 +3123,13 @@ class _MlxAstChecker(ast.NodeVisitor):
         self._mil_add_eps_stack.append(dict(self._mil_add_eps))
         self._mask_overflow_var_stack.append(dict(self._mask_overflow_vars))
         self._shape_stack.append(dict(self._shapes))
+        self._curv_wsq_sum_stack.append(set())
+        self._curv_sum_stack.append(set())
+        fn_src_viterbi = bool(_VITERBI_CONTEXT_RE.search(node.name)) or any(
+            isinstance(sub, ast.Call) and bool(_VITERBI_CONTEXT_RE.search(_attr_chain(sub.func) or ""))
+            for sub in ast.walk(node)
+        )
+        self._in_viterbi_fn_stack.append(self._in_viterbi_fn_stack[-1] or fn_src_viterbi)
 
         all_pos_args = list(node.args.posonlyargs) + list(node.args.args)
         all_args = all_pos_args + list(node.args.kwonlyargs)
@@ -2917,6 +3179,9 @@ class _MlxAstChecker(ast.NodeVisitor):
                 elif rchain == "np.float16":
                     returns_f16_scalar = True
 
+        self._in_viterbi_fn_stack.pop()
+        self._curv_sum_stack.pop()
+        self._curv_wsq_sum_stack.pop()
         self._shape_stack.pop()
         self._mask_overflow_var_stack.pop()
         self._mil_add_eps_stack.pop()
@@ -3257,9 +3522,94 @@ class _MlxAstChecker(ast.NodeVisitor):
             self._mark_subtree_skip_msl(node.msg)
         self.generic_visit(node)
 
+    def _check_native_darwin_dead_apis(self, text: str, base_lineno: int, end_lineno: int | None = None) -> None:
+        """Flag certified dead-end macOS UMA/NVMe APIs embedded in inline ObjC/C++ source strings."""
+        if not text or _EMBEDDED_PYTHON_FIXTURE_RE.search(text):
+            return
+        if not _NATIVE_C_OBJC_HINT_RE.search(text):
+            return
+        clean = _strip_msl_comments(text)
+        max_ln = end_lineno if (end_lineno is not None and end_lineno >= base_lineno) else None
+
+        def _eff_line(pos: int) -> int:
+            ln = base_lineno + clean.count("\n", 0, pos)
+            return min(ln, max_ln) if max_ln is not None else ln
+
+        for m in _NATIVE_PURGEABLE_RE.finditer(clean):
+            ln = _eff_line(m.start())
+            if not (self._line_has_ignore(ln, "uma-purge") or self._line_has_ignore(base_lineno, "uma-purge")):
+                self._emit_once(
+                    "DARWIN_DEAD_UMA_PURGEABLE",
+                    "error",
+                    ln,
+                    "`MTLPurgeableStateEmpty` / `setPurgeableState:` reclaims 0.0 MiB on macOS 26.6/27.2.1 UMA (Wave 5b); "
+                    "use `mmap(MAP_ANON)` + `newBufferWithBytesNoCopy` + `madvise(..., MADV_FREE_REUSABLE)` for "
+                    "`phys_footprint`/Jetsam ledger relief (or release the `MTLBuffer` to drop `sys_wired`).",
+                )
+        for m in _NATIVE_PLAIN_MADV_FREE_RE.finditer(clean):
+            ln = _eff_line(m.start())
+            if not (self._line_has_ignore(ln, "uma-purge") or self._line_has_ignore(base_lineno, "uma-purge")):
+                self._emit_once(
+                    "DARWIN_PLAIN_MADV_FREE",
+                    "error",
+                    ln,
+                    "Plain `madvise(..., MADV_FREE)` reclaims 0.0 MiB from macOS `phys_footprint` (Wave 5b); "
+                    "use `MADV_FREE_REUSABLE` on `NoCopy` anonymous `mmap` buffers instead.",
+                )
+        for m in _NATIVE_DEAD_FCNTL_RE.finditer(clean):
+            ln = _eff_line(m.start())
+            tok = m.group(1)
+            if not (self._line_has_ignore(ln, "darwin-io") or self._line_has_ignore(base_lineno, "darwin-io")):
+                self._emit_once(
+                    "DARWIN_DEAD_COLD_NVME_FCNTL",
+                    "error",
+                    ln,
+                    f"`fcntl(..., {tok})` is a certified Apple Silicon cold-NVMe dead end (Wave 4/5b); "
+                    "use `F_NOCACHE=1` + 16 KiB-aligned multi-threaded `pread` (QD=8..16) without `F_RDADVISE*`/`F_NOCACHE_EXT`/`F_BARRIERFSYNC`.",
+                )
+
+    def _emit_darwin_dead_api_ident(self, ident: str, lineno: int) -> None:
+        if ident in _DEAD_UMA_PURGEABLE_IDENTS:
+            if not self._line_has_ignore(lineno, "uma-purge"):
+                self._emit_once(
+                    "DARWIN_DEAD_UMA_PURGEABLE",
+                    "error",
+                    lineno,
+                    f"`{ident}` reclaims 0.0 MiB on macOS 26.6/27.2.1 UMA (Wave 5b); "
+                    "use `mmap(MAP_ANON)` + `newBufferWithBytesNoCopy` + `madvise(..., MADV_FREE_REUSABLE)` for "
+                    "`phys_footprint`/Jetsam ledger relief (or release the `MTLBuffer` to drop `sys_wired`).",
+                )
+        elif ident == _DEAD_PLAIN_MADV_FREE_IDENT:
+            if not self._line_has_ignore(lineno, "uma-purge"):
+                self._emit_once(
+                    "DARWIN_PLAIN_MADV_FREE",
+                    "error",
+                    lineno,
+                    "Plain `MADV_FREE` reclaims 0.0 MiB from macOS `phys_footprint` (Wave 5b); "
+                    "use `MADV_FREE_REUSABLE` instead.",
+                )
+        elif ident in _DEAD_COLD_NVME_FCNTL_IDENTS:
+            if not self._line_has_ignore(lineno, "darwin-io"):
+                self._emit_once(
+                    "DARWIN_DEAD_COLD_NVME_FCNTL",
+                    "error",
+                    lineno,
+                    f"`{ident}` is a certified Apple Silicon cold-NVMe dead end (Wave 4/5b); "
+                    "use `F_NOCACHE=1` + 16 KiB-aligned multi-threaded `pread` (QD=8..16) without `F_RDADVISE*`/`F_NOCACHE_EXT`/`F_BARRIERFSYNC`.",
+                )
+
+    def visit_Name(self, node: ast.Name) -> None:
+        self._emit_darwin_dead_api_ident(node.id, node.lineno)
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self._emit_darwin_dead_api_ident(node.attr, node.lineno)
+        self.generic_visit(node)
+
     def visit_Constant(self, node: ast.Constant) -> None:
         if isinstance(node.value, str) and id(node) not in self._skip_msl_str_ids:
             self._check_msl_safety_text(node.value, node.lineno, getattr(node, "end_lineno", None))
+            self._check_native_darwin_dead_apis(node.value, node.lineno, getattr(node, "end_lineno", None))
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
         # Mark raw constant chunks skipped so we inspect the reconstructed f-string once with full context.
@@ -3273,7 +3623,9 @@ class _MlxAstChecker(ast.NodeVisitor):
                     parts.append(val.value)
                 elif isinstance(val, ast.FormattedValue):
                     parts.append("_E")
-            self._check_msl_safety_text("".join(parts), node.lineno, getattr(node, "end_lineno", None))
+            joined_txt = "".join(parts)
+            self._check_msl_safety_text(joined_txt, node.lineno, getattr(node, "end_lineno", None))
+            self._check_native_darwin_dead_apis(joined_txt, node.lineno, getattr(node, "end_lineno", None))
         self.generic_visit(node)
 
     def _record_assign_lhs_call_names(self, value: ast.AST, names: list[str]) -> None:
@@ -3359,6 +3711,14 @@ class _MlxAstChecker(ast.NodeVisitor):
                 else:
                     self._noncontig.discard(tgt.id)
                 self._record_coreml_assign_target(tgt.id, node.value)
+                if _is_curv_weighted_wsq_sum(node.value):
+                    self._curv_wsq_sum_vars.add(tgt.id)
+                else:
+                    self._curv_wsq_sum_vars.discard(tgt.id)
+                if _is_curv_sum_expr(node.value, self._curv_sum_vars):
+                    self._curv_sum_vars.add(tgt.id)
+                else:
+                    self._curv_sum_vars.discard(tgt.id)
                 if isinstance(node.value, ast.Call):
                     fchain = _attr_chain(node.value.func)
                     if fchain and fchain in self.metal_kernel_factories:
@@ -3387,6 +3747,14 @@ class _MlxAstChecker(ast.NodeVisitor):
             else:
                 self._noncontig.discard(node.target.id)
             self._record_coreml_assign_target(node.target.id, node.value)
+            if _is_curv_weighted_wsq_sum(node.value):
+                self._curv_wsq_sum_vars.add(node.target.id)
+            else:
+                self._curv_wsq_sum_vars.discard(node.target.id)
+            if _is_curv_sum_expr(node.value, self._curv_sum_vars):
+                self._curv_sum_vars.add(node.target.id)
+            else:
+                self._curv_sum_vars.discard(node.target.id)
             if self._is_dyn_small_row_expr(node.value):
                 self._dyn_small_row_stack[-1].add(node.target.id)
             else:
@@ -3724,7 +4092,7 @@ class _MlxAstChecker(ast.NodeVisitor):
                         f"Implicit host-GPU synchronization via `{sync_desc}` on tracked MLX array inside tight loop stalls GPU pipeline.",
                     )
 
-
+        # 5. Truncated `uint32` RNG in MLX benchmarks (`fs-xh68` / `fs-0bcx`)
         if chain == "mx.random.randint" and not self._line_has_ignore(node.lineno, "uint32-rng"):
             dt_node = _kw_arg(node, "dtype", 3)
             dt = _mx_dtype_from_node(dt_node, self._cur_sym_dtypes())
@@ -3738,6 +4106,40 @@ class _MlxAstChecker(ast.NodeVisitor):
                         node.lineno,
                         f"`mx.random.randint({lo_val}, {hi_val}, ..., dtype=mx.uint32)` truncates upper bits (< 2^32) and biases LUT/bitplane benchmarks; use full 32-bit entropy (`mx.random.bits(shape)` or `rng.integers(0, 1 << 32, ..., dtype=np.uint32)`).",
                     )
+
+        # 6. Curvature-weighted pre-Viterbi scale RMS init (`fs-xh68` / `fs-l50b`)
+        if chain in ("mx.sqrt", "np.sqrt", "torch.sqrt", "math.sqrt") and not self._line_has_ignore(node.lineno, "ptq-rms"):
+            sqrt_arg = node.args[0] if node.args else _kw_arg(node, "x", 0)
+            div_pair = _unwrap_sqrt_div(sqrt_arg)
+            if div_pair is not None:
+                num_node, den_node = div_pair
+                if _is_curv_sum_expr(den_node, self._curv_sum_vars):
+                    inline_bad = _is_curv_weighted_wsq_sum(num_node)
+                    lhs_names = self._assign_lhs_names.get(id(node), [])
+                    lhs_is_viterbi_rms = any(
+                        "om_weighted" in nm.lower() or "viterbi" in nm.lower() for nm in lhs_names
+                    )
+                    split_bad = (
+                        isinstance(num_node, ast.Name)
+                        and num_node.id in self._curv_wsq_sum_vars
+                        and (self._in_viterbi_fn_stack[-1] or lhs_is_viterbi_rms)
+                    )
+                    if inline_bad or split_bad:
+                        self._emit_once(
+                            "PTQ_CURVATURE_WEIGHTED_PRE_VITERBI_RMS",
+                            "error",
+                            node.lineno,
+                            "Curvature-weighted pre-Viterbi scale init `sqrt(sum(om * w^2) / sum(om))` collapses/inflates `sc0` on extreme-curvature columns (+70% OOD uMSE, +14.75 mnat ALL32 KL in fs-l50b); initialize pre-Viterbi `sc0` from unweighted `sqrt(mean(w^2))`.",
+                        )
+
+
+        # 7. Dynamic `getattr(fcntl|mmap, "F_RDADVISE..."|"MADV_FREE")` dead-end macOS API lookup
+        if chain == "getattr" and len(node.args) >= 2:
+            mod_arg, attr_arg = node.args[0], node.args[1]
+            if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                mod_name = mod_arg.id if isinstance(mod_arg, ast.Name) else (_attr_chain(mod_arg) or "")
+                if mod_name in ("fcntl", "mmap", "os") or attr_arg.value in _DEAD_UMA_PURGEABLE_IDENTS:
+                    self._emit_darwin_dead_api_ident(attr_arg.value, node.lineno)
 
 
 def check_mlx_source(

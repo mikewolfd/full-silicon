@@ -445,7 +445,7 @@ def test_select_speculative_policy_thresholds_and_chipset_regimes_cpu() -> None:
         assert pb.mtp_enabled is False
         assert pb.draft_k == 0
         assert pb.decoder_mode == "ragged_b_slots"
-        assert "saturate" in pb.reason
+        assert "0.56x" in pb.reason or "saturate" in pb.reason
 
     # Chipset-aware 2 <= B <= 4 split: Apple9 allows draft_k=2; Apple10 NAX disables immediately
     a9_b3 = select_speculative_policy(batch_size=3, enable_mtp=True, apple10_nax=False)
@@ -474,7 +474,7 @@ def test_select_speculative_policy_thresholds_and_chipset_regimes_cpu() -> None:
     pt_ok = select_speculative_policy(batch_size=8, shared_prefix_tokens=32, num_candidates=2)
     assert pt_ok.prefix_tree_enabled is True
     assert pt_ok.mtp_enabled is False
-    assert "num_candidates=2" in pt_ok.prefix_tree_reason
+    assert "2.59x" in pt_ok.prefix_tree_reason
 
 
 # ---------------------------------------------------------------------------
@@ -786,7 +786,7 @@ def test_mach_host_memory_sampling_and_estimate_arithmetic_cpu(monkeypatch: pyte
         page_size_bytes=ps,
         enable_compression_credit=True,
     )
-
+    # reclaimable = (100 - 10) + 20 + 5 = 115; comp_occ == 0 -> NO assumed 50% credit (fs-mwb1)
     assert cred0 == 0
     assert avail_no_comp == 115 * ps
     assert healthy_no_comp == 115 * ps

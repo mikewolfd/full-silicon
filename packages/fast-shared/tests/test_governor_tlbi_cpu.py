@@ -1,4 +1,4 @@
-
+"""CPU unit tests for `fs-b3hb`: LiveMemoryGovernor escalation/cooldown guard, safe wired_limit, and kv_quant cache-coupled chunking."""
 
 from __future__ import annotations
 
@@ -212,7 +212,7 @@ def test_recommended_safe_wired_limit_bytes_profiles_cpu() -> None:
             assert capped == int(0.735 * host)
             assert int(0.72 * host) < capped < int(0.75 * host)
 
-
+    # Real Apple M4 Pro 48 GiB (`rec_max = 40,200,896,512` ~ 78%) caps safely to 36.0 GiB
     m4p_host = 48 << 30
     m4p_rec = 40_200_896_512
     assert recommended_safe_wired_limit_bytes(m4p_host, m4p_rec) == (36 << 30)

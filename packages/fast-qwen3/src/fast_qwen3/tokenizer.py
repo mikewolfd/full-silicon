@@ -37,7 +37,13 @@ def validate_thinking_budget(
     enable_thinking: bool = False,
     allow_short_thinking_budget: bool = False,
 ) -> int:
-    """Resolve and validate two-phase thinking token budget."""
+    """Resolve and validate two-phase thinking token budget.
+
+    Empirically on Qwen3.5 (`MATH-500-JSON` ABBA), short budgets `1 <= B <= 128` enter a
+    Truncated-Thinking Valley (`28.1% -> 15.6%` at `8x` latency). Either disable thinking
+    (`0` tokens, default for structured extraction) or allocate `>= 384` tokens unless
+    `allow_short_thinking_budget=True` is explicitly requested.
+    """
     if not enable_thinking and (thinking_budget_tokens is None or int(thinking_budget_tokens) <= 0):
         return 0
     if thinking_budget_tokens is None:

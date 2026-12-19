@@ -12,6 +12,7 @@ from fast_shared.gdn_kernels import (
     gated_delta_update_fallback,
     gdn_chunkwise_wy_prefill,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -127,13 +128,15 @@ def test_gdn_chunkwise_wy_metal_parity_hw(
         assert s_err <= 1e-4, f"{dtype} s_err={s_err}"
 
 
-@pytest.mark.parametrize("state_mode", ["fp32", "bf16", "int8_blk32"])
+@pytest.mark.parametrize("state_mode", ["fp32", "bf16", "int8_blk32", "int8_ef4"])
 def test_gdn_chunkwise_wy_metal_state_modes_hw(state_mode: str) -> None:
     q, k, v, g, beta, s0 = _make_inputs(1, 131, hk=2, hv=4, dk=128, dv=128, dtype=mx.bfloat16, seed=313)
     assert s0 is not None
     if state_mode == "int8_blk32":
         st_in: mx.array | tuple[mx.array, ...] = quantize_gdn_state_blk32(s0)
         st_ref_in = dequantize_gdn_state(st_in, dtype=mx.float32)  # guard: allow-fp32
+    elif state_mode == "int8_ef4":
+        st_in = quantize_gdn_state_ef4(s0)
         st_ref_in = dequantize_gdn_state(st_in, dtype=mx.float32)  # guard: allow-fp32
     elif state_mode == "bf16":
         st_in = s0.astype(mx.bfloat16)
@@ -148,7 +151,7 @@ def test_gdn_chunkwise_wy_metal_state_modes_hw(state_mode: str) -> None:
     if isinstance(s_wy, tuple):
         s_wy_f32 = dequantize_gdn_state(s_wy, dtype=mx.float32)  # guard: allow-fp32
         mx.eval(s_wy_f32)
-        assert len(s_wy) == 2
+        assert len(s_wy) == (3 if state_mode == "int8_ef4" else 2)
     else:
         s_wy_f32 = s_wy.astype(mx.float32)  # guard: allow-fp32
         mx.eval(s_wy_f32)

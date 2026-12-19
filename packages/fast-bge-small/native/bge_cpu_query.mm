@@ -1,6 +1,6 @@
 // Thread-safe FP32 BGE-small-en-v1.5 CPU encoder:
 // - Zero global mutable scratch buffers (per-handle leased workspaces strictly capped <= 128 MiB).
-// - FP32 Apple Accelerate AMX cblas_sgemm.
+// - FP32 Apple Accelerate AMX cblas_sgemm (Dead-End Row 34: never hand-roll INT8 matvec over AMX).
 // - Batched packed-token GEMMs + lossless blocked AMX cblas_sgemm SDPA (Br=64, Bc=128) + GCD dispatch_apply_f.
 // - Portable Linux C++17 / optional OpenBLAS / persistent spin-then-park thread pool fallback.
 

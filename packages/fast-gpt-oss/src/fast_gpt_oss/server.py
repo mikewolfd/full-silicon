@@ -7,8 +7,20 @@ from typing import Any
 from fast_shared.server import (
     ManagedHTTPServer,
     OpenAIChatAdapter,
+    extract_omx_xort_health,
     make_chat_handler,
 )
+
+
+def _gpt_oss_extra_health(eng: Any) -> dict[str, Any]:
+    health: dict[str, Any] = {
+        "reasoning_effort": getattr(eng, "default_reasoning_effort", "low"),
+        "vocab_out": int(getattr(getattr(eng, "model", None), "vocab_n", 0)),
+    }
+    omx_health = extract_omx_xort_health(eng)
+    if omx_health is not None:
+        health["omx_xort"] = omx_health
+    return health
 
 
 class FastGptOssOpenAIAdapter(OpenAIChatAdapter):
@@ -30,10 +42,7 @@ class FastGptOssOpenAIAdapter(OpenAIChatAdapter):
             coalesce_ms=coalesce_ms,
             max_batch_size=max_batch_size,
             default_whitespace_flexible=True,
-            extra_health=lambda eng: {
-                "reasoning_effort": getattr(eng, "default_reasoning_effort", "low"),
-                "vocab_out": int(getattr(getattr(eng, "model", None), "vocab_n", 0)),
-            },
+            extra_health=_gpt_oss_extra_health,
         )
 
 

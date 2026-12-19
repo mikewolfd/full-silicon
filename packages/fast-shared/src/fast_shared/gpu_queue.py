@@ -234,7 +234,7 @@ class QueueTicket:
         half_life_sec: float | None = None,
         max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
     ) -> tuple[int, int, float, float, int, str]:
-
+        """Total-order key: effective priority band, promoted FIFO tier, then hyperbolic SJF."""
         eff_prio = self.effective_priority(now, max_wait_sec=max_wait_sec)
         if self.is_starvation_promoted(now, max_wait_sec=max_wait_sec):
             return (eff_prio, 0, float(self.enqueued_at), 0.0, self.pid, self.ticket_id)

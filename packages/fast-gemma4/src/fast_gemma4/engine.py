@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import gc
+import inspect
 import json
 import math
 from pathlib import Path
@@ -74,6 +76,24 @@ from .speculative import (
     run_decode_suffix_mtp_cascade_b1,
 )
 from .tokenizer import FastGemma4Tokenizer
+
+
+def _supported_call_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
+    """Return the subset of `candidates` accepted as keyword arguments by `fn`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return {}
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidates)
+    return {
+        k: v
+        for k, v in candidates.items()
+        if k in params
+        and params[k].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
 
 
 @dataclass
@@ -318,16 +338,20 @@ def _normalize_schema_key(
     whitespace_flexible: bool | None,
     max_whitespace_run: int | None = None,
     canon_bpe_tier_a: bool = True,
-) -> tuple[str, bool | None, int, bool]:
+    unordered_object_keys: bool = False,
+) -> tuple[str, bool | None, int, bool, bool]:
+    if not isinstance(unordered_object_keys, bool):
+        raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
     eff_ws = (
         0
         if not whitespace_flexible
         else (DEFAULT_MAX_WHITESPACE_RUN if max_whitespace_run is None else max(0, int(max_whitespace_run)))
     )
     eff_canon = bool(canon_bpe_tier_a)
+    eff_unordered = unordered_object_keys
     if isinstance(json_schema, str):
-        return json_schema, whitespace_flexible, eff_ws, eff_canon
-    return json.dumps(json_schema, ensure_ascii=False), whitespace_flexible, eff_ws, eff_canon
+        return json_schema, whitespace_flexible, eff_ws, eff_canon, eff_unordered
+    return json.dumps(json_schema, ensure_ascii=False), whitespace_flexible, eff_ws, eff_canon, eff_unordered
 
 
 def select_execution_plan(
@@ -418,7 +442,13 @@ def should_use_suffix_mtp_cascade_b1(
     speculative_mode: str = "auto",
     has_session_context: bool = False,
 ) -> bool:
-    """Strict `B == 1` dense-only gate for promoted `SessionSuffixTree -> stateless MTP` cascade."""
+    """Strict `B == 1` dense-only gate for promoted `SessionSuffixTree -> stateless MTP` cascade (`fs-306e`).
+
+    Activates when `B == 1`, dense non-MoE, GPU slot-verify path, `T == 0`, `mtp_drafter_active=True`, and
+    either `speculative_mode == 'cascade'` OR (`speculative_mode == 'auto'` with `has_session_context=True`).
+    Preserves `100%` backward compatibility for legacy MTP-only callers (`speculative_mode='auto'` without
+    session context, or `speculative_mode='mtp'`).
+    """
     eff_mode = normalize_speculative_mode(speculative_mode)
     if eff_mode not in ("auto", "cascade"):
         return False
@@ -539,6 +569,88 @@ def _select_auto_ane_ring_variant(
     return variant, policy
 
 
+_CACHE_LOCK_INIT = threading.Lock()
+
+
+class _RemappedDocGrammarProxy:
+    """Thin proxy remapping scheduled doc positions (`scheduled_pos -> orig_doc_idx`)."""
+
+    __slots__ = ("_inner", "_order", "_cursor")
+
+    _DOC_INDEXED_METHODS: frozenset[str] = frozenset(
+        {
+            "new_matcher_for_doc",
+            "upfront_ff_for_doc",
+            "helper_for_doc",
+            "schema_group_for_doc",
+            "uses_sync_for_doc",
+            "validate_token_sequence_for_doc",
+        }
+    )
+
+    def __init__(self, inner: Any, order: tuple[int, ...]) -> None:
+        self._inner = inner
+        self._order = order
+        self._cursor = 0
+
+    def _remap(self, doc_idx: int) -> int:
+        idx = int(doc_idx)
+        if 0 <= idx < len(self._order):
+            return int(self._order[idx])
+        return idx
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    def new_matcher(self, *args: Any, **kwargs: Any) -> Any:
+        by_doc = getattr(self._inner, "new_matcher_for_doc", None)
+        if callable(by_doc) and self._cursor < len(self._order):
+            orig_idx = int(self._order[self._cursor])
+            self._cursor += 1
+            return by_doc(orig_idx, *args, **kwargs)
+        return self._inner.new_matcher(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if name in self._DOC_INDEXED_METHODS and callable(attr):
+            def _wrapped(doc_idx: int, *args: Any, **kwargs: Any) -> Any:
+                return attr(self._remap(doc_idx), *args, **kwargs)
+
+            return _wrapped
+        return attr
+
+
+def _wrap_doc_indexed_grammar(grammar_obj: Any, order: tuple[int, ...]) -> Any:
+    if grammar_obj is None:
+        return None
+    if callable(getattr(grammar_obj, "new_matcher_for_doc", None)) or callable(
+        getattr(grammar_obj, "upfront_ff_for_doc", None)
+    ):
+        return _RemappedDocGrammarProxy(grammar_obj, order)
+    return grammar_obj
+
+
+def _strip_shared_token_prefix(
+    seqs: Sequence[Sequence[int]],
+) -> list[Sequence[int]]:
+    if len(seqs) < 2:
+        return list(seqs)
+    min_len = min(len(s) for s in seqs)
+    if min_len == 0:
+        return list(seqs)
+    first = seqs[0]
+    lcp = 0
+    while lcp < min_len:
+        tok = first[lcp]
+        if all(s[lcp] == tok for s in seqs[1:]):
+            lcp += 1
+        else:
+            break
+    if lcp > 0 and any(len(s) > lcp for s in seqs):
+        return [s[lcp:] for s in seqs]
+    return list(seqs)
+
+
 class FastGemma4Engine:
     """Thread-safe hardware-limit Gemma-4 E2B/E4B/12B/26B-A4B/31B engine for Apple Silicon (M4 / M5+)."""
 
@@ -559,6 +671,8 @@ class FastGemma4Engine:
         mlp_dtype: str = "auto",
         use_mpp: bool = True,
         kv_i8: bool | str = "auto",
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_seq_len: int | None = None,
         ple_mmap: bool | str = "auto",
         vec4_reduce: bool = True,
         mpp_m32_cutoff: int = 96,
@@ -571,6 +685,7 @@ class FastGemma4Engine:
         prefix_disk_min_tokens: int = 2048,
         prefix_disk_admission_min_hits: int = 2,
         prefix_disk_pin_sessions: bool = False,
+        prompt_cache_tail: bool = True,
         max_b_slots: int | None = None,
         allow_ane_on_low_ram: bool = False,
         mtp_drafter: str | Path | bool | None = "auto",
@@ -583,11 +698,23 @@ class FastGemma4Engine:
         playbook_adapter: str | Path | None = None,
         playbook_id: str | None = None,
         proud_basis: str | Path | None = None,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
         canon_bpe_tier_a: bool = True,
         local_files_only: bool = True,
         warmup: bool = True,
         warmup_ane: bool = False,
+        deterministic: bool = False,
     ) -> None:
+        self.deterministic: bool = bool(deterministic)
+        if self.deterministic and l5_backend == "auto":
+            try:
+                from fast_shared.hw_check import supports_apple10_nax
+
+                l5_backend = "nax" if bool(supports_apple10_nax()) else "simdgroup"
+            except Exception:
+                l5_backend = "simdgroup"
         if default_mode not in ("auto", "gpu", "hetero"):
             raise ValueError(f"Unsupported default_mode={default_mode!r}")
         if profile not in ("auto", "interactive", "throughput"):
@@ -607,11 +734,21 @@ class FastGemma4Engine:
 
         self.profile = profile
         self._kv_i8_requested: bool | str = kv_i8
+        self.kv_sketch_k: int | None = None if kv_sketch_k is None or int(kv_sketch_k) <= 0 else int(kv_sketch_k)
+        self.kv_sketch_min_seq_len: int | None = (
+            None if kv_sketch_min_seq_len is None else int(kv_sketch_min_seq_len)
+        )
+        if self.kv_sketch_k is not None and self.kv_sketch_k < 512:
+            raise ValueError(f"kv_sketch_k must be >= 512 for Gemma-4 D=512 global layers, got {self.kv_sketch_k}")
         self._ple_mmap_requested: bool | str = ple_mmap
         self._host_ram_gib = _host_ram_gib()
         self._is_low_ram = 0.0 < self._host_ram_gib < 32.0
         self._allow_ane_on_low_ram = bool(allow_ane_on_low_ram)
         self._b1_gc_skip_count: int = 0
+        self._cache_lock = threading.RLock()
+        # Part C (`fs-w1gy`): opt-in B=1 slot KV buffer pool. Default False per M4 Pro ABBA
+        # (+0.02 ms median / +0.40 ms mean < 1.5 ms kill gate once Part B's 384 MiB Metal watermark
+        # keeps MLX's own 256 MiB buffer pool hot, while adding +4.81 MiB peak UMA).
         self._reuse_b1_slot_cache: bool = False
         self._b1_slot_cache_buf: dict[str, Any] | None = None
         self._b1_slot_cache_hits: int = 0
@@ -632,9 +769,9 @@ class FastGemma4Engine:
         self._wave_reclaimer.is_low_ram = self._is_low_ram
         self._prev_cache_limit: int | None = self._memory_lifecycle.prev_cache_limit_bytes
         self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
-        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
         try:
+            self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
             self.paths: Gemma4Paths = resolve_paths(home)
             self._vision_model: Any = None
             self._vision_init_lock = threading.Lock()
@@ -653,10 +790,19 @@ class FastGemma4Engine:
                 "vec4_reduce": vec4_reduce,
                 "mpp_m32_cutoff": mpp_m32_cutoff,
                 "use_fused_softcap_argmax": use_fused_softcap_argmax,
+                "l5_dir": l5_dir,
+                "l5_backend": l5_backend,
+                "xort_dir": xort_dir,
             }
             if allow_english_vocab_prune:
                 model_kwargs["allow_english_vocab_prune"] = True
             self.model = FastGemma4Model(**model_kwargs)
+            if self.deterministic:
+                set_det_fn = getattr(self.model, "set_deterministic_dispatch", None)
+                if callable(set_det_fn):
+                    set_det_fn(True)
+                else:
+                    setattr(self.model, "_deterministic_dispatch", True)
             self.tokenizer = FastGemma4Tokenizer(self.model.tokenizer_json)
             self.playbook_gate: Any | None = None
             self.default_playbook_id: str | None = playbook_id
@@ -713,12 +859,14 @@ class FastGemma4Engine:
                     admission_min_hits=int(prefix_disk_admission_min_hits),
                     pin_session=bool(prefix_disk_pin_sessions),
                 )
+            self.prompt_cache_tail: bool = bool(prompt_cache_tail)
             self.prefix_tree: PrefixTree | None = (
                 PrefixTree(
                     chunk_tokens=int(prefix_chunk_tokens),
                     byte_budget=tree_budget,
                     admission_min_hits=tree_admission_min_hits,
                     disk_store=self.prefix_disk_store,
+                    disk_tail_chunk_size=(1024 if self.prompt_cache_tail else 0),
                 )
                 if tree_budget > 0
                 else None
@@ -729,7 +877,7 @@ class FastGemma4Engine:
             self._max_drafter_sessions: int = max(1, int(max_drafter_sessions))
             self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
             self._ephemeral_suffix_drafter: SessionSuffixTree | None = None
-            self._grammar_cache: dict[tuple[str, bool | None, int, bool], GrammarHelper] = {}
+            self._grammar_cache: dict[tuple[Any, ...], GrammarHelper] = {}
             self._ane_runner: AnePrefixRunner | None = None
             self._ane_ring_runner: AnePrefixRunner | None = None
             self._ane_ring_checked: bool = False
@@ -796,7 +944,10 @@ class FastGemma4Engine:
             if warmup:
                 self.warmup(enable_ane=warmup_ane)
         except BaseException:
-            self.close()
+            try:
+                self.close()
+            except Exception:
+                pass
             raise
 
     def _loop_decode_fn(self) -> Callable[[Sequence[int]], str] | None:
@@ -890,7 +1041,7 @@ class FastGemma4Engine:
             self._ane_workers.clear()
         if hasattr(self, "_ane_rings"):
             self._ane_rings.clear()
-        self._b1_slot_cache_buf = None
+        self._clear_b1_slot_cache_buf()
         if evicted_keys:
             for cb in getattr(self, "_prefix_eviction_callbacks", ()):
                 try:
@@ -903,47 +1054,64 @@ class FastGemma4Engine:
                 mx.clear_cache()
         return freed
 
+    def _get_cache_lock(self) -> threading.RLock:
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            with _CACHE_LOCK_INIT:
+                lock = getattr(self, "_cache_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._cache_lock = lock
+        return lock
+
+    def _clear_b1_slot_cache_buf(self) -> None:
+        with self._get_cache_lock():
+            self._b1_slot_cache_buf = None
+
     def _ensure_session_drafter_state(self) -> OrderedDict[str, SessionSuffixTree]:
-        sessions = getattr(self, "_session_drafters", None)
-        if sessions is None:
-            sessions = OrderedDict()
-            self._session_drafters = sessions
-        if not hasattr(self, "_session_drafter_max_bytes"):
-            self._session_drafter_max_bytes = 4 * 1024 * 1024
-        if not hasattr(self, "_max_drafter_sessions"):
-            self._max_drafter_sessions = 8
-        if not hasattr(self, "_ephemeral_suffix_drafter"):
-            self._ephemeral_suffix_drafter = None
-        return sessions
+        with self._get_cache_lock():
+            sessions = getattr(self, "_session_drafters", None)
+            if sessions is None:
+                sessions = OrderedDict()
+                self._session_drafters = sessions
+            if not hasattr(self, "_session_drafter_max_bytes"):
+                self._session_drafter_max_bytes = 4 * 1024 * 1024
+            if not hasattr(self, "_max_drafter_sessions"):
+                self._max_drafter_sessions = 8
+            if not hasattr(self, "_ephemeral_suffix_drafter"):
+                self._ephemeral_suffix_drafter = None
+            return sessions
 
     def get_or_create_session_drafter(self, session_id: str) -> SessionSuffixTree:
         """Return (or lazily allocate) a bounded-LRU `SessionSuffixTree` (`<=4 MiB`) for `session_id`."""
-        sessions = self._ensure_session_drafter_state()
-        sid = str(session_id)
-        existing = sessions.get(sid)
-        if existing is not None:
-            sessions.move_to_end(sid)
-            return existing
-        max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
-        while len(sessions) >= max_sess:
-            sessions.popitem(last=False)
-        max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
-        drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
-        sessions[sid] = drafter
-        return drafter
+        with self._get_cache_lock():
+            sessions = self._ensure_session_drafter_state()
+            sid = str(session_id)
+            existing = sessions.get(sid)
+            if existing is not None:
+                sessions.move_to_end(sid)
+                return existing
+            max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
+            while len(sessions) >= max_sess:
+                sessions.popitem(last=False)
+            max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
+            drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+            sessions[sid] = drafter
+            return drafter
 
     def clear_session_drafters(self, session_id: str | None = None) -> int:
         """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
-        sessions = getattr(self, "_session_drafters", None)
-        if session_id is not None:
-            if sessions is None:
-                return 0
-            return 1 if sessions.pop(str(session_id), None) is not None else 0
-        freed = len(sessions) if sessions is not None else 0
-        if sessions is not None:
-            sessions.clear()
-        self._ephemeral_suffix_drafter = None
-        return freed
+        with self._get_cache_lock():
+            sessions = getattr(self, "_session_drafters", None)
+            if session_id is not None:
+                if sessions is None:
+                    return 0
+                return 1 if sessions.pop(str(session_id), None) is not None else 0
+            freed = len(sessions) if sessions is not None else 0
+            if sessions is not None:
+                sessions.clear()
+            self._ephemeral_suffix_drafter = None
+            return freed
 
     def _resolve_session_suffix_drafter(
         self,
@@ -955,11 +1123,12 @@ class FastGemma4Engine:
             return session_drafter, True
         if session_id is not None:
             return self.get_or_create_session_drafter(session_id), True
-        self._ensure_session_drafter_state()
-        if self._ephemeral_suffix_drafter is None:
-            max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
-            self._ephemeral_suffix_drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
-        return self._ephemeral_suffix_drafter, False
+        with self._get_cache_lock():
+            self._ensure_session_drafter_state()
+            if self._ephemeral_suffix_drafter is None:
+                max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
+                self._ephemeral_suffix_drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+            return self._ephemeral_suffix_drafter, False
 
     def prefix_tree_stats(self) -> dict[str, Any]:
         """Return live `PrefixTree` byte/hit/eviction statistics (with `prefix_disk` telemetry when enabled)."""
@@ -991,11 +1160,13 @@ class FastGemma4Engine:
         return out
 
     def _on_memory_shed(self, *_args: Any) -> None:
-        """Drop transient prefix/grammar/drafter buffers under Mach VM memory pressure."""
-        self._b1_slot_cache_buf = None
-        if hasattr(self, "_grammar_cache"):
-            self._grammar_cache.clear()
-        self.clear_session_drafters()
+        """Drop transient prefix/grammar/drafter buffers under Mach VM memory pressure (`fs-ae3e`)."""
+        with self._get_cache_lock():
+            self._b1_slot_cache_buf = None
+            gc_map = getattr(self, "_grammar_cache", None)
+            if gc_map is not None:
+                gc_map.clear()
+            self.clear_session_drafters()
         ptree = getattr(self, "prefix_tree", None)
         if ptree is not None and callable(getattr(ptree, "clear", None)):
             try:
@@ -1004,50 +1175,111 @@ class FastGemma4Engine:
                 pass
 
     def close(self) -> None:
-        self.mtp_drafter = None
-        self._mtp_drafter_auto_attempted = False
-        self._vision_model = None
-        self.clear_session_drafters()
-        self._b1_slot_cache_buf = None
-        ptree = getattr(self, "prefix_tree", None)
-        if ptree is not None:
-            flush_fn = getattr(ptree, "flush_to_disk", None)
-            if callable(flush_fn):
-                try:
-                    flush_fn()
-                except Exception:
-                    pass
-            ptree.clear()
-        self.release_ane_resources()
-        model = getattr(self, "model", None)
-        if model is not None:
-            if hasattr(model, "release_lazy_bf16_mlp_weights"):
-                model.release_lazy_bf16_mlp_weights()
-            if getattr(model, "_ple_mmap_i8", None) is not None:
-                model._ple_mmap_i8 = None  # type: ignore[attr-defined]
-            if getattr(model, "_ple_mmap_scales", None) is not None:
-                model._ple_mmap_scales = None  # type: ignore[attr-defined]
-        lifecycle = getattr(self, "_memory_lifecycle", None)
-        if lifecycle is not None:
-            lifecycle.close(clear_cache=True)
-            self._prev_cache_limit = None
-            self._prev_wired_limit = None
-            return
-        prev_cl = getattr(self, "_prev_cache_limit", None)
-        if prev_cl is not None:
-            set_cl = getattr(mx, "set_cache_limit", None)
-            if callable(set_cl):
-                try:
-                    set_cl(prev_cl)
-                except Exception:
-                    pass
-            self._prev_cache_limit = None
-        prev_wl = getattr(self, "_prev_wired_limit", None)
-        if prev_wl is not None:
-            restore_wired_limit(prev_wl, mx_mod=mx)
-            self._prev_wired_limit = None
-        if callable(getattr(mx, "clear_cache", None)):
-            mx.clear_cache()
+        with ExitStack() as cleanup:
+            # LIFO teardown: callbacks registered first execute last.
+            lifecycle = getattr(self, "_memory_lifecycle", None)
+            if lifecycle is not None:
+                def _close_lifecycle(lc: Any = lifecycle) -> None:
+                    lc.close(clear_cache=True)
+                    self._prev_cache_limit = None
+                    self._prev_wired_limit = None
+
+                cleanup.callback(_close_lifecycle)
+            else:
+                def _clear_mlx_cache() -> None:
+                    if callable(getattr(mx, "clear_cache", None)):
+                        mx.clear_cache()
+
+                def _restore_wired_legacy() -> None:
+                    prev_wl = getattr(self, "_prev_wired_limit", None)
+                    if prev_wl is not None:
+                        restore_wired_limit(prev_wl, mx_mod=mx)
+                        self._prev_wired_limit = None
+
+                def _restore_cache_legacy() -> None:
+                    prev_cl = getattr(self, "_prev_cache_limit", None)
+                    if prev_cl is not None:
+                        set_cl = getattr(mx, "set_cache_limit", None)
+                        if callable(set_cl):
+                            try:
+                                set_cl(prev_cl)
+                            except Exception:
+                                pass
+                        self._prev_cache_limit = None
+
+                cleanup.callback(_clear_mlx_cache)
+                cleanup.callback(_restore_wired_legacy)
+                cleanup.callback(_restore_cache_legacy)
+
+            cleanup.callback(gc.collect)
+
+            model = getattr(self, "model", None)
+            if model is not None:
+                close_model = getattr(model, "close", None)
+                if callable(close_model):
+                    cleanup.callback(close_model)
+
+                def _release_model_lazy_and_ple(m: Any = model) -> None:
+                    try:
+                        rel_mlp = getattr(m, "release_lazy_bf16_mlp_weights", None)
+                        if callable(rel_mlp):
+                            rel_mlp()
+                    finally:
+                        if getattr(m, "_ple_mmap_i8", None) is not None:
+                            m._ple_mmap_i8 = None  # type: ignore[attr-defined]
+                        if getattr(m, "_ple_mmap_scales", None) is not None:
+                            m._ple_mmap_scales = None  # type: ignore[attr-defined]
+
+                cleanup.callback(_release_model_lazy_and_ple)
+
+            cleanup.callback(self.release_ane_resources)
+
+            ptree = getattr(self, "prefix_tree", None)
+            seen_store_ids: set[int] = set()
+            for cand_store in (
+                getattr(self, "prefix_disk_store", None),
+                getattr(ptree, "disk_store", None) if ptree is not None else None,
+            ):
+                if cand_store is None or id(cand_store) in seen_store_ids:
+                    continue
+                seen_store_ids.add(id(cand_store))
+                close_pds = getattr(cand_store, "close", None)
+                if callable(close_pds):
+                    def _close_disk_store(store: Any = cand_store, fn: Any = close_pds) -> None:
+                        closed_ids = getattr(self, "_closed_disk_store_ids", None)
+                        if closed_ids is None:
+                            closed_ids = set()
+                            self._closed_disk_store_ids = closed_ids
+                        if id(store) not in closed_ids:
+                            fn()
+                            closed_ids.add(id(store))
+
+                    cleanup.callback(_close_disk_store)
+
+            def _clear_local_caches() -> None:
+                with self._get_cache_lock():
+                    self.mtp_drafter = None
+                    self._mtp_drafter_auto_attempted = False
+                    self._vision_model = None
+                    self.clear_session_drafters()
+                    self._b1_slot_cache_buf = None
+                    gc_map = getattr(self, "_grammar_cache", None)
+                    if gc_map is not None:
+                        gc_map.clear()
+
+            cleanup.callback(_clear_local_caches)
+
+            if ptree is not None:
+                cleanup.callback(ptree.clear)
+                flush_fn = getattr(ptree, "flush_to_disk", None)
+                if callable(flush_fn):
+                    def _flush_tree_best_effort(fn: Any = flush_fn) -> None:
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+
+                    cleanup.callback(_flush_tree_best_effort)
 
     def _ensure_ane_ready(self) -> tuple[AnePrefixRunner, np.ndarray, np.ndarray]:
         if not self.ane_available or self._ane_bundle is None:
@@ -1092,16 +1324,43 @@ class FastGemma4Engine:
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
+        unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
     ) -> GrammarHelper:
         """Use fixed colon-space separators by default, False for minified JSON, or True for flexible whitespace."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
         eff_canon = bool(getattr(self, "canon_bpe_tier_a", True)) if canon_bpe_tier_a is None else bool(canon_bpe_tier_a)
-        key = _normalize_schema_key(
+        eff_unordered = unordered_object_keys
+        base_key = _normalize_schema_key(
             json_schema,
             whitespace_flexible,
             max_whitespace_run,
             canon_bpe_tier_a=eff_canon,
+            unordered_object_keys=eff_unordered,
         )
-        gh = self._grammar_cache.get(key)
+        if isinstance(max_tokens, bool):
+            raise ValueError(f"max_tokens must be an integer or None, got {max_tokens!r}")
+        eff_max_tokens = None if max_tokens is None else int(max_tokens)
+        eff_fst = bool(finite_set_trie)
+        model_obj = getattr(self, "model", None)
+        has_full_vocab_fb = bool(
+            getattr(model_obj, "_cold_lm_head", None) is not None
+            or getattr(model_obj, "has_full_vocab_fallback", False)
+        )
+        key: Any = (
+            base_key
+            if (eff_max_tokens is None and not eff_fst)
+            else (
+                (*base_key, eff_max_tokens, eff_fst, True)
+                if (has_full_vocab_fb and eff_max_tokens is not None)
+                else (*base_key, eff_max_tokens, eff_fst)
+            )
+        )
+        with self._get_cache_lock():
+            gc_map = getattr(self, "_grammar_cache", None)
+            gh = gc_map.get(key) if gc_map is not None else None
         if gh is None:
             gh = GrammarHelper(
                 self.tokenizer,
@@ -1110,8 +1369,20 @@ class FastGemma4Engine:
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
                 canon_bpe_tier_a=eff_canon,
+                unordered_object_keys=eff_unordered,
+                max_tokens=eff_max_tokens,
+                finite_set_trie=eff_fst,
+                budget_full_vocab=has_full_vocab_fb,
             )
-            self._grammar_cache[key] = gh
+            with self._get_cache_lock():
+                gc_map = getattr(self, "_grammar_cache", None)
+                if gc_map is None:
+                    gc_map = {}
+                    self._grammar_cache = gc_map
+                existing_gh = gc_map.get(key)
+                if existing_gh is not None:
+                    return existing_gh
+                gc_map[key] = gh
         return gh
 
     _B1_SLOT_CACHE_CAP_QUANTUM: int = 256
@@ -1142,6 +1413,8 @@ class FastGemma4Engine:
         swa_ring_cap: int,
         kv_i8: bool,
         drain_slack: int = 16,
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_seq_len: int | None = None,
     ) -> dict[str, Any]:
         """Acquire a `B=1` slot KV cache, reusing a single pooled buffer when layout & capacity match."""
         reuse_enabled = bool(getattr(self, "_reuse_b1_slot_cache", False))
@@ -1156,46 +1429,50 @@ class FastGemma4Engine:
             else self._B1_SLOT_CACHE_MAX_FULL_CAP
         )
 
-        if reuse_enabled and "k_sys" in pkv and "v_sys" in pkv:
-            buf = getattr(self, "_b1_slot_cache_buf", None)
-            if (
-                buf is not None
-                and "k_sys" in buf
-                and "v_sys" in buf
-                and int(buf.get("batch_size", 0)) == 1
-                and int(buf.get("swa_cap", 0)) == req_swa_cap
-                and bool(buf.get("kv_i8", False)) == req_kv_i8
-                and int(buf.get("full_cap", 0)) >= req_full_cap
-                and bool(buf.get("layers"))
-            ):
+        buf: dict[str, Any] | None = None
+        with self._get_cache_lock():
+            cand = getattr(self, "_b1_slot_cache_buf", None)
+            if cand is not None:
                 self._b1_slot_cache_buf = None
-                prev_l_sys = int(buf.get("l_sys", -1))
-                prev_doc_cap = int(buf.get("doc_cap_full", buf["full_cap"]))
-                new_l_sys = int(pkv["l_sys"])
-                phys_full_cap = int(buf["full_cap"])
-                new_doc_cap = max(req_doc_cap, phys_full_cap - req_slack)
-                if (prev_l_sys + prev_doc_cap >= 16384) != (new_l_sys + new_doc_cap >= 16384):
-                    mc = buf.get("meta_cache")
-                    if isinstance(mc, dict):
-                        mc.clear()
-                    else:
-                        buf["meta_cache"] = {}
-                buf["l_sys"] = new_l_sys
-                buf["k_sys"] = pkv["k_sys"]
-                buf["v_sys"] = pkv["v_sys"]
-                buf["doc_cap_full"] = new_doc_cap
-                buf["drain_slack"] = req_slack
-                buf.pop("_last_x_in", None)
-                buf.pop("_last_telemetry", None)
-                self._b1_slot_cache_hits = int(getattr(self, "_b1_slot_cache_hits", 0)) + 1
-                return buf
+                if reuse_enabled and kv_sketch_k is None and "k_sys" in pkv and "v_sys" in pkv:
+                    buf = cand
 
-        if getattr(self, "_b1_slot_cache_buf", None) is not None:
-            self._b1_slot_cache_buf = None
+        if (
+            buf is not None
+            and "k_sys" in buf
+            and "v_sys" in buf
+            and int(buf.get("batch_size", 0)) == 1
+            and int(buf.get("swa_cap", 0)) == req_swa_cap
+            and bool(buf.get("kv_i8", False)) == req_kv_i8
+            and buf.get("kv_sketch_k") is None
+            and int(buf.get("full_cap", 0)) >= req_full_cap
+            and bool(buf.get("layers"))
+        ):
+            prev_l_sys = int(buf.get("l_sys", -1))
+            prev_doc_cap = int(buf.get("doc_cap_full", buf["full_cap"]))
+            new_l_sys = int(pkv["l_sys"])
+            phys_full_cap = int(buf["full_cap"])
+            new_doc_cap = max(req_doc_cap, phys_full_cap - req_slack)
+            if (prev_l_sys + prev_doc_cap >= 16384) != (new_l_sys + new_doc_cap >= 16384):
+                mc = buf.get("meta_cache")
+                if isinstance(mc, dict):
+                    mc.clear()
+                else:
+                    buf["meta_cache"] = {}
+            buf["l_sys"] = new_l_sys
+            buf["k_sys"] = pkv["k_sys"]
+            buf["v_sys"] = pkv["v_sys"]
+            buf["doc_cap_full"] = new_doc_cap
+            buf["drain_slack"] = req_slack
+            buf.pop("_last_x_in", None)
+            buf.pop("_last_telemetry", None)
+            self._b1_slot_cache_hits = int(getattr(self, "_b1_slot_cache_hits", 0)) + 1
+            return buf
 
         alloc_doc_cap = req_doc_cap
         if (
             reuse_enabled
+            and kv_sketch_k is None
             and req_swa_cap <= self._max_b1_slot_cache_swa_cap()
             and req_full_cap <= max_full
         ):
@@ -1211,6 +1488,8 @@ class FastGemma4Engine:
             swa_ring_cap=req_swa_cap,
             kv_i8=req_kv_i8,
             drain_slack=req_slack,
+            kv_sketch_k=kv_sketch_k,
+            kv_sketch_min_seq_len=kv_sketch_min_seq_len,
         )
 
     def _release_b1_slot_cache(self, cache: dict[str, Any] | None) -> None:
@@ -1232,11 +1511,13 @@ class FastGemma4Engine:
         )
         if (
             int(cache.get("batch_size", 0)) == 1
+            and cache.get("kv_sketch_k") is None
             and int(cache.get("swa_cap", 0)) <= self._max_b1_slot_cache_swa_cap()
             and 0 < int(cache.get("full_cap", 0)) <= max_full
             and bool(cache.get("layers"))
         ):
-            self._b1_slot_cache_buf = cache
+            with self._get_cache_lock():
+                self._b1_slot_cache_buf = cache
 
     def _maybe_reclaim_wave_memory(
         self,
@@ -1270,12 +1551,15 @@ class FastGemma4Engine:
         return reclaimed
 
     def _can_use_prefix_tree(self) -> bool:
+        if not bool(getattr(self, "supports_prefix_cache", True)):
+            return False
         ptree = getattr(self, "prefix_tree", None)
         if ptree is None or int(getattr(ptree, "chunk_tokens", 0)) <= 0:
             return False
         m = getattr(self, "model", None)
         return bool(
             m is not None
+            and bool(getattr(m, "supports_prefix_cache", True))
             and int(getattr(m, "first_kv_shared", 0)) > 0
             and callable(getattr(m, "extend_prefix_kv", None))
         )
@@ -1390,14 +1674,16 @@ class FastGemma4Engine:
         *,
         sightings: int = 1,
         profile: str = "auto",
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Call `get_prefix_kv`, preserving compatibility with 1-arg test monkeypatches."""
-        if sightings == 1 and profile == "auto":
+        """Call `get_prefix_kv`, preserving compatibility with reduced-arg test monkeypatches."""
+        if sightings == 1 and profile == "auto" and session_id is None:
             return self.get_prefix_kv(sys_ids)
-        try:
-            return self.get_prefix_kv(sys_ids, sightings=sightings, profile=profile)
-        except TypeError:
-            return self.get_prefix_kv(sys_ids)
+        candidates: dict[str, Any] = {"sightings": sightings, "profile": profile}
+        if session_id is not None:
+            candidates["session_id"] = session_id
+        call_kw = _supported_call_kwargs(self.get_prefix_kv, candidates)
+        return self.get_prefix_kv(sys_ids, **call_kw)
 
     def get_prefix_kv(
         self,
@@ -1405,6 +1691,7 @@ class FastGemma4Engine:
         *,
         sightings: int = 1,
         profile: str = "auto",
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Resolve `pkv` via `fast_shared.PrefixTree` (LCP radix reuse, 2-hit admission, byte budget)."""
         ids_list = [int(x) for x in sys_ids]
@@ -1414,7 +1701,7 @@ class FastGemma4Engine:
             return self.model.prefill_prefix([])
         if not self._can_use_prefix_tree():
             if l_sys >= 512:
-                self._b1_slot_cache_buf = None
+                self._clear_b1_slot_cache_buf()
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
             return self.model.prefill_prefix(tuple(ids_list))
 
@@ -1423,7 +1710,7 @@ class FastGemma4Engine:
         ct = int(ptree.chunk_tokens)
         if l_sys < ct:
             if l_sys >= 512:
-                self._b1_slot_cache_buf = None
+                self._clear_b1_slot_cache_buf()
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
             return self.model.prefill_prefix(tuple(ids_list))
 
@@ -1432,6 +1719,13 @@ class FastGemma4Engine:
         match = ptree.match(ids_list, limit=limit, needs_snapshot=False)
         n_kv_layers = int(self.model.first_kv_shared)
         evicted_before = int(ptree.evicted_nodes)
+        pds_fallback = getattr(self, "prefix_disk_store", None)
+        use_pds_fallback = (
+            session_id is not None
+            and pds_fallback is not None
+            and getattr(ptree, "disk_store", None) is None
+            and callable(getattr(pds_fallback, "tag_session", None))
+        )
 
         def _make_publish_cb(start_parent: str | None) -> Callable[[int, int, list[mx.array], list[mx.array]], None]:
             state: dict[str, Any] = {"parent": start_parent, "stopped": False}
@@ -1449,21 +1743,32 @@ class FastGemma4Engine:
                     eval_bufs.extend((kc, vc))
                 if eval_bufs:
                     mx.eval(*eval_bufs)  # guard: allow-eval (detach PrefixTree chunk from full prefix buffer)
-                new_key = ptree.insert(
-                    parent=state["parent"],
-                    tokens=ids_list[s0:s1],
-                    depth=depth,
-                    chunk=tuple(chunk_layers),
-                )
+                ins_kw: dict[str, Any] = {
+                    "parent": state["parent"],
+                    "tokens": ids_list[s0:s1],
+                    "depth": depth,
+                    "chunk": tuple(chunk_layers),
+                }
+                if session_id is not None:
+                    ins_kw["session_id"] = session_id
+                new_key = ptree.insert(**ins_kw)
                 if new_key is None:
                     state["stopped"] = True
                 else:
+                    if use_pds_fallback:
+                        pds_fallback.tag_session(new_key, session_id)
                     state["parent"] = new_key
 
             return _on_chunk
 
         if not match.is_empty:
-            ptree.record(match, restored=True, count_for_circuit_breaker=True)
+            rec_kw: dict[str, Any] = {"restored": True, "count_for_circuit_breaker": True}
+            if session_id is not None:
+                rec_kw["session_id"] = session_id
+            ptree.record(match, **rec_kw)
+            if use_pds_fallback:
+                for mk in match.keys:
+                    pds_fallback.tag_session(mk, session_id)
             reused = int(match.reused_tokens)
             parent_pkv = self._build_pkv_from_match(match)
             if reused == l_sys:
@@ -1476,7 +1781,7 @@ class FastGemma4Engine:
                 else None
             )
             if (l_sys - reused) >= 512:
-                self._b1_slot_cache_buf = None
+                self._clear_b1_slot_cache_buf()
             pkv = self.model.extend_prefix_kv(
                 ids_list,
                 parent_pkv=parent_pkv,
@@ -1504,7 +1809,7 @@ class FastGemma4Engine:
         )
         publish_cb = _make_publish_cb(None) if should_write else None
         if l_sys >= 512:
-            self._b1_slot_cache_buf = None
+            self._clear_b1_slot_cache_buf()
         pkv = self.model.extend_prefix_kv(
             ids_list,
             parent_pkv=None,
@@ -1699,7 +2004,7 @@ class FastGemma4Engine:
         if variant == "w8" and not is_w8_bundle_calibrated(self._ane_ring_bundle):
             warnings.warn(
                 f"ANE ring bundle {self._ane_ring_bundle.name} is Linear-W8 without a domain-corpus/QAT "
-                "calibration manifest; use ane_ring_variant='fp16' "
+                "calibration manifest; use ane_ring_variant='fp16' or rebuild with `--awq-mse --calib-file ...` "
                 "to avoid repeat-loop regressions.",
                 UserWarning,
                 stacklevel=2,
@@ -2068,7 +2373,7 @@ class FastGemma4Engine:
         max_tokens: int = 512,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        seed: int = 42,
+        seed: int | None = 42,
         speculative: bool | None = None,
         use_chat_template: bool = True,
         enable_thinking: bool = False,
@@ -2077,9 +2382,18 @@ class FastGemma4Engine:
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         max_soft_tokens: int | None = None,
         ignore_eos: bool = False,
     ) -> GenerationItem:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        eff_max_tokens = int(max_tokens)
         eff_thinking = bool(enable_thinking)
         if not eff_thinking and json_schema is None:
             if reasoning_effort is not None and str(reasoning_effort).strip().lower() not in ("", "none", "skip", "off", "0"):
@@ -2088,7 +2402,7 @@ class FastGemma4Engine:
                 eff_thinking = True
 
         with self._gpu_lock:
-            self._b1_slot_cache_buf = None
+            self._clear_b1_slot_cache_buf()
             t_all0 = time.perf_counter()
             prompt_ids, inputs_embeds, vision_sec, vis_toks = self._prepare_multimodal_prefill(
                 prompt,
@@ -2098,12 +2412,15 @@ class FastGemma4Engine:
                 enable_thinking=eff_thinking,
                 max_soft_tokens=max_soft_tokens,
             )
+            grammar_opt_kw: dict[str, Any] = {"max_tokens": eff_max_tokens} if budget_closure else {}
             grammar = (
                 self.get_grammar(
                     json_schema,
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                     canon_bpe_tier_a=canon_bpe_tier_a,
+                    unordered_object_keys=unordered_object_keys,
+                    **grammar_opt_kw,
                 )
                 if json_schema is not None
                 else None
@@ -2184,11 +2501,16 @@ class FastGemma4Engine:
                             max_tokens=int(max_tokens),
                             temperature=float(temperature),
                             top_p=float(top_p),
-                            seed=int(seed),
+                            seed=(
+                                0
+                                if (getattr(self, "deterministic", False) and seed is None)
+                                else (42 if seed is None else int(seed))
+                            ),
                             compact=False,
                             tail_handoff_b=0,
                             enable_ff_jump=True,
                             decode_fn=self._loop_decode_fn(),
+                            deterministic=bool(getattr(self, "deterministic", False)),
                         )
                 except _MultimodalLoopAbort as abort:
                     used_mtp = bool(mtp_drafter is not None and cache.get("_last_x_in") is not None)
@@ -2275,7 +2597,7 @@ class FastGemma4Engine:
         max_tokens: int = 512,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        seed: int = 42,
+        seed: int | None = 42,
         batch_size: int | None = None,
         speculative: bool | None = None,
         use_chat_template: bool = True,
@@ -2285,6 +2607,8 @@ class FastGemma4Engine:
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         max_soft_tokens: int | None = None,
         kv_i8: bool | None = None,
         collect_telemetry: bool = False,
@@ -2292,6 +2616,13 @@ class FastGemma4Engine:
         ignore_eos: bool = False,
     ) -> GenerationBatchResult:
         """Execute batched continuous multimodal rolling (`n >= 2`) or `B=1` MTP (`n == 1` / `batch_size == 1`)."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        eff_max_tokens = int(max_tokens)
         if len(images_list) != len(prompts):
             raise ValueError(f"Mismatched images_list={len(images_list)} vs prompts={len(prompts)}")
         if per_doc_grammars is not None and len(per_doc_grammars) != len(prompts):
@@ -2316,6 +2647,12 @@ class FastGemma4Engine:
                 eff_thinking = True
             elif reasoning_budget is not None and int(reasoning_budget) > 0:
                 eff_thinking = True
+
+        eff_mm_seed = (
+            0
+            if (getattr(self, "deterministic", False) and seed is None)
+            else (42 if seed is None else int(seed))
+        )
 
         # Fall back to single-item path for n=1, explicit batch_size=1, sampling, or mixed empty-image batches.
         if (
@@ -2344,7 +2681,7 @@ class FastGemma4Engine:
                         max_tokens=max_tokens,
                         temperature=temperature,
                         top_p=top_p,
-                        seed=seed + idx,
+                        seed=eff_mm_seed + idx,
                         speculative=speculative,
                         use_chat_template=use_chat_template,
                         enable_thinking=eff_thinking,
@@ -2353,6 +2690,8 @@ class FastGemma4Engine:
                         whitespace_flexible=whitespace_flexible,
                         max_whitespace_run=max_whitespace_run,
                         canon_bpe_tier_a=canon_bpe_tier_a,
+                        unordered_object_keys=unordered_object_keys,
+                        budget_closure=budget_closure,
                         max_soft_tokens=max_soft_tokens,
                         ignore_eos=ignore_eos,
                     )
@@ -2368,7 +2707,7 @@ class FastGemma4Engine:
                         max_tokens=max_tokens,
                         temperature=temperature,
                         top_p=top_p,
-                        seed=seed + idx,
+                        seed=eff_mm_seed + idx,
                         speculative=speculative,
                         use_chat_template=use_chat_template,
                         enable_thinking=eff_thinking,
@@ -2377,6 +2716,8 @@ class FastGemma4Engine:
                         whitespace_flexible=whitespace_flexible,
                         max_whitespace_run=max_whitespace_run,
                         canon_bpe_tier_a=canon_bpe_tier_a,
+                        unordered_object_keys=unordered_object_keys,
+                        budget_closure=budget_closure,
                         ignore_eos=ignore_eos,
                     )
                 items.append(it)
@@ -2411,7 +2752,7 @@ class FastGemma4Engine:
         from fast_shared.gemma4_vision import preprocess_gemma4_image
 
         with self._gpu_lock:
-            self._b1_slot_cache_buf = None
+            self._clear_b1_slot_cache_buf()
             t_all0 = time.perf_counter()
             vis = self._ensure_vision_model()
             boi_id = int(getattr(vis.cfg, "boi_token_id", getattr(self.model, "boi_token_id", 255999)))
@@ -2452,12 +2793,15 @@ class FastGemma4Engine:
                 mx.eval(*flat_feats)
             vision_sec = time.perf_counter() - tv0
 
+            mm_gram_opt_kw: dict[str, Any] = {"max_tokens": eff_max_tokens} if budget_closure else {}
             grammar = (
                 self.get_grammar(
                     json_schema,
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                     canon_bpe_tier_a=canon_bpe_tier_a,
+                    unordered_object_keys=unordered_object_keys,
+                    **mm_gram_opt_kw,
                 )
                 if (json_schema is not None and per_doc_grammars is None)
                 else None
@@ -2475,6 +2819,8 @@ class FastGemma4Engine:
                                 whitespace_flexible=whitespace_flexible,
                                 max_whitespace_run=max_whitespace_run,
                                 canon_bpe_tier_a=canon_bpe_tier_a,
+                                unordered_object_keys=unordered_object_keys,
+                                **mm_gram_opt_kw,
                             )
                         )
                     else:
@@ -2717,7 +3063,11 @@ class FastGemma4Engine:
                         )
                     )
                 )
-                mm_suf_dr = None if mm_spec_mode == "mtp" else self._resolve_session_suffix_drafter()[0]
+                mm_suf_dr = (
+                    None
+                    if (mm_spec_mode == "mtp" or getattr(self, "deterministic", False))
+                    else self._resolve_session_suffix_drafter()[0]
+                )
                 roll_extra_kw["mtp_drafter"] = mm_mtp_dr
                 roll_extra_kw["mtp_drafter_fn"] = mm_mtp_fn
                 roll_extra_kw["suffix_drafter"] = mm_suf_dr
@@ -2741,10 +3091,11 @@ class FastGemma4Engine:
                     kv_i8=eff_kv_i8,
                     temperature=0.0,
                     top_p=float(top_p),
-                    seed=int(seed),
+                    seed=eff_mm_seed,
                     per_doc_grammars=resolved_grammars,
                     use_ane_ring=False,
                     decode_fn=self._loop_decode_fn(),
+                    deterministic=bool(getattr(self, "deterministic", False)),
                     **roll_extra_kw,
                 )
             finally:
@@ -2852,7 +3203,7 @@ class FastGemma4Engine:
         max_tokens: int = 512,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        seed: int = 42,
+        seed: int | None = 42,
         mode: str | None = None,
         speculative: bool | None = None,
         use_chat_template: bool = True,
@@ -2865,6 +3216,8 @@ class FastGemma4Engine:
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         kv_i8: bool | str | None = None,
         profile: str | None = None,
         collect_telemetry: bool = False,
@@ -2877,6 +3230,12 @@ class FastGemma4Engine:
         cascade_hysteresis_k0: int | None = None,
         ignore_eos: bool = False,
     ) -> GenerationItem:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
         if images:
             return self._generate_multimodal(
                 prompt,
@@ -2895,6 +3254,8 @@ class FastGemma4Engine:
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
                 canon_bpe_tier_a=canon_bpe_tier_a,
+                unordered_object_keys=unordered_object_keys,
+                budget_closure=budget_closure,
                 max_soft_tokens=max_soft_tokens,
                 ignore_eos=ignore_eos,
             )
@@ -2918,6 +3279,8 @@ class FastGemma4Engine:
             whitespace_flexible=whitespace_flexible,
             max_whitespace_run=max_whitespace_run,
             canon_bpe_tier_a=canon_bpe_tier_a,
+            unordered_object_keys=unordered_object_keys,
+            budget_closure=budget_closure,
             kv_i8=kv_i8,
             profile=profile,
             collect_telemetry=collect_telemetry,
@@ -2960,7 +3323,7 @@ class FastGemma4Engine:
         temperature: float = 0.0,
         **kwargs: Any,
     ) -> GenerationItem:
-        """Joint image+transcript schema-constrained KIE (`fast_gemma4.kie`,."""
+        """Joint image+transcript schema-constrained KIE (`fast_gemma4.kie`, `fs-nglf`)."""
         from .kie import build_joint_kie_prompt
 
         joint_prompt = build_joint_kie_prompt(task_prompt, transcript)
@@ -2986,7 +3349,12 @@ class FastGemma4Engine:
         rope_mode: str = "auto",
         candidate_ids: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        """Single-pass block-isolated `[State | Q_1 | ... | Q_K]` scoring on Gemma-4 (`fast_gemma4.block_isolated`,."""
+        """Single-pass block-isolated `[State | Q_1 | ... | Q_K]` scoring on Gemma-4 (`fast_gemma4.block_isolated`, `fs-lscu`).
+
+        When `candidate_ids` is supplied (and `return_logits=True`), projects only the `K` requested token rows
+        via `O(K)` candidate slicing instead of all `262,144` vocab rows, keeping 100% backward compatibility
+        when `candidate_ids is None`.
+        """
         from .block_isolated import prefill_block_isolated_gemma4
 
         if not questions:
@@ -3427,7 +3795,7 @@ class FastGemma4Engine:
         enable_thinking: bool,
         use_proud_adapter: bool,
     ) -> tuple[Any | None, Any | None]:
-        """Activate reversible batch-scoped playbook & PROUD adapters,."""
+        """Activate reversible batch-scoped playbook & PROUD adapters (`fs-bdfx`, `fs-6d0m`)."""
         pb_gate = getattr(self, "playbook_gate", None)
         pb_decision = None
         if pb_gate is not None:
@@ -3452,6 +3820,23 @@ class FastGemma4Engine:
                 pb_gate.unmerge_after_batch()
             pb_gate.bundle.set_enabled(False)
 
+    @staticmethod
+    def _validate_locality_args(
+        sort_by_length: Any,
+        locality_order: Any,
+    ) -> None:
+        if not isinstance(sort_by_length, bool):
+            raise ValueError(f"sort_by_length must be a bool, got {sort_by_length!r}")
+        if not isinstance(locality_order, str) or locality_order not in (
+            "off",
+            "token_svd",
+            "auto",
+        ):
+            raise ValueError(
+                "locality_order must be one of ('off', 'token_svd', 'auto'), "
+                f"got {locality_order!r}"
+            )
+
     def run_rolling(
         self,
         *,
@@ -3465,10 +3850,11 @@ class FastGemma4Engine:
         group_size: int = 16,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        seed: int = 42,
+        seed: int | None = 42,
         gh: Any = None,
         per_doc_grammars: Sequence[Any] | None = None,
         sort_by_length: bool = True,
+        locality_order: Literal["off", "token_svd", "auto"] = "off",
         kv_i8: bool | str | None = None,
         use_ane_ring: bool | str = False,
         ane_cohort_size: int = 16,
@@ -3481,8 +3867,9 @@ class FastGemma4Engine:
         **_compat_kwargs: Any,
     ) -> dict[str, Any]:
         """Thread-safe GPU (+ optional Hybrid ANE) rolling decode entrypoint."""
+        self._validate_locality_args(sort_by_length, locality_order)
         with self._gpu_lock:
-            self._b1_slot_cache_buf = None
+            self._clear_b1_slot_cache_buf()
             pkv = (
                 self._resolve_prefix_kv(sys_ids, sightings=max(1, len(suf_ids_list)))
                 if cache_prefix
@@ -3555,7 +3942,9 @@ class FastGemma4Engine:
                             )
                         )
                     )
-                if "suffix_drafter" in _compat_kwargs:
+                if getattr(self, "deterministic", False):
+                    r_suf_dr = None
+                elif "suffix_drafter" in _compat_kwargs:
                     r_suf_dr = _compat_kwargs["suffix_drafter"]
                 elif r_spec_mode == "mtp":
                     r_suf_dr = None
@@ -3567,12 +3956,41 @@ class FastGemma4Engine:
                 extra_kw["b1_mtp_handoff"] = True
             else:
                 extra_kw["b1_mtp_handoff"] = False
-            return run_decode_rolling(
+            eff_roll_seed = 0 if (getattr(self, "deterministic", False) and seed is None) else seed
+            loc_sched = None
+            eff_suf_ids_list: Sequence[Sequence[int]] = suf_ids_list
+            eff_gh = gh
+            eff_per_doc_grammars = per_doc_grammars
+            eff_sort_by_length = sort_by_length
+            if locality_order in ("token_svd", "auto") and len(suf_ids_list) >= 2:
+                from fast_shared.batch_locality import (
+                    apply_batch_order,
+                    restore_batch_order,
+                    schedule_token_batch_locality,
+                )
+
+                loc_seqs = _strip_shared_token_prefix(suf_ids_list)
+                loc_sched = schedule_token_batch_locality(
+                    loc_seqs,
+                    lengths=[len(s) for s in suf_ids_list],
+                    mode="rolling_envelope_tsp",
+                    batch_size=max(1, min(eff_b_slots, len(suf_ids_list))),
+                    seed=int(eff_roll_seed) if (eff_roll_seed is not None and int(eff_roll_seed) >= 0) else 0,
+                )
+                eff_suf_ids_list = apply_batch_order(suf_ids_list, loc_sched)
+                eff_gh = _wrap_doc_indexed_grammar(gh, loc_sched.order)
+                if per_doc_grammars is not None and len(per_doc_grammars) == len(suf_ids_list):
+                    eff_per_doc_grammars = [
+                        _wrap_doc_indexed_grammar(g, loc_sched.order)
+                        for g in apply_batch_order(per_doc_grammars, loc_sched)
+                    ]
+                eff_sort_by_length = False
+            roll_out = run_decode_rolling(
                 self.model,
                 self.tokenizer.stop_token_ids,
-                gh,
+                eff_gh,
                 pkv,
-                suf_ids_list,
+                eff_suf_ids_list,
                 max_tokens=max_tokens,
                 b_slots=eff_b_slots,
                 refill_min=refill_min,
@@ -3580,19 +3998,28 @@ class FastGemma4Engine:
                 group_size=group_size,
                 temperature=temperature,
                 top_p=top_p,
-                seed=seed,
-                sort_by_length=sort_by_length,
+                seed=eff_roll_seed,
+                sort_by_length=eff_sort_by_length,
                 kv_i8=eff_kv_i8,
                 doc_cap_full=doc_cap_full,
-                per_doc_grammars=per_doc_grammars,
+                per_doc_grammars=eff_per_doc_grammars,
                 use_ane_ring=use_ane_ring if ring is not None else False,
                 ane_ring=ring,
                 ane_cohort_size=ane_cohort_size,
                 enable_ff_jump=enable_ff_jump,
                 ane_ring_variant=self._effective_ane_ring_variant(),
+                deterministic=bool(getattr(self, "deterministic", False)),
                 decode_fn=self._loop_decode_fn(),
                 **extra_kw,
             )
+            if loc_sched is not None:
+                n_suf = len(suf_ids_list)
+                for key in ("gen_toks", "valid_schemas", "per_item_json_layout", "telemetry"):
+                    val = roll_out.get(key)
+                    if isinstance(val, list) and len(val) == n_suf:
+                        roll_out[key] = restore_batch_order(val, loc_sched)
+                roll_out["locality_order"] = locality_order
+            return roll_out
 
     def _generate_two_pass_bounded_thinking(
         self,
@@ -3603,7 +4030,7 @@ class FastGemma4Engine:
         answer_budget: int,
         temperature: float,
         top_p: float,
-        seed: int,
+        seed: int | None,
         mode: str | None,
         speculative: bool | None,
         batch_size: int | None,
@@ -3618,6 +4045,9 @@ class FastGemma4Engine:
         auto_answer_reserve_applied: bool = False,
         speculative_mode: str = "auto",
         cascade_hysteresis_k0: int = 1,
+        session_id: str | None = None,
+        sort_by_length: bool = True,
+        locality_order: Literal["off", "token_svd", "auto"] = "off",
     ) -> GenerationBatchResult:
         """Run rolling Pass-1 thinking up to `thinking_budget`, then close unclosed `<|channel>` and decode `answer_budget`."""
         t0 = time.perf_counter()
@@ -3655,6 +4085,9 @@ class FastGemma4Engine:
             enable_ff_jump=enable_ff_jump,
             kv_i8=kv_i8,
             profile=profile,
+            session_id=session_id,
+            sort_by_length=sort_by_length,
+            locality_order=locality_order,
         )
 
         open_id = getattr(self.tokenizer, "channel_open_id", None)
@@ -3727,6 +4160,8 @@ class FastGemma4Engine:
                 cache_prefix=(len(pass2_indices) > 1),
                 speculative=speculative,
                 speculative_mode=speculative_mode,
+                sort_by_length=sort_by_length,
+                locality_order=locality_order,
             )
             backends = [name for key, name in (("b1_suffix_handoffs", "session_suffix_linear"),
                                                  ("b1_mtp_handoffs", "mtp")) if roll2.get(key)]
@@ -3819,7 +4254,7 @@ class FastGemma4Engine:
         max_tokens: int = 512,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        seed: int = 42,
+        seed: int | None = 42,
         mode: str | None = None,
         speculative: bool | None = None,
         batch_size: int | None = None,
@@ -3834,6 +4269,8 @@ class FastGemma4Engine:
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
         images_list: Sequence[Sequence[Any] | Any | None] | None = None,
         max_soft_tokens: int | None = None,
@@ -3851,7 +4288,16 @@ class FastGemma4Engine:
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
         ignore_eos: bool = False,
+        sort_by_length: bool = True,
+        locality_order: Literal["off", "token_svd", "auto"] = "off",
     ) -> GenerationBatchResult:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        self._validate_locality_args(sort_by_length, locality_order)
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
         if not prompts:
             return GenerationBatchResult(items=[], stats={"docs_per_sec": 0.0, "decode_tok_s": 0.0})
 
@@ -3883,6 +4329,8 @@ class FastGemma4Engine:
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
                 canon_bpe_tier_a=canon_bpe_tier_a,
+                unordered_object_keys=unordered_object_keys,
+                budget_closure=budget_closure,
                 per_doc_grammars=per_doc_grammars,
                 images_list=images_list,
                 max_soft_tokens=max_soft_tokens,
@@ -3898,6 +4346,8 @@ class FastGemma4Engine:
                 speculative_mode=speculative_mode,
                 cascade_hysteresis_k0=cascade_hysteresis_k0,
                 ignore_eos=ignore_eos,
+                sort_by_length=sort_by_length,
+                locality_order=locality_order,
             )
         finally:
             self._exit_batch_adapters(pb_gate, pr_rt)
@@ -3911,7 +4361,7 @@ class FastGemma4Engine:
         max_tokens: int = 512,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        seed: int = 42,
+        seed: int | None = 42,
         mode: str | None = None,
         speculative: bool | None = None,
         batch_size: int | None = None,
@@ -3926,6 +4376,8 @@ class FastGemma4Engine:
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
         images_list: Sequence[Sequence[Any] | Any | None] | None = None,
         max_soft_tokens: int | None = None,
@@ -3941,7 +4393,17 @@ class FastGemma4Engine:
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
         ignore_eos: bool = False,
+        sort_by_length: bool = True,
+        locality_order: Literal["off", "token_svd", "auto"] = "off",
     ) -> GenerationBatchResult:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        self._validate_locality_args(sort_by_length, locality_order)
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        eff_max_tokens = int(max_tokens)
 
         if images_list is not None:
             if len(images_list) != len(prompts):
@@ -3970,6 +4432,8 @@ class FastGemma4Engine:
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                     canon_bpe_tier_a=canon_bpe_tier_a,
+                    unordered_object_keys=unordered_object_keys,
+                    budget_closure=budget_closure,
                     max_soft_tokens=max_soft_tokens,
                     kv_i8=kv_i8 if isinstance(kv_i8, bool) else None,
                     collect_telemetry=collect_telemetry,
@@ -4070,6 +4534,9 @@ class FastGemma4Engine:
                 auto_answer_reserve_applied=auto_reserve_used,
                 speculative_mode=eff_spec_mode,
                 cascade_hysteresis_k0=eff_hysteresis_k0,
+                session_id=session_id,
+                sort_by_length=sort_by_length,
+                locality_order=locality_order,
             )
 
         with self._gpu_lock:
@@ -4081,12 +4548,15 @@ class FastGemma4Engine:
                 use_chat_template=use_chat_template,
                 enable_thinking=eff_thinking,
             )
+            gram_opt_kw: dict[str, Any] = {"max_tokens": eff_max_tokens} if budget_closure else {}
             grammar = (
                 self.get_grammar(
                     json_schema,
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                     canon_bpe_tier_a=canon_bpe_tier_a,
+                    unordered_object_keys=unordered_object_keys,
+                    **gram_opt_kw,
                 )
                 if (json_schema is not None and per_doc_grammars is None)
                 else None
@@ -4104,6 +4574,8 @@ class FastGemma4Engine:
                                 whitespace_flexible=whitespace_flexible,
                                 max_whitespace_run=max_whitespace_run,
                                 canon_bpe_tier_a=canon_bpe_tier_a,
+                                unordered_object_keys=unordered_object_keys,
+                                **gram_opt_kw,
                             )
                         )
                     else:
@@ -4140,7 +4612,10 @@ class FastGemma4Engine:
                         return []
                     up_fn = getattr(gd, "upfront_ff_for_doc", None)
                     return list(up_fn(i_doc)) if callable(up_fn) else list(getattr(gd, "upfront_ff", ()))
-                return list(grammar.upfront_ff) if grammar is not None else []
+                if grammar is not None:
+                    up_fn = getattr(grammar, "upfront_ff_for_doc", None)
+                    return list(up_fn(i_doc)) if callable(up_fn) else list(getattr(grammar, "upfront_ff", ()))
+                return []
 
             upfront_by_doc = [_upfront_for(i) for i in range(len(prompts))]
             bos_id = int(self.tokenizer.bos_token_id)
@@ -4171,8 +4646,16 @@ class FastGemma4Engine:
                     lcp = 0
 
             sys_ids = prompt_ids_list[0][:lcp]
+            single_session_id = session_id if len(prompts) == 1 else None
             t_pkv0 = time.perf_counter()
-            pkv = self._resolve_prefix_kv(sys_ids, sightings=len(prompts), profile=eff_profile)
+            resolve_candidates: dict[str, Any] = {
+                "sightings": len(prompts),
+                "profile": eff_profile,
+            }
+            if single_session_id is not None:
+                resolve_candidates["session_id"] = single_session_id
+            resolve_kw = _supported_call_kwargs(self._resolve_prefix_kv, resolve_candidates)
+            pkv = self._resolve_prefix_kv(sys_ids, **resolve_kw)
             pkv_sec = time.perf_counter() - t_pkv0
             prefix_stats = dict(getattr(self, "_last_prefix_stats", {}))
             full_prompts = [x + upfront_by_doc[i] for i, x in enumerate(prompt_ids_list)]
@@ -4201,8 +4684,10 @@ class FastGemma4Engine:
             )
             if ring_for_batch is not None:
                 use_ane = False
+            det_mode = bool(getattr(self, "deterministic", False))
+            eff_batch_seed = 0 if (det_mode and seed is None) else seed
             gov = getattr(self, "_memory_governor", None)
-            if gov is not None and wave_bs >= 1:
+            if (not det_mode) and gov is not None and wave_bs >= 1:
                 try:
                     wave_bs = max(
                         1,
@@ -4216,7 +4701,26 @@ class FastGemma4Engine:
                     )
                 except Exception:
                     pass
-            waves = [list(range(i0, min(n_docs, i0 + wave_bs))) for i0 in range(0, n_docs, wave_bs)]
+            loc_sched = None
+            if locality_order in ("token_svd", "auto") and n_docs >= 2:
+                from fast_shared.batch_locality import (
+                    apply_batch_order,
+                    restore_batch_order,
+                    schedule_token_batch_locality,
+                )
+
+                loc_seqs_inner = _strip_shared_token_prefix(suf_all)
+                loc_sched = schedule_token_batch_locality(
+                    loc_seqs_inner,
+                    lengths=[len(s) for s in suf_all],
+                    mode="rolling_envelope_tsp",
+                    batch_size=max(1, min(wave_bs, n_docs)),
+                    seed=int(seed) if (seed is not None and int(seed) >= 0) else 0,
+                )
+                loc_order = list(loc_sched.order)
+                waves = [loc_order[i0 : min(n_docs, i0 + wave_bs)] for i0 in range(0, n_docs, wave_bs)]
+            else:
+                waves = [list(range(i0, min(n_docs, i0 + wave_bs))) for i0 in range(0, n_docs, wave_bs)]
 
             all_gen_toks: list[list[int]] = [[] for _ in range(n_docs)]
             all_telemetry: list[list[dict[str, float]] | None] = [None for _ in range(n_docs)]
@@ -4266,13 +4770,14 @@ class FastGemma4Engine:
                     if getattr(self, "mtp_drafter", None) is not None
                     else should_use_speculative(eff_spec, use_ane, Bw, temperature)
                 )
+                w_grammar = _wrap_doc_indexed_grammar(grammar, tuple(w_indices))
                 if use_spec:
                     any_spec_used = True
                     w_prompts = [full_prompts[idx] for idx in w_indices]
                     return run_decode_prompt_lookup(
                         self.model,
                         eff_stop_ids,
-                        grammar,
+                        w_grammar,
                         lg0,
                         ob0,
                         cache,
@@ -4285,7 +4790,7 @@ class FastGemma4Engine:
                 dec_res = run_decode_batch(
                     self.model,
                     eff_stop_ids,
-                    grammar,
+                    w_grammar,
                     lg0,
                     ob0,
                     cache,
@@ -4293,12 +4798,13 @@ class FastGemma4Engine:
                     max_tokens=max_tokens,
                     temperature=temperature,
                     top_p=top_p,
-                    seed=seed,
+                    seed=eff_batch_seed,
                     compact=compact,
-                    tail_handoff_b=0 if eff_spec is False else 4,
+                    tail_handoff_b=0 if (eff_spec is False or det_mode) else 4,
                     doc_prompts=[suf_all[idx] for idx in w_indices],
                     enable_ff_jump=enable_ff_jump,
                     decode_fn=self._loop_decode_fn(),
+                    deterministic=det_mode,
                 )
                 if dec_res.get("used_speculative"):
                     any_spec_used = True
@@ -4343,7 +4849,7 @@ class FastGemma4Engine:
 
             used_ane_wave = use_ane and resolved_grammars is None and ring_for_batch is None
             if used_ane_wave:
-                self._b1_slot_cache_buf = None
+                self._clear_b1_slot_cache_buf()
                 ane_worker = self._get_ane_worker(sys_ids, pkv)
                 ane_cur = ane_worker.run_wave_cpu_ane([suf_all[i] for i in waves[0]])
                 for w_idx, w_docs in enumerate(waves):
@@ -4437,15 +4943,20 @@ class FastGemma4Engine:
                         )
                     )
                     reusable_b1_cache = False
-                    if mtp_drafter_w is not None and can_slot_mtp and should_use_suffix_mtp_cascade_b1(
-                        self.model,
-                        batch_w=Bw,
-                        use_ane=use_ane,
-                        temperature=temperature,
-                        speculative=eff_spec,
-                        mtp_drafter_active=True,
-                        speculative_mode=eff_spec_mode,
-                        has_session_context=has_session_ctx,
+                    if (
+                        (not det_mode)
+                        and mtp_drafter_w is not None
+                        and can_slot_mtp
+                        and should_use_suffix_mtp_cascade_b1(
+                            self.model,
+                            batch_w=Bw,
+                            use_ane=use_ane,
+                            temperature=temperature,
+                            speculative=eff_spec,
+                            mtp_drafter_active=True,
+                            speculative_mode=eff_spec_mode,
+                            has_session_context=has_session_ctx,
+                        )
                     ):
                         any_spec_used = True
                         actual_kv_i8_used = eff_kv_i8
@@ -4465,6 +4976,8 @@ class FastGemma4Engine:
                             swa_ring_cap=spec_swa_cap,
                             kv_i8=eff_kv_i8,
                             drain_slack=32,
+                            kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                            kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
                         )
                         reusable_b1_cache = True
                         tp0 = time.perf_counter()
@@ -4477,7 +4990,10 @@ class FastGemma4Engine:
                         )
                         ob0 = mx.array(next_offs, dtype=mx.int32)
                         tot_pre_sec += time.perf_counter() - tp0
-                        doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
+                        doc_g = _wrap_doc_indexed_grammar(
+                            w_doc_grammars[0] if w_doc_grammars is not None else grammar,
+                            (w_docs[0],),
+                        )
                         dec_res = run_decode_suffix_mtp_cascade_b1(
                             self.model,
                             eff_stop_ids,
@@ -4497,6 +5013,8 @@ class FastGemma4Engine:
                             preserve_session=keep_sess,
                             apple10_nax=_apple10_nax,
                             decode_fn=self._loop_decode_fn(),
+                            enable_mtp_breaker=(not det_mode),
+                            deterministic=det_mode,
                         )
                     elif mtp_drafter_w is not None and can_slot_mtp:
                         any_spec_used = True
@@ -4519,16 +5037,20 @@ class FastGemma4Engine:
                                 swa_ring_cap=mtp_swa_cap,
                                 kv_i8=eff_kv_i8,
                                 drain_slack=16,
+                                kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                                kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
                             )
                             reusable_b1_cache = True
                         else:
-                            self._b1_slot_cache_buf = None
+                            self._clear_b1_slot_cache_buf()
                             cache = self.model.make_slot_cache(
                                 pkv,
                                 batch_size=Bw,
                                 doc_cap_full=cap_full,
                                 swa_ring_cap=mtp_swa_cap,
                                 kv_i8=eff_kv_i8,
+                                kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                                kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
                             )
                         tp0 = time.perf_counter()
                         x_or_lg0, am0, next_offs = self.model.prefill_slots_lazy_lg(
@@ -4559,7 +5081,7 @@ class FastGemma4Engine:
                             apple10_nax=_apple10_nax,
                             decode_fn=self._loop_decode_fn(),
                         )
-                    elif should_use_session_suffix_b1(
+                    elif (not det_mode) and should_use_session_suffix_b1(
                         self.model,
                         batch_w=Bw,
                         use_ane=use_ane,
@@ -4585,6 +5107,8 @@ class FastGemma4Engine:
                             swa_ring_cap=spec_swa_cap,
                             kv_i8=eff_kv_i8,
                             drain_slack=32,
+                            kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                            kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
                         )
                         reusable_b1_cache = True
                         tp0 = time.perf_counter()
@@ -4597,7 +5121,10 @@ class FastGemma4Engine:
                         )
                         ob0 = mx.array(next_offs, dtype=mx.int32)
                         tot_pre_sec += time.perf_counter() - tp0
-                        doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
+                        doc_g = _wrap_doc_indexed_grammar(
+                            w_doc_grammars[0] if w_doc_grammars is not None else grammar,
+                            (w_docs[0],),
+                        )
                         dec_res = run_decode_session_suffix_b1(
                             self.model,
                             eff_stop_ids,
@@ -4615,7 +5142,7 @@ class FastGemma4Engine:
                             decode_fn=self._loop_decode_fn(),
                         )
                     else:
-                        self._b1_slot_cache_buf = None
+                        self._clear_b1_slot_cache_buf()
                         wave_swa_cap = (
                             min_swa
                             if cap_full <= self.model.window_size
@@ -4749,7 +5276,7 @@ class FastGemma4Engine:
                     peak_active_slots=max(map(len, waves)),
                 )
             else:
-                self._b1_slot_cache_buf = None
+                self._clear_b1_slot_cache_buf()
                 rolling_used = True
                 actual_kv_i8_used = eff_kv_i8
                 roll_slots = max(1, wave_bs)
@@ -4769,6 +5296,9 @@ class FastGemma4Engine:
                 if collect_telemetry or collect_valid_lse:
                     roll_extra_kw["collect_telemetry"] = bool(collect_telemetry)
                     roll_extra_kw["collect_valid_lse"] = bool(collect_valid_lse)
+                if getattr(self, "kv_sketch_k", None) is not None:
+                    roll_extra_kw["kv_sketch_k"] = getattr(self, "kv_sketch_k", None)
+                    roll_extra_kw["kv_sketch_min_seq_len"] = getattr(self, "kv_sketch_min_seq_len", None)
                 has_roll_schema = bool(
                     grammar is not None
                     or (resolved_grammars is not None and any(g is not None for g in resolved_grammars))
@@ -4794,41 +5324,81 @@ class FastGemma4Engine:
                             )
                         )
                     )
-                    g_suf_dr = None if eff_spec_mode == "mtp" else self._resolve_session_suffix_drafter()[0]
+                    g_suf_dr = (
+                        None
+                        if (eff_spec_mode == "mtp" or det_mode)
+                        else self._resolve_session_suffix_drafter()[0]
+                    )
                     roll_extra_kw["mtp_drafter"] = g_mtp_dr
                     roll_extra_kw["mtp_drafter_fn"] = g_mtp_fn
                     roll_extra_kw["suffix_drafter"] = g_suf_dr
                     roll_extra_kw["b1_mtp_handoff"] = True
                 else:
                     roll_extra_kw["b1_mtp_handoff"] = False
+                roll_suf_input = apply_batch_order(suf_all, loc_sched) if loc_sched is not None else suf_all
+                roll_grammar_input = (
+                    _wrap_doc_indexed_grammar(grammar, loc_sched.order)
+                    if loc_sched is not None
+                    else grammar
+                )
+                roll_grammars_input = (
+                    [
+                        _wrap_doc_indexed_grammar(g, loc_sched.order)
+                        for g in apply_batch_order(resolved_grammars, loc_sched)
+                    ]
+                    if (loc_sched is not None and resolved_grammars is not None)
+                    else resolved_grammars
+                )
+                roll_sort_by_length = False if loc_sched is not None else sort_by_length
                 roll_res = run_decode_rolling(
                     self.model,
                     eff_stop_ids,
-                    grammar,
+                    roll_grammar_input,
                     pkv,
-                    suf_all,
+                    roll_suf_input,
                     max_tokens=max_tokens,
                     b_slots=roll_slots,
                     swa_ring_cap=roll_swa_cap,
                     temperature=temperature,
                     top_p=top_p,
-                    seed=seed,
+                    seed=eff_batch_seed,
+                    sort_by_length=roll_sort_by_length,
                     kv_i8=eff_kv_i8,
-                    per_doc_grammars=resolved_grammars,
+                    per_doc_grammars=roll_grammars_input,
                     use_ane_ring=use_ane_ring if ring_for_batch is not None else False,
                     ane_ring=ring_for_batch,
                     ane_cohort_size=ane_cohort_size,
                     enable_ff_jump=enable_ff_jump,
                     ane_ring_variant=self._effective_ane_ring_variant(),
                     decode_fn=self._loop_decode_fn(),
+                    deterministic=det_mode,
                     **roll_extra_kw,
                 )
-                all_gen_toks = roll_res["gen_toks"]
+                all_gen_toks = (
+                    restore_batch_order(roll_res["gen_toks"], loc_sched)
+                    if loc_sched is not None
+                    else roll_res["gen_toks"]
+                )
                 roll_telem = roll_res.get("telemetry")
                 if roll_telem is not None:
+                    if loc_sched is not None and len(roll_telem) == n_docs:
+                        roll_telem = restore_batch_order(roll_telem, loc_sched)
                     for idx_t in range(min(n_docs, len(roll_telem))):
                         all_telemetry[idx_t] = roll_telem[idx_t]
                 roll_valid_schemas = roll_res.get("valid_schemas")
+                if (
+                    loc_sched is not None
+                    and roll_valid_schemas is not None
+                    and len(roll_valid_schemas) == n_docs
+                ):
+                    roll_valid_schemas = restore_batch_order(roll_valid_schemas, loc_sched)
+                roll_json_layout = roll_res.get("per_item_json_layout")
+                if (
+                    loc_sched is not None
+                    and isinstance(roll_json_layout, list)
+                    and len(roll_json_layout) == n_docs
+                ):
+                    roll_json_layout = restore_batch_order(roll_json_layout, loc_sched)
                 tot_pre_sec = roll_res["prefill_sec"]
                 tot_dec_sec = roll_res["decode_sec"]
                 tot_out_toks = roll_res["tot_out_tok"]
@@ -4836,7 +5406,7 @@ class FastGemma4Engine:
                 used_ane_ring_flag = bool(roll_res.get("used_ane_ring", False))
                 tot_mask_fallbacks = roll_res["mask_fallbacks"]
                 extra_roll_stats = {
-                    "per_item_json_layout": roll_res.get("per_item_json_layout"),
+                    "per_item_json_layout": roll_json_layout,
                     "slot_kv_i8": roll_res.get("slot_kv_i8"),
                     "b_slots": roll_res.get("b_slots"),
                     "peak_active_slots": roll_res.get("peak_active_slots"),
@@ -4863,6 +5433,9 @@ class FastGemma4Engine:
                     clear_mlx_on_small_batch=False,
                 )
 
+            if loc_sched is not None:
+                extra_roll_stats["locality_order"] = locality_order
+
             items: list[GenerationItem] = []
             valid_json_cnt = 0
             valid_schema_cnt = 0
@@ -4884,7 +5457,12 @@ class FastGemma4Engine:
                     if roll_valid_schemas is not None:
                         is_schema = bool(roll_valid_schemas[idx])
                     else:
-                        is_schema = bool(doc_g.validate_token_sequence(full_out_ids))
+                        val_doc_fn = getattr(doc_g, "validate_token_sequence_for_doc", None)
+                        is_schema = (
+                            bool(val_doc_fn(idx, full_out_ids))
+                            if callable(val_doc_fn)
+                            else bool(doc_g.validate_token_sequence(full_out_ids))
+                        )
                 if is_schema:
                     valid_schema_cnt += 1
                 finish_reason = "length" if len(g_toks) >= max_tokens and not (doc_g is not None and is_schema) else "stop"

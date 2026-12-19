@@ -1,4 +1,4 @@
-"""CPU unit tests + live non-sudo smoke for `fast_shared.agx_telemetry`, `hw_check`, `bench`, and `roofline`"""
+"""CPU unit tests + live non-sudo smoke for `fast_shared.agx_telemetry`, `hw_check`, `bench`, and `roofline` (`fs-ne5f`)."""
 
 from __future__ import annotations
 
@@ -382,7 +382,7 @@ def test_check_system_quiescence_fast_worker_parity_and_agx_settle_cpu(
     monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, **_kw: desktop_ps)
     assert bench.check_system_quiescence(agx_stats_reader=lambda: {"device_utilization_pct": 0}) == []
 
-
+    # 2. Above-threshold boundaries & Row-61 binary lists remain strictly fail-closed:
     #    WindowServer 80.0%, IDE helper 60.1%, browser 15.0%, non-UI language_server 50.0%,
     #    mediaanalysisd/photoanalysisd 12.0%, ANECompilerService 18.0%, arbitrary ffmpeg 45.0%.
     for pid, line in (
@@ -976,3 +976,4 @@ def test_roofline_slc_rotation_dual_engine_and_measure_dram_bw_cpu(
     assert out_bad["bw_sanity"]["ok"] is False
     assert out_bad["rows"][0]["bw_sanity_ok"] is False
     assert any("SUSPECT_DCE_OR_CACHE_HIT" in w for w in out_bad["bw_sanity"]["warnings"])
+

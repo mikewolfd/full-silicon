@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for Apple11 (M6), M5 Ultra, tri-cluster perflevel2, and Dual-ANE in fast-worker."""
+"""Pure-CPU unit tests for Apple11 (M6), M5 Ultra, tri-cluster perflevel2, and Dual-ANE in fast-worker (`fs-u3h6`)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from fast_worker.telemetry import (
 
 
 def test_fast_worker_bare_import_stays_pure_stdlib_under_10ms() -> None:
-    """Verify fast-worker remains 100% pure stdlib with < 10 ms bare import after edits."""
+    """Verify fast-worker remains 100% pure stdlib with < 10 ms bare import after fs-u3h6 edits."""
     src_dir = Path(__file__).resolve().parents[1] / "src"
     env = dict(os.environ)
     env["PYTHONPATH"] = str(src_dir)

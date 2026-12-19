@@ -1,8 +1,16 @@
-"""Zero-materialization fused `simdgroup_matrix` BF16 QSA indexer scorer."""
+"""Zero-materialization fused `simdgroup_matrix` BF16 QSA indexer scorer (`fs-ojyr`).
+
+Computes `sum_{h=0..3} ReLU(Q[b, h, t, :] @ pooled[b, n, :]^T) / sqrt(128)` with inline
+causal masking (`-inf` for `n >= complete[b, t]`) in a single Metal kernel launch across
+`B >= 1` (`grid.z = b`), loading each `[BN=64, D=128]` pooled BF16 key tile once into
+threadgroup SRAM across all 4 heads and never allocating the `[B, 4, T, N]` FP32 score tensor.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import math
 from typing import Any
@@ -27,6 +35,25 @@ QSA_INDEXER_METAL_MIN_BT: int = 64
 QSA_INDEXER_MAX_T_CHUNK: int = 256
 QSA_INDEXER_MAX_SCRATCH_BYTES: int = 8 * 1024 * 1024
 QSA_INDEXER_MAX_SCRATCH_CAP_BYTES: int = 128 * 1024 * 1024
+
+_QSA_INDEXER_DETERMINISTIC: ContextVar[bool] = ContextVar(
+    "_QSA_INDEXER_DETERMINISTIC", default=False
+)
+
+
+def is_qsa_indexer_deterministic() -> bool:
+    """Return True when the current execution context disables live UMA headroom scaling."""
+    return bool(_QSA_INDEXER_DETERMINISTIC.get())
+
+
+@contextmanager
+def qsa_indexer_deterministic_scope(enabled: bool = True) -> Iterator[None]:
+    """Pin QSA indexer scratch config to static host-bucket caps (zero live UMA probe)."""
+    tok = _QSA_INDEXER_DETERMINISTIC.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _QSA_INDEXER_DETERMINISTIC.reset(tok)
 
 _QSA_INDEXER_MIN_SCRATCH_BYTES: int = 4096
 _QSA_INDEXER_SCRATCH_STEP_BYTES: int = 8 * 1024 * 1024
@@ -57,8 +84,19 @@ def resolve_qsa_indexer_scratch_config(
     uma_headroom_bytes: int | None = None,
     used_bytes: int | None = None,
     available_bytes: int | None = None,
+    deterministic: bool | None = None,
 ) -> tuple[int, int]:
-    """Resolve `(max_scratch_bytes, max_t_chunk)` for chunked QSA indexer selection."""
+    """Resolve `(max_scratch_bytes, max_t_chunk)` for chunked QSA indexer selection (`fs-2bq2`).
+
+    Explicit integer overrides are validated (rejecting booleans/non-integers and values `< 1`)
+    and returned verbatim. When `max_scratch_bytes` is `None`, scales adaptively from the host
+    memory bucket and Two-Cap UMA headroom (`fast_shared.kv_quant.estimate_uma_headroom_bytes`),
+    using an `8 MiB` (`QSA_INDEXER_MAX_SCRATCH_BYTES`) floor on `<= 16 GB` hosts or under memory
+    pressure (so score scratch stays at `8 MiB` even if `headroom < 256 MiB`), and capping at
+    `32 MiB` (`24 GB`), `64 MiB` (`36 GB`), and `128 MiB` (`48 GB+`) so `T_c` stays `128–256`
+    through `512K` context on `36/48 GB` hosts while staying `<= headroom // 32` above the floor
+    (`<= ~2x` including `hist11` Top-K scratch, or `~6x` on the non-`hist11` `uint64` fallback).
+    """
     resolved_t = (
         QSA_INDEXER_MAX_T_CHUNK
         if max_t_chunk is None
@@ -95,6 +133,14 @@ def resolve_qsa_indexer_scratch_config(
 
     if bucket_cap <= QSA_INDEXER_MAX_SCRATCH_BYTES:
         return QSA_INDEXER_MAX_SCRATCH_BYTES, resolved_t
+
+    eff_det = (
+        bool(_QSA_INDEXER_DETERMINISTIC.get())
+        if deterministic is None
+        else bool(deterministic)
+    )
+    if eff_det and eff_headroom is None:
+        return bucket_cap, resolved_t
 
     if eff_headroom is not None:
         headroom = eff_headroom
@@ -639,7 +685,23 @@ def fused_qsa_indexer_select_topk_metal(
     max_complete: int | Sequence[int] | None = None,
     force_metal: bool = False,
 ) -> mx.array:
-    """Chunked (`T_c <= 256`) + causal upper-tile-skip + AttnEx streaming Top-K block selection,."""
+    """Chunked (`T_c <= 256`) + causal upper-tile-skip + AttnEx streaming Top-K block selection (`fs-1wj2`, `fs-2bq2`).
+
+    Prevents `[B, T, N]` (`16 GiB` at `128K`) FP32 score-matrix OOMs by bounding peak intermediate
+    indexer score scratch to `<= max_scratch_bytes` (when omitted, resolved adaptively from Two-Cap
+    UMA headroom via :func:`resolve_qsa_indexer_scratch_config`: `8 MiB`
+    `QSA_INDEXER_MAX_SCRATCH_BYTES` floor on `<= 16 GB` hosts or under memory pressure, up to
+    `32 MiB` on `24 GB`, `64 MiB` on `36 GB`, and `128 MiB` on `48 GB+`; `<= ~2x` including
+    `hist11` Top-K scratch, or `~6x` on the non-`hist11` `uint64` `argpartition` fallback, which
+    is weighted into pending-tile flushes). Assembles `[B, T, k]` strictly on device via tile
+    concatenation (zero per-tile GPU->CPU `np.asarray` copies) and avoids the upfront host read of
+    `complete` when counts are already supplied on host (`complete` as an `int`/sequence/`ndarray`).
+    When `complete` is an `mx.array`, callers may pass at most one of `complete_host` or
+    `max_complete` as **trusted host upper bounds** (`>= complete`) used solely for chunk sizing
+    and causal upper-tile skipping (exact masking still reads `complete`); passing either alongside
+    a non-`mx.array` `complete` raises `ValueError`. Preserves exact `stable_ties=True` Top-K block
+    parity across `B >= 1` and `L = 2K..1M+`.
+    """
     k_int = _require_int(k, "k", minimum=1)
     if stream_n_chunk is not None:
         eff_stream_n = _require_int(stream_n_chunk, "stream_n_chunk", minimum=1)
@@ -865,6 +927,8 @@ __all__ = [
     "QSA_INDEXER_MAX_SCRATCH_CAP_BYTES",
     "fused_qsa_indexer_score_and_mask_metal",
     "fused_qsa_indexer_select_topk_metal",
+    "is_qsa_indexer_deterministic",
+    "qsa_indexer_deterministic_scope",
     "resolve_qsa_indexer_scratch_config",
     "should_use_qsa_indexer_score_metal",
 ]

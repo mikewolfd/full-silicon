@@ -848,13 +848,19 @@ def precompute_mrope_trig(
 ) -> tuple[mx.array, mx.array]:
     """Compute `(cos, sin)` of shape `(B, 1, L, rot_dims // 2)` supporting int32 and fractional float32 MRoPE."""
     freq_dim = int(rot_dims) // 2
+    selector = compute_mrope_position_selector(mrope_section=mrope_section, freq_dim=freq_dim)
+    # position_ids_3d: (3, B, L) -> take(axis=0) -> (freq_dim, B, L) -> (B, L, freq_dim)
+    selected_pos = mx.take(position_ids_3d, selector, axis=0).transpose(1, 2, 0)
+    if mx.issubdtype(position_ids_3d.dtype, mx.integer):
+        from fast_shared.rope_q064 import cached_standard_rope_q064_u32_mx, rope_q064_cos_sin
+
+        w_u32 = cached_standard_rope_q064_u32_mx(int(rot_dims), float(rope_theta))
+        cos_a, sin_a = rope_q064_cos_sin(selected_pos, w_u32, out_dtype=dtype, per_freq=True)
+        return cos_a[:, None, :, :], sin_a[:, None, :, :]
     inv_freq = 1.0 / (
         float(rope_theta) ** (mx.arange(0, int(rot_dims), 2, dtype=mx.float32) / float(rot_dims))
     )
-    selector = compute_mrope_position_selector(mrope_section=mrope_section, freq_dim=freq_dim)
-    # position_ids_3d: (3, B, L) -> take(axis=0) -> (freq_dim, B, L) -> (B, L, freq_dim)
-    selected_pos = mx.take(position_ids_3d, selector, axis=0).transpose(1, 2, 0).astype(mx.float32)
-    angles = selected_pos * inv_freq[None, None, :]
+    angles = selected_pos.astype(mx.float32) * inv_freq[None, None, :]
     cos_a = mx.cos(angles)[:, None, :, :].astype(dtype)
     sin_a = mx.sin(angles)[:, None, :, :].astype(dtype)
     return cos_a, sin_a

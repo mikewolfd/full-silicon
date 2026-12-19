@@ -1,4 +1,4 @@
-"""Pure-CPU tests for fs-p12t Part A (BM25 MaxScore) and fs-xa2r (MmapTextStore)."""
+"""Pure-CPU tests for fs-p12t Part A (BM25 MaxScore), fs-xa2r (MmapTextStore) and fs-wjvp (lazy FSTX0001 text)."""
 
 from __future__ import annotations
 
@@ -728,8 +728,89 @@ def test_hybrid_pipeline_lazy_doc_texts_only_reads_topk(tmp_path: Path) -> None:
         )
 
 
+def test_hybrid_pipeline_lazy_seekable_text_store_inflates_only_topk_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fs-wjvp: a compressed FSTX0001 store stays lazy and hydrates the same text as eager input."""
+    from fast_search.seekable_text import SeekableTextStore, pack_seekable_text_store
+
+    rng = np.random.default_rng(2027)
+    n_docs, dim, target_doc, rerank_k = 250, 32, 137, 8
+    texts = [f"Standard commercial clause boilerplate paragraph {i} with café UTF-8." for i in range(n_docs)]
+    texts[target_doc] = "Section 9.4 Quantum Indemnification Override: exclusive remedy upon breach."
+    texts[3] = ""
+    vecs = rng.standard_normal((n_docs, dim)).astype(np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    q_vec = (0.75 * vecs[target_doc] + 0.25 * vecs[10]).astype(np.float32)
+    q_vec /= float(np.linalg.norm(q_vec))
+    dense = CompactRetrievalIndex(vecs, mode="fp32", use_neon=False)
+    bm25 = BM25Index(texts, cpu_backend="auto")
+    query = "Quantum Indemnification Override breach"
+
+    store_path = tmp_path / "lazy_250.fstx"
+    pack_seekable_text_store(
+        texts, store_path, frame_codec="deflate-raw-zdict", dict_trainer="python", frame_checksums=True
+    )
+    frames_read: list[int] = []
+    real_inflate = SeekableTextStore._inflate_frame
+
+    def _counting_inflate(self: SeekableTextStore, frame_idx: int) -> tuple[bytes, int]:
+        frames_read.append(int(frame_idx))
+        return real_inflate(self, frame_idx)
+
+    monkeypatch.setattr(SeekableTextStore, "_inflate_frame", _counting_inflate)
+
+    def _pipe(doc_texts: Any, neighbor_chars: int) -> HybridRetrievalPipeline:
+        return HybridRetrievalPipeline(
+            dense_index=dense,
+            bm25_index=bm25,
+            doc_texts=doc_texts,
+            reranker=_CountingFakeLayaBackend("Quantum Indemnification Override"),
+            rerank_top_k=rerank_k,
+            neighbor_context_chars=neighbor_chars,
+            allow_hybrid_r1_agree_bypass=False,
+        )
+
+    with SeekableTextStore.open(store_path) as store:
+        assert store.docs_per_frame == 8 and len(store) == n_docs
+        for neighbor_chars, max_frames in ((0, rerank_k), (80, 3 * rerank_k)):
+            eager = _pipe(texts, neighbor_chars)
+            lazy = _pipe(store, neighbor_chars)
+            assert lazy.doc_texts is store
+            frames_read.clear()
+            for mode in ("hybrid", "bm25", "dense"):
+                lazy.search(query, q_vec, k=10, mode=mode)
+            assert frames_read == []
+            he = eager.search_detailed(query, q_vec, k=5, mode="hybrid_rerank")
+            hl = lazy.search_detailed(query, q_vec, k=5, mode="hybrid_rerank")
+            assert [h.doc_idx for h in hl] == [h.doc_idx for h in he]
+            assert [h.score for h in hl] == pytest.approx([h.score for h in he], abs=1e-6)
+            assert he[0].doc_idx == target_doc
+            assert 0 < len(frames_read) <= max_frames < store.num_frames * 2
+            # Batched get_docs hydration must inflate every unique touched frame at most once
+            # (even when doc_idx and doc_idx +/- 1 neighbor context share the same f8 frame).
+            assert len(frames_read) == len(set(frames_read))
+
+        # Also verify unpatched native GIL-free libz batch hydration through HybridRetrievalPipeline
+        monkeypatch.undo()
+        eager_n = _pipe(texts, 80)
+        lazy_n = _pipe(store, 80)
+        he_n = eager_n.search_detailed(query, q_vec, k=5, mode="hybrid_rerank")
+        hl_n = lazy_n.search_detailed(query, q_vec, k=5, mode="hybrid_rerank")
+        assert [h.doc_idx for h in hl_n] == [h.doc_idx for h in he_n]
+        assert [h.score for h in hl_n] == pytest.approx([h.score for h in he_n], abs=1e-6)
+
+        monkeypatch.setattr(SeekableTextStore, "_inflate_frame", _counting_inflate)
+        frames_read.clear()
+        pipe_fc = HybridRetrievalPipeline.from_corpus(store, vectors=dense, cpu_backend="auto")
+        assert pipe_fc.doc_texts is store
+        # Building BM25 iterates the store once, inflating each frame exactly once.
+        assert sorted(frames_read) == list(range(store.num_frames))
+        assert pipe_fc.bm25_index.search(query, k=1)[0][0] == bm25.search(query, k=1)[0][0]
+
+
 def test_mmap_text_store_200k_lookup_latency_and_memory_reduction(tmp_path: Path) -> None:
-    """Report the 100 us lookup target and require at least 90% RAM reduction on 200K docs."""
+    """Verify fs-xa2r acceptance criteria: < 100 us top-20 lookup & >= 90% RAM reduction on 200K docs."""
     n_docs = 200_000
     store_path = tmp_path / "corpus_200k.bin"
     payload_pad = "lorem ipsum dolor sit amet consectetur adipiscing elit " * 8  # ~440 bytes
@@ -756,9 +837,7 @@ def test_mmap_text_store_200k_lookup_latency_and_memory_reduction(tmp_path: Path
             assert len(out) == 20
             timings_us.append(dt_us)
     med_us = float(np.median(timings_us))
-    if med_us >= 100.0:
-        import warnings
-        warnings.warn(f"Median top-20 lookup took {med_us:.1f} us against the 100 us target", stacklevel=1)
+    assert med_us < 100.0, f"Median top-20 MmapTextStore lookup took {med_us:.1f} us (>= 100 us)"
 
     # 2. Measure RSS & Python heap delta in clean isolated subprocesses (200K docs)
     probe_script = r"""

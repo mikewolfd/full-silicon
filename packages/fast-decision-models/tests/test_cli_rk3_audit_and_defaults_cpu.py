@@ -1,4 +1,4 @@
-"""Pure-CPU tests for CLI --audit-mode rk3_deep_faithfulness wiring, refit_command fix, lazy exports, and honest score backend defaults."""
+"""Pure-CPU tests for fs-8o3b: CLI --audit-mode rk3_deep_faithfulness wiring, refit_command fix, lazy exports, and honest score backend defaults."""
 
 from __future__ import annotations
 

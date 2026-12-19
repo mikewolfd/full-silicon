@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import ctypes
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import platform
 import subprocess
 import threading
 import time
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 import warnings
 
 try:
@@ -28,9 +29,20 @@ from fast_shared.embeddings import resolve_embedding_dim, set_mlx_cache_limit, t
 from fast_search.index import (
     EMB2_Q512_QR_VECTOR_SPACE,
     CompactRetrievalIndex,
+    CompressedCodec,
     IndexMode,
+    L5EncoderMode,
     WindowAgg,
+    _attach_compressed_metadata,
     _fn_accepts_kwarg,
+    _map_indices_to_doc_ids,
+    _normalize_and_validate_doc_metadata,
+    _resolve_compressed_target_dim,
+    _unwrap_compressed_index,
+    as_ivf_query_batch,
+    build_compressed_index as _build_compressed_index,
+    build_ivf_index as _build_ivf_index,
+    search_engine_compressed_vectors,
     validate_vector_space,
     validate_vector_space_match,
 )
@@ -417,7 +429,7 @@ VALID_EMB2_VECTOR_SPACES: frozenset[str] = frozenset({"auto", "mrl", "q512_qr", 
 
 
 def _normalize_emb2_vector_space(vector_space: str | None) -> tuple[str, str | None]:
-    """Normalize engine vector-space selector into `(mode, vector_space_tag)`."""
+    """Normalize engine vector-space selector into `(mode, vpack_vector_space_tag)`."""
     if vector_space is None or vector_space == "mrl":
         return "mrl", None
     if isinstance(vector_space, (bool, np.bool_)) or not isinstance(vector_space, str):
@@ -444,6 +456,142 @@ def _validate_q512_requested_dim(dim_val: int | None, *, param_name: str) -> Non
             f"vector_space='q512_qr' requires {param_name}={EMB2_SUBSPACE_DIM} (or None), "
             f"got {dim_val!r}"
         )
+
+
+# --- Multi-subquery search helpers (fs-c31k) ---
+# Keep this block identical in the BGE, EmbeddingGemma-2 and PPLX engines until it moves into
+# `fast_search.index`; packages/fast-pplx/tests/test_cluster_engines.py fails if the copies drift.
+
+
+def _encode_query_groups(
+    encode: Callable[[Any], np.ndarray], texts: Any, *, allow_empty_groups: bool = False
+) -> tuple[np.ndarray | list[np.ndarray], bool]:
+    """Encode `str | Sequence[str] | Sequence[Sequence[str]]` with one `encode` call.
+
+    Returns `(vectors, nested)`. Nested groups become `[G, L, D]` when every group holds `L`
+    strings and a ragged list of `[L_i, D]` arrays otherwise.
+    """
+    if isinstance(texts, str):
+        return encode(texts), False
+    seq = list(texts)
+    if not seq:
+        return encode(seq), False
+    if isinstance(seq[0], str):
+        if not all(isinstance(item, str) for item in seq):
+            raise TypeError("Pass flat query strings or nested Sequence[Sequence[str]] groups, not a mix")
+        return encode(seq), False
+    if any(isinstance(group, str) for group in seq):
+        raise TypeError("Pass flat query strings or nested Sequence[Sequence[str]] groups, not a mix")
+    groups = [list(group) for group in seq]
+    lens = [len(group) for group in groups]
+    if not allow_empty_groups and min(lens) == 0:
+        raise ValueError("Each multi-subquery group must contain at least one query string")
+    flat_texts = [text for group in groups for text in group]
+    if not all(isinstance(text, str) for text in flat_texts):
+        raise TypeError("Nested multi-subquery groups must contain only query strings")
+    flat = np.asarray(encode(flat_texts), dtype=np.float32)
+    if len(set(lens)) == 1:
+        return flat.reshape(len(groups), lens[0], flat.shape[-1]), True
+    return np.split(flat, np.cumsum(lens)[:-1]), True
+
+
+def _search_each_query(
+    search_one: Callable[[np.ndarray, Any], tuple[np.ndarray, np.ndarray]],
+    queries: np.ndarray | list[np.ndarray],
+    q_neg: np.ndarray | list[np.ndarray] | None = None,
+    *,
+    multivector_query: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Call `search_one(query, negatives)` per query, where a query is `[D]` or `[L, D]` subqueries.
+
+    `q_neg` is either per query (a ragged list, `[N, L_neg, D]`, or `[N, D]`) or shared by every
+    query (`[D]`, empty `[0, D]`, or `[L_neg, D]` clauses for a single query).
+    """
+    if isinstance(queries, np.ndarray) and queries.ndim not in (1, 2, 3):
+        raise ValueError(f"Query array must be 1D, 2D, or 3D, got shape {queries.shape}")
+    single = isinstance(queries, np.ndarray) and (
+        queries.ndim == 1 or (queries.ndim == 2 and multivector_query)
+    )
+    rows = [queries] if single else list(queries)
+    n = len(rows)
+    if isinstance(q_neg, np.ndarray) and q_neg.ndim not in (1, 2, 3):
+        raise ValueError(f"q_neg must be 1D, 2D, or 3D, got shape {q_neg.shape}")
+    if q_neg is None or (
+        isinstance(q_neg, np.ndarray)
+        and (q_neg.ndim == 1 or (q_neg.ndim == 2 and (n == 1 or int(q_neg.shape[0]) == 0)))
+    ):
+        negatives: list[Any] = [q_neg] * n
+    else:
+        negatives = list(q_neg)
+        if len(negatives) != n:
+            raise ValueError(f"q_neg batch size ({len(negatives)}) != queries len ({n})")
+    hits = [search_one(q, neg) for q, neg in zip(rows, negatives)]
+    ids = np.stack([hit[0] for hit in hits])
+    scores = np.stack([hit[1] for hit in hits])
+    return (ids[0], scores[0]) if single else (ids, scores)
+
+
+def _search_compressed_queries(
+    index: Any,
+    queries: np.ndarray | list[np.ndarray],
+    *,
+    nested: bool,
+    q_neg: np.ndarray | list[np.ndarray] | None,
+    multivector_query: bool,
+    return_doc_ids: bool,
+    **search_kw: Any,
+) -> tuple[Any, np.ndarray]:
+    """Search a `.vpack v3` index, running one search per query when queries or `q_neg` are ragged."""
+    cidx = _unwrap_compressed_index(index)
+    if nested and not (cidx.is_multi_vector or search_kw.get("doc_offsets") is not None):
+        raise ValueError(
+            "Nested multi-subquery strings Sequence[Sequence[str]] require a multi-vector index or `doc_offsets`"
+        )
+    if not isinstance(queries, list) and not isinstance(q_neg, list):
+        return search_engine_compressed_vectors(
+            index,
+            queries,
+            q_neg=q_neg,
+            multivector_query=multivector_query,
+            return_doc_ids=return_doc_ids,
+            **search_kw,
+        )
+
+    def search_one(query: np.ndarray, negatives: Any) -> tuple[np.ndarray, np.ndarray]:
+        return search_engine_compressed_vectors(
+            index, query, q_neg=negatives, multivector_query=query.ndim == 2, **search_kw
+        )
+
+    ids, scores = _search_each_query(search_one, queries, q_neg, multivector_query=multivector_query)
+    if return_doc_ids:
+        return _map_indices_to_doc_ids(ids, getattr(cidx, "doc_ids", None)), scores
+    return ids, scores
+
+
+def _search_ivf_queries(
+    index: Any, queries: np.ndarray | list[np.ndarray], *, encoded: bool, **search_kw: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    """Search an IVF index as `(ids, scores)`; encoded text gets the IVF query axis, ragged groups run one by one."""
+    if not isinstance(queries, list):
+        scores, ids = index.search(as_ivf_query_batch(index, queries) if encoded else queries, **search_kw)
+        return ids, scores
+
+    allow_ids = search_kw.get("allow_ids")
+    if (
+        allow_ids is not None
+        and isinstance(allow_ids, Iterable)
+        and not isinstance(allow_ids, (np.ndarray, Sequence, set, frozenset, str, bytes, bytearray))
+    ):
+        search_kw = {**search_kw, "allow_ids": list(allow_ids)}
+
+    def search_group(group: np.ndarray, _negatives: Any) -> tuple[np.ndarray, np.ndarray]:
+        scores, ids = index.search(as_ivf_query_batch(index, group[None]) if encoded else group[None], **search_kw)
+        return ids[0], scores[0]
+
+    return _search_each_query(search_group, queries)
+
+
+# --- End multi-subquery search helpers ---
 
 
 class FastEmbeddingGemma2:
@@ -843,7 +991,7 @@ class FastEmbeddingGemma2:
 
     @property
     def effective_encode_mode(self) -> str:
-        """Truthful encode mode label for telemetry (flags silent hetero->GPU fallback)."""
+        """Truthful encode mode label for telemetry/receipts (flags silent hetero->GPU fallback)."""
         req = getattr(self, "_requested_default_mode", getattr(self, "default_mode", "hetero"))
         cur = str(getattr(self, "default_mode", "gpu"))
         if req in ("hetero", "hetero2", "hetero3") and cur == "gpu" and not getattr(self, "ane_available", False):
@@ -1030,10 +1178,22 @@ class FastEmbeddingGemma2:
                     f"no loadable Core ML ANE bundles under {self.paths.ane_models_dir} ({detail})"
                 )
 
-    def inspect_ane_plans(self, *, warn_on_cpu_fallback: bool = True) -> dict[int, dict[str, int]]:
-        """Inspect MLComputePlan placement for loaded ANE bundles; warn if cpu_ops > 0 or ane_ops == 0."""
+    def inspect_ane_plans(
+        self,
+        *,
+        warn_on_cpu_fallback: bool = True,
+        warn_on_stale_matmul: bool | None = None,
+    ) -> dict[int, dict[str, int]]:
+        """Inspect MLComputePlan placement & MIL attention ops for loaded ANE bundles."""
         if not self.ane_available or self._coreml is None:
             return {}
+        # External OpenInfinity prebuilt bundles use matmul attention and cannot be rebuilt with
+        # scripts/build_ane_models.py; keep MIL counts populated while suppressing default stale warnings.
+        eff_warn_stale = (
+            False
+            if (warn_on_stale_matmul is None and self._is_openinfinity_backend())
+            else warn_on_stale_matmul
+        )
         plans = _shared_inspect_ane_plans(
             self._coreml,
             self._ane_bundle_paths,
@@ -1043,6 +1203,7 @@ class FastEmbeddingGemma2:
             bucket_fn_names=self._ane_bundle_fns,
             compute_mode=0,
             warn_on_cpu_fallback=warn_on_cpu_fallback,
+            warn_on_stale_matmul=eff_warn_stale,
             stacklevel=3,
         )
         self.ane_plan_stats = plans
@@ -2166,6 +2327,468 @@ class FastEmbeddingGemma2:
             max_threads=max_threads,
         )
 
+    def build_compressed_index(
+        self,
+        corpus: Sequence[str] | Sequence[Sequence[int]] | np.ndarray,
+        *,
+        codec: CompressedCodec = "l5_r4",
+        titles: Sequence[str | None] | None = None,
+        doc_titles: Sequence[str | None] | None = None,
+        sub_chunk_chars: int | None = None,
+        doc_ids: Sequence[str] | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        mrl_dim: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        pq_iters: int = 12,
+        l5_encoder: L5EncoderMode = "B2_4x2",
+        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
+        fallback_to_e8: bool = False,
+        use_metal: bool | None = None,
+        encode_mode: str | None = None,
+        add_document_prefix: bool = False,
+        vector_space: Emb2VectorSpace = "auto",
+    ) -> Any:
+        """Build a `.vpack v3` `CompressedVPackIndex` (defaults to lossless `emb2_q512_qr_v1` at 512d + `l5_r4` `dg_55_75`; `fs-pr2h`, `fs-8sy6`, `fs-rpto`, `fs-mlla`)."""
+        from fast_search.vpack import (  # noqa: PLC0415
+            _resolve_l5_compand_mode_for_codec,
+            validate_v3_codec,
+        )
+
+        raw_codec = validate_v3_codec(codec)
+        eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
+        if titles is not None and doc_titles is not None:
+            raise ValueError("Pass at most one of `titles` or `doc_titles`")
+        eff_titles = titles if titles is not None else doc_titles
+        max_dim = int(getattr(self, "max_dim", EMBED_DIM))
+        inferred_target_dim = (
+            int(mrl_dim)
+            if mrl_dim is not None and not isinstance(mrl_dim, (bool, np.bool_))
+            else _resolve_compressed_target_dim(max_dim, is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=None)
+        )
+        vs_mode, abi_vs = self._resolve_vector_space(
+            vector_space,
+            target_dim=inferred_target_dim,
+            is_ndarray=isinstance(corpus, np.ndarray),
+            ndarray_dim=int(corpus.shape[1]) if isinstance(corpus, np.ndarray) and corpus.ndim == 2 else None,
+        )
+
+        qr: CanonicalQRSubspace | None = None
+        if vs_mode == "q512_qr":
+            _validate_q512_requested_dim(mrl_dim, param_name="mrl_dim")
+            qr = self.get_qr_subspace()
+
+        if isinstance(corpus, np.ndarray):
+            if corpus.ndim != 2:
+                raise ValueError(f"corpus ndarray must be 2D [N, D], got shape {corpus.shape}")
+            exp_docs = (len(doc_offsets) - 1) if doc_offsets is not None else int(corpus.shape[0])
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=eff_titles)
+            if vs_mode == "q512_qr":
+                assert qr is not None
+                if int(corpus.shape[1]) != EMBED_DIM:
+                    raise ValueError(
+                        f"build_compressed_index(..., vector_space='q512_qr') with ndarray input requires "
+                        f"768D EmbeddingGemma-2 vectors, got shape {corpus.shape}. Pass raw texts, 768D "
+                        f"embeddings, or call fast_search.index.build_compressed_index("
+                        f"vecs_512, vector_space={EMB2_Q512_QR_VECTOR_SPACE!r}) for pre-projected Q_512 vectors."
+                    )
+                vecs = qr.project_768_to_512(corpus)
+            else:
+                target_dim = _resolve_compressed_target_dim(
+                    int(corpus.shape[1]), is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+                )
+                vecs = (
+                    truncate_and_normalize(corpus.astype(np.float32, copy=False), target_dim)
+                    if target_dim < corpus.shape[1]
+                    else np.ascontiguousarray(corpus, dtype=np.float32)
+                )
+            eff_offsets = doc_offsets
+        else:
+            exp_docs = (
+                len(corpus)
+                if sub_chunk_chars is not None
+                else ((len(doc_offsets) - 1) if doc_offsets is not None else len(corpus))
+            )
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=eff_titles)
+            if vs_mode == "q512_qr":
+                assert qr is not None
+                encode_dim = EMBED_DIM
+                target_dim = EMB2_SUBSPACE_DIM
+            else:
+                target_dim = _resolve_compressed_target_dim(
+                    max_dim, is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+                )
+                encode_dim = target_dim
+
+            if sub_chunk_chars is not None and corpus:
+                if not isinstance(corpus[0], str):
+                    raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+                from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+
+                raw_vecs, eff_offsets = encode_contextual_subchunks(
+                    self,
+                    corpus,  # type: ignore[arg-type]
+                    doc_ids=doc_ids,
+                    doc_titles=eff_titles,
+                    sub_chunk_chars=int(sub_chunk_chars),
+                    dimensions=encode_dim,
+                    encode_mode=encode_mode,
+                    vector_space="mrl",
+                )
+                vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
+            elif not corpus:
+                vecs = np.empty((0, target_dim), dtype=np.float32)
+                eff_offsets = (
+                    np.zeros((1,), dtype=np.int32)
+                    if (sub_chunk_chars is not None and doc_offsets is None)
+                    else doc_offsets
+                )
+            elif isinstance(corpus[0], str):
+                doc_kw_c: dict[str, Any] = {
+                    "titles": eff_titles,
+                    "mode": encode_mode,
+                    "dimensions": encode_dim,
+                    "add_document_prefix": add_document_prefix,
+                }
+                if _fn_accepts_kwarg(self.encode_documents, "vector_space"):
+                    doc_kw_c["vector_space"] = "mrl"
+                raw_vecs = self.encode_documents(corpus, **doc_kw_c)  # type: ignore[arg-type]
+                vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
+                eff_offsets = doc_offsets
+            else:
+                corp_kw_c: dict[str, Any] = {"mode": encode_mode, "dimensions": encode_dim}
+                if _fn_accepts_kwarg(self.encode_corpus, "vector_space"):
+                    corp_kw_c["vector_space"] = "mrl"
+                raw_vecs = self.encode_corpus(corpus, **corp_kw_c)  # type: ignore[arg-type]
+                vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
+                eff_offsets = doc_offsets
+
+        n_docs = (len(eff_offsets) - 1) if eff_offsets is not None else int(vecs.shape[0])
+        _normalize_and_validate_doc_metadata(n_docs, doc_ids=doc_ids, doc_titles=eff_titles)
+        build_offsets = (
+            list(eff_offsets)
+            if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
+            else eff_offsets
+        )
+        idx = _build_compressed_index(
+            vecs,
+            codec=codec,
+            doc_offsets=build_offsets,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            l5_compand_mode=eff_l5_cm,
+            fallback_to_e8=fallback_to_e8,
+            use_metal=use_metal,
+            vector_space=abi_vs,
+        )
+        return _attach_compressed_metadata(idx, doc_ids=doc_ids, doc_titles=eff_titles)
+
+    def _encode_search_queries(self, texts: Any, *, dim: int, is_q512: bool, **text_kw: Any) -> np.ndarray:
+        """Encode query text into an index space: `dim`-D MRL, or 768D projected onto `emb2_q512_qr_v1`.
+
+        Resolves the QR subspace first so unsupported backends fail closed before any encode call.
+        """
+        qr = self.get_qr_subspace() if is_q512 else None
+        vs_kw: dict[str, Any] = {"vector_space": "mrl"} if _fn_accepts_kwarg(self.encode_texts, "vector_space") else {}
+        vecs = self.encode_texts(texts, is_query=True, dimensions=EMBED_DIM if is_q512 else dim, **text_kw, **vs_kw)
+        return qr.project_768_to_512(vecs) if qr is not None else vecs
+
+    def search_compressed(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray,
+        k: int = 10,
+        *,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        rerank_top_r: int | None = None,
+        rerank_fp16: np.ndarray | None = None,
+        use_metal: bool | None = None,
+        query_bits: int | None = None,
+        add_query_prefix: bool = True,
+        prefix: str | None = None,
+        prompt_name: str | None = None,
+        max_length: int | None = None,
+        encode_mode: str | None = None,
+        multivector_query: bool = False,
+        return_doc_ids: bool = False,
+        small_corpus_bypass: bool = True,
+        query_vector_space: str | None = None,
+        q_neg: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
+    ) -> tuple[Any, np.ndarray]:
+        """Search a `.vpack v3` index preserving `QUERY_PREFIX`, `index.dim`, and `vector_space`; nested groups run multi-subquery MaxSim (`fs-pr2h`, `fs-8sy6`, `fs-4yz3`, `fs-c31k`)."""
+        cidx = _unwrap_compressed_index(index)
+        idx_vs = validate_vector_space(getattr(cidx, "vector_space", None), dim=cidx.dim)
+        is_q512 = idx_vs == EMB2_Q512_QR_VECTOR_SPACE
+
+
+        def encode(texts: Any) -> np.ndarray:
+            return self._encode_search_queries(
+                texts,
+                dim=cidx.dim,
+                is_q512=is_q512,
+                add_query_prefix=add_query_prefix,
+                prefix=prefix,
+                prompt_name=prompt_name,
+                mode=encode_mode,
+                max_length=max_length,
+            )
+
+        nested = False
+        q_vecs: Any
+        eff_query_vs: str | None
+        if isinstance(queries, np.ndarray):
+            if is_q512:
+                if query_vector_space is None:
+                    if queries.ndim in (1, 2, 3) and int(queries.shape[-1]) == EMBED_DIM:
+                        qr = self.get_qr_subspace()
+                        q_vecs = qr.project_768_to_512(queries)
+                        eff_query_vs = EMB2_Q512_QR_VECTOR_SPACE
+                    else:
+                        # Untagged 512D (e.g., MRL-512D) or wrong dim: fail closed below!
+                        q_vecs = queries
+                        eff_query_vs = None
+                else:
+                    q_vecs = queries
+                    eff_query_vs = query_vector_space
+            else:
+                q_vecs = queries
+                eff_query_vs = query_vector_space
+        else:
+            if query_vector_space is not None:
+                validate_vector_space_match(
+                    idx_vs,
+                    query_vector_space,
+                    context="FastEmbeddingGemma2.search_compressed",
+                )
+            q_vecs, nested = _encode_query_groups(encode, queries)
+            eff_query_vs = EMB2_Q512_QR_VECTOR_SPACE if is_q512 else None
+
+        q_neg_vecs: Any
+        if q_neg is None:
+            q_neg_vecs = None
+        elif isinstance(q_neg, np.ndarray):
+            if q_neg.dtype == np.bool_ or not (
+                np.issubdtype(q_neg.dtype, np.floating)
+                or np.issubdtype(q_neg.dtype, np.integer)
+            ):
+                raise ValueError(f"q_neg must have numeric dtype, got {q_neg.dtype}")
+            q_neg_f32 = np.asarray(q_neg, dtype=np.float32)
+            if not bool(np.all(np.isfinite(q_neg_f32))):
+                raise ValueError("q_neg contains non-finite values")
+            if is_q512 and query_vector_space is None:
+                if q_neg_f32.ndim in (1, 2, 3) and int(q_neg_f32.shape[-1]) == EMBED_DIM:
+                    qr = self.get_qr_subspace()
+                    q_neg_vecs = qr.project_768_to_512(q_neg_f32)
+                else:
+                    raise ValueError(
+                        f"FastEmbeddingGemma2.search_compressed: untagged q_neg ndarray of shape "
+                        f"{q_neg_f32.shape} cannot query tagged vector_space={idx_vs!r}; pass "
+                        f"768D base embeddings or explicit query_vector_space={idx_vs!r}"
+                    )
+            else:
+                q_neg_vecs = q_neg_f32
+        else:
+            q_neg_vecs, _ = _encode_query_groups(encode, q_neg, allow_empty_groups=True)
+        return _search_compressed_queries(
+            index,
+            q_vecs,
+            nested=nested,
+            q_neg=q_neg_vecs,
+            multivector_query=multivector_query,
+            return_doc_ids=return_doc_ids,
+            k=k,
+            is_mrl_trained=bool(self.is_mrl_trained),
+            doc_offsets=doc_offsets,
+            rerank_top_r=rerank_top_r,
+            rerank_fp16=rerank_fp16,
+            use_metal=use_metal,
+            query_bits=query_bits,
+            small_corpus_bypass=small_corpus_bypass,
+            query_vector_space=eff_query_vs,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
+        )
+
+    def build_ivf_index(
+        self,
+        corpus: Sequence[str] | Sequence[Sequence[int]] | np.ndarray,
+        *,
+        titles: Sequence[str | None] | None = None,
+        sub_chunk_chars: int | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        nlist: int | None = None,
+        mrl_dim: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        encode_mode: str | None = None,
+        add_document_prefix: bool = False,
+        vector_space: Emb2VectorSpace = "auto",
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+    ) -> Any:
+        """Build a pure-CPU sublinear `IVFPQ4DIndex` (or `IVFMaxSimIndex`) for Linux x86_64 & Apple Silicon."""
+        max_dim = int(getattr(self, "max_dim", EMBED_DIM))
+        inferred_target_dim = (
+            int(mrl_dim)
+            if mrl_dim is not None and not isinstance(mrl_dim, (bool, np.bool_))
+            else _resolve_compressed_target_dim(max_dim, is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=None)
+        )
+        vs_mode, abi_vs = self._resolve_vector_space(
+            vector_space,
+            target_dim=inferred_target_dim,
+            is_ndarray=isinstance(corpus, np.ndarray),
+            ndarray_dim=int(corpus.shape[1]) if isinstance(corpus, np.ndarray) and corpus.ndim == 2 else None,
+        )
+        qr = self.get_qr_subspace() if vs_mode == "q512_qr" else None
+        if vs_mode == "q512_qr":
+            _validate_q512_requested_dim(mrl_dim, param_name="mrl_dim")
+        eff_offsets = doc_offsets
+        if isinstance(corpus, np.ndarray):
+            if corpus.ndim != 2:
+                raise ValueError(f"corpus ndarray must be 2D [N, D], got shape {corpus.shape}")
+            if qr is not None:
+                if int(corpus.shape[1]) != EMBED_DIM:
+                    raise ValueError(f"build_ivf_index(..., vector_space='q512_qr') requires 768D input, got {corpus.shape}")
+                vecs = qr.project_768_to_512(corpus)
+            else:
+                tdim = _resolve_compressed_target_dim(int(corpus.shape[1]), is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim)
+                vecs = truncate_and_normalize(corpus.astype(np.float32, copy=False), tdim) if tdim < corpus.shape[1] else np.ascontiguousarray(corpus, dtype=np.float32)
+        elif sub_chunk_chars is not None:
+            if corpus and not isinstance(corpus[0], str):
+                raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+            from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+
+            enc_dim = EMBED_DIM if qr is not None else inferred_target_dim
+            raw_vecs, chunk_offsets = encode_contextual_subchunks(
+                self,
+                corpus,  # type: ignore[arg-type]
+                doc_titles=titles,
+                sub_chunk_chars=int(sub_chunk_chars),
+                dimensions=enc_dim,
+                encode_mode=encode_mode,
+                vector_space="mrl",
+            )
+            vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
+            if corpus or doc_offsets is None:
+                eff_offsets = chunk_offsets
+        elif not corpus:
+            vecs = np.empty((0, EMB2_SUBSPACE_DIM if qr is not None else inferred_target_dim), dtype=np.float32)
+        elif isinstance(corpus[0], str):
+            enc_dim = EMBED_DIM if qr is not None else inferred_target_dim
+            doc_kw_ivf: dict[str, Any] = {
+                "titles": titles,
+                "mode": encode_mode,
+                "dimensions": enc_dim,
+                "add_document_prefix": add_document_prefix,
+            }
+            if _fn_accepts_kwarg(self.encode_documents, "vector_space"):
+                doc_kw_ivf["vector_space"] = "mrl"
+            raw_vecs = self.encode_documents(corpus, **doc_kw_ivf)  # type: ignore[arg-type]
+            vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
+        else:
+            enc_dim = EMBED_DIM if qr is not None else inferred_target_dim
+            corp_kw_ivf: dict[str, Any] = {"mode": encode_mode, "dimensions": enc_dim}
+            if _fn_accepts_kwarg(self.encode_corpus, "vector_space"):
+                corp_kw_ivf["vector_space"] = "mrl"
+            raw_vecs = self.encode_corpus(corpus, **corp_kw_ivf)  # type: ignore[arg-type]
+            vecs = qr.project_768_to_512(raw_vecs) if qr is not None else raw_vecs
+
+        return _build_ivf_index(
+            vecs,
+            doc_offsets=eff_offsets,
+            nlist=nlist,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            vector_space=abi_vs,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+
+    def search_ivf(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray,
+        k: int = 10,
+        *,
+        nprobe: int = 8,
+        rerank_k: int | None = None,
+        add_query_prefix: bool = True,
+        prefix: str | None = None,
+        prompt_name: str | None = None,
+        max_length: int | None = None,
+        encode_mode: str | None = None,
+        allow_ids: Any | None = None,
+        allow_mask: np.ndarray | None = None,
+        query_vector_space: str | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Search a pure-CPU `IVFPQ4DIndex` / `IVFMaxSimIndex` preserving `QUERY_PREFIX` & `vector_space`; nested groups run multi-subquery MaxSim."""
+        idx_vs = validate_vector_space(getattr(index, "vector_space", None), dim=index.dim)
+        is_q512 = idx_vs == EMB2_Q512_QR_VECTOR_SPACE
+        was_single = isinstance(queries, str)
+        encoded = not isinstance(queries, np.ndarray)
+        q_vecs: Any
+        eff_q_vs: str | None
+        if not encoded:
+            if is_q512:
+                if query_vector_space is None:
+                    if queries.ndim in (1, 2, 3) and int(queries.shape[-1]) == EMBED_DIM:
+                        q_vecs = self.get_qr_subspace().project_768_to_512(queries)
+                        eff_q_vs = EMB2_Q512_QR_VECTOR_SPACE
+                    else:
+                        # Untagged 512D (e.g., MRL-512D) or wrong dim: fail closed in index.search!
+                        q_vecs = queries
+                        eff_q_vs = None
+                else:
+                    q_vecs = queries
+                    eff_q_vs = query_vector_space
+            else:
+                q_vecs = queries
+                eff_q_vs = query_vector_space
+        else:
+            if query_vector_space is not None:
+                validate_vector_space_match(
+                    idx_vs,
+                    query_vector_space,
+                    context="FastEmbeddingGemma2.search_ivf",
+                )
+
+            def encode(texts: Any) -> np.ndarray:
+                return self._encode_search_queries(
+                    texts,
+                    dim=index.dim,
+                    is_q512=is_q512,
+                    add_query_prefix=add_query_prefix,
+                    prefix=prefix,
+                    prompt_name=prompt_name,
+                    mode=encode_mode,
+                    max_length=max_length,
+                )
+
+            q_vecs, _ = _encode_query_groups(encode, [queries] if was_single else queries)
+            eff_q_vs = EMB2_Q512_QR_VECTOR_SPACE if is_q512 else None
+        top_i, top_s = _search_ivf_queries(
+            index,
+            q_vecs,
+            encoded=encoded,
+            top_k=k,
+            nprobe=nprobe,
+            rerank_k=rerank_k,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+            query_vector_space=eff_q_vs,
+        )
+        if was_single and top_i.ndim == 2:
+            return top_i[0], top_s[0]
+        return top_i, top_s
+
     def _resolve_vision_model_dir(self, vision_model_dir: str | Path | None = None) -> Path:
         if vision_model_dir is not None:
             cand = Path(vision_model_dir).expanduser().resolve()
@@ -2240,7 +2863,7 @@ class FastEmbeddingGemma2:
         Defaults to `max_soft_tokens=140` (`2.18x` faster visual retrieval at equal `R@1`); pass
         `70`/`280`/`560`/`1120` to trade off throughput vs spatial detail. `vector_space` follows
         the same `'auto'` / `'mrl'` / `'q512_qr'` semantics as `encode_texts` so cross-modal 512D
-        image and text queries always land in the same vector space.
+        image and text queries always land in the same vector space (`fs-1esg`).
         """
         items = list(images)
         eff_dim = self._resolve_dim(dimensions)

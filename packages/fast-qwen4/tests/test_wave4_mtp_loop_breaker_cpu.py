@@ -1,3 +1,4 @@
+"""Wave-4 (`fs-ul5e`) CPU tests for Qwen4 MTP unconstrained prose loop-breaker `decode_fn` seam."""
 
 from __future__ import annotations
 

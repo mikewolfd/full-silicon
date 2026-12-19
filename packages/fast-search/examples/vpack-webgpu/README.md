@@ -8,13 +8,72 @@ Run from the repository root after installing the workspace packages. This local
 
 ## Mode B Range + Tier-1 Search
 
-Serve a Range bundle together with compiled Safari-safe WASM packages and a `.fsq1` query encoder (binaries are kept outside git and mounted dynamically):
+### 1. Build Safari-Safe WASM Packages (`--wasm-dir`)
+
+Run from `packages/fast-search` (so `packages/fast-search/rust-toolchain.toml` is picked up) with `wasm32-unknown-unknown`, `wasm-bindgen-cli` (`0.2.130`), and Binaryen `wasm-opt`:
+
+```sh
+WASM_DIR="$HOME/.cache/fast-silicon/vpack-wasm-pkg"
+(
+  cd packages/fast-search
+  RUSTFLAGS="-C target-feature=+simd128,-relaxed-simd" \
+    cargo build --release --target wasm32-unknown-unknown -p vpack-wasm -p vpack-enc-wasm
+  wasm-bindgen --target web --out-dir "$WASM_DIR/vpack-core" --out-name vpack_core \
+    target/wasm32-unknown-unknown/release/vpack_wasm.wasm
+  wasm-bindgen --target web --out-dir "$WASM_DIR/vpack-enc" --out-name vpack_enc \
+    target/wasm32-unknown-unknown/release/vpack_enc_wasm.wasm
+)
+for f in "$WASM_DIR/vpack-core/vpack_core_bg.wasm" "$WASM_DIR/vpack-enc/vpack_enc_bg.wasm"; do
+  wasm-opt -Oz --converge --strip-debug --strip-producers --enable-simd --disable-relaxed-simd "$f" -o "$f"
+done
+# Optional: pre-compress static whole-file assets for transparent `Content-Encoding: br` serving
+# brotli -q 11 -f "$WASM_DIR"/vpack-*/*.{wasm,js}
+```
+
+For smaller Mode B-only deployments, build `vpack-wasm` with `--no-default-features --features sharded` (omits offline `.vpack v3` scorers).
+
+### 2. Pack a Range Bundle Aligned to the `.fsq1` Query Encoder
+
+The cached Tier-1 encoder under `$HOME/.cache/fast-silicon/web-query-encoder/` contains:
+
+- `champion_bge_4l_h384_256d.fsq1` (+ `.br`, `10.75 MB`) — 4-layer 384D Transformer query encoder (`outputDim: 256`, embedded 30.5K BGE WordPiece `FSWP0001` — no external tokenizer needed) distilled from `pplx-embed-v1-0.6b` (`1024D`) projected through `univ_query_pca_256d.fspca`.
+- `univ_query_pca_256d.fspca` (+ `.br`) — uncentered orthonormal `1024 → 256` projection basis (`centered: false`, `l2Normalize: true`, `sha256:3e3e14e5...`).
+- `tier0_safe_qe_lut_max.fslut` (+ `.br`) — optional SAFE-QE `LUT-max` expansion table for `FSSP0002` sparse bundles (`FSBM0002` bundles need no external LUT or tokenizer).
+- `champion_fsq1_parity.json` — 8-query reference oracle for `chaos_e2e.mjs --parity`.
+
+**Vector-space pairing rule:** Because `champion_bge_4l_h384_256d.fsq1` already emits **256D** embeddings in the `univ_query_pca_256d.fspca` space, pre-project `1024D` `pplx-embed-v1-0.6b` document vectors with that basis and pass `target_dim=None` to `pack_range_bundle(...)` (so `ivf_rslm.meta.bin` stores `inputDim == dim == 256` directly without an extra runtime projection matrix):
+
+```python
+from pathlib import Path
+from fast_search.range_bundle import pack_range_bundle
+from fast_shared.web_query_export import load_univ_pca_basis, project_univ_query_pca_l2
+
+enc_dir = Path.home() / ".cache/fast-silicon/web-query-encoder"
+basis, _ = load_univ_pca_basis(enc_dir / "univ_query_pca_256d.fspca")
+docs_256 = project_univ_query_pca_l2(docs_1024_pplx, basis)  # [N, 256] float32, L2-normalized
+
+pack_range_bundle(
+    docs_256,
+    texts,
+    out_dir="/path/to/range_bundle",
+    nlist=4096,            # e.g. 256 for 50K docs, 4096 for 1M+ docs
+    codec="osq_2b",        # or "osq_4b"
+    target_dim=None,       # docs are already in the 256D .fsq1 query space
+    sparse_leg="fsbm0002", # or "fssp0002" (with SparseInvertedIndex)
+    text_codec="deflate-raw-zdict",
+    text_docs_per_frame=8,
+)
+```
+
+### 3. Serve Locally (or Upload to Any Static CDN / R2 Bucket)
+
+Serve the packed bundle together with the compiled WASM directory and `.fsq1` encoder (binaries stay outside git and are mounted dynamically; sibling `.br` files are served transparently on whole-file GETs only, never on Range shard requests):
 
 ```sh
 .venv/bin/python packages/fast-search/examples/vpack-webgpu/serve.py \
   --bundle /path/to/range_bundle \
-  --wasm-dir /path/to/wasm_pkg \
-  --fsq1 /path/to/encoder.fsq1
+  --wasm-dir "$HOME/.cache/fast-silicon/vpack-wasm-pkg" \
+  --fsq1 "$HOME/.cache/fast-silicon/web-query-encoder/champion_bge_4l_h384_256d.fsq1"
 ```
 
 `search_worker.js` runs inside a Dedicated Web Worker (`type: "module"`, zero `SharedArrayBuffer` / `COOP` requirement, Safari `16.4+` and Chrome safe):

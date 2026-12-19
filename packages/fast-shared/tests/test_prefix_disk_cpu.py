@@ -20,6 +20,7 @@ from fast_shared.prefix_disk import (
     register_snapshot_dataclass,
 )
 from fast_shared.prefix_tree import ROOT_KEY, PrefixTree, chain_key
+from fast_shared.qsa_indexer_32b import QSAIndexer32BSnapshot
 
 
 def _assert_bit_exact(a, b, ctx: str = "root") -> None:
@@ -128,6 +129,21 @@ def test_prefix_disk_bit_exact_roundtrip_all_payloads_cpu(tmp_path: Path) -> Non
     q8_cache.write(k_in, v_in)
     q8_payload = (b"q8",) + q8_cache.slice_quantized(0, 256)
 
+    # QSAIndexer32BSnapshot + optional cross-package QSASnapshot / DeltaSlotSnapshot / PLESnapshot
+    idx32 = QSAIndexer32BSnapshot(
+        mode="rb2_112_32b",
+        compress_ratio=4,
+        jensen_beta=0.0,
+        axis_mode="pc1",
+        cal_blocks=16,
+        seed=7,
+        n_blocks=64,
+        calibrated=True,
+        keys_u64=mx.array(rng.integers(0, 1 << 62, size=(1, 64, 4), dtype=np.uint64)),
+        mu_mx=mx.array(rng.standard_normal((1, 128)).astype(np.float32)),
+        r_mat_f16_mx=mx.array(rng.standard_normal((128, 128)).astype(np.float16)),
+    )
+
     @dataclass(frozen=True)
     class _CustomSnap:
         tag: str
@@ -159,11 +175,12 @@ def test_prefix_disk_bit_exact_roundtrip_all_payloads_cpu(tmp_path: Path) -> Non
             kv_mode="q4_quarot",
             group_size=64,
             compress_ratio=4,
+            indexer_32b=idx32,
         )
         extra_qwen4["delta"] = DeltaSlotSnapshot(
-            kind="gdn_i8",
+            kind="gdn_i8ef4",
             conv=mx.array(rng.standard_normal((1, 3, 64)).astype(np.float32)).astype(mx.bfloat16),
-            rec=(i8_arr, f16_arr),
+            rec=(i8_arr, f16_arr, mx.zeros((8, 4), dtype=mx.uint16)),
         )
         extra_qwen4["ple"] = PLESnapshot(
             conv=mx.array(rng.standard_normal((1, 4, 32)).astype(np.float32)).astype(mx.bfloat16),
@@ -180,7 +197,7 @@ def test_prefix_disk_bit_exact_roundtrip_all_payloads_cpu(tmp_path: Path) -> Non
         },
         kv_win_payload,
         q8_payload,
-        {0: custom_snap, 1: extra_qwen4},
+        {0: idx32, 1: custom_snap, 2: extra_qwen4},
     ]
     snapshot = {
         "gdn": ((mx.zeros((1, 3, 32), dtype=mx.bfloat16), f32_arr), (None, None)),
@@ -420,7 +437,7 @@ def test_prefix_tree_over_ram_budget_linked_segments_and_disk_lru_cpu(tmp_path: 
 
 
 def test_prefix_disk_demote_snapshot_to_disk_and_o1_reload_cpu(tmp_path: Path) -> None:
-    """Verify HiState `demote_snapshot_to_disk` + `match(..., restore_deepest_snapshot_from_disk=True)`"""
+    """Verify HiState `demote_snapshot_to_disk` + `match(..., restore_deepest_snapshot_from_disk=True)` (`fs-h2bc`)."""
     disk = PrefixDiskStore(tmp_path / "histate", disk_byte_budget=64 << 20, min_disk_tokens=1024, pin_session=True)
     pt = PrefixTree(chunk_tokens=256, byte_budget=64 << 20, admission_min_hits=1, disk_store=disk)
     rng = np.random.default_rng(2026)
@@ -644,3 +661,172 @@ def test_prefix_tree_session_id_release_and_multisession_replay_cpu(tmp_path: Pa
     assert rel_hit > lru_hit + 0.20
     assert (lru_dead_ram - rel_dead_ram) / max(lru_dead_ram, 1e-9) >= 0.30
     assert (lru_dead_ssd - rel_dead_ssd) / max(lru_dead_ssd, 1e-9) >= 0.30
+
+
+def test_ef4_geometry_tag_invalidates_stale_pfxd_and_pfxs_cpu(tmp_path: Path) -> None:
+    """Persisted `int8_ef4` `.pfxd`/`.pfxs` entries carry `ef4_geom` and fail closed on stale geometry."""
+    import json
+    import struct
+    import zlib
+    import mlx.core as mx
+    from fast_shared.gdn_cache import DeltaSlotSnapshot
+    from fast_shared.prefix_disk import (
+        EF4_GEOMETRY_TAG,
+        _PREAMBLE_FMT,
+        _PREAMBLE_SIZE,
+    )
+
+    def _rewrite_header_ef4_geom(path: Path, new_geom: str | None) -> None:
+        raw = bytearray(path.read_bytes())
+        magic, version, flags, hdr_len, c_off, c_len, s_off, s_len, c_crc, s_crc, _hdr_crc = struct.unpack(
+            _PREAMBLE_FMT, raw[:_PREAMBLE_SIZE]
+        )
+        hdr = json.loads(bytes(raw[_PREAMBLE_SIZE : _PREAMBLE_SIZE + hdr_len]).decode("utf-8"))
+        assert hdr.get("ef4_geom") == EF4_GEOMETRY_TAG
+        if new_geom is None:
+            hdr.pop("ef4_geom", None)
+        else:
+            hdr["ef4_geom"] = new_geom
+        new_hdr_bytes = json.dumps(hdr, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        assert _PREAMBLE_SIZE + len(new_hdr_bytes) <= c_off
+        pre_no_crc = struct.pack(
+            "<8sIIIQQQQII", magic, version, flags, len(new_hdr_bytes), c_off, c_len, s_off, s_len, c_crc, s_crc
+        )
+        new_crc = zlib.crc32(new_hdr_bytes, zlib.crc32(pre_no_crc) & 0xFFFFFFFF) & 0xFFFFFFFF
+        raw[:_PREAMBLE_SIZE] = pre_no_crc + struct.pack("<I", new_crc)
+        raw[_PREAMBLE_SIZE : _PREAMBLE_SIZE + len(new_hdr_bytes)] = new_hdr_bytes
+        raw[_PREAMBLE_SIZE + len(new_hdr_bytes) : c_off] = bytes(c_off - _PREAMBLE_SIZE - len(new_hdr_bytes))
+        path.write_bytes(bytes(raw))
+
+    store_dir = tmp_path / "ef4_geom_store"
+    store = PrefixDiskStore(
+        store_dir, disk_byte_budget=64 * 1024 * 1024, min_disk_tokens=1024, admission_min_hits=2, pin_session=True
+    )
+    toks_a = list(range(100, 356))
+    toks_b_rows = [list(range(500 + i * 256, 500 + (i + 1) * 256)) for i in range(4)]
+    toks_c = list(range(2000, 2256))
+    toks_d = list(range(3000, 3256))
+    toks_e = list(range(4000, 4256))
+    toks_f = list(range(5000, 5256))
+    key_a = chain_key(ROOT_KEY, toks_a)
+    key_b = ROOT_KEY
+    for row in toks_b_rows:
+        key_b = chain_key(key_b, row)
+    key_c = chain_key(ROOT_KEY, toks_c)
+    key_d = chain_key(ROOT_KEY, toks_d)
+    key_e = chain_key(ROOT_KEY, toks_e)
+    key_f = chain_key(ROOT_KEY, toks_f)
+
+    ef4_snap = DeltaSlotSnapshot(
+        kind="gdn_i8ef4",
+        conv=mx.zeros((1, 3, 16), dtype=mx.bfloat16),
+        rec=(
+            mx.zeros((1, 2, 16, 32), dtype=mx.int8),
+            mx.ones((1, 2, 16, 1), dtype=mx.bfloat16),
+            mx.zeros((1, 2, 16, 8), dtype=mx.uint16),
+        ),
+    )
+    raw_snap = DeltaSlotSnapshot(
+        kind="gdn_raw",
+        conv=mx.zeros((1, 3, 16), dtype=mx.bfloat16),
+        rec=mx.zeros((1, 2, 16, 32), dtype=mx.float32),
+    )
+    # Real unlabeled Qwen3 PrefixTree snapshot: L0 FP32 2-tuple + L1 int8_ef4 4-tuple (no "gdn_i8ef4" string!).
+    unlabeled_qwen3_ef4_snap = (
+        (mx.zeros((1, 3, 16), dtype=mx.bfloat16), mx.zeros((1, 2, 16, 32), dtype=mx.float32)),
+        (
+            mx.zeros((1, 3, 16), dtype=mx.bfloat16),
+            mx.zeros((1, 2, 16, 32), dtype=mx.int8),
+            mx.ones((1, 2, 16, 1), dtype=mx.bfloat16),
+            mx.zeros((1, 2, 16, 8), dtype=mx.uint16),
+        ),
+    )
+    # Unlabeled int8_blk32 3-tuple (cv, codes, scales) must NOT stamp or require ef4_geom.
+    unlabeled_i8_blk32_snap = (
+        (
+            mx.zeros((1, 3, 16), dtype=mx.bfloat16),
+            mx.zeros((1, 2, 16, 32), dtype=mx.int8),
+            mx.ones((1, 2, 16, 1), dtype=mx.bfloat16),
+        ),
+    )
+
+    assert store.put_snapshot(
+        chain_key=key_a, first_chunk_key=key_a, depth=4, chunk_tokens=256, tokens=toks_a, snapshot=ef4_snap
+    )
+    assert store.put(
+        chain_key=key_b,
+        parent_chain_key=ROOT_KEY,
+        first_chunk_key=chain_key(ROOT_KEY, toks_b_rows[0]),
+        start_depth=1,
+        end_depth=4,
+        chunk_tokens=256,
+        tokens=toks_b_rows,
+        chunks=[{"kv": mx.zeros((1, 4), dtype=mx.bfloat16)} for _ in range(4)],
+        snapshot=(
+            "gdn_i8ef4",
+            mx.zeros((1, 3, 16), dtype=mx.bfloat16),
+            mx.zeros((1, 2, 16, 32), dtype=mx.int8),
+            mx.ones((1, 2, 16, 1), dtype=mx.bfloat16),
+            mx.zeros((1, 2, 16, 8), dtype=mx.uint16),
+        ),
+    )
+    assert store.put_snapshot(
+        chain_key=key_c, first_chunk_key=key_c, depth=4, chunk_tokens=256, tokens=toks_c, snapshot=raw_snap
+    )
+    assert store.put_snapshot(
+        chain_key=key_d, first_chunk_key=key_d, depth=4, chunk_tokens=256, tokens=toks_d, snapshot=ef4_snap
+    )
+    assert store.put_snapshot(
+        chain_key=key_e,
+        first_chunk_key=key_e,
+        depth=4,
+        chunk_tokens=256,
+        tokens=toks_e,
+        snapshot=unlabeled_qwen3_ef4_snap,
+    )
+    assert store.put_snapshot(
+        chain_key=key_f,
+        first_chunk_key=key_f,
+        depth=4,
+        chunk_tokens=256,
+        tokens=toks_f,
+        snapshot=unlabeled_i8_blk32_snap,
+    )
+
+    # Fresh 1.00_c15 entries (including unlabeled Qwen3 4-tuple) and non-EF4 entries load cleanly.
+    assert store.get_snapshot(key_a) is not None
+    assert store.get(key_b, load_snapshot=True) is not None
+    assert store.get_snapshot(key_c) is not None
+    assert store.get_snapshot(key_d) is not None
+    assert store.get_snapshot(key_e) is not None
+    assert store.get_snapshot(key_f) is not None
+
+    # Verify unlabeled int8_blk32 3-tuple did NOT stamp ef4_geom.
+    path_f = store_dir / f"{key_f}.pfxs"
+    raw_f = path_f.read_bytes()
+    hdr_len_f = struct.unpack(_PREAMBLE_FMT, raw_f[:_PREAMBLE_SIZE])[3]
+    hdr_f = json.loads(raw_f[_PREAMBLE_SIZE : _PREAMBLE_SIZE + hdr_len_f].decode("utf-8"))
+    assert "ef4_geom" not in hdr_f
+
+    # 1. Live lookup rejection: mutate an already-indexed `.pfxs` to legacy (missing ef4_geom) and verify clean miss + unlink.
+    path_d = store_dir / f"{key_d}.pfxs"
+    _rewrite_header_ef4_geom(path_d, None)
+    assert store.get_snapshot(key_d) is None and not path_d.exists()
+
+    # 2. Startup scan rejection: legacy labeled `.pfxs`, mismatched `.pfxd`, AND legacy unlabeled Qwen3 4-tuple `.pfxs`.
+    path_a = store_dir / f"{key_a}.pfxs"
+    path_b = store_dir / f"{key_b}.pfxd"
+    path_c = store_dir / f"{key_c}.pfxs"
+    path_e = store_dir / f"{key_e}.pfxs"
+    _rewrite_header_ef4_geom(path_a, None)
+    _rewrite_header_ef4_geom(path_b, "0.95_14")
+    _rewrite_header_ef4_geom(path_e, None)
+
+    store2 = PrefixDiskStore(
+        store_dir, disk_byte_budget=64 * 1024 * 1024, min_disk_tokens=1024, admission_min_hits=2, pin_session=True
+    )
+    assert store2.get_snapshot(key_a) is None and not path_a.exists()
+    assert store2.get(key_b, load_snapshot=True) is None and not path_b.exists()
+    assert store2.get_snapshot(key_e) is None and not path_e.exists()
+    assert store2.get_snapshot(key_c) is not None and path_c.exists()
+    assert store2.get_snapshot(key_f) is not None and path_f.exists()

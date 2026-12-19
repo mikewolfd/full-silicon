@@ -1,3 +1,12 @@
+"""Pure-CPU regression tests for fs-tnko + 128E generalization (gpt-oss-120b):
+- KernelSpec defaults (moe_hot_threshold=4) & E <= 256 validation (E=32, 128, 256)
+- Sharp combinatorial tile bounds (max_hot_tiles, max_cold_tiles, max_total_moe_tiles, max_nax_tiles)
+- Parallel 256t E <= 256 tile-builder MSL invariants (1-level & 2-level SIMD prefix scan)
+- Half-M guard (has_m0/has_m1) & dead-cold-else elimination at moe_hot_threshold <= 4
+- Full 32-thread SIMD moe_reduce4_resid_bf16 & _moe_tile_mpp_chunk / _moe_nax_tile wiring
+- Low-B Hydragen Split-K scheduling (hydragen_num_splits) & decode_step_batch dispatch
+- Pure-CPU AGX Mach-O 0 B spill & zero const_device violation verification across E=32 & E=128
+"""
 
 from __future__ import annotations
 

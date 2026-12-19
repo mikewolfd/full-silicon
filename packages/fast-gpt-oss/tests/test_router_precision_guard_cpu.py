@@ -1,4 +1,4 @@
-"""Pure-CPU tests for `fast-gpt-oss` MoE router precision guard, zero GPU)."""
+"""Pure-CPU tests for `fast-gpt-oss` MoE router precision guard (`fs-8n7v`, zero GPU)."""
 
 from __future__ import annotations
 
@@ -76,22 +76,22 @@ def test_pack_layer_quantized_router_warns_and_strict_raises_cpu(monkeypatch: py
     monkeypatch.delenv("FAST_SILICON_STRICT_ROUTER_DTYPE", raising=False)
     w = _make_layer_weights(quantize_router=True)
 
-    # 1. Default allow_quantized_router=True -> explicit UserWarning explaining Quantized MoE router
-    with pytest.warns(UserWarning, match=r"Quantized MoE router"):
+    # 1. Default allow_quantized_router=True -> explicit UserWarning explaining 3 dB/bit router tie-cliff
+    with pytest.warns(UserWarning, match=r"3 dB/bit router tie-cliff.*dead-ends-registry\.md:L39"):
         packed = pack_gpt_oss_layer_tensors(w, 0, "sliding_attention", 256, 512)
     assert packed["r_quant"] is True
     assert packed["r_bits"] == 8
     assert packed["_r_quant_checked"] is True
 
     # 2. Explicit strict allow_quantized_router=False -> ValueError
-    with pytest.raises(ValueError, match=r"Quantized MoE router"):
+    with pytest.raises(ValueError, match=r"3 dB/bit router tie-cliff"):
         pack_gpt_oss_layer_tensors(
             w, 0, "sliding_attention", 256, 512, allow_quantized_router=False
         )
 
     # 3. Env var FAST_SILICON_STRICT_ROUTER_DTYPE=1 -> ValueError even when allow_quantized_router=True
     monkeypatch.setenv("FAST_SILICON_STRICT_ROUTER_DTYPE", "1")
-    with pytest.raises(ValueError, match=r"Quantized MoE router"):
+    with pytest.raises(ValueError, match=r"3 dB/bit router tie-cliff"):
         pack_gpt_oss_layer_tensors(w, 0, "sliding_attention", 256, 512)
 
     # 4. Env var FAST_SILICON_ALLOW_QUANTIZED_ROUTER=1 silences warning (when allow_quantized_router=True),
@@ -102,7 +102,7 @@ def test_pack_layer_quantized_router_warns_and_strict_raises_cpu(monkeypatch: py
         pack_gpt_oss_layer_tensors(w, 0, "sliding_attention", 256, 512)
     assert len(rec_ok) == 0
 
-    with pytest.raises(ValueError, match=r"Quantized MoE router"):
+    with pytest.raises(ValueError, match=r"3 dB/bit router tie-cliff"):
         pack_gpt_oss_layer_tensors(
             w, 0, "sliding_attention", 256, 512, allow_quantized_router=False
         )
@@ -150,7 +150,7 @@ def test_route_f32_direct_quantized_router_guard_cpu(monkeypatch: pytest.MonkeyP
         h_in = mx.array(rng.normal(0.0, 0.1, (1, 2, h_dim)).astype(np.float32), dtype=mx.bfloat16)
 
         # First call warns once and sets _r_quant_checked=True
-        with pytest.warns(UserWarning, match=r"Quantized MoE router"):
+        with pytest.warns(UserWarning, match=r"3 dB/bit router tie-cliff"):
             pn, inds, scores = stub._route_f32(h_in, ld_q)
             mx.eval(pn, inds, scores)
         assert ld_q["_r_quant_checked"] is True
@@ -166,7 +166,7 @@ def test_route_f32_direct_quantized_router_guard_cpu(monkeypatch: pytest.MonkeyP
         stub.allow_quantized_router = False
         ld_q_strict = dict(ld_q)
         ld_q_strict.pop("_r_quant_checked", None)
-        with pytest.raises(ValueError, match=r"Quantized MoE router"):
+        with pytest.raises(ValueError, match=r"3 dB/bit router tie-cliff"):
             stub._route_f32(h_in, ld_q_strict)
     finally:
         mx.set_default_device(prev_dev)

@@ -1,4 +1,4 @@
-"""Pure-CPU tests for FastEmbeddingGemma2 ANE fallback RuntimeWarning & truthful encode_mode."""
+"""Pure-CPU tests for FastEmbeddingGemma2 ANE fallback RuntimeWarning & truthful encode_mode (`fs-ikad`)."""
 
 from __future__ import annotations
 

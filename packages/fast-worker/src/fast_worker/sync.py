@@ -42,7 +42,7 @@ from .protocol import CoordinatorClient, FastWorkerError, MAX_BUNDLE_BYTES, Vali
 # Frozen Public Constants & Exceptions (Wave 2 Section 0.4)
 # ---------------------------------------------------------------------------
 
-MAX_ARTIFACT_BYTES: int = MAX_BUNDLE_BYTES  # 20 MiB compressed hard cap
+MAX_ARTIFACT_BYTES: int = MAX_BUNDLE_BYTES  # 40 MiB compressed hard cap
 MAX_UNCOMPRESSED_BYTES: int = 200 * 1024 * 1024  # 200 MiB zip/tar-bomb cap
 MAX_BUNDLE_MEMBERS: int = 10_000
 
@@ -67,6 +67,9 @@ DEFAULT_BUNDLE_EXCLUDE_DIRS: tuple[str, ...] = (
     "hf_scratch_cache",
     "research",
     ".tickets",
+    ".codex-attachments",
+    ".codex",
+    ".claude",
 )
 
 # Directories that remain excluded even when a broad --bundle-include pattern is passed.
@@ -125,6 +128,7 @@ DEFAULT_BUNDLE_EXCLUDE_GLOBS: tuple[str, ...] = (
     "*.trace",
     "*.pfxd",
     "*.pfxs",
+    "*.vpack",
     ".env",
     ".env.*",
     "*.pem",
@@ -137,7 +141,7 @@ DEFAULT_BUNDLE_EXCLUDES: tuple[str, ...] = (
 )
 
 # Inside an explicitly force-included directory (e.g. ``--include scratch/my_probe``
-# or ``--include research/example``), keep VCS/virtualenv/bytecode/build
+# or ``--include research/.../lean_bw16_half2``), keep VCS/virtualenv/bytecode/build
 # caches excluded while permitting ``scratch``/``research``/``dist``.
 _EXTRA_INCLUDE_EXCLUDE_DIRS: tuple[str, ...] = (
     ".git",
@@ -155,6 +159,9 @@ _EXTRA_INCLUDE_EXCLUDE_DIRS: tuple[str, ...] = (
     "build",
     "target",
     "hf_scratch_cache",
+    ".codex-attachments",
+    ".codex",
+    ".claude",
 )
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -429,7 +436,13 @@ def _include_explicitly_targets_excluded(
     *,
     is_dir: bool,
 ) -> bool:
-    'Return True iff an explicit ``--bundle-include`` glob names ``rel_posix``'
+    """Return True iff an explicit ``--bundle-include`` glob names ``rel_posix`` (fs-k3cv).
+
+    Prevents broad extension patterns like ``*.py`` or ``**/*.py`` from accidentally
+    descending into default-excluded or ``.gitignore``d directories, while allowing
+    explicit overrides such as ``--bundle-include 'artifacts/**'``,
+    ``--bundle-include 'artifacts/out.json'``, or ``--bundle-include '.pytest_cache/**'``.
+    """
     if not includes:
         return False
     rel_parts = [p for p in rel_posix.strip("/").split("/") if p]
@@ -567,7 +580,7 @@ def _load_gitignore_rules(
     *,
     workspace_root: Path | None = None,
 ) -> tuple[_GitignoreRule, ...]:
-    """Parse ``.gitignore`` rules in ``root`` using pure stdlib."""
+    """Parse ``.gitignore`` rules in ``root`` using pure stdlib (fs-k3cv, fs-lucn)."""
     gi_path = root / ".gitignore"
     containment_root = workspace_root if workspace_root is not None else root
     try:
@@ -618,6 +631,69 @@ def _load_gitignore_rules(
             )
         )
     return tuple(rules)
+
+
+def _match_posix_glob(rel_posix: str, pattern: str) -> bool:
+    """Segment-aware POSIX glob matcher where ``*`` never crosses ``/`` and only ``**`` spans segments."""
+    path_parts = [p for p in rel_posix.strip("/").split("/") if p]
+    pat_parts = [p for p in pattern.strip("/").split("/") if p]
+    n_path = len(path_parts)
+    n_pat = len(pat_parts)
+    # dp[j] = whether path_parts[i:] matches pat_parts[j:]
+    dp = [False] * (n_pat + 1)
+    dp[n_pat] = True
+    for j in range(n_pat - 1, -1, -1):
+        if pat_parts[j] == "**":
+            dp[j] = dp[j + 1]
+    for i in range(n_path - 1, -1, -1):
+        nxt = [False] * (n_pat + 1)
+        seg = path_parts[i]
+        for j in range(n_pat - 1, -1, -1):
+            pseg = pat_parts[j]
+            if pseg == "**":
+                nxt[j] = nxt[j + 1] or dp[j]
+            elif fnmatch.fnmatchcase(seg, pseg):
+                nxt[j] = dp[j + 1]
+        dp = nxt
+    return dp[0]
+
+
+def _leaf_glob_explicitly_overrides_pattern(leaf_pat: str, rule_pat: str) -> bool:
+    """Return True only when an explicit file-glob leaf directly targets ``rule_pat``.
+
+    For example, ``leaf_pat='*.npy'`` or ``'Q*.npy'`` overrides ``'*.npy'``, whereas
+    ``leaf_pat='*.py'`` does NOT override a nested ``.gitignore`` rule like ``'ignored.py'``
+    or ``'nested/ignored.py'``. Never used to override secret patterns or hard-excluded dirs.
+    """
+    if not leaf_pat or leaf_pat in ("*", "**") or "/" in leaf_pat:
+        return False
+    if rule_pat == leaf_pat:
+        return True
+    if (
+        rule_pat.startswith("*.")
+        and "/" not in rule_pat
+        and not any(ch in rule_pat[2:] for ch in "*?[")
+    ):
+        ext = rule_pat[1:]
+        return leaf_pat.endswith(ext)
+    return False
+
+
+def _symlink_target_is_forbidden(link_path: Path, root: Path) -> bool:
+    """Return True if an in-tree symlink resolves to a secret file or inside a hard-excluded dir."""
+    try:
+        resolved = Path(os.path.realpath(link_path))
+        rel_target = resolved.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return True
+    if not rel_target or rel_target == ".":
+        return False
+    target_parts = [p for p in rel_target.split("/") if p]
+    if any(p in _HARD_EXCLUDED_DIRS for p in target_parts):
+        return True
+    if _matches_any_pattern(rel_target, target_parts[-1], _NEVER_UNIGNORE_SECRET_GLOBS):
+        return True
+    return False
 
 
 def _fnmatch_gitignore(rel_posix: str, pattern: str) -> bool:
@@ -765,12 +841,16 @@ class _GitignoreStack:
         *,
         override_dir: str,
         is_dir: bool,
+        override_leaf_pat: str | None = None,
     ) -> tuple[bool, bool]:
         """Evaluate nested ``.gitignore`` rules for a path inside an explicitly included dir.
 
         Skips ignore rules that excluded ``override_dir`` itself (or one of its ancestors),
-        while preserving nested file/subdir excludes (e.g. ``*.aux``) and scoped ``!pattern``
-        whitelists (e.g. ``!subproject/fixtures/W[12]_*.npy``).
+        while preserving nested file/subdir excludes (e.g. ``*.aux``, ``ignored.py``) and
+        scoped ``!pattern`` whitelists (e.g. ``!lean4-companions/lean4_flat_orth/Q[79]_*.npy``).
+        When ``override_leaf_pat`` is supplied for a non-secret file matched by an explicit
+        ``--include`` file glob (e.g. ``*.npy``), skips matching file-extension ignore rules
+        while keeping specific nested file rules (like ``ignored.py``) enforced.
         """
         if not self._enabled:
             return False, False
@@ -784,13 +864,30 @@ class _GitignoreStack:
                 continue
             sub_rel = rel_posix if not pfx else rel_posix[len(pfx) + 1 :]
             pfx_parts = [p for p in pfx.split("/") if p] if pfx else []
-            ovr_sub_rel: str | None = None
+            ovr_sub_parts: list[str] | None = None
             if len(pfx_parts) < len(ovr_parts) and ovr_parts[: len(pfx_parts)] == pfx_parts:
-                ovr_sub_rel = "/".join(ovr_parts[len(pfx_parts) :])
+                ovr_sub_parts = ovr_parts[len(pfx_parts) :]
             for rule in rules:
-                if not rule.negated and ovr_sub_rel is not None:
-                    if _gitignore_rule_matches(rule, ovr_sub_rel, ovr_parts[-1], is_dir=True):
+                if not rule.negated and ovr_sub_parts:
+                    if any(
+                        _gitignore_rule_matches(
+                            rule,
+                            "/".join(ovr_sub_parts[:depth]),
+                            ovr_sub_parts[depth - 1],
+                            is_dir=True,
+                        )
+                        for depth in range(1, len(ovr_sub_parts) + 1)
+                    ):
                         continue
+                if (
+                    not rule.negated
+                    and not is_dir
+                    and not rule.dir_only
+                    and not blocked_negation
+                    and override_leaf_pat
+                    and _leaf_glob_explicitly_overrides_pattern(override_leaf_pat, rule.pattern)
+                ):
+                    continue
                 if _gitignore_rule_matches(rule, sub_rel, name, is_dir=is_dir):
                     if rule.negated:
                         if not blocked_negation:
@@ -860,7 +957,7 @@ def _format_oversize_diagnostics(
     *,
     limit: int = 3,
 ) -> str:
-    """Format top-N offending directories/files and a concrete ``--bundle-exclude`` hint."""
+    """Format top-N offending directories/files and a concrete ``--bundle-exclude`` hint (fs-k3cv)."""
     ranked = sorted(
         ((name, int(sz)) for name, sz in bucket_bytes.items() if int(sz) > 0),
         key=lambda item: (-item[1], item[0]),
@@ -1453,131 +1550,370 @@ def pack_bundle(
                 continue
 
     # Additive force-includes (override default_excludes such as ``scratch/`` or ``research/``).
+    # Supports literal files, literal directories, and safe workspace-relative globs,
+    # unconditionally blocking _HARD_EXCLUDED_DIRS and _NEVER_UNIGNORE_SECRET_GLOBS,
+    # enforcing segment-aware glob depth, _EXTRA_INCLUDE_EXCLUDE_DIRS, and nested .gitignore,
+    # and failing fast if any explicit ``--include`` matches zero files (fs-7ylq).
     extra_dir_excludes = (
         *_EXTRA_INCLUDE_EXCLUDE_DIRS,
         *DEFAULT_BUNDLE_EXCLUDE_GLOBS,
+        *_NEVER_UNIGNORE_SECRET_GLOBS,
         *user_excludes,
     )
     for raw_inc in extra_includes:
         rel_inc = _normalize_extra_include_path(raw_inc)
         parts = rel_inc.split("/")
-        # Refuse intermediate symlink directories so force-include cannot jump out of root.
-        anc = root
-        for part in parts[:-1]:
-            anc = anc / part
-            if anc.is_symlink():
-                raise BundleSecurityError(
-                    f"--include traverses symlinked directory: {raw_inc!r}"
-                )
-        target_path = root.joinpath(*parts)
-        try:
-            st = os.lstat(target_path)
-        except OSError as exc:
-            raise ValidationError(
-                f"--include path does not exist inside workspace: {raw_inc!r}"
-            ) from exc
+        if any(part in _HARD_EXCLUDED_DIRS for part in parts):
+            raise BundleSecurityError(
+                f"--include cannot target excluded VCS/environment directory: {raw_inc!r}"
+            )
+        is_glob = any(ch in rel_inc for ch in "*?[")
+        matched_for_inc = 0
+        skipped_excluded_for_inc = 0
+        skipped_secret_for_inc = 0
 
-        rel_parent = "/".join(parts[:-1])
-        if stat.S_ISLNK(st.st_mode):
-            ok, link_target = _is_safe_in_tree_symlink(target_path, rel_parent, root)
-            if not ok:
-                raise BundleSecurityError(
-                    f"--include symlink escapes workspace: {raw_inc!r}"
-                )
-            _add_entry(rel_inc, "symlink", target_path, 0o777, link_target)
-        elif stat.S_ISREG(st.st_mode):
-            if not _is_within(os.path.realpath(target_path), root):
-                raise BundleSecurityError(
-                    f"--include path resolves outside workspace: {raw_inc!r}"
-                )
-            if user_excludes and _matches_any_pattern(rel_inc, parts[-1], user_excludes):
-                continue
-            _add_entry(rel_inc, "file", target_path, stat.S_IMODE(st.st_mode), "", st.st_size)
-        elif stat.S_ISDIR(st.st_mode):
-            if not _is_within(os.path.realpath(target_path), root):
-                raise BundleSecurityError(
-                    f"--include directory resolves outside workspace: {raw_inc!r}"
-                )
-            for dirpath, dirnames, filenames in os.walk(
-                target_path, topdown=True, followlinks=False
-            ):
-                cur_dir = Path(dirpath)
-                rel_from_target = cur_dir.relative_to(target_path)
-                rel_sub_dir = "" if rel_from_target == Path(".") else rel_from_target.as_posix()
-                rel_dir_posix = f"{rel_inc}/{rel_sub_dir}" if rel_sub_dir else rel_inc
-                if gi_stack.enabled:
-                    gi_stack.rules_for_dir(rel_dir_posix)
-
-                dirnames.sort()
-                filenames.sort()
-
-                kept_dirs = []
-                for dname in dirnames:
-                    rel_sub_d = f"{rel_sub_dir}/{dname}" if rel_sub_dir else dname
-                    rel_d = f"{rel_dir_posix}/{dname}"
-                    full_d = cur_dir / dname
-                    if _matches_any_pattern(rel_sub_d, dname, extra_dir_excludes) or (
-                        user_excludes and _matches_any_pattern(rel_d, dname, user_excludes)
+        if is_glob:
+            first_glob_idx = next(
+                idx for idx, seg in enumerate(parts) if any(ch in seg for ch in "*?[")
+            )
+            static_parts = parts[:first_glob_idx]
+            explicit_literal_segments = {
+                seg for seg in parts if not any(ch in seg for ch in "*?[")
+            }
+            walk_root = root
+            for part in static_parts:
+                walk_root = walk_root / part
+                if walk_root.is_symlink():
+                    raise BundleSecurityError(
+                        f"--include traverses symlinked directory: {raw_inc!r}"
+                    )
+            try:
+                wst = os.lstat(walk_root)
+            except OSError:
+                wst = None
+            if wst is not None:
+                if not _is_within(os.path.realpath(walk_root), root):
+                    raise BundleSecurityError(
+                        f"--include directory resolves outside workspace: {raw_inc!r}"
+                    )
+                if stat.S_ISDIR(wst.st_mode):
+                    static_prefix = "/".join(static_parts)
+                    leaf_pat = parts[-1]
+                    explicit_leaf_glob = leaf_pat not in ("*", "**")
+                    has_doublestar = "**" in parts
+                    for dirpath, dirnames, filenames in os.walk(
+                        walk_root, topdown=True, followlinks=False
                     ):
-                        continue
-                    gi_excluded, _ = gi_stack.evaluate_under_override(
-                        rel_d, dname, override_dir=rel_inc, is_dir=True
-                    )
-                    if gi_excluded and not gi_stack.has_negation_under(rel_d):
-                        continue
-                    if full_d.is_symlink():
-                        ok, ltarget = _is_safe_in_tree_symlink(full_d, rel_dir_posix, root)
-                        if ok:
-                            _add_entry(rel_d, "symlink", full_d, 0o777, ltarget)
-                        continue
-                    kept_dirs.append(dname)
-                dirnames[:] = kept_dirs
-
-                for fname in filenames:
-                    rel_sub_f = f"{rel_sub_dir}/{fname}" if rel_sub_dir else fname
-                    rel_f = f"{rel_dir_posix}/{fname}"
-                    if user_excludes and _matches_any_pattern(rel_f, fname, user_excludes):
-                        continue
-                    gi_excluded, gi_unignored = gi_stack.evaluate_under_override(
-                        rel_f, fname, override_dir=rel_inc, is_dir=False
-                    )
-                    if gi_excluded:
-                        continue
-                    extra_excluded = _matches_any_pattern(rel_sub_f, fname, extra_dir_excludes)
-                    if extra_excluded:
-                        # Allow explicit nested .gitignore `!pattern` whitelists (such as
-                        # an explicit dataset exception)
-                        # to override DEFAULT_BUNDLE_EXCLUDE_GLOBS, while still excluding
-                        # secrets, hard dirs, and Lean build artifacts.
-                        if not (
-                            gi_unignored
-                            and not _matches_any_pattern(
-                                rel_sub_f, fname, _EXTRA_INCLUDE_EXCLUDE_DIRS
-                            )
-                            and not _is_never_unignored(rel_f, fname, is_dir=False)
-                        ):
-                            continue
-                    full_f = cur_dir / fname
-                    try:
-                        fst = os.lstat(full_f)
-                    except OSError:
-                        continue
-                    if stat.S_ISLNK(fst.st_mode):
-                        ok, ltarget = _is_safe_in_tree_symlink(full_f, rel_dir_posix, root)
-                        if not ok:
-                            continue
-                        _add_entry(rel_f, "symlink", full_f, 0o777, ltarget)
-                    elif stat.S_ISREG(fst.st_mode):
-                        _add_entry(
-                            rel_f,
-                            "file",
-                            full_f,
-                            stat.S_IMODE(fst.st_mode),
-                            "",
-                            fst.st_size,
+                        cur_dir = Path(dirpath)
+                        rel_from_walk = cur_dir.relative_to(walk_root)
+                        rel_sub_dir = (
+                            "" if rel_from_walk == Path(".") else rel_from_walk.as_posix()
                         )
+                        rel_dir_posix = (
+                            f"{static_prefix}/{rel_sub_dir}"
+                            if (static_prefix and rel_sub_dir)
+                            else (static_prefix or rel_sub_dir)
+                        )
+                        if gi_stack.enabled and rel_dir_posix:
+                            gi_stack.rules_for_dir(rel_dir_posix)
+
+                        dirnames.sort()
+                        filenames.sort()
+
+                        kept_dirs = []
+                        for dname in dirnames:
+                            rel_sub_d = f"{rel_sub_dir}/{dname}" if rel_sub_dir else dname
+                            rel_d = f"{rel_dir_posix}/{dname}" if rel_dir_posix else dname
+                            full_d = cur_dir / dname
+                            if user_excludes and _matches_any_pattern(rel_d, dname, user_excludes):
+                                skipped_excluded_for_inc += 1
+                                continue
+                            if dname in _HARD_EXCLUDED_DIRS:
+                                skipped_excluded_for_inc += 1
+                                continue
+                            if dname not in explicit_literal_segments and _matches_any_pattern(
+                                rel_sub_d, dname, _EXTRA_INCLUDE_EXCLUDE_DIRS
+                            ):
+                                skipped_excluded_for_inc += 1
+                                continue
+                            if dname not in explicit_literal_segments:
+                                gi_d_exc, _ = gi_stack.evaluate_under_override(
+                                    rel_d,
+                                    dname,
+                                    override_dir=static_prefix or rel_d,
+                                    is_dir=True,
+                                )
+                                if gi_d_exc and not gi_stack.has_negation_under(rel_d):
+                                    skipped_excluded_for_inc += 1
+                                    continue
+                            if full_d.is_symlink():
+                                if _match_posix_glob(rel_d, rel_inc):
+                                    ok, ltarget = _is_safe_in_tree_symlink(
+                                        full_d, rel_dir_posix, root
+                                    )
+                                    if ok and not _symlink_target_is_forbidden(full_d, root):
+                                        _add_entry(rel_d, "symlink", full_d, 0o777, ltarget)
+                                        matched_for_inc += 1
+                                    elif ok:
+                                        skipped_secret_for_inc += 1
+                                continue
+                            if not has_doublestar and len(rel_d.split("/")) >= len(parts):
+                                continue
+                            kept_dirs.append(dname)
+                        dirnames[:] = kept_dirs
+
+                        for fname in filenames:
+                            rel_sub_f = f"{rel_sub_dir}/{fname}" if rel_sub_dir else fname
+                            rel_f = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+                            if not _match_posix_glob(rel_f, rel_inc):
+                                continue
+                            if _matches_any_pattern(rel_f, fname, _NEVER_UNIGNORE_SECRET_GLOBS):
+                                skipped_secret_for_inc += 1
+                                skipped_excluded_for_inc += 1
+                                continue
+                            if user_excludes and _matches_any_pattern(rel_f, fname, user_excludes):
+                                skipped_excluded_for_inc += 1
+                                continue
+                            gi_excluded, gi_unignored = gi_stack.evaluate_under_override(
+                                rel_f,
+                                fname,
+                                override_dir=static_prefix or rel_dir_posix or fname,
+                                is_dir=False,
+                                override_leaf_pat=(leaf_pat if explicit_leaf_glob else None),
+                            )
+                            if gi_excluded:
+                                skipped_excluded_for_inc += 1
+                                continue
+                            if _matches_any_pattern(rel_sub_f, fname, extra_dir_excludes):
+                                leaf_overrode_default_glob = bool(
+                                    explicit_leaf_glob
+                                    and not _matches_any_pattern(
+                                        rel_sub_f, fname, _EXTRA_INCLUDE_EXCLUDE_DIRS
+                                    )
+                                    and not _matches_any_pattern(
+                                        rel_f, fname, _NEVER_UNIGNORE_SECRET_GLOBS
+                                    )
+                                    and any(
+                                        _matches_any_pattern(rel_sub_f, fname, (g,))
+                                        and _leaf_glob_explicitly_overrides_pattern(leaf_pat, g)
+                                        for g in DEFAULT_BUNDLE_EXCLUDE_GLOBS
+                                    )
+                                )
+                                if not (
+                                    leaf_overrode_default_glob
+                                    or (
+                                        gi_unignored
+                                        and not _matches_any_pattern(
+                                            rel_sub_f, fname, _EXTRA_INCLUDE_EXCLUDE_DIRS
+                                        )
+                                        and not _is_never_unignored(rel_f, fname, is_dir=False)
+                                    )
+                                ):
+                                    skipped_excluded_for_inc += 1
+                                    continue
+                            full_f = cur_dir / fname
+                            try:
+                                fst = os.lstat(full_f)
+                            except OSError:
+                                continue
+                            if stat.S_ISLNK(fst.st_mode):
+                                ok, ltarget = _is_safe_in_tree_symlink(full_f, rel_dir_posix, root)
+                                if not ok:
+                                    continue
+                                if _symlink_target_is_forbidden(full_f, root):
+                                    skipped_secret_for_inc += 1
+                                    skipped_excluded_for_inc += 1
+                                    continue
+                                _add_entry(rel_f, "symlink", full_f, 0o777, ltarget)
+                                matched_for_inc += 1
+                            elif stat.S_ISREG(fst.st_mode):
+                                if not _is_within(os.path.realpath(full_f), root):
+                                    continue
+                                _add_entry(
+                                    rel_f,
+                                    "file",
+                                    full_f,
+                                    stat.S_IMODE(fst.st_mode),
+                                    "",
+                                    fst.st_size,
+                                )
+                                matched_for_inc += 1
         else:
-            raise ValidationError(f"--include path is not a regular file or directory: {raw_inc!r}")
+            if _matches_any_pattern(rel_inc, parts[-1], _NEVER_UNIGNORE_SECRET_GLOBS):
+                raise BundleSecurityError(
+                    f"--include cannot include secret file matching {raw_inc!r}"
+                )
+            # Refuse intermediate symlink directories so force-include cannot jump out of root.
+            anc = root
+            for part in parts[:-1]:
+                anc = anc / part
+                if anc.is_symlink():
+                    raise BundleSecurityError(
+                        f"--include traverses symlinked directory: {raw_inc!r}"
+                    )
+            target_path = root.joinpath(*parts)
+            try:
+                st = os.lstat(target_path)
+            except OSError as exc:
+                raise ValidationError(
+                    f"--include path does not exist inside workspace: {raw_inc!r}"
+                ) from exc
+
+            rel_parent = "/".join(parts[:-1])
+            if stat.S_ISLNK(st.st_mode):
+                ok, link_target = _is_safe_in_tree_symlink(target_path, rel_parent, root)
+                if not ok:
+                    raise BundleSecurityError(
+                        f"--include symlink escapes workspace: {raw_inc!r}"
+                    )
+                if _symlink_target_is_forbidden(target_path, root):
+                    raise BundleSecurityError(
+                        f"--include symlink targets excluded secret or VCS path: {raw_inc!r}"
+                    )
+                _add_entry(rel_inc, "symlink", target_path, 0o777, link_target)
+                matched_for_inc += 1
+            elif stat.S_ISREG(st.st_mode):
+                if not _is_within(os.path.realpath(target_path), root):
+                    raise BundleSecurityError(
+                        f"--include path resolves outside workspace: {raw_inc!r}"
+                    )
+                if user_excludes and _matches_any_pattern(rel_inc, parts[-1], user_excludes):
+                    skipped_excluded_for_inc += 1
+                else:
+                    _add_entry(
+                        rel_inc, "file", target_path, stat.S_IMODE(st.st_mode), "", st.st_size
+                    )
+                    matched_for_inc += 1
+            elif stat.S_ISDIR(st.st_mode):
+                if not _is_within(os.path.realpath(target_path), root):
+                    raise BundleSecurityError(
+                        f"--include directory resolves outside workspace: {raw_inc!r}"
+                    )
+                for dirpath, dirnames, filenames in os.walk(
+                    target_path, topdown=True, followlinks=False
+                ):
+                    cur_dir = Path(dirpath)
+                    rel_from_target = cur_dir.relative_to(target_path)
+                    rel_sub_dir = (
+                        "" if rel_from_target == Path(".") else rel_from_target.as_posix()
+                    )
+                    rel_dir_posix = f"{rel_inc}/{rel_sub_dir}" if rel_sub_dir else rel_inc
+                    if gi_stack.enabled:
+                        gi_stack.rules_for_dir(rel_dir_posix)
+
+                    dirnames.sort()
+                    filenames.sort()
+
+                    kept_dirs = []
+                    for dname in dirnames:
+                        rel_sub_d = f"{rel_sub_dir}/{dname}" if rel_sub_dir else dname
+                        rel_d = f"{rel_dir_posix}/{dname}"
+                        full_d = cur_dir / dname
+                        if dname in _HARD_EXCLUDED_DIRS:
+                            skipped_excluded_for_inc += 1
+                            continue
+                        if _matches_any_pattern(rel_sub_d, dname, extra_dir_excludes) or (
+                            user_excludes and _matches_any_pattern(rel_d, dname, user_excludes)
+                        ):
+                            skipped_excluded_for_inc += 1
+                            continue
+                        gi_excluded, _ = gi_stack.evaluate_under_override(
+                            rel_d, dname, override_dir=rel_inc, is_dir=True
+                        )
+                        if gi_excluded and not gi_stack.has_negation_under(rel_d):
+                            skipped_excluded_for_inc += 1
+                            continue
+                        if full_d.is_symlink():
+                            ok, ltarget = _is_safe_in_tree_symlink(full_d, rel_dir_posix, root)
+                            if ok and not _symlink_target_is_forbidden(full_d, root):
+                                _add_entry(rel_d, "symlink", full_d, 0o777, ltarget)
+                                matched_for_inc += 1
+                            elif ok:
+                                skipped_secret_for_inc += 1
+                            continue
+                        kept_dirs.append(dname)
+                    dirnames[:] = kept_dirs
+
+                    for fname in filenames:
+                        rel_sub_f = f"{rel_sub_dir}/{fname}" if rel_sub_dir else fname
+                        rel_f = f"{rel_dir_posix}/{fname}"
+                        if _matches_any_pattern(rel_f, fname, _NEVER_UNIGNORE_SECRET_GLOBS):
+                            skipped_secret_for_inc += 1
+                            skipped_excluded_for_inc += 1
+                            continue
+                        if user_excludes and _matches_any_pattern(rel_f, fname, user_excludes):
+                            skipped_excluded_for_inc += 1
+                            continue
+                        gi_excluded, gi_unignored = gi_stack.evaluate_under_override(
+                            rel_f, fname, override_dir=rel_inc, is_dir=False
+                        )
+                        if gi_excluded:
+                            skipped_excluded_for_inc += 1
+                            continue
+                        extra_excluded = _matches_any_pattern(
+                            rel_sub_f, fname, extra_dir_excludes
+                        )
+                        if extra_excluded:
+                            # Allow explicit nested .gitignore `!pattern` whitelists (such as
+                            # `research/.gitignore`'s `!lean4-companions/lean4_flat_orth/Q[79]_*.npy`)
+                            # to override DEFAULT_BUNDLE_EXCLUDE_GLOBS, while still excluding
+                            # secrets, hard dirs, and Lean build artifacts.
+                            if not (
+                                gi_unignored
+                                and not _matches_any_pattern(
+                                    rel_sub_f, fname, _EXTRA_INCLUDE_EXCLUDE_DIRS
+                                )
+                                and not _is_never_unignored(rel_f, fname, is_dir=False)
+                            ):
+                                skipped_excluded_for_inc += 1
+                                continue
+                        full_f = cur_dir / fname
+                        try:
+                            fst = os.lstat(full_f)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(fst.st_mode):
+                            ok, ltarget = _is_safe_in_tree_symlink(full_f, rel_dir_posix, root)
+                            if not ok:
+                                continue
+                            if _symlink_target_is_forbidden(full_f, root):
+                                skipped_secret_for_inc += 1
+                                skipped_excluded_for_inc += 1
+                                continue
+                            _add_entry(rel_f, "symlink", full_f, 0o777, ltarget)
+                            matched_for_inc += 1
+                        elif stat.S_ISREG(fst.st_mode):
+                            _add_entry(
+                                rel_f,
+                                "file",
+                                full_f,
+                                stat.S_IMODE(fst.st_mode),
+                                "",
+                                fst.st_size,
+                            )
+                            matched_for_inc += 1
+            else:
+                raise ValidationError(
+                    f"--include path is not a regular file or directory: {raw_inc!r}"
+                )
+
+        if matched_for_inc == 0:
+            if skipped_secret_for_inc > 0 and skipped_secret_for_inc == skipped_excluded_for_inc:
+                raise BundleSecurityError(
+                    f"--include {raw_inc!r} matched only excluded secret/VCS files "
+                    f"({skipped_secret_for_inc} blocked)"
+                )
+            if skipped_excluded_for_inc > 0:
+                raise ValidationError(
+                    f"--include {raw_inc!r} matched 0 files "
+                    f"({skipped_excluded_for_inc} candidate(s) excluded by default/"
+                    f".gitignore/--bundle-exclude rules; pass the specific file path "
+                    f"or file glob with --include)"
+                )
+            raise ValidationError(
+                f"--include {raw_inc!r} matched 0 files "
+                f"(directory is empty or pattern matched nothing)"
+            )
 
     # When include_globs narrow the bundle to files inside ``packages/<pkg>/src/``,
     # auto-include transitive workspace sibling ``src/**`` and ``pyproject.toml`` declared
@@ -2972,7 +3308,7 @@ def pull_artifacts_rsync(
     timeout_sec: float = 300.0,
     runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Pull large (> 20 MiB) artifacts via ``rsync`` over SSH with atomic staging and SHA-256 verification.
+    """Pull large (> 40 MiB) artifacts via ``rsync`` over SSH with atomic staging and SHA-256 verification.
 
     Never uses ``shell=True``. Validates ``remote_host``, ``remote_paths``, and ``local_dest``
     against option injection, rsync-daemon downgrade, shell metacharacters, and ``..`` traversal.
@@ -3490,7 +3826,7 @@ def push_weight_pack(
 
 
 class RsyncArtifactSyncer:
-    """Thin out-of-band ``rsync`` + SHA-256 verifier for large (> 20 MiB) artifacts."""
+    """Thin out-of-band ``rsync`` + SHA-256 verifier for large (> 40 MiB) artifacts."""
 
     def __init__(
         self,
@@ -4196,6 +4532,27 @@ def _resolve_venv_bin_dir(base_repo: Path | None) -> str | None:
     return None
 
 
+def _resolve_auto_venv_bin_dir(
+    base_repo: Path | None,
+    current_python: str | None,
+) -> str | None:
+    base_venv_bin = _resolve_venv_bin_dir(base_repo)
+    if base_venv_bin is not None:
+        return base_venv_bin
+    if current_python:
+        py_path = Path(current_python)
+        if py_path.is_absolute() and _is_executable_path(py_path):
+            py_dir = py_path.parent
+            try:
+                if py_dir.is_dir():
+                    env_root = py_dir.parent
+                    if (env_root / "pyvenv.cfg").is_file() or (env_root / "conda-meta").is_dir():
+                        return str(py_dir)
+            except OSError:
+                return None
+    return None
+
+
 def _extract_shell_c_script(cmd: Sequence[str]) -> str | None:
     """Return the script string passed to ``sh``/``bash``/``zsh`` ``-c`` (scanning flags safely)."""
     if len(cmd) < 3:
@@ -4280,16 +4637,18 @@ def resolve_bundle_execution(
     - Prepends materialized ``workdir/packages/*/src`` (and ``workdir/src``)
       ahead of existing ``PYTHONPATH`` so bundled edits shadow remote editable
       ``.pth`` installs.
-    - Under ``python_mode == "auto"``, for ``sh``/``bash``/``zsh`` ``-c`` wrappers,
-      prepends base-repo ``.venv/bin`` to an existing ``PATH`` and warns (without
-      rewriting the shell string) if the script references a missing relative
-      ``.venv/bin/`` path.
+    - Under ``python_mode == "auto"``, when ``cmd[0]`` is not rewritten (such as
+      ``make``, ``pytest``, or ``sh``/``bash``/``zsh`` ``-c`` wrappers) and the
+      unpacked bundle lacks ``.venv/bin``, prepends base-repo ``.venv/bin``
+      (falling back to ``Path(current_python).parent``) to an existing ``PATH``;
+      for shell ``-c`` wrappers, also warns (without rewriting the shell string)
+      if the script references a missing relative ``.venv/bin/`` path.
     - Defaults unset ``FAST_ARTIFACTS_ROOT`` to ``base_repo_dir/artifacts`` when
       that directory exists.
     """
     resolved_cmd = list(cmd)
     resolved_env = dict(env)
-    if sync_mode != "bundle" or python_mode == "none" or workdir is None or not resolved_cmd:
+    if sync_mode != "bundle" or python_mode in ("none", "off") or workdir is None or not resolved_cmd:
         return resolved_cmd, resolved_env
 
     wd_path = Path(workdir)
@@ -4348,15 +4707,20 @@ def resolve_bundle_execution(
         if chosen_prefix is not None:
             resolved_cmd = [*chosen_prefix, *resolved_cmd[1:]]
 
-    # 1b. For shell ``-c`` wrappers under ``auto``, safely prepend base-repo ``.venv/bin`` to
-    #     an existing ``PATH`` (for bare ``python``/``pytest``) and warn if the script invokes a
-    #     relative ``.venv/bin/`` path that cannot be resolved via ``PATH`` (never rewrite the
-    #     shell string itself).
-    if python_mode == "auto":
+    # 1b. Under ``auto``, when cmd[0] was not rewritten (e.g., ``make``, ``pytest``, or
+    #     ``sh``/``bash``/``zsh`` ``-c`` wrappers) and the unpacked bundle excludes ``.venv/bin``,
+    #     safely prepend base-repo ``.venv/bin`` (falling back to ``Path(eff_python).parent``) to
+    #     an existing ``PATH`` so bare tools like ``python3``/``pytest`` resolve to the host venv.
+    #     For shell ``-c`` wrappers, also warn if the script invokes a relative ``.venv/bin/``
+    #     path that cannot be resolved via ``PATH`` (never rewrite the shell string itself).
+    if python_mode == "auto" and target_tool is None:
         shell_script = _extract_shell_c_script(resolved_cmd)
-        if shell_script is not None:
-            prepended_venv_bin = False
-            base_venv_bin = _resolve_venv_bin_dir(eff_base_repo)
+        bundle_missing_venv = not (
+            (wd_path / ".venv" / "bin").is_dir() or (wd_path / "venv" / "bin").is_dir()
+        )
+        prepended_venv_bin = False
+        if bundle_missing_venv:
+            base_venv_bin = _resolve_auto_venv_bin_dir(eff_base_repo, eff_python)
             if base_venv_bin is not None:
                 existing_path_raw = resolved_env.get("PATH")
                 if existing_path_raw is None:
@@ -4372,35 +4736,35 @@ def resolve_bundle_execution(
                     resolved_env["PATH"] = os.pathsep.join(merged_path)
                     prepended_venv_bin = True
 
-            if not (wd_path / ".venv" / "bin").exists():
-                rel_match = _SHELL_REL_VENV_BIN_RE.search(shell_script)
-                if rel_match is not None:
-                    matched_rel = rel_match.group(1)[:120]
-                    shell_label = (
-                        os.path.basename(resolved_cmd[0].replace("\\", "/")) or resolved_cmd[0]
+        if shell_script is not None and bundle_missing_venv:
+            rel_match = _SHELL_REL_VENV_BIN_RE.search(shell_script)
+            if rel_match is not None:
+                matched_rel = rel_match.group(1)[:120]
+                shell_label = (
+                    os.path.basename(resolved_cmd[0].replace("\\", "/")) or resolved_cmd[0]
+                )
+                if prepended_venv_bin:
+                    hint = (
+                        f"Invoke {matched_rel!r} directly without '{shell_label} -c' so cmd[0] "
+                        "is rewritten, use the bare tool name (e.g. 'python'; base-repo "
+                        ".venv/bin was prepended to PATH), or pass an absolute interpreter path."
                     )
-                    if prepended_venv_bin:
-                        hint = (
-                            f"Invoke {matched_rel!r} directly without '{shell_label} -c' so cmd[0] "
-                            "is rewritten, use the bare tool name (e.g. 'python'; base-repo "
-                            ".venv/bin was prepended to PATH), or pass an absolute interpreter path."
-                        )
-                    else:
-                        hint = (
-                            f"Invoke {matched_rel!r} directly without '{shell_label} -c' so cmd[0] "
-                            "is rewritten, or pass an absolute interpreter path (or configure "
-                            "--base-repo-dir and PATH and use the bare tool name)."
-                        )
-                    warning_msg = (
-                        f"[fast-worker] bundle execution warning: python_mode='auto' only rewrites "
-                        f"cmd[0] and does not rewrite relative {matched_rel!r} inside "
-                        f"'{shell_label} -c' (bundles exclude .venv/). {hint}"
+                else:
+                    hint = (
+                        f"Invoke {matched_rel!r} directly without '{shell_label} -c' so cmd[0] "
+                        "is rewritten, or pass an absolute interpreter path (or configure "
+                        "--base-repo-dir and PATH and use the bare tool name)."
                     )
-                    if warnings_out is not None:
-                        warnings_out.append(warning_msg)
-                    import logging
+                warning_msg = (
+                    f"[fast-worker] bundle execution warning: python_mode='auto' only rewrites "
+                    f"cmd[0] and does not rewrite relative {matched_rel!r} inside "
+                    f"'{shell_label} -c' (bundles exclude .venv/). {hint}"
+                )
+                if warnings_out is not None:
+                    warnings_out.append(warning_msg)
+                import logging
 
-                    logging.getLogger(__name__).warning("%s", warning_msg)
+                logging.getLogger(__name__).warning("%s", warning_msg)
 
     # 2. Prepend materialized workdir/packages/*/src (and workdir/src) to PYTHONPATH.
     bundle_srcs = discover_bundle_pythonpaths(wd_path)

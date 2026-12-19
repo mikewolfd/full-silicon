@@ -568,10 +568,29 @@ def _mpp_tile_cols(caps: dict[str, Any]) -> int:
     return 64 if caps.get("device_name") == "Apple M4 Pro" else 128
 
 
+def _mpp_gelu_tile_config(caps: dict[str, Any], tile_cols: int) -> tuple[int, int, int]:
+    """Select single-pass `<= 16 KiB` `(tm, tn, sgs)` for `bge_mpp_bias_gelu` (`N=1536`) by chip.
+
+    Matches `fast_codecs.advise_mpp_fp16_epilogue_tile(..., epilogue='bias_gelu')`:
+    - Apple10+ (M5/NAX): `(64, 64, 4)` -> `16 KiB` TG-SRAM, `2` TGs/core, `1` pass (`1024` elems/SG;
+      beats 2-pass `(64, 128, 4)` by `+0.7%..+5.5%` E2E across `B=1..32`).
+    - Apple9 narrow (`tile_cols == 64`, e.g. M4 Pro): `(64, 32, 2)` -> `8 KiB` TG-SRAM, `4` TGs/core,
+      `1` pass (`1024` elems/SG; beats `(64, 64, 4)` by `+1.6%..+3.8%` E2E across `B=1..32`).
+    - Wide non-Apple10 (`tile_cols == 128`, e.g. M4 Max): `(64, 64, 4)` -> `16 KiB` TG-SRAM, `2` TGs/core,
+      `1` pass (`1024` elems/SG; avoids 2-pass `(64, 128, 4)` sub-tile reloads).
+    """
+    if bool(caps.get("apple10", False)):
+        return (64, 64, 4)
+    if int(tile_cols) == 64:
+        return (64, 32, 2)
+    return (64, 64, 4)
+
+
 def _build_mpp_kernels(caps: dict[str, Any], tile_cols: int):
     """Instantiate the three packed linear kernels on Metal 4 hosts."""
     if not should_use_fused_mpp(caps):
         return (None, None, None)
+    gelu_tm, gelu_tn, gelu_sgs = _mpp_gelu_tile_config(caps, tile_cols)
     mpp_qkv = make_mpp_matmul_kernel(
         "bge_mpp_bias", epilogue="bias", tm=128, tn=tile_cols, sgs=8,
     )
@@ -579,13 +598,14 @@ def _build_mpp_kernels(caps: dict[str, Any], tile_cols: int):
         "bge_mpp_bias_res", epilogue="bias_res", tm=64, tn=tile_cols, sgs=4,
     )
     mpp_bias_gelu = make_mpp_matmul_kernel(
-        "bge_mpp_bias_gelu", epilogue="bias_gelu", tm=64, tn=tile_cols, sgs=4,
+        "bge_mpp_bias_gelu", epilogue="bias_gelu", tm=gelu_tm, tn=gelu_tn, sgs=gelu_sgs,
     )
     return (mpp_qkv, mpp_bias_res, mpp_bias_gelu)
 
 
 _MPP_CAPS = probe_metal_capabilities()
 _MPP_TILE_COLS = _mpp_tile_cols(_MPP_CAPS)
+_MPP_GELU_TM, _MPP_GELU_TN, _MPP_GELU_SGS = _mpp_gelu_tile_config(_MPP_CAPS, _MPP_TILE_COLS)
 _MPP_QKV, _MPP_BIAS_RES, _MPP_BIAS_GELU = _build_mpp_kernels(_MPP_CAPS, _MPP_TILE_COLS)
 
 
@@ -900,7 +920,9 @@ class FastBgeSmallGPU:
         gx_1152 = (1152 // _MPP_TILE_COLS) * 256  # 8 SIMD groups
         gx_768 = (768 // _MPP_TILE_COLS) * 256
         gx_384 = (384 // _MPP_TILE_COLS) * 128  # 4 SIMD groups
-        gx_1536 = (1536 // _MPP_TILE_COLS) * 128
+        gelu_nthr = _MPP_GELU_SGS * 32
+        gx_1536 = (1536 // _MPP_GELU_TN) * gelu_nthr
+        gy_gelu = M_pad // _MPP_GELU_TM
 
         for l in range(11):
             ld = self.layers[l]
@@ -935,8 +957,8 @@ class FastBgeSmallGPU:
             )[0]
             act = _MPP_BIAS_GELU(
                 inputs=[h, ld["w_up"], ld["b_up"]],
-                grid=(gx_1536, gy64, 1),
-                threadgroup=(128, 1, 1),
+                grid=(gx_1536, gy_gelu, 1),
+                threadgroup=(gelu_nthr, 1, 1),
                 output_shapes=[(M_pad, 1536)],
                 output_dtypes=[mx.float16],
             )[0]

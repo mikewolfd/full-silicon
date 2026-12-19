@@ -78,11 +78,11 @@ def require_runtime_paths(home: str | Path | None = None, require_ane: bool = Fa
     p = resolve_paths(home)
     if not p.weights_npz.exists():
         raise FileNotFoundError(
-            f"Missing weights file: {p.weights_npz}. Run `embeddinggemma-2 setup-weights`."
+            f"Missing weights file: {p.weights_npz}. Run `embeddinggemma-2 setup-weights` or `scripts/export_weights.py`."
         )
     if not p.tokenizer_json.exists():
         raise FileNotFoundError(
-            f"Missing tokenizer file: {p.tokenizer_json}. Run `embeddinggemma-2 setup-weights`."
+            f"Missing tokenizer file: {p.tokenizer_json}. Run `embeddinggemma-2 setup-weights` or `scripts/export_weights.py`."
         )
     if require_ane:
         for req in (p.coreml_dylib, p.io_dylib):

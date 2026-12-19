@@ -97,8 +97,13 @@ def test_gpt_oss_hybrid_kernel_precision_contract_cpu() -> None:
     assert "half(" not in rms_bf16_f32["source"]
     assert "device " not in rms_bf16_f32["source"]
 
-    rope = sources["yarn_rope_split_b"]["source"]
-    assert "s = sincos(theta, c);" in rope
+    rope_spec = sources["yarn_rope_split_b"]
+    rope = rope_spec["source"]
+    assert rope_spec["input_names"] == ["QKV", "Pos", "W_u32", "MScale"]
+    assert "rope_q064_sincos_i32" in rope_spec["header"]
+    assert "rope_q064_sincos_i32" in rope
+    assert "rope_q064_load_step2(W_u32, d)" in rope
+    assert "sincos(theta" not in rope
     assert "auto base_qkv = QKV" in rope
     assert "const device half* base_qkv" not in rope
 
@@ -430,3 +435,4 @@ def test_gpt_oss_shared_loop_breaker_catches_periodic_cycles_and_preserves_stops
         assert picked_stop == 1
     finally:
         mx.set_default_device(prev_dev)
+

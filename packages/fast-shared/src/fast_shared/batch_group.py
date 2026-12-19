@@ -226,24 +226,36 @@ def pick_homogeneous_refill_docs(
     doc_domains: Sequence[str | None],
     take_n: int,
     slc_b_star: int | None = None,
+    clamp_to_slc_b_star: bool | None = None,
 ) -> list[int]:
     """Select up to `take_n` doc indices from `pending` (without mutating it) preferring active domains.
 
     Prefers pending docs matching the dominant active domain (ties broken by first-seen active
-    order). When `slc_b_star` is set, caps `len(active_domains) + len(chosen) <= slc_b_star`
-    per wave without starving empty waves (`len(active_domains) == 0` admits up to
-    `min(take_n, slc_b_star)`). Whenever fewer same-domain docs remain in `pending`, fills the
-    remaining budget from the front of `pending` in FIFO/longest-first order.
+    order). Only clamps `len(active_domains) + len(chosen) <= slc_b_star` when explicitly
+    requested (`slc_b_star` set with `clamp_to_slc_b_star` omitted/`None` or `True`), without
+    starving empty waves (`len(active_domains) == 0` admits up to `min(take_n, slc_b_star)`).
+    When `slc_b_star` is `None` or `clamp_to_slc_b_star=False`, admits up to full `take_n`
+    without concurrency clamping (`fs-ujcn`). Whenever fewer same-domain docs remain in
+    `pending`, fills the remaining budget from the front of `pending` in FIFO/longest-first order.
     """
     if not _integer(take_n):
         raise ValueError(f"take_n must be an integer, got {take_n!r}")
-    if int(take_n) <= 0 or not pending:
-        return []
+    if clamp_to_slc_b_star is not None and not isinstance(clamp_to_slc_b_star, bool):
+        raise ValueError(
+            f"clamp_to_slc_b_star must be bool or None, got {clamp_to_slc_b_star!r}"
+        )
     if slc_b_star is not None and (not _integer(slc_b_star) or int(slc_b_star) < 1):
         raise ValueError(f"slc_b_star must be a positive integer or None, got {slc_b_star!r}")
+    if int(take_n) <= 0 or not pending:
+        return []
 
     eff_limit = min(int(take_n), len(pending))
-    if slc_b_star is not None:
+    should_clamp = (
+        (slc_b_star is not None)
+        if clamp_to_slc_b_star is None
+        else bool(clamp_to_slc_b_star and slc_b_star is not None)
+    )
+    if should_clamp and slc_b_star is not None:
         n_active = len(active_domains)
         if n_active == 0:
             eff_limit = min(eff_limit, int(slc_b_star))

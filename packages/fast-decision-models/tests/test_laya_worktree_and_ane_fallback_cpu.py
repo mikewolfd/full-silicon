@@ -1,4 +1,4 @@
-"""Pure-CPU tests for fast-decision-models worktree path discovery and LayaHeteroEngine truthful ANE fallback."""
+"""Pure-CPU tests for fast-decision-models worktree path discovery and LayaHeteroEngine truthful ANE fallback (`fs-x9ar`)."""
 
 from __future__ import annotations
 

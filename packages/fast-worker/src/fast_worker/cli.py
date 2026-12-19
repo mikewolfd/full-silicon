@@ -19,19 +19,22 @@ if TYPE_CHECKING:
 _TOP_LEVEL_HELP = """\
 usage: fast-worker [-h] [--url URL] [--token-file TOKEN_FILE]
                    [--state-dir STATE_DIR] [--json]
-                   {up,serve,coordinator,agent,submit,run,wait,status,watch,discover,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service} ...
+                   {up,serve,coordinator,agent,submit,run,wait,job-states,history,status,stats,watch,discover,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service} ...
 
 Hardware-aware zero-dependency job queue for Apple Silicon and Linux.
 
 positional arguments:
-  {up,serve,coordinator,agent,submit,run,wait,status,watch,discover,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service}
+  {up,serve,coordinator,agent,submit,run,wait,job-states,history,status,stats,watch,discover,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service}
     up                  Run coordinator and embedded local worker agent in one process.
     serve (coordinator) Run the coordinator HTTP daemon only.
     agent               Run a pull worker agent against an existing coordinator.
     submit              Submit a job to the coordinator and print its job ID.
     run                 Submit a job, stream live logs, propagate exit code, and cancel on Ctrl-C.
     wait                Wait for one or more jobs (by ID and/or --tag) to finish.
+    job-states          Watch specific job IDs without reading the whole queue.
+    history             Page through lightweight job history.
     status              Show read-only cluster status (never auto-starts or creates files).
+    stats               Show read-only job timings, block reasons, and node utilization/idle stats.
     watch               Continuously poll and display read-only cluster status.
     discover            Discover fast-worker coordinators on the local network via Bonjour.
     nodes (node)        List or configure worker nodes.
@@ -83,7 +86,9 @@ _INT_SELECTOR_KEYS: frozenset[str] = frozenset(
 )
 _LIST_SELECTOR_KEYS: frozenset[str] = frozenset({"tags", "has_weights"})
 
-_RUN_MAX_TRANSIENT_ATTEMPTS: int = 5
+_RUN_TRANSIENT_RECONNECT_BUDGET_SEC: float = 45.0
+_RUN_TRANSIENT_RECONNECT_BUDGET_ENV: str = "FAST_WORKER_RECONNECT_BUDGET_SEC"
+_RUN_MAX_TRANSIENT_ATTEMPTS: int | None = None
 _RUN_TRANSIENT_BACKOFF_BASE_SEC: float = 0.25
 _RUN_TRANSIENT_BACKOFF_MAX_SEC: float = 2.0
 _ZERO_WAIT_IDLE_SLEEP_SEC: float = 0.05
@@ -538,6 +543,31 @@ def _resolve_default_owner() -> str:
     return ""
 
 
+def _resolve_priority_arg(args: argparse.Namespace) -> int | None:
+    """Resolve ``--priority`` / ``--low-priority`` and warn on unconfirmed positive priority."""
+    from .protocol import ValidationError
+
+    raw_prio = getattr(args, "priority", None)
+    low_prio = bool(getattr(args, "low_priority", False))
+    if low_prio:
+        if raw_prio is None:
+            return 10
+        if int(raw_prio) <= 0:
+            raise ValidationError(
+                "--low-priority cannot be combined with --priority <= 0 "
+                "(Unix nice: lower = more urgent; omit --priority or pass a positive integer)"
+            )
+        return int(raw_prio)
+    if raw_prio is not None and int(raw_prio) > 0:
+        sys.stderr.write(
+            f"[fast-worker] warning: --priority {int(raw_prio)} is LOWER priority than default 0 "
+            f"(Unix nice: lower = more urgent; use negative e.g. --priority -10 for urgent, "
+            f"or pass --low-priority to confirm intentional deprioritization)\n"
+        )
+        sys.stderr.flush()
+    return raw_prio
+
+
 def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
     """Resolve profile + explicit overrides into a locally validated ``JobSpec``."""
     from .models import PROFILE_PRESETS, JobSpec, Profile
@@ -547,6 +577,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         raise ValidationError("a command is required (pass after '--', e.g. -- python script.py)")
 
     profile = _infer_profile(args)
+    resolved_priority = _resolve_priority_arg(args)
     overrides: dict[str, Any] = {}
 
     simple_fields = (
@@ -555,7 +586,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("label", args.label),
         ("group", args.group),
         ("owner", getattr(args, "owner", None)),
-        ("priority", args.priority),
+        ("priority", resolved_priority),
         ("est_sec", args.est_sec),
         ("max_wait_sec", args.max_wait_sec),
         ("max_strict_wait_sec", getattr(args, "max_strict_wait_sec", None)),
@@ -584,6 +615,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("python_mode", args.python_mode),
         ("dedupe_key", args.dedupe_key),
         ("stall_timeout_sec", args.stall_timeout_sec),
+        ("tick_interval_sec", getattr(args, "tick_interval_sec", None)),
         ("preflight_cmd", args.preflight_cmd),
         ("artifact_sync_mode", args.artifact_sync_mode),
     )
@@ -598,6 +630,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
     except ValueError:
         profile_preset = {}
     overrides["est_sec_auto"] = (args.est_sec is None) and ("est_sec" not in profile_preset)
+    overrides["mem_gb_auto"] = args.mem_gb is None
     if args.unbounded:
         overrides["unbounded"] = True
     if args.cow_overlay:
@@ -749,6 +782,202 @@ def _is_transient_run_error(exc: BaseException) -> bool:
     return False
 
 
+def _resolve_transient_reconnect_budget_sec(budget_sec: float | None = None) -> float:
+    """Resolve finite non-negative reconnect budget seconds from explicit arg, env, or default."""
+    import math
+
+    from .protocol import ValidationError
+
+    if budget_sec is not None:
+        raw: Any = budget_sec
+        source = "reconnect_budget_sec"
+    else:
+        env_val = os.environ.get(_RUN_TRANSIENT_RECONNECT_BUDGET_ENV)
+        if env_val is not None and env_val.strip() != "":
+            raw = env_val
+            source = _RUN_TRANSIENT_RECONNECT_BUDGET_ENV
+        else:
+            raw = _RUN_TRANSIENT_RECONNECT_BUDGET_SEC
+            source = "_RUN_TRANSIENT_RECONNECT_BUDGET_SEC"
+
+    if isinstance(raw, bool):
+        raise ValidationError(f"{source} must be a finite number >= 0 (got {raw!r})")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in {"true", "false"}:
+            raise ValidationError(f"{source} must be a finite number >= 0 (got {raw!r})")
+        try:
+            val = float(cleaned)
+        except ValueError as exc:
+            raise ValidationError(f"{source} must be a finite number >= 0 (got {raw!r})") from exc
+    elif isinstance(raw, (int, float)):
+        val = float(raw)
+    else:
+        raise ValidationError(f"{source} must be a finite number >= 0 (got {raw!r})")
+    if not math.isfinite(val) or val < 0.0:
+        raise ValidationError(f"{source} must be a finite number >= 0 (got {raw!r})")
+    return val
+
+
+class _TransientReconnectTracker:
+    """Bounded wall-clock reconnect backoff tracker shared by ``run``, ``wait``, and ``logs -f``."""
+
+    def __init__(
+        self,
+        *,
+        stop_event: Any,
+        context: str,
+        emit_notices: bool,
+        format_exhausted: Any,
+        budget_sec: float | None = None,
+        backoff_base_sec: float | None = None,
+        backoff_max_sec: float | None = None,
+        max_attempts: int | None = None,
+        deadline_at: float | None = None,
+        raw_url: str | None = None,
+        monotonic: Any | None = None,
+    ) -> None:
+        self.stop_event = stop_event
+        self.context = context
+        self.emit_notices = bool(emit_notices)
+        self._format_exhausted = format_exhausted
+        self.budget_sec = _resolve_transient_reconnect_budget_sec(budget_sec)
+        self._backoff_base_override = backoff_base_sec
+        self._backoff_max_override = backoff_max_sec
+        self._max_attempts_override = max_attempts
+        self.deadline_at = deadline_at
+        self.raw_url = raw_url
+        self._monotonic = monotonic
+
+        self.outage_started_at: float | None = None
+        self.consecutive_errors: int = 0
+        self.accumulated_backoff_sec: float = 0.0
+        self.notice_emitted: bool = False
+
+    @property
+    def in_outage(self) -> bool:
+        return self.outage_started_at is not None or self.consecutive_errors > 0
+
+    def _now(self) -> float:
+        if self._monotonic is not None:
+            return float(self._monotonic())
+        import time
+
+        return time.monotonic()
+
+    def _elapsed_sec(self, now: float) -> float:
+        if self.outage_started_at is None:
+            return 0.0
+        wall_elapsed = max(0.0, now - self.outage_started_at)
+        return max(wall_elapsed, self.accumulated_backoff_sec)
+
+    def _effective_max_attempts(self) -> int | None:
+        raw = (
+            self._max_attempts_override
+            if self._max_attempts_override is not None
+            else _RUN_MAX_TRANSIENT_ATTEMPTS
+        )
+        if raw is None:
+            return None
+        val = int(raw)
+        return val if val > 0 else None
+
+    def _effective_backoff_bounds(self) -> tuple[float, float]:
+        base_raw = (
+            self._backoff_base_override
+            if self._backoff_base_override is not None
+            else _RUN_TRANSIENT_BACKOFF_BASE_SEC
+        )
+        max_raw = (
+            self._backoff_max_override
+            if self._backoff_max_override is not None
+            else _RUN_TRANSIENT_BACKOFF_MAX_SEC
+        )
+        return max(0.0, float(base_raw)), max(0.0, float(max_raw))
+
+    def on_success(self) -> None:
+        """Reset outage timer and error counters on the first successful response."""
+        if not self.in_outage:
+            return
+        if self.notice_emitted and self.emit_notices:
+            elapsed = self._elapsed_sec(self._now())
+            sys.stderr.write(
+                f"[fast-worker] reconnected to coordinator ({self.context}) "
+                f"after {elapsed:.1f}s ({self.consecutive_errors} failed attempt(s))\n"
+            )
+            sys.stderr.flush()
+        self.outage_started_at = None
+        self.consecutive_errors = 0
+        self.accumulated_backoff_sec = 0.0
+        self.notice_emitted = False
+
+    def _raise_exhausted(self, exc: Exception, elapsed: float) -> None:
+        message = _sanitize_error_message_urls(
+            self._format_exhausted(exc, self.consecutive_errors, elapsed),
+            raw_url=self.raw_url,
+        )
+        try:
+            from .client import CoordinatorUnreachableError
+        except (ModuleNotFoundError, ImportError):
+            from .protocol import FastWorkerError
+
+            raise FastWorkerError(
+                message,
+                status_code=503,
+                error_code="coordinator_unreachable",
+            ) from exc
+        raise CoordinatorUnreachableError(
+            message,
+            status_code=503,
+            error_code="coordinator_unreachable",
+        ) from exc
+
+    def on_transient_error(self, exc: Exception) -> None:
+        """Record a transient error, emit a single notice, and back off within budget."""
+        if self.stop_event.is_set():
+            return
+
+        now = self._now()
+        if self.deadline_at is not None and now >= self.deadline_at:
+            return
+
+        if self.outage_started_at is None:
+            self.outage_started_at = now
+            self.accumulated_backoff_sec = 0.0
+            self.notice_emitted = False
+
+        self.consecutive_errors += 1
+        elapsed = self._elapsed_sec(now)
+        remaining_budget = self.budget_sec - elapsed
+
+        max_attempts = self._effective_max_attempts()
+        if (max_attempts is not None and self.consecutive_errors >= max_attempts) or (
+            remaining_budget <= 1e-6
+        ):
+            self._raise_exhausted(exc, elapsed)
+
+        if self.emit_notices and not self.notice_emitted:
+            safe_reason = _sanitize_error_message_urls(str(exc), raw_url=self.raw_url)
+            sys.stderr.write(
+                f"[fast-worker] coordinator connection interrupted ({self.context}: {safe_reason}); "
+                f"retrying for up to {self.budget_sec:g}s...\n"
+            )
+            sys.stderr.flush()
+            self.notice_emitted = True
+
+        base_sec, max_sec = self._effective_backoff_bounds()
+        exp = min(self.consecutive_errors - 1, 30)
+        delay = min(max_sec, base_sec * (2 ** exp))
+        sleep_sec = min(delay, remaining_budget)
+        if self.deadline_at is not None:
+            remaining_deadline = max(0.0, self.deadline_at - now)
+            sleep_sec = min(sleep_sec, remaining_deadline)
+
+        interrupted = bool(self.stop_event.wait(timeout=sleep_sec))
+        if not interrupted:
+            self.accumulated_backoff_sec += sleep_sec
+
+
 def _require_client(args: argparse.Namespace, *, auto_start: bool, url_override: str | None = None) -> Any:
     client = _connect_client(args, auto_start=auto_start, url_override=url_override)
     if client is None:
@@ -841,7 +1070,7 @@ def _check_code_fingerprint_warning(
     *,
     cli_fp: str | None = None,
 ) -> str | None:
-    """Return a single-line warning if coordinator or any online node runs different code."""
+    """Return a single-line warning if coordinator or any online node runs different code (fs-bj2o)."""
     from .models import compute_code_fingerprint
 
     local_fp = cli_fp if cli_fp is not None else compute_code_fingerprint()
@@ -891,7 +1120,13 @@ def _format_nodes_text(nodes: Sequence[Any], *, server_time: float | None = None
         if _is_node_blocked_by_external_lock(n, server_time=server_time):
             age_sec = _resolve_external_lock_age_sec(tel, server_time=server_time)
             age_str = _format_hm_duration(age_sec) if age_sec is not None else "unknown"
-            cmd_name = _extract_holder_cmd(getattr(tel, "external_flock_holder", None))
+            raw_holder = getattr(tel, "external_flock_holder", None)
+            safe_holder = (
+                _scrub_observer_text_cli(raw_holder)
+                if isinstance(raw_holder, str)
+                else raw_holder
+            )
+            cmd_name = _extract_holder_cmd(safe_holder)
             ownership = getattr(tel, "external_flock_holder_ownership", None) or "unknown"
             banners.append(
                 f"  WARNING: {n.node_id} blocked_by_external_lock "
@@ -1146,7 +1381,8 @@ def _format_job_eta_live(
             parts.append(f"idle={int(round(idle_sec))}s")
         last_line = getattr(job, "last_log_line", None)
         if isinstance(last_line, str) and last_line:
-            preview = last_line if len(last_line) <= 48 else (last_line[:45] + "...")
+            safe_line = _scrub_observer_text_cli(last_line)
+            preview = safe_line if len(safe_line) <= 48 else (safe_line[:45] + "...")
             parts.append(f'last="{preview}"')
         return " ".join(parts) if parts else "-"
     if state_str == "timed_out":
@@ -1162,6 +1398,39 @@ def _format_job_eta_live(
     return "-"
 
 
+def _observer_dict(obj: Any) -> dict[str, Any]:
+    fn = getattr(obj, "to_observer_dict", None)
+    if callable(fn):
+        return fn()
+    return obj.to_dict()
+
+
+def _scrub_observer_text_cli(text: str) -> str:
+    from .redaction import scrub_observer_text
+
+    return scrub_observer_text(text)
+
+
+def _redact_home_path_cli(text: str) -> str:
+    from .redaction import redact_home_path
+
+    return redact_home_path(text)
+
+
+def _scrub_cmd_argv_cli(cmd: Sequence[str]) -> list[str]:
+    from .redaction import scrub_cmd_argv
+
+    return scrub_cmd_argv(cmd)
+
+
+def _scrub_observer_mapping_cli(mapping: Any) -> Any:
+    if not isinstance(mapping, dict):
+        return mapping
+    from .redaction import scrub_observer_mapping
+
+    return scrub_observer_mapping(mapping)
+
+
 def _format_jobs_text(
     jobs: Sequence[Any],
     *,
@@ -1173,10 +1442,10 @@ def _format_jobs_text(
     eta_map = etas or {}
     rows: list[list[str]] = []
     for j in jobs:
-        cmd_preview = " ".join(j.cmd)
+        cmd_preview = " ".join(_scrub_cmd_argv_cli(j.cmd))
         if len(cmd_preview) > 48:
             cmd_preview = cmd_preview[:45] + "..."
-        label_or_cmd = j.label or cmd_preview
+        label_or_cmd = _scrub_observer_text_cli(j.label) if j.label else cmd_preview
         eta_live = _format_job_eta_live(j, eta_map.get(str(j.job_id)), server_time=server_time)
         phase_now = getattr(j, "phase", None)
         is_job_paused = bool(getattr(j, "paused", False))
@@ -1245,16 +1514,24 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
         ]
     )
     if include_why:
-        from .scheduler import STRICT_MAX_AGX_UTIL_PCT
+        from .scheduler import STRICT_MAX_AGX_UTIL_PCT, resolve_headroom_agx_wait_sec
 
         agx_threshold = float(STRICT_MAX_AGX_UTIL_PCT)
+        jobs_by_id = {str(getattr(j, "job_id", "")): j for j in (getattr(st, "jobs", None) or ())}
+        rankings_list = getattr(st, "rankings", None) or ()
         contention_notes: list[str] = []
         for n in st.nodes:
             tel = n.telemetry
             held = bool(getattr(tel, "external_flock_held", False))
-            holder = getattr(tel, "external_flock_holder", None)
+            raw_holder = getattr(tel, "external_flock_holder", None)
+            holder = _scrub_observer_text_cli(raw_holder) if isinstance(raw_holder, str) else raw_holder
             ext_cnt = int(getattr(tel, "external_contenders", 0) or 0)
-            ext_summary = getattr(tel, "external_contender_summary", None)
+            raw_ext_summary = getattr(tel, "external_contender_summary", None)
+            ext_summary = (
+                _scrub_observer_text_cli(raw_ext_summary)
+                if isinstance(raw_ext_summary, str)
+                else raw_ext_summary
+            )
             agx_util = getattr(tel, "agx_util_pct", None)
             active_gpu_slots = int(getattr(tel, "active_gpu_slots", 0) or 0)
             burden_state = str(getattr(tel, "burden_state", "") or "").lower()
@@ -1266,7 +1543,12 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                 age_sec = _resolve_external_lock_age_sec(tel, server_time=server_time)
                 cmd_name = _extract_holder_cmd(holder)
                 ownership = getattr(tel, "external_flock_holder_ownership", None) or "unknown"
-                cwd_base = getattr(tel, "external_flock_holder_cwd", None)
+                raw_cwd_base = getattr(tel, "external_flock_holder_cwd", None)
+                cwd_base = (
+                    _redact_home_path_cli(raw_cwd_base)
+                    if isinstance(raw_cwd_base, str)
+                    else raw_cwd_base
+                )
                 if age_sec is not None:
                     lock_desc = f"external lock held for {_format_hm_duration(age_sec)} by {cmd_name} ({ownership})"
                 else:
@@ -1284,6 +1566,58 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                         f"external_agx_util={float(agx_util):.1f}% "
                         f"(total GPU use >={agx_threshold:g}% threshold, no named external contender)"
                     )
+                    if not held:
+                        blocked_hr_on_node: list[tuple[dict[str, Any], Any]] = []
+                        for r in rankings_list:
+                            if not isinstance(r, dict) or r.get("eligible_nodes"):
+                                continue
+                            r_blocked = r.get("blocked_nodes") or ()
+                            if not any(
+                                isinstance(b, dict)
+                                and str(b.get("node_id", "")) == n.node_id
+                                and str(b.get("reason", "")).startswith("external_agx_busy(")
+                                for b in r_blocked
+                            ):
+                                continue
+                            r_job = jobs_by_id.get(str(r.get("job_id", "")))
+                            if r_job is not None:
+                                if (
+                                    str(getattr(r_job, "workload_class", "")).lower()
+                                    == "exclusive_bench"
+                                    or str(getattr(r_job, "quiesce", "")).lower()
+                                    not in ("headroom", "paired")
+                                ):
+                                    continue
+                            elif str(r.get("workload_class", "")).lower() == "exclusive_bench":
+                                continue
+                            blocked_hr_on_node.append((r, r_job))
+                        if blocked_hr_on_node:
+                            has_finite_fallback = False
+                            node_cfg = getattr(n, "config", None)
+                            for r, r_job in blocked_hr_on_node:
+                                if r_job is not None and node_cfg is not None:
+                                    eff_lim = resolve_headroom_agx_wait_sec(r_job, node_cfg)
+                                    if eff_lim is not None and (
+                                        eff_lim <= 0.0
+                                        or float(getattr(r_job, "enqueued_at", 0.0)) > 0.0
+                                    ):
+                                        has_finite_fallback = True
+                                        break
+                                else:
+                                    r_hint = r.get("agx_blocker_hint")
+                                    if isinstance(r_hint, str) and "compositor AGX fallback" in r_hint:
+                                        has_finite_fallback = True
+                                        break
+                            if has_finite_fallback:
+                                parts.append(
+                                    "note=compositor_agx_blocking_headroom"
+                                    " (tune <job_id> --quiesce soft or wait for bounded compositor fallback)"
+                                )
+                            else:
+                                parts.append(
+                                    "note=compositor_agx_blocking_headroom"
+                                    " (tune <job_id> --quiesce soft)"
+                                )
                 else:
                     parts.append(
                         f"external_agx_util={float(agx_util):.1f}% "
@@ -1323,6 +1657,20 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                     0,
                     f"strict_reservation={res_strict_jid} (idle{age_detail}, blocked_by=external, other_work_blocked=yes)",
                 )
+            yield_until = getattr(n, "strict_yield_until", None)
+            if yield_until is not None:
+                import time
+
+                now_ref = (
+                    float(server_time)
+                    if server_time and float(server_time) > 0.0
+                    else time.time()
+                )
+                rem_yield = float(yield_until) - now_ref
+                if rem_yield > 0.0:
+                    parts.append(
+                        f"strict_yield_window (rem={_format_compact_duration(rem_yield)}, short_jobs_draining=yes)"
+                    )
             if parts:
                 contention_notes.append(f"  {n.node_id}: {' '.join(parts)}")
         if contention_notes:
@@ -1346,7 +1694,7 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                     str(idx),
                     str(entry.get("job_id", "")),
                     str(entry.get("queue", "")),
-                    str(entry.get("summary", "")),
+                    _scrub_observer_text_cli(str(entry.get("summary", ""))),
                 ]
             )
         sections.extend(
@@ -1357,6 +1705,86 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
             ]
         )
     return "\n".join(sections)
+
+
+def _format_mem_under_declared_warning(info: Any) -> str | None:
+    """Format a single concise warning string from ``receipt.extra['mem_under_declared']``."""
+    import math
+
+    if not isinstance(info, dict):
+        return None
+    raw_declared = info.get("declared_mem_gb")
+    raw_peak = info.get("peak_phys_footprint_gb")
+    if (
+        raw_declared is None
+        or raw_peak is None
+        or isinstance(raw_declared, bool)
+        or isinstance(raw_peak, bool)
+    ):
+        return None
+    raw_ratio = info.get("ratio")
+    raw_rec = info.get("recommended_mem_gb")
+    if isinstance(raw_ratio, bool) or isinstance(raw_rec, bool):
+        return None
+    try:
+        declared = float(raw_declared)
+        peak = float(raw_peak)
+        ratio = float(raw_ratio) if raw_ratio is not None else (peak / declared if declared > 0 else 0.0)
+        rec = float(raw_rec) if raw_rec is not None else (peak * 1.10)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not (
+        math.isfinite(declared)
+        and declared > 0.0
+        and math.isfinite(peak)
+        and peak > 0.0
+        and math.isfinite(ratio)
+        and ratio > 0.0
+        and math.isfinite(rec)
+        and rec > 0.0
+    ):
+        return None
+    rec_int = max(1, int(math.ceil(rec - 1e-9)))
+    return (
+        f"peak memory {peak:.1f} GiB exceeded declared --mem-gb {declared:g} "
+        f"({ratio:.1f}x); pass --mem-gb {rec_int} or omit for auto-calibration"
+    )
+
+
+def _format_est_sec_overrun_warning(info: Any) -> str | None:
+    """Format validated ``extra['est_sec_overrun']`` advisory, ignoring malformed fields."""
+    import math
+
+    if not isinstance(info, dict):
+        return None
+    raw_declared = info.get("declared_est_sec")
+    raw_actual = info.get("actual_exec_sec")
+    if (
+        raw_declared is None
+        or raw_actual is None
+        or isinstance(raw_declared, bool)
+        or isinstance(raw_actual, bool)
+    ):
+        return None
+    raw_ratio = info.get("ratio")
+    if isinstance(raw_ratio, bool):
+        return None
+    try:
+        declared = float(raw_declared)
+        actual = float(raw_actual)
+        ratio = float(raw_ratio) if raw_ratio is not None else (actual / declared if declared > 0.0 else 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (
+        math.isfinite(declared)
+        and declared > 0.0
+        and math.isfinite(actual)
+        and actual > 0.0
+        and math.isfinite(ratio)
+        and ratio > 0.0
+    ):
+        return None
+    return f"actual={actual:g}s vs declared_est={declared:g}s ({ratio:.1f}x)"
 
 
 def _format_receipt_text(receipt: dict[str, Any]) -> str:
@@ -1381,6 +1809,7 @@ def _format_receipt_text(receipt: dict[str, Any]) -> str:
         "swap_start_mib",
         "swap_end_mib",
         "swap_delta_mib",
+        "vm_swapouts_delta",
         "free_uma_start_gb",
         "free_uma_end_gb",
         "peak_rss_mib",
@@ -1414,6 +1843,17 @@ def _format_receipt_text(receipt: dict[str, Any]) -> str:
             lines.append(f"timing_grade: {raw_extra['timing_grade']}")
         if "paired_valid" in raw_extra and "paired_valid" not in seen:
             lines.append(f"paired_valid: {raw_extra['paired_valid']}")
+        if raw_extra.get("quiesce_degraded") is True and "quiesce_degraded" not in seen:
+            lines.append("quiesce_degraded: True")
+            deg_reason = raw_extra.get("quiesce_degraded_reason")
+            if isinstance(deg_reason, str) and deg_reason.strip():
+                lines.append(f"quiesce_degraded_reason: {deg_reason.strip()}")
+        mem_warn = _format_mem_under_declared_warning(raw_extra.get("mem_under_declared"))
+        if mem_warn is not None:
+            lines.append(f"mem_under_declared_warning: {mem_warn}")
+        est_warn = _format_est_sec_overrun_warning(raw_extra.get("est_sec_overrun"))
+        if est_warn is not None:
+            lines.append(f"est_sec_overrun_warning: {est_warn}")
     for key in sorted(receipt.keys()):
         if key not in seen:
             lines.append(f"{key}: {receipt[key]}")
@@ -1453,18 +1893,574 @@ def _restore_signals(previous: Sequence[tuple[int, Any]]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_reexec_command() -> tuple[str, list[str]]:
-    """Build ``(executable, argv)`` for in-place ``os.execve`` preserving original args/env."""
-    if sys.argv and sys.argv[0].endswith("__main__.py"):
-        return sys.executable, [sys.executable, "-m", "fast_worker", *sys.argv[1:]]
-    if sys.argv and os.path.isfile(sys.argv[0]):
-        return sys.executable, [sys.executable, *sys.argv]
-    return sys.executable, [sys.executable, "-m", "fast_worker", *sys.argv[1:]]
+_AUTO_UPDATE_PROBE_CODE: str = (
+    "import fast_worker.cli; "
+    "from fast_worker.models import compute_code_fingerprint; "
+    "print(compute_code_fingerprint())"
+)
+_AUTO_UPDATE_DEFAULT_INTERVAL_SEC: float = 5.0
+_AUTO_UPDATE_PROBE_TIMEOUT_SEC: float = 5.0
+_AUTO_UPDATE_FAIL_RETRY_BACKOFF_SEC: float = 30.0
+_AUTO_UPDATE_VALIDATION_CACHE_MAX: int = 64
+
+
+def _python_interpreter_flags(flags: Any | None = None) -> list[str]:
+    """Reconstruct Python interpreter CLI flags from ``sys.flags`` for in-place re-exec."""
+    f = sys.flags if flags is None else flags
+    out: list[str] = []
+    if getattr(f, "isolated", 0):
+        out.append("-I")
+    else:
+        if getattr(f, "ignore_environment", 0):
+            out.append("-E")
+        if getattr(f, "no_user_site", 0):
+            out.append("-s")
+        if getattr(f, "safe_path", False):
+            out.append("-P")
+    if getattr(f, "dont_write_bytecode", 0):
+        out.append("-B")
+    if getattr(f, "no_site", 0):
+        out.append("-S")
+    opt = int(getattr(f, "optimize", 0) or 0)
+    if opt >= 2:
+        out.append("-OO")
+    elif opt == 1:
+        out.append("-O")
+    return out
+
+
+def _detect_launch_mode(launch_argv: Sequence[str]) -> tuple[str, str | None]:
+    """Classify daemon launch as ``module_pkg``, ``module_cli``, or ``script``."""
+    arg0 = str(launch_argv[0]) if launch_argv else ""
+    arg0_norm = arg0.replace("\\", "/")
+    if arg0 and arg0.endswith("__main__.py"):
+        return "module_pkg", None
+    if arg0 and (arg0_norm.endswith("/fast_worker/cli.py") or arg0_norm == "fast_worker/cli.py"):
+        return "module_cli", None
+    main_mod = sys.modules.get("__main__")
+    main_spec = getattr(main_mod, "__spec__", None)
+    spec_name = getattr(main_spec, "name", None)
+    spec_origin = getattr(main_spec, "origin", None)
+    if spec_name in ("fast_worker.__main__", "fast_worker.cli") and (
+        not arg0 or (isinstance(spec_origin, str) and arg0 == spec_origin)
+    ):
+        return ("module_pkg" if spec_name == "fast_worker.__main__" else "module_cli"), None
+    if arg0 and os.path.isfile(arg0):
+        return "script", arg0
+    return "module_cli", None
+
+
+def _build_reexec_command(
+    *,
+    launch_exe: str | None = None,
+    launch_argv: Sequence[str] | None = None,
+    flags: Any | None = None,
+) -> tuple[str, list[str]]:
+    """Build ``(executable, argv)`` for in-place ``os.execve`` preserving flags, symlinks, and args."""
+    exe = sys.executable if launch_exe is None else str(launch_exe)
+    argv = sys.argv if launch_argv is None else list(launch_argv)
+    py_flags = _python_interpreter_flags(flags)
+    mode, script_path = _detect_launch_mode(argv)
+    rest = [str(a) for a in argv[1:]] if argv else []
+    if mode == "module_pkg":
+        return exe, [exe, *py_flags, "-m", "fast_worker", *rest]
+    if mode == "script" and script_path is not None:
+        return exe, [exe, *py_flags, script_path, *rest]
+    return exe, [exe, *py_flags, "-m", "fast_worker.cli", *rest]
 
 
 def _reexec_process(executable: str, argv: list[str], env: dict[str, str]) -> None:
     """Replace the current daemon process in-place with fresh code (mockable in tests)."""
     os.execve(executable, argv, env)
+
+
+def _validate_auto_update_interval(
+    raw: Any,
+    *,
+    source: str = "--auto-update-interval",
+) -> float:
+    """Validate finite positive float seconds for ``--auto-update-interval``."""
+    import math
+
+    from .protocol import ValidationError
+
+    if isinstance(raw, bool):
+        raise ValidationError(f"{source} must be a finite number > 0 (got {raw!r})")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in {"true", "false"}:
+            raise ValidationError(f"{source} must be a finite number > 0 (got {raw!r})")
+        try:
+            val = float(cleaned)
+        except ValueError as exc:
+            raise ValidationError(f"{source} must be a finite number > 0 (got {raw!r})") from exc
+    elif isinstance(raw, (int, float)):
+        val = float(raw)
+    else:
+        raise ValidationError(f"{source} must be a finite number > 0 (got {raw!r})")
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValidationError(f"{source} must be a finite number > 0 (got {raw!r})")
+    return val
+
+
+def _resolve_auto_update_config(args: argparse.Namespace) -> tuple[bool, float, str | None]:
+    """Resolve ``(enabled, interval_sec, release_link)`` from CLI args and environment."""
+    from .protocol import ValidationError
+
+    cli_enabled = getattr(args, "auto_update", None)
+    if cli_enabled is not None:
+        enabled = bool(cli_enabled)
+    else:
+        enabled = os.environ.get("FAST_WORKER_AUTO_UPDATE", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+
+    cli_interval = getattr(args, "auto_update_interval", None)
+    env_interval = os.environ.get("FAST_WORKER_AUTO_UPDATE_INTERVAL")
+    if cli_interval is not None:
+        interval_sec = _validate_auto_update_interval(
+            cli_interval,
+            source="--auto-update-interval",
+        )
+    elif env_interval is not None and env_interval.strip() != "":
+        interval_sec = _validate_auto_update_interval(
+            env_interval,
+            source="FAST_WORKER_AUTO_UPDATE_INTERVAL",
+        )
+    else:
+        interval_sec = _AUTO_UPDATE_DEFAULT_INTERVAL_SEC
+
+    raw_link = getattr(args, "release_link", None)
+    if raw_link is not None:
+        cleaned_link = str(raw_link).strip()
+        if not cleaned_link:
+            raise ValidationError("--release-link must be a non-empty path")
+        release_link: str | None = os.path.abspath(os.path.expanduser(cleaned_link))
+    else:
+        release_link = None
+
+    return enabled, interval_sec, release_link
+
+
+def _is_valid_code_fingerprint(text: str) -> bool:
+    """Check whether probe stdout is a valid ``<version>+<hex>`` code fingerprint."""
+    import re
+
+    cleaned = text.strip()
+    if not cleaned or "+" not in cleaned or len(cleaned) < 3 or len(cleaned) > 128:
+        return False
+    return re.fullmatch(r"[A-Za-z0-9._+-]+", cleaned) is not None
+
+
+def _sanitize_auto_update_log_text(text: str) -> str:
+    """Redact user home paths and collapse whitespace for safe stderr warnings."""
+    from pathlib import Path
+
+    cleaned = " ".join(str(text or "").split())
+    try:
+        home_raw = str(Path.home())
+        home_real = os.path.realpath(home_raw)
+        for prefix in sorted({home_raw, home_real}, key=len, reverse=True):
+            if prefix and prefix != "/":
+                cleaned = cleaned.replace(prefix, "$HOME")
+    except Exception:
+        pass
+    if len(cleaned) > 200:
+        cleaned = cleaned[:197] + "..."
+    return cleaned
+
+
+class _ReleaseCheckResult:
+    """Structured result from a single ``_ReleaseUpdateWatcher.poll()`` check."""
+
+    __slots__ = ("status", "target_fingerprint", "was_armed", "reason")
+
+    def __init__(
+        self,
+        *,
+        status: str,
+        target_fingerprint: str | None = None,
+        was_armed: bool = False,
+        reason: str = "",
+    ) -> None:
+        self.status = status
+        self.target_fingerprint = target_fingerprint
+        self.was_armed = was_armed
+        self.reason = reason
+
+
+class _ReleaseUpdateWatcher:
+    """Poll launch symlinks and pre-flight validate candidate releases before between-job re-exec."""
+
+    def __init__(
+        self,
+        *,
+        interval_sec: float = _AUTO_UPDATE_DEFAULT_INTERVAL_SEC,
+        release_link: str | None = None,
+        launch_exe: str | None = None,
+        launch_argv: Sequence[str] | None = None,
+        probe_timeout_sec: float = _AUTO_UPDATE_PROBE_TIMEOUT_SEC,
+        fail_retry_backoff_sec: float = _AUTO_UPDATE_FAIL_RETRY_BACKOFF_SEC,
+        clock: Any | None = None,
+        warning_stream: Any | None = None,
+    ) -> None:
+        import time
+
+        self._interval_sec = _validate_auto_update_interval(interval_sec)
+        self._probe_timeout_sec = _validate_auto_update_interval(
+            probe_timeout_sec,
+            source="probe_timeout_sec",
+        )
+        self._fail_retry_backoff_sec = max(0.0, float(fail_retry_backoff_sec))
+        self._clock = time.monotonic if clock is None else clock
+        self._warning_stream = warning_stream
+
+        self._launch_exe = str(sys.executable if launch_exe is None else launch_exe)
+        self._launch_argv = list(sys.argv if launch_argv is None else launch_argv)
+        self._launch_mode, self._launch_script = _detect_launch_mode(self._launch_argv)
+        self._release_link: str | None = (
+            os.path.abspath(os.path.expanduser(release_link)) if release_link else None
+        )
+        self._startup_snapshot = self._snapshot_target()
+
+        self._armed: bool = False
+        self._armed_snapshot: tuple[str, str, str | None, str | None, str | None] | None = None
+        self._armed_fingerprint: str | None = None
+        self._armed_exe: str = self._launch_exe
+        self._armed_argv: list[str] = list(self._launch_argv)
+        self._last_poll_mono: float | None = None
+        self._validation_cache: dict[
+            tuple[str, str, str | None, str | None, str | None],
+            tuple[bool, str | None, str, tuple[str, ...], float],
+        ] = {}
+        self._last_warn_by_snapshot: dict[
+            tuple[str, str, str | None, str | None, str | None],
+            float,
+        ] = {}
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    @property
+    def target_fingerprint(self) -> str | None:
+        return self._armed_fingerprint
+
+    @property
+    def target_exe(self) -> str:
+        return self._armed_exe
+
+    @property
+    def startup_snapshot(self) -> tuple[str, str, str | None, str | None, str | None]:
+        return self._startup_snapshot
+
+    def _snapshot_target(self) -> tuple[str, str, str | None, str | None, str | None]:
+        real_exe = os.path.realpath(self._launch_exe)
+        real_exe_dir = os.path.realpath(os.path.dirname(self._launch_exe) or ".")
+        if self._launch_script is not None:
+            real_script: str | None = os.path.realpath(self._launch_script)
+            real_script_dir: str | None = os.path.realpath(
+                os.path.dirname(self._launch_script) or "."
+            )
+        else:
+            real_script = None
+            real_script_dir = None
+        real_link = (
+            os.path.realpath(self._release_link) if self._release_link is not None else None
+        )
+        return (real_exe, real_exe_dir, real_script, real_script_dir, real_link)
+
+    def _resolve_target_for_snapshot(
+        self,
+        snap: tuple[str, str, str | None, str | None, str | None],
+    ) -> tuple[str | None, list[str], str]:
+        """Select ``(target_exe, target_argv, err_reason)`` for a changed release snapshot."""
+        cur_exe, cur_exe_dir, cur_script, cur_script_dir, cur_link = snap
+        start_exe, start_exe_dir, start_script, start_script_dir, start_link = (
+            self._startup_snapshot
+        )
+        exe_moved = cur_exe != start_exe or cur_exe_dir != start_exe_dir
+        script_moved = (
+            self._launch_script is not None
+            and (cur_script != start_script or cur_script_dir != start_script_dir)
+        )
+        link_moved = self._release_link is not None and cur_link != start_link
+        rest_argv = list(self._launch_argv[1:])
+
+        def _retarget_script_argv(chosen_exe: str) -> list[str]:
+            if self._launch_mode != "script" or self._launch_script is None:
+                return list(self._launch_argv)
+            script_base = os.path.basename(self._launch_script)
+            if script_base:
+                cand_script = os.path.join(os.path.dirname(chosen_exe) or ".", script_base)
+                if os.path.isfile(cand_script):
+                    return [cand_script, *rest_argv]
+            # Script absent in new release: fall back cleanly to `-m fast_worker.cli`.
+            return ["fast_worker/cli.py", *rest_argv]
+
+        if exe_moved:
+            target_argv = (
+                _retarget_script_argv(self._launch_exe)
+                if (self._launch_mode == "script" and not script_moved)
+                else list(self._launch_argv)
+            )
+            return self._launch_exe, target_argv, ""
+
+        # If invoked via a symlinked console script whose shebang hardcoded the old release's
+        # venv Python (so launch_exe stayed pinned to old release while launch_script moved),
+        # prefer the sibling interpreter inside the symlinked script directory (e.g.
+        # .../current/.venv/bin/python) so pyvenv.cfg resolves to the new release!
+        if script_moved and self._launch_script is not None:
+            script_dir = os.path.dirname(self._launch_script) or "."
+            exe_base = os.path.basename(self._launch_exe)
+            for name in dict.fromkeys((exe_base, "python", "python3")):
+                if not name:
+                    continue
+                cand = os.path.join(script_dir, name)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    return cand, list(self._launch_argv), ""
+            try:
+                with open(self._launch_script, "rb") as fh:
+                    first_line = fh.readline(512).decode("utf-8", errors="ignore").strip()
+                if first_line.startswith("#!"):
+                    shebang_parts = first_line[2:].strip().split()
+                    if shebang_parts and not shebang_parts[0].endswith("/env"):
+                        cand_shebang = shebang_parts[0]
+                        if os.path.isfile(cand_shebang) and os.access(cand_shebang, os.X_OK):
+                            return cand_shebang, list(self._launch_argv), ""
+            except OSError:
+                pass
+            if not link_moved:
+                return self._launch_exe, list(self._launch_argv), ""
+
+        # If ONLY --release-link moved (un-symlinked launch_exe / launch_script stayed pinned to
+        # the old release), retarget into a launcher under --release-link or fail closed instead
+        # of silently re-execing back into the old release!
+        if link_moved and self._release_link is not None:
+            if not os.path.exists(self._release_link):
+                return None, list(self._launch_argv), "release link target missing"
+            exe_base = os.path.basename(self._launch_exe)
+            cand_dirs = (
+                os.path.join(self._release_link, ".venv", "bin"),
+                os.path.join(self._release_link, "bin"),
+            )
+            for cand_dir in cand_dirs:
+                for name in dict.fromkeys((exe_base, "python", "python3")):
+                    if not name:
+                        continue
+                    cand = os.path.join(cand_dir, name)
+                    if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+                        continue
+                    cand_real = os.path.realpath(cand)
+                    cand_dir_real = os.path.realpath(os.path.dirname(cand) or ".")
+                    if cand_real == start_exe and cand_dir_real == start_exe_dir:
+                        continue
+                    return cand, _retarget_script_argv(cand), ""
+            return (
+                None,
+                list(self._launch_argv),
+                "launch executable does not traverse --release-link and no Python launcher was found under --release-link",
+            )
+
+        return self._launch_exe, list(self._launch_argv), ""
+
+    def _target_paths_exist(
+        self,
+        target_exe: str,
+        target_argv: Sequence[str],
+    ) -> tuple[bool, str]:
+        if self._release_link is not None and not os.path.exists(self._release_link):
+            return False, "release link target missing"
+        if not (os.path.isfile(target_exe) and os.access(target_exe, os.X_OK)):
+            return False, "target python executable missing or not executable"
+        target_mode, target_script = _detect_launch_mode(target_argv)
+        if target_mode == "script" and target_script is not None and not os.path.isfile(target_script):
+            return False, "target launcher script missing"
+        return True, ""
+
+    def _probe_target(self, target_exe: str) -> tuple[bool, str | None, str]:
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                [target_exe, "-IB", "-c", _AUTO_UPDATE_PROBE_CODE],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=self._probe_timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, None, f"probe timed out after {self._probe_timeout_sec:.1f}s"
+        except OSError as exc:
+            return False, None, f"probe exec failed: {exc}"
+
+        if proc.returncode != 0:
+            err_detail = (proc.stderr or proc.stdout or "").strip()
+            if err_detail:
+                last_line = err_detail.splitlines()[-1].strip()
+                return False, None, f"probe exited {proc.returncode}: {last_line}"
+            return False, None, f"probe exited {proc.returncode}"
+
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if len(lines) != 1 or not _is_valid_code_fingerprint(lines[0]):
+            return False, None, "probe returned invalid code fingerprint"
+        return True, lines[0], ""
+
+    def _emit_warning(
+        self,
+        snap: tuple[str, str, str | None, str | None, str | None],
+        reason: str,
+        now: float,
+    ) -> None:
+        last = self._last_warn_by_snapshot.get(snap)
+        if last is not None and (now - last) < self._fail_retry_backoff_sec:
+            return
+        if len(self._last_warn_by_snapshot) >= _AUTO_UPDATE_VALIDATION_CACHE_MAX:
+            self._last_warn_by_snapshot.clear()
+        self._last_warn_by_snapshot[snap] = now
+        stream = sys.stderr if self._warning_stream is None else self._warning_stream
+        safe_reason = _sanitize_auto_update_log_text(reason)
+        stream.write(f"[fast-worker] auto-update warning: skipping invalid release ({safe_reason})\n")
+        stream.flush()
+
+    def _store_cache(
+        self,
+        snap: tuple[str, str, str | None, str | None, str | None],
+        entry: tuple[bool, str | None, str, tuple[str, ...], float],
+    ) -> None:
+        if (
+            snap not in self._validation_cache
+            and len(self._validation_cache) >= _AUTO_UPDATE_VALIDATION_CACHE_MAX
+        ):
+            self._validation_cache.clear()
+        self._validation_cache[snap] = entry
+
+    def _disarm(self) -> bool:
+        was_armed = self._armed
+        self._armed = False
+        self._armed_snapshot = None
+        self._armed_fingerprint = None
+        self._armed_exe = self._launch_exe
+        self._armed_argv = list(self._launch_argv)
+        return was_armed
+
+    def poll(self, now: float | None = None, *, force: bool = False) -> _ReleaseCheckResult:
+        """Check whether the watched release target flipped, reverted, or passed validation."""
+        t = float(self._clock() if now is None else now)
+        if (
+            not force
+            and self._last_poll_mono is not None
+            and (t - self._last_poll_mono) < self._interval_sec
+        ):
+            return _ReleaseCheckResult(
+                status="throttled",
+                target_fingerprint=self._armed_fingerprint,
+                was_armed=self._armed,
+            )
+        self._last_poll_mono = t
+
+        snap = self._snapshot_target()
+        if snap == self._startup_snapshot:
+            was_armed = self._disarm()
+            if was_armed:
+                return _ReleaseCheckResult(
+                    status="reverted",
+                    target_fingerprint=None,
+                    was_armed=True,
+                    reason="symlink_reverted",
+                )
+            return _ReleaseCheckResult(status="unchanged")
+
+        target_exe, target_argv, resolve_err = self._resolve_target_for_snapshot(snap)
+        if target_exe is None:
+            self._store_cache(snap, (False, None, "", tuple(target_argv), t))
+            was_armed = self._disarm()
+            self._emit_warning(snap, resolve_err, t)
+            return _ReleaseCheckResult(
+                status="invalid",
+                target_fingerprint=None,
+                was_armed=was_armed,
+                reason=resolve_err,
+            )
+
+        exists_ok, missing_reason = self._target_paths_exist(target_exe, target_argv)
+        if not exists_ok:
+            self._store_cache(snap, (False, None, target_exe, tuple(target_argv), t))
+            was_armed = self._disarm()
+            self._emit_warning(snap, missing_reason, t)
+            return _ReleaseCheckResult(
+                status="invalid",
+                target_fingerprint=None,
+                was_armed=was_armed,
+                reason=missing_reason,
+            )
+
+        cached = self._validation_cache.get(snap)
+        if cached is not None:
+            c_ok, c_fp, c_exe, c_argv, c_at = cached
+            if c_ok and c_fp and c_exe == target_exe and list(c_argv) == target_argv:
+                was_armed = self._armed
+                self._armed = True
+                self._armed_snapshot = snap
+                self._armed_fingerprint = c_fp
+                self._armed_exe = target_exe
+                self._armed_argv = list(target_argv)
+                return _ReleaseCheckResult(
+                    status="ready",
+                    target_fingerprint=c_fp,
+                    was_armed=was_armed,
+                )
+            if not c_ok and (t - c_at) < self._fail_retry_backoff_sec:
+                was_armed = self._disarm()
+                return _ReleaseCheckResult(
+                    status="invalid",
+                    target_fingerprint=None,
+                    was_armed=was_armed,
+                    reason="validation_backoff",
+                )
+
+        ok, fp, probe_err = self._probe_target(target_exe)
+        self._store_cache(snap, (ok, fp, target_exe, tuple(target_argv), t))
+        if ok and fp:
+            was_armed = self._armed
+            self._armed = True
+            self._armed_snapshot = snap
+            self._armed_fingerprint = fp
+            self._armed_exe = target_exe
+            self._armed_argv = list(target_argv)
+            return _ReleaseCheckResult(
+                status="ready",
+                target_fingerprint=fp,
+                was_armed=was_armed,
+            )
+
+        was_armed = self._disarm()
+        self._emit_warning(snap, probe_err, t)
+        return _ReleaseCheckResult(
+            status="invalid",
+            target_fingerprint=None,
+            was_armed=was_armed,
+            reason=probe_err,
+        )
+
+    def verify_ready_for_reexec(self, now: float | None = None) -> tuple[bool, str]:
+        """Re-check target immediately before shutting down to exec into the validated release."""
+        res = self.poll(now=now, force=True)
+        if res.status == "ready":
+            return True, "ready"
+        return False, res.status
+
+    def build_reexec_command(self) -> tuple[str, list[str]]:
+        """Build ``(executable, argv)`` preserving symlinked launcher, Python flags, and CLI args."""
+        return _build_reexec_command(
+            launch_exe=self._armed_exe,
+            launch_argv=self._armed_argv,
+        )
 
 
 def _cmd_up(args: argparse.Namespace) -> int:
@@ -1474,6 +2470,16 @@ def _cmd_up(args: argparse.Namespace) -> int:
     from .agent import AgentConfig, WorkerAgent
     from .client import HttpCoordinatorClient
     from .coordinator import CoordinatorConfig, CoordinatorServer
+
+    auto_update_enabled, auto_update_interval, release_link = _resolve_auto_update_config(args)
+    watcher = (
+        _ReleaseUpdateWatcher(
+            interval_sec=auto_update_interval,
+            release_link=release_link,
+        )
+        if auto_update_enabled
+        else None
+    )
 
     state_dir = _resolve_state_dir(args.state_dir)
     token, token_path = _load_token(args.token_file)
@@ -1496,6 +2502,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
     agent: Any | None = None
     prev_signals: list[tuple[int, Any]] = []
     should_reexec = False
+    auto_update_reexec = False
     try:
         legacy_lock = None if args.no_legacy_lock else args.legacy_lock
         agent_cfg = AgentConfig(
@@ -1546,9 +2553,70 @@ def _cmd_up(args: argparse.Namespace) -> int:
             )
             sys.stdout.flush()
         restart_ev = getattr(server, "restart_event", None)
+        update_drain_armed = False
+        notice_stream = sys.stderr if args.json else sys.stdout
         while not stop_event.is_set() and not (restart_ev is not None and restart_ev.is_set()):
+            if watcher is not None:
+                check = watcher.poll()
+                if check.status == "ready" and not update_drain_armed:
+                    notice_stream.write(
+                        f"fast-worker auto-update: draining node={agent.node_id} "
+                        f"active={agent.active_job_count} "
+                        f"target_fp={check.target_fingerprint or '-'}\n"
+                    )
+                    notice_stream.flush()
+                    agent.begin_update_drain()
+                    update_drain_armed = True
+                elif check.status in ("reverted", "invalid") and update_drain_armed:
+                    agent.cancel_update_drain()
+                    update_drain_armed = False
+                    notice_stream.write(
+                        f"fast-worker auto-update: cancelled drain node={agent.node_id} "
+                        f"reason={check.status}\n"
+                    )
+                    notice_stream.flush()
+                if update_drain_armed and agent.is_idle_for_update():
+                    ok_reexec, reexec_status = watcher.verify_ready_for_reexec()
+                    if not ok_reexec:
+                        agent.cancel_update_drain()
+                        update_drain_armed = False
+                        notice_stream.write(
+                            f"fast-worker auto-update: cancelled drain node={agent.node_id} "
+                            f"reason={reexec_status}\n"
+                        )
+                        notice_stream.flush()
+                    else:
+                        # Pause new coordinator claim admissions and drain any in-flight remote
+                        # claim_next_job RPCs before shutting down so no committed lease response
+                        # is dropped in transit.
+                        coord_quiesced = False
+                        claims_drained = True
+                        if hasattr(server, "begin_update_drain"):
+                            server.begin_update_drain()
+                            coord_quiesced = True
+                        if hasattr(server, "wait_claims_drained"):
+                            claims_drained = bool(
+                                server.wait_claims_drained(timeout_sec=2.0, stop_event=stop_event)
+                            )
+                        if not claims_drained or stop_event.is_set():
+                            if coord_quiesced and hasattr(server, "cancel_update_drain"):
+                                server.cancel_update_drain()
+                        else:
+                            ok_reexec2, reexec_status2 = watcher.verify_ready_for_reexec()
+                            if ok_reexec2:
+                                auto_update_reexec = True
+                                break
+                            if coord_quiesced and hasattr(server, "cancel_update_drain"):
+                                server.cancel_update_drain()
+                            agent.cancel_update_drain()
+                            update_drain_armed = False
+                            notice_stream.write(
+                                f"fast-worker auto-update: cancelled drain node={agent.node_id} "
+                                f"reason={reexec_status2}\n"
+                            )
+                            notice_stream.flush()
             stop_event.wait(timeout=0.05)
-        should_reexec = bool(getattr(server, "restart_requested", False))
+        should_reexec = auto_update_reexec or bool(getattr(server, "restart_requested", False))
     except KeyboardInterrupt:
         pass
     finally:
@@ -1556,12 +2624,21 @@ def _cmd_up(args: argparse.Namespace) -> int:
             _restore_signals(prev_signals)
         try:
             if agent is not None:
-                grace = 0.0 if bool(getattr(server, "restart_force", False)) else args.drain_grace_sec
+                grace = (
+                    0.0
+                    if (auto_update_reexec or bool(getattr(server, "restart_force", False)))
+                    else args.drain_grace_sec
+                )
                 agent.shutdown(grace_sec=grace)
         finally:
             server.shutdown()
     if should_reexec:
-        exe, reexec_argv = _build_reexec_command()
+        if watcher is not None:
+            if not auto_update_reexec:
+                watcher.verify_ready_for_reexec()
+            exe, reexec_argv = watcher.build_reexec_command()
+        else:
+            exe, reexec_argv = _build_reexec_command()
         _reexec_process(exe, reexec_argv, dict(os.environ))
     return 0
 
@@ -1571,6 +2648,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     import threading
 
     from .coordinator import CoordinatorConfig, CoordinatorServer
+
+    auto_update_enabled, auto_update_interval, release_link = _resolve_auto_update_config(args)
+    watcher = (
+        _ReleaseUpdateWatcher(
+            interval_sec=auto_update_interval,
+            release_link=release_link,
+        )
+        if auto_update_enabled
+        else None
+    )
 
     state_dir = _resolve_state_dir(args.state_dir)
     token, token_path = _load_token(args.token_file)
@@ -1592,6 +2679,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     prev_signals: list[tuple[int, Any]] = []
     should_reexec = False
+    auto_update_reexec = False
     try:
         stop_event = threading.Event()
         received_sig: list[int] = []
@@ -1616,9 +2704,42 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             )
             sys.stdout.flush()
         restart_ev = getattr(server, "restart_event", None)
+        update_drain_armed = False
+        notice_stream = sys.stderr if args.json else sys.stdout
         while not stop_event.is_set() and not (restart_ev is not None and restart_ev.is_set()):
+            if watcher is not None:
+                check = watcher.poll()
+                if check.status == "ready" and not update_drain_armed:
+                    notice_stream.write(
+                        f"fast-worker auto-update: draining role=coordinator "
+                        f"active={server.active_running_job_count} "
+                        f"target_fp={check.target_fingerprint or '-'}\n"
+                    )
+                    notice_stream.flush()
+                    server.begin_update_drain()
+                    update_drain_armed = True
+                elif check.status in ("reverted", "invalid") and update_drain_armed:
+                    server.cancel_update_drain()
+                    update_drain_armed = False
+                    notice_stream.write(
+                        f"fast-worker auto-update: cancelled drain role=coordinator "
+                        f"reason={check.status}\n"
+                    )
+                    notice_stream.flush()
+                if update_drain_armed and server.is_idle_for_update():
+                    ok_reexec, reexec_status = watcher.verify_ready_for_reexec()
+                    if ok_reexec:
+                        auto_update_reexec = True
+                        break
+                    server.cancel_update_drain()
+                    update_drain_armed = False
+                    notice_stream.write(
+                        f"fast-worker auto-update: cancelled drain role=coordinator "
+                        f"reason={reexec_status}\n"
+                    )
+                    notice_stream.flush()
             stop_event.wait(timeout=0.05)
-        should_reexec = bool(getattr(server, "restart_requested", False))
+        should_reexec = auto_update_reexec or bool(getattr(server, "restart_requested", False))
     except KeyboardInterrupt:
         pass
     finally:
@@ -1626,7 +2747,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             _restore_signals(prev_signals)
         server.shutdown()
     if should_reexec:
-        exe, reexec_argv = _build_reexec_command()
+        if watcher is not None:
+            if not auto_update_reexec:
+                watcher.verify_ready_for_reexec()
+            exe, reexec_argv = watcher.build_reexec_command()
+        else:
+            exe, reexec_argv = _build_reexec_command()
         _reexec_process(exe, reexec_argv, dict(os.environ))
     return 0
 
@@ -1635,6 +2761,16 @@ def _cmd_agent(args: argparse.Namespace) -> int:
     import threading
 
     from .agent import AgentConfig, WorkerAgent
+
+    auto_update_enabled, auto_update_interval, release_link = _resolve_auto_update_config(args)
+    watcher = (
+        _ReleaseUpdateWatcher(
+            interval_sec=auto_update_interval,
+            release_link=release_link,
+        )
+        if auto_update_enabled
+        else None
+    )
 
     raw_coord = args.coordinator or args.url or os.environ.get("FAST_WORKER_URL")
     effective_coord_url = raw_coord.strip() if isinstance(raw_coord, str) and raw_coord.strip() else None
@@ -1667,6 +2803,7 @@ def _cmd_agent(args: argparse.Namespace) -> int:
     stop_event = threading.Event()
     received_sig: list[int] = []
     prev_signals = _install_stop_signals(stop_event, received_sig)
+    auto_update_reexec = False
     try:
         agent.start()
         if args.json:
@@ -1680,13 +2817,51 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         else:
             sys.stdout.write(f"fast-worker agent started: node={agent.node_id}\n")
             sys.stdout.flush()
-        while not stop_event.wait(timeout=0.5):
-            pass
+        update_drain_armed = False
+        notice_stream = sys.stderr if args.json else sys.stdout
+        wait_slice = 0.05 if watcher is not None else 0.5
+        while not stop_event.is_set():
+            if watcher is not None:
+                check = watcher.poll()
+                if check.status == "ready" and not update_drain_armed:
+                    notice_stream.write(
+                        f"fast-worker auto-update: draining node={agent.node_id} "
+                        f"active={agent.active_job_count} "
+                        f"target_fp={check.target_fingerprint or '-'}\n"
+                    )
+                    notice_stream.flush()
+                    agent.begin_update_drain()
+                    update_drain_armed = True
+                elif check.status in ("reverted", "invalid") and update_drain_armed:
+                    agent.cancel_update_drain()
+                    update_drain_armed = False
+                    notice_stream.write(
+                        f"fast-worker auto-update: cancelled drain node={agent.node_id} "
+                        f"reason={check.status}\n"
+                    )
+                    notice_stream.flush()
+                if update_drain_armed and agent.is_idle_for_update():
+                    ok_reexec, reexec_status = watcher.verify_ready_for_reexec()
+                    if ok_reexec:
+                        auto_update_reexec = True
+                        break
+                    agent.cancel_update_drain()
+                    update_drain_armed = False
+                    notice_stream.write(
+                        f"fast-worker auto-update: cancelled drain node={agent.node_id} "
+                        f"reason={reexec_status}\n"
+                    )
+                    notice_stream.flush()
+            stop_event.wait(timeout=wait_slice)
     except KeyboardInterrupt:
         stop_event.set()
     finally:
         _restore_signals(prev_signals)
-        agent.shutdown(grace_sec=args.drain_grace_sec)
+        grace = 0.0 if auto_update_reexec else args.drain_grace_sec
+        agent.shutdown(grace_sec=grace)
+    if auto_update_reexec and watcher is not None:
+        exe, reexec_argv = watcher.build_reexec_command()
+        _reexec_process(exe, reexec_argv, dict(os.environ))
     return 0
 
 
@@ -1747,7 +2922,7 @@ def _prepare_and_submit(args: argparse.Namespace, cmd: list[str]) -> tuple[Any, 
 def _cmd_submit(args: argparse.Namespace, cmd: list[str]) -> int:
     _client, job, deduped = _prepare_and_submit(args, cmd)
     if args.json:
-        payload = job.to_dict()
+        payload = _observer_dict(job)
         payload["deduped"] = bool(deduped)
         _emit_json(payload)
     else:
@@ -1766,7 +2941,9 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     import time
 
     from .models import TERMINAL_JOB_STATES, JobState
-    from .protocol import MAX_LOG_READ_LIMIT, FastWorkerError
+    from .protocol import MAX_LOG_READ_LIMIT
+
+    reconnect_budget_sec = _resolve_transient_reconnect_budget_sec()
 
     client, job, deduped = _prepare_and_submit(args, cmd)
     job_id = job.job_id
@@ -1780,44 +2957,39 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
 
     offset = 0
     log_wait_ms = max(0, int(args.log_wait_ms))
-    consecutive_errors = 0
     final: Any | None = None
-
-    def _on_transient_error(exc: Exception) -> None:
-        nonlocal consecutive_errors
-        consecutive_errors += 1
-        if consecutive_errors >= _RUN_MAX_TRANSIENT_ATTEMPTS:
-            raise FastWorkerError(
-                f"lost connection to coordinator for job {job_id} after "
-                f"{consecutive_errors} attempts ({exc}); "
-                f"reattach with: fast-worker logs -f {job_id}",
-                status_code=503,
-                error_code="coordinator_unreachable",
-            ) from exc
-        delay = min(
-            _RUN_TRANSIENT_BACKOFF_MAX_SEC,
-            _RUN_TRANSIENT_BACKOFF_BASE_SEC * (2 ** (consecutive_errors - 1)),
-        )
-        interrupted_event.wait(timeout=delay)
+    tracker = _TransientReconnectTracker(
+        stop_event=interrupted_event,
+        context=f"job {job_id}",
+        emit_notices=not args.quiet and not args.json,
+        budget_sec=reconnect_budget_sec,
+        raw_url=getattr(args, "url", None) or os.environ.get("FAST_WORKER_URL"),
+        format_exhausted=lambda exc, attempts, elapsed: (
+            f"lost connection to coordinator for job {job_id} after "
+            f"{elapsed:.1f}s ({attempts} attempts: {exc}); "
+            f"reattach with: fast-worker logs -f {job_id}"
+        ),
+    )
 
     try:
         while not interrupted_event.is_set():
             try:
                 if args.no_logs:
                     cur = client.get_job(job_id)
-                    consecutive_errors = 0
+                    tracker.on_success()
                     if cur.state in TERMINAL_JOB_STATES:
                         final = cur
                         break
                     interrupted_event.wait(timeout=max(0.05, args.poll_interval))
                 else:
+                    poll_t0 = time.monotonic()
                     chunk = client.read_job_logs(
                         job_id,
                         offset=offset,
                         limit=MAX_LOG_READ_LIMIT,
                         wait_ms=log_wait_ms,
                     )
-                    consecutive_errors = 0
+                    tracker.on_success()
                     if chunk.data:
                         if not args.json:
                             sys.stdout.write(chunk.data)
@@ -1826,25 +2998,29 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
                     offset = chunk.next_offset
                     if chunk.eof:
                         break
-                    if log_wait_ms == 0 and not chunk.data and not advanced:
+                    if (
+                        not chunk.data
+                        and not advanced
+                        and (log_wait_ms == 0 or (time.monotonic() - poll_t0) < _ZERO_WAIT_IDLE_SLEEP_SEC)
+                    ):
                         interrupted_event.wait(timeout=_ZERO_WAIT_IDLE_SLEEP_SEC)
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
                 if not _is_transient_run_error(exc):
                     raise
-                _on_transient_error(exc)
+                tracker.on_transient_error(exc)
 
         while final is None and not interrupted_event.is_set():
             try:
                 final = client.get_job(job_id)
-                consecutive_errors = 0
+                tracker.on_success()
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
                 if not _is_transient_run_error(exc):
                     raise
-                _on_transient_error(exc)
+                tracker.on_transient_error(exc)
     except KeyboardInterrupt:
         if not received_sig:
             received_sig.append(signal.SIGINT)
@@ -1920,10 +3096,15 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
 
     downloaded: list[str] = []
     art_sync_mode = str(getattr(final, "artifact_sync_mode", "http") or "http")
-    receipt_extra = (
-        final.receipt.get("extra", {})
+    safe_final_receipt = (
+        _scrub_observer_mapping_cli(final.receipt)
         if isinstance(getattr(final, "receipt", None), dict)
-        and isinstance(final.receipt.get("extra"), dict)
+        else None
+    )
+    receipt_extra = (
+        safe_final_receipt.get("extra", {})
+        if isinstance(safe_final_receipt, dict)
+        and isinstance(safe_final_receipt.get("extra"), dict)
         else {}
     )
     if final.artifact_ids and (args.artifact or args.artifact_out):
@@ -1950,12 +3131,12 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     rc = _exit_code_for_job(final)
     if args.json:
         payload: dict[str, Any] = {
-            "job": final.to_dict(),
+            "job": _observer_dict(final),
             "exit_code": rc,
             "deduped": bool(deduped),
         }
         if downloaded:
-            payload["downloaded_artifacts"] = downloaded
+            payload["downloaded_artifacts"] = [_redact_home_path_cli(p) for p in downloaded]
         elif art_sync_mode == "rsync" and final.artifact_ids:
             payload["artifact_sync_mode"] = "rsync"
             if "artifact_root" in receipt_extra:
@@ -1963,47 +3144,170 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
             if "artifact_sha256" in receipt_extra:
                 payload["artifact_sha256"] = receipt_extra["artifact_sha256"]
         _emit_json(payload)
-    elif final.state != JobState.SUCCEEDED:
-        reason = (final.failure_reason or "").strip()
-        is_non_child_failure = (
-            final.exit_code is None
-            or final.state
-            in (
-                JobState.TIMED_OUT,
-                JobState.MEM_LIMIT_EXCEEDED,
-                JobState.LEASE_LOST,
-                JobState.DEP_FAILED,
+    else:
+        if final.state != JobState.SUCCEEDED:
+            reason = _scrub_observer_text_cli((final.failure_reason or "").strip())
+            is_non_child_failure = (
+                final.exit_code is None
+                or final.state
+                in (
+                    JobState.TIMED_OUT,
+                    JobState.MEM_LIMIT_EXCEEDED,
+                    JobState.LEASE_LOST,
+                    JobState.DEP_FAILED,
+                )
+                or reason.startswith(("sync_error:", "launch_error:", "artifact_error:"))
             )
-            or reason.startswith(("sync_error:", "launch_error:", "artifact_error:"))
-        )
-        if is_non_child_failure:
-            node_note = f" on {final.node_id}" if final.node_id else ""
-            pause_note = (
-                _format_pause_timeout_detail(final)
-                if final.state == JobState.TIMED_OUT
-                else None
-            )
-            if reason and pause_note:
-                detail = f": {reason} ({pause_note})"
-            elif reason:
-                detail = f": {reason}"
-            elif pause_note:
-                detail = f": {pause_note}"
-            else:
-                detail = ""
-            sys.stderr.write(
-                f"[fast-worker] job {final.job_id} {final.state}{node_note}{detail}\n"
-            )
-            sys.stderr.flush()
-        elif final.state == JobState.FAILED:
-            pause_warn = _format_paused_failure_warning(final)
-            if pause_warn is not None:
+            if is_non_child_failure:
                 node_note = f" on {final.node_id}" if final.node_id else ""
+                pause_note = (
+                    _format_pause_timeout_detail(final)
+                    if final.state == JobState.TIMED_OUT
+                    else None
+                )
+                if reason and pause_note:
+                    detail = f": {reason} ({pause_note})"
+                elif reason:
+                    detail = f": {reason}"
+                elif pause_note:
+                    detail = f": {pause_note}"
+                else:
+                    detail = ""
                 sys.stderr.write(
-                    f"[fast-worker] warning: job {final.job_id} failed{node_note} ({pause_warn})\n"
+                    f"[fast-worker] job {final.job_id} {final.state}{node_note}{detail}\n"
                 )
                 sys.stderr.flush()
+            elif final.state == JobState.FAILED:
+                pause_warn = _format_paused_failure_warning(final)
+                if pause_warn is not None:
+                    node_note = f" on {final.node_id}" if final.node_id else ""
+                    sys.stderr.write(
+                        f"[fast-worker] warning: job {final.job_id} failed{node_note} ({pause_warn})\n"
+                    )
+                    sys.stderr.flush()
+        if not args.quiet:
+            mem_warn = _format_mem_under_declared_warning(
+                receipt_extra.get("mem_under_declared")
+            )
+            if mem_warn is not None:
+                sys.stderr.write(f"[fast-worker] warning: {mem_warn}\n")
+                sys.stderr.flush()
     return rc
+
+
+def _download_filtered_job_artifacts_cli(
+    syncer: Any,
+    job: Any,
+    dest_dir: Path,
+    client: Any,
+    patterns: Sequence[str],
+) -> list[Path]:
+    """Download ``job`` artifacts via ``syncer`` and promote only paths matching ``patterns``."""
+    from pathlib import Path
+    import secrets
+    import shutil
+    import stat
+    import tempfile
+
+    from .sync import BundleSecurityError, _is_within, _matches_include_patterns
+
+    with tempfile.TemporaryDirectory(prefix=".fw-art-stage-") as tmp_dir:
+        stage_root = Path(os.path.realpath(tmp_dir))
+        staged_paths = syncer.download_artifacts(job, stage_root, client)
+        matched: dict[str, Path] = {}
+        for sp in staged_paths:
+            sp_norm = Path(os.path.normpath(str(sp)))
+            if not _is_within(sp_norm, stage_root):
+                raise BundleSecurityError(f"staged artifact escapes staging dir: {sp}")
+            real_sp = Path(os.path.realpath(sp))
+            if not _is_within(real_sp, stage_root):
+                raise BundleSecurityError(f"staged artifact escapes staging dir: {sp}")
+            try:
+                st = os.stat(real_sp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            rel_posix = sp_norm.relative_to(stage_root).as_posix()
+            if _matches_include_patterns(rel_posix, sp_norm.name, patterns):
+                matched[rel_posix] = real_sp
+        if not matched:
+            return []
+
+        dest = Path(os.path.realpath(dest_dir))
+        dest.mkdir(parents=True, exist_ok=True)
+        written: list[Path] = []
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            open_flags |= os.O_NOFOLLOW
+
+        for rel_posix, src_file in sorted(matched.items(), key=lambda item: item[0]):
+            parts = rel_posix.split("/")
+            cur = dest
+            for part in parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise BundleSecurityError(
+                        f"refusing to promote artifact across symlinked directory: {cur}"
+                    )
+                cur.mkdir(exist_ok=True)
+                if not _is_within(os.path.realpath(cur), dest):
+                    raise BundleSecurityError(
+                        f"artifact destination parent escapes dest_dir: {rel_posix!r}"
+                    )
+            out_path = dest / rel_posix
+            if not _is_within(os.path.normpath(str(out_path)), dest):
+                raise BundleSecurityError(f"artifact path escapes destination: {rel_posix!r}")
+            if out_path.is_symlink():
+                raise BundleSecurityError(
+                    f"refusing to overwrite symlink artifact destination: {rel_posix!r}"
+                )
+            if not _is_within(os.path.realpath(out_path.parent), dest) or not _is_within(
+                os.path.realpath(out_path), dest
+            ):
+                raise BundleSecurityError(
+                    f"artifact destination resolves outside dest_dir: {rel_posix!r}"
+                )
+            src_mode = stat.S_IMODE(os.stat(src_file).st_mode) & 0o777
+            tmp_path: Path | None = None
+            for _ in range(32):
+                cand = (
+                    out_path.parent
+                    / f".{out_path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+                )
+                try:
+                    fd = os.open(str(cand), open_flags, src_mode or 0o644)
+                except FileExistsError:
+                    continue
+                tmp_path = cand
+                try:
+                    with os.fdopen(fd, "wb") as dst_fh, open(src_file, "rb") as src_fh:
+                        shutil.copyfileobj(src_fh, dst_fh)
+                except Exception:
+                    try:
+                        cand.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                break
+            else:
+                raise BundleSecurityError(
+                    f"failed to allocate temporary file for artifact {rel_posix!r}"
+                )
+            try:
+                if out_path.is_symlink():
+                    raise BundleSecurityError(
+                        f"refusing to overwrite symlink artifact destination: {rel_posix!r}"
+                    )
+                os.replace(tmp_path, out_path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            written.append(out_path)
+        return sorted(written)
 
 
 def _cmd_wait(args: argparse.Namespace) -> int:
@@ -2013,7 +3317,7 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     import time
 
     from .models import TERMINAL_JOB_STATES, JobState
-    from .protocol import FastWorkerError, NotFoundError, ValidationError
+    from .protocol import NotFoundError, ValidationError
 
     explicit_ids: list[str] = []
     for raw_id in getattr(args, "job_ids", []) or []:
@@ -2036,30 +3340,92 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         raise ValidationError("--poll-interval must be a finite number > 0")
     poll_interval = max(0.01, poll_interval)
 
+    raw_artifact_out = getattr(args, "artifact_out", None)
+    raw_artifact_filters = getattr(args, "artifact", None)
+    artifact_filters: list[str] = []
+    if raw_artifact_filters is not None:
+        from .sync import _validate_artifact_pattern
+
+        for raw_pat in raw_artifact_filters:
+            artifact_filters.append(_validate_artifact_pattern(str(raw_pat)))
+
+    artifact_out_str: str | None = None
+    if raw_artifact_out is not None:
+        from pathlib import Path
+
+        artifact_out_str = str(raw_artifact_out).strip()
+        if not artifact_out_str or "\x00" in artifact_out_str:
+            raise ValidationError("--artifact-out must be a valid non-empty directory path")
+        raw_out_path = Path(artifact_out_str)
+        if raw_out_path.exists() and not raw_out_path.is_dir():
+            raise ValidationError(f"--artifact-out is not a directory: {artifact_out_str}")
+
+    want_artifacts = (artifact_out_str is not None) or bool(artifact_filters)
+    if want_artifacts:
+        from pathlib import Path
+
+        artifact_dest_root: Path | None = Path(os.path.realpath(artifact_out_str or "."))
+    else:
+        artifact_dest_root = None
+
+    reconnect_budget_sec = _resolve_transient_reconnect_budget_sec()
+
     client = _require_client(args, auto_start=False)
     if client is None:
         return 1
-
-    target_jobs: dict[str, Any] = {}
-    for jid in explicit_ids:
-        target_jobs[jid] = client.get_job(jid)
-    if tag is not None:
-        tagged = client.list_jobs(tag=tag, include_terminal=True, limit=1000)
-        for job in tagged:
-            target_jobs.setdefault(job.job_id, job)
-
-    if not target_jobs:
-        raise NotFoundError(f"no jobs found matching tag {tag!r}")
 
     stop_event = threading.Event()
     received_sig: list[int] = []
     prev_signals = _install_stop_signals(stop_event, received_sig)
     deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
     timed_out = False
-    consecutive_errors = 0
+    tracker = _TransientReconnectTracker(
+        stop_event=stop_event,
+        context="waiting",
+        emit_notices=not getattr(args, "quiet", False) and not args.json,
+        budget_sec=reconnect_budget_sec,
+        deadline_at=deadline,
+        raw_url=getattr(args, "url", None) or os.environ.get("FAST_WORKER_URL"),
+        format_exhausted=lambda exc, attempts, elapsed: (
+            f"lost connection to coordinator while waiting after "
+            f"{elapsed:.1f}s ({attempts} attempts: {exc})"
+        ),
+    )
 
+    target_jobs: dict[str, Any] = {}
+    remaining_initial = list(explicit_ids)
+    tag_loaded = tag is None
     try:
-        while not stop_event.is_set():
+        initial_attempted = False
+        while not stop_event.is_set() and (remaining_initial or not tag_loaded):
+            if initial_attempted and deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            initial_attempted = True
+            try:
+                while remaining_initial and not stop_event.is_set():
+                    jid = remaining_initial[0]
+                    target_jobs[jid] = client.get_job(jid)
+                    tracker.on_success()
+                    remaining_initial.pop(0)
+                if not tag_loaded and not stop_event.is_set():
+                    assert tag is not None
+                    tagged = client.list_jobs(tag=tag, include_terminal=True, limit=1000)
+                    tracker.on_success()
+                    for job in tagged:
+                        target_jobs.setdefault(job.job_id, job)
+                    tag_loaded = True
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if not _is_transient_run_error(exc):
+                    raise
+                tracker.on_transient_error(exc)
+
+        if not stop_event.is_set() and not timed_out and not target_jobs:
+            raise NotFoundError(f"no jobs found matching tag {tag!r}")
+
+        while not stop_event.is_set() and not timed_out:
             pending_ids = [
                 jid for jid, job in target_jobs.items() if job.state not in TERMINAL_JOB_STATES
             ]
@@ -2069,35 +3435,26 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                 timed_out = True
                 break
 
-            sleep_for = poll_interval
-            if deadline is not None:
-                sleep_for = min(sleep_for, max(0.0, deadline - time.monotonic()))
-            if stop_event.wait(timeout=sleep_for):
-                break
+            if not tracker.in_outage:
+                sleep_for = poll_interval
+                if deadline is not None:
+                    sleep_for = min(sleep_for, max(0.0, deadline - time.monotonic()))
+                if stop_event.wait(timeout=sleep_for):
+                    break
 
             try:
                 for jid in pending_ids:
                     if stop_event.is_set():
                         break
                     target_jobs[jid] = client.get_job(jid)
-                consecutive_errors = 0
+                if not stop_event.is_set():
+                    tracker.on_success()
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
                 if not _is_transient_run_error(exc):
                     raise
-                consecutive_errors += 1
-                if consecutive_errors >= _RUN_MAX_TRANSIENT_ATTEMPTS:
-                    raise FastWorkerError(
-                        f"lost connection to coordinator while waiting ({exc})",
-                        status_code=503,
-                        error_code="coordinator_unreachable",
-                    ) from exc
-                backoff = min(
-                    _RUN_TRANSIENT_BACKOFF_MAX_SEC,
-                    _RUN_TRANSIENT_BACKOFF_BASE_SEC * (2 ** (consecutive_errors - 1)),
-                )
-                stop_event.wait(timeout=backoff)
+                tracker.on_transient_error(exc)
     except KeyboardInterrupt:
         if not received_sig:
             received_sig.append(signal.SIGINT)
@@ -2106,40 +3463,137 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         _restore_signals(prev_signals)
 
     jobs_list = list(target_jobs.values())
-    receipts_map = {j.job_id: j.receipt for j in jobs_list}
+    receipts_map = {j.job_id: _scrub_observer_mapping_cli(j.receipt) for j in jobs_list}
 
     if stop_event.is_set():
         sig = received_sig[0] if received_sig else signal.SIGINT
         sig_exit = 143 if sig == signal.SIGTERM else 130
         if args.json:
             payload_int: dict[str, Any] = {
-                "jobs": [j.to_dict() for j in jobs_list],
+                "jobs": [_observer_dict(j) for j in jobs_list],
                 "receipts": receipts_map,
                 "interrupted": True,
                 "timed_out": False,
                 "exit_code": sig_exit,
             }
             if len(jobs_list) == 1:
-                payload_int["job"] = jobs_list[0].to_dict()
-                payload_int["receipt"] = jobs_list[0].receipt
+                payload_int["job"] = _observer_dict(jobs_list[0])
+                payload_int["receipt"] = receipts_map[jobs_list[0].job_id]
             _emit_json(payload_int)
         else:
             sys.stderr.write("[fast-worker] Wait interrupted (remote jobs left running)\n")
             sys.stderr.flush()
         return sig_exit
 
+    downloaded_by_job: dict[str, list[str]] = {}
+    all_downloaded: list[str] = []
+    rsync_by_job: dict[str, dict[str, Any]] = {}
+    artifact_notices: list[str] = []
+    if want_artifacts:
+        assert artifact_dest_root is not None
+        from .sync import (
+            BundleSecurityError,
+            _is_within,
+            _validate_safe_segment,
+            syncer_for_mode,
+        )
+
+        multi_job = len(jobs_list) > 1
+        for j in jobs_list:
+            if j.state not in TERMINAL_JOB_STATES:
+                downloaded_by_job[j.job_id] = []
+                continue
+            art_sync_mode = str(getattr(j, "artifact_sync_mode", "http") or "http")
+            safe_rec = receipts_map.get(j.job_id)
+            rec_extra = (
+                safe_rec.get("extra", {})
+                if isinstance(safe_rec, dict) and isinstance(safe_rec.get("extra"), dict)
+                else {}
+            )
+            if not j.artifact_ids:
+                downloaded_by_job[j.job_id] = []
+                artifact_notices.append(
+                    f"[fast-worker] job {j.job_id}: no uploaded artifacts to download\n"
+                )
+                continue
+            if art_sync_mode == "rsync":
+                downloaded_by_job[j.job_id] = []
+                info: dict[str, Any] = {"artifact_sync_mode": "rsync"}
+                if "artifact_root" in rec_extra:
+                    info["artifact_root"] = rec_extra["artifact_root"]
+                if "artifact_sha256" in rec_extra:
+                    info["artifact_sha256"] = rec_extra["artifact_sha256"]
+                rsync_by_job[j.job_id] = info
+                art_root = rec_extra.get("artifact_root")
+                art_sha = rec_extra.get("artifact_sha256")
+                sha_count = len(art_sha) if isinstance(art_sha, dict) else 0
+                root_note = f" artifact_root={art_root}" if art_root else ""
+                artifact_notices.append(
+                    f"[fast-worker] job {j.job_id} artifact_sync_mode=rsync: skipped HTTP download for "
+                    f"{len(j.artifact_ids)} artifact(s); see receipt extra['artifact_root'] / "
+                    f"extra['artifact_sha256'] ({sha_count} digest(s)){root_note}\n"
+                )
+                continue
+
+            if multi_job:
+                safe_jid = _validate_safe_segment(j.job_id, "job_id")
+                job_dest_dir = artifact_dest_root / safe_jid
+                if job_dest_dir.is_symlink():
+                    raise BundleSecurityError(
+                        f"refusing to download artifacts into symlinked job directory: {job_dest_dir}"
+                    )
+                if not _is_within(os.path.realpath(job_dest_dir), artifact_dest_root):
+                    raise BundleSecurityError(
+                        f"job artifact directory escapes --artifact-out: {j.job_id!r}"
+                    )
+            else:
+                job_dest_dir = artifact_dest_root
+
+            syncer = syncer_for_mode(j.sync_mode)
+            if artifact_filters:
+                paths = _download_filtered_job_artifacts_cli(
+                    syncer, j, job_dest_dir, client, artifact_filters
+                )
+            else:
+                paths = syncer.download_artifacts(j, job_dest_dir, client)
+            redacted = [_redact_home_path_cli(str(p)) for p in paths]
+            downloaded_by_job[j.job_id] = redacted
+            all_downloaded.extend(redacted)
+            if redacted:
+                dest_note = _redact_home_path_cli(str(job_dest_dir))
+                artifact_notices.append(
+                    f"[fast-worker] downloaded {len(redacted)} artifact(s) for {j.job_id} "
+                    f"to {dest_note}: {', '.join(redacted)}\n"
+                )
+            elif artifact_filters:
+                artifact_notices.append(
+                    f"[fast-worker] job {j.job_id}: 0 artifact(s) matched --artifact filter\n"
+                )
+
     rc = _exit_code_for_waited_jobs(jobs_list, timed_out=timed_out)
     if args.json:
         payload_wait: dict[str, Any] = {
-            "jobs": [j.to_dict() for j in jobs_list],
+            "jobs": [_observer_dict(j) for j in jobs_list],
             "receipts": receipts_map,
             "interrupted": False,
             "timed_out": timed_out,
             "exit_code": rc,
         }
         if len(jobs_list) == 1:
-            payload_wait["job"] = jobs_list[0].to_dict()
-            payload_wait["receipt"] = jobs_list[0].receipt
+            payload_wait["job"] = _observer_dict(jobs_list[0])
+            payload_wait["receipt"] = receipts_map[jobs_list[0].job_id]
+        if want_artifacts:
+            payload_wait["downloaded_artifacts"] = all_downloaded
+            payload_wait["downloaded_artifacts_by_job"] = downloaded_by_job
+            if rsync_by_job:
+                payload_wait["rsync_artifacts_by_job"] = rsync_by_job
+                if len(jobs_list) == 1 and jobs_list[0].job_id in rsync_by_job:
+                    single_rsync = rsync_by_job[jobs_list[0].job_id]
+                    payload_wait["artifact_sync_mode"] = "rsync"
+                    if "artifact_root" in single_rsync:
+                        payload_wait["artifact_root"] = single_rsync["artifact_root"]
+                    if "artifact_sha256" in single_rsync:
+                        payload_wait["artifact_sha256"] = single_rsync["artifact_sha256"]
         _emit_json(payload_wait)
     else:
         rows: list[list[str]] = []
@@ -2150,7 +3604,7 @@ def _cmd_wait(args: argparse.Namespace) -> int:
             dur_str = f"{float(dur):.2f}s" if isinstance(dur, (int, float)) else "-"
             valid_r61 = rec.get("valid_row61")
             r61_str = "-" if valid_r61 is None else str(valid_r61).lower()
-            reason_str = (j.failure_reason or "").strip()
+            reason_str = _scrub_observer_text_cli((j.failure_reason or "").strip())
             pause_note = (
                 _format_pause_timeout_detail(j)
                 if str(j.state) == "timed_out"
@@ -2174,7 +3628,11 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                     dur_str,
                     r61_str,
                     display_reason or "-",
-                    j.label or " ".join(j.cmd),
+                    (
+                        _scrub_observer_text_cli(j.label)
+                        if j.label
+                        else " ".join(_scrub_cmd_argv_cli(j.cmd))
+                    ),
                 ]
             )
             if display_reason and str(j.state) != "succeeded":
@@ -2194,10 +3652,19 @@ def _cmd_wait(args: argparse.Namespace) -> int:
             )
         if failed_reasons:
             sys.stderr.flush()
+        if artifact_notices and not getattr(args, "quiet", False):
+            for note in artifact_notices:
+                sys.stderr.write(note)
+            sys.stderr.flush()
         if timed_out:
             pending_names = [
                 j.job_id for j in jobs_list if j.state not in TERMINAL_JOB_STATES
             ]
+            for jid in remaining_initial:
+                if jid not in pending_names:
+                    pending_names.append(jid)
+            if not tag_loaded and tag is not None:
+                pending_names.append(f"tag={tag}")
             sys.stderr.write(
                 f"[fast-worker] Timed out after {float(timeout_sec):.1f}s waiting for: "
                 f"{', '.join(pending_names)}\n"
@@ -2237,30 +3704,266 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     if client is None:
         return 1
 
-    res = client.gc(older_than_sec=older_than_sec, dry_run=bool(args.dry_run))
+    gc_kwargs: dict[str, Any] = {
+        "older_than_sec": older_than_sec,
+        "dry_run": bool(args.dry_run),
+    }
+    if bool(getattr(args, "vacuum", False)):
+        gc_kwargs["vacuum"] = True
+    res = client.gc(**gc_kwargs)
     if args.json:
         _emit_json(res.to_dict())
     else:
         prefix = "gc (dry-run):" if res.dry_run else "gc:"
         freed_mib = res.freed_bytes / (1024.0 * 1024.0)
-        sys.stdout.write(
-            f"{prefix} pruned_jobs={res.pruned_jobs} removed_files={res.removed_files} "
-            f"freed={res.freed_bytes}B ({freed_mib:.2f} MiB) older_than={args.older_than}\n"
-        )
+        parts = [
+            f"{prefix} pruned_jobs={res.pruned_jobs}",
+            f"removed_files={res.removed_files}",
+            f"freed={res.freed_bytes}B ({freed_mib:.2f} MiB)",
+            f"older_than={args.older_than}",
+        ]
+        if res.compacted_jobs > 0:
+            parts.append(
+                f"compacted_jobs={res.compacted_jobs} compacted_saved={res.compacted_bytes_saved}B"
+            )
+        if res.vacuumed or res.db_bytes_before is not None:
+            before_mib = (res.db_bytes_before or 0) / (1024.0 * 1024.0)
+            after_mib = (res.db_bytes_after or 0) / (1024.0 * 1024.0)
+            av_mode = res.auto_vacuum_mode or "unknown"
+            parts.append(
+                f"vacuumed={str(bool(res.vacuumed)).lower()} "
+                f"db={before_mib:.2f}->{after_mib:.2f}MiB auto_vacuum={av_mode}"
+            )
+        sys.stdout.write(" ".join(parts) + "\n")
         sys.stdout.flush()
     return 0
 
 
+def _fallback_sanitize_url_cli(cleaned: str) -> str:
+    stripped = cleaned.split("#", 1)[0].split("?", 1)[0]
+    if stripped.lower() == "bonjour":
+        return "bonjour"
+    if "://" in stripped:
+        scheme_part, rest = stripped.split("://", 1)
+        auth, sep, tail = rest.partition("/")
+        if "@" in auth:
+            auth = auth.rsplit("@", 1)[-1]
+        if scheme_part.lower() == "bonjour":
+            scheme_part = "bonjour"
+        return f"{scheme_part}://{auth}{sep}{tail}"
+    if stripped.startswith("//"):
+        auth, sep, tail = stripped[2:].partition("/")
+        if "@" in auth:
+            auth = auth.rsplit("@", 1)[-1]
+        return f"//{auth}{sep}{tail}"
+    if "@" in stripped:
+        auth, sep, tail = stripped.partition("/")
+        if "@" in auth:
+            auth = auth.rsplit("@", 1)[-1]
+        return f"{auth}{sep}{tail}"
+    return stripped
+
+
+def _sanitize_url_for_display(raw_url: str | None) -> str | None:
+    if not raw_url or not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    try:
+        from .client import sanitize_url_for_display
+
+        return sanitize_url_for_display(cleaned)
+    except (ModuleNotFoundError, ImportError):
+        return _fallback_sanitize_url_cli(cleaned)
+
+
+def _sanitize_error_message_urls(message: str, raw_url: str | None = None) -> str:
+    try:
+        from .client import sanitize_error_message_urls
+
+        return sanitize_error_message_urls(message, raw_url=raw_url)
+    except (ModuleNotFoundError, ImportError):
+        return _fallback_sanitize_error_message_urls_cli(message, raw_url=raw_url)
+
+
+def _fallback_sanitize_error_message_urls_cli(
+    message: str,
+    raw_url: str | None = None,
+) -> str:
+    import re
+
+    text = str(message)
+    if raw_url and isinstance(raw_url, str):
+        raw_clean = raw_url.strip()
+        if raw_clean:
+            safe_raw_opt = _fallback_sanitize_url_cli(raw_clean)
+            safe_raw = safe_raw_opt if safe_raw_opt else "<redacted>"
+            variants: list[tuple[str, str]] = [(raw_clean, safe_raw)]
+            raw_no_slash = raw_clean.rstrip("/")
+            if raw_no_slash and raw_no_slash != raw_clean:
+                safe_no_slash = _fallback_sanitize_url_cli(raw_no_slash) or "<redacted>"
+                variants.append((raw_no_slash, safe_no_slash))
+            if raw_clean.lower().startswith("bonjour://"):
+                raw_suffix = raw_clean[len("bonjour://") :].strip().strip("/")
+                safe_suffix = (
+                    safe_raw_opt[len("bonjour://") :].strip().strip("/")
+                    if safe_raw_opt.lower().startswith("bonjour://")
+                    else ""
+                )
+                if raw_suffix and raw_suffix != safe_suffix:
+                    variants.append((raw_suffix, safe_suffix))
+            for needle, repl in variants:
+                if needle and needle in text:
+                    text = text.replace(needle, repl)
+
+    def _split_tail(tok: str) -> tuple[str, str]:
+        end = len(tok)
+        paren_excess = tok.count(")") - tok.count("(")
+        bracket_excess = tok.count("]") - tok.count("[")
+        while end > 0:
+            ch = tok[end - 1]
+            if ch in ".,;:'\"":
+                if end >= 3 and tok[end - 3 : end] == "://":
+                    break
+                end -= 1
+                continue
+            if ch == ")" and paren_excess > 0:
+                paren_excess -= 1
+                end -= 1
+                continue
+            if ch == "]" and bracket_excess > 0:
+                bracket_excess -= 1
+                end -= 1
+                continue
+            break
+        return tok[:end], tok[end:]
+
+    if "//" in text:
+        url_re = re.compile(
+            r"(?i)(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://|(?<![\w:/])//)[^\s<>]+"
+        )
+
+        def _repl_url(match: re.Match[str]) -> str:
+            tok, tail = _split_tail(match.group(0))
+            return (_fallback_sanitize_url_cli(tok) or "<redacted>") + tail
+
+        text = url_re.sub(_repl_url, text)
+
+    if "@" in text and ":" in text:
+        non_ws_re = re.compile(r"[^\s<>]+")
+        key_prefix_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=")
+
+        def _repl_schemeless(match: re.Match[str]) -> str:
+            raw_tok = match.group(0)
+            if "@" not in raw_tok or ":" not in raw_tok:
+                return raw_tok
+            n = len(raw_tok)
+            start = 0
+            while start < n and raw_tok[start] in "(['\"":
+                start += 1
+            lead = raw_tok[:start]
+            rest = raw_tok[start:]
+            key_m = key_prefix_re.match(rest)
+            if key_m is not None:
+                lead += key_m.group(0)
+                rest = rest[key_m.end() :]
+                q_start = 0
+                while q_start < len(rest) and rest[q_start] in "(['\"":
+                    q_start += 1
+                if q_start:
+                    lead += rest[:q_start]
+                    rest = rest[q_start:]
+            if not rest or "://" in rest or rest.startswith("//"):
+                return raw_tok
+            cand, tail = _split_tail(rest)
+            if not cand or "://" in cand or cand.startswith("//"):
+                return raw_tok
+            auth_end = len(cand)
+            for sep in ("/", "?", "#"):
+                idx = cand.find(sep)
+                if idx != -1 and idx < auth_end:
+                    auth_end = idx
+            auth = cand[:auth_end]
+            at_idx = auth.rfind("@")
+            if at_idx <= 0:
+                return raw_tok
+            userinfo = auth[:at_idx]
+            colon_idx = userinfo.find(":")
+            if colon_idx <= 0 or colon_idx >= len(userinfo) - 1:
+                return raw_tok
+            return f"{lead}{_fallback_sanitize_url_cli(cand) or '<redacted>'}{tail}"
+
+        text = non_ws_re.sub(_repl_schemeless, text)
+    return text
+
+
+def _is_coordinator_unreachable_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return any(cls.__name__ == "CoordinatorUnreachableError" for cls in type(exc).__mro__)
+
+
+def _emit_coordinator_unreachable(args: argparse.Namespace, exc: BaseException) -> int:
+    resolved = _resolve_state_dir(getattr(args, "state_dir", None))
+    safe_state_dir = _redact_home_path_cli(str(resolved))
+    raw_url = (getattr(args, "url", None) or os.environ.get("FAST_WORKER_URL") or "").strip()
+    safe_url = _sanitize_url_for_display(raw_url)
+    err_msg = _scrub_observer_text_cli(_sanitize_error_message_urls(str(exc), raw_url=raw_url))
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {
+            "running": None,
+            "reachable": False,
+            "coordinator_state": "unreachable",
+            "state_dir": safe_state_dir,
+            "error": err_msg,
+        }
+        if safe_url is not None:
+            payload["url"] = safe_url
+        _emit_json(payload)
+    else:
+        if safe_url is not None:
+            sys.stderr.write(
+                f"Error: fast-worker coordinator is unreachable ({err_msg}) "
+                f"(url={safe_url}, state_dir={safe_state_dir})\n"
+            )
+        else:
+            sys.stderr.write(
+                f"Error: fast-worker coordinator is unreachable ({err_msg}) "
+                f"(state_dir={safe_state_dir})\n"
+            )
+        sys.stderr.flush()
+    return 1
+
+
 def _render_status_once(args: argparse.Namespace) -> int:
     # STRICTLY READ-ONLY: auto_start=False, zero directory/file creation!
-    client = _connect_client(args, auto_start=False)
+    from .protocol import ValidationError, validate_owner_prefix
+
+    owner_filter = getattr(args, "owner", None)
+    owner_prefix_filter = getattr(args, "owner_prefix", None)
+    if owner_filter is not None and owner_prefix_filter is not None:
+        raise ValidationError("cannot specify both --owner and --owner-prefix")
+    if owner_prefix_filter is not None:
+        owner_prefix_filter = validate_owner_prefix(owner_prefix_filter)
+
+    try:
+        client = _connect_client(args, auto_start=False)
+    except Exception as exc:
+        if _is_coordinator_unreachable_error(exc):
+            return _emit_coordinator_unreachable(args, exc)
+        raise
+
     if client is None:
         resolved = _resolve_state_dir(args.state_dir)
+        safe_state_dir = _redact_home_path_cli(str(resolved))
         if args.json:
             _emit_json(
                 {
                     "running": False,
-                    "state_dir": str(resolved),
+                    "reachable": False,
+                    "coordinator_state": "stopped",
+                    "state_dir": safe_state_dir,
                     "nodes": [],
                     "queues": [],
                     "jobs": [],
@@ -2269,23 +3972,36 @@ def _render_status_once(args: argparse.Namespace) -> int:
                 }
             )
         else:
-            sys.stdout.write(f"fast-worker coordinator: not running (state_dir={resolved})\n")
+            sys.stdout.write(f"fast-worker coordinator: not running (state_dir={safe_state_dir})\n")
             sys.stdout.flush()
         return 0
 
-    st = client.status(
-        include_why=args.why,
-        include_terminal=args.include_terminal,
-        queue=args.queue,
-        tag=getattr(args, "tag", None),
-        limit=args.limit,
-    )
+    try:
+        status_kwargs: dict[str, Any] = {
+            "include_why": args.why,
+            "include_terminal": args.include_terminal,
+            "queue": args.queue,
+            "tag": getattr(args, "tag", None),
+            "limit": args.limit,
+        }
+        if owner_filter is not None:
+            status_kwargs["owner"] = owner_filter
+        if owner_prefix_filter is not None:
+            status_kwargs["owner_prefix"] = owner_prefix_filter
+        st = client.status(**status_kwargs)
+    except Exception as exc:
+        if _is_coordinator_unreachable_error(exc):
+            return _emit_coordinator_unreachable(args, exc)
+        raise
+
     fp_warning = _check_code_fingerprint_warning(st)
     if args.json:
         from .models import compute_code_fingerprint
 
-        payload = st.to_dict()
+        payload = _observer_dict(st)
         payload["running"] = True
+        payload["reachable"] = True
+        payload["coordinator_state"] = "running"
         payload["cli_code_fingerprint"] = compute_code_fingerprint()
         payload["code_fingerprint_mismatch"] = fp_warning is not None
         _emit_json(payload)
@@ -2298,8 +4014,136 @@ def _render_status_once(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_job_read(args: argparse.Namespace) -> int:
+    client = _require_client(args, auto_start=False)
+    if client is None:
+        return 1
+    if args.command == "job-states":
+        result = client.job_states(args.job_ids, wait_ms=args.wait_ms)
+    else:
+        result = client.job_history(limit=args.limit, before=args.before)
+    if isinstance(result, dict) and isinstance(result.get("jobs"), list):
+        scrubbed_rows: list[Any] = []
+        for row in result["jobs"]:
+            if isinstance(row, dict):
+                scrubbed_rows.append(_scrub_observer_mapping_cli(row))
+            else:
+                scrubbed_rows.append(row)
+        result = {**result, "jobs": scrubbed_rows}
+    if args.json:
+        _emit_json(result)
+    else:
+        for row in result["jobs"]:
+            print(row["job_id"], row["state"], row.get("node_id") or "-")
+        for jid in result.get("missing", []):
+            print(jid, "missing", "-")
+        if result.get("next_cursor"):
+            print("Next page: --before", result["next_cursor"])
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     return _render_status_once(args)
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    # STRICTLY READ-ONLY: auto_start=False, zero directory/file creation!
+    from .protocol import NotFoundError, ValidationError
+    from .stats import MAX_STATS_WINDOW_SEC, format_stats_text, read_cluster_stats_from_db
+
+    since_sec = parse_duration_spec(args.since)
+    if since_sec <= 0.0 or since_sec > MAX_STATS_WINDOW_SEC:
+        raise ValidationError(
+            f"--since must be > 0 and <= {int(MAX_STATS_WINDOW_SEC)}s"
+        )
+    has_remote_url = bool(
+        (getattr(args, "url", None) or "").strip()
+        or (os.environ.get("FAST_WORKER_URL") or "").strip()
+    )
+    if args.local and has_remote_url:
+        raise ValidationError("--local cannot be combined with --url or FAST_WORKER_URL")
+
+    queue_name = args.queue.strip() if isinstance(args.queue, str) and args.queue.strip() else None
+    node_id = args.node.strip() if isinstance(args.node, str) and args.node.strip() else None
+
+    def _read_local(source_label: str) -> dict[str, Any]:
+        resolved = _resolve_state_dir(args.state_dir)
+        db_path = resolved / "queue.db"
+        data = read_cluster_stats_from_db(
+            db_path,
+            since_sec=since_sec,
+            queue=queue_name,
+            node_id=node_id,
+        )
+        data["source"] = source_label
+        return data
+
+    report: dict[str, Any]
+    note: str | None = None
+    if args.local:
+        report = _read_local("local_db")
+    else:
+        try:
+            client = _connect_client(args, auto_start=False)
+        except Exception as exc:
+            if _is_coordinator_unreachable_error(exc):
+                return _emit_coordinator_unreachable(args, exc)
+            raise
+        if client is not None:
+            try:
+                report = client.stats(
+                    since_sec=since_sec,
+                    queue=queue_name,
+                    node_id=node_id,
+                )
+            except NotFoundError:
+                if has_remote_url:
+                    raise
+                resolved = _resolve_state_dir(args.state_dir)
+                db_path = resolved / "queue.db"
+                if not db_path.is_file():
+                    raise
+                report = _read_local("local_db_fallback")
+                note = (
+                    "[fast-worker] daemon does not expose /v1/stats yet; reading local "
+                    "queue.db read-only (roll daemon to start collecting live block/idle rollups)"
+                )
+            except Exception as exc:
+                if _is_coordinator_unreachable_error(exc):
+                    return _emit_coordinator_unreachable(args, exc)
+                raise
+        else:
+            resolved = _resolve_state_dir(args.state_dir)
+            db_path = resolved / "queue.db"
+            if not has_remote_url and db_path.is_file():
+                report = _read_local("local_db")
+                note = "[fast-worker] coordinator not running; reading local queue.db read-only"
+            else:
+                safe_state_dir = _redact_home_path_cli(str(resolved))
+                if args.json:
+                    _emit_json(
+                        {
+                            "running": False,
+                            "state_dir": safe_state_dir,
+                            "source": "none",
+                        }
+                    )
+                else:
+                    sys.stdout.write(
+                        f"fast-worker coordinator: not running (no queue.db in {safe_state_dir})\n"
+                    )
+                    sys.stdout.flush()
+                return 0
+
+    if args.json:
+        _emit_json(report)
+    else:
+        sys.stdout.write(format_stats_text(report))
+        sys.stdout.flush()
+        if note is not None:
+            sys.stderr.write(note + "\n")
+            sys.stderr.flush()
+    return 0
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
@@ -2313,9 +4157,10 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         while not stop_event.is_set():
             if sys.stdout.isatty() and not args.json and not args.once:
                 sys.stdout.write("\033[2J\033[H")
-            _render_status_once(args)
+                sys.stdout.flush()
+            rc = _render_status_once(args)
             if args.once:
-                break
+                return rc
             stop_event.wait(timeout=interval)
     except KeyboardInterrupt:
         pass
@@ -2335,7 +4180,7 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
     if action == "list":
         nodes = client.list_nodes()
         if args.json:
-            _emit_json({"nodes": [n.to_dict() for n in nodes]})
+            _emit_json({"nodes": [_observer_dict(n) for n in nodes]})
         else:
             sys.stdout.write(_format_nodes_text(nodes) + "\n")
             sys.stdout.flush()
@@ -2344,7 +4189,7 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
     if action == "drain":
         rec = client.update_node(args.node_id, {"drain": not args.undrain})
         if args.json:
-            _emit_json(rec.to_dict())
+            _emit_json(_observer_dict(rec))
         else:
             verb = "undrained" if args.undrain else "draining"
             sys.stdout.write(f"node {rec.node_id}: {verb}\n")
@@ -2361,6 +4206,26 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
         tel = target.telemetry
         age_sec = _resolve_external_lock_age_sec(tel)
         blocked_banner = _is_node_blocked_by_external_lock(target)
+        safe_lock_path = (
+            _redact_home_path_cli(target.config.legacy_gpu_lock_path)
+            if isinstance(target.config.legacy_gpu_lock_path, str)
+            else target.config.legacy_gpu_lock_path
+        )
+        safe_holder = (
+            _scrub_observer_text_cli(tel.external_flock_holder)
+            if isinstance(tel.external_flock_holder, str)
+            else tel.external_flock_holder
+        )
+        safe_holder_cwd = (
+            _redact_home_path_cli(tel.external_flock_holder_cwd)
+            if isinstance(tel.external_flock_holder_cwd, str)
+            else tel.external_flock_holder_cwd
+        )
+        safe_contender_summary = (
+            _scrub_observer_text_cli(tel.external_contender_summary)
+            if isinstance(tel.external_contender_summary, str)
+            else tel.external_contender_summary
+        )
         detail = {
             "node_id": target.node_id,
             "status": target.status,
@@ -2371,17 +4236,17 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             "thermal_state": tel.thermal_state,
             "vm_pressure": tel.vm_pressure,
             "agx_util_pct": tel.agx_util_pct,
-            "legacy_gpu_lock_path": target.config.legacy_gpu_lock_path,
+            "legacy_gpu_lock_path": safe_lock_path,
             "external_lock_warn_sec": target.config.external_lock_warn_sec,
             "external_flock_held": bool(tel.external_flock_held),
-            "external_flock_holder": tel.external_flock_holder,
+            "external_flock_holder": safe_holder,
             "external_flock_holder_first_seen_at": tel.external_flock_holder_first_seen_at,
             "external_flock_holder_age_sec": age_sec,
-            "external_flock_holder_cwd": tel.external_flock_holder_cwd,
+            "external_flock_holder_cwd": safe_holder_cwd,
             "external_flock_holder_ownership": tel.external_flock_holder_ownership,
             "blocked_by_external_lock": blocked_banner,
             "external_contenders": int(tel.external_contenders),
-            "external_contender_summary": tel.external_contender_summary,
+            "external_contender_summary": safe_contender_summary,
         }
         if args.json:
             _emit_json(detail)
@@ -2391,24 +4256,33 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
                 f"  chip={target.caps.chip_family or '-'} gpu_family={target.caps.gpu_family or '-'} free_uma={f'{tel.free_uma_gb:.1f}G' if tel.free_uma_gb is not None else '-'} agx_util={tel.agx_util_pct:.1f}% thermal={tel.thermal_state} vm_pressure={tel.vm_pressure}",
                 f"  external_flock_held={str(bool(tel.external_flock_held)).lower()} warn_threshold={int(target.config.external_lock_warn_sec)}s blocked_by_external_lock={str(blocked_banner).lower()}",
             ]
-            if tel.external_flock_held or tel.external_flock_holder:
+            if tel.external_flock_held or safe_holder:
                 age_str = _format_hm_duration(age_sec) if age_sec is not None else "unknown"
-                cmd_name = _extract_holder_cmd(tel.external_flock_holder)
+                cmd_name = _extract_holder_cmd(safe_holder)
                 ownership = tel.external_flock_holder_ownership or "unknown"
                 lines.append(
-                    f"  holder: {tel.external_flock_holder or 'unknown'} | "
+                    f"  holder: {safe_holder or 'unknown'} | "
                     f"external lock held for {age_str} by {cmd_name} ({ownership})"
                 )
-                if tel.external_flock_holder_cwd:
-                    lines.append(f"  holder_cwd_basename: {tel.external_flock_holder_cwd}")
-                if target.config.legacy_gpu_lock_path:
-                    lines.append(f"  lock_path: {target.config.legacy_gpu_lock_path}")
+                if safe_holder_cwd:
+                    lines.append(f"  holder_cwd_basename: {safe_holder_cwd}")
+                if safe_lock_path:
+                    lines.append(f"  lock_path: {safe_lock_path}")
+                if ownership == "managed_paused":
+                    lines.append(
+                        "  note: lock is held by a paused managed fast-worker job; scheduler-paused jobs auto-resume during strict quiescence (use 'fast-worker resume <job_id>' if user-paused)."
+                    )
+                elif ownership == "managed_running":
+                    lines.append(
+                        "  note: lock is held by a running managed fast-worker job; it will clear once the job releases the lock."
+                    )
+                else:
+                    lines.append(
+                        "  note: fast-worker never auto-kills external processes; inspect or stop the holder manually on the host."
+                    )
+            if tel.external_contenders > 0 or safe_contender_summary:
                 lines.append(
-                    "  note: fast-worker never auto-kills external processes; inspect or stop the holder manually on the host."
-                )
-            if tel.external_contenders > 0 or tel.external_contender_summary:
-                lines.append(
-                    f"  external_contenders: {tel.external_contenders} ({tel.external_contender_summary or '-'})"
+                    f"  external_contenders: {tel.external_contenders} ({safe_contender_summary or '-'})"
                 )
             sys.stdout.write("\n".join(lines) + "\n")
             sys.stdout.flush()
@@ -2438,6 +4312,16 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             updates["max_strict_wait_sec"] = None
         elif getattr(args, "max_strict_wait_sec", None) is not None:
             updates["max_strict_wait_sec"] = args.max_strict_wait_sec
+        if getattr(args, "clear_max_headroom_agx_wait_sec", False):
+            updates["max_headroom_agx_wait_sec"] = None
+        elif getattr(args, "max_headroom_agx_wait_sec", None) is not None:
+            updates["max_headroom_agx_wait_sec"] = args.max_headroom_agx_wait_sec
+        if getattr(args, "strict_reserve_max_idle_sec", None) is not None:
+            updates["strict_reserve_max_idle_sec"] = args.strict_reserve_max_idle_sec
+        if getattr(args, "strict_reserve_yield_sec", None) is not None:
+            updates["strict_reserve_yield_sec"] = args.strict_reserve_yield_sec
+        if getattr(args, "strict_reserve_yield_max_est_sec", None) is not None:
+            updates["strict_reserve_yield_max_est_sec"] = args.strict_reserve_yield_max_est_sec
         if getattr(args, "external_lock_warn_sec", None) is not None:
             updates["external_lock_warn_sec"] = args.external_lock_warn_sec
         if args.no_legacy_lock:
@@ -2462,7 +4346,7 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
 
         rec = client.update_node(args.node_id, updates)
         if args.json:
-            _emit_json(rec.to_dict())
+            _emit_json(_observer_dict(rec))
         else:
             sys.stdout.write(f"updated node {rec.node_id}: {', '.join(sorted(updates))}\n")
             sys.stdout.flush()
@@ -2597,7 +4481,7 @@ def _cmd_preempt(args: argparse.Namespace) -> int:
         reason=reason,
     )
     if args.json:
-        _emit_json(rec.to_dict())
+        _emit_json(_observer_dict(rec))
     else:
         mode = "requeue" if args.requeue else "cancel"
         sys.stdout.write(
@@ -2610,9 +4494,10 @@ def _cmd_preempt(args: argparse.Namespace) -> int:
 def _cmd_tune(args: argparse.Namespace) -> int:
     from .protocol import ValidationError
 
+    resolved_priority = _resolve_priority_arg(args)
     updates: dict[str, Any] = {}
     mapping = (
-        ("priority", args.priority),
+        ("priority", resolved_priority),
         ("est_sec", args.est_sec),
         ("max_wait_sec", args.max_wait_sec),
         ("max_strict_wait_sec", getattr(args, "max_strict_wait_sec", None)),
@@ -2649,7 +4534,14 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         return 1
 
     if relax_keys:
+        from .protocol import ConflictError
+
         cur_job = client.get_job(args.job_id)
+        if str(cur_job.state) == "running":
+            raise ConflictError(
+                f"cannot tune job {args.job_id!r} in state 'running' for field(s) relax_require; "
+                "only monotonic timeout_sec extension is allowed while running"
+            )
         req_map = dict(updates.get("require", cur_job.require))
         pref_map = dict(updates.get("prefer", cur_job.prefer))
         target_keys = list(req_map.keys()) if "all" in relax_keys else relax_keys
@@ -2670,7 +4562,7 @@ def _cmd_tune(args: argparse.Namespace) -> int:
 
     rec = client.tune_job(args.job_id, updates)
     if args.json:
-        _emit_json(rec.to_dict())
+        _emit_json(_observer_dict(rec))
     else:
         sys.stdout.write(f"tuned job {rec.job_id}: {', '.join(sorted(updates))}\n")
         sys.stdout.flush()
@@ -2696,7 +4588,7 @@ def _cmd_pause(args: argparse.Namespace) -> int:
                 raise
         else:
             if args.json:
-                _emit_json(rec.to_dict())
+                _emit_json(_observer_dict(rec))
             else:
                 sys.stdout.write(
                     f"job {rec.job_id}: state={rec.state} "
@@ -2740,7 +4632,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
                 raise
         else:
             if args.json:
-                _emit_json(rec.to_dict())
+                _emit_json(_observer_dict(rec))
             else:
                 sys.stdout.write(
                     f"job {rec.job_id}: state={rec.state} "
@@ -2819,7 +4711,7 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         return 1
     rec = client.update_node(args.node_id, {"drain": not args.undrain})
     if args.json:
-        _emit_json(rec.to_dict())
+        _emit_json(_observer_dict(rec))
     else:
         verb = "undrained" if args.undrain else "draining"
         sys.stdout.write(f"node {rec.node_id}: {verb}\n")
@@ -2833,7 +4725,7 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
         return 1
     rec = client.cancel_job(args.job_id, reason=args.reason)
     if args.json:
-        _emit_json(rec.to_dict())
+        _emit_json(_observer_dict(rec))
     else:
         sys.stdout.write(f"job {rec.job_id}: state={rec.state} cancel_requested={rec.cancel_requested}\n")
         sys.stdout.flush()
@@ -2842,6 +4734,11 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
 
 def _cmd_logs(args: argparse.Namespace) -> int:
     import threading
+    import time
+
+    reconnect_budget_sec: float | None = None
+    if args.follow:
+        reconnect_budget_sec = _resolve_transient_reconnect_budget_sec()
 
     client = _require_client(args, auto_start=False)
     if client is None:
@@ -2858,14 +4755,40 @@ def _cmd_logs(args: argparse.Namespace) -> int:
     last_eof = False
     last_truncated = False
 
+    tracker: _TransientReconnectTracker | None = None
+    if args.follow:
+        tracker = _TransientReconnectTracker(
+            stop_event=stop_event,
+            context=f"job {args.job_id}",
+            emit_notices=not getattr(args, "quiet", False) and not args.json,
+            budget_sec=reconnect_budget_sec,
+            raw_url=getattr(args, "url", None) or os.environ.get("FAST_WORKER_URL"),
+            format_exhausted=lambda exc, attempts, elapsed: (
+                f"lost connection to coordinator while following logs for job {args.job_id} after "
+                f"{elapsed:.1f}s ({attempts} attempts: {exc}); "
+                f"resume with: fast-worker logs -f --offset {offset} {args.job_id}"
+            ),
+        )
+
     try:
         while not stop_event.is_set():
-            chunk = client.read_job_logs(
-                args.job_id,
-                offset=offset,
-                limit=limit,
-                wait_ms=wait_ms,
-            )
+            poll_t0 = time.monotonic()
+            try:
+                chunk = client.read_job_logs(
+                    args.job_id,
+                    offset=offset,
+                    limit=limit,
+                    wait_ms=wait_ms,
+                )
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if tracker is None or not _is_transient_run_error(exc):
+                    raise
+                tracker.on_transient_error(exc)
+                continue
+            if tracker is not None:
+                tracker.on_success()
             last_eof = bool(chunk.eof)
             last_truncated = bool(chunk.truncated)
             if chunk.data:
@@ -2880,7 +4803,12 @@ def _cmd_logs(args: argparse.Namespace) -> int:
                 break
             if not args.follow and not advanced:
                 break
-            if args.follow and wait_ms == 0 and not chunk.data and not advanced:
+            if (
+                args.follow
+                and not chunk.data
+                and not advanced
+                and (wait_ms == 0 or (time.monotonic() - poll_t0) < _ZERO_WAIT_IDLE_SLEEP_SEC)
+            ):
                 stop_event.wait(timeout=_ZERO_WAIT_IDLE_SLEEP_SEC)
     except KeyboardInterrupt:
         pass
@@ -2903,21 +4831,52 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 
 
 def _cmd_receipt(args: argparse.Namespace) -> int:
-    client = _require_client(args, auto_start=False)
+    try:
+        client = _connect_client(args, auto_start=False)
+    except Exception as exc:
+        if _is_coordinator_unreachable_error(exc):
+            return _emit_coordinator_unreachable(args, exc)
+        raise
+
     if client is None:
+        resolved = _resolve_state_dir(getattr(args, "state_dir", None))
+        safe_state_dir = _redact_home_path_cli(str(resolved))
+        if args.json:
+            _emit_json(
+                {
+                    "running": False,
+                    "reachable": False,
+                    "coordinator_state": "stopped",
+                    "state_dir": safe_state_dir,
+                    "error": f"fast-worker coordinator is not running (state_dir={safe_state_dir})",
+                }
+            )
+        else:
+            sys.stderr.write(
+                f"Error: fast-worker coordinator is not running (state_dir={safe_state_dir}). "
+                "Start it with 'fast-worker up' or specify --url / FAST_WORKER_URL.\n"
+            )
+            sys.stderr.flush()
         return 1
 
-    job = client.get_job(args.job_id)
+    try:
+        job = client.get_job(args.job_id)
+    except Exception as exc:
+        if _is_coordinator_unreachable_error(exc):
+            return _emit_coordinator_unreachable(args, exc)
+        raise
+
     if job.receipt is None:
         sys.stderr.write(
             f"No receipt available yet for job {job.job_id} (state={job.state})\n"
         )
         return 1
 
+    safe_receipt = _scrub_observer_mapping_cli(job.receipt)
     if args.json:
-        _emit_json(job.receipt)
+        _emit_json(safe_receipt)
     else:
-        sys.stdout.write(_format_receipt_text(job.receipt) + "\n")
+        sys.stdout.write(_format_receipt_text(safe_receipt) + "\n")
         sys.stdout.flush()
     return 0
 
@@ -2974,7 +4933,31 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
         resolved_which = shutil.which(raw_py_arg)
         if resolved_which:
             raw_py = Path(resolved_which)
-    python_exe = str(Path(os.path.realpath(raw_py.parent)) / raw_py.name)
+    auto_update_flag = getattr(args, "auto_update", None)
+    auto_update_interval = getattr(args, "auto_update_interval", None)
+    release_link = getattr(args, "release_link", None)
+    if auto_update_interval is not None:
+        _validate_auto_update_interval(auto_update_interval, source="--auto-update-interval")
+    if release_link is not None and not str(release_link).strip():
+        from .protocol import ValidationError
+
+        raise ValidationError("--release-link must be a non-empty path")
+    env_auto_update = os.environ.get("FAST_WORKER_AUTO_UPDATE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    preserve_python_symlink = (
+        auto_update_flag is True
+        or (auto_update_flag is not False and env_auto_update)
+        or auto_update_interval is not None
+        or bool(release_link)
+    )
+    if preserve_python_symlink:
+        python_exe = os.path.abspath(str(raw_py))
+    else:
+        python_exe = str(Path(os.path.realpath(raw_py.parent)) / raw_py.name)
 
     program_args: list[str] = [
         python_exe,
@@ -3036,6 +5019,14 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
             program_args.extend(["--max-uma-fraction", str(args.max_uma_fraction)])
         if args.drain_grace_sec is not None:
             program_args.extend(["--drain-grace-sec", str(args.drain_grace_sec)])
+    if auto_update_flag is True:
+        program_args.append("--auto-update")
+    elif auto_update_flag is False:
+        program_args.append("--no-auto-update")
+    if auto_update_interval is not None:
+        program_args.extend(["--auto-update-interval", str(auto_update_interval)])
+    if release_link:
+        program_args.extend(["--release-link", os.path.abspath(os.path.expanduser(str(release_link).strip()))])
 
     if platform_kind == "launchd":
         content = render_launchd_plist(
@@ -3206,6 +5197,39 @@ def _add_coordinator_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_auto_update_flags(parser: argparse.ArgumentParser) -> None:
+    import argparse
+
+    parser.add_argument(
+        "--auto-update",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Automatically drain locally between jobs and re-exec in-place when the watched "
+            "release symlink points to a validated new target (env: FAST_WORKER_AUTO_UPDATE)."
+        ),
+    )
+    parser.add_argument(
+        "--auto-update-interval",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help=(
+            "Poll interval in seconds for --auto-update symlink checks "
+            "(default: 5.0; env: FAST_WORKER_AUTO_UPDATE_INTERVAL)."
+        ),
+    )
+    parser.add_argument(
+        "--release-link",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Explicit release symlink path to watch for --auto-update "
+            "(default: watches launch executable/script realpaths)."
+        ),
+    )
+
+
 def _add_agent_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--node-id", default=None, help="Override deterministic sanitized node ID.")
     parser.add_argument("--gpu-slots", type=int, default=None, help="Override GPU slot count.")
@@ -3320,7 +5344,19 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         metavar="KEY",
         help="Idempotent deduplication key; reuses an active job with the same key.",
     )
-    parser.add_argument("-p", "--priority", type=int, default=None, help="Priority (lower runs first).")
+    parser.add_argument(
+        "-p",
+        "--priority",
+        type=int,
+        default=None,
+        help="Priority (Unix nice: lower = more urgent; <0 urgent, 0 normal, >0 lower priority).",
+    )
+    parser.add_argument(
+        "--low-priority",
+        action="store_true",
+        default=False,
+        help="Explicitly deprioritize job (defaults --priority to 10 if omitted; silences --priority > 0 warning).",
+    )
     parser.add_argument(
         "--est-sec",
         "--est",
@@ -3336,7 +5372,8 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Max wait seconds before a strict bench job degrades external-contender "
-            "blocking (still blocks on external GPU flock/critical pressure and marks "
+            "blocking (or overrides the HEADROOM/PAIRED compositor-AGX fallback wait; "
+            "still blocks on external GPU flock/critical pressure and marks "
             "receipt quiesce_degraded=true, valid_row61=false)."
         ),
     )
@@ -3360,6 +5397,18 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Kill job if no output arrives for this many seconds.",
+    )
+    parser.add_argument(
+        "--tick-sec",
+        dest="tick_interval_sec",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help=(
+            "Append a '[fw-tick] elapsed= idle= rss_mib= [fp_mib=] cpu_pct=' liveness line to "
+            "the job log every SEC seconds (0 disables; default: daemon FAST_WORKER_TICK_SEC, "
+            "else 60). Ticks never count as job output for --stall-timeout-sec."
+        ),
     )
     parser.add_argument(
         "--preflight",
@@ -3414,10 +5463,11 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Host quiescence tier: none/soft for untimed work, headroom (bench default) "
-            "for timed runs when idle CPU/GPU headroom fits, paired/abba for paired ABBA "
-            "benchmarks (requires cool CLTM, idle GPU, zero swap growth, and idle managed "
-            "slots while tolerating steady background desktop noise), or strict for "
-            "Row-61 exclusive benchmarks."
+            "for timed GPU or memory-bandwidth-sensitive CPU runs when idle CPU headroom "
+            "fits and GPU is idle (< 5%% external AGX, no active managed GPU), paired/abba "
+            "for paired ABBA benchmarks (requires idle managed slots, cool GPU CLTM, idle "
+            "external AGX (< 5%%), zero swap growth, and CPU headroom while tolerating "
+            "steady background desktop noise), or strict for Row-61 exclusive benchmarks."
         ),
     )
     parser.add_argument(
@@ -3431,9 +5481,10 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Allow SIGSTOP/SIGCONT pausing during strict bench drains (CPU workloads only). "
-            "Warning: pausing does not freeze child wall clocks or the worker wall-clock limit; "
-            "omit --pausable (or pass --no-pausable) for checks with wall-clock deadlines."
+            "Allow SIGSTOP/SIGCONT pausing during strict bench drains and headroom GPU benchmarks "
+            "(CPU workloads only). Worker wall-clock timeout freezes while paused, but child "
+            "internal wall clocks continue; omit --pausable (or pass --no-pausable) for checks "
+            "with internal wall-clock deadlines."
         ),
     )
     parser.add_argument(
@@ -3467,9 +5518,10 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="KEY=VALUE",
         help=(
-            "Hard node capability selector (repeatable, e.g. --require has_nax=true, "
-            "--require chip='M4 Pro', --require gpu_family=Apple9). Reserve node_id pins "
-            "for same-machine ABBA comparisons; prefer chip/gpu_family or --prefer node_id=..."
+            "Hard node capability selector for hardware-specific runs (repeatable, e.g. "
+            "--require has_nax=true, --require chip='M4 Pro', --require gpu_family=Apple9). "
+            "Omit chip/GPU pins on pure-CPU tests (--profile cpu) and use --sync bundle to "
+            "spill across idle nodes; reserve node_id pins for same-machine ABBA comparisons."
         ),
     )
     parser.add_argument(
@@ -3537,15 +5589,18 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         dest="sync_mode",
         choices=("none", "bundle"),
         default=None,
-        help="Workspace sync mode: 'none' (local cwd) or 'bundle' (<= 20 MiB HTTP tar.gz).",
+        help="Workspace sync mode: 'none' (local cwd) or 'bundle' (<= 40 MiB HTTP tar.gz).",
     )
     parser.add_argument(
         "--include",
         dest="bundle_extra_include",
         action="append",
         default=None,
-        metavar="PATH",
-        help="Force-include workspace-relative file or directory in --sync bundle (overrides default excludes like scratch/; repeatable).",
+        metavar="PATH_OR_GLOB",
+        help=(
+            "Force-include workspace-relative file, directory, or glob in --sync bundle "
+            "(overrides default excludes like scratch/ or research/; fails fast if 0 files match; repeatable)."
+        ),
     )
     parser.add_argument(
         "--bundle-include",
@@ -3619,6 +5674,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_coordinator_flags(p_up)
     _add_agent_flags(p_up)
+    _add_auto_update_flags(p_up)
 
     # serve (alias coordinator)
     p_serve = sub.add_parser(
@@ -3628,6 +5684,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the coordinator HTTP daemon only.",
     )
     _add_coordinator_flags(p_serve)
+    _add_auto_update_flags(p_serve)
 
     # agent
     p_agent = sub.add_parser(
@@ -3651,6 +5708,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_agent_flags(p_agent)
+    _add_auto_update_flags(p_agent)
 
     # submit
     p_submit = sub.add_parser(
@@ -3668,9 +5726,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--detach-on-interrupt",
-        action="store_true",
-        default=False,
-        help="On SIGINT/SIGTERM, detach and leave the remote job running instead of cancelling.",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("FAST_WORKER_DETACH_ON_INTERRUPT", "").strip().lower()
+        in {"1", "true", "yes", "on"},
+        help="On SIGINT/SIGTERM, detach and leave the remote job running instead of cancelling (env: FAST_WORKER_DETACH_ON_INTERRUPT).",
     )
     p_run.add_argument(
         "--quiet",
@@ -3734,6 +5793,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.25,
         help="Polling interval in seconds (default: 0.25).",
     )
+    p_wait.add_argument(
+        "--artifact-out",
+        default=None,
+        help="Local directory into which job artifacts are downloaded on completion (nested under <dir>/<job_id>/ when waiting on multiple jobs).",
+    )
+    p_wait.add_argument(
+        "--artifact",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Filter downloaded artifacts by relative glob pattern (repeatable; implies --artifact-out . if omitted).",
+    )
+
+    p_states = sub.add_parser("job-states", parents=[sub_shared], help="Watch selected job IDs.")
+    p_states.add_argument("job_ids", nargs="+", help="1..256 job IDs")
+    p_states.add_argument("--wait-ms", type=int, default=0, help="Long poll for up to 5000 ms.")
+    p_history = sub.add_parser("history", parents=[sub_shared], help="List a page of job summaries.")
+    p_history.add_argument("--limit", type=int, default=50, help="1..200 entries per page")
+    p_history.add_argument("--before", help="Use the previous page's next_cursor.")
 
     # status (strictly read-only)
     p_status = sub.add_parser(
@@ -3743,6 +5821,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_status.add_argument("--queue", default=None, help="Filter jobs by queue name.")
     p_status.add_argument("--tag", default=None, help="Filter jobs by job tag.")
+    p_status_owner = p_status.add_mutually_exclusive_group()
+    p_status_owner.add_argument("--owner", default=None, help="Filter jobs by exact owner.")
+    p_status_owner.add_argument(
+        "--owner-prefix",
+        default=None,
+        help="Filter jobs by owner prefix (mutually exclusive with --owner).",
+    )
     p_status.add_argument(
         "--all",
         "--include-terminal",
@@ -3759,6 +5844,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_status.add_argument("--limit", type=int, default=100, help="Maximum jobs to return.")
 
+    # stats (strictly read-only)
+    p_stats = sub.add_parser(
+        "stats",
+        parents=[sub_shared],
+        help="Show read-only job timings, block reasons, and node utilization/idle stats.",
+    )
+    p_stats.add_argument(
+        "--since",
+        default="24h",
+        metavar="DURATION",
+        help="Lookback window duration (e.g. 1h, 24h, 7d, 30d, or seconds; default: 24h).",
+    )
+    p_stats.add_argument("--queue", default=None, help="Filter stats by queue name.")
+    p_stats.add_argument("--node", default=None, help="Filter stats by node_id.")
+    p_stats.add_argument(
+        "--local",
+        action="store_true",
+        default=False,
+        help="Query local queue.db directly in strictly read-only mode without contacting the daemon.",
+    )
+
     # watch
     p_watch = sub.add_parser(
         "watch",
@@ -3769,6 +5875,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--once", action="store_true", default=False, help="Render once and exit.")
     p_watch.add_argument("--queue", default=None, help="Filter jobs by queue name.")
     p_watch.add_argument("--tag", default=None, help="Filter jobs by job tag.")
+    p_watch_owner = p_watch.add_mutually_exclusive_group()
+    p_watch_owner.add_argument("--owner", default=None, help="Filter jobs by exact owner.")
+    p_watch_owner.add_argument(
+        "--owner-prefix",
+        default=None,
+        help="Filter jobs by owner prefix (mutually exclusive with --owner).",
+    )
     p_watch.add_argument(
         "--all",
         "--include-terminal",
@@ -3849,7 +5962,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Node-level default max wait seconds before strict bench jobs degrade external-contender "
-            "blocking (marks receipt quiesce_degraded=true, valid_row61=false)."
+            "blocking (also tightens HEADROOM/PAIRED compositor-AGX fallback; marks receipt "
+            "quiesce_degraded=true, valid_row61=false)."
         ),
     )
     p_nodes_set.add_argument(
@@ -3857,6 +5971,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Clear node-level max_strict_wait_sec (restore fail-closed strict admission).",
+    )
+    p_nodes_set.add_argument(
+        "--max-headroom-agx-wait-sec",
+        type=float,
+        default=None,
+        help=(
+            "Node-level bounded wait seconds before HEADROOM/PAIRED jobs fall back past "
+            "external_agx_busy (>=5%%) when external_contenders==0 (default: 900.0; marks "
+            "receipt quiesce_degraded=true, timing_grade=contended)."
+        ),
+    )
+    p_nodes_set.add_argument(
+        "--clear-max-headroom-agx-wait-sec",
+        action="store_true",
+        default=False,
+        help="Clear node-level max_headroom_agx_wait_sec (disable default compositor AGX fallback).",
+    )
+    p_nodes_set.add_argument(
+        "--strict-reserve-max-idle-sec",
+        type=float,
+        default=None,
+        help=(
+            "Max idle seconds a blocked strict reservation/settling hold may block other work "
+            "before yielding to short non-strict jobs (default: 120.0; 0 disables)."
+        ),
+    )
+    p_nodes_set.add_argument(
+        "--strict-reserve-yield-sec",
+        type=float,
+        default=None,
+        help=(
+            "Cooldown seconds after a strict reservation yields/aborts on external contention "
+            "during which short non-strict jobs drain without immediate re-reservation (default: 120.0)."
+        ),
+    )
+    p_nodes_set.add_argument(
+        "--strict-reserve-yield-max-est-sec",
+        type=float,
+        default=None,
+        help=(
+            "Max est_sec for non-strict jobs eligible to drain during a strict-reservation yield "
+            "window (default: 120.0; 0 allows any non-strict job)."
+        ),
     )
     p_nodes_set.add_argument(
         "--external-lock-warn-sec",
@@ -4000,10 +6157,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune = sub.add_parser(
         "tune",
         parents=[sub_shared],
-        help="Live-tune scheduling knobs on a queued or pending job.",
+        help="Live-tune scheduling knobs on a queued/pending job, or monotonically extend --timeout-sec on a running job.",
     )
     p_tune.add_argument("job_id", help="Target job ID.")
-    p_tune.add_argument("-p", "--priority", type=int, default=None)
+    p_tune.add_argument(
+        "-p",
+        "--priority",
+        type=int,
+        default=None,
+        help="Priority (Unix nice: lower = more urgent; <0 urgent, 0 normal, >0 lower priority).",
+    )
+    p_tune.add_argument(
+        "--low-priority",
+        action="store_true",
+        default=False,
+        help="Explicitly deprioritize job (defaults --priority to 10 if omitted; silences --priority > 0 warning).",
+    )
     p_tune.add_argument("--est-sec", "--est", dest="est_sec", type=float, default=None)
     p_tune.add_argument("--max-wait-sec", type=float, default=None)
     p_tune.add_argument("--max-strict-wait-sec", type=float, default=None)
@@ -4034,7 +6203,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Shorthand for moving require node_id/node/hostname pins into soft prefer.",
     )
-    p_tune.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=float, default=None)
+    p_tune.add_argument(
+        "--timeout-sec",
+        "--timeout",
+        dest="timeout_sec",
+        type=float,
+        default=None,
+        help="Wall-clock timeout in seconds (may also be monotonically increased on a running job; updates executor watchdog, child env FAST_WORKER_TIMEOUT_SEC stays unchanged).",
+    )
     p_tune.add_argument(
         "--rerun-on-contention",
         type=int,
@@ -4137,6 +6313,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Show what would be pruned without deleting rows or files.",
     )
+    p_gc.add_argument(
+        "--vacuum",
+        action="store_true",
+        default=False,
+        help="Run SQLite VACUUM (migrating legacy auto_vacuum=NONE to INCREMENTAL) when idle with >= 3x DB free disk.",
+    )
 
     # restart
     p_restart = sub.add_parser(
@@ -4235,6 +6417,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--max-total-log-mib", type=float, default=None)
     p_inst.add_argument("--retention-days", type=float, default=None)
     p_inst.add_argument("--drain-grace-sec", type=float, default=None)
+    _add_auto_update_flags(p_inst)
 
     return parser
 
@@ -4296,8 +6479,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_run(args, cmd)
         if command == "wait":
             return _cmd_wait(args)
+        if command in ("job-states", "history"):
+            return _cmd_job_read(args)
         if command == "status":
             return _cmd_status(args)
+        if command == "stats":
+            return _cmd_stats(args)
         if command == "watch":
             return _cmd_watch(args)
         if command == "discover":
@@ -4335,17 +6522,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         from .protocol import FastWorkerError, ValidationError
 
+        safe_err = str(exc)
+        raw_url_candidates: list[str] = []
+        if "args" in locals():
+            for attr in ("coordinator", "url"):
+                val = getattr(args, attr, None)
+                if isinstance(val, str) and val.strip():
+                    raw_url_candidates.append(val)
+        env_url = os.environ.get("FAST_WORKER_URL")
+        if isinstance(env_url, str) and env_url.strip():
+            raw_url_candidates.append(env_url)
+        if raw_url_candidates:
+            for cand_url in raw_url_candidates:
+                safe_err = _sanitize_error_message_urls(safe_err, raw_url=cand_url)
+        else:
+            safe_err = _sanitize_error_message_urls(safe_err)
         if isinstance(exc, ValidationError):
-            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.write(f"Error: {safe_err}\n")
             return 2
         if type(exc).__name__ in ("ClientConfigError", "CoordinatorConfigError"):
-            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.write(f"Error: {safe_err}\n")
             return 2
         if isinstance(exc, FastWorkerError):
-            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.write(f"Error: {safe_err}\n")
             return 1
-        if isinstance(exc, (TimeoutError, OSError)):
-            sys.stderr.write(f"Error: {exc}\n")
+        if isinstance(exc, (TimeoutError, OSError)) or type(exc).__module__ == "sqlite3":
+            sys.stderr.write(f"Error: {safe_err}\n")
             return 1
         raise
 

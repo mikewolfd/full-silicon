@@ -119,6 +119,7 @@ NTQ_4B_I8_SCALE: float = float(_NTQ_4B_POS_CENTROIDS_F64[-1] / 104.0)
 
 _OSQ_CPP_SOURCE = r"""
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -133,10 +134,31 @@ _OSQ_CPP_SOURCE = r"""
 #define FS_OSQ_USE_NEON 0
 #endif
 
+// AArch64 GCC 12 advertises IEEE binary16 but only accepts __fp16 in C++.
+#if FS_OSQ_USE_NEON && defined(__GNUC__) && !defined(__clang__) && defined(__ARM_FP16_FORMAT_IEEE)
+using OsqArmFloat16 = __fp16;
+#define FS_OSQ_HW_FP16 1
+#elif FS_OSQ_USE_NEON && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+using OsqArmFloat16 = _Float16;
+#define FS_OSQ_HW_FP16 1
+#else
+#define FS_OSQ_HW_FP16 0
+#endif
+
 namespace {
 
-// Portable IEEE-754 binary16 -> binary32 conversion preserving normal, subnormal, signed zero, Inf, and NaN.
+static constexpr uint64_t kOsqSlcBytes = 16ULL * 1024ULL * 1024ULL;
+static constexpr int kOsqDocTile = 256;
+static constexpr int kOsqBlkTile = 8;  // 8 * 32 = 256 docs for OSQ-2b FastScan
+static constexpr uint64_t kOsqMaxDocShardHeapElems = (1ULL << 18);  // 262,144 ScoreId (2 MiB)
+
+// IEEE-754 binary16 -> binary32 conversion preserving normal, subnormal, signed zero, Inf, and NaN.
 static inline float osq_fp16_to_f32(uint16_t bits) {
+#if FS_OSQ_HW_FP16
+    OsqArmFloat16 h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return static_cast<float>(h);
+#else
     const uint32_t sign = (static_cast<uint32_t>(bits) & 0x8000u) << 16;
     const uint32_t exp = (static_cast<uint32_t>(bits) >> 10) & 0x1Fu;
     const uint32_t mant = static_cast<uint32_t>(bits) & 0x03FFu;
@@ -163,6 +185,7 @@ static inline float osq_fp16_to_f32(uint16_t bits) {
     float out = 0.0f;
     std::memcpy(&out, &fbits, sizeof(out));
     return out;
+#endif
 }
 
 static inline bool osq_query_is_bad(const float* q_row, int D, float q_const) {
@@ -398,6 +421,76 @@ static inline void osq_2b_fastscan_block_1q(
 #endif
 }
 
+// 2-query-tiled 32-vector block sums (shares every code block load across 2 queries for Q=2,3 and Q%4>=2 tails).
+static inline void osq_2b_fastscan_block_2q(
+    const uint8_t* __restrict__ bp,
+    const uint8_t* __restrict__ lq0,
+    const uint8_t* __restrict__ lq1,
+    int M_pairs,
+    uint32_t out_acc[2][32]
+) {
+#if FS_OSQ_USE_NEON
+    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+    if (M_pairs <= 256) {
+        uint16x8_t a0_0 = vdupq_n_u16(0), a0_1 = vdupq_n_u16(0), a0_2 = vdupq_n_u16(0), a0_3 = vdupq_n_u16(0);
+        uint16x8_t a1_0 = vdupq_n_u16(0), a1_1 = vdupq_n_u16(0), a1_2 = vdupq_n_u16(0), a1_3 = vdupq_n_u16(0);
+
+        for (int mp = 0; mp < M_pairs; ++mp) {
+            const uint8x16_t c_lo = vld1q_u8(bp + static_cast<size_t>(mp) * 32 + 0);
+            const uint8x16_t c_hi = vld1q_u8(bp + static_cast<size_t>(mp) * 32 + 16);
+            const uint8x16_t i_ll = vandq_u8(c_lo, mask0f);
+            const uint8x16_t i_lh = vshrq_n_u8(c_lo, 4);
+            const uint8x16_t i_hl = vandq_u8(c_hi, mask0f);
+            const uint8x16_t i_hh = vshrq_n_u8(c_hi, 4);
+            const size_t lo_off = static_cast<size_t>(2 * mp) * 16;
+            const size_t hi_off = static_cast<size_t>(2 * mp + 1) * 16;
+
+            {
+                const uint8x16_t ll = vld1q_u8(lq0 + lo_off), lh = vld1q_u8(lq0 + hi_off);
+                const uint8x16_t s01 = vaddq_u8(vqtbl1q_u8(ll, i_ll), vqtbl1q_u8(lh, i_lh));
+                const uint8x16_t s23 = vaddq_u8(vqtbl1q_u8(ll, i_hl), vqtbl1q_u8(lh, i_hh));
+                a0_0 = vaddw_u8(a0_0, vget_low_u8(s01)); a0_1 = vaddw_high_u8(a0_1, s01);
+                a0_2 = vaddw_u8(a0_2, vget_low_u8(s23)); a0_3 = vaddw_high_u8(a0_3, s23);
+            }
+            {
+                const uint8x16_t ll = vld1q_u8(lq1 + lo_off), lh = vld1q_u8(lq1 + hi_off);
+                const uint8x16_t s01 = vaddq_u8(vqtbl1q_u8(ll, i_ll), vqtbl1q_u8(lh, i_lh));
+                const uint8x16_t s23 = vaddq_u8(vqtbl1q_u8(ll, i_hl), vqtbl1q_u8(lh, i_hh));
+                a1_0 = vaddw_u8(a1_0, vget_low_u8(s01)); a1_1 = vaddw_high_u8(a1_1, s01);
+                a1_2 = vaddw_u8(a1_2, vget_low_u8(s23)); a1_3 = vaddw_high_u8(a1_3, s23);
+            }
+        }
+        alignas(16) uint16_t tmp[2][32];
+        vst1q_u16(tmp[0] + 0, a0_0); vst1q_u16(tmp[0] + 8, a0_1); vst1q_u16(tmp[0] + 16, a0_2); vst1q_u16(tmp[0] + 24, a0_3);
+        vst1q_u16(tmp[1] + 0, a1_0); vst1q_u16(tmp[1] + 8, a1_1); vst1q_u16(tmp[1] + 16, a1_2); vst1q_u16(tmp[1] + 24, a1_3);
+        for (int u = 0; u < 2; ++u) {
+            for (int j = 0; j < 32; ++j) out_acc[u][j] = static_cast<uint32_t>(tmp[u][j]);
+        }
+        return;
+    }
+    osq_2b_fastscan_block_1q(bp, lq0, M_pairs, out_acc[0]);
+    osq_2b_fastscan_block_1q(bp, lq1, M_pairs, out_acc[1]);
+#else
+    for (int u = 0; u < 2; ++u) {
+        for (int j = 0; j < 32; ++j) out_acc[u][j] = 0u;
+    }
+    const uint8_t* lqs[2] = {lq0, lq1};
+    for (int mp = 0; mp < M_pairs; ++mp) {
+        const uint8_t* row = bp + static_cast<size_t>(mp) * 32;
+        const size_t lo_off = static_cast<size_t>(2 * mp) * 16;
+        const size_t hi_off = static_cast<size_t>(2 * mp + 1) * 16;
+        for (int u = 0; u < 2; ++u) {
+            const uint8_t* ll = lqs[u] + lo_off;
+            const uint8_t* lh = lqs[u] + hi_off;
+            for (int j = 0; j < 32; ++j) {
+                const uint8_t c = row[j];
+                out_acc[u][j] += static_cast<uint32_t>(ll[c & 0x0Fu]) + static_cast<uint32_t>(lh[c >> 4]);
+            }
+        }
+    }
+#endif
+}
+
 // 4-query-tiled 32-vector block sums (shares every 8 KiB code block load across 4 queries -> 4x DRAM reuse).
 static inline void osq_2b_fastscan_block_4q(
     const uint8_t* __restrict__ bp,
@@ -522,6 +615,48 @@ static inline int32_t osq_4b_dot_1q(
 #endif
 }
 
+static inline void osq_4b_dot_2q(
+    const int8_t* __restrict__ q0,
+    const int8_t* __restrict__ q1,
+    const uint8_t* __restrict__ cp,
+    int n_chunks32,
+    int32_t out_dots[2]
+) {
+#if FS_OSQ_USE_NEON
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    int32x4_t a0l = vdupq_n_s32(0), a0h = vdupq_n_s32(0);
+    int32x4_t a1l = vdupq_n_s32(0), a1h = vdupq_n_s32(0);
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8x16_t raw = vld1q_u8(cp + static_cast<size_t>(c) * 16);
+        const int8x16_t d0 = vreinterpretq_s8_u8(vandq_u8(raw, m0f));
+        const int8x16_t d1 = vreinterpretq_s8_u8(vshrq_n_u8(raw, 4));
+        const int off = c * 32;
+        a0l = vdotq_s32(a0l, d0, vld1q_s8(q0 + off));
+        a0h = vdotq_s32(a0h, d1, vld1q_s8(q0 + off + 16));
+        a1l = vdotq_s32(a1l, d0, vld1q_s8(q1 + off));
+        a1h = vdotq_s32(a1h, d1, vld1q_s8(q1 + off + 16));
+    }
+    out_dots[0] = vaddvq_s32(vaddq_s32(a0l, a0h));
+    out_dots[1] = vaddvq_s32(vaddq_s32(a1l, a1h));
+#else
+    int32_t d0 = 0, d1 = 0;
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8_t* rp = cp + static_cast<size_t>(c) * 16;
+        const int off = c * 32;
+        for (int lane = 0; lane < 16; ++lane) {
+            const uint8_t b = rp[lane];
+            const int32_t lo = static_cast<int32_t>(b & 0x0Fu);
+            const int32_t hi = static_cast<int32_t>(b >> 4);
+            d0 += lo * static_cast<int32_t>(q0[off + lane]) + hi * static_cast<int32_t>(q0[off + 16 + lane]);
+            d1 += lo * static_cast<int32_t>(q1[off + lane]) + hi * static_cast<int32_t>(q1[off + 16 + lane]);
+        }
+    }
+    out_dots[0] = d0;
+    out_dots[1] = d1;
+#endif
+}
+
+// 8-accumulator SDOT dot_4q (independent lo/hi accumulators break RAW vdotq_s32 chains; bit-exact int32 sum).
 static inline void osq_4b_dot_4q(
     const int8_t* __restrict__ q0,
     const int8_t* __restrict__ q1,
@@ -533,26 +668,28 @@ static inline void osq_4b_dot_4q(
 ) {
 #if FS_OSQ_USE_NEON
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
-    int32x4_t a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+    int32x4_t a0l = vdupq_n_s32(0), a0h = vdupq_n_s32(0);
+    int32x4_t a1l = vdupq_n_s32(0), a1h = vdupq_n_s32(0);
+    int32x4_t a2l = vdupq_n_s32(0), a2h = vdupq_n_s32(0);
+    int32x4_t a3l = vdupq_n_s32(0), a3h = vdupq_n_s32(0);
     for (int c = 0; c < n_chunks32; ++c) {
         const uint8x16_t raw = vld1q_u8(cp + static_cast<size_t>(c) * 16);
         const int8x16_t d0 = vreinterpretq_s8_u8(vandq_u8(raw, m0f));
         const int8x16_t d1 = vreinterpretq_s8_u8(vshrq_n_u8(raw, 4));
         const int off = c * 32;
-        a0 = vdotq_s32(a0, d0, vld1q_s8(q0 + off));
-        a0 = vdotq_s32(a0, d1, vld1q_s8(q0 + off + 16));
-        a1 = vdotq_s32(a1, d0, vld1q_s8(q1 + off));
-        a1 = vdotq_s32(a1, d1, vld1q_s8(q1 + off + 16));
-        a2 = vdotq_s32(a2, d0, vld1q_s8(q2 + off));
-        a2 = vdotq_s32(a2, d1, vld1q_s8(q2 + off + 16));
-        a3 = vdotq_s32(a3, d0, vld1q_s8(q3 + off));
-        a3 = vdotq_s32(a3, d1, vld1q_s8(q3 + off + 16));
+        a0l = vdotq_s32(a0l, d0, vld1q_s8(q0 + off));
+        a0h = vdotq_s32(a0h, d1, vld1q_s8(q0 + off + 16));
+        a1l = vdotq_s32(a1l, d0, vld1q_s8(q1 + off));
+        a1h = vdotq_s32(a1h, d1, vld1q_s8(q1 + off + 16));
+        a2l = vdotq_s32(a2l, d0, vld1q_s8(q2 + off));
+        a2h = vdotq_s32(a2h, d1, vld1q_s8(q2 + off + 16));
+        a3l = vdotq_s32(a3l, d0, vld1q_s8(q3 + off));
+        a3h = vdotq_s32(a3h, d1, vld1q_s8(q3 + off + 16));
     }
-    out_dots[0] = vaddvq_s32(a0);
-    out_dots[1] = vaddvq_s32(a1);
-    out_dots[2] = vaddvq_s32(a2);
-    out_dots[3] = vaddvq_s32(a3);
+    out_dots[0] = vaddvq_s32(vaddq_s32(a0l, a0h));
+    out_dots[1] = vaddvq_s32(vaddq_s32(a1l, a1h));
+    out_dots[2] = vaddvq_s32(vaddq_s32(a2l, a2h));
+    out_dots[3] = vaddvq_s32(vaddq_s32(a3l, a3h));
 #else
     int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
     for (int c = 0; c < n_chunks32; ++c) {
@@ -611,6 +748,50 @@ static inline int32_t ntq_4b_dot_1q(
 #endif
 }
 
+static inline void ntq_4b_dot_2q(
+    const int8_t* __restrict__ q0,
+    const int8_t* __restrict__ q1,
+    const uint8_t* __restrict__ cp,
+    const int8_t* __restrict__ lut_i8,
+    int n_chunks32,
+    int32_t out_dots[2]
+) {
+#if FS_OSQ_USE_NEON
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    const int8x16_t lut = vld1q_s8(lut_i8);
+    int32x4_t a0l = vdupq_n_s32(0), a0h = vdupq_n_s32(0);
+    int32x4_t a1l = vdupq_n_s32(0), a1h = vdupq_n_s32(0);
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8x16_t raw = vld1q_u8(cp + static_cast<size_t>(c) * 16);
+        const int8x16_t d0 = vqtbl1q_s8(lut, vandq_u8(raw, m0f));
+        const int8x16_t d1 = vqtbl1q_s8(lut, vshrq_n_u8(raw, 4));
+        const int off = c * 32;
+        a0l = vdotq_s32(a0l, d0, vld1q_s8(q0 + off));
+        a0h = vdotq_s32(a0h, d1, vld1q_s8(q0 + off + 16));
+        a1l = vdotq_s32(a1l, d0, vld1q_s8(q1 + off));
+        a1h = vdotq_s32(a1h, d1, vld1q_s8(q1 + off + 16));
+    }
+    out_dots[0] = vaddvq_s32(vaddq_s32(a0l, a0h));
+    out_dots[1] = vaddvq_s32(vaddq_s32(a1l, a1h));
+#else
+    int32_t d0 = 0, d1 = 0;
+    for (int c = 0; c < n_chunks32; ++c) {
+        const uint8_t* rp = cp + static_cast<size_t>(c) * 16;
+        const int off = c * 32;
+        for (int lane = 0; lane < 16; ++lane) {
+            const uint8_t b = rp[lane];
+            const int32_t lo = static_cast<int32_t>(lut_i8[b & 0x0Fu]);
+            const int32_t hi = static_cast<int32_t>(lut_i8[b >> 4]);
+            d0 += lo * static_cast<int32_t>(q0[off + lane]) + hi * static_cast<int32_t>(q0[off + 16 + lane]);
+            d1 += lo * static_cast<int32_t>(q1[off + lane]) + hi * static_cast<int32_t>(q1[off + 16 + lane]);
+        }
+    }
+    out_dots[0] = d0;
+    out_dots[1] = d1;
+#endif
+}
+
+// 8-accumulator SDOT ntq_4b_dot_4q (independent lo/hi accumulators break RAW vdotq_s32 chains; bit-exact int32 sum).
 static inline void ntq_4b_dot_4q(
     const int8_t* __restrict__ q0,
     const int8_t* __restrict__ q1,
@@ -624,26 +805,28 @@ static inline void ntq_4b_dot_4q(
 #if FS_OSQ_USE_NEON
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
     const int8x16_t lut = vld1q_s8(lut_i8);
-    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
-    int32x4_t a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+    int32x4_t a0l = vdupq_n_s32(0), a0h = vdupq_n_s32(0);
+    int32x4_t a1l = vdupq_n_s32(0), a1h = vdupq_n_s32(0);
+    int32x4_t a2l = vdupq_n_s32(0), a2h = vdupq_n_s32(0);
+    int32x4_t a3l = vdupq_n_s32(0), a3h = vdupq_n_s32(0);
     for (int c = 0; c < n_chunks32; ++c) {
         const uint8x16_t raw = vld1q_u8(cp + static_cast<size_t>(c) * 16);
         const int8x16_t d0 = vqtbl1q_s8(lut, vandq_u8(raw, m0f));
         const int8x16_t d1 = vqtbl1q_s8(lut, vshrq_n_u8(raw, 4));
         const int off = c * 32;
-        a0 = vdotq_s32(a0, d0, vld1q_s8(q0 + off));
-        a0 = vdotq_s32(a0, d1, vld1q_s8(q0 + off + 16));
-        a1 = vdotq_s32(a1, d0, vld1q_s8(q1 + off));
-        a1 = vdotq_s32(a1, d1, vld1q_s8(q1 + off + 16));
-        a2 = vdotq_s32(a2, d0, vld1q_s8(q2 + off));
-        a2 = vdotq_s32(a2, d1, vld1q_s8(q2 + off + 16));
-        a3 = vdotq_s32(a3, d0, vld1q_s8(q3 + off));
-        a3 = vdotq_s32(a3, d1, vld1q_s8(q3 + off + 16));
+        a0l = vdotq_s32(a0l, d0, vld1q_s8(q0 + off));
+        a0h = vdotq_s32(a0h, d1, vld1q_s8(q0 + off + 16));
+        a1l = vdotq_s32(a1l, d0, vld1q_s8(q1 + off));
+        a1h = vdotq_s32(a1h, d1, vld1q_s8(q1 + off + 16));
+        a2l = vdotq_s32(a2l, d0, vld1q_s8(q2 + off));
+        a2h = vdotq_s32(a2h, d1, vld1q_s8(q2 + off + 16));
+        a3l = vdotq_s32(a3l, d0, vld1q_s8(q3 + off));
+        a3h = vdotq_s32(a3h, d1, vld1q_s8(q3 + off + 16));
     }
-    out_dots[0] = vaddvq_s32(a0);
-    out_dots[1] = vaddvq_s32(a1);
-    out_dots[2] = vaddvq_s32(a2);
-    out_dots[3] = vaddvq_s32(a3);
+    out_dots[0] = vaddvq_s32(vaddq_s32(a0l, a0h));
+    out_dots[1] = vaddvq_s32(vaddq_s32(a1l, a1h));
+    out_dots[2] = vaddvq_s32(vaddq_s32(a2l, a2h));
+    out_dots[3] = vaddvq_s32(vaddq_s32(a3l, a3h));
 #else
     int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
     for (int c = 0; c < n_chunks32; ++c) {
@@ -664,6 +847,101 @@ static inline void ntq_4b_dot_4q(
     out_dots[2] = d2;
     out_dots[3] = d3;
 #endif
+}
+
+// Structured `.vpack v3` rotations (`fs-tae7`): unscaled Sylvester butterflies plus one final scale.
+// Only IEEE add/sub/mul in a fixed order, so every ISA and thread count produces the same bits.
+static inline void osq_fwht_unscaled(float* __restrict__ a, int n) {
+    int h = 1;
+    if (n >= 4) {
+        // Stages h=1 and h=2 fused per group of 4 (same operations and order as two radix-2 passes).
+        for (int i = 0; i < n; i += 4) {
+            const float s01 = a[i] + a[i + 1];
+            const float d01 = a[i] - a[i + 1];
+            const float s23 = a[i + 2] + a[i + 3];
+            const float d23 = a[i + 2] - a[i + 3];
+            a[i] = s01 + s23;
+            a[i + 1] = d01 + d23;
+            a[i + 2] = s01 - s23;
+            a[i + 3] = d01 - d23;
+        }
+        h = 4;
+    }
+    for (; h < n; h <<= 1) {
+        for (int i = 0; i < n; i += h << 1) {
+            float* __restrict__ lo = a + i;
+            float* __restrict__ hi = a + i + h;
+            for (int j = 0; j < h; ++j) {
+                const float u = lo[j];
+                const float v = hi[j];
+                lo[j] = u + v;
+                hi[j] = u - v;
+            }
+        }
+    }
+}
+
+// Signed Paley `H_12` (`QR mod 11 = {1, 3, 4, 5, 9}`), identical to `_paley_h12_unscaled_np`.
+static constexpr bool osq_paley_plus(int r, int c) {
+    if (r == 0 || c == 0) return true;
+    const int t = ((c - r) % 11 + 11) % 11;
+    return t == 1 || t == 3 || t == 4 || t == 5 || t == 9;
+}
+
+struct OsqPaleySigns {
+    bool plus[12][12];
+    constexpr OsqPaleySigns() : plus{} {
+        for (int r = 0; r < 12; ++r) {
+            for (int c = 0; c < 12; ++c) plus[r][c] = osq_paley_plus(r, c);
+        }
+    }
+};
+static constexpr OsqPaleySigns kOsqPaley{};
+
+// Mix the 12 blocks of one row in place: out_i = scale * sum_k H12[i][k] * y_k, in k order, W columns at a time.
+template <int W>
+static inline void osq_paley_h12_mix(float* __restrict__ row, int m, float scale) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    float buf[12][W];
+    float acc[W];
+    for (int j0 = 0; j0 < m; j0 += W) {
+        for (int k = 0; k < 12; ++k) {
+            for (int j = 0; j < W; ++j) buf[k][j] = row[k * m + j0 + j];
+        }
+        for (int i = 0; i < 12; ++i) {
+            for (int j = 0; j < W; ++j) acc[j] = buf[0][j];
+            for (int k = 1; k < 12; ++k) {
+                if (kOsqPaley.plus[i][k]) {
+                    for (int j = 0; j < W; ++j) acc[j] += buf[k][j];
+                } else {
+                    for (int j = 0; j < W; ++j) acc[j] -= buf[k][j];
+                }
+            }
+            for (int j = 0; j < W; ++j) {
+                const float v = acc[j] * scale;
+                row[i * m + j0 + j] = v + 0.0f;  // canonicalize -0.0 for the zero-norm sentinel
+            }
+        }
+    }
+}
+
+// Householder `Q_3 = I_3 - (2/3) 11^T` across the 3 blocks, after the per-block `1/sqrt(m)` scale.
+static inline void osq_q3_mix(float* __restrict__ row, int m, float inv_sqrt_m) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float c = static_cast<float>(-2.0 / 3.0);
+    for (int j = 0; j < m; ++j) {
+        const float y0 = row[j] * inv_sqrt_m;
+        const float y1 = row[m + j] * inv_sqrt_m;
+        const float y2 = row[2 * m + j] * inv_sqrt_m;
+        const float s = ((y0 + y1) + y2) * c;
+        row[j] = (y0 + s) + 0.0f;
+        row[m + j] = (y1 + s) + 0.0f;
+        row[2 * m + j] = (y2 + s) + 0.0f;
+    }
 }
 
 }  // namespace
@@ -741,7 +1019,8 @@ __attribute__((visibility("default"))) void fast_osq_2b_score_dense(
         }
     };
 
-    if (Q >= 2 && workers > 1) {
+    const int n_doc_tasks = std::min(workers, std::max(1, n_blocks / 8));
+    if (workers > 1 && (Q >= workers || Q > n_doc_tasks)) {
         const int n_tasks = std::min(workers, Q);
         parallel_for_chunks(n_tasks, [&](int tid) {
             const int q0 = (tid * Q) / n_tasks;
@@ -751,10 +1030,9 @@ __attribute__((visibility("default"))) void fast_osq_2b_score_dense(
             }
         });
     } else {
-        const int n_tasks = std::min(workers, std::max(1, n_blocks / 8));
-        parallel_for_chunks(n_tasks, [&](int tid) {
-            const int b0 = (tid * n_blocks) / n_tasks;
-            const int b1 = ((tid + 1) * n_blocks) / n_tasks;
+        parallel_for_chunks(n_doc_tasks, [&](int tid) {
+            const int b0 = (tid * n_blocks) / n_doc_tasks;
+            const int b1 = ((tid + 1) * n_blocks) / n_doc_tasks;
             for (int qi = 0; qi < Q; ++qi) {
                 for (int b = b0; b < b1; ++b) score_q_block(qi, b);
             }
@@ -931,134 +1209,164 @@ __attribute__((visibility("default"))) void fast_osq_2b_topk_fastscan(
         }
     };
 
-    if (Q >= 4 && workers > 1) {
-        const int n_qgroups = (Q + 3) / 4;
-        const int n_tasks = std::min(workers, n_qgroups);
-        parallel_for_chunks(n_tasks, [&](int tid) {
-            const int g0 = (tid * n_qgroups) / n_tasks;
-            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
-            std::vector<OsqScoreId> hbuf(static_cast<size_t>(4) * heap_cap);
-            uint32_t acc4[4][32];
-            for (int g = g0; g < g1; ++g) {
-                const int qb = g * 4;
-                const int qc_cnt = std::min(4, Q - qb);
-                OsqMinTopK hs[4];
-                for (int u = 0; u < qc_cnt; ++u) hs[u].init(hbuf.data() + static_cast<size_t>(u) * heap_cap, heap_cap);
+    auto eval_q_slice_blocks = [&](int q0, int q1, int sb0, int sb1, OsqMinTopK* heaps_q0, uint32_t acc4[4][32]) {
+        int qi = q0;
+        for (; qi + 4 <= q1; qi += 4) {
+            const int lq = qi - q0;
+            const bool bad0 = q_bad[qi + 0] != 0u;
+            const bool bad1 = q_bad[qi + 1] != 0u;
+            const bool bad2 = q_bad[qi + 2] != 0u;
+            const bool bad3 = q_bad[qi + 3] != 0u;
+            if (bad0 && bad1 && bad2 && bad3) continue;
+            const uint8_t* lq0 = luts.data() + static_cast<size_t>(qi + 0) * static_cast<size_t>(M) * 16;
+            const uint8_t* lq1 = luts.data() + static_cast<size_t>(qi + 1) * static_cast<size_t>(M) * 16;
+            const uint8_t* lq2 = luts.data() + static_cast<size_t>(qi + 2) * static_cast<size_t>(M) * 16;
+            const uint8_t* lq3 = luts.data() + static_cast<size_t>(qi + 3) * static_cast<size_t>(M) * 16;
+            const float lsc0 = lut_scale[qi + 0], lbi0 = lut_bias[qi + 0], qco0 = q_const[qi + 0];
+            const float lsc1 = lut_scale[qi + 1], lbi1 = lut_bias[qi + 1], qco1 = q_const[qi + 1];
+            const float lsc2 = lut_scale[qi + 2], lbi2 = lut_bias[qi + 2], qco2 = q_const[qi + 2];
+            const float lsc3 = lut_scale[qi + 3], lbi3 = lut_bias[qi + 3], qco3 = q_const[qi + 3];
+            OsqMinTopK h0 = heaps_q0[lq + 0];
+            OsqMinTopK h1 = heaps_q0[lq + 1];
+            OsqMinTopK h2 = heaps_q0[lq + 2];
+            OsqMinTopK h3 = heaps_q0[lq + 3];
 
-                if (qc_cnt == 4) {
-                    const uint8_t* lq0 = luts.data() + static_cast<size_t>(qb + 0) * static_cast<size_t>(M) * 16;
-                    const uint8_t* lq1 = luts.data() + static_cast<size_t>(qb + 1) * static_cast<size_t>(M) * 16;
-                    const uint8_t* lq2 = luts.data() + static_cast<size_t>(qb + 2) * static_cast<size_t>(M) * 16;
-                    const uint8_t* lq3 = luts.data() + static_cast<size_t>(qb + 3) * static_cast<size_t>(M) * 16;
-                    const float lsc0 = lut_scale[qb + 0], lbi0 = lut_bias[qb + 0], qco0 = q_const[qb + 0];
-                    const float lsc1 = lut_scale[qb + 1], lbi1 = lut_bias[qb + 1], qco1 = q_const[qb + 1];
-                    const float lsc2 = lut_scale[qb + 2], lbi2 = lut_bias[qb + 2], qco2 = q_const[qb + 2];
-                    const float lsc3 = lut_scale[qb + 3], lbi3 = lut_bias[qb + 3], qco3 = q_const[qb + 3];
-                    const bool bad0 = q_bad[qb + 0] != 0u;
-                    const bool bad1 = q_bad[qb + 1] != 0u;
-                    const bool bad2 = q_bad[qb + 2] != 0u;
-                    const bool bad3 = q_bad[qb + 3] != 0u;
+            for (int sb_i = sb0; sb_i < sb1; ++sb_i) {
+                const int b = has_filter ? active_blks[sb_i] : sb_i;
+                const uint8_t* bp = blk_packed + static_cast<size_t>(b) * static_cast<size_t>(M_pairs) * 32;
+                if (sb_i + 1 < sb1) {
+                    const int nb = has_filter ? active_blks[sb_i + 1] : (sb_i + 1);
+                    __builtin_prefetch(blk_packed + static_cast<size_t>(nb) * static_cast<size_t>(M_pairs) * 32, 0, 0);
+                }
+                osq_2b_fastscan_block_4q(bp, lq0, lq1, lq2, lq3, M_pairs, acc4);
 
-                    if (!(bad0 && bad1 && bad2 && bad3)) {
-                        for (int sb_i = 0; sb_i < scan_blocks; ++sb_i) {
-                            const int b = has_filter ? active_blks[sb_i] : sb_i;
-                            const uint8_t* bp = blk_packed + static_cast<size_t>(b) * static_cast<size_t>(M_pairs) * 32;
-                            if (sb_i + 1 < scan_blocks) {
-                                const int nb = has_filter ? active_blks[sb_i + 1] : (sb_i + 1);
-                                __builtin_prefetch(blk_packed + static_cast<size_t>(nb) * static_cast<size_t>(M_pairs) * 32, 0, 0);
-                            }
-                            osq_2b_fastscan_block_4q(bp, lq0, lq1, lq2, lq3, M_pairs, acc4);
-
-                            const int d0 = b * 32;
-                            const int lim = std::min(32, N - d0);
-                            if (!has_filter) {
-                                for (int j = 0; j < lim; ++j) {
-                                    const int id = d0 + j;
-                                    const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 0]);
-                                    const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 1]);
-                                    if (std::isnan(sc) || std::isnan(bi)) continue;
-                                    const bool zdoc = (bi > 0.0f);
-                                    if (!bad0) {
-                                        const float t0 = zdoc ? 0.0f : (qco0 + (lbi0 + lsc0 * static_cast<float>(acc4[0][j])) * sc + bi);
-                                        if (hs[0].size < hs[0].cap || t0 >= hs[0].thresh) hs[0].push(t0, id);
-                                    }
-                                    if (!bad1) {
-                                        const float t1 = zdoc ? 0.0f : (qco1 + (lbi1 + lsc1 * static_cast<float>(acc4[1][j])) * sc + bi);
-                                        if (hs[1].size < hs[1].cap || t1 >= hs[1].thresh) hs[1].push(t1, id);
-                                    }
-                                    if (!bad2) {
-                                        const float t2 = zdoc ? 0.0f : (qco2 + (lbi2 + lsc2 * static_cast<float>(acc4[2][j])) * sc + bi);
-                                        if (hs[2].size < hs[2].cap || t2 >= hs[2].thresh) hs[2].push(t2, id);
-                                    }
-                                    if (!bad3) {
-                                        const float t3 = zdoc ? 0.0f : (qco3 + (lbi3 + lsc3 * static_cast<float>(acc4[3][j])) * sc + bi);
-                                        if (hs[3].size < hs[3].cap || t3 >= hs[3].thresh) hs[3].push(t3, id);
-                                    }
-                                }
-                            } else {
-                                uint32_t m = active_masks[sb_i];
-                                while (m != 0u) {
-                                    const int j = __builtin_ctz(m);
-                                    m &= (m - 1u);
-                                    const int id = d0 + j;
-                                    const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 0]);
-                                    const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 1]);
-                                    if (std::isnan(sc) || std::isnan(bi)) continue;
-                                    const bool zdoc = (bi > 0.0f);
-                                    if (!bad0) {
-                                        const float t0 = zdoc ? 0.0f : (qco0 + (lbi0 + lsc0 * static_cast<float>(acc4[0][j])) * sc + bi);
-                                        if (hs[0].size < hs[0].cap || t0 >= hs[0].thresh) hs[0].push(t0, id);
-                                    }
-                                    if (!bad1) {
-                                        const float t1 = zdoc ? 0.0f : (qco1 + (lbi1 + lsc1 * static_cast<float>(acc4[1][j])) * sc + bi);
-                                        if (hs[1].size < hs[1].cap || t1 >= hs[1].thresh) hs[1].push(t1, id);
-                                    }
-                                    if (!bad2) {
-                                        const float t2 = zdoc ? 0.0f : (qco2 + (lbi2 + lsc2 * static_cast<float>(acc4[2][j])) * sc + bi);
-                                        if (hs[2].size < hs[2].cap || t2 >= hs[2].thresh) hs[2].push(t2, id);
-                                    }
-                                    if (!bad3) {
-                                        const float t3 = zdoc ? 0.0f : (qco3 + (lbi3 + lsc3 * static_cast<float>(acc4[3][j])) * sc + bi);
-                                        if (hs[3].size < hs[3].cap || t3 >= hs[3].thresh) hs[3].push(t3, id);
-                                    }
-                                }
-                            }
+                const int d0 = b * 32;
+                const int lim = std::min(32, N - d0);
+                if (!has_filter) {
+                    for (int j = 0; j < lim; ++j) {
+                        const int id = d0 + j;
+                        const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 0]);
+                        const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 1]);
+                        if (std::isnan(sc) || std::isnan(bi)) continue;
+                        const bool zdoc = (bi > 0.0f);
+                        if (!bad0) {
+                            const float t0 = zdoc ? 0.0f : (qco0 + (lbi0 + lsc0 * static_cast<float>(acc4[0][j])) * sc + bi);
+                            if (h0.size < h0.cap || t0 >= h0.thresh) h0.push(t0, id);
+                        }
+                        if (!bad1) {
+                            const float t1 = zdoc ? 0.0f : (qco1 + (lbi1 + lsc1 * static_cast<float>(acc4[1][j])) * sc + bi);
+                            if (h1.size < h1.cap || t1 >= h1.thresh) h1.push(t1, id);
+                        }
+                        if (!bad2) {
+                            const float t2 = zdoc ? 0.0f : (qco2 + (lbi2 + lsc2 * static_cast<float>(acc4[2][j])) * sc + bi);
+                            if (h2.size < h2.cap || t2 >= h2.thresh) h2.push(t2, id);
+                        }
+                        if (!bad3) {
+                            const float t3 = zdoc ? 0.0f : (qco3 + (lbi3 + lsc3 * static_cast<float>(acc4[3][j])) * sc + bi);
+                            if (h3.size < h3.cap || t3 >= h3.thresh) h3.push(t3, id);
                         }
                     }
                 } else {
-                    for (int u = 0; u < qc_cnt; ++u) {
-                        const int qi = qb + u;
-                        if (q_bad[qi]) continue;
-                        const uint8_t* lut_q = luts.data() + static_cast<size_t>(qi) * static_cast<size_t>(M) * 16;
-                        for (int sb_i = 0; sb_i < scan_blocks; ++sb_i) {
-                            const int b = has_filter ? active_blks[sb_i] : sb_i;
-                            const uint8_t* bp = blk_packed + static_cast<size_t>(b) * static_cast<size_t>(M_pairs) * 32;
-                            osq_2b_fastscan_block_1q(bp, lut_q, M_pairs, acc4[0]);
-                            push_block_scores_1q(qi, b, has_filter ? active_masks[sb_i] : 0xFFFFFFFFu, acc4[0], hs[u]);
+                    uint32_t m = active_masks[sb_i];
+                    while (m != 0u) {
+                        const int j = __builtin_ctz(m);
+                        m &= (m - 1u);
+                        const int id = d0 + j;
+                        const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 0]);
+                        const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 1]);
+                        if (std::isnan(sc) || std::isnan(bi)) continue;
+                        const bool zdoc = (bi > 0.0f);
+                        if (!bad0) {
+                            const float t0 = zdoc ? 0.0f : (qco0 + (lbi0 + lsc0 * static_cast<float>(acc4[0][j])) * sc + bi);
+                            if (h0.size < h0.cap || t0 >= h0.thresh) h0.push(t0, id);
+                        }
+                        if (!bad1) {
+                            const float t1 = zdoc ? 0.0f : (qco1 + (lbi1 + lsc1 * static_cast<float>(acc4[1][j])) * sc + bi);
+                            if (h1.size < h1.cap || t1 >= h1.thresh) h1.push(t1, id);
+                        }
+                        if (!bad2) {
+                            const float t2 = zdoc ? 0.0f : (qco2 + (lbi2 + lsc2 * static_cast<float>(acc4[2][j])) * sc + bi);
+                            if (h2.size < h2.cap || t2 >= h2.thresh) h2.push(t2, id);
+                        }
+                        if (!bad3) {
+                            const float t3 = zdoc ? 0.0f : (qco3 + (lbi3 + lsc3 * static_cast<float>(acc4[3][j])) * sc + bi);
+                            if (h3.size < h3.cap || t3 >= h3.thresh) h3.push(t3, id);
                         }
                     }
                 }
-                for (int u = 0; u < qc_cnt; ++u) finalize_query_heap(qb + u, hs[u]);
             }
-        });
-        return;
-    }
+            heaps_q0[lq + 0] = h0;
+            heaps_q0[lq + 1] = h1;
+            heaps_q0[lq + 2] = h2;
+            heaps_q0[lq + 3] = h3;
+        }
+        for (; qi + 2 <= q1; qi += 2) {
+            const int lq = qi - q0;
+            const bool bad0 = q_bad[qi + 0] != 0u;
+            const bool bad1 = q_bad[qi + 1] != 0u;
+            if (bad0 && bad1) continue;
+            const uint8_t* lq0 = luts.data() + static_cast<size_t>(qi + 0) * static_cast<size_t>(M) * 16;
+            const uint8_t* lq1 = luts.data() + static_cast<size_t>(qi + 1) * static_cast<size_t>(M) * 16;
+            const float lsc0 = lut_scale[qi + 0], lbi0 = lut_bias[qi + 0], qco0 = q_const[qi + 0];
+            const float lsc1 = lut_scale[qi + 1], lbi1 = lut_bias[qi + 1], qco1 = q_const[qi + 1];
+            OsqMinTopK h0 = heaps_q0[lq + 0];
+            OsqMinTopK h1 = heaps_q0[lq + 1];
+            uint32_t acc2[2][32];
 
-    // Small Q (e.g. B=1..3 or single-threaded): parallelize across active 32-doc blocks!
-    const int n_tasks = std::min(workers, std::max(1, scan_blocks / 16));
-    std::vector<OsqScoreId> flat_h(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * heap_cap);
-    std::vector<int> flat_sz(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
-    parallel_for_chunks(n_tasks, [&](int tid) {
-        const int sb0 = (tid * scan_blocks) / n_tasks;
-        const int sb1 = ((tid + 1) * scan_blocks) / n_tasks;
-        uint32_t acc[32];
-        for (int qi = 0; qi < Q; ++qi) {
-            if (q_bad[qi]) {
-                flat_sz[static_cast<size_t>(tid) * Q + qi] = 0;
-                continue;
+            for (int sb_i = sb0; sb_i < sb1; ++sb_i) {
+                const int b = has_filter ? active_blks[sb_i] : sb_i;
+                const uint8_t* bp = blk_packed + static_cast<size_t>(b) * static_cast<size_t>(M_pairs) * 32;
+                if (sb_i + 1 < sb1) {
+                    const int nb = has_filter ? active_blks[sb_i + 1] : (sb_i + 1);
+                    __builtin_prefetch(blk_packed + static_cast<size_t>(nb) * static_cast<size_t>(M_pairs) * 32, 0, 0);
+                }
+                osq_2b_fastscan_block_2q(bp, lq0, lq1, M_pairs, acc2);
+
+                const int d0 = b * 32;
+                const int lim = std::min(32, N - d0);
+                if (!has_filter) {
+                    for (int j = 0; j < lim; ++j) {
+                        const int id = d0 + j;
+                        const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 0]);
+                        const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 1]);
+                        if (std::isnan(sc) || std::isnan(bi)) continue;
+                        const bool zdoc = (bi > 0.0f);
+                        if (!bad0) {
+                            const float t0 = zdoc ? 0.0f : (qco0 + (lbi0 + lsc0 * static_cast<float>(acc2[0][j])) * sc + bi);
+                            if (h0.size < h0.cap || t0 >= h0.thresh) h0.push(t0, id);
+                        }
+                        if (!bad1) {
+                            const float t1 = zdoc ? 0.0f : (qco1 + (lbi1 + lsc1 * static_cast<float>(acc2[1][j])) * sc + bi);
+                            if (h1.size < h1.cap || t1 >= h1.thresh) h1.push(t1, id);
+                        }
+                    }
+                } else {
+                    uint32_t m = active_masks[sb_i];
+                    while (m != 0u) {
+                        const int j = __builtin_ctz(m);
+                        m &= (m - 1u);
+                        const int id = d0 + j;
+                        const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 0]);
+                        const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(id) * 2 + 1]);
+                        if (std::isnan(sc) || std::isnan(bi)) continue;
+                        const bool zdoc = (bi > 0.0f);
+                        if (!bad0) {
+                            const float t0 = zdoc ? 0.0f : (qco0 + (lbi0 + lsc0 * static_cast<float>(acc2[0][j])) * sc + bi);
+                            if (h0.size < h0.cap || t0 >= h0.thresh) h0.push(t0, id);
+                        }
+                        if (!bad1) {
+                            const float t1 = zdoc ? 0.0f : (qco1 + (lbi1 + lsc1 * static_cast<float>(acc2[1][j])) * sc + bi);
+                            if (h1.size < h1.cap || t1 >= h1.thresh) h1.push(t1, id);
+                        }
+                    }
+                }
             }
-            OsqMinTopK h;
-            h.init(flat_h.data() + (static_cast<size_t>(tid) * Q + qi) * heap_cap, heap_cap);
+            heaps_q0[lq + 0] = h0;
+            heaps_q0[lq + 1] = h1;
+        }
+        for (; qi < q1; ++qi) {
+            if (q_bad[qi]) continue;
+            OsqMinTopK h = heaps_q0[qi - q0];
             const uint8_t* lut_q = luts.data() + static_cast<size_t>(qi) * static_cast<size_t>(M) * 16;
             for (int sb_i = sb0; sb_i < sb1; ++sb_i) {
                 const int b = has_filter ? active_blks[sb_i] : sb_i;
@@ -1067,18 +1375,97 @@ __attribute__((visibility("default"))) void fast_osq_2b_topk_fastscan(
                     const int nb = has_filter ? active_blks[sb_i + 1] : (sb_i + 1);
                     __builtin_prefetch(blk_packed + static_cast<size_t>(nb) * static_cast<size_t>(M_pairs) * 32, 0, 0);
                 }
-                osq_2b_fastscan_block_1q(bp, lut_q, M_pairs, acc);
-                push_block_scores_1q(qi, b, has_filter ? active_masks[sb_i] : 0xFFFFFFFFu, acc, h);
+                osq_2b_fastscan_block_1q(bp, lut_q, M_pairs, acc4[0]);
+                push_block_scores_1q(qi, b, has_filter ? active_masks[sb_i] : 0xFFFFFFFFu, acc4[0], h);
             }
-            flat_sz[static_cast<size_t>(tid) * Q + qi] = h.size;
+            heaps_q0[qi - q0] = h;
         }
+    };
+
+    const int n_qgroups = (Q + 3) / 4;
+    const int n_doc_tasks = std::min(workers, std::max(1, scan_blocks / 16));
+    const uint64_t corpus_bytes = static_cast<uint64_t>(scan_blocks) * static_cast<uint64_t>(M_pairs) * 32ULL;
+    const bool exceeds_slc = (corpus_bytes > kOsqSlcBytes);
+    const bool heap_merge_ok = (
+        static_cast<uint64_t>(n_doc_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(heap_cap)
+        <= kOsqMaxDocShardHeapElems
+    );
+    const bool use_qgroup_par = (
+        workers > 1
+        && ((n_qgroups >= workers && (!exceeds_slc || !heap_merge_ok || n_qgroups > workers * 2))
+            || (n_doc_tasks < workers && n_qgroups > n_doc_tasks))
+    );
+
+    if (use_qgroup_par) {
+        const int n_tasks = std::min(workers, n_qgroups);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int g0 = (tid * n_qgroups) / n_tasks;
+            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
+            const int q0 = g0 * 4;
+            const int q1 = std::min(Q, g1 * 4);
+            const int q_cnt = q1 - q0;
+            if (q_cnt <= 0) return;
+            uint32_t acc4[4][32];
+            if (exceeds_slc && q_cnt > 4) {
+                std::vector<OsqScoreId> hbuf(static_cast<size_t>(q_cnt) * heap_cap);
+                std::vector<OsqMinTopK> hs(static_cast<size_t>(q_cnt));
+                for (int u = 0; u < q_cnt; ++u) hs[u].init(hbuf.data() + static_cast<size_t>(u) * heap_cap, heap_cap);
+                for (int t0 = 0; t0 < scan_blocks; t0 += kOsqBlkTile) {
+                    const int t1 = std::min(scan_blocks, t0 + kOsqBlkTile);
+                    eval_q_slice_blocks(q0, q1, t0, t1, hs.data(), acc4);
+                }
+                for (int u = 0; u < q_cnt; ++u) finalize_query_heap(q0 + u, hs[u]);
+            } else {
+                std::vector<OsqScoreId> hbuf(static_cast<size_t>(4) * heap_cap);
+                for (int g = g0; g < g1; ++g) {
+                    const int qb = g * 4;
+                    const int qc_cnt = std::min(4, Q - qb);
+                    OsqMinTopK hs[4];
+                    for (int u = 0; u < qc_cnt; ++u) hs[u].init(hbuf.data() + static_cast<size_t>(u) * heap_cap, heap_cap);
+                    eval_q_slice_blocks(qb, qb + qc_cnt, 0, scan_blocks, hs, acc4);
+                    for (int u = 0; u < qc_cnt; ++u) finalize_query_heap(qb + u, hs[u]);
+                }
+            }
+        });
+        return;
+    }
+
+    // Doc-sharded across all workers (keeps all workers busy when n_qgroups < workers, and
+    // tiles blocks into L2-resident strips when corpus exceeds 16 MiB SLC).
+    const uint64_t shard_bytes = corpus_bytes / static_cast<uint64_t>(std::max(1, n_doc_tasks));
+    const bool use_l2_tile = exceeds_slc && (Q > 4) && (n_qgroups >= workers || shard_bytes > kOsqSlcBytes);
+    std::vector<OsqScoreId> flat_h(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * heap_cap);
+    std::vector<int> flat_sz(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q), 0);
+    parallel_for_chunks(n_doc_tasks, [&](int tid) {
+        const int sb0 = (tid * scan_blocks) / n_doc_tasks;
+        const int sb1 = ((tid + 1) * scan_blocks) / n_doc_tasks;
+        uint32_t acc4[4][32];
+        OsqMinTopK small_hs[4];
+        std::vector<OsqMinTopK> dyn_hs;
+        OsqMinTopK* hs = small_hs;
+        if (Q > 4) {
+            dyn_hs.resize(static_cast<size_t>(Q));
+            hs = dyn_hs.data();
+        }
+        for (int qi = 0; qi < Q; ++qi) {
+            hs[qi].init(flat_h.data() + (static_cast<size_t>(tid) * Q + qi) * heap_cap, heap_cap);
+        }
+        if (use_l2_tile) {
+            for (int t0 = sb0; t0 < sb1; t0 += kOsqBlkTile) {
+                const int t1 = std::min(sb1, t0 + kOsqBlkTile);
+                eval_q_slice_blocks(0, Q, t0, t1, hs, acc4);
+            }
+        } else {
+            eval_q_slice_blocks(0, Q, sb0, sb1, hs, acc4);
+        }
+        for (int qi = 0; qi < Q; ++qi) flat_sz[static_cast<size_t>(tid) * Q + qi] = hs[qi].size;
     });
 
     std::vector<OsqScoreId> m_buf(static_cast<size_t>(heap_cap));
     for (int qi = 0; qi < Q; ++qi) {
         OsqMinTopK mh;
         mh.init(m_buf.data(), heap_cap);
-        for (int t = 0; t < n_tasks; ++t) {
+        for (int t = 0; t < n_doc_tasks; ++t) {
             const OsqScoreId* src = flat_h.data() + (static_cast<size_t>(t) * Q + qi) * heap_cap;
             const int sz = flat_sz[static_cast<size_t>(t) * Q + qi];
             for (int j = 0; j < sz; ++j) mh.push(src[j].score, src[j].id);
@@ -1142,6 +1529,31 @@ __attribute__((visibility("default"))) void fast_osq_4b_score_dense(
                 o3[n] = finalize_osq_doc_score(qc3, static_cast<float>(dots[3]) * qs3 - qsub3, sc_b, bi_b, b3);
             }
         }
+        for (; qi + 2 <= q1; qi += 2) {
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi + 0) * D;
+            const int8_t* p1 = q_i8 + static_cast<size_t>(qi + 1) * D;
+            const float qs0 = 2.0f * q_scale[qi + 0], qs1 = 2.0f * q_scale[qi + 1];
+            const float qsub0 = q_sum_i8[qi + 0], qsub1 = q_sum_i8[qi + 1];
+            const float qc0 = q_const[qi + 0], qc1 = q_const[qi + 1];
+            const bool b0 = q_bad[qi + 0] != 0u, b1 = q_bad[qi + 1] != 0u;
+            float* o0 = out_scores + static_cast<size_t>(qi + 0) * N;
+            float* o1 = out_scores + static_cast<size_t>(qi + 1) * N;
+
+            for (int n = d0; n < d1; ++n) {
+                if (!osq_bit_allowed(allow_bitset, bitset_words, n)) {
+                    o0[n] = -1e30f; o1[n] = -1e30f;
+                    continue;
+                }
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (n + 2 < d1) __builtin_prefetch(codes_4b + static_cast<size_t>(n + 2) * row_bytes, 0, 0);
+                int32_t dots[2];
+                osq_4b_dot_2q(p0, p1, cp, n_chunks32, dots);
+                const uint16_t sc_b = sb_f16[static_cast<size_t>(n) * 2 + 0];
+                const uint16_t bi_b = sb_f16[static_cast<size_t>(n) * 2 + 1];
+                o0[n] = finalize_osq_doc_score(qc0, static_cast<float>(dots[0]) * qs0 - qsub0, sc_b, bi_b, b0);
+                o1[n] = finalize_osq_doc_score(qc1, static_cast<float>(dots[1]) * qs1 - qsub1, sc_b, bi_b, b1);
+            }
+        }
         for (; qi < q1; ++qi) {
             const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
             const float qs0 = 2.0f * q_scale[qi];
@@ -1155,6 +1567,7 @@ __attribute__((visibility("default"))) void fast_osq_4b_score_dense(
                     continue;
                 }
                 const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (n + 2 < d1) __builtin_prefetch(codes_4b + static_cast<size_t>(n + 2) * row_bytes, 0, 0);
                 const int32_t dot = b0 ? 0 : osq_4b_dot_1q(p0, cp, n_chunks32);
                 o0[n] = finalize_osq_doc_score(
                     qc0, static_cast<float>(dot) * qs0 - qsub0,
@@ -1166,8 +1579,17 @@ __attribute__((visibility("default"))) void fast_osq_4b_score_dense(
         }
     };
 
-    if (Q >= 4 && workers > 1) {
-        const int n_qgroups = (Q + 3) / 4;
+    const int n_qgroups = (Q + 3) / 4;
+    const int n_doc_tasks = std::min(workers, std::max(1, N / 1024));
+    const uint64_t corpus_bytes = static_cast<uint64_t>(N) * static_cast<uint64_t>(row_bytes);
+    const bool exceeds_slc = (corpus_bytes > kOsqSlcBytes);
+    const bool use_qgroup_par = (
+        workers > 1
+        && ((n_qgroups >= workers && !exceeds_slc)
+            || (n_doc_tasks < workers && n_qgroups > n_doc_tasks))
+    );
+
+    if (use_qgroup_par) {
         const int n_tasks = std::min(workers, n_qgroups);
         parallel_for_chunks(n_tasks, [&](int tid) {
             const int g0 = (tid * n_qgroups) / n_tasks;
@@ -1175,11 +1597,22 @@ __attribute__((visibility("default"))) void fast_osq_4b_score_dense(
             score_q_range(g0 * 4, std::min(Q, g1 * 4), 0, N);
         });
     } else {
-        const int n_tasks = std::min(workers, std::max(1, N / 1024));
-        parallel_for_chunks(n_tasks, [&](int tid) {
-            const int d0 = static_cast<int>((static_cast<int64_t>(tid) * N) / n_tasks);
-            const int d1 = static_cast<int>((static_cast<int64_t>(tid + 1) * N) / n_tasks);
-            score_q_range(0, Q, d0, d1);
+        const uint64_t shard_bytes = corpus_bytes / static_cast<uint64_t>(std::max(1, n_doc_tasks));
+        const bool use_l2_tile = exceeds_slc && (Q > 4) && (n_qgroups >= workers || shard_bytes > kOsqSlcBytes);
+        parallel_for_chunks(n_doc_tasks, [&](int tid) {
+            const int raw_d0 = static_cast<int>((static_cast<int64_t>(tid) * N) / n_doc_tasks);
+            const int raw_d1 = static_cast<int>((static_cast<int64_t>(tid + 1) * N) / n_doc_tasks);
+            const int d0 = (tid == 0) ? 0 : (raw_d0 & ~15);
+            const int d1 = (tid + 1 == n_doc_tasks) ? N : (raw_d1 & ~15);
+            if (d0 >= d1) return;
+            if (use_l2_tile) {
+                for (int t0 = d0; t0 < d1; t0 += kOsqDocTile) {
+                    const int t1 = std::min(d1, t0 + kOsqDocTile);
+                    score_q_range(0, Q, t0, t1);
+                }
+            } else {
+                score_q_range(0, Q, d0, d1);
+            }
         });
     }
 }
@@ -1240,117 +1673,113 @@ __attribute__((visibility("default"))) void fast_osq_4b_topk_sdot(
         }
     }
 
-    if (Q >= 4 && workers > 1) {
-        const int n_qgroups = (Q + 3) / 4;
-        const int n_tasks = std::min(workers, n_qgroups);
-        parallel_for_chunks(n_tasks, [&](int tid) {
-            const int g0 = (tid * n_qgroups) / n_tasks;
-            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
-            std::vector<OsqScoreId> hbuf(static_cast<size_t>(4) * top_k);
-            for (int g = g0; g < g1; ++g) {
-                const int qb = g * 4;
-                const int qc = std::min(4, Q - qb);
-                OsqMinTopK heaps[4];
-                for (int u = 0; u < qc; ++u) heaps[u].init(hbuf.data() + static_cast<size_t>(u) * top_k, top_k);
+    auto eval_q_slice_docs = [&](int q0, int q1, int i0, int i1, OsqMinTopK* heaps_q0) {
+        int qi = q0;
+        for (; qi + 4 <= q1; qi += 4) {
+            const int lq = qi - q0;
+            const bool b0 = q_bad[qi + 0] != 0u, b1 = q_bad[qi + 1] != 0u;
+            const bool b2 = q_bad[qi + 2] != 0u, b3 = q_bad[qi + 3] != 0u;
+            if (b0 && b1 && b2 && b3) continue;
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi + 0) * D;
+            const int8_t* p1 = q_i8 + static_cast<size_t>(qi + 1) * D;
+            const int8_t* p2 = q_i8 + static_cast<size_t>(qi + 2) * D;
+            const int8_t* p3 = q_i8 + static_cast<size_t>(qi + 3) * D;
+            const float qs0 = 2.0f * q_scale[qi + 0], qs1 = 2.0f * q_scale[qi + 1];
+            const float qs2 = 2.0f * q_scale[qi + 2], qs3 = 2.0f * q_scale[qi + 3];
+            const float qsub0 = q_sum_i8[qi + 0], qsub1 = q_sum_i8[qi + 1];
+            const float qsub2 = q_sum_i8[qi + 2], qsub3 = q_sum_i8[qi + 3];
+            const float qc0 = q_const[qi + 0], qc1 = q_const[qi + 1];
+            const float qc2 = q_const[qi + 2], qc3 = q_const[qi + 3];
+            OsqMinTopK h0 = heaps_q0[lq + 0];
+            OsqMinTopK h1 = heaps_q0[lq + 1];
+            OsqMinTopK h2 = heaps_q0[lq + 2];
+            OsqMinTopK h3 = heaps_q0[lq + 3];
 
-                if (qc == 4) {
-                    const int8_t* p0 = q_i8 + static_cast<size_t>(qb + 0) * D;
-                    const int8_t* p1 = q_i8 + static_cast<size_t>(qb + 1) * D;
-                    const int8_t* p2 = q_i8 + static_cast<size_t>(qb + 2) * D;
-                    const int8_t* p3 = q_i8 + static_cast<size_t>(qb + 3) * D;
-                    const float qs0 = 2.0f * q_scale[qb + 0], qs1 = 2.0f * q_scale[qb + 1];
-                    const float qs2 = 2.0f * q_scale[qb + 2], qs3 = 2.0f * q_scale[qb + 3];
-                    const float qsub0 = q_sum_i8[qb + 0], qsub1 = q_sum_i8[qb + 1];
-                    const float qsub2 = q_sum_i8[qb + 2], qsub3 = q_sum_i8[qb + 3];
-                    const float qc0 = q_const[qb + 0], qc1 = q_const[qb + 1];
-                    const float qc2 = q_const[qb + 2], qc3 = q_const[qb + 3];
-                    const bool b0 = q_bad[qb + 0] != 0u, b1 = q_bad[qb + 1] != 0u;
-                    const bool b2 = q_bad[qb + 2] != 0u, b3 = q_bad[qb + 3] != 0u;
-
-                    if (!(b0 && b1 && b2 && b3)) {
-                        for (int idx = 0; idx < scan_n; ++idx) {
-                            const int n = has_filter ? active_ids[idx] : idx;
-                            const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
-                            if (idx + 2 < scan_n) {
-                                const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
-                                __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
-                            }
-                            const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
-                            const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
-                            if (std::isnan(sc) || std::isnan(bi)) continue;
-                            if (bi > 0.0f) {
-                                if (!b0 && (heaps[0].size < heaps[0].cap || 0.0f >= heaps[0].thresh)) heaps[0].push(0.0f, n);
-                                if (!b1 && (heaps[1].size < heaps[1].cap || 0.0f >= heaps[1].thresh)) heaps[1].push(0.0f, n);
-                                if (!b2 && (heaps[2].size < heaps[2].cap || 0.0f >= heaps[2].thresh)) heaps[2].push(0.0f, n);
-                                if (!b3 && (heaps[3].size < heaps[3].cap || 0.0f >= heaps[3].thresh)) heaps[3].push(0.0f, n);
-                                continue;
-                            }
-                            int32_t dots[4];
-                            osq_4b_dot_4q(p0, p1, p2, p3, cp, n_chunks32, dots);
-                            if (!b0) {
-                                const float s0 = qc0 + (static_cast<float>(dots[0]) * qs0 - qsub0) * sc + bi;
-                                if (heaps[0].size < heaps[0].cap || s0 >= heaps[0].thresh) heaps[0].push(s0, n);
-                            }
-                            if (!b1) {
-                                const float s1 = qc1 + (static_cast<float>(dots[1]) * qs1 - qsub1) * sc + bi;
-                                if (heaps[1].size < heaps[1].cap || s1 >= heaps[1].thresh) heaps[1].push(s1, n);
-                            }
-                            if (!b2) {
-                                const float s2 = qc2 + (static_cast<float>(dots[2]) * qs2 - qsub2) * sc + bi;
-                                if (heaps[2].size < heaps[2].cap || s2 >= heaps[2].thresh) heaps[2].push(s2, n);
-                            }
-                            if (!b3) {
-                                const float s3 = qc3 + (static_cast<float>(dots[3]) * qs3 - qsub3) * sc + bi;
-                                if (heaps[3].size < heaps[3].cap || s3 >= heaps[3].thresh) heaps[3].push(s3, n);
-                            }
-                        }
-                    }
-                } else {
-                    for (int u = 0; u < qc; ++u) {
-                        const int qi = qb + u;
-                        if (q_bad[qi]) continue;
-                        const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
-                        const float qs0 = 2.0f * q_scale[qi], qsub0 = q_sum_i8[qi], qc0 = q_const[qi];
-                        for (int idx = 0; idx < scan_n; ++idx) {
-                            const int n = has_filter ? active_ids[idx] : idx;
-                            const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
-                            const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
-                            if (std::isnan(sc) || std::isnan(bi)) continue;
-                            float s0 = 0.0f;
-                            if (bi <= 0.0f) {
-                                const int32_t dot = osq_4b_dot_1q(p0, codes_4b + static_cast<size_t>(n) * row_bytes, n_chunks32);
-                                s0 = qc0 + (static_cast<float>(dot) * qs0 - qsub0) * sc + bi;
-                            }
-                            if (heaps[u].size < heaps[u].cap || s0 >= heaps[u].thresh) heaps[u].push(s0, n);
-                        }
-                    }
+            for (int idx = i0; idx < i1; ++idx) {
+                const int n = has_filter ? active_ids[idx] : idx;
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (idx + 2 < i1) {
+                    const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
+                    __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
                 }
-                for (int u = 0; u < qc; ++u) {
-                    heaps[u].finalize(
-                        out_ids + static_cast<size_t>(qb + u) * top_k,
-                        out_scores + static_cast<size_t>(qb + u) * top_k,
-                        top_k
-                    );
+                const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
+                const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
+                if (std::isnan(sc) || std::isnan(bi)) continue;
+                if (bi > 0.0f) {
+                    if (!b0 && (h0.size < h0.cap || 0.0f >= h0.thresh)) h0.push(0.0f, n);
+                    if (!b1 && (h1.size < h1.cap || 0.0f >= h1.thresh)) h1.push(0.0f, n);
+                    if (!b2 && (h2.size < h2.cap || 0.0f >= h2.thresh)) h2.push(0.0f, n);
+                    if (!b3 && (h3.size < h3.cap || 0.0f >= h3.thresh)) h3.push(0.0f, n);
+                    continue;
+                }
+                int32_t dots[4];
+                osq_4b_dot_4q(p0, p1, p2, p3, cp, n_chunks32, dots);
+                if (!b0) {
+                    const float s0 = qc0 + (static_cast<float>(dots[0]) * qs0 - qsub0) * sc + bi;
+                    if (h0.size < h0.cap || s0 >= h0.thresh) h0.push(s0, n);
+                }
+                if (!b1) {
+                    const float s1 = qc1 + (static_cast<float>(dots[1]) * qs1 - qsub1) * sc + bi;
+                    if (h1.size < h1.cap || s1 >= h1.thresh) h1.push(s1, n);
+                }
+                if (!b2) {
+                    const float s2 = qc2 + (static_cast<float>(dots[2]) * qs2 - qsub2) * sc + bi;
+                    if (h2.size < h2.cap || s2 >= h2.thresh) h2.push(s2, n);
+                }
+                if (!b3) {
+                    const float s3 = qc3 + (static_cast<float>(dots[3]) * qs3 - qsub3) * sc + bi;
+                    if (h3.size < h3.cap || s3 >= h3.thresh) h3.push(s3, n);
                 }
             }
-        });
-        return;
-    }
+            heaps_q0[lq + 0] = h0;
+            heaps_q0[lq + 1] = h1;
+            heaps_q0[lq + 2] = h2;
+            heaps_q0[lq + 3] = h3;
+        }
+        for (; qi + 2 <= q1; qi += 2) {
+            const int lq = qi - q0;
+            const bool b0 = q_bad[qi + 0] != 0u, b1 = q_bad[qi + 1] != 0u;
+            if (b0 && b1) continue;
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi + 0) * D;
+            const int8_t* p1 = q_i8 + static_cast<size_t>(qi + 1) * D;
+            const float qs0 = 2.0f * q_scale[qi + 0], qs1 = 2.0f * q_scale[qi + 1];
+            const float qsub0 = q_sum_i8[qi + 0], qsub1 = q_sum_i8[qi + 1];
+            const float qc0 = q_const[qi + 0], qc1 = q_const[qi + 1];
+            OsqMinTopK h0 = heaps_q0[lq + 0];
+            OsqMinTopK h1 = heaps_q0[lq + 1];
 
-    // Small Q: parallelize across active docs!
-    const int n_tasks = std::min(workers, std::max(1, scan_n / 2048));
-    std::vector<OsqScoreId> flat_h(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * top_k);
-    std::vector<int> flat_sz(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
-    parallel_for_chunks(n_tasks, [&](int tid) {
-        const int i0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
-        const int i1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
-        for (int qi = 0; qi < Q; ++qi) {
-            if (q_bad[qi]) {
-                flat_sz[static_cast<size_t>(tid) * Q + qi] = 0;
-                continue;
+            for (int idx = i0; idx < i1; ++idx) {
+                const int n = has_filter ? active_ids[idx] : idx;
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (idx + 2 < i1) {
+                    const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
+                    __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
+                }
+                const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
+                const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
+                if (std::isnan(sc) || std::isnan(bi)) continue;
+                if (bi > 0.0f) {
+                    if (!b0 && (h0.size < h0.cap || 0.0f >= h0.thresh)) h0.push(0.0f, n);
+                    if (!b1 && (h1.size < h1.cap || 0.0f >= h1.thresh)) h1.push(0.0f, n);
+                    continue;
+                }
+                int32_t dots[2];
+                osq_4b_dot_2q(p0, p1, cp, n_chunks32, dots);
+                if (!b0) {
+                    const float s0 = qc0 + (static_cast<float>(dots[0]) * qs0 - qsub0) * sc + bi;
+                    if (h0.size < h0.cap || s0 >= h0.thresh) h0.push(s0, n);
+                }
+                if (!b1) {
+                    const float s1 = qc1 + (static_cast<float>(dots[1]) * qs1 - qsub1) * sc + bi;
+                    if (h1.size < h1.cap || s1 >= h1.thresh) h1.push(s1, n);
+                }
             }
-            OsqMinTopK h;
-            h.init(flat_h.data() + (static_cast<size_t>(tid) * Q + qi) * top_k, top_k);
+            heaps_q0[lq + 0] = h0;
+            heaps_q0[lq + 1] = h1;
+        }
+        for (; qi < q1; ++qi) {
+            if (q_bad[qi]) continue;
+            OsqMinTopK h = heaps_q0[qi - q0];
             const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
             const float qs0 = 2.0f * q_scale[qi], qsub0 = q_sum_i8[qi], qc0 = q_const[qi];
             for (int idx = i0; idx < i1; ++idx) {
@@ -1369,15 +1798,104 @@ __attribute__((visibility("default"))) void fast_osq_4b_topk_sdot(
                 }
                 if (h.size < h.cap || s0 >= h.thresh) h.push(s0, n);
             }
-            flat_sz[static_cast<size_t>(tid) * Q + qi] = h.size;
+            heaps_q0[qi - q0] = h;
         }
+    };
+
+    const int n_qgroups = (Q + 3) / 4;
+    const int n_doc_tasks = std::min(workers, std::max(1, scan_n / 2048));
+    const uint64_t corpus_bytes = static_cast<uint64_t>(scan_n) * static_cast<uint64_t>(row_bytes);
+    const bool exceeds_slc = (corpus_bytes > kOsqSlcBytes);
+    const bool heap_merge_ok = (
+        static_cast<uint64_t>(n_doc_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(top_k)
+        <= kOsqMaxDocShardHeapElems
+    );
+    const bool use_qgroup_par = (
+        workers > 1
+        && ((n_qgroups >= workers && (!exceeds_slc || !heap_merge_ok || n_qgroups > workers * 2))
+            || (n_doc_tasks < workers && n_qgroups > n_doc_tasks))
+    );
+
+    if (use_qgroup_par) {
+        const int n_tasks = std::min(workers, n_qgroups);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int g0 = (tid * n_qgroups) / n_tasks;
+            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
+            const int q0 = g0 * 4;
+            const int q1 = std::min(Q, g1 * 4);
+            const int q_cnt = q1 - q0;
+            if (q_cnt <= 0) return;
+            if (exceeds_slc && q_cnt > 4) {
+                std::vector<OsqScoreId> hbuf(static_cast<size_t>(q_cnt) * top_k);
+                std::vector<OsqMinTopK> heaps(static_cast<size_t>(q_cnt));
+                for (int u = 0; u < q_cnt; ++u) heaps[u].init(hbuf.data() + static_cast<size_t>(u) * top_k, top_k);
+                for (int t0 = 0; t0 < scan_n; t0 += kOsqDocTile) {
+                    const int t1 = std::min(scan_n, t0 + kOsqDocTile);
+                    eval_q_slice_docs(q0, q1, t0, t1, heaps.data());
+                }
+                for (int u = 0; u < q_cnt; ++u) {
+                    heaps[u].finalize(
+                        out_ids + static_cast<size_t>(q0 + u) * top_k,
+                        out_scores + static_cast<size_t>(q0 + u) * top_k,
+                        top_k
+                    );
+                }
+            } else {
+                std::vector<OsqScoreId> hbuf(static_cast<size_t>(4) * top_k);
+                for (int g = g0; g < g1; ++g) {
+                    const int qb = g * 4;
+                    const int qc = std::min(4, Q - qb);
+                    OsqMinTopK heaps[4];
+                    for (int u = 0; u < qc; ++u) heaps[u].init(hbuf.data() + static_cast<size_t>(u) * top_k, top_k);
+                    eval_q_slice_docs(qb, qb + qc, 0, scan_n, heaps);
+                    for (int u = 0; u < qc; ++u) {
+                        heaps[u].finalize(
+                            out_ids + static_cast<size_t>(qb + u) * top_k,
+                            out_scores + static_cast<size_t>(qb + u) * top_k,
+                            top_k
+                        );
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    // Doc-sharded across all workers: eliminates B=4/B=8 worker starvation and tiles into
+    // L2-resident 256-doc strips strictly when corpus exceeds 16 MiB SLC.
+    const uint64_t shard_bytes = corpus_bytes / static_cast<uint64_t>(std::max(1, n_doc_tasks));
+    const bool use_l2_tile = exceeds_slc && (Q > 4) && (n_qgroups >= workers || shard_bytes > kOsqSlcBytes);
+    std::vector<OsqScoreId> flat_h(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * top_k);
+    std::vector<int> flat_sz(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q), 0);
+    parallel_for_chunks(n_doc_tasks, [&](int tid) {
+        const int i0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_doc_tasks);
+        const int i1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_doc_tasks);
+        OsqMinTopK small_hs[4];
+        std::vector<OsqMinTopK> dyn_hs;
+        OsqMinTopK* hs = small_hs;
+        if (Q > 4) {
+            dyn_hs.resize(static_cast<size_t>(Q));
+            hs = dyn_hs.data();
+        }
+        for (int qi = 0; qi < Q; ++qi) {
+            hs[qi].init(flat_h.data() + (static_cast<size_t>(tid) * Q + qi) * top_k, top_k);
+        }
+        if (use_l2_tile) {
+            for (int t0 = i0; t0 < i1; t0 += kOsqDocTile) {
+                const int t1 = std::min(i1, t0 + kOsqDocTile);
+                eval_q_slice_docs(0, Q, t0, t1, hs);
+            }
+        } else {
+            eval_q_slice_docs(0, Q, i0, i1, hs);
+        }
+        for (int qi = 0; qi < Q; ++qi) flat_sz[static_cast<size_t>(tid) * Q + qi] = hs[qi].size;
     });
 
     std::vector<OsqScoreId> m_buf(static_cast<size_t>(top_k));
     for (int qi = 0; qi < Q; ++qi) {
         OsqMinTopK mh;
         mh.init(m_buf.data(), top_k);
-        for (int t = 0; t < n_tasks; ++t) {
+        for (int t = 0; t < n_doc_tasks; ++t) {
             const OsqScoreId* src = flat_h.data() + (static_cast<size_t>(t) * Q + qi) * top_k;
             const int sz = flat_sz[static_cast<size_t>(t) * Q + qi];
             for (int j = 0; j < sz; ++j) mh.push(src[j].score, src[j].id);
@@ -1439,6 +1957,30 @@ __attribute__((visibility("default"))) void fast_ntq_4b_score_dense(
                 o3[n] = finalize_osq_doc_score(qc3, static_cast<float>(dots[3]) * qs3, sc_b, bi_b, b3);
             }
         }
+        for (; qi + 2 <= q1; qi += 2) {
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi + 0) * D;
+            const int8_t* p1 = q_i8 + static_cast<size_t>(qi + 1) * D;
+            const float qs0 = q_lut_scale[qi + 0], qs1 = q_lut_scale[qi + 1];
+            const float qc0 = q_const[qi + 0], qc1 = q_const[qi + 1];
+            const bool b0 = q_bad[qi + 0] != 0u, b1 = q_bad[qi + 1] != 0u;
+            float* o0 = out_scores + static_cast<size_t>(qi + 0) * N;
+            float* o1 = out_scores + static_cast<size_t>(qi + 1) * N;
+
+            for (int n = d0; n < d1; ++n) {
+                if (!osq_bit_allowed(allow_bitset, bitset_words, n)) {
+                    o0[n] = -1e30f; o1[n] = -1e30f;
+                    continue;
+                }
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (n + 2 < d1) __builtin_prefetch(codes_4b + static_cast<size_t>(n + 2) * row_bytes, 0, 0);
+                int32_t dots[2];
+                ntq_4b_dot_2q(p0, p1, cp, lut_i8, n_chunks32, dots);
+                const uint16_t sc_b = sb_f16[static_cast<size_t>(n) * 2 + 0];
+                const uint16_t bi_b = sb_f16[static_cast<size_t>(n) * 2 + 1];
+                o0[n] = finalize_osq_doc_score(qc0, static_cast<float>(dots[0]) * qs0, sc_b, bi_b, b0);
+                o1[n] = finalize_osq_doc_score(qc1, static_cast<float>(dots[1]) * qs1, sc_b, bi_b, b1);
+            }
+        }
         for (; qi < q1; ++qi) {
             const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
             const float qs0 = q_lut_scale[qi];
@@ -1451,6 +1993,7 @@ __attribute__((visibility("default"))) void fast_ntq_4b_score_dense(
                     continue;
                 }
                 const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (n + 2 < d1) __builtin_prefetch(codes_4b + static_cast<size_t>(n + 2) * row_bytes, 0, 0);
                 const int32_t dot = b0 ? 0 : ntq_4b_dot_1q(p0, cp, lut_i8, n_chunks32);
                 o0[n] = finalize_osq_doc_score(
                     qc0, static_cast<float>(dot) * qs0,
@@ -1462,8 +2005,17 @@ __attribute__((visibility("default"))) void fast_ntq_4b_score_dense(
         }
     };
 
-    if (Q >= 4 && workers > 1) {
-        const int n_qgroups = (Q + 3) / 4;
+    const int n_qgroups = (Q + 3) / 4;
+    const int n_doc_tasks = std::min(workers, std::max(1, N / 1024));
+    const uint64_t corpus_bytes = static_cast<uint64_t>(N) * static_cast<uint64_t>(row_bytes);
+    const bool exceeds_slc = (corpus_bytes > kOsqSlcBytes);
+    const bool use_qgroup_par = (
+        workers > 1
+        && ((n_qgroups >= workers && !exceeds_slc)
+            || (n_doc_tasks < workers && n_qgroups > n_doc_tasks))
+    );
+
+    if (use_qgroup_par) {
         const int n_tasks = std::min(workers, n_qgroups);
         parallel_for_chunks(n_tasks, [&](int tid) {
             const int g0 = (tid * n_qgroups) / n_tasks;
@@ -1471,11 +2023,22 @@ __attribute__((visibility("default"))) void fast_ntq_4b_score_dense(
             score_q_range(g0 * 4, std::min(Q, g1 * 4), 0, N);
         });
     } else {
-        const int n_tasks = std::min(workers, std::max(1, N / 1024));
-        parallel_for_chunks(n_tasks, [&](int tid) {
-            const int d0 = static_cast<int>((static_cast<int64_t>(tid) * N) / n_tasks);
-            const int d1 = static_cast<int>((static_cast<int64_t>(tid + 1) * N) / n_tasks);
-            score_q_range(0, Q, d0, d1);
+        const uint64_t shard_bytes = corpus_bytes / static_cast<uint64_t>(std::max(1, n_doc_tasks));
+        const bool use_l2_tile = exceeds_slc && (Q > 4) && (n_qgroups >= workers || shard_bytes > kOsqSlcBytes);
+        parallel_for_chunks(n_doc_tasks, [&](int tid) {
+            const int raw_d0 = static_cast<int>((static_cast<int64_t>(tid) * N) / n_doc_tasks);
+            const int raw_d1 = static_cast<int>((static_cast<int64_t>(tid + 1) * N) / n_doc_tasks);
+            const int d0 = (tid == 0) ? 0 : (raw_d0 & ~15);
+            const int d1 = (tid + 1 == n_doc_tasks) ? N : (raw_d1 & ~15);
+            if (d0 >= d1) return;
+            if (use_l2_tile) {
+                for (int t0 = d0; t0 < d1; t0 += kOsqDocTile) {
+                    const int t1 = std::min(d1, t0 + kOsqDocTile);
+                    score_q_range(0, Q, t0, t1);
+                }
+            } else {
+                score_q_range(0, Q, d0, d1);
+            }
         });
     }
 }
@@ -1535,114 +2098,110 @@ __attribute__((visibility("default"))) void fast_ntq_4b_topk_sdot(
         }
     }
 
-    if (Q >= 4 && workers > 1) {
-        const int n_qgroups = (Q + 3) / 4;
-        const int n_tasks = std::min(workers, n_qgroups);
-        parallel_for_chunks(n_tasks, [&](int tid) {
-            const int g0 = (tid * n_qgroups) / n_tasks;
-            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
-            std::vector<OsqScoreId> hbuf(static_cast<size_t>(4) * top_k);
-            for (int g = g0; g < g1; ++g) {
-                const int qb = g * 4;
-                const int qc = std::min(4, Q - qb);
-                OsqMinTopK heaps[4];
-                for (int u = 0; u < qc; ++u) heaps[u].init(hbuf.data() + static_cast<size_t>(u) * top_k, top_k);
+    auto eval_q_slice_docs = [&](int q0, int q1, int i0, int i1, OsqMinTopK* heaps_q0) {
+        int qi = q0;
+        for (; qi + 4 <= q1; qi += 4) {
+            const int lq = qi - q0;
+            const bool b0 = q_bad[qi + 0] != 0u, b1 = q_bad[qi + 1] != 0u;
+            const bool b2 = q_bad[qi + 2] != 0u, b3 = q_bad[qi + 3] != 0u;
+            if (b0 && b1 && b2 && b3) continue;
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi + 0) * D;
+            const int8_t* p1 = q_i8 + static_cast<size_t>(qi + 1) * D;
+            const int8_t* p2 = q_i8 + static_cast<size_t>(qi + 2) * D;
+            const int8_t* p3 = q_i8 + static_cast<size_t>(qi + 3) * D;
+            const float qs0 = q_lut_scale[qi + 0], qs1 = q_lut_scale[qi + 1];
+            const float qs2 = q_lut_scale[qi + 2], qs3 = q_lut_scale[qi + 3];
+            const float qc0 = q_const[qi + 0], qc1 = q_const[qi + 1];
+            const float qc2 = q_const[qi + 2], qc3 = q_const[qi + 3];
+            OsqMinTopK h0 = heaps_q0[lq + 0];
+            OsqMinTopK h1 = heaps_q0[lq + 1];
+            OsqMinTopK h2 = heaps_q0[lq + 2];
+            OsqMinTopK h3 = heaps_q0[lq + 3];
 
-                if (qc == 4) {
-                    const int8_t* p0 = q_i8 + static_cast<size_t>(qb + 0) * D;
-                    const int8_t* p1 = q_i8 + static_cast<size_t>(qb + 1) * D;
-                    const int8_t* p2 = q_i8 + static_cast<size_t>(qb + 2) * D;
-                    const int8_t* p3 = q_i8 + static_cast<size_t>(qb + 3) * D;
-                    const float qs0 = q_lut_scale[qb + 0], qs1 = q_lut_scale[qb + 1];
-                    const float qs2 = q_lut_scale[qb + 2], qs3 = q_lut_scale[qb + 3];
-                    const float qc0 = q_const[qb + 0], qc1 = q_const[qb + 1];
-                    const float qc2 = q_const[qb + 2], qc3 = q_const[qb + 3];
-                    const bool b0 = q_bad[qb + 0] != 0u, b1 = q_bad[qb + 1] != 0u;
-                    const bool b2 = q_bad[qb + 2] != 0u, b3 = q_bad[qb + 3] != 0u;
-
-                    if (!(b0 && b1 && b2 && b3)) {
-                        for (int idx = 0; idx < scan_n; ++idx) {
-                            const int n = has_filter ? active_ids[idx] : idx;
-                            const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
-                            if (idx + 2 < scan_n) {
-                                const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
-                                __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
-                            }
-                            const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
-                            const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
-                            if (std::isnan(sc) || std::isnan(bi)) continue;
-                            if (bi > 0.0f) {
-                                if (!b0 && (heaps[0].size < heaps[0].cap || 0.0f >= heaps[0].thresh)) heaps[0].push(0.0f, n);
-                                if (!b1 && (heaps[1].size < heaps[1].cap || 0.0f >= heaps[1].thresh)) heaps[1].push(0.0f, n);
-                                if (!b2 && (heaps[2].size < heaps[2].cap || 0.0f >= heaps[2].thresh)) heaps[2].push(0.0f, n);
-                                if (!b3 && (heaps[3].size < heaps[3].cap || 0.0f >= heaps[3].thresh)) heaps[3].push(0.0f, n);
-                                continue;
-                            }
-                            int32_t dots[4];
-                            ntq_4b_dot_4q(p0, p1, p2, p3, cp, lut_i8, n_chunks32, dots);
-                            if (!b0) {
-                                const float s0 = qc0 + (static_cast<float>(dots[0]) * qs0) * sc + bi;
-                                if (heaps[0].size < heaps[0].cap || s0 >= heaps[0].thresh) heaps[0].push(s0, n);
-                            }
-                            if (!b1) {
-                                const float s1 = qc1 + (static_cast<float>(dots[1]) * qs1) * sc + bi;
-                                if (heaps[1].size < heaps[1].cap || s1 >= heaps[1].thresh) heaps[1].push(s1, n);
-                            }
-                            if (!b2) {
-                                const float s2 = qc2 + (static_cast<float>(dots[2]) * qs2) * sc + bi;
-                                if (heaps[2].size < heaps[2].cap || s2 >= heaps[2].thresh) heaps[2].push(s2, n);
-                            }
-                            if (!b3) {
-                                const float s3 = qc3 + (static_cast<float>(dots[3]) * qs3) * sc + bi;
-                                if (heaps[3].size < heaps[3].cap || s3 >= heaps[3].thresh) heaps[3].push(s3, n);
-                            }
-                        }
-                    }
-                } else {
-                    for (int u = 0; u < qc; ++u) {
-                        const int qi = qb + u;
-                        if (q_bad[qi]) continue;
-                        const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
-                        const float qs0 = q_lut_scale[qi], qc0 = q_const[qi];
-                        for (int idx = 0; idx < scan_n; ++idx) {
-                            const int n = has_filter ? active_ids[idx] : idx;
-                            const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
-                            const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
-                            if (std::isnan(sc) || std::isnan(bi)) continue;
-                            float s0 = 0.0f;
-                            if (bi <= 0.0f) {
-                                const int32_t dot = ntq_4b_dot_1q(p0, codes_4b + static_cast<size_t>(n) * row_bytes, lut_i8, n_chunks32);
-                                s0 = qc0 + (static_cast<float>(dot) * qs0) * sc + bi;
-                            }
-                            if (heaps[u].size < heaps[u].cap || s0 >= heaps[u].thresh) heaps[u].push(s0, n);
-                        }
-                    }
+            for (int idx = i0; idx < i1; ++idx) {
+                const int n = has_filter ? active_ids[idx] : idx;
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (idx + 2 < i1) {
+                    const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
+                    __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
                 }
-                for (int u = 0; u < qc; ++u) {
-                    heaps[u].finalize(
-                        out_ids + static_cast<size_t>(qb + u) * top_k,
-                        out_scores + static_cast<size_t>(qb + u) * top_k,
-                        top_k
-                    );
+                const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
+                const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
+                if (std::isnan(sc) || std::isnan(bi)) continue;
+                if (bi > 0.0f) {
+                    if (!b0 && (h0.size < h0.cap || 0.0f >= h0.thresh)) h0.push(0.0f, n);
+                    if (!b1 && (h1.size < h1.cap || 0.0f >= h1.thresh)) h1.push(0.0f, n);
+                    if (!b2 && (h2.size < h2.cap || 0.0f >= h2.thresh)) h2.push(0.0f, n);
+                    if (!b3 && (h3.size < h3.cap || 0.0f >= h3.thresh)) h3.push(0.0f, n);
+                    continue;
+                }
+                int32_t dots[4];
+                ntq_4b_dot_4q(p0, p1, p2, p3, cp, lut_i8, n_chunks32, dots);
+                if (!b0) {
+                    const float s0 = qc0 + (static_cast<float>(dots[0]) * qs0) * sc + bi;
+                    if (h0.size < h0.cap || s0 >= h0.thresh) h0.push(s0, n);
+                }
+                if (!b1) {
+                    const float s1 = qc1 + (static_cast<float>(dots[1]) * qs1) * sc + bi;
+                    if (h1.size < h1.cap || s1 >= h1.thresh) h1.push(s1, n);
+                }
+                if (!b2) {
+                    const float s2 = qc2 + (static_cast<float>(dots[2]) * qs2) * sc + bi;
+                    if (h2.size < h2.cap || s2 >= h2.thresh) h2.push(s2, n);
+                }
+                if (!b3) {
+                    const float s3 = qc3 + (static_cast<float>(dots[3]) * qs3) * sc + bi;
+                    if (h3.size < h3.cap || s3 >= h3.thresh) h3.push(s3, n);
                 }
             }
-        });
-        return;
-    }
+            heaps_q0[lq + 0] = h0;
+            heaps_q0[lq + 1] = h1;
+            heaps_q0[lq + 2] = h2;
+            heaps_q0[lq + 3] = h3;
+        }
+        for (; qi + 2 <= q1; qi += 2) {
+            const int lq = qi - q0;
+            const bool b0 = q_bad[qi + 0] != 0u, b1 = q_bad[qi + 1] != 0u;
+            if (b0 && b1) continue;
+            const int8_t* p0 = q_i8 + static_cast<size_t>(qi + 0) * D;
+            const int8_t* p1 = q_i8 + static_cast<size_t>(qi + 1) * D;
+            const float qs0 = q_lut_scale[qi + 0], qs1 = q_lut_scale[qi + 1];
+            const float qc0 = q_const[qi + 0], qc1 = q_const[qi + 1];
+            OsqMinTopK h0 = heaps_q0[lq + 0];
+            OsqMinTopK h1 = heaps_q0[lq + 1];
 
-    const int n_tasks = std::min(workers, std::max(1, scan_n / 2048));
-    std::vector<OsqScoreId> flat_h(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * top_k);
-    std::vector<int> flat_sz(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
-    parallel_for_chunks(n_tasks, [&](int tid) {
-        const int i0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
-        const int i1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
-        for (int qi = 0; qi < Q; ++qi) {
-            if (q_bad[qi]) {
-                flat_sz[static_cast<size_t>(tid) * Q + qi] = 0;
-                continue;
+            for (int idx = i0; idx < i1; ++idx) {
+                const int n = has_filter ? active_ids[idx] : idx;
+                const uint8_t* cp = codes_4b + static_cast<size_t>(n) * row_bytes;
+                if (idx + 2 < i1) {
+                    const int nn = has_filter ? active_ids[idx + 2] : (idx + 2);
+                    __builtin_prefetch(codes_4b + static_cast<size_t>(nn) * row_bytes, 0, 0);
+                }
+                const float sc = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 0]);
+                const float bi = osq_fp16_to_f32(sb_f16[static_cast<size_t>(n) * 2 + 1]);
+                if (std::isnan(sc) || std::isnan(bi)) continue;
+                if (bi > 0.0f) {
+                    if (!b0 && (h0.size < h0.cap || 0.0f >= h0.thresh)) h0.push(0.0f, n);
+                    if (!b1 && (h1.size < h1.cap || 0.0f >= h1.thresh)) h1.push(0.0f, n);
+                    continue;
+                }
+                int32_t dots[2];
+                ntq_4b_dot_2q(p0, p1, cp, lut_i8, n_chunks32, dots);
+                if (!b0) {
+                    const float s0 = qc0 + (static_cast<float>(dots[0]) * qs0) * sc + bi;
+                    if (h0.size < h0.cap || s0 >= h0.thresh) h0.push(s0, n);
+                }
+                if (!b1) {
+                    const float s1 = qc1 + (static_cast<float>(dots[1]) * qs1) * sc + bi;
+                    if (h1.size < h1.cap || s1 >= h1.thresh) h1.push(s1, n);
+                }
             }
-            OsqMinTopK h;
-            h.init(flat_h.data() + (static_cast<size_t>(tid) * Q + qi) * top_k, top_k);
+            heaps_q0[lq + 0] = h0;
+            heaps_q0[lq + 1] = h1;
+        }
+        for (; qi < q1; ++qi) {
+            if (q_bad[qi]) continue;
+            OsqMinTopK h = heaps_q0[qi - q0];
             const int8_t* p0 = q_i8 + static_cast<size_t>(qi) * D;
             const float qs0 = q_lut_scale[qi], qc0 = q_const[qi];
             for (int idx = i0; idx < i1; ++idx) {
@@ -1661,21 +2220,170 @@ __attribute__((visibility("default"))) void fast_ntq_4b_topk_sdot(
                 }
                 if (h.size < h.cap || s0 >= h.thresh) h.push(s0, n);
             }
-            flat_sz[static_cast<size_t>(tid) * Q + qi] = h.size;
+            heaps_q0[qi - q0] = h;
         }
+    };
+
+    const int n_qgroups = (Q + 3) / 4;
+    const int n_doc_tasks = std::min(workers, std::max(1, scan_n / 2048));
+    const uint64_t corpus_bytes = static_cast<uint64_t>(scan_n) * static_cast<uint64_t>(row_bytes);
+    const bool exceeds_slc = (corpus_bytes > kOsqSlcBytes);
+    const bool heap_merge_ok = (
+        static_cast<uint64_t>(n_doc_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(top_k)
+        <= kOsqMaxDocShardHeapElems
+    );
+    const bool use_qgroup_par = (
+        workers > 1
+        && ((n_qgroups >= workers && (!exceeds_slc || !heap_merge_ok || n_qgroups > workers * 2))
+            || (n_doc_tasks < workers && n_qgroups > n_doc_tasks))
+    );
+
+    if (use_qgroup_par) {
+        const int n_tasks = std::min(workers, n_qgroups);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int g0 = (tid * n_qgroups) / n_tasks;
+            const int g1 = ((tid + 1) * n_qgroups) / n_tasks;
+            const int q0 = g0 * 4;
+            const int q1 = std::min(Q, g1 * 4);
+            const int q_cnt = q1 - q0;
+            if (q_cnt <= 0) return;
+            if (exceeds_slc && q_cnt > 4) {
+                std::vector<OsqScoreId> hbuf(static_cast<size_t>(q_cnt) * top_k);
+                std::vector<OsqMinTopK> heaps(static_cast<size_t>(q_cnt));
+                for (int u = 0; u < q_cnt; ++u) heaps[u].init(hbuf.data() + static_cast<size_t>(u) * top_k, top_k);
+                for (int t0 = 0; t0 < scan_n; t0 += kOsqDocTile) {
+                    const int t1 = std::min(scan_n, t0 + kOsqDocTile);
+                    eval_q_slice_docs(q0, q1, t0, t1, heaps.data());
+                }
+                for (int u = 0; u < q_cnt; ++u) {
+                    heaps[u].finalize(
+                        out_ids + static_cast<size_t>(q0 + u) * top_k,
+                        out_scores + static_cast<size_t>(q0 + u) * top_k,
+                        top_k
+                    );
+                }
+            } else {
+                std::vector<OsqScoreId> hbuf(static_cast<size_t>(4) * top_k);
+                for (int g = g0; g < g1; ++g) {
+                    const int qb = g * 4;
+                    const int qc = std::min(4, Q - qb);
+                    OsqMinTopK heaps[4];
+                    for (int u = 0; u < qc; ++u) heaps[u].init(hbuf.data() + static_cast<size_t>(u) * top_k, top_k);
+                    eval_q_slice_docs(qb, qb + qc, 0, scan_n, heaps);
+                    for (int u = 0; u < qc; ++u) {
+                        heaps[u].finalize(
+                            out_ids + static_cast<size_t>(qb + u) * top_k,
+                            out_scores + static_cast<size_t>(qb + u) * top_k,
+                            top_k
+                        );
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    const uint64_t shard_bytes = corpus_bytes / static_cast<uint64_t>(std::max(1, n_doc_tasks));
+    const bool use_l2_tile = exceeds_slc && (Q > 4) && (n_qgroups >= workers || shard_bytes > kOsqSlcBytes);
+    std::vector<OsqScoreId> flat_h(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * top_k);
+    std::vector<int> flat_sz(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q), 0);
+    parallel_for_chunks(n_doc_tasks, [&](int tid) {
+        const int i0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_doc_tasks);
+        const int i1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_doc_tasks);
+        OsqMinTopK small_hs[4];
+        std::vector<OsqMinTopK> dyn_hs;
+        OsqMinTopK* hs = small_hs;
+        if (Q > 4) {
+            dyn_hs.resize(static_cast<size_t>(Q));
+            hs = dyn_hs.data();
+        }
+        for (int qi = 0; qi < Q; ++qi) {
+            hs[qi].init(flat_h.data() + (static_cast<size_t>(tid) * Q + qi) * top_k, top_k);
+        }
+        if (use_l2_tile) {
+            for (int t0 = i0; t0 < i1; t0 += kOsqDocTile) {
+                const int t1 = std::min(i1, t0 + kOsqDocTile);
+                eval_q_slice_docs(0, Q, t0, t1, hs);
+            }
+        } else {
+            eval_q_slice_docs(0, Q, i0, i1, hs);
+        }
+        for (int qi = 0; qi < Q; ++qi) flat_sz[static_cast<size_t>(tid) * Q + qi] = hs[qi].size;
     });
 
     std::vector<OsqScoreId> m_buf(static_cast<size_t>(top_k));
     for (int qi = 0; qi < Q; ++qi) {
         OsqMinTopK mh;
         mh.init(m_buf.data(), top_k);
-        for (int t = 0; t < n_tasks; ++t) {
+        for (int t = 0; t < n_doc_tasks; ++t) {
             const OsqScoreId* src = flat_h.data() + (static_cast<size_t>(t) * Q + qi) * top_k;
             const int sz = flat_sz[static_cast<size_t>(t) * Q + qi];
             for (int j = 0; j < sz; ++j) mh.push(src[j].score, src[j].id);
         }
         mh.finalize(out_ids + static_cast<size_t>(qi) * top_k, out_scores + static_cast<size_t>(qi) * top_k, top_k);
     }
+}
+
+// `rotMode=1` (`Q_3 x H_{D/3}`) or `rotMode=2` (Paley `H_12 x H_{D/12}`) over `[n_rows, D]` rows with
+// SGHAQuant signs. Returns 0 on success, 1 on non-finite input (fail closed), 2 on unsupported shape.
+__attribute__((visibility("default"))) int fast_osq_rotate_v3(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    int n_rows, int D, int rot_mode, int max_threads,
+    float* __restrict__ out
+) {
+    if (n_rows <= 0) return 0;
+    int k = 0;
+    if (rot_mode == 1 && D > 0 && D % 32 == 0 && D % 3 == 0) {
+        k = 3;
+    } else if (rot_mode == 2 && D > 0 && D % 96 == 0) {
+        k = 12;
+    } else {
+        return 2;
+    }
+    const int m = D / k;
+    if ((m & (m - 1)) != 0 || (k == 12 && m < 8)) return 2;
+    const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(k == 12 ? D : m)));
+    std::atomic<int> bad{0};
+    auto rotate_rows = [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const float* __restrict__ src = x + static_cast<size_t>(r) * D;
+            float* __restrict__ dst = out + static_cast<size_t>(r) * D;
+            bool finite = true;
+            for (int i = 0; i < D; ++i) {
+                finite = finite && std::isfinite(src[i]);
+                dst[i] = src[i] * signs[i];
+            }
+            if (!finite) {
+                bad.store(1, std::memory_order_relaxed);
+                continue;
+            }
+            for (int b = 0; b < k; ++b) osq_fwht_unscaled(dst + static_cast<size_t>(b) * m, m);
+            if (k == 12) {
+                if (m % 16 == 0) {
+                    osq_paley_h12_mix<16>(dst, m, scale);
+                } else {
+                    osq_paley_h12_mix<8>(dst, m, scale);
+                }
+            } else {
+                osq_q3_mix(dst, m, scale);
+            }
+        }
+    };
+    const int workers = detect_worker_threads(max_threads);
+    const size_t work = static_cast<size_t>(n_rows) * static_cast<size_t>(D);
+    const int n_tasks = (workers > 1 && work >= (static_cast<size_t>(1) << 18)) ? std::min(workers, n_rows) : 1;
+    if (n_tasks <= 1) {
+        rotate_rows(0, n_rows);
+    } else {
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            rotate_rows(
+                static_cast<int>((static_cast<long long>(tid) * n_rows) / n_tasks),
+                static_cast<int>((static_cast<long long>(tid + 1) * n_rows) / n_tasks)
+            );
+        });
+    }
+    return bad.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
 }  // extern "C"
@@ -1727,7 +2435,70 @@ def _load_osq_native_lib(kernel_mode: str) -> ctypes.CDLL | None:
 
     lib.fast_ntq_4b_topk_sdot.argtypes = [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp, ci, vp, vp]
     lib.fast_ntq_4b_topk_sdot.restype = None
+
+    lib.fast_osq_rotate_v3.argtypes = [vp, vp, ci, ci, ci, ci, vp]
+    lib.fast_osq_rotate_v3.restype = ci
     return lib
+
+
+_STRUCTURED_ROT_FN_NAMES: dict[int, str] = {
+    ROT_MODE_Q3_FWHT: "rotate_factorized_q3",
+    ROT_MODE_H12_PALEY_FWHT: "rotate_paley_h12",
+}
+
+
+def _rotate_osq_rows(
+    x: np.ndarray,
+    *,
+    rot_mode: int,
+    seed: int,
+    r1: np.ndarray | None,
+    r2: np.ndarray | None,
+    signs: np.ndarray | None,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> np.ndarray:
+    """Rotate `[M, D]` query rows for OSQ search.
+
+    Structured modes (`1`, `2`) use the native kernel when it compiles; it differs from the NumPy
+    reference only by FP32 summation order. `fwht128x2`, `fused_pca_rot`, `cpu_backend="numpy"` and
+    hosts without a compiler keep `rotate_v3_vectors`. Encoding always uses `rotate_v3_vectors` so a
+    rebuild reproduces the same archive bytes as before (`fs-tae7`: a native encode flipped ~1e-6 of
+    codes and reordered one real FiQA top-10).
+    """
+    rm = validate_rot_mode(rot_mode)
+    fn_name = _STRUCTURED_ROT_FN_NAMES.get(rm)
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    if fn_name is not None and arr.ndim == 2:
+        lib = _load_osq_native_lib(_resolve_osq_kernel_mode(cpu_backend))
+        if lib is not None:
+            n_rows, d = int(arr.shape[0]), int(arr.shape[1])
+            validate_v3_dim(d, rot_mode=rm)
+            s = _cached_sgha_signs(d, int(seed))
+            if signs is not None and signs is not s:
+                s = np.ascontiguousarray(signs, dtype=np.float32)
+                if s.shape != (d,):
+                    raise ValueError(f"signs must be 1D of length {d}, got shape {s.shape}")
+                if not bool(np.all(np.isfinite(s))):
+                    raise ValueError("signs contains non-finite values (NaN or Inf)")
+            out = np.empty_like(arr)
+            if n_rows == 0:
+                return out
+            rc = lib.fast_osq_rotate_v3(
+                arr.__array_interface__["data"][0],
+                s.__array_interface__["data"][0],
+                n_rows,
+                d,
+                rm,
+                int(max_threads),
+                out.__array_interface__["data"][0],
+            )
+            if rc == 1:
+                raise ValueError(f"{fn_name} received non-finite input (NaN or Inf)")
+            if rc != 0:
+                raise ValueError(f"{fn_name} rejected dim {d} for rot_mode={rm}")
+            return out
+    return rotate_v3_vectors(arr, rot_mode=rm, seed=seed, r1=r1, r2=r2, signs=signs)
 
 
 # ---------------------------------------------------------------------------
@@ -2703,6 +3474,8 @@ def _prepare_osq_queries_cpu(
     pca_proj_f32: np.ndarray | None = None,
     query_cone_proj: QueryConeProjMode = "auto",
     mu_n2: float | None = None,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, np.ndarray, bool]:
     """L2-normalize, center (with optional `alpha*(q)` cone projection), optionally PCA-project, and rotate."""
     mode = validate_query_cone_proj(query_cone_proj)
@@ -2762,18 +3535,22 @@ def _prepare_osq_queries_cpu(
             q_const_stock = (offset - np.float32(0.5) * q_sq).astype(np.float32)
             q_const = np.where(active, q_const_ovr, q_const_stock).astype(np.float32)
 
+    q_in = q_c
     if has_pca:
         assert pca_proj_f32 is not None
-        q_proj = np.ascontiguousarray(q_c @ pca_proj_f32, dtype=np.float32)
-        if rot_mode == ROT_MODE_FUSED_PCA_ROT:
-            q_rot = q_proj
-        else:
-            q_rot = rotate_v3_vectors(
-                q_proj, rot_mode=rot_mode, seed=fwht_seed, r1=r1_f32, r2=r2_f32, signs=sgha_signs
-            )
+        q_in = np.ascontiguousarray(q_c @ pca_proj_f32, dtype=np.float32)
+    if has_pca and rot_mode == ROT_MODE_FUSED_PCA_ROT:
+        q_rot = q_in
     else:
-        q_rot = rotate_v3_vectors(
-            q_c, rot_mode=rot_mode, seed=fwht_seed, r1=r1_f32, r2=r2_f32, signs=sgha_signs
+        q_rot = _rotate_osq_rows(
+            q_in,
+            rot_mode=rot_mode,
+            seed=fwht_seed,
+            r1=r1_f32,
+            r2=r2_f32,
+            signs=sgha_signs,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
         )
 
     if has_bad:
@@ -3168,6 +3945,8 @@ class OsqIndex:
         if use_metal is True:
             raise ValueError("OsqIndex is pure-CPU; pass use_metal=False or 'auto'")
         mode = validate_query_cone_proj(query_cone_proj)
+        backend = self.cpu_backend if cpu_backend is None else cpu_backend
+        threads = self.max_threads if max_threads is None else int(max_threads)
         _, q_rot, q_const, was_1d, a_safe, any_active = _prepare_osq_queries_cpu(
             queries,
             self.mu_f32,
@@ -3180,10 +3959,10 @@ class OsqIndex:
             pca_proj_f32=self._pca_proj_f32,
             query_cone_proj=mode,
             mu_n2=self._mu_n2(),
+            cpu_backend=backend,
+            max_threads=threads,
         )
         bs = self._resolve_filter_bitset(allow_ids, allow_mask, allow_bitset)
-        backend = self.cpu_backend if cpu_backend is None else cpu_backend
-        threads = self.max_threads if max_threads is None else int(max_threads)
         if self.codec == "osq_2b":
             sc = score_osq_2b_cpu(
                 q_rot,
@@ -3244,6 +4023,8 @@ class OsqIndex:
             ):
                 raise ValueError(f"rerank_top_r must be a non-negative integer or None, got {rerank_top_r!r}")
 
+        backend = self.cpu_backend if cpu_backend is None else cpu_backend
+        threads = self.max_threads if max_threads is None else int(max_threads)
         q_norm, q_rot, q_const, was_1d, a_safe, any_active = _prepare_osq_queries_cpu(
             queries,
             self.mu_f32,
@@ -3256,10 +4037,10 @@ class OsqIndex:
             pca_proj_f32=self._pca_proj_f32,
             query_cone_proj=mode,
             mu_n2=self._mu_n2(),
+            cpu_backend=backend,
+            max_threads=threads,
         )
         bs = self._resolve_filter_bitset(allow_ids, allow_mask, allow_bitset)
-        backend = self.cpu_backend if cpu_backend is None else cpu_backend
-        threads = self.max_threads if max_threads is None else int(max_threads)
 
         want_rerank = (
             (self.rerank_fp16 is not None and (rerank_top_r is None or int(rerank_top_r) > 0))

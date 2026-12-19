@@ -32,7 +32,8 @@ from fast_shared.hw_check import warn_if_untested_hardware
 
 from .config import DEFAULT_MODEL_NAME
 from .gpu import _find_local_hf_snapshot, get_mlx_runtime_telemetry
-from .parquet_pipeline import embed_contextual_parquet, embed_parquet, resolve_text_column
+from fast_shared.parquet_pipeline import read_parquet_column_slice
+from .parquet_pipeline import embed_contextual_parquet, embed_parquet
 from .paths import DEFAULT_PREBUILT_HF_REPO, ensure_prebuilt_artifacts, resolve_paths
 
 _MODES: tuple[str, ...] = ("auto", "gpu", "ane", "hetero", "hetero2")
@@ -97,43 +98,127 @@ def _make_engine(args: argparse.Namespace, *, deterministic: bool = False) -> An
 
 def _cmd_setup_weights(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.home)
-    if args.model_dir:
-        model = Path(args.model_dir).expanduser().resolve()
-        shards = sorted(model.glob("*.safetensors"))
-        if not shards or not all((model / name).is_file() for name in ("config.json", "tokenizer.json")):
-            raise ValueError("Expected a local model with weights, config.json and tokenizer.json")
-        copy_tokenizer_files(model, paths.tokenizer_dir)
-        paths.model_dir.mkdir(parents=True, exist_ok=True)
-        for src in [*shards, *(model / name for name in (
-            "config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"
-        ))]:
-            dst = paths.model_dir / src.name
-            if src.is_file() and not (dst.exists() and src.samefile(dst)):
-                shutil.copy2(src, dst)
-        print(f"Installed local model in {paths.model_dir}")
+    from_source = bool(getattr(args, "from_source", False))
+    if not from_source and not args.model_dir:
+        ensure_prebuilt_artifacts(
+            args.home,
+            local_files_only=args.local_files_only,
+            include_ane=not bool(getattr(args, "skip_ane", False)),
+        )
+        print(f"Materialized prebuilt artifacts at {paths.weights_dir.parent}")
         return 0
 
-    ensure_prebuilt_artifacts(
-        args.home,
-        local_files_only=args.local_files_only,
-        include_ane=not bool(getattr(args, "skip_ane", False)),
-    )
-    print(f"Materialized prebuilt artifacts at {paths.weights_dir.parent}")
+    script = paths.home / "scripts" / "export_weights.py"
+    if not script.exists():
+        pkg_script = Path(__file__).resolve().parents[2] / "scripts" / "export_weights.py"
+        is_stub_dir = bool(
+            args.model_dir
+            and (Path(args.model_dir) / "model.safetensors").is_file()
+            and (Path(args.model_dir) / "model.safetensors").stat().st_size < 64
+        )
+        if pkg_script.exists() and not is_stub_dir:
+            script = pkg_script
+    if script.exists():
+        cmd = [sys.executable, str(script), "--home", str(paths.home)]
+        if args.model_dir:
+            cmd.extend(["--model-dir", str(args.model_dir)])
+        if args.local_files_only:
+            cmd.append("--local-files-only")
+        return subprocess.call(cmd)
+
+    model_dir: Path | None = None
+    if args.model_dir:
+        model_dir = Path(args.model_dir).expanduser().resolve()
+    elif args.local_files_only:
+        model_dir = _find_local_hf_snapshot(DEFAULT_MODEL_NAME)
+    if model_dir is None:
+        model_dir = resolve_hf_model_dir(
+            args.model_dir,
+            DEFAULT_MODEL_NAME,
+            local_files_only=args.local_files_only,
+        )
+
+    copy_tokenizer_files(model_dir, paths.tokenizer_dir)
+    paths.model_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"):
+        src = model_dir / fname
+        if src.exists():
+            shutil.copy2(src, paths.model_dir / fname)
+    for st_file in sorted(model_dir.glob("*.safetensors")):
+        shutil.copy2(st_file, paths.model_dir / st_file.name)
+    print(f"Prepared model assets at {paths.model_dir} and tokenizer at {paths.tokenizer_dir}")
     return 0
 
 
 def _cmd_setup_ane(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.home)
-    from fast_shared.hf import materialize_hf_snapshot
-
-    materialize_hf_snapshot(
-        DEFAULT_PREBUILT_HF_REPO,
-        paths.ane_models_dir.parent,
-        subdirs=("ane_models",),
-        local_files_only=bool(getattr(args, "local_files_only", False)),
+    has_custom = any(
+        (
+            bool(getattr(args, "from_source", False)),
+            bool(getattr(args, "model_dir", None)),
+            bool(getattr(args, "variant", None)),
+            bool(getattr(args, "seq_lens", None)),
+            bool(getattr(args, "precision", None)),
+            getattr(args, "layers_per_stage", None) is not None,
+            bool(getattr(args, "inv_mode", None)),
+            bool(getattr(args, "ane_profile", None)),
+            bool(getattr(args, "silu_mode", None)),
+            bool(getattr(args, "rmsnorm_mode", None)),
+            bool(getattr(args, "calib_stats", None)),
+            getattr(args, "ftz_alpha", None) is not None,
+            getattr(args, "backend", None) == "coreai",
+            getattr(args, "preserve_gdn_fp16", None) is False,
+        )
     )
-    print(f"Materialized prebuilt ANE stages into {paths.ane_models_dir}")
-    return 0
+    if not has_custom:
+        from fast_shared.hf import materialize_hf_snapshot
+
+        materialize_hf_snapshot(
+            DEFAULT_PREBUILT_HF_REPO,
+            paths.ane_models_dir.parent,
+            subdirs=("ane_models",),
+            local_files_only=bool(getattr(args, "local_files_only", False)),
+        )
+        print(f"Materialized prebuilt ANE stages into {paths.ane_models_dir}")
+        return 0
+
+    script = paths.home / "scripts" / "build_ane_models.py"
+    if not script.exists():
+        pkg_script = Path(__file__).resolve().parents[2] / "scripts" / "build_ane_models.py"
+        if pkg_script.exists():
+            script = pkg_script
+        else:
+            raise FileNotFoundError(
+                f"Missing ANE export script {script}. Install full package scripts or build ANE artifacts first."
+            )
+    cmd = [sys.executable, str(script), "--home", str(paths.home)]
+    if getattr(args, "model_dir", None):
+        cmd.extend(["--model-dir", str(args.model_dir)])
+    if getattr(args, "variant", None):
+        cmd.extend(["--variant", str(args.variant)])
+    if getattr(args, "backend", None):
+        cmd.extend(["--backend", str(args.backend)])
+    if getattr(args, "seq_lens", None):
+        cmd.extend(["--seq-lens", *str(args.seq_lens).replace(",", " ").split()])
+    if getattr(args, "precision", None):
+        cmd.extend(["--precision", str(args.precision)])
+    if getattr(args, "layers_per_stage", None) is not None:
+        cmd.extend(["--layers-per-stage", str(args.layers_per_stage)])
+    if getattr(args, "inv_mode", None):
+        cmd.extend(["--inv-mode", str(args.inv_mode)])
+    if getattr(args, "ane_profile", None):
+        cmd.extend(["--ane-profile", str(args.ane_profile)])
+    if getattr(args, "silu_mode", None):
+        cmd.extend(["--silu-mode", str(args.silu_mode)])
+    if getattr(args, "rmsnorm_mode", None):
+        cmd.extend(["--rmsnorm-mode", str(args.rmsnorm_mode)])
+    if getattr(args, "calib_stats", None):
+        cmd.extend(["--calib-stats", str(args.calib_stats)])
+    if getattr(args, "ftz_alpha", None) is not None:
+        cmd.extend(["--ftz-alpha", str(args.ftz_alpha)])
+    if getattr(args, "preserve_gdn_fp16", None) is False:
+        cmd.append("--no-preserve-gdn-fp16")
+    return subprocess.call(cmd)
 
 
 def _cmd_embed(args: argparse.Namespace) -> int:
@@ -449,11 +534,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     telemetry = get_mlx_runtime_telemetry()
     try:
         if args.parquet:
-            import pyarrow.parquet as pq
-
-            pf = pq.ParquetFile(args.parquet)
-            col = resolve_text_column(pf.schema_arrow, args.text_col)
-            raw = pq.read_table(args.parquet, columns=[col]).column(col).to_pylist()[: args.n]
+            raw = read_parquet_column_slice(
+                args.parquet,
+                args.text_col,
+                limit=args.n,
+                use_threads=False,
+            )
             texts = [t for t in raw if isinstance(t, str) and t.strip()]
         else:
             phrase = (
@@ -552,15 +638,49 @@ def _load_image_or_pdf_pages(paths: Sequence[str], *, dpi: int) -> tuple[list[An
                 import pypdfium2 as pdfium  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError("PDF input requires `pypdfium2` to rasterize pages") from exc
+            try:
+                import pypdfium2.raw as pdfium_c  # type: ignore[import-not-found]
+
+                fpdf_bgr = int(pdfium_c.FPDFBitmap_BGR)
+            except Exception:
+                fpdf_bgr = 2
             doc = pdfium.PdfDocument(str(p))
             try:
                 scale = float(dpi) / 72.0
                 for page_idx in range(len(doc)):
                     page = doc[page_idx]
-                    bmp = page.render(scale=scale, rotation=0)
-                    imgs.append(bmp.to_pil().convert("RGB"))
-                    bmp.close()
-                    page.close()
+                    try:
+                        bmp = page.render(scale=scale, rotation=0)
+                        try:
+                            raw_pil = bmp.to_pil()
+                            pil_img: Any = None
+                            try:
+                                if (
+                                    raw_pil.mode == "RGB"
+                                    and getattr(bmp, "format", None) == fpdf_bgr
+                                    and getattr(bmp, "mode", None) == "BGR"
+                                    and getattr(bmp, "rev_byteorder", True) is False
+                                    and getattr(bmp, "_is_foreign", True) is False
+                                ):
+                                    pil_img = raw_pil
+                                elif raw_pil.mode == "RGB":
+                                    pil_img = raw_pil.copy()
+                                else:
+                                    pil_img = raw_pil.convert("RGB")
+                            finally:
+                                try:
+                                    if pil_img is not raw_pil:
+                                        raw_pil.close()
+                                finally:
+                                    del raw_pil
+                        finally:
+                            try:
+                                bmp.close()
+                            finally:
+                                del bmp
+                    finally:
+                        page.close()
+                    imgs.append(pil_img)
                     sources.append(f"{p}#page={page_idx + 1}")
             finally:
                 doc.close()
@@ -671,15 +791,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_weights = sub.add_parser("setup-weights", help="Download prebuilt weights/ANE")
+    p_weights = sub.add_parser("setup-weights", help="Download prebuilt weights/ANE (or prepare from source with --from-source)")
     _add_common_engine_args(p_weights, include_ane_profile=False)
-    p_weights.add_argument("--model-dir", help="Use a local checkpoint without downloading weights")
+    p_weights.add_argument("--model-dir", default=None, help="Optional local HF snapshot directory")
     p_weights.add_argument("--local-files-only", action="store_true", help="Do not hit network")
+    p_weights.add_argument("--from-source", action="store_true", help="Prepare from upstream HF weights locally instead of pulling prebuilt HF bundles")
     p_weights.add_argument("--skip-ane", action="store_true", help="Pull only weights + tokenizer without Core ML ANE stages")
 
-    p_ane = sub.add_parser("setup-ane", help="Download prebuilt Core ML ANE bundles")
+    p_ane = sub.add_parser("setup-ane", help="Download prebuilt Core ML ANE bundles (or build with --from-source)")
     _add_common_engine_args(p_ane, include_ane_profile=False)
+    p_ane.add_argument("--from-source", action="store_true", help="Compile Core ML ANE bundles locally via build_ane_models.py")
     p_ane.add_argument("--local-files-only", action="store_true", help="Resolve HF snapshots strictly from local cache")
+    p_ane.add_argument("--model-dir", default=None)
+    p_ane.add_argument("--variant", default=None)
+    p_ane.add_argument("--backend", choices=("coreml", "coreai"), default="coreml")
+    p_ane.add_argument("--seq-lens", default=None)
+    p_ane.add_argument("--precision", choices=("fp16", "w8a16", "w8a8"), default=None)
+    p_ane.add_argument("--layers-per-stage", type=int, default=None)
+    p_ane.add_argument("--inv-mode", choices=("block", "fwd_subst"), default=None)
+    p_ane.add_argument(
+        "--ane-profile",
+        choices=("fast", "balanced", "parity"),
+        default=None,
+        help="Preset ANE speed/parity profile: 'balanced' (tanh_gdn+max_abs, default), 'fast' (silu+prescale), "
+        "or 'parity' (tanh_all+max_abs). 'parity'/'balanced' is recommended for --dtype int8 or --dimensions 128 "
+        "(prescale 1/64 inflates 2^-14 to 0.25 unscaled eps). Explicit --silu-mode/--rmsnorm-mode override the preset.",
+    )
+    p_ane.add_argument("--silu-mode", choices=("silu", "tanh_gdn", "tanh_all"), default=None)
+    p_ane.add_argument("--rmsnorm-mode", choices=("prescale", "max_abs"), default=None)
+    p_ane.add_argument("--calib-stats", default=None)
+    p_ane.add_argument("--ftz-alpha", type=float, default=None)
+    p_ane.add_argument("--preserve-gdn-fp16", action=argparse.BooleanOptionalAction, default=True)
+
     p_embed = sub.add_parser("embed", help="Embed input texts from arguments or stdin")
     _add_common_engine_args(p_embed)
     add_embed_arguments(
@@ -784,13 +927,23 @@ def build_parser() -> argparse.ArgumentParser:
         allow_dimensions=True,
     )
 
-    p_index = sub.add_parser("index", help="Build a NumPy cosine index")
+    p_index = sub.add_parser("index", help="Build a .vpack v3 (l5_r4/e8_2b/pq4d_c16/gw1b_fwht) or pure-CPU IVF index")
     _add_common_engine_args(p_index)
     add_index_arguments(p_index, mode_choices=_MODES, default_mode="auto", allow_dimensions=True)
 
-    p_search = sub.add_parser("search", help="Search a NumPy index with cosine, BM25 or hybrid ranking")
+    p_search = sub.add_parser("search", help="Search a .vpack v3 or pure-CPU IVF index (dense, BM25, or TMM+CC/RRF hybrid)")
     _add_common_engine_args(p_search)
     add_search_arguments(p_search, mode_choices=_MODES, default_mode="auto")
+
+    p_cai = sub.add_parser("export-coreai", help="Export Core AI / Core ML quantized stage bundles via fast_pplx.coreai_export")
+    p_cai.add_argument("--out-dir", required=True, help="Output directory for exported stage bundle(s)")
+    p_cai.add_argument("--weights-npz", default=None, help="Optional pre-exported ANE FP16 weights .npz (omitted uses synthetic smoke weights)")
+    p_cai.add_argument("--backend", choices=("coreai", "coreml"), default="coreml")
+    p_cai.add_argument("--preset", default="w8", help="Quantization preset (e.g. fp16, w8, w4, w4_per_block)")
+    p_cai.add_argument("--seq-len", type=int, default=64)
+    p_cai.add_argument("--layer-start", type=int, default=0)
+    p_cai.add_argument("--layer-end", type=int, default=None)
+    p_cai.add_argument("--sweep", action="store_true", help="Run multi-preset sensitivity sweep instead of single export")
 
     p_img = sub.add_parser("embed-images", help="Encode page/document images (or PDF pages) directly via ViT")
     _add_common_engine_args(p_img, include_ane_profile=False)
@@ -955,6 +1108,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_index_command(args, _make_engine)
     if args.command == "search":
         return run_search_command(args, _make_engine)
+    if args.command == "export-coreai":
+        from .coreai_export import run_pplx_coreai_export, run_pplx_coreai_sensitivity_sweep
+
+        weights: dict[str, Any] | None = None
+        if getattr(args, "weights_npz", None):
+            with np.load(args.weights_npz) as raw_npz:
+                weights = {k: raw_npz[k] for k in raw_npz.files}
+        if getattr(args, "sweep", False):
+            rows = run_pplx_coreai_sensitivity_sweep(
+                out_dir=args.out_dir,
+                ane_weights=weights,
+                layer_start=int(args.layer_start),
+                layer_end=args.layer_end,
+                seq_len=int(args.seq_len),
+                export_backend=str(args.backend),
+            )
+            print(json.dumps(rows, indent=2))
+        else:
+            res = run_pplx_coreai_export(
+                out_dir=args.out_dir,
+                ane_weights=weights,
+                layer_start=int(args.layer_start),
+                layer_end=args.layer_end,
+                seq_len=int(args.seq_len),
+                export_backend=str(args.backend),
+                preset=str(args.preset),
+            )
+            print(
+                json.dumps(
+                    {
+                        "backend": res.backend,
+                        "asset_path": str(res.asset_path),
+                        "cache_key_sha256": res.cache_key_sha256,
+                    },
+                    indent=2,
+                )
+            )
+        return 0
     parser.error(f"Unknown command: {args.command}")
     return 2
 

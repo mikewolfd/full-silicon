@@ -1,4 +1,4 @@
-"""Pure-CPU tests for: `FastGptOssEngine` `PrefixDiskStore` wiring & `fast-gpt-oss` CLI flags."""
+"""Pure-CPU tests for `fs-ezpa`: `FastGptOssEngine` `PrefixDiskStore` wiring & `fast-gpt-oss` CLI flags."""
 
 from __future__ import annotations
 

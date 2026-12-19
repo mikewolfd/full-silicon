@@ -1,4 +1,11 @@
-'`OvisOCR3` Conformal Risk Control defaults and compatibility façade'
+"""`OvisOCR3` Conformal Risk Control defaults and compatibility façade (`fs-m03c`, `fs-dm3b`, `fs-ahy3`, `fs-f47d`).
+
+Keeps the OvisOCR3-x4v Stage-0 N=64 calibration table and OCR defaults locally while
+delegating all generic `ConformalCalibrationDataset`, `ConformalEscalationRule`, and
+`Split-CRC` / `SCRC-PAC-RCPS` / `SCRC-PAC-DKW` / `SCoRE-SDR + e-BH` calibration logic lazily to
+`fast_shared.conformal_escalation` (preserving zero top-level `mlx` / `numpy` / `fast_shared`
+imports on bare module load).
+"""
 
 from __future__ import annotations
 
@@ -11,13 +18,20 @@ if TYPE_CHECKING:
         ConformalCalibrationDataset,
         ConformalEscalationDecision,
         ConformalEscalationRule,
+        ScoreSDRCalibration,
     )
 
-ConformalGuaranteeType = Literal["marginal_split_crc", "pac_conditional_rcps", "pac_conditional_dkw"]
+ConformalGuaranteeType = Literal[
+    "marginal_split_crc",
+    "pac_conditional_rcps",
+    "pac_conditional_dkw",
+    "score_sdr_ebh",
+]
 VALID_CONFORMAL_GUARANTEE_TYPES: tuple[ConformalGuaranteeType, ...] = (
     "marginal_split_crc",
     "pac_conditional_rcps",
     "pac_conditional_dkw",
+    "score_sdr_ebh",
 )
 DEFAULT_CONFORMAL_GUARANTEE_TYPE: ConformalGuaranteeType = "marginal_split_crc"
 DEFAULT_CONFORMAL_DELTA: float = 0.05
@@ -59,6 +73,7 @@ _SHARED_LAZY_EXPORTS: frozenset[str] = frozenset({
     "ConformalCalibrationDataset",
     "ConformalEscalationDecision",
     "ConformalEscalationRule",
+    "ScoreSDRCalibration",
     "build_conformal_rcps_candidate_thresholds",
     "validate_conformal_delta",
     "validate_conformal_grid_size",
@@ -203,6 +218,7 @@ __all__ = [
     "DEFAULT_CONFORMAL_REFERENCE_ALPHAS",
     "DEFAULT_CONFORMAL_WINDOW_SIZE",
     "DEFAULT_OVISOCR3_X4V_CALIBRATION",
+    "ScoreSDRCalibration",
     "VALID_CONFORMAL_GUARANTEE_TYPES",
     "build_conformal_rcps_candidate_thresholds",
     "build_conformal_threshold_table",

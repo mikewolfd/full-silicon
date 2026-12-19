@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -174,7 +175,7 @@ class ResidentPool:
                     }
                     lifetime = replace(spec, env=lifetime_env, log_path=os.devnull, timeout_sec=None, kill_grace_sec=0.2,
                                        on_output_liveness=None, on_before_log_flush=None,
-                                       stall_timeout_sec=None)
+                                       stall_timeout_sec=None, tick_interval_sec=0.0)
                     self.process = self.executor.launch(lifetime, control_fd=child.fileno())
                 except BaseException:
                     parent.close()
@@ -242,6 +243,31 @@ class ResidentRun:
         self.reason = None
         self.metrics = {}
         self.peak = 0.0
+        self._timeout_sec = float(spec.timeout_sec) if spec.timeout_sec is not None else None
+        self._timeout = self.start + self._timeout_sec if self._timeout_sec is not None else float("inf")
+
+    @property
+    def timeout_sec(self):
+        with self.pool.lock:
+            return self._timeout_sec
+
+    def extend_timeout(self, new_timeout_sec):
+        if (
+            isinstance(new_timeout_sec, bool)
+            or not isinstance(new_timeout_sec, (int, float))
+            or not math.isfinite(float(new_timeout_sec))
+            or float(new_timeout_sec) <= 0.0
+        ):
+            raise ValueError(f"new_timeout_sec must be finite > 0, got {new_timeout_sec!r}")
+        target = float(new_timeout_sec)
+        with self.pool.lock:
+            if not self.is_running or self._timeout_sec is None:
+                return False
+            if target <= self._timeout_sec:
+                return False
+            self._timeout_sec = target
+            self._timeout = self.start + target
+            return True
 
     def cancel(self, reason="cancelled"):
         with self.pool.lock:
@@ -263,12 +289,13 @@ class ResidentRun:
                 t_val = str(int(tv)) if tv.is_integer() else str(tv)
             claim_env["FAST_WORKER_TIMEOUT_SEC"] = t_val
         request = {"args": self.spec.cmd[3:], "idle_sec": self.pool.idle_sec, "env": claim_env}
-        timeout = self.start + self.spec.timeout_sec if self.spec.timeout_sec else float("inf")
         channel = self.pool.channel
         deadline = 0
         buf = bytearray()
         while True:
             now = time.monotonic()
+            with self.pool.lock:
+                timeout = self._timeout
             if self.reason or self.entry.abort_event.is_set():
                 raise RuntimeError("aborted")
             if now >= timeout:

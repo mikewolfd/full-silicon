@@ -753,3 +753,4 @@ def test_pplx_embed_images_cli_and_init_defaults_cpu(
         assert prebuilt_calls[-1]["include_ane"] is True
         assert prebuilt_calls[-1]["local_files_only"] is False
         assert gpu_calls[-1]["local_files_only"] is False
+

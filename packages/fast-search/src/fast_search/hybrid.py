@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from array import array
+import atexit
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+from dataclasses import dataclass, field, replace
 import heapq
 import inspect
 import math
@@ -13,7 +15,6 @@ import mmap
 import os
 from pathlib import Path
 import re
-import stat
 import struct
 import sys
 import tempfile
@@ -25,7 +26,18 @@ import numpy as np
 
 from fast_search.backends.bm25_cpp import build_bm25_maxscore_blocks, get_bm25_maxscore_lib
 from fast_search.backends.cpu import CpuBackendMode, get_cpu_bm25_lib, resolve_cpu_backend
+from fast_search.codecs.adaptive_rescore import close_handles
 from fast_search._math import truncate_and_normalize
+from fast_search.context_map import subchunk_char_spans
+from fast_search.dedup import DedupResult, collapse_ranked
+from fast_search.exact_stage0 import (
+    ExactKeyIndex,
+    PhraseStats,
+    apply_authority_prior,
+    phrase_search,
+    pin_ranked_row,
+    prior_oversample_k,
+)
 from fast_search.potas import (
     VALID_DEDUP_POLICIES,
     DedupPolicy,
@@ -162,7 +174,38 @@ ENGLISH_STOPWORDS: frozenset[str] = frozenset(
 )
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+# OCR line-break hyphenation: ``infor-\nmation`` -> ``information``; ALL-CAPS headings join only
+# when both halves are upper case (``INFOR-\nMATION``). Supports ASCII ``-`` plus Unicode soft
+# hyphen (``U+00AD``) and hyphen (``U+2010``/``U+2011``). Lookarounds (instead of consuming both
+# halves) let chained wraps such as ``infor-\nma-\ntion`` rejoin fully. Horizontal-only
+# continuation whitespace (``[ \t]*``) blocks joins across blank-line paragraph breaks. A
+# capitalised continuation (``Smith-\nJones``) and mid-line compounds (``state-of-the-art``) stay.
+# The leading character class keeps the regex engine's fast prefix scan.
+_LINEBREAK_HYPHEN_RE = re.compile(
+    r"[-\u00ad\u2010\u2011](?:(?<=[A-Za-z]{2}[-\u00ad\u2010\u2011])\r?\n[ \t]*(?=[a-z]{2})"
+    r"|(?<=[A-Z]{2}[-\u00ad\u2010\u2011])\r?\n[ \t]*(?=[A-Z]{2}))"
+)
 _DocKey = TypeVar("_DocKey")
+
+
+def rejoin_linebreak_hyphens(text: str) -> str:
+    """Rejoin ASCII words split by a hyphen or soft hyphen at a line break (opt-in OCR normalisation).
+
+    Clean text without line-break hyphens takes a substring-scan fast path and is returned as-is.
+    """
+    if "\n" not in text and "\r" not in text:
+        return text
+    if "-\n" not in text and "-\r" not in text:
+        if text.isascii() or (
+            "\u00ad\n" not in text
+            and "\u00ad\r" not in text
+            and "\u2010\n" not in text
+            and "\u2010\r" not in text
+            and "\u2011\n" not in text
+            and "\u2011\r" not in text
+        ):
+            return text
+    return _LINEBREAK_HYPHEN_RE.sub("", text)
 
 
 def tokenize_lexical(
@@ -171,11 +214,18 @@ def tokenize_lexical(
     lowercase: bool = True,
     stopwords: frozenset[str] | None = None,
     min_token_len: int = 1,
+    dehyphenate_linebreaks: bool = False,
 ) -> list[str]:
-    """Tokenize text into alphanumeric terms for BM25 lexical matching."""
+    """Tokenize text into alphanumeric terms for BM25 lexical matching.
+
+    ``dehyphenate_linebreaks=True`` first rejoins OCR line-break hyphenation (see
+    :func:`rejoin_linebreak_hyphens`); the default leaves tokenization unchanged.
+    """
     raw = str(text or "")
     if not raw:
         return []
+    if dehyphenate_linebreaks and ("\n" in raw or "\r" in raw):
+        raw = rejoin_linebreak_hyphens(raw)
     prepared = raw.lower() if lowercase else raw
     tokens = _TOKEN_RE.findall(prepared)
     if stopwords is None and min_token_len <= 1:
@@ -250,7 +300,6 @@ class MmapTextStore(Sequence[str]):
         self,
         *,
         path: Path,
-        fd: int,
         mm: mmap.mmap,
         num_docs: int,
         offsets_offset: int,
@@ -258,7 +307,6 @@ class MmapTextStore(Sequence[str]):
         data_bytes: int,
     ) -> None:
         self._path: Path = path
-        self._fd: int | None = fd
         self._mm: mmap.mmap | None = mm
         self._num_docs: int = num_docs
         self._offsets_offset: int = offsets_offset
@@ -346,30 +394,19 @@ class MmapTextStore(Sequence[str]):
     @classmethod
     def open(cls, path: str | Path) -> MmapTextStore:
         """Open a binary text store with symlink rejection and strict bounds checks."""
+        from fast_search.bm25_wire import open_regular_file_nofollow  # noqa: PLC0415 - bm25_wire imports this module
+
         raw_path = Path(path).expanduser()
-        if raw_path.is_symlink():
-            raise ValueError(f"MmapTextStore path must not be a symlink: {path}")
-
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(str(raw_path), open_flags)
-        except OSError as exc:
-            if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62):
-                raise ValueError(f"MmapTextStore path must not be a symlink: {path}") from exc
-            raise
-
+        fp: Any | None = None
         mm: mmap.mmap | None = None
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"MmapTextStore path is not a regular file: {path}")
-            file_size = int(st.st_size)
-            if file_size < _MMAP_TEXT_HEADER_STRUCT.size:
-                raise ValueError(
-                    f"MmapTextStore file is truncated ({file_size} bytes): {path}"
-                )
-
-            mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            fp, file_size = open_regular_file_nofollow(raw_path)
+            with fp:  # the mapping keeps its own duplicate descriptor, so the store owns only the mapping
+                if file_size < _MMAP_TEXT_HEADER_STRUCT.size:
+                    raise ValueError(
+                        f"MmapTextStore file is truncated ({file_size} bytes): {path}"
+                    )
+                mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
             madv_random = getattr(mmap, "MADV_RANDOM", None)
             madvise_fn = getattr(mm, "madvise", None)
             if madv_random is not None and callable(madvise_fn):
@@ -434,23 +471,14 @@ class MmapTextStore(Sequence[str]):
 
             return cls(
                 path=raw_path,
-                fd=fd,
                 mm=mm,
                 num_docs=int(num_docs),
                 offsets_offset=int(offsets_offset),
                 data_offset=int(data_offset),
                 data_bytes=int(data_bytes),
             )
-        except Exception:
-            if mm is not None:
-                try:
-                    mm.close()
-                except Exception:
-                    pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        except BaseException:
+            close_handles(mm, fp)
             raise
 
     @property
@@ -492,21 +520,9 @@ class MmapTextStore(Sequence[str]):
         return mm[self._data_offset + start : self._data_offset + end].decode("utf-8")
 
     def close(self) -> None:
-        """Close the underlying mmap and file descriptor (idempotent)."""
-        mm = self._mm
-        fd = self._fd
+        """Close the underlying mmap and its file descriptor (idempotent; safe to retry)."""
+        close_handles(getattr(self, "_mm", None))
         self._mm = None
-        self._fd = None
-        if mm is not None:
-            try:
-                mm.close()
-            except Exception:
-                pass
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
     def __enter__(self) -> MmapTextStore:
         return self
@@ -520,6 +536,13 @@ class MmapTextStore(Sequence[str]):
     def __repr__(self) -> str:
         state = "closed" if self.closed else "open"
         return f"MmapTextStore(path={str(self._path)!r}, num_docs={self._num_docs}, state={state!r})"
+
+
+def _is_lazy_text_store(obj: Any) -> bool:
+    """True for file-backed stores that hydrate per lookup and must never be materialised."""
+    from .seekable_text import SeekableTextStore  # deferred: seekable_text -> bm25_wire -> hybrid
+
+    return isinstance(obj, (MmapTextStore, SeekableTextStore))
 
 
 class _DefaultDocIds(Sequence[str]):
@@ -601,6 +624,7 @@ class BM25Index:
         min_token_len: int = 1,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        dehyphenate_linebreaks: bool = False,
     ) -> None:
         eff_k1 = _validate_finite_nonneg(k1, "k1")
         eff_b = _validate_finite_nonneg(b, "b")
@@ -625,6 +649,7 @@ class BM25Index:
             else None
         )
         self._custom_tokenizer = tokenizer
+        self.dehyphenate_linebreaks: bool = bool(dehyphenate_linebreaks)
         self.cpu_backend: CpuBackendMode = cpu_backend
         self.max_threads: int = int(max_threads)
         self.resolved_cpu_backend: str = resolve_cpu_backend(cpu_backend)
@@ -791,8 +816,12 @@ class BM25Index:
                 lowercase=self.lowercase,
                 stopwords=self.stopwords,
                 min_token_len=self.min_token_len,
+                dehyphenate_linebreaks=self.dehyphenate_linebreaks,
             )
-        raw_tokens = [str(tok) for tok in self._custom_tokenizer(str(text or ""))]
+        raw = str(text or "")
+        if self.dehyphenate_linebreaks and ("\n" in raw or "\r" in raw):
+            raw = rejoin_linebreak_hyphens(raw)
+        raw_tokens = [str(tok) for tok in self._custom_tokenizer(raw)]
         if not raw_tokens:
             return []
         if self.lowercase:
@@ -806,6 +835,56 @@ class BM25Index:
             for tok in raw_tokens
             if len(tok) >= self.min_token_len and tok not in self.stopwords
         ]
+
+    def tokenize_unfiltered(self, text: str) -> list[str]:
+        """Tokenize like :meth:`tokenize` but keep stopwords and short tokens (phrase verification)."""
+        if self._custom_tokenizer is None:
+            return tokenize_lexical(
+                text,
+                lowercase=self.lowercase,
+                dehyphenate_linebreaks=self.dehyphenate_linebreaks,
+            )
+        raw = str(text or "")
+        if self.dehyphenate_linebreaks and ("\n" in raw or "\r" in raw):
+            raw = rejoin_linebreak_hyphens(raw)
+        raw_tokens = [str(tok) for tok in self._custom_tokenizer(raw)]
+        return [tok.lower() for tok in raw_tokens] if self.lowercase else raw_tokens
+
+    def search_phrase(
+        self,
+        phrases: str | Sequence[str],
+        k: int = 10,
+        *,
+        texts: Sequence[str] | MmapTextStore | Callable[[int], str],
+        slop: int = 0,
+        allow_bitset: np.ndarray | None = None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+        max_verify: int | None = None,
+        return_stats: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, PhraseStats]:
+        """Exact ordered phrase (``slop=0``) or proximity search with no position postings.
+
+        Candidates hold every indexed phrase term and are verified lazily against ``texts`` (one entry
+        per indexed unit) in BM25 order, so results are the exact top-``k`` phrase matches ranked by the
+        ordinary BM25 score of the phrase. See :func:`fast_search.exact_stage0.phrase_search`.
+        """
+        bitset = _resolve_bm25_allow_bitset(
+            allow_bitset=allow_bitset, allow_ids=allow_ids, allow_mask=allow_mask, num_docs=self.num_docs
+        )
+        mask = _unpack_bm25_allow_bitset(bitset, self.num_docs) if bitset is not None else None
+        idx, sc, stats = phrase_search(
+            self,
+            phrases,
+            _validate_positive_int(k, "k"),
+            texts=texts,
+            slop=slop,
+            allow_mask=mask,
+            max_verify=max_verify,
+        )
+        if isinstance(phrases, str):
+            idx, sc = idx[0], sc[0]
+        return (idx, sc, stats) if return_stats else (idx, sc)
 
     def get_idf(self, term: str) -> float:
         """Return the BM25 IDF weight for ``term`` (0.0 if absent from vocabulary)."""
@@ -1155,6 +1234,130 @@ def rrf_fuse(
     return [(doc_id, float(scores[doc_id])) for doc_id in ordered[:limit]]
 
 
+def _rrf_fuse_2way_arrays(
+    d_idx: np.ndarray,
+    b_idx: np.ndarray,
+    *,
+    rrf_k: float,
+    w_d: float,
+    w_b: float,
+    top_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bit-identical vectorized NumPy 2-way RRF fusion for 2D integer arrays ``[B, Kd]`` & ``[B, Kb]``.
+
+    Returns ``(out_ids [B, top_k], out_scores_f64 [B, top_k])`` padded with ``-1`` and ``-1e30``.
+    Falls back per row to scalar :func:`rrf_fuse` on within-list duplicate doc IDs or sentinel hits.
+    """
+    q_n, kd = d_idx.shape
+    kb = b_idx.shape[1]
+    out_dtype = (
+        np.int64
+        if (d_idx.dtype in (np.int64, np.uint32) or b_idx.dtype in (np.int64, np.uint32))
+        else np.int32
+    )
+    out_i = np.full((q_n, top_k), -1, dtype=out_dtype)
+    out_s = np.full((q_n, top_k), -1e30, dtype=np.float64)
+    if q_n == 0 or top_k == 0 or (kd == 0 and kb == 0):
+        return out_i, out_s
+
+    use_i64 = out_dtype == np.int64 or d_idx.dtype.kind == "u" or b_idx.dtype.kind == "u"
+    work_dtype = np.int64 if use_i64 else np.int32
+    sentinel = np.int64(0x7FFFFFFFFFFFFFFF) if use_i64 else np.int32(0x7FFFFFFF)
+    d_arr = d_idx.astype(work_dtype, copy=False)
+    b_arr = b_idx.astype(work_dtype, copy=False)
+    d_valid = d_arr >= 0
+    b_valid = b_arr >= 0
+
+    if not use_i64 and (
+        (d_valid.any() and bool((d_arr == sentinel).any()))
+        or (b_valid.any() and bool((b_arr == sentinel).any()))
+    ):
+        work_dtype = np.int64
+        sentinel = np.int64(0x7FFFFFFFFFFFFFFF)
+        d_arr = d_idx.astype(np.int64)
+        b_arr = b_idx.astype(np.int64)
+
+    d_ranks = np.cumsum(d_valid, axis=1, dtype=np.int32)
+    b_ranks = np.cumsum(b_valid, axis=1, dtype=np.int32)
+    if w_d > 0.0:
+        d_vals = np.where(d_valid, w_d / (rrf_k + d_ranks.astype(np.float64)), 0.0)
+    else:
+        d_vals = np.zeros((q_n, kd), dtype=np.float64)
+    if w_b > 0.0:
+        b_vals = np.where(b_valid, w_b / (rrf_k + b_ranks.astype(np.float64)), 0.0)
+    else:
+        b_vals = np.zeros((q_n, kb), dtype=np.float64)
+
+    all_ids = np.concatenate((d_arr, b_arr), axis=1)
+    all_ok = np.concatenate((d_valid, b_valid), axis=1)
+    all_vals = np.concatenate((d_vals, b_vals), axis=1)
+    all_ranks = np.concatenate((d_ranks, b_ranks), axis=1)
+
+    sentinel_hit = (all_ok & (all_ids == sentinel)).any(axis=1)
+    sort_ids = np.where(all_ok, all_ids, sentinel)
+    order = np.argsort(sort_ids, axis=1, kind="mergesort")
+    s_ids = np.take_along_axis(sort_ids, order, axis=1)
+    s_vals = np.take_along_axis(all_vals, order, axis=1)
+    s_ranks = np.take_along_axis(all_ranks, order, axis=1)
+
+    dup_mask = (s_ids[:, 1:] == s_ids[:, :-1]) & (s_ids[:, 1:] != sentinel)
+    same_src = (order[:, :-1] < kd) == (order[:, 1:] < kd)
+    fallback_rows = sentinel_hit | (dup_mask & same_src).any(axis=1)
+
+    merged_ids = s_ids.copy()
+    merged_vals = s_vals.copy()
+    merged_ranks = s_ranks.copy()
+    cross_dup = dup_mask & ~same_src
+    if fallback_rows.any():
+        cross_dup[fallback_rows] = False
+    if cross_dup.any():
+        r_dup, c_dup = np.nonzero(cross_dup)
+        merged_vals[r_dup, c_dup] += merged_vals[r_dup, c_dup + 1]
+        merged_ranks[r_dup, c_dup] = np.minimum(
+            merged_ranks[r_dup, c_dup], merged_ranks[r_dup, c_dup + 1]
+        )
+        merged_ids[r_dup, c_dup + 1] = sentinel
+        merged_vals[r_dup, c_dup + 1] = 0.0
+        merged_ranks[r_dup, c_dup + 1] = np.int32(0x7FFFFFFF)
+
+    # Canonicalize -0.0 -> +0.0; valid uint64 keys sit in [0, 0x7FFFFFFFFFFFFFFF] < invalid 0xFFFFFFFFFFFFFFFF.
+    merged_vals += 0.0
+    valid_m = merged_ids != sentinel
+    sort_ranks = np.where(valid_m, merged_ranks, np.int32(0x7FFFFFFF))
+    inv_v = np.where(
+        valid_m,
+        np.uint64(0x7FFFFFFFFFFFFFFF) - merged_vals.view(np.uint64),
+        np.uint64(0xFFFFFFFFFFFFFFFF),
+    )
+    # merged_ids is already sorted ascending -> stable sort by best_rank then -score gives (-score, best_rank, doc_id).
+    ord1 = np.argsort(sort_ranks, axis=1, kind="mergesort")
+    inv_v_1 = np.take_along_axis(inv_v, ord1, axis=1)
+    ord2 = np.argsort(inv_v_1, axis=1, kind="mergesort")[:, :top_k]
+    top_ord = np.take_along_axis(ord1, ord2, axis=1)
+
+    fin_ids = np.take_along_axis(merged_ids, top_ord, axis=1)
+    fin_vals = np.take_along_axis(merged_vals, top_ord, axis=1)
+    valid_fin = fin_ids != sentinel
+    take = fin_ids.shape[1]
+    out_i[:, :take] = np.where(valid_fin, fin_ids, -1).astype(out_dtype, copy=False)
+    out_s[:, :take] = np.where(valid_fin, fin_vals, -1e30)
+
+    if fallback_rows.any():
+        for qi in np.flatnonzero(fallback_rows).tolist():
+            out_i[qi] = -1
+            out_s[qi] = -1e30
+            fused = rrf_fuse(
+                [d_idx[qi], b_idx[qi]],
+                rrf_k=rrf_k,
+                weights=[w_d, w_b],
+                top_k=top_k,
+            )
+            for p, (di, sc) in enumerate(fused[:top_k]):
+                out_i[qi, p] = int(di)
+                out_s[qi, p] = float(sc)
+    return out_i, out_s
+
+
 def rrf_fuse_batch(
     rankings_per_retriever: Sequence[Sequence[Sequence[_DocKey] | np.ndarray] | np.ndarray],
     *,
@@ -1171,6 +1374,50 @@ def rrf_fuse_batch(
             raise ValueError(
                 f"Retriever {idx} has {len(batch)} queries, expected {n_queries}"
             )
+    if len(rankings_per_retriever) == 2 and n_queries > 0:
+        r0, r1 = rankings_per_retriever[0], rankings_per_retriever[1]
+        if (
+            isinstance(r0, np.ndarray)
+            and isinstance(r1, np.ndarray)
+            and r0.ndim == 2
+            and r1.ndim == 2
+            and r0.dtype.kind in ("i", "u")
+            and r1.dtype.kind in ("i", "u")
+            and r0.dtype != np.uint64
+            and r1.dtype != np.uint64
+            and (n_queries >= 2 or (r0.shape[1] + r1.shape[1]) >= 512)
+        ):
+            eff_rrf_k = float(rrf_k)
+            if not math.isfinite(eff_rrf_k) or eff_rrf_k <= 0.0:
+                raise ValueError(f"rrf_k must be finite and > 0, got {rrf_k!r}")
+            eff_top_k: int | None = None
+            if top_k is not None:
+                if (
+                    isinstance(top_k, (bool, np.bool_))
+                    or not isinstance(top_k, (int, np.integer))
+                    or int(top_k) < 0
+                ):
+                    raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}")
+                eff_top_k = int(top_k)
+                if eff_top_k == 0:
+                    return [[] for _ in range(n_queries)]
+            if weights is not None:
+                if len(weights) != 2:
+                    raise ValueError(
+                        f"weights length ({len(weights)}) must match rankings length (2)"
+                    )
+                w_d = _validate_finite_nonneg(weights[0], "weights[0]")
+                w_b = _validate_finite_nonneg(weights[1], "weights[1]")
+            else:
+                w_d, w_b = 1.0, 1.0
+            arr_k = (r0.shape[1] + r1.shape[1]) if eff_top_k is None else min(eff_top_k, r0.shape[1] + r1.shape[1])
+            out_i, out_s = _rrf_fuse_2way_arrays(
+                r0, r1, rrf_k=eff_rrf_k, w_d=w_d, w_b=w_b, top_k=arr_k
+            )
+            return [
+                [(int(di), float(sc)) for di, sc in zip(row_i, row_s, strict=True) if di >= 0]
+                for row_i, row_s in zip(out_i.tolist(), out_s.tolist(), strict=True)
+            ]
     return [
         rrf_fuse(
             [batch[qi] for batch in rankings_per_retriever],
@@ -1363,6 +1610,26 @@ def _tmm_cc_fuse_validated(
             else:
                 for doc_id in dedup:
                     fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + contrib
+        elif not math.isfinite(span):
+            half_m = 0.5 * m_r
+            half_span = 0.5 * s_max - half_m
+            if not fused_scores:
+                fused_scores = {
+                    doc_id: (
+                        0.0
+                        if (val := ((0.5 * sc - half_m) / half_span) * weight) < 0.0
+                        else (weight if val > weight else val)
+                    )
+                    for doc_id, sc in dedup.items()
+                }
+            else:
+                for doc_id, sc in dedup.items():
+                    val = ((0.5 * sc - half_m) / half_span) * weight
+                    if val < 0.0:
+                        val = 0.0
+                    elif val > weight:
+                        val = weight
+                    fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + val
         else:
             scale = weight / span
             if not fused_scores:
@@ -1438,6 +1705,162 @@ def tmm_cc_fuse(
     )
 
 
+def _tmm_cc_fuse_2way_arrays(
+    d_idx: np.ndarray,
+    d_sc: np.ndarray,
+    b_idx: np.ndarray,
+    b_sc: np.ndarray,
+    *,
+    nw_d: float,
+    nw_b: float,
+    tmin_d: float | None,
+    tmin_b: float | None,
+    top_k: int,
+    eps: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bit-identical vectorized NumPy 2-way TMM+CC fusion for 2D arrays ``[B, Kd]`` & ``[B, Kb]``.
+
+    Returns ``(out_ids [B, top_k], out_scores_f64 [B, top_k])`` padded with ``-1`` and ``-1e30``.
+    Falls back per row to scalar :func:`_tmm_cc_fuse_validated` on within-list duplicate doc IDs
+    or sentinel hits.
+    """
+    q_n, kd = d_idx.shape
+    kb = b_idx.shape[1]
+    out_dtype = (
+        np.int64
+        if (d_idx.dtype in (np.int64, np.uint32) or b_idx.dtype in (np.int64, np.uint32))
+        else np.int32
+    )
+    out_i = np.full((q_n, top_k), -1, dtype=out_dtype)
+    out_s = np.full((q_n, top_k), -1e30, dtype=np.float64)
+    if q_n == 0 or top_k == 0 or (kd == 0 and kb == 0):
+        return out_i, out_s
+
+    use_i64 = out_dtype == np.int64 or d_idx.dtype.kind == "u" or b_idx.dtype.kind == "u"
+    work_dtype = np.int64 if use_i64 else np.int32
+    sentinel = np.int64(0x7FFFFFFFFFFFFFFF) if use_i64 else np.int32(0x7FFFFFFF)
+    d_arr = d_idx.astype(work_dtype, copy=False)
+    b_arr = b_idx.astype(work_dtype, copy=False)
+    d_valid = d_arr >= 0
+    b_valid = b_arr >= 0
+
+    if not use_i64 and (
+        (d_valid.any() and bool((d_arr == sentinel).any()))
+        or (b_valid.any() and bool((b_arr == sentinel).any()))
+    ):
+        work_dtype = np.int64
+        sentinel = np.int64(0x7FFFFFFFFFFFFFFF)
+        d_arr = d_idx.astype(np.int64)
+        b_arr = b_idx.astype(np.int64)
+
+    d_sc64 = d_sc.astype(np.float64, copy=False)
+    b_sc64 = b_sc.astype(np.float64, copy=False)
+    if (d_valid.any() and not bool(np.isfinite(d_sc64[d_valid]).all())) or (
+        b_valid.any() and not bool(np.isfinite(b_sc64[b_valid]).all())
+    ):
+        raise ValueError("rankings_with_scores contains non-finite scores")
+
+    def _norm_leg(
+        valid: np.ndarray, sc64: np.ndarray, weight: float, tmin_r: float | None
+    ) -> np.ndarray:
+        if sc64.shape[1] == 0:
+            return np.zeros((q_n, 0), dtype=np.float64)
+        if weight == 0.0:
+            return np.zeros_like(sc64, dtype=np.float64)
+        has = valid.any(axis=1)
+        s_min = np.where(valid, sc64, np.inf).min(axis=1)
+        s_max = np.where(valid, sc64, -np.inf).max(axis=1)
+        if tmin_r is None:
+            m_r = s_min
+            const_cond = s_max > 0.0
+        else:
+            m_r = np.minimum(tmin_r, s_min)
+            const_cond = s_max > m_r
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            span = np.where(has, s_max - m_r, 0.0)
+            use_const = (~has) | (span <= eps)
+            ovf = has & ~np.isfinite(span)
+            if bool(ovf.any()):
+                half_m = 0.5 * m_r
+                half_span = np.where(ovf, 0.5 * s_max - half_m, 1.0)
+                safe_span = np.where(use_const | ovf, 1.0, span)
+                scale = np.where(use_const | ovf, 0.0, weight / safe_span)
+                raw_norm = np.where(
+                    ovf[:, None],
+                    ((0.5 * sc64 - half_m[:, None]) / half_span[:, None]) * weight,
+                    (sc64 - m_r[:, None]) * scale[:, None],
+                )
+                scaled = np.clip(raw_norm, 0.0, weight)
+            else:
+                safe_span = np.where(use_const, 1.0, span)
+                scale = np.where(use_const, 0.0, weight / safe_span)
+                scaled = np.clip((sc64 - m_r[:, None]) * scale[:, None], 0.0, weight)
+        const_val = np.where(const_cond, weight, 0.0)
+        norm = np.where(use_const[:, None], const_val[:, None], scaled)
+        return np.where(valid, norm, 0.0)
+
+    d_norm = _norm_leg(d_valid, d_sc64, nw_d, tmin_d)
+    b_norm = _norm_leg(b_valid, b_sc64, nw_b, tmin_b)
+
+    all_ids = np.concatenate((d_arr, b_arr), axis=1)
+    all_ok = np.concatenate((d_valid, b_valid), axis=1)
+    all_vals = np.concatenate((d_norm, b_norm), axis=1)
+
+    sentinel_hit = (all_ok & (all_ids == sentinel)).any(axis=1)
+    sort_ids = np.where(all_ok, all_ids, sentinel)
+    order = np.argsort(sort_ids, axis=1, kind="mergesort")
+    s_ids = np.take_along_axis(sort_ids, order, axis=1)
+    s_vals = np.take_along_axis(all_vals, order, axis=1)
+
+    dup_mask = (s_ids[:, 1:] == s_ids[:, :-1]) & (s_ids[:, 1:] != sentinel)
+    same_src = (order[:, :-1] < kd) == (order[:, 1:] < kd)
+    fallback_rows = sentinel_hit | (dup_mask & same_src).any(axis=1)
+
+    merged_ids = s_ids.copy()
+    merged_vals = s_vals.copy()
+    cross_dup = dup_mask & ~same_src
+    if fallback_rows.any():
+        cross_dup[fallback_rows] = False
+    if cross_dup.any():
+        r_dup, c_dup = np.nonzero(cross_dup)
+        merged_vals[r_dup, c_dup] += merged_vals[r_dup, c_dup + 1]
+        merged_ids[r_dup, c_dup + 1] = sentinel
+        merged_vals[r_dup, c_dup + 1] = 0.0
+
+    # Canonicalize -0.0 -> +0.0; valid uint64 keys sit in [0, 0x7FFFFFFFFFFFFFFF] < invalid 0xFFFFFFFFFFFFFFFF.
+    merged_vals += 0.0
+    valid_m = merged_ids != sentinel
+    inv_v = np.where(
+        valid_m,
+        np.uint64(0x7FFFFFFFFFFFFFFF) - merged_vals.view(np.uint64),
+        np.uint64(0xFFFFFFFFFFFFFFFF),
+    )
+    # merged_ids is already sorted ascending -> stable mergesort by inv_v breaks float64 ties by doc_id asc.
+    top_ord = np.argsort(inv_v, axis=1, kind="mergesort")[:, :top_k]
+    fin_ids = np.take_along_axis(merged_ids, top_ord, axis=1)
+    fin_vals = np.take_along_axis(merged_vals, top_ord, axis=1)
+    valid_fin = fin_ids != sentinel
+    take = fin_ids.shape[1]
+    out_i[:, :take] = np.where(valid_fin, fin_ids, -1).astype(out_dtype, copy=False)
+    out_s[:, :take] = np.where(valid_fin, fin_vals, -1e30)
+
+    if fallback_rows.any():
+        for qi in np.flatnonzero(fallback_rows).tolist():
+            out_i[qi] = -1
+            out_s[qi] = -1e30
+            fused = _tmm_cc_fuse_validated(
+                [(d_idx[qi], d_sc[qi]), (b_idx[qi], b_sc[qi])],
+                norm_weights=[nw_d, nw_b],
+                eff_tmins=(tmin_d, tmin_b),
+                eff_top_k=top_k,
+                eff_eps=eps,
+            )
+            for p, (di, sc) in enumerate(fused[:top_k]):
+                out_i[qi, p] = int(di)
+                out_s[qi, p] = float(sc)
+    return out_i, out_s
+
+
 def tmm_cc_fuse_batch(
     rankings_with_scores_per_retriever: Sequence[
         tuple[
@@ -1500,6 +1923,43 @@ def tmm_cc_fuse_batch(
         validated_batches.append((ids_batch, sc_batch))
 
     assert n_queries is not None
+    if eff_top_k == 0:
+        return [[] for _ in range(n_queries)]
+    if len(validated_batches) == 2 and n_queries > 0:
+        (d_ids, d_scs), (b_ids, b_scs) = validated_batches
+        if (
+            isinstance(d_ids, np.ndarray)
+            and isinstance(d_scs, np.ndarray)
+            and isinstance(b_ids, np.ndarray)
+            and isinstance(b_scs, np.ndarray)
+            and d_ids.shape == d_scs.shape
+            and b_ids.shape == b_scs.shape
+            and d_ids.dtype.kind in ("i", "u")
+            and b_ids.dtype.kind in ("i", "u")
+            and d_ids.dtype != np.uint64
+            and b_ids.dtype != np.uint64
+            and d_scs.dtype.kind in ("i", "u", "f")
+            and b_scs.dtype.kind in ("i", "u", "f")
+            and (n_queries >= 2 or (d_ids.shape[1] + b_ids.shape[1]) >= 512)
+        ):
+            max_k = d_ids.shape[1] + b_ids.shape[1]
+            arr_k = max_k if eff_top_k is None else min(eff_top_k, max_k)
+            out_i, out_s = _tmm_cc_fuse_2way_arrays(
+                d_ids,
+                d_scs,
+                b_ids,
+                b_scs,
+                nw_d=norm_weights[0],
+                nw_b=norm_weights[1],
+                tmin_d=eff_tmins[0],
+                tmin_b=eff_tmins[1],
+                top_k=arr_k,
+                eps=eff_eps,
+            )
+            return [
+                [(int(di), float(sc)) for di, sc in zip(row_i, row_s, strict=True) if di >= 0]
+                for row_i, row_s in zip(out_i.tolist(), out_s.tolist(), strict=True)
+            ]
     return [
         _tmm_cc_fuse_validated(
             [(ids_b[qi], sc_b[qi]) for ids_b, sc_b in validated_batches],
@@ -1533,7 +1993,13 @@ def _compute_rrf_score_from_ranks(
 
 @dataclass(frozen=True)
 class HybridSearchHit:
-    """Detailed per-hit provenance from :meth:`HybridRetrievalPipeline.search_detailed`."""
+    """Detailed per-hit provenance from :meth:`HybridRetrievalPipeline.search_detailed`.
+
+    ``exact_pin`` marks a Stage-0 exact-key pin, ``raw_score`` is the fused score before an authority
+    prior (``score`` is the ranked value), and ``duplicate_count`` is the summed multiplicity of the hit's
+    duplicate group. ``dense_score`` and ``bm25_score`` are never adjusted. Field contract: the first
+    four fields keep their positions and ``fusion_mode`` stays last; construct hits by keyword.
+    """
 
     doc_idx: int
     doc_id: str
@@ -1545,6 +2011,10 @@ class HybridSearchHit:
     bm25_rank: int | None = None
     laya_score: float | None = None
     rerank_decision: str | None = None
+    # Keyword-only so legacy positional calls still bind their 11th argument to fusion_mode.
+    exact_pin: bool = field(default=False, kw_only=True)
+    raw_score: float | None = field(default=None, kw_only=True)
+    duplicate_count: int | None = field(default=None, kw_only=True)
     fusion_mode: str | None = None
 
 
@@ -1561,36 +2031,16 @@ def split_subchunk_spans(
     *,
     sub_chunk_chars: int = 256,
 ) -> tuple[list[str], np.ndarray]:
-    """Split each document/chunk into whitespace-snapped sub-chunks and cumulative ``doc_offsets``."""
-    width = max(32, int(sub_chunk_chars))
+    """Split each document/chunk into whitespace-snapped sub-chunks and cumulative ``doc_offsets``.
+
+    Spans come from :func:`fast_search.context_map.subchunk_char_spans`, so sub-chunk row ``w`` is
+    bookmark row ``w`` of a :class:`~fast_search.context_map.ContextMap` built with the same width.
+    """
     sub_texts: list[str] = []
     offsets: list[int] = [0]
     for raw_text in doc_texts:
         txt = str(raw_text or "")
-        n = len(txt)
-        if n == 0:
-            sub_texts.append("")
-            offsets.append(len(sub_texts))
-            continue
-        pos = 0
-        count_before = len(sub_texts)
-        while pos < n:
-            end = min(n, pos + width)
-            if end < n:
-                floor_snap = pos + int(width * 0.85)
-                ws = txt.rfind(" ", floor_snap, end)
-                nl = txt.rfind("\n", floor_snap, end)
-                snap = max(ws, nl)
-                if snap > pos:
-                    end = snap + 1
-            piece = txt[pos:end]
-            if piece.strip():
-                sub_texts.append(piece)
-            if end >= n:
-                break
-            pos = end
-        if len(sub_texts) == count_before:
-            sub_texts.append(txt)
+        sub_texts.extend(txt[s:e] for s, e in subchunk_char_spans(txt, sub_chunk_chars))
         offsets.append(len(sub_texts))
     return sub_texts, np.asarray(offsets, dtype=np.int32)
 
@@ -2810,6 +3260,60 @@ class GenRMRerankFusion:
         self.close()
 
 
+_Bm25StageResult = tuple[np.ndarray, np.ndarray]
+
+# fs-9w1t: one persistent worker runs the CPU BM25 leg while a Metal-only dense leg runs on the
+# caller's thread. MLX releases the GIL while the GPU works and the BM25 kernel is a ctypes call.
+# The in-flight Future is the only busy marker: a finished or cancelled job frees the slot, so no
+# lock is ever held across threads or left behind by an interrupt.
+_BM25_OVERLAP_LOCK = threading.Lock()
+_BM25_OVERLAP_POOL: ThreadPoolExecutor | None = None
+_BM25_OVERLAP_INFLIGHT: Future[_Bm25StageResult] | None = None
+
+
+def _reset_bm25_overlap_after_fork() -> None:
+    global _BM25_OVERLAP_LOCK, _BM25_OVERLAP_POOL, _BM25_OVERLAP_INFLIGHT
+    _BM25_OVERLAP_LOCK = threading.Lock()
+    _BM25_OVERLAP_POOL = None
+    _BM25_OVERLAP_INFLIGHT = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_bm25_overlap_after_fork)
+
+
+def _shutdown_bm25_overlap_pool(wait: bool = True) -> None:
+    """Join the BM25 overlap worker; the next eligible search starts a fresh one."""
+    global _BM25_OVERLAP_POOL, _BM25_OVERLAP_INFLIGHT
+    with _BM25_OVERLAP_LOCK:
+        pool, _BM25_OVERLAP_POOL, _BM25_OVERLAP_INFLIGHT = _BM25_OVERLAP_POOL, None, None
+    if pool is not None:
+        pool.shutdown(wait=wait)
+
+
+atexit.register(_shutdown_bm25_overlap_pool)
+
+
+def _submit_bm25_overlap(fn: Callable[[], _Bm25StageResult]) -> Future[_Bm25StageResult] | None:
+    """Start ``fn`` on the shared BM25 worker, or return ``None`` so the caller runs it inline.
+
+    At most one keyword leg is in flight per process. A second concurrent caller never queues
+    behind the first; it runs serially on its own thread exactly as before.
+    """
+    global _BM25_OVERLAP_POOL, _BM25_OVERLAP_INFLIGHT
+    with _BM25_OVERLAP_LOCK:
+        if _BM25_OVERLAP_INFLIGHT is not None and not _BM25_OVERLAP_INFLIGHT.done():
+            return None
+        if _BM25_OVERLAP_POOL is None:
+            _BM25_OVERLAP_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fs-hybrid-bm25")
+        try:
+            job = _BM25_OVERLAP_POOL.submit(fn)
+        except RuntimeError:  # executor already shut down (interpreter exit or explicit teardown)
+            return None
+        _BM25_OVERLAP_INFLIGHT = job
+        return job
+
+
 @dataclass(frozen=True)
 class _VectorIndexDispatch:
     """Cached keyword-dispatch metadata for a dense/MaxSim vector index search entrypoint."""
@@ -2888,7 +3392,21 @@ class HybridRetrievalPipeline:
         dense_max_threads: int = 0,
         dense_rerank_k: int | None = None,
         dense_nprobe: int | None = None,
+        bm25_overlap: bool = True,
+        exact_index: ExactKeyIndex | None = None,
+        authority_prior: np.ndarray | Sequence[float] | None = None,
+        authority_weight: float = 1.0,
+        dedup: DedupResult | None = None,
     ) -> None:
+        """Build the pipeline.
+
+        Stage-0/1 options (`fs-3wbc`, all off by default): ``exact_index`` pins exact canonical-ID and
+        alias matches above every fused or reranked result; ``authority_prior`` (one finite value per
+        document) reorders ``max(4k, 512)`` candidates by ``score + authority_weight * prior``;
+        ``dedup`` keeps one hit per duplicate group and reports its summed multiplicity. With any of
+        them set, ``search`` returns the post-Stage-0 scores while ``search_detailed`` keeps the fused
+        value in ``raw_score`` and leaves ``dense_score``/``bm25_score`` untouched.
+        """
         if potas_dedup_policy not in VALID_DEDUP_POLICIES:
             raise ValueError(
                 f"Unsupported potas_dedup_policy={potas_dedup_policy!r}; expected one of {sorted(VALID_DEDUP_POLICIES)}"
@@ -3083,7 +3601,7 @@ class HybridRetrievalPipeline:
             raise TypeError("`reranker_factory` must be callable")
 
         if doc_texts is not None:
-            if isinstance(doc_texts, MmapTextStore) or not callable(doc_texts):
+            if _is_lazy_text_store(doc_texts) or not callable(doc_texts):
                 if len(doc_texts) != n_docs:
                     raise ValueError(f"doc_texts length ({len(doc_texts)}) != num_docs ({n_docs})")
             elif isinstance(doc_texts, Sized) and len(doc_texts) != n_docs:
@@ -3118,16 +3636,16 @@ class HybridRetrievalPipeline:
         )
         self.bm25_index: BM25Index = bm25_index
         self._num_docs: int = n_docs
-        self.doc_texts: tuple[str, ...] | MmapTextStore | Callable[[int], str] | None
+        self.doc_texts: Sequence[str] | Callable[[int], str] | None
         if doc_texts is None:
             self.doc_texts = None
-        elif isinstance(doc_texts, MmapTextStore) or callable(doc_texts):
+        elif _is_lazy_text_store(doc_texts) or callable(doc_texts):
             self.doc_texts = doc_texts
         else:
             self.doc_texts = tuple(str(t) for t in doc_texts)
         self.doc_ids: Sequence[str] = (
             doc_ids
-            if isinstance(doc_ids, MmapTextStore)
+            if _is_lazy_text_store(doc_ids)
             else (
                 tuple(str(d) for d in doc_ids)
                 if doc_ids is not None
@@ -3136,12 +3654,12 @@ class HybridRetrievalPipeline:
         )
         self.doc_titles: Sequence[str] | None = (
             doc_titles
-            if isinstance(doc_titles, MmapTextStore)
+            if _is_lazy_text_store(doc_titles)
             else (tuple(str(t) for t in doc_titles) if doc_titles is not None else None)
         )
         self.doc_headers: Sequence[str] | None = (
             doc_headers
-            if isinstance(doc_headers, MmapTextStore)
+            if _is_lazy_text_store(doc_headers)
             else (tuple(str(h) for h in doc_headers) if doc_headers is not None else None)
         )
 
@@ -3188,6 +3706,10 @@ class HybridRetrievalPipeline:
         self.dense_nprobe: int | None = (
             _validate_positive_int(dense_nprobe, "dense_nprobe") if dense_nprobe is not None else None
         )
+        if not isinstance(bm25_overlap, (bool, np.bool_)):
+            raise TypeError(f"bm25_overlap must be a bool, got {type(bm25_overlap).__name__}")
+        # Overlap the BM25 leg with the dense leg only when every dense search stays on Metal (fs-9w1t).
+        self.bm25_overlap: bool = bool(bm25_overlap)
         self.neighbor_context_chars: int = max(0, int(neighbor_context_chars))
         if genrm_mode not in VALID_GENRM_MODES:
             raise ValueError(
@@ -3215,6 +3737,26 @@ class HybridRetrievalPipeline:
         if fusion_mode == "tmm_cc" and (eff_dw + eff_bw) <= 0.0:
             raise ValueError("dense_weight + bm25_weight must be > 0 for fusion_mode='tmm_cc'")
         self.fusion_mode: FusionMode = fusion_mode
+
+        if exact_index is not None and exact_index.num_docs != self._num_docs:
+            raise ValueError(
+                f"exact_index covers {exact_index.num_docs} documents, pipeline has {self._num_docs}"
+            )
+        self.exact_index: ExactKeyIndex | None = exact_index
+        self.authority_prior: np.ndarray | None = None
+        if authority_prior is not None:
+            prior = np.ascontiguousarray(authority_prior, dtype=np.float64).ravel()
+            if prior.size != self._num_docs or not np.all(np.isfinite(prior)):
+                raise ValueError(
+                    f"authority_prior must hold {self._num_docs} finite values, got {prior.size}"
+                )
+            self.authority_prior = prior
+        if not math.isfinite(float(authority_weight)):
+            raise ValueError(f"authority_weight must be finite, got {authority_weight!r}")
+        self.authority_weight: float = float(authority_weight)
+        if dedup is not None and dedup.num_docs != self._num_docs:
+            raise ValueError(f"dedup covers {dedup.num_docs} documents, pipeline has {self._num_docs}")
+        self.dedup: DedupResult | None = dedup
 
     def _wrap_reranker(self, obj: Any, *, owns_backend: bool = False) -> Any:
         if _is_laya_reranker_instance(obj):
@@ -3339,8 +3881,6 @@ class HybridRetrievalPipeline:
         doc_texts: Sequence[str] | MmapTextStore,
         *,
         vectors: np.ndarray | CompactRetrievalIndex | None = None,
-        dense_index: Any | None = None,
-        bm25_index: BM25Index | None = None,
         encoder: Any | None = None,
         maxsim_index: CompactRetrievalIndex | None = None,
         dense_partitions: Sequence[Any] | None = None,
@@ -3377,6 +3917,7 @@ class HybridRetrievalPipeline:
         b: float = 0.75,
         tokenizer: Callable[[str], Sequence[str]] | None = None,
         stopwords: Iterable[str] | None = None,
+        dehyphenate_linebreaks: bool = False,
         reranker: Any | None = None,
         reranker_factory: Callable[[], Any] | None = None,
         rrf_k: float = 60.0,
@@ -3407,11 +3948,7 @@ class HybridRetrievalPipeline:
     ) -> HybridRetrievalPipeline:
         """Build dense ``CompactRetrievalIndex`` (or opt-in PoTAS ``dense_partitions``) + ``BM25Index``."""
         dense_idx: CompactRetrievalIndex | None = None
-        if dense_index is not None:
-            if dense_partitions is not None:
-                raise ValueError("Use either dense_index or dense_partitions")
-            dense_idx = dense_index
-        elif dense_partitions is not None:
+        if dense_partitions is not None:
             if vectors is not None or encoder is not None:
                 raise ValueError(
                     "Provide either `dense_partitions` or `vectors`/`encoder` to HybridRetrievalPipeline.from_corpus, not both"
@@ -3476,7 +4013,7 @@ class HybridRetrievalPipeline:
         bm25_texts = window_texts if (window_texts is not None and doc_offsets is not None) else doc_texts
         bm25_offsets = doc_offsets if (window_texts is not None and doc_offsets is not None) else None
         bm25_cpu_backend: CpuBackendMode = "numpy" if (not use_neon and cpu_backend == "auto") else cpu_backend
-        bm25_idx = bm25_index if bm25_index is not None else BM25Index(
+        bm25_idx = BM25Index(
             bm25_texts,
             k1=k1,
             b=b,
@@ -3487,6 +4024,7 @@ class HybridRetrievalPipeline:
             stopwords=stopwords,
             cpu_backend=bm25_cpu_backend,
             max_threads=max_threads,
+            dehyphenate_linebreaks=dehyphenate_linebreaks,
         )
         return cls(
             dense_index=dense_idx,
@@ -4219,6 +4757,56 @@ class HybridRetrievalPipeline:
             allow_bitset=eff_bitset,
         )
 
+    def _dense_search_stays_on_metal(self, idx_obj: Any, q_n: int) -> bool:
+        """Whether an unfiltered single-vector dense search keeps Stage-1, top-k and rerank on Metal.
+
+        Mirrors `_search_vector_index` and `CompressedVPackIndex.search_dense`. CPU indexes, IVF,
+        MaxSim, disabled or missing Metal, and the CPU NEON rerank of FP16 stores of at least
+        256 MiB (fs-4uyb) all return False.
+        """
+        if callable(getattr(idx_obj, "search", None)):
+            return False
+        inner = getattr(idx_obj, "index", None)
+        if inner is not None and (
+            callable(getattr(inner, "search_dense", None)) or callable(getattr(inner, "search_maxsim", None))
+        ):
+            idx_obj = inner
+        from fast_search.codecs.common import _resolve_use_metal, metal_available  # noqa: PLC0415
+        from fast_search.vpack import CompressedVPackIndex, _resolve_rerank_on_cpu  # noqa: PLC0415
+
+        if not isinstance(idx_obj, CompressedVPackIndex) or idx_obj.is_multi_vector or idx_obj.dim > 2048:
+            return False
+        use_metal: bool | Literal["auto"]
+        if self.dense_metal_min_batch is not None:
+            use_metal = q_n >= self.dense_metal_min_batch and metal_available()
+        else:
+            use_metal = "auto" if self.dense_use_metal is None else self.dense_use_metal
+        try:
+            if _resolve_use_metal(use_metal) is None:
+                return False
+        except (RuntimeError, ValueError):
+            return False
+        return idx_obj.packed_refinement is not None or not _resolve_rerank_on_cpu("auto", idx_obj.rerank_fp16)
+
+    def _bm25_overlap_eligible(
+        self,
+        q_n: int,
+        q_arr: np.ndarray | None,
+        part_qs: Sequence[np.ndarray] | None,
+        *,
+        filtered: bool,
+        has_q_neg: bool,
+    ) -> bool:
+        """Overlap BM25 only when every dense search of this call runs off the CPU (fs-9w1t)."""
+        if not self.bm25_overlap or filtered or has_q_neg:
+            return False
+        if self._dense_partitions is not None:
+            return part_qs is not None and all(
+                qp.ndim == 2 and self._dense_search_stays_on_metal(part, q_n)
+                for part, qp in zip(self._dense_partitions, part_qs, strict=True)
+            )
+        return q_arr is not None and q_arr.ndim == 2 and self._dense_search_stays_on_metal(self.dense_index, q_n)
+
     def _resolve_mode(
         self, mode: RetrievalMode
     ) -> Literal[
@@ -4235,6 +4823,8 @@ class HybridRetrievalPipeline:
         if mode not in VALID_RETRIEVAL_MODES:
             raise ValueError(f"mode must be one of {sorted(VALID_RETRIEVAL_MODES)}, got {mode!r}")
         if mode == "auto":
+            if self.has_reranker and self.doc_texts is not None:
+                return "hybrid_rerank"
             return "hybrid"
         if mode in ("hybrid_rerank", "dense_rerank", "maxsim_rerank", "margin_maxsim_rerank"):
             if not self.has_reranker:
@@ -4255,8 +4845,6 @@ class HybridRetrievalPipeline:
         texts = self.doc_texts
         assert texts is not None
         idx = int(doc_idx)
-        if isinstance(texts, MmapTextStore):
-            return texts[idx]
         if callable(texts):
             return str(texts(idx))
         return texts[idx]
@@ -4292,10 +4880,37 @@ class HybridRetrievalPipeline:
                 bool(source.strip()) and source == other_source
                 and chunk.isdecimal() and other_chunk.isdecimal()
             )
-        candidates: list[dict[str, Any]] = []
-        for doc_idx in doc_indices:
+        from .seekable_text import SeekableTextStore  # deferred: seekable_text -> bm25_wire -> hybrid
+
+        plan: list[tuple[int, int | None, int | None]] = []
+        needed_ids: list[int] = []
+        seen_ids: set[int] = set()
+        batch_seekable = isinstance(self.doc_texts, SeekableTextStore)
+        for raw_doc_idx in doc_indices:
+            doc_idx = int(raw_doc_idx)
             if global_bool_mask is not None and not global_bool_mask[doc_idx]:
                 raise ValueError("Rerank candidate outside the allowed document set")
+            prev_idx: int | None = None
+            next_idx: int | None = None
+            if self.neighbor_context_chars > 0:
+                if doc_idx > 0 and can_attach(doc_idx, doc_idx - 1):
+                    prev_idx = doc_idx - 1
+                if doc_idx + 1 < n_docs and can_attach(doc_idx, doc_idx + 1):
+                    next_idx = doc_idx + 1
+            plan.append((doc_idx, prev_idx, next_idx))
+            if batch_seekable:
+                for req_idx in (doc_idx, prev_idx, next_idx):
+                    if req_idx is not None and req_idx not in seen_ids:
+                        seen_ids.add(req_idx)
+                        needed_ids.append(req_idx)
+
+        hydrated: dict[int, str] | None = None
+        if batch_seekable and needed_ids:
+            assert isinstance(self.doc_texts, SeekableTextStore)
+            hydrated = dict(zip(needed_ids, self.doc_texts.get_docs(needed_ids)))
+
+        candidates: list[dict[str, Any]] = []
+        for doc_idx, prev_idx, next_idx in plan:
             doc_id = self.doc_ids[doc_idx]
             title = self.doc_titles[doc_idx] if self.doc_titles is not None else doc_id
             if deduplicate_labels:
@@ -4304,17 +4919,18 @@ class HybridRetrievalPipeline:
                 label = title
             card: dict[str, Any] = {
                 "id": doc_id,
-                "doc_idx": int(doc_idx),
+                "doc_idx": doc_idx,
                 "label": label,
-                "definition": self._get_doc_text(doc_idx),
+                "definition": hydrated[doc_idx] if hydrated is not None else self._get_doc_text(doc_idx),
             }
             if self.doc_headers is not None:
                 card["header"] = self.doc_headers[doc_idx]
-            if self.neighbor_context_chars > 0:
-                if doc_idx > 0 and can_attach(doc_idx, doc_idx - 1):
-                    card["prev_text"] = self._get_doc_text(doc_idx - 1)[-self.neighbor_context_chars :]
-                if doc_idx + 1 < n_docs and can_attach(doc_idx, doc_idx + 1):
-                    card["next_text"] = self._get_doc_text(doc_idx + 1)[: self.neighbor_context_chars]
+            if prev_idx is not None:
+                prev_raw = hydrated[prev_idx] if hydrated is not None else self._get_doc_text(prev_idx)
+                card["prev_text"] = prev_raw[-self.neighbor_context_chars :]
+            if next_idx is not None:
+                next_raw = hydrated[next_idx] if hydrated is not None else self._get_doc_text(next_idx)
+                card["next_text"] = next_raw[: self.neighbor_context_chars]
             candidates.append(card)
         return candidates
 
@@ -4474,6 +5090,96 @@ class HybridRetrievalPipeline:
             collect_details=collect_details,
         )
 
+    @staticmethod
+    def _slice_batch_inputs(
+        q_list: list[str],
+        query_vecs: np.ndarray | Sequence[np.ndarray] | None,
+        q_neg: np.ndarray | None,
+        partition_query_vecs: Sequence[np.ndarray] | None,
+        rows: np.ndarray,
+    ) -> tuple[
+        list[str],
+        np.ndarray | Sequence[np.ndarray] | None,
+        np.ndarray | None,
+        list[np.ndarray] | None,
+    ]:
+        rows_list = rows.tolist()
+        q_n = len(q_list)
+        sub_q_list = [q_list[i] for i in rows_list]
+        if query_vecs is None:
+            sub_q_vecs: np.ndarray | Sequence[np.ndarray] | None = None
+        elif isinstance(query_vecs, np.ndarray):
+            sub_q_vecs = query_vecs if query_vecs.ndim == 1 else query_vecs[rows]
+        else:
+            sub_q_vecs = [query_vecs[i] for i in rows_list]
+        if q_neg is None:
+            sub_q_neg: np.ndarray | None = None
+        else:
+            qn_arr = np.asarray(q_neg)
+            if qn_arr.ndim == 3:
+                sub_q_neg = qn_arr[rows]
+            elif qn_arr.ndim == 2 and q_n > 1 and int(qn_arr.shape[0]) == q_n:
+                sub_q_neg = qn_arr[rows]
+            else:
+                sub_q_neg = q_neg
+        if partition_query_vecs is None:
+            sub_part_qs: list[np.ndarray] | None = None
+        else:
+            sub_part_qs = [
+                np.asarray(p)[rows] if np.asarray(p).ndim >= 2 else np.asarray(p)
+                for p in partition_query_vecs
+            ]
+        return sub_q_list, sub_q_vecs, sub_q_neg, sub_part_qs
+
+    def _apply_pre_rerank_stage1(
+        self,
+        cand_idx: np.ndarray,
+        cand_sc: np.ndarray,
+        target_k: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        """Apply authority prior and dedup collapse to Stage-1 candidates before neural reranking."""
+        raw_idx: np.ndarray | None = None
+        raw_sc: np.ndarray | None = None
+        adj_idx = cand_idx
+        adj_sc = np.asarray(cand_sc, dtype=np.float32)
+        if self.authority_prior is not None:
+            adj_idx, adj_sc, raw_sc = apply_authority_prior(
+                adj_idx, adj_sc, self.authority_prior, weight=self.authority_weight
+            )
+            raw_idx = adj_idx
+        if self.dedup is not None:
+            pool_idx, pool_sc, _ = collapse_ranked(adj_idx, adj_sc, self.dedup, k=target_k)
+        else:
+            take = min(int(target_k), int(adj_idx.shape[1]))
+            pool_idx = np.full((adj_idx.shape[0], int(target_k)), -1, dtype=adj_idx.dtype)
+            pool_sc = np.full((adj_idx.shape[0], int(target_k)), -1e30, dtype=np.float32)
+            if take > 0:
+                pool_idx[:, :take] = adj_idx[:, :take]
+                pool_sc[:, :take] = adj_sc[:, :take]
+        return pool_idx, pool_sc, raw_idx, raw_sc
+
+    def _attach_stage1_hit_meta(
+        self,
+        hits: list[HybridSearchHit],
+        raw_pair: tuple[np.ndarray, np.ndarray] | None,
+    ) -> list[HybridSearchHit]:
+        if self.authority_prior is None and self.dedup is None:
+            return hits
+        raw_by_doc = (
+            {int(d): float(r) for d, r in zip(raw_pair[0], raw_pair[1], strict=True) if d >= 0}
+            if (self.authority_prior is not None and raw_pair is not None)
+            else None
+        )
+        dedup_obj = self.dedup
+        return [
+            replace(
+                h,
+                raw_score=raw_by_doc.get(h.doc_idx) if raw_by_doc is not None else h.raw_score,
+                duplicate_count=int(dedup_obj.group_count[h.doc_idx]) if dedup_obj is not None else h.duplicate_count,
+            )
+            for h in hits
+        ]
+
     def _run_batch(
         self,
         q_list: list[str],
@@ -4519,43 +5225,89 @@ class HybridRetrievalPipeline:
         potas_update_state: bool | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
+        exact_scope: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
-        if self._dense_partitions is None:
-            out_idx, out_sc, details, _ = self._run_batch_impl(
-                q_list,
-                query_vecs,
-                eff_k,
-                eff_mode,
-                dense_top_k=dense_top_k,
-                bm25_top_k=bm25_top_k,
-                rerank_top_k=rerank_top_k,
-                agg=agg,
-                hybrid_alpha=hybrid_alpha,
-                collect_details=collect_details,
-                fusion_mode=fusion_mode,
-                query_vector_space=query_vector_space,
-                q_neg=q_neg,
-                neg_weight=neg_weight,
-                neg_agg=neg_agg,
-                query_bits=query_bits,
-                prune_mode=prune_mode,
-                siftmax_t_sigma=siftmax_t_sigma,
-                partition_query_vecs=partition_query_vecs,
-                potas_config=potas_config,
-                potas_calibrator=potas_calibrator,
-                potas_target_partition=potas_target_partition,
-                potas_dedup_policy=potas_dedup_policy,
-                potas_candidate_k=potas_candidate_k,
-                potas_update_state=potas_update_state,
-                allow_ids=allow_ids,
-                allow_mask=allow_mask,
-            )
+        uses_rerank = eff_mode in ("hybrid_rerank", "dense_rerank", "maxsim_rerank", "margin_maxsim_rerank")
+        stage1 = self.authority_prior is not None or self.dedup is not None
+        partitioned = self._dense_partitions is not None
+
+        if uses_rerank:
+            # Apply authority_prior and dedup (including retry-safe deepening) inside Stage-1 BEFORE
+            # neural reranking so rerankers score distinct exemplars once without post-rerank prior
+            # overwrite, then apply only Stage-0 exact pins (and pin-collision dedup) afterward.
+            pre_pins: list[list[int]] | None = None
+            post_rr_k = eff_k
+            if self.exact_index is not None:
+                allow = None
+                if allow_ids is not None or allow_mask is not None:
+                    words, _ = _resolve_allow_filter(allow_ids, allow_mask, self._num_docs)
+                    allow = _unpack_bm25_allow_bitset(words, self._num_docs)
+                pre_pins = [
+                    [p.doc_idx for p in self.exact_index.lookup(q, scope=exact_scope, allow_mask=allow)]
+                    for q in q_list
+                ]
+                max_pins = max((len(p) for p in pre_pins), default=0)
+                if max_pins > 0 and self.dedup is not None:
+                    post_rr_k = min(self._num_docs, eff_k + max_pins)
+            try:
+                out_idx, out_sc, details, potas_results = self._run_batch_impl(
+                    q_list,
+                    query_vecs,
+                    post_rr_k,
+                    eff_mode,
+                    dense_top_k=dense_top_k,
+                    bm25_top_k=bm25_top_k,
+                    rerank_top_k=rerank_top_k,
+                    agg=agg,
+                    hybrid_alpha=hybrid_alpha,
+                    collect_details=collect_details,
+                    fusion_mode=fusion_mode,
+                    query_vector_space=query_vector_space,
+                    q_neg=q_neg,
+                    neg_weight=neg_weight,
+                    neg_agg=neg_agg,
+                    query_bits=query_bits,
+                    prune_mode=prune_mode,
+                    siftmax_t_sigma=siftmax_t_sigma,
+                    partition_query_vecs=partition_query_vecs,
+                    potas_config=potas_config,
+                    potas_calibrator=potas_calibrator,
+                    potas_target_partition=potas_target_partition,
+                    potas_dedup_policy=potas_dedup_policy,
+                    potas_candidate_k=potas_candidate_k,
+                    potas_update_state=potas_update_state,
+                    allow_ids=allow_ids,
+                    allow_mask=allow_mask,
+                    _pre_rerank_stage1=stage1,
+                )
+            except BaseException:
+                if partitioned:
+                    self._set_last_potas_results([])
+                raise
+            if partitioned:
+                self._set_last_potas_results(potas_results)
+            if pre_pins is not None and any(pre_pins):
+                return self._apply_stage0(
+                    q_list,
+                    out_idx,
+                    out_sc,
+                    details,
+                    eff_k,
+                    collect_details,
+                    exact_scope,
+                    allow_ids,
+                    allow_mask,
+                    apply_prior=False,
+                    precomputed_pins=pre_pins,
+                )
             return out_idx, out_sc, details
+
+        impl_k = prior_oversample_k(eff_k, self._num_docs) if stage1 else eff_k
         try:
             out_idx, out_sc, details, potas_results = self._run_batch_impl(
                 q_list,
                 query_vecs,
-                eff_k,
+                impl_k,
                 eff_mode,
                 dense_top_k=dense_top_k,
                 bm25_top_k=bm25_top_k,
@@ -4582,10 +5334,174 @@ class HybridRetrievalPipeline:
                 allow_mask=allow_mask,
             )
         except BaseException:
-            self._set_last_potas_results([])
+            if partitioned:
+                self._set_last_potas_results([])
             raise
-        self._set_last_potas_results(potas_results)
-        return out_idx, out_sc, details
+        merged_potas = list(potas_results)
+        final_idx, final_sc, final_details = self._apply_stage0(
+            q_list, out_idx, out_sc, details, eff_k, collect_details, exact_scope, allow_ids, allow_mask
+        )
+        # A campaign larger than the candidate pool can collapse to fewer than k groups. Deepen (x4,
+        # capped at the corpus) ONLY on short rows from saturated pools, with potas_update_state=False
+        # so PoTAS calibrators never double-count retried queries and healthy batch peers are untouched.
+        if self.dedup is not None and impl_k < self._num_docs:
+            short = np.count_nonzero(final_idx >= 0, axis=1) < eff_k
+            saturated = np.count_nonzero(np.asarray(out_idx) >= 0, axis=1) >= impl_k
+            retry_rows = np.flatnonzero(short & saturated)
+            while retry_rows.size > 0 and impl_k < self._num_docs:
+                impl_k = min(self._num_docs, impl_k * 4)
+                sub_q_list, sub_q_vecs, sub_q_neg, sub_part_qs = self._slice_batch_inputs(
+                    q_list, query_vecs, q_neg, partition_query_vecs, retry_rows
+                )
+                try:
+                    sub_out_idx, sub_out_sc, sub_details, sub_potas = self._run_batch_impl(
+                        sub_q_list,
+                        sub_q_vecs,
+                        impl_k,
+                        eff_mode,
+                        dense_top_k=dense_top_k,
+                        bm25_top_k=bm25_top_k,
+                        rerank_top_k=rerank_top_k,
+                        agg=agg,
+                        hybrid_alpha=hybrid_alpha,
+                        collect_details=collect_details,
+                        fusion_mode=fusion_mode,
+                        query_vector_space=query_vector_space,
+                        q_neg=sub_q_neg,
+                        neg_weight=neg_weight,
+                        neg_agg=neg_agg,
+                        query_bits=query_bits,
+                        prune_mode=prune_mode,
+                        siftmax_t_sigma=siftmax_t_sigma,
+                        partition_query_vecs=sub_part_qs,
+                        potas_config=potas_config,
+                        potas_calibrator=potas_calibrator,
+                        potas_target_partition=potas_target_partition,
+                        potas_dedup_policy=potas_dedup_policy,
+                        potas_candidate_k=potas_candidate_k,
+                        potas_update_state=False if partitioned else None,
+                        allow_ids=allow_ids,
+                        allow_mask=allow_mask,
+                    )
+                except BaseException:
+                    if partitioned:
+                        self._set_last_potas_results([])
+                    raise
+                sub_final_idx, sub_final_sc, sub_final_details = self._apply_stage0(
+                    sub_q_list,
+                    sub_out_idx,
+                    sub_out_sc,
+                    sub_details,
+                    eff_k,
+                    collect_details,
+                    exact_scope,
+                    allow_ids,
+                    allow_mask,
+                )
+                final_idx[retry_rows] = sub_final_idx
+                final_sc[retry_rows] = sub_final_sc
+                if collect_details:
+                    for pos, orig_i in enumerate(retry_rows.tolist()):
+                        final_details[orig_i] = sub_final_details[pos]
+                if partitioned and len(merged_potas) == len(q_list) and len(sub_potas) == int(retry_rows.size):
+                    for pos, orig_i in enumerate(retry_rows.tolist()):
+                        merged_potas[orig_i] = sub_potas[pos]
+                sub_short = np.count_nonzero(sub_final_idx >= 0, axis=1) < eff_k
+                sub_sat = np.count_nonzero(np.asarray(sub_out_idx) >= 0, axis=1) >= impl_k
+                retry_rows = retry_rows[sub_short & sub_sat]
+        if partitioned:
+            self._set_last_potas_results(merged_potas)
+        return final_idx, final_sc, final_details
+
+    def _apply_stage0(
+        self,
+        q_list: list[str],
+        out_idx: np.ndarray,
+        out_sc: np.ndarray,
+        details: list[list[HybridSearchHit]],
+        eff_k: int,
+        collect_details: bool,
+        exact_scope: str | None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None,
+        allow_mask: np.ndarray | None,
+        *,
+        apply_prior: bool = True,
+        precomputed_pins: Sequence[Sequence[int]] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
+        """Authority prior, exact pins, then duplicate collapse on fused rows (`fs-3wbc`); no-op when unset."""
+        if self.exact_index is None and self.authority_prior is None and self.dedup is None:
+            return out_idx, out_sc, details
+        idx_dtype = out_idx.dtype
+        allow = None
+        if precomputed_pins is None and self.exact_index is not None and (allow_ids is not None or allow_mask is not None):
+            words, _ = _resolve_allow_filter(allow_ids, allow_mask, self._num_docs)
+            allow = _unpack_bm25_allow_bitset(words, self._num_docs)
+        raw_sc = out_sc
+        use_prior = apply_prior and self.authority_prior is not None
+        if use_prior:
+            assert self.authority_prior is not None
+            out_idx, out_sc, raw_sc = apply_authority_prior(
+                out_idx, out_sc, self.authority_prior, weight=self.authority_weight
+            )
+        q_n = len(q_list)
+        final_idx = np.full((q_n, eff_k), -1, dtype=idx_dtype)
+        final_sc = np.full((q_n, eff_k), -1e30, dtype=np.float32)
+        final_details: list[list[HybridSearchHit]] = [[] for _ in range(q_n)]
+        for qi in range(q_n):
+            if precomputed_pins is not None:
+                pins = list(precomputed_pins[qi])
+            elif self.exact_index is not None:
+                pins = [p.doc_idx for p in self.exact_index.lookup(q_list[qi], scope=exact_scope, allow_mask=allow)]
+            else:
+                pins = []
+            if pins:
+                width = int(out_idx.shape[1]) + len(pins)
+                row_idx, row_sc, _ = pin_ranked_row(out_idx[qi], out_sc[qi], pins, width)
+            else:
+                row_idx = out_idx[qi]
+                row_sc = out_sc[qi]
+            counts = None
+            if self.dedup is not None:
+                row_idx, row_sc, counts = collapse_ranked(row_idx, row_sc, self.dedup, k=eff_k)
+            valid_mask = row_idx >= 0
+            if bool(valid_mask.all()):
+                take = min(eff_k, int(row_idx.size))
+                final_idx[qi, :take] = row_idx[:take]
+                final_sc[qi, :take] = row_sc[:take]
+                kept_idx = row_idx[:take]
+                kept_sc = row_sc[:take]
+                kept_cnt = counts[:take] if counts is not None else None
+            else:
+                kept_idx = row_idx[valid_mask][:eff_k]
+                kept_sc = row_sc[valid_mask][:eff_k]
+                kept_cnt = counts[valid_mask][:eff_k] if counts is not None else None
+                take = int(kept_idx.size)
+                final_idx[qi, :take] = kept_idx
+                final_sc[qi, :take] = kept_sc
+            if not collect_details:
+                continue
+            by_doc = {hit.doc_idx: hit for hit in details[qi]} if qi < len(details) else {}
+            raw_by_doc = (
+                {int(d): float(r) for d, r in zip(out_idx[qi], raw_sc[qi], strict=True) if d >= 0}
+                if use_prior
+                else None
+            )
+            pinned = set(pins)
+            for pos in range(take):
+                di = int(kept_idx[pos])
+                hit = by_doc.get(di) or HybridSearchHit(
+                    doc_idx=di, doc_id=self.doc_ids[di], score=0.0, rrf_score=0.0, fusion_mode="exact"
+                )
+                final_details[qi].append(
+                    replace(
+                        hit,
+                        score=float(kept_sc[pos]),
+                        exact_pin=di in pinned,
+                        raw_score=raw_by_doc.get(di) if raw_by_doc is not None else hit.raw_score,
+                        duplicate_count=int(kept_cnt[pos]) if kept_cnt is not None else hit.duplicate_count,
+                    )
+                )
+        return final_idx, final_sc, final_details if collect_details else details
 
     def _run_batch_impl(
         self,
@@ -4632,6 +5548,7 @@ class HybridRetrievalPipeline:
         potas_update_state: bool | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
+        _pre_rerank_stage1: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]], list[MultiMergedTopKResult]]:
         eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
         if self.dense_partition_query_vector_spaces is not None and query_vector_space is not None:
@@ -5152,55 +6069,117 @@ class HybridRetrievalPipeline:
             need_margin = (eff_mode == "margin_maxsim_rerank") or (
                 eff_mode in ("dense_rerank", "maxsim_rerank") and self.rerank_margin_threshold is not None
             )
+
+            def _fetch_dense_stage1(
+                sub_q_arr: np.ndarray,
+                sub_part_qs: list[np.ndarray] | None,
+                sub_q_neg: np.ndarray | None,
+                stage_k: int,
+                update_state: bool,
+            ) -> tuple[np.ndarray, np.ndarray, list[MultiMergedTopKResult]]:
+                sub_potas: list[MultiMergedTopKResult] = []
+                if eff_mode == "dense_rerank":
+                    if self._dense_partitions is not None:
+                        assert sub_part_qs is not None
+                        di_s, ds_s, sub_potas = self._search_dense_partitions(
+                            sub_part_qs,
+                            k=stage_k,
+                            rerank_top_r=max(self.dense_rerank_top_r, stage_k),
+                            agg=eff_agg,
+                            hybrid_alpha=eff_alpha,
+                            query_vector_space=eff_q_vs,
+                            q_neg=sub_q_neg,
+                            neg_weight=neg_weight,
+                            neg_agg=neg_agg,
+                            query_bits=query_bits,
+                            prune_mode=prune_mode,
+                            siftmax_t_sigma=siftmax_t_sigma,
+                            global_bool_mask=global_bool_mask,
+                            potas_config=eff_potas_cfg,
+                            potas_calibrator=eff_potas_cal,
+                            potas_target_partition=eff_potas_tgt,
+                            potas_dedup_policy=eff_potas_dedup,
+                            potas_candidate_k=eff_potas_cand_k,
+                            potas_update_state=update_state,
+                        )
+                    else:
+                        di_s, ds_s = self._search_vector_index(
+                            self.dense_index,
+                            sub_q_arr,
+                            k=stage_k,
+                            rerank_top_r=max(self.dense_rerank_top_r, stage_k),
+                            agg=eff_agg,
+                            hybrid_alpha=eff_alpha,
+                            query_vector_space=eff_q_vs,
+                            use_metal=self.dense_use_metal,
+                            dense_rerank_k=self.dense_rerank_k,
+                            dense_nprobe=self.dense_nprobe,
+                            dispatch=self._dense_dispatch,
+                            q_neg=sub_q_neg,
+                            neg_weight=neg_weight,
+                            neg_agg=neg_agg,
+                            query_bits=query_bits,
+                            prune_mode=prune_mode,
+                            siftmax_t_sigma=siftmax_t_sigma,
+                            allow_mask=global_bool_mask,
+                        )
+                else:
+                    ms_idx_obj = self._effective_maxsim_index()
+                    ms_dispatch = self._effective_maxsim_dispatch()
+                    ms_agg: WindowAgg = agg if agg is not None else "maxsim"
+                    if self._dense_partitions is not None and self.maxsim_index is None:
+                        assert sub_part_qs is not None
+                        di_s, ds_s, sub_potas = self._search_dense_partitions(
+                            sub_part_qs,
+                            k=stage_k,
+                            rerank_top_r=max(self.dense_rerank_top_r, stage_k),
+                            agg=ms_agg,
+                            hybrid_alpha=eff_alpha,
+                            query_vector_space=eff_q_vs,
+                            q_neg=sub_q_neg,
+                            neg_weight=neg_weight,
+                            neg_agg=neg_agg,
+                            query_bits=query_bits,
+                            prune_mode=prune_mode,
+                            siftmax_t_sigma=siftmax_t_sigma,
+                            global_bool_mask=global_bool_mask,
+                            potas_config=eff_potas_cfg,
+                            potas_calibrator=eff_potas_cal,
+                            potas_target_partition=eff_potas_tgt,
+                            potas_dedup_policy=eff_potas_dedup,
+                            potas_candidate_k=eff_potas_cand_k,
+                            potas_update_state=update_state,
+                        )
+                    else:
+                        di_s, ds_s = self._search_vector_index(
+                            ms_idx_obj,
+                            sub_q_arr,
+                            k=stage_k,
+                            rerank_top_r=max(self.dense_rerank_top_r, stage_k),
+                            agg=ms_agg,
+                            hybrid_alpha=eff_alpha,
+                            query_vector_space=eff_ms_q_vs,
+                            use_metal=self.dense_use_metal,
+                            dense_rerank_k=self.dense_rerank_k,
+                            dense_nprobe=self.dense_nprobe,
+                            dispatch=ms_dispatch,
+                            q_neg=sub_q_neg,
+                            neg_weight=neg_weight,
+                            neg_agg=neg_agg,
+                            query_bits=query_bits,
+                            prune_mode=prune_mode,
+                            siftmax_t_sigma=siftmax_t_sigma,
+                            allow_mask=global_bool_mask,
+                        )
+                return di_s, ds_s, sub_potas
+
+            stage1_k = prior_oversample_k(base_pool, self.num_docs) if _pre_rerank_stage1 else base_pool
             eff_d_k = min(
                 self.num_docs,
-                max(base_pool, self.margin_gap_rank + 1) if need_margin else base_pool,
+                max(stage1_k, self.margin_gap_rank + 1) if need_margin else stage1_k,
             )
+            d_idx, d_sc, potas_results = _fetch_dense_stage1(q_arr, part_qs, q_neg_arr, eff_d_k, eff_potas_update)
             if eff_mode == "dense_rerank":
-                if self._dense_partitions is not None:
-                    assert part_qs is not None
-                    d_idx, d_sc, potas_results = self._search_dense_partitions(
-                        part_qs,
-                        k=eff_d_k,
-                        rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
-                        agg=eff_agg,
-                        hybrid_alpha=eff_alpha,
-                        query_vector_space=eff_q_vs,
-                        q_neg=q_neg_arr,
-                        neg_weight=neg_weight,
-                        neg_agg=neg_agg,
-                        query_bits=query_bits,
-                        prune_mode=prune_mode,
-                        siftmax_t_sigma=siftmax_t_sigma,
-                        global_bool_mask=global_bool_mask,
-                        potas_config=eff_potas_cfg,
-                        potas_calibrator=eff_potas_cal,
-                        potas_target_partition=eff_potas_tgt,
-                        potas_dedup_policy=eff_potas_dedup,
-                        potas_candidate_k=eff_potas_cand_k,
-                        potas_update_state=eff_potas_update,
-                    )
-                else:
-                    d_idx, d_sc = self._search_vector_index(
-                        self.dense_index,
-                        q_arr,
-                        k=eff_d_k,
-                        rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
-                        agg=eff_agg,
-                        hybrid_alpha=eff_alpha,
-                        query_vector_space=eff_q_vs,
-                        use_metal=self.dense_use_metal,
-                        dense_rerank_k=self.dense_rerank_k,
-                        dense_nprobe=self.dense_nprobe,
-                        dispatch=self._dense_dispatch,
-                        q_neg=q_neg_arr,
-                        neg_weight=neg_weight,
-                        neg_agg=neg_agg,
-                        query_bits=query_bits,
-                        prune_mode=prune_mode,
-                        siftmax_t_sigma=siftmax_t_sigma,
-                        allow_mask=global_bool_mask,
-                    )
                 if self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
                 else:
@@ -5216,53 +6195,6 @@ class HybridRetrievalPipeline:
                         if valid_cnt <= 1:
                             esc_mask[qi] = True
             else:
-                ms_idx_obj = self._effective_maxsim_index()
-                ms_dispatch = self._effective_maxsim_dispatch()
-                ms_agg: WindowAgg = agg if agg is not None else "maxsim"
-                if self._dense_partitions is not None and self.maxsim_index is None:
-                    assert part_qs is not None
-                    d_idx, d_sc, potas_results = self._search_dense_partitions(
-                        part_qs,
-                        k=eff_d_k,
-                        rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
-                        agg=ms_agg,
-                        hybrid_alpha=eff_alpha,
-                        query_vector_space=eff_q_vs,
-                        q_neg=q_neg_arr,
-                        neg_weight=neg_weight,
-                        neg_agg=neg_agg,
-                        query_bits=query_bits,
-                        prune_mode=prune_mode,
-                        siftmax_t_sigma=siftmax_t_sigma,
-                        global_bool_mask=global_bool_mask,
-                        potas_config=eff_potas_cfg,
-                        potas_calibrator=eff_potas_cal,
-                        potas_target_partition=eff_potas_tgt,
-                        potas_dedup_policy=eff_potas_dedup,
-                        potas_candidate_k=eff_potas_cand_k,
-                        potas_update_state=eff_potas_update,
-                    )
-                else:
-                    d_idx, d_sc = self._search_vector_index(
-                        ms_idx_obj,
-                        q_arr,
-                        k=eff_d_k,
-                        rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
-                        agg=ms_agg,
-                        hybrid_alpha=eff_alpha,
-                        query_vector_space=eff_ms_q_vs,
-                        use_metal=self.dense_use_metal,
-                        dense_rerank_k=self.dense_rerank_k,
-                        dense_nprobe=self.dense_nprobe,
-                        dispatch=ms_dispatch,
-                        q_neg=q_neg_arr,
-                        neg_weight=neg_weight,
-                        neg_agg=neg_agg,
-                        query_bits=query_bits,
-                        prune_mode=prune_mode,
-                        siftmax_t_sigma=siftmax_t_sigma,
-                        allow_mask=global_bool_mask,
-                    )
                 if eff_mode == "maxsim_rerank" and self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
                 else:
@@ -5279,36 +6211,87 @@ class HybridRetrievalPipeline:
                         if valid_cnt <= 1:
                             esc_mask[qi] = True
 
+            row_dense_legs: list[tuple[np.ndarray, np.ndarray]] = [(d_idx[qi], d_sc[qi]) for qi in range(q_n)]
+            row_raw_pairs: list[tuple[np.ndarray, np.ndarray] | None] = [None] * q_n
+            if _pre_rerank_stage1:
+                pool_idx, pool_sc, raw_idx, raw_sc = self._apply_pre_rerank_stage1(d_idx, d_sc, base_pool)
+                if raw_idx is not None and raw_sc is not None:
+                    row_raw_pairs = [(raw_idx[qi], raw_sc[qi]) for qi in range(q_n)]
+                if self.dedup is not None and stage1_k < self.num_docs:
+                    short = np.count_nonzero(pool_idx >= 0, axis=1) < base_pool
+                    saturated = np.count_nonzero(d_idx >= 0, axis=1) >= eff_d_k
+                    retry_rows = np.flatnonzero(short & saturated)
+                    merged_potas = list(potas_results)
+                    while retry_rows.size > 0 and stage1_k < self.num_docs:
+                        stage1_k = min(self.num_docs, stage1_k * 4)
+                        cur_d_k = min(
+                            self.num_docs,
+                            max(stage1_k, self.margin_gap_rank + 1) if need_margin else stage1_k,
+                        )
+                        sub_q_arr = q_arr[retry_rows]
+                        sub_part_qs = [qp[retry_rows] for qp in part_qs] if part_qs is not None else None
+                        sub_q_neg = q_neg_arr[retry_rows] if q_neg_arr is not None else None
+                        sub_di, sub_ds, sub_potas = _fetch_dense_stage1(
+                            sub_q_arr, sub_part_qs, sub_q_neg, cur_d_k, False
+                        )
+                        sub_pi, sub_ps, sub_ri, sub_rs = self._apply_pre_rerank_stage1(
+                            sub_di, sub_ds, base_pool
+                        )
+                        pool_idx[retry_rows] = sub_pi
+                        pool_sc[retry_rows] = sub_ps
+                        for pos, orig_i in enumerate(retry_rows.tolist()):
+                            row_dense_legs[orig_i] = (sub_di[pos], sub_ds[pos])
+                            if sub_ri is not None and sub_rs is not None:
+                                row_raw_pairs[orig_i] = (sub_ri[pos], sub_rs[pos])
+                            if len(merged_potas) == q_n and len(sub_potas) == int(retry_rows.size):
+                                merged_potas[orig_i] = sub_potas[pos]
+                        sub_short = np.count_nonzero(sub_pi >= 0, axis=1) < base_pool
+                        sub_sat = np.count_nonzero(sub_di >= 0, axis=1) >= cur_d_k
+                        retry_rows = retry_rows[sub_short & sub_sat]
+                    potas_results = merged_potas
+            else:
+                pool_idx, pool_sc = d_idx, d_sc
+
             batch_choice_jobs: list[tuple[int, list[tuple[int, float]], dict[int, tuple[int, float]], list[dict[str, Any]]]] = []
             use_batch_genrm = isinstance(reranker, GenRMRerankFusion) and q_n > 1
             for qi in range(q_n):
-                pool_scores: list[tuple[int, float]] = []
-                d_rank_map: dict[int, tuple[int, float]] = {}
-                for r_pos, (di_raw, sc_raw) in enumerate(zip(d_idx[qi].tolist(), d_sc[qi].tolist(), strict=True), start=1):
-                    if di_raw >= 0:
-                        di_int = int(di_raw)
-                        sc_f = float(sc_raw)
-                        d_rank_map[di_int] = (r_pos, sc_f)
-                        pool_scores.append((di_int, sc_f))
+                pool_scores: list[tuple[int, float]] = [
+                    (int(di_raw), float(sc_raw))
+                    for di_raw, sc_raw in zip(pool_idx[qi].tolist(), pool_sc[qi].tolist(), strict=True)
+                    if di_raw >= 0
+                ]
                 if not pool_scores:
                     continue
+                d_rank_map: dict[int, tuple[int, float]] = {}
+                if collect_details:
+                    leg_di, leg_ds = row_dense_legs[qi]
+                    for r_pos, (di_raw, sc_raw) in enumerate(
+                        zip(leg_di.tolist(), leg_ds.tolist(), strict=True), start=1
+                    ):
+                        if di_raw >= 0:
+                            d_rank_map[int(di_raw)] = (r_pos, float(sc_raw))
                 if not bool(esc_mask[qi]):
                     take = min(eff_k, len(pool_scores))
                     out_idx[qi, :take] = [di for di, _ in pool_scores[:take]]
                     out_sc[qi, :take] = np.asarray([sc for _, sc in pool_scores[:take]], dtype=np.float32)
                     if collect_details:
-                        details[qi] = [
+                        bypass_hits = [
                             HybridSearchHit(
                                 doc_idx=di,
                                 doc_id=self.doc_ids[di],
                                 score=float(sc),
                                 rrf_score=0.0,
-                                dense_score=float(sc),
-                                dense_rank=pos + 1,
+                                dense_score=d_rank_map[di][1] if di in d_rank_map else float(sc),
+                                dense_rank=d_rank_map[di][0] if di in d_rank_map else pos + 1,
                                 rerank_decision="margin_bypass",
                             )
                             for pos, (di, sc) in enumerate(pool_scores[:take])
                         ]
+                        details[qi] = (
+                            self._attach_stage1_hit_meta(bypass_hits, row_raw_pairs[qi])
+                            if _pre_rerank_stage1
+                            else bypass_hits
+                        )
                     continue
                 if use_batch_genrm:
                     rerank_pool = [int(di) for di, _ in pool_scores[:eff_rr_k]]
@@ -5335,7 +6318,11 @@ class HybridRetrievalPipeline:
                 out_idx[qi, :take] = r_ids
                 out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
                 if collect_details:
-                    details[qi] = r_hits
+                    details[qi] = (
+                        self._attach_stage1_hit_meta(r_hits, row_raw_pairs[qi])
+                        if _pre_rerank_stage1
+                        else r_hits
+                    )
             if batch_choice_jobs:
                 batched_cards = reranker.rerank_batch(
                     queries=[q_list[qi] for qi, _, _, _ in batch_choice_jobs],
@@ -5362,7 +6349,11 @@ class HybridRetrievalPipeline:
                     out_idx[qi, :take] = r_ids
                     out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
                     if collect_details:
-                        details[qi] = r_hits
+                        details[qi] = (
+                            self._attach_stage1_hit_meta(r_hits, row_raw_pairs[qi])
+                            if _pre_rerank_stage1
+                            else r_hits
+                        )
             return out_idx, out_sc, details, potas_results
 
         need_hybrid_margin = (
@@ -5370,71 +6361,201 @@ class HybridRetrievalPipeline:
             and self.rerank_margin_threshold is not None
             and self.allow_hybrid_r1_agree_bypass
         )
-        req_d_k = max(
-            base_pool,
-            _validate_positive_int(self.dense_top_k if dense_top_k is None else dense_top_k, "dense_top_k"),
+        cfg_d_k = _validate_positive_int(self.dense_top_k if dense_top_k is None else dense_top_k, "dense_top_k")
+        cfg_b_k = _validate_positive_int(self.bm25_top_k if bm25_top_k is None else bm25_top_k, "bm25_top_k")
+
+        def _fetch_hybrid_legs(
+            sub_q_list: list[str],
+            sub_q_arr: np.ndarray,
+            sub_part_qs: list[np.ndarray] | None,
+            sub_q_neg: np.ndarray | None,
+            stage_pool_k: int,
+            update_state: bool,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[MultiMergedTopKResult]]:
+            sub_q_n = len(sub_q_list)
+            req_d = max(stage_pool_k, cfg_d_k)
+            if need_hybrid_margin:
+                req_d = max(req_d, self.margin_gap_rank + 1)
+            cur_d_k = min(self.num_docs, req_d)
+            cur_b_k = min(self.num_docs, max(stage_pool_k, cfg_b_k))
+
+            def bm25_stage() -> _Bm25StageResult:
+                return self._search_bm25_stage(
+                    sub_q_list,
+                    k=cur_b_k,
+                    positive_only=True,
+                    agg=eff_agg,
+                    hybrid_alpha=eff_alpha,
+                    allowed_docs=allowed_docs,
+                    allow_bitset=allow_bitset,
+                )
+
+            bm25_job = (
+                _submit_bm25_overlap(bm25_stage)
+                if self._bm25_overlap_eligible(
+                    sub_q_n,
+                    sub_q_arr,
+                    sub_part_qs,
+                    filtered=global_bool_mask is not None,
+                    has_q_neg=sub_q_neg is not None,
+                )
+                else None
+            )
+            sub_potas: list[MultiMergedTopKResult] = []
+            try:
+                if self._dense_partitions is not None:
+                    assert sub_part_qs is not None
+                    di_s, ds_s, sub_potas = self._search_dense_partitions(
+                        sub_part_qs,
+                        k=cur_d_k,
+                        rerank_top_r=max(self.dense_rerank_top_r, cur_d_k),
+                        agg=eff_agg,
+                        hybrid_alpha=eff_alpha,
+                        query_vector_space=eff_q_vs,
+                        q_neg=sub_q_neg,
+                        neg_weight=neg_weight,
+                        neg_agg=neg_agg,
+                        query_bits=query_bits,
+                        prune_mode=prune_mode,
+                        siftmax_t_sigma=siftmax_t_sigma,
+                        global_bool_mask=global_bool_mask,
+                        potas_config=eff_potas_cfg,
+                        potas_calibrator=eff_potas_cal,
+                        potas_target_partition=eff_potas_tgt,
+                        potas_dedup_policy=eff_potas_dedup,
+                        potas_candidate_k=eff_potas_cand_k,
+                        potas_update_state=update_state,
+                    )
+                else:
+                    di_s, ds_s = self._search_vector_index(
+                        self.dense_index,
+                        sub_q_arr,
+                        k=cur_d_k,
+                        rerank_top_r=max(self.dense_rerank_top_r, cur_d_k),
+                        agg=eff_agg,
+                        hybrid_alpha=eff_alpha,
+                        query_vector_space=eff_q_vs,
+                        use_metal=self.dense_use_metal,
+                        dense_rerank_k=self.dense_rerank_k,
+                        dense_nprobe=self.dense_nprobe,
+                        dispatch=self._dense_dispatch,
+                        q_neg=sub_q_neg,
+                        neg_weight=neg_weight,
+                        neg_agg=neg_agg,
+                        query_bits=query_bits,
+                        prune_mode=prune_mode,
+                        siftmax_t_sigma=siftmax_t_sigma,
+                        allow_mask=global_bool_mask,
+                    )
+                if bm25_job is not None:
+                    bi_s, bs_s = bm25_job.result()
+            except BaseException:
+                if bm25_job is not None:
+                    # The first error wins (the dense one, as in serial order); never return while keyword
+                    # work still runs. A job the worker has not started is cancelled instead.
+                    bm25_job.cancel()
+                    wait_futures([bm25_job])
+                raise
+            if bm25_job is None:
+                bi_s, bs_s = bm25_stage()
+            return di_s, ds_s, bi_s, bs_s, sub_potas
+
+        def _fuse_hybrid_arrays(
+            di_s: np.ndarray,
+            ds_s: np.ndarray,
+            bi_s: np.ndarray,
+            bs_s: np.ndarray,
+            fuse_k: int,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            sub_q_n = int(di_s.shape[0])
+            can_vec = (
+                di_s.ndim == 2
+                and bi_s.ndim == 2
+                and di_s.dtype.kind in ("i", "u")
+                and bi_s.dtype.kind in ("i", "u")
+                and di_s.dtype != np.uint64
+                and bi_s.dtype != np.uint64
+                and (sub_q_n >= 2 or (di_s.shape[1] + bi_s.shape[1]) >= 512)
+            )
+            if can_vec:
+                if eff_fusion_mode == "rrf":
+                    return _rrf_fuse_2way_arrays(
+                        di_s,
+                        bi_s,
+                        rrf_k=self.rrf_k,
+                        w_d=self.dense_weight,
+                        w_b=self.bm25_weight,
+                        top_k=fuse_k,
+                    )
+                w_sum = math.fsum((self.dense_weight, self.bm25_weight))
+                return _tmm_cc_fuse_2way_arrays(
+                    di_s,
+                    ds_s,
+                    bi_s,
+                    bs_s,
+                    nw_d=self.dense_weight / w_sum,
+                    nw_b=self.bm25_weight / w_sum,
+                    tmin_d=None,
+                    tmin_b=0.0,
+                    top_k=fuse_k,
+                    eps=1e-12,
+                )
+            f_i = np.full((sub_q_n, fuse_k), -1, dtype=np.int32)
+            f_s = np.full((sub_q_n, fuse_k), -1e30, dtype=np.float64)
+            for row_i in range(sub_q_n):
+                if eff_fusion_mode == "rrf":
+                    fused_row = rrf_fuse(
+                        [di_s[row_i], bi_s[row_i]],
+                        rrf_k=self.rrf_k,
+                        weights=[self.dense_weight, self.bm25_weight],
+                        top_k=fuse_k,
+                    )
+                else:
+                    fused_row = tmm_cc_fuse(
+                        [(di_s[row_i], ds_s[row_i]), (bi_s[row_i], bs_s[row_i])],
+                        weights=[self.dense_weight, self.bm25_weight],
+                        top_k=fuse_k,
+                        theoretical_mins=(None, 0.0),
+                    )
+                for p, (di_v, sc_v) in enumerate(fused_row[:fuse_k]):
+                    f_i[row_i, p] = int(di_v)
+                    f_s[row_i, p] = float(sc_v)
+            return f_i, f_s
+
+        stage1_k = (
+            prior_oversample_k(base_pool, self.num_docs)
+            if (reranker is not None and _pre_rerank_stage1)
+            else base_pool
         )
-        if need_hybrid_margin:
-            req_d_k = max(req_d_k, self.margin_gap_rank + 1)
-        eff_d_k = min(self.num_docs, req_d_k)
-        eff_b_k = min(
-            self.num_docs,
-            max(base_pool, _validate_positive_int(self.bm25_top_k if bm25_top_k is None else bm25_top_k, "bm25_top_k")),
+        d_idx, d_sc, b_idx, b_sc, potas_results = _fetch_hybrid_legs(
+            q_list, q_arr, part_qs, q_neg_arr, stage1_k, eff_potas_update
         )
 
-        if self._dense_partitions is not None:
-            assert part_qs is not None
-            d_idx, d_sc, potas_results = self._search_dense_partitions(
-                part_qs,
-                k=eff_d_k,
-                rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
-                agg=eff_agg,
-                hybrid_alpha=eff_alpha,
-                query_vector_space=eff_q_vs,
-                q_neg=q_neg_arr,
-                neg_weight=neg_weight,
-                neg_agg=neg_agg,
-                query_bits=query_bits,
-                prune_mode=prune_mode,
-                siftmax_t_sigma=siftmax_t_sigma,
-                global_bool_mask=global_bool_mask,
-                potas_config=eff_potas_cfg,
-                potas_calibrator=eff_potas_cal,
-                potas_target_partition=eff_potas_tgt,
-                potas_dedup_policy=eff_potas_dedup,
-                potas_candidate_k=eff_potas_cand_k,
-                potas_update_state=eff_potas_update,
-            )
-        else:
-            d_idx, d_sc = self._search_vector_index(
-                self.dense_index,
-                q_arr,
-                k=eff_d_k,
-                rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
-                agg=eff_agg,
-                hybrid_alpha=eff_alpha,
-                query_vector_space=eff_q_vs,
-                use_metal=self.dense_use_metal,
-                dense_rerank_k=self.dense_rerank_k,
-                dense_nprobe=self.dense_nprobe,
-                dispatch=self._dense_dispatch,
-                q_neg=q_neg_arr,
-                neg_weight=neg_weight,
-                neg_agg=neg_agg,
-                query_bits=query_bits,
-                prune_mode=prune_mode,
-                siftmax_t_sigma=siftmax_t_sigma,
-                allow_mask=global_bool_mask,
-            )
-        b_idx, b_sc = self._search_bm25_stage(
-            q_list,
-            k=eff_b_k,
-            positive_only=True,
-            agg=eff_agg,
-            hybrid_alpha=eff_alpha,
-            allowed_docs=allowed_docs,
-            allow_bitset=allow_bitset,
-        )
+        # Fast path: plain hybrid fusion without reranker or detailed provenance.
+        if reranker is None and not collect_details:
+            if q_n >= 2 or (d_idx.shape[1] + b_idx.shape[1]) >= 512:
+                f_ids, f_sc64 = _fuse_hybrid_arrays(d_idx, d_sc, b_idx, b_sc, eff_k)
+                return f_ids.astype(np.int32, copy=False), f_sc64.astype(np.float32), details, potas_results
+            # B=1 small pool: run scalar fusion directly into out_idx/out_sc and skip dead rank maps.
+            for qi in range(q_n):
+                if eff_fusion_mode == "rrf":
+                    fused = rrf_fuse(
+                        [d_idx[qi], b_idx[qi]],
+                        rrf_k=self.rrf_k,
+                        weights=[self.dense_weight, self.bm25_weight],
+                        top_k=eff_k,
+                    )
+                else:
+                    fused = tmm_cc_fuse(
+                        [(d_idx[qi], d_sc[qi]), (b_idx[qi], b_sc[qi])],
+                        weights=[self.dense_weight, self.bm25_weight],
+                        top_k=eff_k,
+                        theoretical_mins=(None, 0.0),
+                    )
+                for pos, (di, fused_sc) in enumerate(fused[:eff_k]):
+                    out_idx[qi, pos] = int(di)
+                    out_sc[qi, pos] = np.float32(fused_sc)
+            return out_idx, out_sc, details, potas_results
 
         # Pareto margin + Dense/BM25 rank-1 consensus rerank bypass (fs-83k9):
         # Strictly no-op when self.rerank_margin_threshold is None or opt-out is disabled.
@@ -5446,6 +6567,53 @@ class HybridRetrievalPipeline:
                 margin_threshold=float(self.rerank_margin_threshold),
                 margin_gap_rank=self.margin_gap_rank,
             )
+
+        fused_ids, fused_sc64 = _fuse_hybrid_arrays(d_idx, d_sc, b_idx, b_sc, stage1_k)
+        row_stage_legs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+            (d_idx[qi], d_sc[qi], b_idx[qi], b_sc[qi]) for qi in range(q_n)
+        ]
+        row_raw_pairs_h: list[tuple[np.ndarray, np.ndarray] | None] = [None] * q_n
+        if reranker is not None and _pre_rerank_stage1:
+            pool_ids, pool_sc_f32, raw_idx_h, raw_sc_h = self._apply_pre_rerank_stage1(
+                fused_ids, fused_sc64.astype(np.float32), base_pool
+            )
+            if raw_idx_h is not None and raw_sc_h is not None:
+                row_raw_pairs_h = [(raw_idx_h[qi], raw_sc_h[qi]) for qi in range(q_n)]
+            if self.dedup is not None and stage1_k < self.num_docs:
+                short = np.count_nonzero(pool_ids >= 0, axis=1) < base_pool
+                saturated = np.count_nonzero(fused_ids >= 0, axis=1) >= stage1_k
+                retry_rows = np.flatnonzero(short & saturated)
+                merged_potas = list(potas_results)
+                while retry_rows.size > 0 and stage1_k < self.num_docs:
+                    stage1_k = min(self.num_docs, stage1_k * 4)
+                    sub_q_list = [q_list[i] for i in retry_rows.tolist()]
+                    sub_q_arr = q_arr[retry_rows]
+                    sub_part_qs = [qp[retry_rows] for qp in part_qs] if part_qs is not None else None
+                    sub_q_neg = q_neg_arr[retry_rows] if q_neg_arr is not None else None
+                    sub_di, sub_ds, sub_bi, sub_bs, sub_potas = _fetch_hybrid_legs(
+                        sub_q_list, sub_q_arr, sub_part_qs, sub_q_neg, stage1_k, False
+                    )
+                    sub_fi, sub_fs64 = _fuse_hybrid_arrays(sub_di, sub_ds, sub_bi, sub_bs, stage1_k)
+                    sub_pi, sub_ps, sub_ri, sub_rs = self._apply_pre_rerank_stage1(
+                        sub_fi, sub_fs64.astype(np.float32), base_pool
+                    )
+                    pool_ids[retry_rows] = sub_pi
+                    pool_sc_f32[retry_rows] = sub_ps
+                    for pos, orig_i in enumerate(retry_rows.tolist()):
+                        row_stage_legs[orig_i] = (sub_di[pos], sub_ds[pos], sub_bi[pos], sub_bs[pos])
+                        if sub_ri is not None and sub_rs is not None:
+                            row_raw_pairs_h[orig_i] = (sub_ri[pos], sub_rs[pos])
+                        if len(merged_potas) == q_n and len(sub_potas) == int(retry_rows.size):
+                            merged_potas[orig_i] = sub_potas[pos]
+                    sub_short = np.count_nonzero(sub_pi >= 0, axis=1) < base_pool
+                    sub_sat = np.count_nonzero(sub_fi >= 0, axis=1) >= stage1_k
+                    retry_rows = retry_rows[sub_short & sub_sat]
+                potas_results = merged_potas
+            fused_row_ids = pool_ids
+            fused_row_sc = pool_sc_f32.astype(np.float64)
+        else:
+            fused_row_ids = fused_ids
+            fused_row_sc = fused_sc64
 
         use_batch_hybrid_genrm = isinstance(reranker, GenRMRerankFusion) and q_n > 1
         hybrid_batch_jobs: list[
@@ -5459,37 +6627,28 @@ class HybridRetrievalPipeline:
         ] = []
 
         for qi in range(q_n):
-            d_row_ids = d_idx[qi]
-            d_row_sc = d_sc[qi]
-            b_row_ids = b_idx[qi]
-            b_row_sc = b_sc[qi]
-
-            if eff_fusion_mode == "rrf":
-                fused = rrf_fuse(
-                    [d_row_ids, b_row_ids],
-                    rrf_k=self.rrf_k,
-                    weights=[self.dense_weight, self.bm25_weight],
-                    top_k=base_pool,
-                )
-            else:
-                fused = tmm_cc_fuse(
-                    [(d_row_ids, d_row_sc), (b_row_ids, b_row_sc)],
-                    weights=[self.dense_weight, self.bm25_weight],
-                    top_k=base_pool,
-                    theoretical_mins=(None, 0.0),
-                )
+            d_row_ids, d_row_sc, b_row_ids, b_row_sc = row_stage_legs[qi]
+            fused = [
+                (int(di_v), float(sc_v))
+                for di_v, sc_v in zip(fused_row_ids[qi].tolist(), fused_row_sc[qi].tolist(), strict=True)
+                if di_v >= 0
+            ]
             if not fused:
                 continue
 
-            d_rank_map = {}
-            for r_pos, (di_raw, sc_raw) in enumerate(zip(d_row_ids.tolist(), d_row_sc.tolist(), strict=True), start=1):
-                if di_raw >= 0:
-                    d_rank_map[int(di_raw)] = (r_pos, float(sc_raw))
-
+            d_rank_map: dict[int, tuple[int, float]] = {}
             b_rank_map: dict[int, tuple[int, float]] = {}
-            for r_pos, (di_raw, sc_raw) in enumerate(zip(b_row_ids.tolist(), b_row_sc.tolist(), strict=True), start=1):
-                if di_raw >= 0:
-                    b_rank_map[int(di_raw)] = (r_pos, float(sc_raw))
+            if collect_details:
+                for r_pos, (di_raw, sc_raw) in enumerate(
+                    zip(d_row_ids.tolist(), d_row_sc.tolist(), strict=True), start=1
+                ):
+                    if di_raw >= 0:
+                        d_rank_map[int(di_raw)] = (r_pos, float(sc_raw))
+                for r_pos, (di_raw, sc_raw) in enumerate(
+                    zip(b_row_ids.tolist(), b_row_sc.tolist(), strict=True), start=1
+                ):
+                    if di_raw >= 0:
+                        b_rank_map[int(di_raw)] = (r_pos, float(sc_raw))
 
             if reranker is None:
                 take = min(eff_k, len(fused))
@@ -5571,6 +6730,8 @@ class HybridRetrievalPipeline:
                                     fusion_mode=hit_fusion_mode,
                                 )
                             )
+                    if collect_details and _pre_rerank_stage1:
+                        details[qi] = self._attach_stage1_hit_meta(details[qi], row_raw_pairs_h[qi])
                     continue
 
             if use_batch_hybrid_genrm:
@@ -5600,9 +6761,9 @@ class HybridRetrievalPipeline:
             out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
             if collect_details:
                 if eff_fusion_mode == "rrf":
-                    details[qi] = r_hits
+                    cur_hits = r_hits
                 else:
-                    details[qi] = [
+                    cur_hits = [
                         HybridSearchHit(
                             doc_idx=h.doc_idx,
                             doc_id=h.doc_id,
@@ -5625,6 +6786,11 @@ class HybridRetrievalPipeline:
                         )
                         for h in r_hits
                     ]
+                details[qi] = (
+                    self._attach_stage1_hit_meta(cur_hits, row_raw_pairs_h[qi])
+                    if _pre_rerank_stage1
+                    else cur_hits
+                )
 
         if hybrid_batch_jobs and reranker is not None:
             batched_cards = reranker.rerank_batch(
@@ -5653,9 +6819,9 @@ class HybridRetrievalPipeline:
                 out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
                 if collect_details:
                     if eff_fusion_mode == "rrf":
-                        details[qi] = r_hits
+                        cur_hits = r_hits
                     else:
-                        details[qi] = [
+                        cur_hits = [
                             HybridSearchHit(
                                 doc_idx=h.doc_idx,
                                 doc_id=h.doc_id,
@@ -5678,6 +6844,11 @@ class HybridRetrievalPipeline:
                             )
                             for h in r_hits
                         ]
+                    details[qi] = (
+                        self._attach_stage1_hit_meta(cur_hits, row_raw_pairs_h[qi])
+                        if _pre_rerank_stage1
+                        else cur_hits
+                    )
 
         return out_idx, out_sc, details, potas_results
 
@@ -5715,13 +6886,15 @@ class HybridRetrievalPipeline:
         potas_update_state: bool | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
+        exact_scope: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Search and return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string)."""
+        """Search and return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string).
+
+        ``exact_scope`` selects which scoped aliases of ``exact_index`` may pin.
+        """
         try:
             eff_k = _validate_positive_int(k, "k")
-            eff_mode = self._resolve_mode(
-                "bm25" if mode == "auto" and query_vecs is None and partition_query_vecs is None else mode
-            )
+            eff_mode = self._resolve_mode(mode)
             eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
             was_single = isinstance(queries, str)
             q_list = [queries] if was_single else list(queries)
@@ -5757,6 +6930,7 @@ class HybridRetrievalPipeline:
             potas_update_state=potas_update_state,
             allow_ids=allow_ids,
             allow_mask=allow_mask,
+            exact_scope=exact_scope,
         )
         return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
 
@@ -5794,13 +6968,12 @@ class HybridRetrievalPipeline:
         potas_update_state: bool | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
+        exact_scope: str | None = None,
     ) -> list[HybridSearchHit] | list[list[HybridSearchHit]]:
         """Search and return rich :class:`HybridSearchHit` provenance records."""
         try:
             eff_k = _validate_positive_int(k, "k")
-            eff_mode = self._resolve_mode(
-                "bm25" if mode == "auto" and query_vecs is None and partition_query_vecs is None else mode
-            )
+            eff_mode = self._resolve_mode(mode)
             eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
             was_single = isinstance(queries, str)
             q_list = [queries] if was_single else list(queries)
@@ -5836,6 +7009,7 @@ class HybridRetrievalPipeline:
             potas_update_state=potas_update_state,
             allow_ids=allow_ids,
             allow_mask=allow_mask,
+            exact_scope=exact_scope,
         )
         return details[0] if was_single else details
 
@@ -5875,6 +7049,7 @@ __all__ = [
     "VALID_RETRIEVAL_MODES",
     "build_contextual_subchunk_index",
     "compute_margin_escalation_mask",
+    "rejoin_linebreak_hyphens",
     "rrf_fuse",
     "rrf_fuse_batch",
     "split_subchunk_spans",

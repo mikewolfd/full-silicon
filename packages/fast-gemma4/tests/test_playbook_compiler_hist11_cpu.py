@@ -1,3 +1,4 @@
+"""Pure-CPU contract, Dead-End Row 58 bypass, and parity tests for `playbook_compiler.extract_teacher_topk_logits` (`fs-bua3`)."""
 
 from __future__ import annotations
 
@@ -81,6 +82,7 @@ def test_extract_teacher_topk_row58_bypass_and_sorted_parity_cpu(
     model = _ZeroLayerMockGemma4(vocab=2048, d=16, seed=101)
     rng = np.random.default_rng(7)
 
+    # T==1 and T==8 answer spans MUST strictly bypass Hist11Exact (Dead-End Row 58)
     for n_ans in (1, 8):
         full_ids = rng.integers(0, 2048, size=4 + n_ans).tolist()
         out = pc.extract_teacher_topk_logits(model, full_ids, prompt_len=4, top_k=32, chunk_size=64)

@@ -1,4 +1,12 @@
-'Pure-CPU unit tests for'
+"""Pure-CPU unit tests for `fs-4v43` Apple Vision ANE escalation heuristics (`apple_vision.py`).
+
+Covers the three previously missed `ANE_NO_VLM` W3 patterns:
+  1. `old_scans/22.pdf` (`cols=3, multi_cell_bands=4` float 1-ULP boundary + cursive/Cyrillic garble)
+  2. `old_scans/7.pdf` (cursive handwritten letter with low-conf line, oversized irregular height, mixed Cyrillic)
+  3. `headers_footers/fe8c6edb...page_3.pdf` (sepia/aged full-page book scan with digitization watermark / figure gap)
+
+Plus clean printed prose, dark-background slides, monochrome scans, and `native_text=True` negative controls.
+"""
 
 from __future__ import annotations
 

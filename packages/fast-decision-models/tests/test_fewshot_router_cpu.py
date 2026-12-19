@@ -550,3 +550,4 @@ def test_predict_croq_1d_512d_empty_and_zero_oos_calibration_cpu() -> None:
         assert decs[1].locked_schema["properties"]["category"]["enum"] == sorted(decs[1].conformal_set)
     assert decs[2].status == "unusable_ocr" and decs[2].mode == "oos_review" and decs[2].predicted_label is None
     assert isinstance(decs[0].to_dict(), dict)
+

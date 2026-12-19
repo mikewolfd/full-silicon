@@ -1,4 +1,16 @@
-"""CPU unit tests for: opt-in `PrefixDiskStore` L2 SSD persistence in `FastGemma4Engine`."""
+"""CPU unit tests for `fs-w7x0`: opt-in `PrefixDiskStore` L2 SSD persistence in `FastGemma4Engine`.
+
+Verifies on real MLX mini Gemma-4 weights (`W=512`, `chunk_tokens=256`, `k_eq_v=False/True`):
+- 0.0 ULP KV + greedy decode logit/token parity across full SSD spill & RAM clear reload (exact & partial LCP)
+- Persistence-aware write-wear guard (unpinned Turn-1 `0 B` SSD write under both tight RAM & `"auto"`)
+- Explicit `pin_prefix_session()` & `prefix_disk_pin_sessions=True` 1st-turn spill (including under `"auto"`)
+- Unpinned 2nd-sighting spill on RAM eviction -> Turn-3 SSD reload
+- Restart persistence across fresh engine instances sharing `prefix_disk_dir`
+- Clean ANE worker/ring eviction coordination on disk spill (`0` spurious SSD reads/hits)
+- Over-RAM-budget single prefix chain linked-segment spill & `0.0 ULP` reload
+- Fail-closed CRC32 corruption recovery & `clear_prefix_cache(clear_disk=True)`
+- Zero-overhead `prefix_disk_dir=None` fast path & `prefix_tree_stats()["prefix_disk"]` telemetry
+"""
 
 from __future__ import annotations
 

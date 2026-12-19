@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import asdict
 import json
 import math
@@ -11,6 +13,7 @@ from pathlib import Path
 import sys
 import time
 from typing import Any, Sequence
+from uuid import uuid4
 
 import numpy as np
 from PIL import Image
@@ -27,11 +30,17 @@ from .markdown_struct import (
     validate_markdown,
 )
 from .paths import inspect_ocr_model_dir, resolve_ocr_model_dir, resolve_paths
-from .pipeline import FastOCR
+from .pipeline import (
+    FastOCR,
+    _supports_kwarg,
+    order_batch_by_structured_suffix_key,
+    structured_suffix_cache_key,
+)
 from .preprocess import (
     DEFAULT_MAX_PDF_PIXELS,
     build_qwen_vision_inputs,
     detect_ink_bbox,
+    render_pdf_pages,
     rotate_box_normalized,
     smart_resize_qwen,
 )
@@ -40,6 +49,117 @@ from .types import DEFAULT_TABLE_MODE, OCRBox, OCRLine, OCRResult, ZoomRecoverMo
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 _PDF_SUFFIXES = frozenset({".pdf"})
 _SUPPORTED_SUFFIXES = _IMAGE_SUFFIXES | _PDF_SUFFIXES
+_VALID_CLI_OUTPUT_FORMATS = frozenset({"markdown", "raw", "text"})
+_VALID_CLI_TABLE_MODES = frozenset({"hybrid", "gfm", "html"})
+_VALID_MANIFEST_KEYS = frozenset(
+    {"path", "input", "schema", "output_format", "table_mode", "strict_markdown_grammar"}
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed in batch manifest")
+
+
+def _load_batch_manifest(
+    manifest_path: str | Path,
+    *,
+    default_output_format: str,
+    default_table_mode: str,
+    default_strict_markdown_grammar: bool,
+) -> tuple[list[Path], list[Any], list[str], list[str], list[bool]]:
+    """Load a JSONL batch manifest with per-item path and optional schema/mode overrides."""
+    mpath = Path(manifest_path).expanduser()
+    if not mpath.is_file():
+        raise FileNotFoundError(f"Batch manifest does not exist: {mpath}")
+    paths: list[Path] = []
+    schemas: list[Any] = []
+    output_formats: list[str] = []
+    table_modes: list[str] = []
+    strict_markdown_grammars: list[bool] = []
+    base_dir = mpath.parent
+    for line_no, raw_line in enumerate(mpath.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"Invalid JSON on line {line_no} of batch manifest {mpath}: {exc}") from exc
+        if not isinstance(entry, dict):
+            raise ValueError(f"Line {line_no} of batch manifest {mpath} must be a JSON object")
+        unknown_keys = sorted(set(entry.keys()) - _VALID_MANIFEST_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"Batch manifest line {line_no} has unsupported key(s): {', '.join(unknown_keys)}"
+            )
+        if "path" in entry and "input" in entry:
+            raise ValueError(
+                f"Batch manifest line {line_no} must specify only one of 'path' or 'input', not both"
+            )
+        raw_path = entry.get("path", entry.get("input"))
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"Line {line_no} of batch manifest {mpath} requires a non-empty 'path' string")
+        clean_path = raw_path.strip()
+        cand = Path(clean_path).expanduser()
+        if not cand.is_file():
+            rel = base_dir / cand
+            if rel.is_file():
+                cand = rel
+            else:
+                raise FileNotFoundError(f"Batch manifest line {line_no} input path does not exist: {raw_path}")
+        raw_schema = entry.get("schema")
+        if raw_schema is not None:
+            if not isinstance(raw_schema, (dict, str)):
+                raise ValueError(
+                    f"Batch manifest line {line_no} schema must be a JSON object, JSON string, or .json path, got {type(raw_schema).__name__}"
+                )
+            if isinstance(raw_schema, str):
+                clean_schema = raw_schema.strip()
+                if not clean_schema:
+                    raise ValueError(f"Batch manifest line {line_no} schema string must be non-empty")
+                if clean_schema.lower().endswith(".json"):
+                    sc_cand = Path(clean_schema).expanduser()
+                    if sc_cand.is_file():
+                        raw_schema = sc_cand.read_text(encoding="utf-8")
+                    elif (base_dir / sc_cand).is_file():
+                        raw_schema = (base_dir / sc_cand).read_text(encoding="utf-8")
+                    else:
+                        raise FileNotFoundError(
+                            f"Batch manifest line {line_no} schema path does not exist: {raw_schema}"
+                        )
+                else:
+                    raw_schema = clean_schema
+                if not raw_schema.strip():
+                    raise ValueError(f"Batch manifest line {line_no} schema JSON content must be non-empty")
+                try:
+                    parsed_schema = json.loads(raw_schema, parse_constant=_reject_json_constant)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Batch manifest line {line_no} schema is not valid JSON: {exc}"
+                    ) from exc
+                if not isinstance(parsed_schema, dict):
+                    raise ValueError(
+                        f"Batch manifest line {line_no} schema JSON must decode to a JSON object, got {type(parsed_schema).__name__}"
+                    )
+        raw_fmt = entry.get("output_format", default_output_format)
+        if not isinstance(raw_fmt, str) or raw_fmt.strip().lower() not in _VALID_CLI_OUTPUT_FORMATS:
+            raise ValueError(f"Batch manifest line {line_no} has invalid output_format {raw_fmt!r}")
+        raw_tmode = entry.get("table_mode", default_table_mode)
+        if not isinstance(raw_tmode, str) or raw_tmode.strip().lower() not in _VALID_CLI_TABLE_MODES:
+            raise ValueError(f"Batch manifest line {line_no} has invalid table_mode {raw_tmode!r}")
+        raw_strict = entry.get("strict_markdown_grammar", default_strict_markdown_grammar)
+        if not isinstance(raw_strict, bool):
+            raise ValueError(
+                f"Batch manifest line {line_no} strict_markdown_grammar must be a bool, got {raw_strict!r}"
+            )
+        paths.append(cand)
+        schemas.append(raw_schema)
+        output_formats.append(raw_fmt.strip().lower())
+        table_modes.append(raw_tmode.strip().lower())
+        strict_markdown_grammars.append(raw_strict)
+    if not paths:
+        raise ValueError(f"Batch manifest contains no items: {mpath}")
+    return paths, schemas, output_formats, table_modes, strict_markdown_grammars
 
 
 def _resolve_input_paths(raw_inputs: Sequence[str]) -> list[Path]:
@@ -100,16 +220,26 @@ def _parse_cli_zoom_recover(raw: str) -> ZoomRecoverMode:
 
 
 def _parse_cli_max_error_rate(raw: str) -> float:
-    """Parse and validate `--max-error-rate` strictly in `(0, 1)` without eagerly importing MLX."""
+    """Parse and validate `--max-error-rate` as a positive finite float without eagerly importing MLX.
+
+    Exact upper-bound validation (`alpha < 1.0` for built-in calibration, or `alpha < bound_b`
+    for custom `--conformal-calibration` JSON) runs in `_validate_cli_conformal_args` and
+    `calibrate_conformal_escalation`.
+    """
+    if isinstance(raw, bool):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --max-error-rate value {raw!r}; expected a positive finite float"
+        )
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
         raise argparse.ArgumentTypeError(
-            f"Invalid --max-error-rate value {raw!r}; expected a float strictly in (0, 1)"
+            f"Invalid --max-error-rate value {raw!r}; expected a positive finite float"
         ) from exc
-    if not math.isfinite(val) or not (0.0 < val < 1.0):
+    if not math.isfinite(val) or val <= 0.0:
         raise argparse.ArgumentTypeError(
-            f"Invalid --max-error-rate value {raw!r}; must lie strictly in (0, 1) (e.g. 0.05, 0.10, 0.15, 0.20)"
+            f"Invalid --max-error-rate value {raw!r}; must be a positive finite float > 0 "
+            f"(in (0, 1) for built-in calibration, or (0, bound_b) with --conformal-calibration)"
         )
     return val
 
@@ -237,11 +367,27 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     p.add_argument(
         "--no-cross-page-suffix",
         action="store_true",
-        help="Disable per-PDF bounded cross-page SessionSuffixTree speculative drafting",
+        default=True,
+        help="Disable per-PDF bounded cross-page SessionSuffixTree speculative drafting (default; fs-xg7a)",
     )
     p.add_argument(
-        "--cross-page-suffix", dest="no_cross_page_suffix", action="store_false",
-        default=argparse.SUPPRESS, help="Enable cross-page suffix lookup within one PDF",
+        "--cross-page-suffix",
+        dest="no_cross_page_suffix",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Opt-in: enable per-PDF bounded cross-page SessionSuffixTree speculative drafting (fs-xg7a)",
+    )
+    p.add_argument(
+        "--reuse-batch-suffix",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in single-tenant (schema_hash, mode) SessionSuffixTree reuse across files "
+            "within one local batch run (fs-0a77/fs-xg7a; independent of per-PDF --cross-page-suffix; "
+            "multi-item batches auto-group contiguously by suffix key and restore exact input order; "
+            "JSON-schema / --strict-markdown-grammar suffix drafting runs on --batch-size 1, "
+            "while B>=2 rolling PLD applies to unconstrained table/document waves)"
+        ),
     )
     p.add_argument("--max-tokens", type=int, default=8192, help="Maximum generated tokens per page for VLM backend")
     p.add_argument("--vocab-size", type=int, default=None, help="Optional pruned output vocab size for VLM")
@@ -271,9 +417,9 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     )
     p.add_argument(
         "--gdn-state-mode",
-        choices=("auto", "fp32", "bf16", "int8_blk32"),
+        choices=("auto", "fp32", "bf16", "int8_blk32", "int8_ef4"),
         default=None,
-        help="Use the automatic memory policy or set a recurrent state format.",
+        help="GDN recurrent state mode ('auto' [default: fp32 at B<8 (<4 on <=28GB) else int8_ef4 with layer 0 fp32], 'fp32', 'bf16', 'int8_blk32', 'int8_ef4' [int8 + 4-bit error feedback, layer 0 fp32])",
     )
     p.add_argument(
         "--drop-white-patches",
@@ -315,7 +461,7 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     p.add_argument(
         "--escalate-qwen4",
         action="store_true",
-        help="Opt-in sequential hard-page escalation to Qwen4-35B-A3B 27L VLM after OvisOCR",
+        help="Opt-in sequential hard-page escalation to Qwen4-35B-A3B 27L VLM after OvisOCR (fs-xtav)",
     )
     p.add_argument(
         "--qwen4-model-dir",
@@ -339,11 +485,13 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         type=_parse_cli_max_error_rate,
         default=None,
         help=(
-            "Opt-in Split-Conformal Risk Control target unescalated error rate alpha in (0, 1) "
-            "for OvisOCR3 min_window_margin escalation (pair with --conformal-guarantee for "
-            "finite-sample PAC conditional risk control); supersedes heuristic escalation thresholds "
-            "(--qwen4-min-window-margin, low_conf_frac, mean_margin, word_disagree, mean_logprob) "
-            "with exact Split-CRC/PAC + truncation/loop escalation"
+            "Opt-in Conformal Risk Control target unescalated risk alpha > 0 "
+            "(strictly in (0, 1) for the built-in OvisOCR3-x4v table, or strictly in (0, bound_b) "
+            "with custom --conformal-calibration) for OvisOCR3 min_window_margin escalation "
+            "(pair with --conformal-guarantee for finite-sample PAC conditional or SCoRE-SDR batch "
+            "risk control); supersedes heuristic escalation thresholds (--qwen4-min-window-margin, "
+            "low_conf_frac, mean_margin, word_disagree, mean_logprob) with exact Split-CRC/PAC/SCoRE-SDR "
+            "+ truncation/loop escalation (fs-m03c, fs-dm3b, fs-f47d)"
         ),
     )
     p.add_argument(
@@ -362,8 +510,11 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
             "Conformal risk guarantee mode for --max-error-rate: "
             "'marginal_split_crc' (default; bounds unconditional E[L * 1[accepted]] <= alpha), "
             "'pac_conditional_rcps' (opt-in fixed-grid Clopper-Pearson/Hoeffding-KL PAC conditional "
-            "P(bad | accepted) <= alpha with prob >= 1 - delta), or "
-            "'pac_conditional_dkw' (opt-in distribution-free simultaneous Massart-DKW PAC guarantee)"
+            "P(bad | accepted) <= alpha with prob >= 1 - delta), "
+            "'pac_conditional_dkw' (opt-in distribution-free simultaneous Massart-DKW PAC guarantee), or "
+            "'score_sdr_ebh' (opt-in batch-adaptive SCoRE-SDR + e-BH for multi-page PDF packets; "
+            "bounds expected batch selective deployment risk E[bad_accepted / max(1, accepted)] <= alpha "
+            "without uniform concentration) (fs-dm3b, fs-f47d)"
         ),
     )
     p.add_argument(
@@ -378,7 +529,7 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     p.add_argument(
         "--prompt-first",
         action="store_true",
-        help="Opt-in shared-prefix prompt-first ordering for OvisOCR batches",
+        help="Opt-in shared-prefix prompt-first ordering for OvisOCR batches (fs-xzgh)",
     )
 
 
@@ -398,16 +549,25 @@ def _resolve_cli_model_arg(args: argparse.Namespace) -> str | None:
 def _validate_cli_conformal_args(args: argparse.Namespace) -> tuple[str, float]:
     """Validate CLI conformal flag combinations fail-closed and return `(guarantee, delta)`."""
     raw_max_err = getattr(args, "max_error_rate", None)
+    raw_cal_path = getattr(args, "conformal_calibration", None)
     raw_guarantee = getattr(args, "conformal_guarantee", None)
     raw_delta = getattr(args, "conformal_delta", None)
-    if getattr(args, "conformal_calibration", None) is not None and raw_max_err is None:
+    if raw_cal_path is not None and raw_max_err is None:
         raise ValueError("--conformal-calibration requires --max-error-rate to be set.")
     if raw_guarantee is not None and raw_max_err is None:
         raise ValueError("--conformal-guarantee requires --max-error-rate to be set.")
     if raw_delta is not None and raw_max_err is None:
         raise ValueError("--conformal-delta requires --max-error-rate to be set.")
+    if raw_max_err is not None:
+        if isinstance(raw_max_err, bool) or not math.isfinite(float(raw_max_err)) or float(raw_max_err) <= 0.0:
+            raise ValueError(f"Invalid --max-error-rate value {raw_max_err!r}; must be a positive finite float > 0.")
+        if raw_cal_path is None and not (float(raw_max_err) < 1.0):
+            raise ValueError(
+                f"Invalid --max-error-rate value {raw_max_err!r}; must lie strictly in (0, 1) "
+                f"without --conformal-calibration (or pass a custom calibration JSON with bound_b > {raw_max_err!r})."
+            )
     eff_guarantee = raw_guarantee if raw_guarantee is not None else DEFAULT_CONFORMAL_GUARANTEE_TYPE
-    if raw_delta is not None and eff_guarantee == "marginal_split_crc":
+    if raw_delta is not None and eff_guarantee in ("marginal_split_crc", "score_sdr_ebh"):
         raise ValueError(
             "--conformal-delta requires --conformal-guarantee pac_conditional_rcps or pac_conditional_dkw."
         )
@@ -445,7 +605,7 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         ),
         low_confidence_escape=(True if bool(getattr(args, "low_confidence_escape", False)) else None),
         draft_k=int(args.draft_k),
-        cross_page_suffix=not bool(getattr(args, "no_cross_page_suffix", False)),
+        cross_page_suffix=not bool(getattr(args, "no_cross_page_suffix", True)),
         max_tokens=int(args.max_tokens),
         strip_headers_footers=not bool(getattr(args, "no_strip_headers_footers", False)),
         detect_packets=bool(getattr(args, "detect_packets", False)),
@@ -463,6 +623,220 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
     )
 
 
+def _normalize_cli_batch_overrides(
+    n: int,
+    *,
+    default_fmt: str,
+    default_tmode: str,
+    default_strict: bool,
+    schemas: Sequence[Any] | None,
+    output_formats: str | Sequence[str] | None,
+    table_modes: str | Sequence[str] | None,
+    strict_markdown_grammars: bool | Sequence[bool] | None,
+) -> tuple[list[Any], list[str], list[str], list[bool]]:
+    if schemas is None:
+        schema_seq: list[Any] = [None] * n
+    else:
+        if isinstance(schemas, (str, bytes, Mapping)):
+            raise TypeError("schemas must be a Sequence of per-item schemas, not a single schema object")
+        schema_seq = list(schemas)
+        if len(schema_seq) != n:
+            raise ValueError(f"Expected {n} schemas, got {len(schema_seq)}")
+
+    if output_formats is None:
+        fmt_seq: list[str] = [default_fmt] * n
+    elif isinstance(output_formats, str):
+        norm_fmt = output_formats.strip().lower()
+        if norm_fmt not in _VALID_CLI_OUTPUT_FORMATS:
+            raise ValueError(f"Invalid output_format {output_formats!r}")
+        fmt_seq = [norm_fmt] * n
+    elif isinstance(output_formats, bytes):
+        raise TypeError("output_formats must be a str or Sequence[str], not bytes")
+    else:
+        raw_fmts = list(output_formats)
+        if len(raw_fmts) != n:
+            raise ValueError(f"Expected {n} output_formats, got {len(raw_fmts)}")
+        fmt_seq = []
+        for fval in raw_fmts:
+            if not isinstance(fval, str) or fval.strip().lower() not in _VALID_CLI_OUTPUT_FORMATS:
+                raise ValueError(f"Invalid output_format {fval!r}")
+            fmt_seq.append(fval.strip().lower())
+
+    if table_modes is None:
+        tmode_seq: list[str] = [default_tmode] * n
+    elif isinstance(table_modes, str):
+        norm_tm = table_modes.strip().lower()
+        if norm_tm not in _VALID_CLI_TABLE_MODES:
+            raise ValueError(f"Invalid table_mode {table_modes!r}")
+        tmode_seq = [norm_tm] * n
+    elif isinstance(table_modes, bytes):
+        raise TypeError("table_modes must be a str or Sequence[str], not bytes")
+    else:
+        raw_tmodes = list(table_modes)
+        if len(raw_tmodes) != n:
+            raise ValueError(f"Expected {n} table_modes, got {len(raw_tmodes)}")
+        tmode_seq = []
+        for tval in raw_tmodes:
+            if not isinstance(tval, str) or tval.strip().lower() not in _VALID_CLI_TABLE_MODES:
+                raise ValueError(f"Invalid table_mode {tval!r}")
+            tmode_seq.append(tval.strip().lower())
+
+    if strict_markdown_grammars is None:
+        strict_seq: list[bool] = [default_strict] * n
+    elif isinstance(strict_markdown_grammars, bool):
+        strict_seq = [strict_markdown_grammars] * n
+    elif isinstance(strict_markdown_grammars, (str, bytes)) or not isinstance(strict_markdown_grammars, Sequence):
+        raise TypeError("strict_markdown_grammars must be a bool or Sequence[bool]")
+    else:
+        strict_seq = list(strict_markdown_grammars)
+        if len(strict_seq) != n:
+            raise ValueError(f"Expected {n} strict_markdown_grammars, got {len(strict_seq)}")
+        for val in strict_seq:
+            if not isinstance(val, bool):
+                raise ValueError(f"strict_markdown_grammar must be a bool, got {val!r}")
+
+    return schema_seq, fmt_seq, tmode_seq, strict_seq
+
+
+def _dispatch_image_batch(
+    ocr: Any,
+    batch_paths: Sequence[Path],
+    *,
+    batch_size: int,
+    schemas: Sequence[Any] | None = None,
+    output_format: str | None = None,
+    table_mode: str | None = None,
+    strict_markdown_grammar: bool | None = None,
+) -> list[OCRResult]:
+    if (
+        schemas is None
+        and output_format is None
+        and table_mode is None
+        and strict_markdown_grammar is None
+    ):
+        return list(ocr.ocr_images(batch_paths, batch_size=batch_size))
+
+    img_kw: dict[str, Any] = {"batch_size": batch_size}
+    if output_format is not None:
+        img_kw["output_format"] = output_format
+    if table_mode is not None:
+        img_kw["table_mode"] = table_mode
+    if schemas is not None:
+        img_kw["schemas"] = list(schemas)
+    if strict_markdown_grammar is not None:
+        img_kw["strict_markdown_grammar"] = strict_markdown_grammar
+
+    ocr_images_fn = ocr.ocr_images
+    if all(_supports_kwarg(ocr_images_fn, k) for k in img_kw):
+        return list(ocr_images_fn(batch_paths, **img_kw))
+
+    needs_schema = schemas is not None and any(sc is not None for sc in schemas)
+    needs_strict = strict_markdown_grammar is not None and (
+        bool(strict_markdown_grammar) != bool(getattr(ocr, "strict_markdown_grammar", False))
+    )
+    if needs_schema or needs_strict:
+        if getattr(ocr, "backend", None) == "apple-vision":
+            if needs_schema or bool(strict_markdown_grammar):
+                raise ValueError(
+                    "Structured schema/strict-grammar batch OCR requires backend 'ovis' or 'auto'."
+                )
+        else:
+            get_ovis = getattr(ocr, "_get_ovis_engine", None)
+            if not callable(get_ovis):
+                raise TypeError(
+                    "Configured OCR runner does not support per-item schema or strict_markdown_grammar overrides."
+                )
+            ovis = get_ovis()
+            ovis_img_kw = dict(img_kw)
+            if "output_format" not in ovis_img_kw and getattr(ocr, "output_format", None) is not None:
+                ovis_img_kw["output_format"] = getattr(ocr, "output_format")
+            if "table_mode" not in ovis_img_kw and getattr(ocr, "table_mode", None) is not None:
+                ovis_img_kw["table_mode"] = getattr(ocr, "table_mode")
+            if "strict_markdown_grammar" not in ovis_img_kw and getattr(ocr, "strict_markdown_grammar", None) is not None:
+                ovis_img_kw["strict_markdown_grammar"] = bool(getattr(ocr, "strict_markdown_grammar"))
+            return list(ovis.ocr_images(batch_paths, **ovis_img_kw))
+
+    filtered_kw = {k: v for k, v in img_kw.items() if _supports_kwarg(ocr_images_fn, k)}
+    return list(ocr_images_fn(batch_paths, **filtered_kw))
+
+
+def _dispatch_pdf_item(
+    ocr: Any,
+    pdf_path: Path,
+    *,
+    dpi: int,
+    triage_dpi: int | None,
+    batch_size: int,
+    max_pdf_pixels: int | None,
+    has_schema_override: bool,
+    schema: Any,
+    output_format: str | None,
+    table_mode: str | None,
+    has_strict_override: bool,
+    strict_markdown_grammar: bool,
+) -> list[OCRResult]:
+    eff_max_px = None if (max_pdf_pixels is not None and int(max_pdf_pixels) <= 0) else max_pdf_pixels
+    pdf_kw: dict[str, Any] = {"dpi": dpi, "batch_size": batch_size, "max_pixels": eff_max_px}
+    if triage_dpi is not None:
+        pdf_kw["triage_dpi"] = int(triage_dpi)
+    if output_format is not None:
+        pdf_kw["output_format"] = output_format
+    if table_mode is not None:
+        pdf_kw["table_mode"] = table_mode
+
+    ocr_pdf_fn = ocr.ocr_pdf
+    if has_schema_override and _supports_kwarg(ocr_pdf_fn, "schema"):
+        pdf_kw["schema"] = schema
+    if has_strict_override and _supports_kwarg(ocr_pdf_fn, "strict_markdown_grammar"):
+        pdf_kw["strict_markdown_grammar"] = strict_markdown_grammar
+
+    needs_schema = schema is not None and "schema" not in pdf_kw
+    needs_strict = (
+        has_strict_override
+        and "strict_markdown_grammar" not in pdf_kw
+        and bool(strict_markdown_grammar) != bool(getattr(ocr, "strict_markdown_grammar", False))
+    )
+    if needs_schema or needs_strict:
+        if getattr(ocr, "backend", None) == "apple-vision":
+            if needs_schema or bool(strict_markdown_grammar):
+                raise ValueError(
+                    "Structured schema/strict-grammar PDF OCR requires backend 'ovis' or 'auto'."
+                )
+        else:
+            get_ovis = getattr(ocr, "_get_ovis_engine", None)
+            if not callable(get_ovis):
+                raise TypeError(
+                    "Configured OCR runner does not support per-item PDF schema or strict_markdown_grammar overrides."
+                )
+            ovis = get_ovis()
+            rendered_pages = render_pdf_pages(
+                pdf_path,
+                dpi=int(dpi),
+                include_native_text=False,
+                max_pixels=eff_max_px,
+            )
+            valid_rp = [rp for rp in rendered_pages if rp.image is not None]
+            imgs_rp = [rp.image for rp in valid_rp]
+            idxs_rp = [rp.page_index for rp in valid_rp]
+            try:
+                ovis_kw: dict[str, Any] = {
+                    "page_indices": idxs_rp,
+                    "schema": schema,
+                    "output_format": output_format if output_format is not None else getattr(ocr, "output_format", None),
+                    "table_mode": table_mode if table_mode is not None else getattr(ocr, "table_mode", None),
+                    "strict_markdown_grammar": strict_markdown_grammar,
+                    "batch_size": batch_size,
+                }
+                if _supports_kwarg(ovis.ocr_images, "same_document"):
+                    ovis_kw["same_document"] = True
+                return list(ovis.ocr_images(imgs_rp, **ovis_kw))
+            finally:
+                for im_rp in imgs_rp:
+                    im_rp.close()
+
+    return list(ocr_pdf_fn(pdf_path, **pdf_kw))
+
+
 def _run_inputs(
     ocr: FastOCR,
     paths: Sequence[Path],
@@ -471,33 +845,133 @@ def _run_inputs(
     triage_dpi: int | None,
     batch_size: int,
     max_pdf_pixels: int | None = DEFAULT_MAX_PDF_PIXELS,
+    reuse_batch_suffix: bool = False,
+    schemas: Sequence[Any] | None = None,
+    output_formats: str | Sequence[str] | None = None,
+    table_modes: str | Sequence[str] | None = None,
+    strict_markdown_grammars: bool | Sequence[bool] | None = None,
 ) -> list[tuple[Path, OCRResult]]:
-    """Run `ocr` across mixed image and PDF paths in exact input order."""
-    records: list[tuple[Path, OCRResult]] = []
-    pending_imgs: list[Path] = []
+    """Run `ocr` across mixed image and PDF paths, preserving exact caller input order.
+
+    When `reuse_batch_suffix=True` on a multi-item batch (`len(paths) >= 2`), items are stably
+    auto-grouped by `(tenant_id, schema_sha256, output_format, table_mode, strict_markdown_grammar)`
+    via `order_batch_by_structured_suffix_key` so mixed-schema batches avoid thrashing the 4-slot
+    LRU suffix pool, and exact caller input order is restored before returning.
+    """
+    n = len(paths)
+    default_fmt = str(getattr(ocr, "output_format", "markdown") or "markdown")
+    default_tmode = str(getattr(ocr, "table_mode", DEFAULT_TABLE_MODE) or DEFAULT_TABLE_MODE)
+    default_strict = bool(getattr(ocr, "strict_markdown_grammar", False))
+    schema_seq, fmt_seq, tmode_seq, strict_seq = _normalize_cli_batch_overrides(
+        n,
+        default_fmt=default_fmt,
+        default_tmode=default_tmode,
+        default_strict=default_strict,
+        schemas=schemas,
+        output_formats=output_formats,
+        table_modes=table_modes,
+        strict_markdown_grammars=strict_markdown_grammars,
+    )
+    if n == 0:
+        return []
+
+    has_schema_override = schemas is not None
+    has_fmt_override = output_formats is not None
+    has_tmode_override = table_modes is not None
+    has_strict_override = strict_markdown_grammars is not None
+    has_any_override = has_schema_override or has_fmt_override or has_tmode_override or has_strict_override
+
+    use_batch_scope = (
+        bool(reuse_batch_suffix)
+        and callable(getattr(ocr, "structured_batch_suffix_scope", None))
+    )
+    tenant_id = f"cli-run-{uuid4().hex}" if use_batch_scope else None
+    scope_cm = (
+        ocr.structured_batch_suffix_scope(tenant_id=tenant_id)
+        if (use_batch_scope and tenant_id is not None)
+        else nullcontext()
+    )
+    if use_batch_scope and tenant_id is not None and n >= 2:
+        order, inverse_order = order_batch_by_structured_suffix_key(
+            tenant_id=tenant_id,
+            schemas=schema_seq,
+            output_formats=fmt_seq,
+            table_modes=tmode_seq,
+            strict_markdown_grammars=strict_seq,
+        )
+    else:
+        order = list(range(n))
+        inverse_order = list(range(n))
+
+    grouped_records: list[list[tuple[Path, OCRResult]]] = [[] for _ in range(n)]
+    pending_items: list[tuple[int, Path, Any, str, str, bool]] = []
+    pending_group_key: tuple[str, str, str, str, bool] | None = None
 
     def _flush_images() -> None:
-        if not pending_imgs:
+        nonlocal pending_group_key
+        if not pending_items:
             return
-        outs = ocr.ocr_images(pending_imgs, batch_size=batch_size)
-        for p, res in zip(pending_imgs, outs, strict=True):
-            records.append((p, res))
-        pending_imgs.clear()
+        batch_paths = [item[1] for item in pending_items]
+        batch_schemas = [item[2] for item in pending_items]
+        fmt = pending_items[0][3]
+        tmode = pending_items[0][4]
+        strict_md = pending_items[0][5]
+        outs = _dispatch_image_batch(
+            ocr,
+            batch_paths,
+            batch_size=batch_size,
+            schemas=batch_schemas if has_schema_override else None,
+            output_format=fmt if has_fmt_override else None,
+            table_mode=tmode if has_tmode_override else None,
+            strict_markdown_grammar=strict_md if has_strict_override else None,
+        )
+        for (gpos, p, *_), res in zip(pending_items, outs, strict=True):
+            grouped_records[gpos].append((p, res))
+        pending_items.clear()
+        pending_group_key = None
 
-    for p in paths:
-        if p.suffix.lower() in _PDF_SUFFIXES:
-            _flush_images()
-            eff_max_px = None if (max_pdf_pixels is not None and int(max_pdf_pixels) <= 0) else max_pdf_pixels
-            pdf_kw: dict[str, Any] = {"dpi": dpi, "batch_size": batch_size, "max_pixels": eff_max_px}
-            if triage_dpi is not None:
-                pdf_kw["triage_dpi"] = int(triage_dpi)
-            pdf_outs = ocr.ocr_pdf(p, **pdf_kw)
-            for res in pdf_outs:
-                records.append((p, res))
-        else:
-            pending_imgs.append(p)
-    _flush_images()
-    return records
+    with scope_cm:
+        for grouped_pos, orig_idx in enumerate(order):
+            p = paths[orig_idx]
+            sc = schema_seq[orig_idx]
+            fmt = fmt_seq[orig_idx]
+            tmode = tmode_seq[orig_idx]
+            strict_md = strict_seq[orig_idx]
+            if p.suffix.lower() in _PDF_SUFFIXES:
+                _flush_images()
+                pdf_outs = _dispatch_pdf_item(
+                    ocr,
+                    p,
+                    dpi=dpi,
+                    triage_dpi=triage_dpi,
+                    batch_size=batch_size,
+                    max_pdf_pixels=max_pdf_pixels,
+                    has_schema_override=has_schema_override,
+                    schema=sc,
+                    output_format=fmt if has_fmt_override else None,
+                    table_mode=tmode if has_tmode_override else None,
+                    has_strict_override=has_strict_override,
+                    strict_markdown_grammar=strict_md,
+                )
+                grouped_records[grouped_pos] = [(p, res) for res in pdf_outs]
+            else:
+                item_key = (
+                    structured_suffix_cache_key(
+                        tenant_id=tenant_id or "__ungrouped__",
+                        schema=sc,
+                        output_format=fmt,
+                        table_mode=tmode,
+                        strict_markdown_grammar=strict_md,
+                    )
+                    if has_any_override
+                    else None
+                )
+                if pending_items and item_key != pending_group_key:
+                    _flush_images()
+                pending_group_key = item_key
+                pending_items.append((grouped_pos, p, sc, fmt, tmode, strict_md))
+        _flush_images()
+    return [rec for pos in inverse_order for rec in grouped_records[pos]]
 
 
 def _serialize_result(path: Path, res: OCRResult) -> dict[str, Any]:
@@ -551,15 +1025,44 @@ def _write_run_output(
             (out_path / "results.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return
 
-    # Combined transcripts require every document. Diagnostic JSON keeps all available pages.
+    # Combined transcripts require every document. Diagnostic JSON/JSONL keeps all available pages.
+    write_jsonl = out_path.suffix.lower() == ".jsonl"
     write_json = as_json or out_path.suffix.lower() == ".json"
-    if not write_json and any(not res.complete for _, res in records):
+    if not write_json and not write_jsonl and any(not res.complete for _, res in records):
         return
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if write_json:
+    if write_jsonl:
+        lines = [json.dumps(item, ensure_ascii=False) for item in payload.get("results", [])]
+        out_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    elif write_json:
         out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     else:
         out_path.write_text("\n\n".join(res.text for _, res in records), encoding="utf-8")
+
+
+def _resolve_cli_batch_spec(
+    args: argparse.Namespace,
+) -> tuple[
+    list[Path],
+    list[Any] | None,
+    list[str] | None,
+    list[str] | None,
+    list[bool] | None,
+]:
+    manifest_arg = getattr(args, "batch_manifest", None)
+    raw_inputs = list(getattr(args, "inputs", None) or [])
+    if manifest_arg is not None and raw_inputs:
+        raise ValueError("Pass either positional inputs or --batch-manifest, not both.")
+    if manifest_arg is not None:
+        return _load_batch_manifest(
+            manifest_arg,
+            default_output_format=str(args.output_format),
+            default_table_mode=str(args.table_mode),
+            default_strict_markdown_grammar=bool(args.strict_markdown_grammar),
+        )
+    if not raw_inputs:
+        raise ValueError("Provide at least one input path or --batch-manifest.")
+    return _resolve_input_paths(raw_inputs), None, None, None, None
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -568,7 +1071,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "show_settings", False):
         print(json.dumps(scenario_settings(args), indent=2))
         return 0
-    paths = _resolve_input_paths(args.inputs)
+    paths, schemas, output_formats, table_modes, strict_markdown_grammars = _resolve_cli_batch_spec(args)
+    reuse_batch_suffix = bool(getattr(args, "reuse_batch_suffix", False))
     with _build_ocr_from_args(args) as ocr:
         records = _run_inputs(
             ocr,
@@ -577,6 +1081,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             triage_dpi=args.triage_dpi,
             batch_size=int(args.batch_size),
             max_pdf_pixels=args.max_pdf_pixels,
+            reuse_batch_suffix=reuse_batch_suffix,
+            schemas=schemas,
+            output_formats=output_formats,
+            table_modes=table_modes,
+            strict_markdown_grammars=strict_markdown_grammars,
         )
 
     payload = {
@@ -676,7 +1185,7 @@ def _summarize_benchmark(
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
-    paths = _resolve_input_paths(args.inputs)
+    paths, schemas, output_formats, table_modes, strict_markdown_grammars = _resolve_cli_batch_spec(args)
     if args.backends:
         selected = list(dict.fromkeys(args.backends))
     elif args.backend == "all":
@@ -688,6 +1197,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     warmup = max(0, int(args.warmup))
     summaries: list[dict[str, Any]] = []
 
+    reuse_batch_suffix = bool(getattr(args, "reuse_batch_suffix", False))
     for be in selected:
         with _build_ocr_from_args(args, backend_override=be) as ocr:
             for _ in range(warmup):
@@ -698,6 +1208,11 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                     triage_dpi=args.triage_dpi,
                     batch_size=int(args.batch_size),
                     max_pdf_pixels=args.max_pdf_pixels,
+                    reuse_batch_suffix=reuse_batch_suffix,
+                    schemas=schemas,
+                    output_formats=output_formats,
+                    table_modes=table_modes,
+                    strict_markdown_grammars=strict_markdown_grammars,
                 )
             all_records: list[tuple[Path, OCRResult]] = []
             t0 = time.perf_counter()
@@ -710,6 +1225,11 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                         triage_dpi=args.triage_dpi,
                         batch_size=int(args.batch_size),
                         max_pdf_pixels=args.max_pdf_pixels,
+                        reuse_batch_suffix=reuse_batch_suffix,
+                        schemas=schemas,
+                        output_formats=output_formats,
+                        table_modes=table_modes,
+                        strict_markdown_grammars=strict_markdown_grammars,
                     )
                 )
             wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -948,23 +1468,34 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
         cand = Path(str(args.schema)).expanduser()
         schema_arg = cand.read_text(encoding="utf-8") if cand.is_file() else str(args.schema)
     max_px = int(args.max_pdf_pixels) if int(args.max_pdf_pixels) > 0 else None
+    reuse_batch_suffix = bool(getattr(args, "reuse_batch_suffix", False))
     with _build_ocr_from_args(args) as ocr:
-        summary = ocr.ocr_parquet(
-            args.input,
-            args.output,
-            input_col=args.input_col,
-            shard_rows=int(args.shard_rows),
-            limit=int(args.limit) if args.limit is not None else None,
-            resume=not bool(args.no_resume),
-            compression=str(args.compression),
-            dpi=int(args.dpi),
-            triage_dpi=int(args.triage_dpi) if args.triage_dpi is not None else 72,
-            max_pixels=max_px,
-            batch_size=int(args.batch_size),
-            prompt=args.prompt,
-            schema=schema_arg,
-            skip_errors=bool(args.skip_errors),
+        use_batch_scope = (
+            reuse_batch_suffix
+            and callable(getattr(ocr, "structured_batch_suffix_scope", None))
         )
+        scope_cm = (
+            ocr.structured_batch_suffix_scope(tenant_id=f"cli-parquet-{uuid4().hex}")
+            if use_batch_scope
+            else nullcontext()
+        )
+        with scope_cm:
+            summary = ocr.ocr_parquet(
+                args.input,
+                args.output,
+                input_col=args.input_col,
+                shard_rows=int(args.shard_rows),
+                limit=int(args.limit) if args.limit is not None else None,
+                resume=not bool(args.no_resume),
+                compression=str(args.compression),
+                dpi=int(args.dpi),
+                triage_dpi=int(args.triage_dpi) if args.triage_dpi is not None else 72,
+                max_pixels=max_px,
+                batch_size=int(args.batch_size),
+                prompt=args.prompt,
+                schema=schema_arg,
+                skip_errors=bool(args.skip_errors),
+            )
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
@@ -973,6 +1504,19 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
             f"processed={summary['processed_rows']} skipped={summary['skipped_rows']} "
             f"valid={summary['valid_rows']} total_ms={summary['total_ms']:.1f}"
         )
+    return 0
+
+
+def _cmd_convert_x4v(args: argparse.Namespace) -> int:
+    from .convert_x4v import convert_ovis3_to_x4v
+
+    out_path = convert_ovis3_to_x4v(
+        src_dir=args.src_dir,
+        out_dir=args.out_dir,
+        bf16_dir=args.bf16_dir,
+        force=bool(args.force),
+    )
+    print(json.dumps({"status": "ok", "output_dir": str(out_path)}, indent=2))
     return 0
 
 
@@ -990,14 +1534,24 @@ def build_parser() -> argparse.ArgumentParser:
         "run", help="Run OCR on image(s), PDF(s), or a directory",
         scenario_command="fast-ocr run",
     )
-    p_run.add_argument("inputs", nargs="+", help="Image file(s), PDF file(s), or directory")
+    p_run.add_argument("inputs", nargs="*", help="Image file(s), PDF file(s), or directory")
+    p_run.add_argument(
+        "--batch-manifest",
+        default=None,
+        help="Optional JSONL batch manifest with per-item path and optional schema/output_format/table_mode/strict_markdown_grammar",
+    )
     _add_shared_ocr_args(p_run, allow_all_backend=False)
-    p_run.add_argument("--out", default=None, help="Output file or directory path")
+    p_run.add_argument("--out", default=None, help="Output file (.md/.txt/.json/.jsonl) or directory path")
     p_run.add_argument("--json", action="store_true", help="Emit structured JSON output")
     p_run.set_defaults(func=_cmd_run)
 
     p_bench = sub.add_parser("bench", help="Benchmark OCR backend throughput, stage timings, and validation")
-    p_bench.add_argument("inputs", nargs="+", help="Image file(s), PDF file(s), or directory")
+    p_bench.add_argument("inputs", nargs="*", help="Image file(s), PDF file(s), or directory")
+    p_bench.add_argument(
+        "--batch-manifest",
+        default=None,
+        help="Optional JSONL batch manifest with per-item path and optional schema/output_format/table_mode/strict_markdown_grammar",
+    )
     _add_shared_ocr_args(p_bench, allow_all_backend=True)
     p_bench.add_argument(
         "--backends",
@@ -1054,6 +1608,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pq.add_argument("--json", action="store_true", help="Emit structured JSON summary")
     p_pq.set_defaults(func=_cmd_parquet)
 
+    p_x4v = sub.add_parser("convert-x4v", help="Stage promoted mixed-precision OvisOCR3 x4v checkpoint (-40%% RAM, fs-yqqk)")
+    p_x4v.add_argument("--src-dir", default=None, help="Staged OvisOCR3 8-bit source directory")
+    p_x4v.add_argument("--out-dir", default=None, help="Destination directory for OvisOCR3 x4v")
+    p_x4v.add_argument("--bf16-dir", default=None, help="Local ATH-MaaS/OvisOCR3 BF16 snapshot directory")
+    p_x4v.add_argument("--force", action="store_true", help="Overwrite existing output directory")
+    p_x4v.set_defaults(func=_cmd_convert_x4v)
 
     return parser
 
@@ -1065,6 +1625,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _resolve_cli_model_arg(args)
         _validate_cli_conformal_args(args)
+        if getattr(args, "command", None) in ("run", "bench") and not getattr(args, "show_settings", False):
+            has_manifest = getattr(args, "batch_manifest", None) is not None
+            has_inputs = bool(getattr(args, "inputs", None))
+            if has_manifest and has_inputs:
+                raise ValueError("Pass either positional inputs or --batch-manifest, not both.")
+            if not has_manifest and not has_inputs:
+                raise ValueError("Provide at least one input path or --batch-manifest.")
     except ValueError as exc:
         parser.error(str(exc))
     return int(args.func(args))

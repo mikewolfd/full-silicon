@@ -12,6 +12,7 @@ import math
 from typing import Any, Protocol, runtime_checkable
 
 from .models import (
+    MAX_OWNER_LENGTH,
     JobReceipt,
     JobRecord,
     JobSpec,
@@ -24,6 +25,7 @@ from .models import (
     QueueConfig,
     sanitize_log_line,
 )
+from .redaction import scrub_observer_mapping
 
 # ---------------------------------------------------------------------------
 # Frozen Transport Constants
@@ -41,7 +43,7 @@ DEFAULT_COORDINATOR_HOST = "127.0.0.1"
 DEFAULT_COORDINATOR_PORT = 7842
 DEFAULT_LEASE_TTL_SEC = 30.0
 DEFAULT_HEARTBEAT_INTERVAL_SEC = 5.0
-MAX_BUNDLE_BYTES = 20 * 1024 * 1024
+MAX_BUNDLE_BYTES = 40 * 1024 * 1024
 MAX_LOG_READ_LIMIT = 65536
 DEFAULT_LOG_WAIT_MS = 1000
 
@@ -52,6 +54,7 @@ DEFAULT_LOG_WAIT_MS = 1000
 ROUTE_HEALTH = "/v1/health"
 ROUTE_HEALTHZ = "/healthz"
 ROUTE_STATUS = "/v1/status"
+ROUTE_STATS = "/v1/stats"
 ROUTE_GC = "/v1/gc"
 ROUTE_RESTART = "/v1/restart"
 
@@ -319,6 +322,45 @@ def _wire_int(value: Any, field_name: str) -> int:
         raise ValidationError(f"{field_name} must be a valid integer, got {value!r}") from exc
 
 
+def validate_owner_prefix(raw: Any) -> str:
+    """Validate a non-empty owner prefix filter using the same safety rules as owner."""
+    if not isinstance(raw, str):
+        raise ValidationError("owner_prefix must be a non-empty string")
+    if not raw or not raw.strip():
+        raise ValidationError("owner_prefix must be a non-empty string")
+    if (
+        len(raw) > MAX_OWNER_LENGTH
+        or "/" in raw
+        or "\\" in raw
+        or any(
+            ord(ch) < 32
+            or ord(ch) == 127
+            or ch.isspace()
+            or 0xD800 <= ord(ch) <= 0xDFFF
+            for ch in raw
+        )
+    ):
+        raise ValidationError("invalid owner_prefix filter")
+    return raw
+
+
+def owner_prefix_upper_bound(prefix: str) -> str | None:
+    """Compute the strict lexicographic UTF-8/BINARY upper bound for an owner prefix.
+
+    Increments the rightmost Unicode scalar value `< 0x10FFFF` (skipping the invalid
+    UTF-16 surrogate block `0xD800..0xDFFF` so the bound is always valid UTF-8 for
+    SQLite). Returns `None` if every codepoint is `0x10FFFF`, in which case
+    `owner >= prefix` is already exact with no upper bound needed.
+    """
+    validated = validate_owner_prefix(prefix)
+    for idx in range(len(validated) - 1, -1, -1):
+        cp = ord(validated[idx])
+        if cp < 0x10FFFF:
+            next_cp = 0xE000 if cp == 0xD7FF else cp + 1
+            return validated[:idx] + chr(next_cp)
+    return None
+
+
 def build_submit_payload(spec: JobSpec) -> dict[str, Any]:
     """Serialize a JobSpec into the ``POST /v1/jobs`` wire payload."""
     spec.validate()
@@ -332,11 +374,15 @@ class SubmitJobResult:
     job: JobRecord
     deduped: bool = False
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, observer: bool = False) -> dict[str, Any]:
         return {
-            "job": self.job.to_dict(),
+            "job": self.job.to_observer_dict() if observer else self.job.to_dict(),
             "deduped": bool(self.deduped),
         }
+
+    def to_observer_dict(self) -> dict[str, Any]:
+        """Serialize SubmitJobResult with observer redaction applied to job details."""
+        return self.to_dict(observer=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SubmitJobResult:
@@ -468,11 +514,13 @@ class GcRequest:
 
     older_than_sec: float = 7.0 * 86400.0
     dry_run: bool = False
+    vacuum: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "older_than_sec": float(self.older_than_sec),
             "dry_run": bool(self.dry_run),
+            "vacuum": bool(self.vacuum),
         }
 
     @classmethod
@@ -486,7 +534,8 @@ class GcRequest:
         if older_than_sec < 0.0:
             raise ValidationError("older_than_sec must be >= 0")
         dry_run = _wire_bool(data.get("dry_run", False), "dry_run")
-        return cls(older_than_sec=older_than_sec, dry_run=dry_run)
+        vacuum = _wire_bool(data.get("vacuum", False), "vacuum")
+        return cls(older_than_sec=older_than_sec, dry_run=dry_run, vacuum=vacuum)
 
 
 @dataclass
@@ -499,6 +548,13 @@ class GcResult:
     pruned_job_ids: list[str] = field(default_factory=list)
     removed_files: int = 0
     freed_bytes: int = 0
+    pruned_stat_rollups: int = 0
+    compacted_jobs: int = 0
+    compacted_bytes_saved: int = 0
+    vacuumed: bool = False
+    db_bytes_before: int | None = None
+    db_bytes_after: int | None = None
+    auto_vacuum_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -508,6 +564,17 @@ class GcResult:
             "pruned_job_ids": list(self.pruned_job_ids),
             "removed_files": int(self.removed_files),
             "freed_bytes": int(self.freed_bytes),
+            "pruned_stat_rollups": int(self.pruned_stat_rollups),
+            "compacted_jobs": int(self.compacted_jobs),
+            "compacted_bytes_saved": int(self.compacted_bytes_saved),
+            "vacuumed": bool(self.vacuumed),
+            "db_bytes_before": (
+                int(self.db_bytes_before) if self.db_bytes_before is not None else None
+            ),
+            "db_bytes_after": (
+                int(self.db_bytes_after) if self.db_bytes_after is not None else None
+            ),
+            "auto_vacuum_mode": self.auto_vacuum_mode,
         }
 
     @classmethod
@@ -525,6 +592,25 @@ class GcResult:
             raise ValidationError("pruned_job_ids must be a list of strings")
         removed_files = _wire_int(data.get("removed_files", 0), "removed_files")
         freed_bytes = _wire_int(data.get("freed_bytes", 0), "freed_bytes")
+        pruned_stat_rollups = _wire_int(
+            data.get("pruned_stat_rollups", 0), "pruned_stat_rollups"
+        )
+        compacted_jobs = _wire_int(data.get("compacted_jobs", 0), "compacted_jobs")
+        compacted_bytes_saved = _wire_int(
+            data.get("compacted_bytes_saved", 0), "compacted_bytes_saved"
+        )
+        vacuumed = _wire_bool(data.get("vacuumed", False), "vacuumed")
+        raw_db_before = data.get("db_bytes_before")
+        db_bytes_before = (
+            _wire_int(raw_db_before, "db_bytes_before") if raw_db_before is not None else None
+        )
+        raw_db_after = data.get("db_bytes_after")
+        db_bytes_after = (
+            _wire_int(raw_db_after, "db_bytes_after") if raw_db_after is not None else None
+        )
+        raw_av_mode = data.get("auto_vacuum_mode")
+        if raw_av_mode is not None and not isinstance(raw_av_mode, str):
+            raise ValidationError("auto_vacuum_mode must be a string or None")
         return cls(
             dry_run=dry_run,
             older_than_sec=older_than_sec,
@@ -532,6 +618,13 @@ class GcResult:
             pruned_job_ids=list(raw_ids),
             removed_files=removed_files,
             freed_bytes=freed_bytes,
+            pruned_stat_rollups=pruned_stat_rollups,
+            compacted_jobs=compacted_jobs,
+            compacted_bytes_saved=compacted_bytes_saved,
+            vacuumed=vacuumed,
+            db_bytes_before=db_bytes_before,
+            db_bytes_after=db_bytes_after,
+            auto_vacuum_mode=raw_av_mode,
         )
 
 
@@ -591,6 +684,7 @@ class LeaseHeartbeatResult:
     lease_expires_at: float | None = None
     reason: str = ""
     pause_requested: bool = False
+    timeout_sec: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -607,6 +701,8 @@ class LeaseHeartbeatResult:
         }
         if self.preempted_by is not None:
             payload["preempted_by"] = str(self.preempted_by)
+        if self.timeout_sec is not None:
+            payload["timeout_sec"] = float(self.timeout_sec)
         return payload
 
     @classmethod
@@ -614,6 +710,19 @@ class LeaseHeartbeatResult:
         if not isinstance(data, Mapping):
             raise ValidationError("LeaseHeartbeatResult payload must be a mapping")
         raw_pb = data.get("preempted_by")
+        raw_timeout_in = data.get("timeout_sec")
+        if raw_timeout_in is not None and (
+            isinstance(raw_timeout_in, bool)
+            or not isinstance(raw_timeout_in, (int, float))
+        ):
+            raise ValidationError(
+                f"timeout_sec must be a finite number > 0, got {raw_timeout_in!r}"
+            )
+        raw_timeout = _wire_float(
+            raw_timeout_in, "timeout_sec", allow_none=True
+        )
+        if raw_timeout is not None and raw_timeout <= 0.0:
+            raise ValidationError("timeout_sec must be > 0")
         return cls(
             abort=_wire_bool(data.get("abort", False), "abort"),
             cancel_requested=_wire_bool(
@@ -630,6 +739,7 @@ class LeaseHeartbeatResult:
             pause_requested=_wire_bool(
                 data.get("pause_requested", False), "pause_requested"
             ),
+            timeout_sec=raw_timeout,
         )
 
 
@@ -680,12 +790,15 @@ class ClusterStatus:
     restart_remaining_timeout_sec: float | None = None
     restart_waiting_job_ids: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, observer: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "nodes": [n.to_dict() for n in self.nodes],
+            "nodes": [n.to_dict(observer=observer) for n in self.nodes],
             "queues": [q.to_dict() for q in self.queues],
-            "jobs": [j.to_dict() for j in self.jobs],
-            "rankings": [dict(r) for r in self.rankings],
+            "jobs": [j.to_dict(observer=observer) for j in self.jobs],
+            "rankings": [
+                scrub_observer_mapping(r) if observer else dict(r)
+                for r in self.rankings
+            ],
             "server_time": float(self.server_time),
             "etas": {
                 str(jid): {str(k): float(v) for k, v in vals.items()}
@@ -702,6 +815,10 @@ class ClusterStatus:
         if self.coordinator_code_fingerprint is not None:
             payload["coordinator_code_fingerprint"] = str(self.coordinator_code_fingerprint)
         return payload
+
+    def to_observer_dict(self) -> dict[str, Any]:
+        """Serialize ClusterStatus for observer read projections with secrets and ``$HOME`` redacted."""
+        return self.to_dict(observer=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ClusterStatus:
@@ -800,6 +917,8 @@ class CoordinatorClient(Protocol):
         include_terminal: bool = False,
         queue: str | None = None,
         tag: str | None = None,
+        owner: str | None = None,
+        owner_prefix: str | None = None,
         limit: int = 100,
     ) -> ClusterStatus:
         """GET /v1/status (strictly read-only)."""
@@ -866,6 +985,8 @@ class CoordinatorClient(Protocol):
         state: str | None = None,
         queue: str | None = None,
         node_id: str | None = None,
+        owner: str | None = None,
+        owner_prefix: str | None = None,
         group: str | None = None,
         tag: str | None = None,
         include_terminal: bool = True,
@@ -979,7 +1100,7 @@ class CoordinatorClient(Protocol):
         *,
         sha256: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/bundles (bounded <= 20 MiB tar.gz)."""
+        """POST /v1/bundles (bounded <= 40 MiB tar.gz)."""
         ...
 
     def download_bundle(self, bundle_id: str) -> bytes:
@@ -1007,6 +1128,7 @@ class CoordinatorClient(Protocol):
         *,
         older_than_sec: float = 7.0 * 86400.0,
         dry_run: bool = False,
+        vacuum: bool = False,
     ) -> GcResult:
         """POST /v1/gc."""
         ...

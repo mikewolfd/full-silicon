@@ -1,5 +1,16 @@
-"""CPU unit tests for `PrefixTree` SALT-bounded `cache_control` breakpoint pinning."""
+"""CPU unit tests for `PrefixTree` SALT-bounded `cache_control` breakpoint pinning (`fs-swhw` Part B).
 
+Verifies:
+- SALT hard cap `max_pinned_ratio <= 0.50` (arXiv:2612.11196v1)
+- Plain LRU eviction preserved with zero fancy LFU/ARC drift (arXiv:2609.28870v3)
+- Pinned breakpoints survive heavy unpinned LRU pressure without exceeding RAM cap
+- Plain-LRU pin demotion when combined pins exceed `pin_byte_budget`
+- `attach_snapshot` strict pin-budget guard
+- Deterministic TTL expiration (`5m` / `1h`)
+- Coordination with `fs-maqx` `PrefixDiskStore.pin_session(...)`
+- Fail-closed invalid `cache_control` parsing
+- Multi-threaded concurrent safety
+"""
 
 from __future__ import annotations
 
@@ -207,7 +218,7 @@ def test_salt_pin_cap_lru_demotion_shared_ancestor_snapshot_guard_and_ttl() -> N
 
 
 def test_plain_lru_zero_drift_when_unpinned_and_max_ratio_zero() -> None:
-    """With zero pins (or `max_pinned_ratio=0.0`), PrefixTree follows exact plain LRU."""
+    """With zero pins (or `max_pinned_ratio=0.0`), PrefixTree follows exact plain LRU (arXiv:2609.28870v3)."""
     t_default = PrefixTree(chunk_tokens=4, byte_budget=500, max_pinned_ratio=0.50)
     t_zero = PrefixTree(chunk_tokens=4, byte_budget=500, max_pinned_ratio=0.0)
 
@@ -337,7 +348,7 @@ def test_prefix_tree_pinning_thread_safety_stress() -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# fs-tzm2 Part A2: Session-Scoped Rolling-Pin Supersession
 # ---------------------------------------------------------------------------
 
 
@@ -544,3 +555,4 @@ def test_session_rolling_pin_preserves_shared_multi_session_system_ancestors_and
     assert out_huge.reason == "exceeds_pin_byte_budget"
     assert k_a2 in pt.pinned_keys  # Prior active pin preserved!
     assert pt.pinned_bytes_held <= pt.pin_byte_budget
+

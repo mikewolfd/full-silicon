@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for (FW-1 HWM, FW-2 Two-Cap/admission/eviction, FW-3 swapouts/post_sample, FW-4 quiescence)."""
+"""Pure-CPU unit tests for fs-yui4 (FW-1 HWM, FW-2 Two-Cap/admission/eviction, FW-3 swapouts/post_sample, FW-4 quiescence)."""
 
 from __future__ import annotations
 
@@ -2235,3 +2235,5 @@ def test_rereview_p2_1_strict_stopped_static_cooldown_and_nits(tmp_path: Path) -
     assert scan_quiescence(processes=[], exclude_self=False, agx_device_util_pct=float("nan")).quiescent is True
     assert scan_quiescence(processes=[], exclude_self=False, agx_device_util_pct=float("-inf")).quiescent is True
     assert NodeTelemetry.from_dict({"resident_footprint_gb": -3.5}).resident_footprint_gb == 0.0
+
+

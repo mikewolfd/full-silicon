@@ -284,7 +284,7 @@ def test_resolve_ocr_model_dir_ovis3_default_and_ovis2_fallback(
     with pytest.raises(FileNotFoundError, match="OvisOCR3 is not staged"):
         resolve_ocr_model_dir("ovisocr3", local_files_only=True)
 
-    # Staged under $HOME/.cache/fast-silicon/ovisocr3_8bit: it becomes the default; explicit OvisOCR2 presets stay on OvisOCR2.
+    # Staged under ~/.cache/fast-silicon/ovisocr3_8bit: it becomes the default; explicit OvisOCR2 presets stay on OvisOCR2.
     ovis3_cache = _make_snap(fake_home / ".cache" / "fast-silicon" / "ovisocr3_8bit")
     assert resolve_ocr_model_dir(local_files_only=True) == ovis3_cache.resolve()
     assert resolve_ocr_model_dir("ovis", local_files_only=True) == ovis3_cache.resolve()

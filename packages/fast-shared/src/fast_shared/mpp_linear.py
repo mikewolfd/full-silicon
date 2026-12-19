@@ -20,6 +20,7 @@ from .runtime_lessons import sample_host_memory
 
 _TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY: frozenset[str] = frozenset({"0", "false", "no", "off"})
+_MPP_SUPPORTED_DTYPES: tuple[mx.Dtype, ...] = (mx.bfloat16, mx.float16)
 
 # Base M5 (`Apple10 NAX`) empirical wide-output `W8A8` shape guard for inline-XOR meta-only packing:
 # - Wide-output projections win cleanly (`2048x12352`: 1.08x..1.31x; `2048x9856`: 1.10x..1.14x).
@@ -77,6 +78,35 @@ def resolve_mpp_env_bool(name: str) -> bool | None:
     if norm in _FALSY:
         return False
     return None
+
+
+def is_mpp_cpu_only() -> bool:
+    """Return True when `FAST_SILICON_CPU_ONLY` is set to a truthy value (`1`/`true`/`yes`/`on`)."""
+    return resolve_mpp_env_bool("FAST_SILICON_CPU_ONLY") is True
+
+
+def _is_gpu_default_device() -> bool:
+    """Return True when the active MLX default device is Metal GPU (fails closed on errors)."""
+    try:
+        dev = mx.default_device()
+        return getattr(dev, "type", dev) == mx.DeviceType.gpu
+    except Exception:
+        return False
+
+
+def can_dispatch_mpp(x: mx.array) -> bool:
+    """Return True only when dtype, CPU-only env, and default MLX device allow Metal MPP dispatch.
+
+    `metal_mpp_int8` (`quantize_activations_i8_k64` and `mpp_quantized_linear`) only supports
+    `bfloat16`/`float16` and silently downcasts `float32 -> bfloat16`. Callers MUST bypass MPP
+    when `x.dtype not in (mx.bfloat16, mx.float16)`, `FAST_SILICON_CPU_ONLY` is truthy, or the
+    active default MLX device is not GPU.
+    """
+    if x.dtype not in _MPP_SUPPORTED_DTYPES:
+        return False
+    if is_mpp_cpu_only():
+        return False
+    return _is_gpu_default_device()
 
 
 def _default_pack_budgets() -> tuple[int, int]:
@@ -315,7 +345,7 @@ class MppQuantizedLinear(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         st = self._mpp_state
-        if not st.enabled:
+        if not st.enabled or not can_dispatch_mpp(x):
             return self.linear(x)
         m = x.size // self._mpp_k if (x.size > 0 and self._mpp_k > 0) else 0
         if not self._qualifies_for_m(m):
@@ -351,7 +381,12 @@ class MppBucketedLinearGroup(nn.Module):
 
     def __call__(self, x: mx.array) -> dict[str, mx.array]:
         st = self._state
-        if not st.enabled or st.active_shared_xq is not None or len(self.group.buckets) < 2:
+        if (
+            not st.enabled
+            or not can_dispatch_mpp(x)
+            or st.active_shared_xq is not None
+            or len(self.group.buckets) < 2
+        ):
             return self.group(x)
         k = int(x.shape[-1])
         if k <= 0 or (k % 64) != 0:
@@ -476,16 +511,28 @@ def wrap_quantized_linears_with_mpp(
     skip_attr_substrings: tuple[str, ...] = (),
 ) -> MppPackState:
     """Recursively wrap eligible `nn.QuantizedLinear` submodules on `module` with `MppQuantizedLinear`."""
-    eff_nax = bool(supports_apple10_nax()) if apple10_nax is None else bool(apple10_nax)
-    eff_state = state if state is not None else MppPackState(
-        apple10_nax=eff_nax,
-        allow_w8a8=allow_w8a8,
-        enabled=enabled,
-        min_m_fn=min_m_fn,
-        min_out_features=min_out_features,
-        max_pack_bytes=max_pack_bytes,
-        min_avail_bytes=min_avail_bytes,
-    )
+    if state is not None:
+        eff_state = state
+    else:
+        if not enabled:
+            eff_nax = False
+        elif apple10_nax is None:
+            eff_nax = (
+                not is_mpp_cpu_only()
+                and _is_gpu_default_device()
+                and bool(supports_apple10_nax())
+            )
+        else:
+            eff_nax = bool(apple10_nax)
+        eff_state = MppPackState(
+            apple10_nax=eff_nax,
+            allow_w8a8=allow_w8a8,
+            enabled=enabled,
+            min_m_fn=min_m_fn,
+            min_out_features=min_out_features,
+            max_pack_bytes=max_pack_bytes,
+            min_avail_bytes=min_avail_bytes,
+        )
     if not eff_state.enabled:
         return eff_state
 
@@ -533,7 +580,9 @@ __all__ = [
     "MppBucketedLinearGroup",
     "MppPackState",
     "MppQuantizedLinear",
+    "can_dispatch_mpp",
     "default_w8a8_min_out_features",
+    "is_mpp_cpu_only",
     "is_wide_mpp_w8a8_shape",
     "resolve_mpp_env_bool",
     "wrap_bucketed_group_if_mpp_eligible",

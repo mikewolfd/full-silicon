@@ -1,4 +1,23 @@
-"""Attention over slot-major KV banks without gathering a new bank per query."""
+"""Attention over slot-major KV banks without gathering a new bank per query.
+
+Supports both uncompressed `BF16`/`FP16` banks and MLX affine quantized `Q8 g64` / `Q4-QuaRot g64`
+banks (`fs-efa0`), unpacking directly inside SIMD registers (`8` elems/lane, `grp = lane >> 3`)
+with FP32 online softmax accumulation. For `q4_quarot`, inverse `FWHT-64` runs on the output
+immediately before returning so callers apply `sigmoid(gate)` strictly post-inverse-FWHT.
+
+`fs-appn` adds a `GQA=8`, `D=256`, `RATIO=4` head-shared TG-staged fast path (`8` simdgroups =
+`8` GQA query heads per `kv_head`, `8.0 KiB` TG SRAM `sh_k[8][8][32] + sh_v[8][8][32]`, `TILE_K=8`
+2-block tiles with block-wise FP32 online softmax, zero cross-simdgroup transpose buffer, and
+adaptive Split-K for small `B * T <= 16`).
+
+`fs-nje0` / `fs-gty4` promotes a dedup-free `Q_TILE=1` GQA-8 `simdgroup_matrix<half,8,8>` (`TILE_K=16`,
+`4` QSA blocks/tile) fast path for `B * T >= 16` (`BF16`/`FP16`, `Q8 g64`, `Q4-QuaRot g64`):
+pinning `Q[8, 256]` in MMA fragments, loading/dequantizing `K^T`/`V` directly from L1-cached KV
+banks into `thread_elements()` (using `uchar`/`uchar2` byte loads for `Q8`), reducing partial
+scores in `1` TG barrier per `16` keys via double-buffered `Sw` (`2.0–4.0 KiB` TG SRAM), and
+running FP32 online softmax (`fast::exp2`) in registers. `B * T < 16` stays on `fs-appn` Part A,
+and non-`(GQA=8, D=256, RATIO=4)` shapes route cleanly to `_kernel` / `_quant_kernel`.
+"""
 
 from functools import lru_cache
 
@@ -114,7 +133,7 @@ def _kernel():
 
 @lru_cache(maxsize=8)
 def _quant_kernel(bits: int, has_bf16_window: bool = False):
-    """General-shape quantized (`Q8 g64` / `Q4 g64`) fallback & BF16 window overlay kernel,."""
+    """General-shape quantized (`Q8 g64` / `Q4 g64`) fallback & BF16 window overlay kernel (`fs-efa0`, `fs-8pru`)."""
     if bits not in (4, 8):
         raise ValueError(f"quantized indexed_prefill requires bits in (4, 8), got {bits}")
     use_win = bool(has_bf16_window)
@@ -373,7 +392,7 @@ def _splitk_reduce_kernel():
 
 @lru_cache(maxsize=4)
 def _gqa8_bf16_kernel(splitk: bool):
-    """GQA-8 head-shared TG-staged (`8.0 KiB`, `TILE_K=8`, `256` threads) BF16/FP16 kernel."""
+    """GQA-8 head-shared TG-staged (`8.0 KiB`, `TILE_K=8`, `256` threads) BF16/FP16 kernel (`fs-appn`)."""
     out_names = ["o_part", "m_part", "l_part"] if splitk else ["out"]
     if splitk:
         epilogue = """
@@ -614,7 +633,7 @@ def _gqa8_bf16_kernel(splitk: bool):
 
 @lru_cache(maxsize=8)
 def _gqa8_quant_kernel(bits: int, splitk: bool):
-    """GQA-8 head-shared TG-staged (`8.0 KiB` half, `TILE_K=8`, `256` threads) `Q8`/`Q4` kernel."""
+    """GQA-8 head-shared TG-staged (`8.0 KiB` half, `TILE_K=8`, `256` threads) `Q8`/`Q4` kernel (`fs-appn`)."""
     if bits not in (4, 8):
         raise ValueError(f"quantized indexed_prefill requires bits in (4, 8), got {bits}")
     out_names = ["o_part", "m_part", "l_part"] if splitk else ["out"]
@@ -1714,6 +1733,7 @@ def _mma_qk_ilp2_fast(bits: int, n_tiles: int, d_sg: int, *, is_dense: bool) -> 
             lines.append(f"            km.thread_elements()[0] = metal::fma(half(kw_u8[wb0_0 + {off}u]), ksc0_0, kbi0_0); km.thread_elements()[1] = metal::fma(half(kw_u8[wb1_0 + {off}u]), ksc1_0, kbi1_0); simdgroup_multiply_accumulate(s_acc_0, q_{k}, km, s_acc_0);")
             lines.append(f"            km.thread_elements()[0] = metal::fma(half(kw_u8[wb0_1 + {off}u]), ksc0_1, kbi0_1); km.thread_elements()[1] = metal::fma(half(kw_u8[wb1_1 + {off}u]), ksc1_1, kbi1_1); simdgroup_multiply_accumulate(s_acc_1, q_{k}, km, s_acc_1);")
     else:
+        # Part C (`fs-1wj2`): 2x `uint4` interleaved 4-bit K loads (`0 B` spill on Apple9 & Apple10).
         lines.append("            const uint nsh = uint(my_row) * 4u;")
         lines.append("            auto kw4 = _mma_as_u32x4(kw);")
         for h in (0, 1):
@@ -1848,6 +1868,7 @@ def _mma_pv_half(
                     lines.append(f"                {{ const uchar2 v2 = {v_c} ? vw_u8_2[wb + {off2}u] : uchar2(0); vm.thread_elements()[0] = {v_c} ? metal::fma(half(v2.x), vsc, vbi) : half(0.0f); vm.thread_elements()[1] = {v_c} ? metal::fma(half(v2.y), vsc, vbi) : half(0.0f); simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}")
             lines.append("            }")
     else:
+        # Part C (`fs-1wj2`): 128-bit `uint4` vectorized 4-bit V loads (4x fewer load instructions).
         lines.append("            const size_t ti = size_t(kv) * size_t(kv_heads) + size_t(kh);")
         lines.append(f"            const size_t wb4 = (w_slot_base >> 2) + ti * 8u + size_t(sg * {d_sg // 32});")
         lines.append("            const uint nsh0 = uint(my_col) * 4u;")
@@ -1995,7 +2016,7 @@ def _mma_tile_step(
 
 
 def _gqa8_mma_source(bits: int, n_sg: int, has_bf16_window: bool = False) -> tuple[str, list[str]]:
-    """Build MSL source and input list for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) kernel,."""
+    """Build MSL source and input list for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) kernel (`fs-nje0`, `fs-1wj2`)."""
     if bits not in (16, 8, 4):
         raise ValueError(f"GQA-8 MMA kernel requires bits in (16, 8, 4), got {bits}")
     if n_sg not in (2, 4):
@@ -2177,7 +2198,7 @@ def _gqa8_mma_source(bits: int, n_sg: int, has_bf16_window: bool = False) -> tup
 
 @lru_cache(maxsize=16)
 def _gqa8_mma_kernel(bits: int, n_sg: int, has_bf16_window: bool = False):
-    """Cached Metal kernel for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) sparse prefill,."""
+    """Cached Metal kernel for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) sparse prefill (`fs-nje0`, `fs-1wj2`)."""
     use_win = bool(has_bf16_window and bits in (4, 8))
     source, in_names = _gqa8_mma_source(bits, n_sg, has_bf16_window=use_win)
     win_tag = "_win" if use_win else ""

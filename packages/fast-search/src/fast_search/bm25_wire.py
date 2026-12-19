@@ -1,11 +1,11 @@
 """2-Plane RGP-Reordered Lossless BM25 (`FSBM0002`) and shared posting-list codecs.
 
-The offline and in-memory representations serve different access patterns.
+Implements the Lean 4.36 verified (`BM25_PerList_Dominance.lean`) 2-plane architecture:
   - **Offline Wire Plane (`wirePlane="transposed_offline"`):**
     GINGER 4-pass RGP docID reordering + Gap-Byte-Transposed doc gaps + `tf_m1_u8`
     (with lossless `255` overflow escape) + `doclen_u16` (with lossless `65535`
     overflow escape). Designed for whole-file HTTPS Brotli (`br`) or native `Zstd-19`
-    and fast transcoding to Tiered
+    (`<= 7.35 b/posting`, `~7.31 b/p` on real 57.6K FiQA) and fast transcoding to Tiered
     RAM on load.
   - **Range / RAM Query Plane (`wirePlane="tiered_range"`):**
     Pre-encoded self-contained per-term posting lists safe for unframed HTTP `206` Range
@@ -25,7 +25,9 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+import ctypes
 from dataclasses import dataclass
+import errno
 import json
 import math
 import mmap as mmap_mod
@@ -40,6 +42,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .codecs.adaptive_rescore import close_handles
 from .hybrid import BM25Index, tokenize_lexical
 
 FSBM_V2_MAGIC: bytes = b"FSBM0002"
@@ -114,27 +117,97 @@ def resolve_doc_order_for_header(
     return doc_order
 
 
+_O_NOFOLLOW: int = int(getattr(os, "O_NOFOLLOW", 0))
+
+
+class _NoFollowOpenFlags(ctypes.c_int):
+    """``ctypes`` arg converter adding ``O_NOFOLLOW`` before libc ``open(2)`` is called."""
+
+    @classmethod
+    def from_param(cls, value: int) -> int:
+        return int(value) | _O_NOFOLLOW
+
+
+def _build_c_open_nofollow() -> Any | None:
+    """Return a C-level ``(path_bytes, flags) -> fd`` opener for ``open(..., opener=...)``.
+
+    Passing a C ``_FuncPtr`` directly to CPython's ``FileIO`` avoids any Python frame between
+    ``open(2)`` returning an ``int`` descriptor and ``FileIO`` storing ``self->fd``, eliminating
+    the ``os.open`` ``c_return`` interrupt leak window while preserving atomic ``O_NOFOLLOW``.
+    """
+    if _O_NOFOLLOW == 0:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        c_open = libc.open
+        c_open.argtypes = (ctypes.c_char_p, _NoFollowOpenFlags)
+        c_open.restype = ctypes.c_int
+        return c_open
+    except (AttributeError, OSError):
+        return None
+
+
+_C_OPEN_NOFOLLOW: Any | None = _build_c_open_nofollow()
+
+
 def open_regular_file_nofollow(path: str | Path) -> tuple[Any, int]:
     """Open an existing regular file read-only while rejecting symlinks (`O_NOFOLLOW`) and non-regular files."""
     in_path = Path(path)
     if in_path.is_symlink():
         raise ValueError(f"Refusing to open symlink container path: {in_path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    raw_path = os.fsencode(in_path)
+    if b"\x00" in raw_path:
+        raise ValueError("embedded null byte")
+    fp: Any | None = None
     try:
-        fd = os.open(os.fspath(in_path), flags)
-    except OSError as exc:
-        if in_path.is_symlink():
-            raise ValueError(f"Refusing to open symlink container path: {in_path}") from exc
-        raise
-    try:
-        st = os.fstat(fd)
+        if _O_NOFOLLOW == 0:
+            try:
+                fp = open(in_path, "rb")
+            except IsADirectoryError as exc:
+                raise ValueError(f"Refusing to open non-regular file: {in_path}") from exc
+        elif _C_OPEN_NOFOLLOW is not None:
+            while True:
+                ctypes.set_errno(0)
+                try:
+                    fp = open(raw_path, "rb", opener=_C_OPEN_NOFOLLOW)
+                    break
+                except ctypes.ArgumentError as exc:
+                    # _ctypes wraps BaseException raised inside _NoFollowOpenFlags.from_param
+                    # (before libc open(2) runs, so 0 fds were opened); restore KeyboardInterrupt.
+                    if "KeyboardInterrupt" in str(exc):
+                        raise KeyboardInterrupt(str(exc)) from None
+                    raise
+                except ValueError:
+                    err = ctypes.get_errno()
+                    if err == errno.EINTR:
+                        continue
+                    if err != 0:
+                        os_exc = OSError(err, os.strerror(err), os.fspath(in_path))
+                        if err == getattr(errno, "ELOOP", -1) or in_path.is_symlink():
+                            raise ValueError(
+                                f"Refusing to open symlink container path: {in_path}"
+                            ) from os_exc
+                        raise os_exc from None
+                    raise
+                except IsADirectoryError as exc:
+                    raise ValueError(f"Refusing to open non-regular file: {in_path}") from exc
+        else:
+            try:
+                fp = open(in_path, "rb", opener=lambda p, flags: os.open(p, flags | _O_NOFOLLOW))
+            except IsADirectoryError as exc:
+                raise ValueError(f"Refusing to open non-regular file: {in_path}") from exc
+            except OSError as exc:
+                if getattr(exc, "errno", None) == getattr(errno, "ELOOP", -1) or in_path.is_symlink():
+                    raise ValueError(f"Refusing to open symlink container path: {in_path}") from exc
+                raise
+
+        st = os.fstat(fp.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing to open non-regular file: {in_path}")
-        fp = os.fdopen(fd, "rb")
+        return fp, int(st.st_size)
     except BaseException:
-        os.close(fd)
+        close_handles(fp)
         raise
-    return fp, int(st.st_size)
 
 
 def write_sectioned_container(
@@ -971,7 +1044,7 @@ def encode_tiered_doc_list(
 ) -> tuple[bytes, list[int], list[int], dict[str, int]]:
     """Encode one term's strictly increasing docIDs into self-contained Tiered RAM blocks.
 
-    Posting-list selection rules
+    Rules (matching `BM25_PerList_Dominance.lean` + `wave0_schema_freeze.md`):
       - `df < 16`        -> scalar VByte on d-gaps minus 1
       - `16 <= df < 128` -> single OptPFD partial block on d-gaps minus 1
       - `df >= 128`      -> full `B=128` blocks choosing `min(EF128, OptPFD128)` + tail
@@ -1173,6 +1246,7 @@ def _extract_bm25_integer_postings(
     lowercase: bool = True,
     min_token_len: int = 1,
     stopwords: Sequence[str] | frozenset[str] | None = None,
+    dehyphenate_linebreaks: bool = False,
 ) -> tuple[
     list[str],
     np.ndarray,
@@ -1196,7 +1270,11 @@ def _extract_bm25_integer_postings(
 
     for did, text in enumerate(documents):
         toks = tokenize_lexical(
-            text, lowercase=lowercase, stopwords=sw, min_token_len=min_token_len
+            text,
+            lowercase=lowercase,
+            stopwords=sw,
+            min_token_len=min_token_len,
+            dehyphenate_linebreaks=dehyphenate_linebreaks,
         )
         doc_lengths[did] = len(toks)
         if not toks:
@@ -1316,6 +1394,7 @@ def pack_bm25_wire(
     lowercase: bool = True,
     min_token_len: int = 1,
     stopwords: Sequence[str] | frozenset[str] | None = None,
+    dehyphenate_linebreaks: bool = False,
     block_size: int = DEFAULT_BLOCK_SIZE,
     rgp_passes: int = 4,
     seed: int = 2026,
@@ -1334,6 +1413,7 @@ def pack_bm25_wire(
         lowercase=lowercase,
         min_token_len=min_token_len,
         stopwords=stopwords,
+        dehyphenate_linebreaks=dehyphenate_linebreaks,
     )
     return pack_bm25_wire_from_csr(
         vocab=vocab,
@@ -1350,6 +1430,7 @@ def pack_bm25_wire(
         avgdl=avgdl,
         lowercase=lowercase,
         min_token_len=min_token_len,
+        dehyphenate_linebreaks=dehyphenate_linebreaks,
         block_size=block_size,
         rgp_passes=rgp_passes,
         seed=seed,
@@ -1372,6 +1453,7 @@ def pack_bm25_wire_from_csr(
     avgdl: float | None = None,
     lowercase: bool = True,
     min_token_len: int = 1,
+    dehyphenate_linebreaks: bool = False,
     block_size: int = DEFAULT_BLOCK_SIZE,
     rgp_passes: int = 4,
     seed: int = 2026,
@@ -1494,6 +1576,9 @@ def pack_bm25_wire_from_csr(
         "docOrder": eff_doc_order,
         "wirePlane": wire_plane,
     }
+    if dehyphenate_linebreaks:
+        # Additive optional key: omitted when False so legacy/default wire artifacts stay byte-identical.
+        base_header["dehyphenateLinebreaks"] = True
 
     stats_ef = stats_pfd = stats_partial = stats_vb = stats_all1 = stats_total_blk = 0
 
@@ -1621,6 +1706,7 @@ class FSBM2Index:
         self.avgdl = float(header["avgdl"])
         self.lowercase = bool(header.get("lowercase", True))
         self.min_token_len = int(header.get("minTokenLen", 1))
+        self.dehyphenate_linebreaks = bool(header.get("dehyphenateLinebreaks", False))
         self.block_size = int(header.get("blockSize", DEFAULT_BLOCK_SIZE))
         self.doc_order: str = str(header["docOrder"])
         self.wire_plane: str = str(header["wirePlane"])
@@ -1669,17 +1755,10 @@ class FSBM2Index:
         self._offline_tfs: np.ndarray | None = None
 
     def close(self) -> None:
-        for attr in ("_postings_doc", "_postings_tf", "_block_all_tf_eq_1_bits"):
-            val = getattr(self, attr, None)
-            if isinstance(val, memoryview):
-                val.release()
-            setattr(self, attr, b"")
-        if self._mm is not None:
-            self._mm.close()
-            self._mm = None
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        """Close views, mapping and file; idempotent, and safe to retry after an interrupted close."""
+        close_handles(self._postings_doc, self._postings_tf, self._block_all_tf_eq_1_bits, self._mm, self._file)
+        self._postings_doc = self._postings_tf = self._block_all_tf_eq_1_bits = b""
+        self._mm = self._file = None
 
     def __enter__(self) -> FSBM2Index:
         return self
@@ -1710,6 +1789,11 @@ class FSBM2Index:
             val = header.get(fkey)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
                 raise ValueError(f"Invalid FSBM0002 header field {fkey!r}={val!r} in {in_path}")
+        deh_val = header.get("dehyphenateLinebreaks", False)
+        if not isinstance(deh_val, bool):
+            raise ValueError(
+                f"Invalid FSBM0002 header field 'dehyphenateLinebreaks'={deh_val!r} in {in_path}"
+            )
 
         secs = header["sections"]
         required_secs = ["term_df_u32", "doclen_u16", "vocab_offsets_u32", "vocab_utf8", "postings_doc", "postings_tf"]
@@ -1732,10 +1816,11 @@ class FSBM2Index:
 
         mm: mmap_mod.mmap | None = None
         fp: Any | None = None
+        fp_handle: Any | None = None
         raw_mv: memoryview | None = None
         held_views: list[memoryview] = []
-        fp_handle, file_size = open_regular_file_nofollow(in_path)
         try:
+            fp_handle, file_size = open_regular_file_nofollow(in_path)
             for sname, meta in secs.items():
                 if int(meta["offset"]) + int(meta["nbytes"]) > file_size:
                     raise ValueError(f"Section {sname!r} exceeds file size in {in_path}")
@@ -1888,22 +1973,7 @@ class FSBM2Index:
                 **kw,
             )
         except BaseException:
-            for mv in held_views:
-                try:
-                    mv.release()
-                except Exception:
-                    pass
-            if raw_mv is not None:
-                try:
-                    raw_mv.release()
-                except Exception:
-                    pass
-            if mm is not None:
-                mm.close()
-            if fp is not None:
-                fp.close()
-            elif not fp_handle.closed:
-                fp_handle.close()
+            close_handles(*held_views, raw_mv, mm, fp_handle)
             raise
 
     def _ensure_offline_decoded(self) -> tuple[np.ndarray, np.ndarray]:
@@ -2007,6 +2077,7 @@ class FSBM2Index:
             avgdl=self.avgdl,
             lowercase=self.lowercase,
             min_token_len=self.min_token_len,
+            dehyphenate_linebreaks=self.dehyphenate_linebreaks,
             block_size=self.block_size,
         )
 
@@ -2016,7 +2087,10 @@ class FSBM2Index:
         if self.num_docs == 0 or self.vocab_size == 0:
             return scores
         toks = tokenize_lexical(
-            query, lowercase=self.lowercase, min_token_len=self.min_token_len
+            query,
+            lowercase=self.lowercase,
+            min_token_len=self.min_token_len,
+            dehyphenate_linebreaks=self.dehyphenate_linebreaks,
         )
         if not toks:
             return scores
@@ -2109,6 +2183,7 @@ def pack_bm25_from_index(
         lowercase=bm25_index.lowercase,
         min_token_len=bm25_index.min_token_len,
         stopwords=bm25_index.stopwords,
+        dehyphenate_linebreaks=bm25_index.dehyphenate_linebreaks,
         block_size=block_size,
         rgp_passes=rgp_passes,
         seed=seed,

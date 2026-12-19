@@ -37,6 +37,9 @@ from fast_worker.client import (
     resolve_state_dir,
 )
 from fast_worker.coordinator import (
+    DEFAULT_MAX_HTTP_CONCURRENCY,
+    DEFAULT_MAX_LONG_POLL_CONCURRENCY,
+    HEADER_LONG_POLL_DEGRADED,
     MAX_LOG_CHUNK_BYTES,
     CoordinatorConfig,
     CoordinatorConfigError,
@@ -55,6 +58,7 @@ from fast_worker.models import (
 )
 from fast_worker.protocol import (
     API_VERSION,
+    MAX_BUNDLE_BYTES,
     ROUTE_GC,
     AuthError,
     ConflictError,
@@ -98,11 +102,13 @@ def _make_server(
     max_job_log_bytes: int = 50 * 1024 * 1024,
     max_total_log_mib: float = 1024.0,
     retention_days: float = 14.0,
-    max_bundle_bytes: int = 20 * 1024 * 1024,
-    max_artifact_bytes: int = 20 * 1024 * 1024,
+    max_bundle_bytes: int = MAX_BUNDLE_BYTES,
+    max_artifact_bytes: int = MAX_BUNDLE_BYTES,
     reap_interval_sec: float = 2.0,
     node_stale_sec: float = 15.0,
     gc_interval_sec: float = 60.0,
+    max_http_concurrency: int = DEFAULT_MAX_HTTP_CONCURRENCY,
+    max_long_poll_concurrency: int = DEFAULT_MAX_LONG_POLL_CONCURRENCY,
 ) -> CoordinatorServer:
     cfg = CoordinatorConfig(
         state_dir=tmp_path,
@@ -118,6 +124,8 @@ def _make_server(
         reap_interval_sec=reap_interval_sec,
         node_stale_sec=node_stale_sec,
         gc_interval_sec=gc_interval_sec,
+        max_http_concurrency=max_http_concurrency,
+        max_long_poll_concurrency=max_long_poll_concurrency,
     )
     return CoordinatorServer(cfg)
 
@@ -454,6 +462,16 @@ def test_stale_daemon_json_recovery_all_modes(
         )
         spawns_c = tmp_path / "spawns_c.log"
         helper_c = _write_daemon_helper_script(tmp_path / "spawn_c.py", spawns_c)
+        # A live pre-lock daemon with bad credentials is indistinguishable from this
+        # stale pointer. Preserve discovery until we know the recorded PID is dead.
+        with pytest.raises(CoordinatorUnreachableError, match="auth_mismatch"):
+            connect_or_autostart(state_dir=state_wrong, token_file=wrong_tok_file,
+                                 spawn_cmd=[sys.executable, str(helper_c), str(state_wrong), "0"])
+        assert not spawns_c.exists()
+        info = read_daemon_info(state_wrong)
+        assert info and info["pid"] == os.getpid()
+        info["pid"] = 999_999_999
+        (state_wrong / "daemon.json").write_text(json.dumps(info), encoding="utf-8")
         client_c = connect_or_autostart(
             state_dir=state_wrong,
             spawn_cmd=[sys.executable, str(helper_c), str(state_wrong), "0"],
@@ -915,10 +933,10 @@ def test_log_hub_wake_utf8_boundaries_and_truncation(tmp_path: Path) -> None:
 
 
 def test_bundles_artifacts_413_oversize_and_disk_gc(tmp_path: Path) -> None:
-    # Part A: Real 20 MiB + 1 byte upload rejected with 413 without buffering OOM.
-    with _make_server(tmp_path / "cap20") as srv:
+    # Part A: Real 40 MiB + 1 byte upload rejected with 413 without buffering OOM.
+    with _make_server(tmp_path / "cap40") as srv:
         client = HttpCoordinatorClient(srv.url, srv.token)
-        oversize_bundle = b"x" * (20 * 1024 * 1024 + 1)
+        oversize_bundle = b"x" * (MAX_BUNDLE_BYTES + 1)
         with pytest.raises(PayloadTooLargeError) as exc_info:
             client.upload_bundle(oversize_bundle)
         assert exc_info.value.status_code == 413
@@ -1922,7 +1940,7 @@ def test_coordinator_gc_dedupe_tags_etas_and_liveness_heartbeat(tmp_path: Path) 
 
 
 def test_wildcard_bind_daemon_json_loopback_url_and_local_node_id(tmp_path: Path) -> None:
-    """--bind 0.0.0.0 writes routable loopback url + local node_id in daemon.json."""
+    """fs-u6zf: --bind 0.0.0.0 writes routable loopback url + local node_id in daemon.json."""
     from fast_worker.client import (
         _normalize_loopback_daemon_url,
         _try_connect_from_daemon_json,
@@ -1974,7 +1992,7 @@ def test_wildcard_bind_daemon_json_loopback_url_and_local_node_id(tmp_path: Path
 def test_code_fingerprint_healthz_status_and_safe_restart_when_idle_fs_bj2o(
     tmp_path: Path,
 ) -> None:
-    """code fingerprint exposed in /healthz, /v1/health, /v1/status; restart --when-idle drains, waits for running job, never kills it, and preserves queued jobs."""
+    """fs-bj2o: code fingerprint exposed in /healthz, /v1/health, /v1/status; restart --when-idle drains, waits for running job, never kills it, and preserves queued jobs."""
     from fast_worker.models import BurdenState, Profile, compute_code_fingerprint
 
     # 1. Deterministic fingerprint changes iff *.py contents change.
@@ -2087,7 +2105,7 @@ def test_code_fingerprint_healthz_status_and_safe_restart_when_idle_fs_bj2o(
 
 
 def test_http_owners_and_preempt_routes_fs_yard(tmp_path: Path) -> None:
-    """GET/PATCH /v1/owners and POST /v1/jobs/{id}/preempt round-trip over HTTP."""
+    """fs-yard: GET/PATCH /v1/owners and POST /v1/jobs/{id}/preempt round-trip over HTTP."""
     from fast_worker.models import BurdenState, Profile
 
     with _make_server(tmp_path / "yard_http") as srv:
@@ -2122,7 +2140,7 @@ def test_http_owners_and_preempt_routes_fs_yard(tmp_path: Path) -> None:
 def test_status_why_surfaces_pending_restart_when_idle_and_clears_after_timeout_fs_d0qz(
     tmp_path: Path,
 ) -> None:
-    """pending restart --when-idle appears in status payload and WHY rankings, then clears on timeout."""
+    """fs-d0qz: pending restart --when-idle appears in status payload and WHY rankings, then clears on timeout."""
     from fast_worker.models import BurdenState, Profile
 
     with _make_server(tmp_path / "d0qz_http") as srv:
@@ -2223,7 +2241,7 @@ def test_fs_lucn_head_bundle_dedup_and_legacy_405_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """HEAD /v1/bundles/{sha256} skips repeat upload bytes and falls back cleanly on 404/405."""
+    """fs-lucn: HEAD /v1/bundles/{sha256} skips repeat upload bytes and falls back cleanly on 404/405."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from fast_worker.coordinator import _CoordinatorRequestHandler
     from fast_worker.sync import HttpBundleSyncer, pack_bundle
@@ -2396,3 +2414,2124 @@ def test_head_bundle_does_not_resurrect_gc_deleted_bundle(
         assert not reup.get("deduplicated", False)
         assert bundle_file.is_file()
         assert srv.store.get_bundle(sha)["size_bytes"] == len(payload)
+
+
+
+
+
+
+
+
+
+def test_states_wait_for_commit_and_reconnect(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _make_server(tmp_path) as server, ThreadPoolExecutor(1) as pool:
+        store = server.store
+        client = HttpCoordinatorClient(server.url, server.token, timeout_sec=0.2)
+        jid = store.submit_job(JobSpec(cmd=["true"])).job_id
+        asleep = threading.Event()
+        wait = store._job_change.wait_for
+
+        def arm(*args, **kwargs):
+            asleep.set()
+            return wait(*args, **kwargs)
+
+        monkeypatch.setattr(store._job_change, "wait_for", arm)
+        pending = pool.submit(client.job_states, [jid], wait_ms=3000)
+        assert asleep.wait(2)
+        version = store._job_generation
+        with pytest.raises(RuntimeError):
+            with store._write_tx(job_changes=True) as tx:
+                tx.execute("UPDATE jobs SET state='failed' WHERE job_id=?", (jid,))
+                raise RuntimeError("rollback")
+        assert version == store._job_generation
+        store.submit_job(JobSpec(cmd=["true"]))
+        assert not pending.done()
+        store.cancel_job(jid, reason="z" * 8192)
+        result = pending.result(timeout=1)
+        assert result == client.job_states([jid, jid], wait_ms=3000)
+        assert result["jobs"][0]["state"] == "cancelled"
+        assert len(result["jobs"][0]["failure_reason"]) == 512
+        assert len(client.get_job(jid).failure_reason) > 512
+        assert client.job_states(["absent"]) == {"jobs": [], "missing": ["absent"]}
+        for ids in ([], ["x"] * 257, ["../bad"]):
+            with pytest.raises(ValidationError):
+                client.job_states(ids)
+        with pytest.raises(ValidationError):
+            client.job_states([jid], wait_ms=5001)
+
+
+def test_history_page_boundaries_and_old_jobs_without_payloads(tmp_path):
+    with _make_server(tmp_path) as server:
+        client = HttpCoordinatorClient(server.url, server.token)
+        store = server.store
+        # A full JobRecord decode would fail. Both reads must skip all payloads.
+        with store._write_tx(job_changes=True) as tx:
+            tx.executemany(
+                "INSERT INTO jobs(job_id, queue, state, workload_class, spec_json, created_at, "
+                "enqueued_at, receipt_json) VALUES (?, 'cpu', 'succeeded', 'cpu_compute', 'bad', ?, ?, 'bad')",
+                ((f"j{i:05}", 1000.5, 1000.5) for i in range(10005)),
+            )
+        assert client.job_states(["j00000"])["jobs"][0]["state"] == "succeeded"
+        page = client.job_history(limit=2)
+        assert [r["job_id"] for r in page["jobs"]] == ["j10004", "j10003"]
+        assert all("spec" not in row and "receipt" not in row for row in page["jobs"])
+        with store._write_tx(job_changes=True) as tx:
+            tx.execute("DELETE FROM jobs WHERE job_id='j10003'")
+        second = client.job_history(limit=2, before=page["next_cursor"])
+        assert [r["job_id"] for r in second["jobs"]] == ["j10002", "j10001"]
+        with pytest.raises(ValidationError):
+            client.job_history(limit=201)
+        with pytest.raises(ValidationError):
+            client.job_history(before="NaN,id")
+
+
+def test_coordinator_ownership_without_discovery_and_legacy_live_pid(tmp_path, monkeypatch):
+    from fast_worker.ownership import has_owner
+
+    for name in ("FAST_WORKER_URL", "FAST_WORKER_TOKEN", "FAST_WORKER_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    with _make_server(tmp_path, write_daemon_json=False):
+        assert has_owner(tmp_path)
+        with pytest.raises(CoordinatorConfigError, match="already owns"):
+            _make_server(tmp_path).start()
+        for auto in (True, False):
+            with pytest.raises(CoordinatorUnreachableError):
+                connect_or_autostart(state_dir=tmp_path, auto_start=auto, spawn_cmd=["never-run"])
+    assert not has_owner(tmp_path)
+    path = tmp_path / "daemon.json"
+    legacy = json.dumps({"pid": os.getpid(), "url": "http://127.0.0.1:1"})
+    path.write_text(legacy)
+    with pytest.raises(CoordinatorConfigError, match="live coordinator"):
+        _make_server(tmp_path).start()
+    with pytest.raises(CoordinatorUnreachableError):
+        connect_or_autostart(state_dir=tmp_path, spawn_cmd=["never-run"])
+    assert path.read_text() == legacy and not has_owner(tmp_path)
+    path.unlink()
+    with _make_server(tmp_path) as server:
+        assert HttpCoordinatorClient(server.url, server.token).health()["authenticated"]
+
+
+def test_job_states_old_coordinator_falls_back_only_on_unsupported_route(tmp_path, monkeypatch):
+    from fast_worker.protocol import FastWorkerError
+
+    with _make_server(tmp_path) as server:
+        client = HttpCoordinatorClient(server.url, server.token)
+        jid = server.store.submit_job(JobSpec(cmd=["true"])).job_id
+        server.store.cancel_job(jid, reason="x" * 1024)
+        request = client._request_json
+        calls = []
+        status = 405
+
+        def legacy(method, path, **kwargs):
+            calls.append((method, path))
+            if path == "/v1/jobs/states":
+                raise FastWorkerError("unsupported", status_code=status)
+            return request(method, path, **kwargs)
+
+        monkeypatch.setattr(client, "_request_json", legacy)
+        result = client.job_states([jid, "absent", jid], wait_ms=100)
+        assert result["legacy"] and result["missing"] == ["absent"]
+        assert len(result["jobs"][0]["failure_reason"]) == 512
+        assert calls == [("POST", "/v1/jobs/states"), ("GET", f"/v1/jobs/{jid}"),
+                         ("GET", "/v1/jobs/absent")]
+        calls.clear()
+        status = 503
+        with pytest.raises(FastWorkerError):
+            client.job_states([jid])
+        assert calls == [("POST", "/v1/jobs/states")]
+
+
+def test_fs_ltlz_health_retry_persistent_timeout_and_stopped_vs_unreachable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-ltlz: slow first health -> success, persistent timeout (bounded, unreachable), absent daemon (stopped)."""
+    from fast_worker import cli, client as client_mod
+    from fast_worker.coordinator import _CoordinatorRequestHandler
+    from fast_worker.models import JobReceipt, JobState
+    from fast_worker.ownership import has_owner
+
+    for env_key in (
+        "FAST_WORKER_URL",
+        "FAST_WORKER_TOKEN",
+        "FAST_WORKER_TOKEN_FILE",
+        "FAST_WORKER_STATE_DIR",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    sentinel_marker = tmp_path / "unexpected_spawn.marker"
+    sentinel_cmd = [
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(sentinel_marker)!r}).write_text('spawned')",
+    ]
+
+    # ------------------------------------------------------------------
+    # 1. Absent daemon: instant stopped status (no retry delay, no files).
+    # ------------------------------------------------------------------
+    empty_dir = tmp_path / "absent_state"
+    t0 = time.monotonic()
+    assert (
+        connect_or_autostart(
+            state_dir=empty_dir,
+            auto_start=False,
+            health_timeout_sec=0.2,
+            connect_retry_budget_sec=2.0,
+            spawn_cmd=sentinel_cmd,
+        )
+        is None
+    )
+    assert (time.monotonic() - t0) < 0.2
+    assert not empty_dir.exists()
+    assert not sentinel_marker.exists()
+
+    rc_st_txt = cli.main(["status", "--state-dir", str(empty_dir)])
+    st_txt = capsys.readouterr()
+    assert rc_st_txt == 0
+    assert "not running" in st_txt.out
+    assert st_txt.err == ""
+    assert not empty_dir.exists()
+
+    rc_st_json = cli.main(["--json", "status", "--state-dir", str(empty_dir)])
+    st_js = json.loads(capsys.readouterr().out)
+    assert rc_st_json == 0
+    assert st_js["running"] is False
+    assert st_js["reachable"] is False
+    assert st_js["coordinator_state"] == "stopped"
+    assert st_js["nodes"] == []
+    assert st_js["jobs"] == []
+    assert not empty_dir.exists()
+
+    rc_rec_txt = cli.main(["receipt", "job-missing", "--state-dir", str(empty_dir)])
+    rec_txt = capsys.readouterr()
+    assert rc_rec_txt == 1
+    assert "not running" in rec_txt.err
+    assert rec_txt.out == ""
+    assert not empty_dir.exists()
+
+    rc_rec_json = cli.main(["--json", "receipt", "job-missing", "--state-dir", str(empty_dir)])
+    rec_js = json.loads(capsys.readouterr().out)
+    assert rc_rec_json == 1
+    assert rec_js["running"] is False
+    assert rec_js["reachable"] is False
+    assert rec_js["coordinator_state"] == "stopped"
+    assert "not running" in rec_js["error"]
+    assert not empty_dir.exists()
+
+    # ------------------------------------------------------------------
+    # 2. Live coordinator with controllable /v1/health fault injection.
+    # ------------------------------------------------------------------
+    live_dir = tmp_path / "live_state"
+    mode_lock = threading.Lock()
+    health_mode = {"kind": "ok", "count": 0}
+    release_event = threading.Event()
+    orig_do_get = _CoordinatorRequestHandler.do_GET
+
+    def _faulty_do_get(self: _CoordinatorRequestHandler) -> None:
+        if self.path.startswith("/v1/health"):
+            with mode_lock:
+                health_mode["count"] += 1
+                cnt = health_mode["count"]
+                kind = health_mode["kind"]
+            if kind == "slow_first" and cnt == 1:
+                release_event.wait(timeout=3.0)
+            elif kind == "persistent_timeout":
+                release_event.wait(timeout=3.0)
+        return orig_do_get(self)
+
+    monkeypatch.setattr(_CoordinatorRequestHandler, "do_GET", _faulty_do_get)
+
+    with _make_server(live_dir) as server:
+        assert has_owner(live_dir)
+        # Seed a completed job with a receipt so `receipt` succeeds on live recovery.
+        setup_client = HttpCoordinatorClient(server.url, server.token)
+        node_caps = NodeCapabilities(chip_family="M4 Pro", mem_gb=48.0, cpu_cores=12, gpu_cores=16)
+        setup_client.register_node("n-ltlz", node_caps)
+        job = setup_client.submit_job(JobSpec.from_profile("cpu", ["echo", "ok"], label="ltlz-ok"))
+        claimed = setup_client.claim_job("n-ltlz")
+        assert claimed.job is not None
+        receipt_obj = JobReceipt(
+            job_id=job.job_id,
+            node_id="n-ltlz",
+            state="succeeded",
+            exit_code=0,
+            duration_sec=0.42,
+        )
+        setup_client.complete_job(
+            job.job_id,
+            "n-ltlz",
+            claimed.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            receipt=receipt_obj,
+        )
+
+        orig_connect = client_mod.connect_or_autostart
+
+        def _fast_cli_connect(**kwargs: Any) -> Any:
+            kwargs.setdefault("health_timeout_sec", 0.15)
+            kwargs.setdefault("connect_retry_budget_sec", 0.7)
+            kwargs.setdefault("spawn_cmd", sentinel_cmd)
+            return orig_connect(**kwargs)
+
+        monkeypatch.setattr(client_mod, "connect_or_autostart", _fast_cli_connect)
+
+        try:
+            # 2a. Slow first health response (> 0.15s) followed by fast success -> all succeed!
+            for label, fn in (
+                (
+                    "status_text",
+                    lambda: cli.main(["status", "--state-dir", str(live_dir)]),
+                ),
+                (
+                    "status_json",
+                    lambda: cli.main(["--json", "status", "--state-dir", str(live_dir)]),
+                ),
+                (
+                    "receipt_text",
+                    lambda: cli.main(["receipt", job.job_id, "--state-dir", str(live_dir)]),
+                ),
+                (
+                    "receipt_json",
+                    lambda: cli.main(["--json", "receipt", job.job_id, "--state-dir", str(live_dir)]),
+                ),
+            ):
+                release_event.clear()
+                with mode_lock:
+                    health_mode["kind"] = "slow_first"
+                    health_mode["count"] = 0
+                t_start = time.monotonic()
+                rc = fn()
+                elapsed = time.monotonic() - t_start
+                cap = capsys.readouterr()
+                release_event.set()
+                assert rc == 0, f"{label} failed: err={cap.err!r} out={cap.out!r}"
+                assert elapsed < 1.0, f"{label} took {elapsed:.2f}s"
+                with mode_lock:
+                    assert health_mode["count"] >= 2, f"{label} did not retry slow first health"
+                if label == "status_json":
+                    pl = json.loads(cap.out)
+                    assert pl["running"] is True
+                    assert pl["reachable"] is True
+                    assert pl["coordinator_state"] == "running"
+                elif label == "receipt_json":
+                    pl = json.loads(cap.out)
+                    assert pl["job_id"] == job.job_id
+                    assert pl["exit_code"] == 0
+
+            # Explicit --url slow first health response -> recovers cleanly!
+            release_event.clear()
+            with mode_lock:
+                health_mode["kind"] = "slow_first"
+                health_mode["count"] = 0
+            c_url = orig_connect(
+                url=server.url,
+                token_file=str(live_dir / "token"),
+                auto_start=False,
+                health_timeout_sec=0.15,
+                connect_retry_budget_sec=0.8,
+            )
+            release_event.set()
+            assert c_url is not None
+            with mode_lock:
+                assert health_mode["count"] >= 2
+
+            # Explicit --url auth mismatch fails fast WITHOUT retrying.
+            with mode_lock:
+                health_mode["kind"] = "ok"
+                health_mode["count"] = 0
+            wrong_tok_file = tmp_path / "wrong_token"
+            wrong_tok_file.write_text("definitely-wrong-token\n", encoding="utf-8")
+            with pytest.raises(AuthError):
+                orig_connect(
+                    url=server.url,
+                    token_file=str(wrong_tok_file),
+                    auto_start=False,
+                    health_timeout_sec=0.15,
+                    connect_retry_budget_sec=0.8,
+                )
+            with mode_lock:
+                assert health_mode["count"] == 1
+
+            # 2b. Persistent timeout on live coordinator: bounded, unreachable (never stopped/empty), zero spawns.
+            release_event.clear()
+            with mode_lock:
+                health_mode["kind"] = "persistent_timeout"
+                health_mode["count"] = 0
+
+            # Direct connect_or_autostart(auto_start=False) bounded time & never spawns.
+            t_p = time.monotonic()
+            with pytest.raises(CoordinatorUnreachableError):
+                orig_connect(
+                    state_dir=live_dir,
+                    auto_start=False,
+                    health_timeout_sec=0.15,
+                    connect_retry_budget_sec=0.65,
+                    spawn_cmd=sentinel_cmd,
+                )
+            elapsed_p = time.monotonic() - t_p
+            assert elapsed_p < 1.15, f"persistent timeout exceeded bound: {elapsed_p:.2f}s"
+            assert not sentinel_marker.exists()
+
+            # auto_start=True ALSO refuses to spawn a duplicate coordinator.
+            with pytest.raises(CoordinatorUnreachableError):
+                orig_connect(
+                    state_dir=live_dir,
+                    auto_start=True,
+                    health_timeout_sec=0.15,
+                    connect_retry_budget_sec=0.65,
+                    spawn_cmd=sentinel_cmd,
+                )
+            assert not sentinel_marker.exists()
+
+            # CLI status (text & JSON) -> exit 1, unreachable, NO empty queue fields!
+            rc_u_st_txt = cli.main(["status", "--state-dir", str(live_dir)])
+            cap_u_st_txt = capsys.readouterr()
+            assert rc_u_st_txt == 1
+            assert "unreachable" in cap_u_st_txt.err.lower()
+            assert "not running" not in cap_u_st_txt.err.lower()
+            assert cap_u_st_txt.out == ""
+
+            rc_u_st_js = cli.main(["--json", "status", "--state-dir", str(live_dir)])
+            cap_u_st_js = capsys.readouterr()
+            assert rc_u_st_js == 1
+            pl_u_st = json.loads(cap_u_st_js.out)
+            assert pl_u_st["running"] is None
+            assert pl_u_st["reachable"] is False
+            assert pl_u_st["coordinator_state"] == "unreachable"
+            assert pl_u_st["error"]
+            assert "jobs" not in pl_u_st
+            assert "nodes" not in pl_u_st
+
+            # CLI receipt (text & JSON) -> exit 1, unreachable!
+            rc_u_rec_txt = cli.main(["receipt", job.job_id, "--state-dir", str(live_dir)])
+            cap_u_rec_txt = capsys.readouterr()
+            assert rc_u_rec_txt == 1
+            assert "unreachable" in cap_u_rec_txt.err.lower()
+            assert "not running" not in cap_u_rec_txt.err.lower()
+            assert cap_u_rec_txt.out == ""
+
+            rc_u_rec_js = cli.main(["--json", "receipt", job.job_id, "--state-dir", str(live_dir)])
+            cap_u_rec_js = capsys.readouterr()
+            assert rc_u_rec_js == 1
+            pl_u_rec = json.loads(cap_u_rec_js.out)
+            assert pl_u_rec["running"] is None
+            assert pl_u_rec["reachable"] is False
+            assert pl_u_rec["coordinator_state"] == "unreachable"
+            assert pl_u_rec["error"]
+
+            # Explicit --url persistent timeout -> exit 1, unreachable, clean url field.
+            rc_url_js = cli.main(
+                [
+                    "--json",
+                    "--url",
+                    server.url,
+                    "--token-file",
+                    str(live_dir / "token"),
+                    "status",
+                    "--state-dir",
+                    str(live_dir),
+                ]
+            )
+            pl_url = json.loads(capsys.readouterr().out)
+            assert rc_url_js == 1
+            assert pl_url["coordinator_state"] == "unreachable"
+            assert pl_url["reachable"] is False
+            assert pl_url["running"] is None
+            assert pl_url["url"] == server.url
+            assert "jobs" not in pl_url
+            assert not sentinel_marker.exists()
+        finally:
+            release_event.set()
+            with mode_lock:
+                health_mode["kind"] = "ok"
+
+    # 2c. Post-connect TimeoutError / ConnectionError in client.status() and client.get_job()
+    #     also emit unreachable (never stopped/empty queue).
+    class _BrokenAfterConnect:
+        def status(self, **_kwargs: Any) -> Any:
+            raise TimeoutError("status RPC timed out")
+
+        def get_job(self, _job_id: str) -> Any:
+            raise ConnectionResetError("connection reset mid-receipt")
+
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: _BrokenAfterConnect())
+    assert cli.main(["--json", "status", "--state-dir", str(live_dir)]) == 1
+    st_rpc_err = json.loads(capsys.readouterr().out)
+    assert st_rpc_err["coordinator_state"] == "unreachable"
+    assert st_rpc_err["running"] is None
+    assert "jobs" not in st_rpc_err
+
+    assert cli.main(["--json", "receipt", "job-1", "--state-dir", str(live_dir)]) == 1
+    rec_rpc_err = json.loads(capsys.readouterr().out)
+    assert rec_rpc_err["coordinator_state"] == "unreachable"
+    assert rec_rpc_err["running"] is None
+
+
+def test_fs_ltlz_autostart_retry_auth_fastfail_budget_edges_and_midretry_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify auto_start=True retries busy live daemon without spawning, local auth_mismatch fail-fast,
+    retry/timeout edge values, Bonjour deadline isolation, and clean mid-retry shutdown."""
+    from fast_worker import client as client_mod
+    from fast_worker.coordinator import _CoordinatorRequestHandler
+    from fast_worker.ownership import has_owner
+
+    for env_key in (
+        "FAST_WORKER_URL",
+        "FAST_WORKER_TOKEN",
+        "FAST_WORKER_TOKEN_FILE",
+        "FAST_WORKER_STATE_DIR",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    sentinel_marker = tmp_path / "no_dup_spawn.marker"
+    sentinel_cmd = [
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(sentinel_marker)!r}).write_text('spawned')",
+    ]
+
+    live_dir = tmp_path / "live_autostart"
+    mode_lock = threading.Lock()
+    health_mode = {"kind": "ok", "count": 0}
+    release_event = threading.Event()
+    orig_do_get = _CoordinatorRequestHandler.do_GET
+
+    def _faulty_do_get(self: _CoordinatorRequestHandler) -> None:
+        if self.path.startswith("/v1/health"):
+            with mode_lock:
+                health_mode["count"] += 1
+                cnt = health_mode["count"]
+                kind = health_mode["kind"]
+            if kind == "slow_first" and cnt == 1:
+                release_event.wait(timeout=3.0)
+            elif kind == "persistent_timeout":
+                release_event.wait(timeout=3.0)
+        return orig_do_get(self)
+
+    monkeypatch.setattr(_CoordinatorRequestHandler, "do_GET", _faulty_do_get)
+
+    with _make_server(live_dir) as server:
+        assert has_owner(live_dir)
+        try:
+            # 1. auto_start=True recovers on slow-first health without spawning or creating bootstrap.lock.
+            release_event.clear()
+            with mode_lock:
+                health_mode["kind"] = "slow_first"
+                health_mode["count"] = 0
+            c_auto = connect_or_autostart(
+                state_dir=live_dir,
+                auto_start=True,
+                health_timeout_sec=0.15,
+                connect_retry_budget_sec=0.9,
+                spawn_cmd=sentinel_cmd,
+            )
+            release_event.set()
+            assert c_auto is not None
+            with mode_lock:
+                assert health_mode["count"] >= 2
+            assert not sentinel_marker.exists()
+            assert not (live_dir / "bootstrap.lock").exists()
+
+            # 2. Local state_dir auth_mismatch fails fast (1 probe, 0 retries, no bootstrap.lock, no spawn)
+            #    for BOTH auto_start=False and auto_start=True.
+            wrong_tok = tmp_path / "wrong_local_token"
+            wrong_tok.write_text("bad-local-token\n", encoding="utf-8")
+            for auto_flag in (False, True):
+                with mode_lock:
+                    health_mode["kind"] = "ok"
+                    health_mode["count"] = 0
+                with pytest.raises(CoordinatorUnreachableError, match="auth_mismatch"):
+                    connect_or_autostart(
+                        state_dir=live_dir,
+                        token_file=wrong_tok,
+                        auto_start=auto_flag,
+                        health_timeout_sec=0.2,
+                        connect_retry_budget_sec=1.0,
+                        spawn_cmd=sentinel_cmd,
+                    )
+                with mode_lock:
+                    assert health_mode["count"] == 1
+                assert not sentinel_marker.exists()
+                assert not (live_dir / "bootstrap.lock").exists()
+
+            # 3. connect_retry_budget_sec edge values (0.0 / -1.0 -> 0 retries; NaN / inf / True -> default 2.0)
+            #    and health_timeout_sec invalid values (NaN / inf / True / -1.0 / 0.0 -> safe defaults/clamps).
+            for zero_budget in (0.0, -1.0):
+                release_event.clear()
+                with mode_lock:
+                    health_mode["kind"] = "persistent_timeout"
+                    health_mode["count"] = 0
+                t0 = time.monotonic()
+                with pytest.raises(CoordinatorUnreachableError):
+                    connect_or_autostart(
+                        state_dir=live_dir,
+                        auto_start=False,
+                        health_timeout_sec=0.1,
+                        connect_retry_budget_sec=zero_budget,
+                        spawn_cmd=sentinel_cmd,
+                    )
+                elapsed = time.monotonic() - t0
+                release_event.set()
+                assert elapsed < 0.45
+                with mode_lock:
+                    assert health_mode["count"] == 1
+
+            for weird_budget in (float("nan"), float("inf"), True):
+                release_event.clear()
+                with mode_lock:
+                    health_mode["kind"] = "slow_first"
+                    health_mode["count"] = 0
+                c_wb = connect_or_autostart(
+                    state_dir=live_dir,
+                    auto_start=False,
+                    health_timeout_sec=0.15,
+                    connect_retry_budget_sec=weird_budget,  # type: ignore[arg-type]
+                    spawn_cmd=sentinel_cmd,
+                )
+                release_event.set()
+                assert c_wb is not None
+                with mode_lock:
+                    assert health_mode["count"] >= 2
+
+            for weird_ht in (float("nan"), float("inf"), True, -1.0, 0.0):
+                with mode_lock:
+                    health_mode["kind"] = "ok"
+                    health_mode["count"] = 0
+                c_ht = connect_or_autostart(
+                    state_dir=live_dir,
+                    auto_start=False,
+                    health_timeout_sec=weird_ht,  # type: ignore[arg-type]
+                    connect_retry_budget_sec=0.5,
+                )
+                assert c_ht is not None
+
+            # 4. Slow URL / Bonjour resolution does NOT starve health retry budget.
+            orig_resolve_url = client_mod.resolve_coordinator_url
+
+            def _slow_bonjour_resolve(raw: str) -> str:
+                time.sleep(0.35)
+                return server.url
+
+            monkeypatch.setattr(client_mod, "resolve_coordinator_url", _slow_bonjour_resolve)
+            try:
+                release_event.clear()
+                with mode_lock:
+                    health_mode["kind"] = "slow_first"
+                    health_mode["count"] = 0
+                c_bj = connect_or_autostart(
+                    url="bonjour://test-node",
+                    token_file=str(live_dir / "token"),
+                    auto_start=False,
+                    health_timeout_sec=0.15,
+                    connect_retry_budget_sec=0.5,
+                )
+                release_event.set()
+                assert c_bj is not None
+                with mode_lock:
+                    assert health_mode["count"] >= 2
+            finally:
+                monkeypatch.setattr(client_mod, "resolve_coordinator_url", orig_resolve_url)
+        finally:
+            release_event.set()
+            with mode_lock:
+                health_mode["kind"] = "ok"
+
+    # 5. Clean mid-retry daemon shutdown returns None for auto_start=False (never false unreachable).
+    shutdown_dir = tmp_path / "mid_retry_shutdown"
+    shutdown_dir.mkdir()
+    probe_n = 0
+    owner_flag = {"alive": True}
+
+    def _mock_try_connect(*_a: Any, **_k: Any) -> tuple[Any, dict[str, Any] | None, str]:
+        nonlocal probe_n
+        probe_n += 1
+        if probe_n >= 2:
+            owner_flag["alive"] = False
+            return None, None, "missing_or_corrupt"
+        return None, {"pid": os.getpid(), "url": "http://127.0.0.1:1"}, "unreachable"
+
+    monkeypatch.setattr(client_mod, "_try_connect_from_daemon_json", _mock_try_connect)
+    monkeypatch.setattr(client_mod, "has_owner", lambda _d: owner_flag["alive"])
+    monkeypatch.setattr(client_mod, "live_daemon", lambda _i: owner_flag["alive"])
+
+    res_shutdown = connect_or_autostart(
+        state_dir=shutdown_dir,
+        auto_start=False,
+        health_timeout_sec=0.1,
+        connect_retry_budget_sec=1.0,
+        spawn_cmd=sentinel_cmd,
+    )
+    assert res_shutdown is None
+    assert probe_n == 2
+    assert not sentinel_marker.exists()
+
+
+def test_fs_ltlz_staggered_follower_and_invalid_health_timeout_fresh_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Staggered auto_start=True follower attaches cleanly across coordinator.lock->daemon.json delay,
+    and fresh spawn survives invalid health_timeout_sec (NaN, True, -1.0)."""
+    for env_key in (
+        "FAST_WORKER_URL",
+        "FAST_WORKER_TOKEN",
+        "FAST_WORKER_TOKEN_FILE",
+        "FAST_WORKER_STATE_DIR",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # 1. Staggered 2-thread auto_start=True follower attachment:
+    #    Daemon holds coordinator.lock for ~0.4s before writing daemon.json (exceeds the 0.16s
+    #    lock-free retry window). Caller 2 arrives once coordinator.lock is held, serializes
+    #    behind bootstrap.lock, and both callers attach to the single spawned daemon!
+    stagger_dir = tmp_path / "stagger_state"
+    spawn_log = tmp_path / "stagger_spawns.log"
+    lock_marker = tmp_path / "coord_lock_held.marker"
+    slow_helper = tmp_path / "slow_daemon_helper.py"
+    slow_helper.write_text(
+        textwrap.dedent(
+            f"""
+            import os
+            import signal
+            import sys
+            import time
+            from pathlib import Path
+
+            sys.path.insert(0, {_SRC_DIR!r})
+            from fast_worker.coordinator import CoordinatorConfig, CoordinatorServer
+
+            state_dir = Path(sys.argv[1])
+            spawn_log = Path({str(spawn_log)!r})
+            lock_marker = Path({str(lock_marker)!r})
+            with open(spawn_log, "a", encoding="utf-8") as fh:
+                fh.write(f"{{os.getpid()}}\\n")
+
+            orig_write = CoordinatorServer._write_daemon_json
+
+            def _delayed_write(self):
+                lock_marker.write_text("locked", encoding="utf-8")
+                time.sleep(0.4)
+                return orig_write(self)
+
+            CoordinatorServer._write_daemon_json = _delayed_write  # type: ignore[method-assign]
+
+            server = CoordinatorServer(
+                CoordinatorConfig(
+                    state_dir=state_dir,
+                    bind_host="127.0.0.1",
+                    port=0,
+                    write_daemon_json=True,
+                    reap_interval_sec=0.5,
+                )
+            )
+
+            def _handle_term(signum, frame):
+                server._shutdown_event.set()
+
+            signal.signal(signal.SIGTERM, _handle_term)
+            signal.signal(signal.SIGINT, _handle_term)
+            server.serve_forever()
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+
+    results: list[HttpCoordinatorClient | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def _caller(slot: int) -> None:
+        try:
+            results[slot] = connect_or_autostart(
+                state_dir=stagger_dir,
+                auto_start=True,
+                autostart_timeout_sec=8.0,
+                health_timeout_sec=0.25,
+                connect_retry_budget_sec=0.5,
+                spawn_cmd=[sys.executable, str(slow_helper), str(stagger_dir)],
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_caller, args=(0,))
+    t1.start()
+    pid_to_kill = 0
+    try:
+        # Wait until daemon holds coordinator.lock BEFORE daemon.json exists.
+        wait_deadline = time.monotonic() + 5.0
+        while not lock_marker.exists() and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
+        assert lock_marker.exists(), "helper daemon did not acquire coordinator.lock in time"
+
+        t2 = threading.Thread(target=_caller, args=(1,))
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not errors, f"staggered callers failed: {errors!r}"
+        assert results[0] is not None and results[1] is not None
+        assert results[0].base_url == results[1].base_url
+        h0 = results[0].health()
+        pid_to_kill = int(h0["pid"])
+        assert h0["authenticated"] is True
+        spawned_pids = spawn_log.read_text(encoding="utf-8").splitlines()
+        assert len(spawned_pids) == 1, f"expected single spawn, got {spawned_pids}"
+    finally:
+        if pid_to_kill:
+            _kill_daemon_pid(pid_to_kill)
+        elif spawn_log.exists():
+            for raw_pid in spawn_log.read_text(encoding="utf-8").splitlines():
+                if raw_pid.strip().isdigit():
+                    _kill_daemon_pid(int(raw_pid.strip()))
+
+    # 2. Fresh-spawn readiness poll loop survives invalid health_timeout_sec (NaN, True, -1.0)
+    #    and invalid autostart_timeout_sec (NaN, True, -1.0 -> falls back to 5.0s).
+    for idx, (bad_ht, bad_as) in enumerate(
+        ((float("nan"), float("nan")), (True, True), (-1.0, -1.0))
+    ):
+        st_bad = tmp_path / f"fresh_spawn_ht_{idx}"
+        sp_log = tmp_path / f"fresh_spawn_ht_{idx}.log"
+        helper = _write_daemon_helper_script(tmp_path / f"helper_ht_{idx}.py", sp_log)
+        pid_bad = 0
+        try:
+            c_bad = connect_or_autostart(
+                state_dir=st_bad,
+                auto_start=True,
+                autostart_timeout_sec=bad_as,  # type: ignore[arg-type]
+                health_timeout_sec=bad_ht,  # type: ignore[arg-type]
+                spawn_cmd=[sys.executable, str(helper), str(st_bad), "0"],
+            )
+            assert c_bad is not None
+            h_bad = c_bad.health()
+            pid_bad = int(h_bad["pid"])
+            assert h_bad["authenticated"] is True
+            assert len(sp_log.read_text(encoding="utf-8").splitlines()) == 1
+        finally:
+            if pid_bad:
+                _kill_daemon_pid(pid_bad)
+
+    # 3. Stale bootstrap.lock on disk + slow live daemon (0.2s health > 0.12s first probe,
+    #    < 0.24s widened retry timeout) still recovers via widened lock-free retries without
+    #    spawning a duplicate daemon.
+    from fast_worker.coordinator import _CoordinatorRequestHandler
+
+    stale_dir = tmp_path / "stale_bootstrap_slow_live"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "bootstrap.lock").write_text("", encoding="utf-8")
+    stale_marker = tmp_path / "stale_no_dup.marker"
+    stale_sentinel = [
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(stale_marker)!r}).write_text('spawned')",
+    ]
+    orig_do_get = _CoordinatorRequestHandler.do_GET
+    slow_lock = threading.Lock()
+    slow_state = {"calls": 0}
+
+    def _slow_const_health(self: _CoordinatorRequestHandler) -> None:
+        if self.path.startswith("/v1/health"):
+            with slow_lock:
+                slow_state["calls"] += 1
+            time.sleep(0.20)
+        return orig_do_get(self)
+
+    monkeypatch.setattr(_CoordinatorRequestHandler, "do_GET", _slow_const_health)
+    with _make_server(stale_dir):
+        c_stale = connect_or_autostart(
+            state_dir=stale_dir,
+            auto_start=True,
+            health_timeout_sec=0.12,
+            connect_retry_budget_sec=1.0,
+            spawn_cmd=stale_sentinel,
+        )
+        assert c_stale is not None
+        assert not stale_marker.exists()
+        with slow_lock:
+            assert slow_state["calls"] >= 2
+
+
+def test_status_owner_filter_http_cli_and_run_disk_gc_prunes_old_terminal_jobs(
+    tmp_path: Path,
+) -> None:
+    """GET /v1/status?owner=... filters server-side and run_disk_gc prunes expired terminal jobs."""
+    from fast_worker import cli as fw_cli
+
+    st_dir = tmp_path / "owner_gc_srv"
+    with _make_server(st_dir, retention_days=1.0) as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.register_node("node-1", _gpu_caps())
+        j1 = client.submit_job(
+            JobSpec(cmd=["echo", "1"], workload_class=WorkloadClass.CPU_COMPUTE, owner="fa-owner-1")
+        )
+        j2 = client.submit_job(
+            JobSpec(cmd=["echo", "2"], workload_class=WorkloadClass.CPU_COMPUTE, owner="fa-owner-2")
+        )
+        st1 = client.status(owner="fa-owner-1", limit=100)
+        assert [j.job_id for j in st1.jobs] == [j1.job_id]
+        st2 = client.status(owner="fa-owner-2", limit=100)
+        assert [j.job_id for j in st2.jobs] == [j2.job_id]
+
+        with pytest.raises(ValidationError):
+            client.status(owner="../escape")
+
+        # CLI status --owner --json forwards owner filter cleanly.
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fw_cli.main(
+                [
+                    "status",
+                    "--url",
+                    srv.url,
+                    "--token-file",
+                    str(st_dir / "token"),
+                    "--owner",
+                    "fa-owner-1",
+                    "--json",
+                ]
+            )
+        assert rc == 0
+        payload = json.loads(buf.getvalue())
+        assert [j["job_id"] for j in payload["jobs"]] == [j1.job_id]
+
+        # Repeated HTTP requests must close handler thread SQLite connections in finish().
+        for _ in range(15):
+            st_check = client.status(owner="fa-owner-1", limit=100)
+            assert len(st_check.jobs) == 1
+        assert len(srv.store._connections) <= 3
+
+        # GET /v1/jobs?owner=... filters by owner too.
+        listed_1 = client.list_jobs(owner="fa-owner-1", include_terminal=False, limit=100)
+        assert [j.job_id for j in listed_1] == [j1.job_id]
+
+        # Mark j1 terminal in the distant past, add an expired rollup + work dir file, and keep j2 active.
+        work_j1 = st_dir / "work" / f"{j1.job_id}_1"
+        work_j1.mkdir(parents=True)
+        (work_j1 / "tmp.bin").write_bytes(b"W" * 1024)
+        with srv.store._write_tx() as tx:
+            tx.execute(
+                "UPDATE jobs SET state = ?, finished_at = ?, created_at = ?, enqueued_at = ? WHERE job_id = ?",
+                (str(JobState.SUCCEEDED), 100.0, 90.0, 90.0, j1.job_id),
+            )
+            tx.execute(
+                """
+                INSERT INTO stats_node_rollups (bucket_ts, node_id, state, reason, sample_sec, samples)
+                VALUES (0, 'node-1', 'idle', '', 10.0, 1)
+                """
+            )
+        gc_res = srv.run_disk_gc(now=4000000.0)
+        assert gc_res["pruned_jobs"] == 1
+        assert gc_res["pruned_stat_rollups"] >= 1
+        assert gc_res["freed_bytes"] >= 1024
+        assert not work_j1.exists()
+        remaining = srv.store.list_jobs(include_terminal=True, limit=100)
+        assert [j.job_id for j in remaining] == [j2.job_id]
+
+        # Server-side clamping on include_terminal=True (limit=10000 and limit=0 clamp to MAX_TERMINAL_LIST_LIMIT).
+        from fast_worker.store import MAX_TERMINAL_LIST_LIMIT
+
+        with srv.store._write_tx() as tx:
+            spec_str = json.dumps(JobSpec(cmd=["echo", "bulk"], workload_class=WorkloadClass.CPU_COMPUTE).to_dict())
+            tx.executemany(
+                """
+                INSERT INTO jobs (
+                    job_id, queue, state, workload_class, spec_json, created_at, enqueued_at, finished_at
+                ) VALUES (?, 'cpu', 'succeeded', 'cpu_compute', ?, ?, ?, ?)
+                """,
+                [
+                    (f"job-bulk-{idx:04d}", spec_str, 5000000.0 + idx, 5000000.0 + idx, 5000001.0 + idx)
+                    for idx in range(MAX_TERMINAL_LIST_LIMIT + 30)
+                ],
+            )
+        clamped_hi = client.status(include_terminal=True, limit=10000)
+        assert len(clamped_hi.jobs) == MAX_TERMINAL_LIST_LIMIT
+        clamped_zero = client.status(include_terminal=True, limit=0)
+        assert len(clamped_zero.jobs) == MAX_TERMINAL_LIST_LIMIT
+
+    # retention_days=0.0 still keeps the 300s background grace window on freshly completed jobs.
+    st_zero = tmp_path / "zero_ret_srv"
+    with _make_server(st_zero, retention_days=0.0) as srv0:
+        c0 = HttpCoordinatorClient(srv0.url, srv0.token)
+        j_fresh = c0.submit_job(JobSpec(cmd=["echo", "fresh"], workload_class=WorkloadClass.CPU_COMPUTE))
+        with srv0.store._write_tx() as tx:
+            tx.execute(
+                "UPDATE jobs SET state = ?, finished_at = ?, created_at = ?, enqueued_at = ? WHERE job_id = ?",
+                (str(JobState.SUCCEEDED), 1000.0, 995.0, 995.0, j_fresh.job_id),
+            )
+        gc_recent = srv0.run_disk_gc(now=1005.0)
+        assert gc_recent["pruned_jobs"] == 0
+        assert srv0.store.get_job_state(j_fresh.job_id) == JobState.SUCCEEDED
+        gc_after_grace = srv0.run_disk_gc(now=1400.0)
+        assert gc_after_grace["pruned_jobs"] == 1
+
+
+# ---------------------------------------------------------------------------
+# fs-ch3m: Two-Lane Bounded HTTP Concurrency, Long-Poll Shedding & Fast Shutdown
+# ---------------------------------------------------------------------------
+
+
+def test_fs_ch3m_concurrency_config_validation(tmp_path: Path) -> None:
+    """Validate CoordinatorConfig max_http_concurrency & max_long_poll_concurrency invariants."""
+    defaults = CoordinatorConfig(state_dir=tmp_path / "defaults")
+    assert defaults.max_http_concurrency == 128
+    assert defaults.max_long_poll_concurrency == 48
+    assert DEFAULT_MAX_HTTP_CONCURRENCY == 128
+    assert DEFAULT_MAX_LONG_POLL_CONCURRENCY == 48
+
+    # Invalid max_http_concurrency values: bool, non-int, float/NaN/inf, 0, negative.
+    for bad_total in (True, False, 0, -1, -64, 4.0, 128.5, float("nan"), float("inf"), "128", None):
+        with pytest.raises(CoordinatorConfigError, match="max_http_concurrency"):
+            CoordinatorServer(
+                CoordinatorConfig(
+                    state_dir=tmp_path / "bad_total",
+                    port=0,
+                    max_http_concurrency=bad_total,  # type: ignore[arg-type]
+                    max_long_poll_concurrency=1,
+                )
+            )
+
+    # Invalid max_long_poll_concurrency values: bool, non-int, float/NaN/inf, 0, negative.
+    for bad_lp in (True, False, 0, -1, -8, 2.0, 4.5, float("nan"), float("inf"), "48", None):
+        with pytest.raises(CoordinatorConfigError, match="max_long_poll_concurrency"):
+            CoordinatorServer(
+                CoordinatorConfig(
+                    state_dir=tmp_path / "bad_lp",
+                    port=0,
+                    max_http_concurrency=16,
+                    max_long_poll_concurrency=bad_lp,  # type: ignore[arg-type]
+                )
+            )
+
+    # Headroom invariant: when max_http_concurrency > 1, long_poll MUST be strictly < total.
+    for total, lp in ((2, 2), (4, 4), (4, 5), (16, 48), (1, 2)):
+        with pytest.raises(CoordinatorConfigError, match="max_long_poll_concurrency"):
+            CoordinatorServer(
+                CoordinatorConfig(
+                    state_dir=tmp_path / f"bad_pair_{total}_{lp}",
+                    port=0,
+                    max_http_concurrency=total,
+                    max_long_poll_concurrency=lp,
+                )
+            )
+
+    # Valid boundary pairs are accepted.
+    for total, lp in ((1, 1), (2, 1), (4, 2), (128, 48)):
+        srv = CoordinatorServer(
+            CoordinatorConfig(
+                state_dir=tmp_path / f"ok_pair_{total}_{lp}",
+                port=0,
+                max_http_concurrency=total,
+                max_long_poll_concurrency=lp,
+            )
+        )
+        stats = srv.concurrency_stats()
+        assert stats["max_http_concurrency"] == total
+        assert stats["max_long_poll_concurrency"] == lp
+
+
+def test_fs_ch3m_long_poll_stress_shedding_heartbeats_and_fast_shutdown(tmp_path: Path) -> None:
+    """48+ concurrent log & state long-polls shed cleanly without starving heartbeats or shutdown."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    srv = _make_server(tmp_path / "stress_srv", write_daemon_json=False)
+    srv.start()
+    pool_holders = ThreadPoolExecutor(max_workers=52)
+    holder_futures: list[Any] = []
+    restart_thread: threading.Thread | None = None
+    try:
+        client = HttpCoordinatorClient(srv.url, srv.token, timeout_sec=5.0)
+        client.register_node("node-stress", _gpu_caps())
+
+        # Running job with NO logs yet (for log long-poll waiters) + queued job (for state waiters).
+        j_run = client.submit_job(
+            JobSpec(cmd=["sleep", "60"], workload_class=WorkloadClass.CPU_COMPUTE)
+        )
+        claim = client.claim_job("node-stress", lease_ttl_sec=60.0)
+        assert claim.job is not None and claim.job.job_id == j_run.job_id
+        fencing = claim.job.fencing_token
+
+        # Running job with buffered logs already ready (must NOT degrade or consume a long-poll slot).
+        j_ready_log = client.submit_job(
+            JobSpec(cmd=["echo", "ready"], workload_class=WorkloadClass.CPU_COMPUTE)
+        )
+        claim_ready = client.claim_job("node-stress", lease_ttl_sec=60.0)
+        assert claim_ready.job is not None and claim_ready.job.job_id == j_ready_log.job_id
+        client.append_job_logs(
+            j_ready_log.job_id,
+            "node-stress",
+            claim_ready.job.fencing_token,
+            "already-buffered-line\n",
+        )
+
+        # Terminal job for ready-state check.
+        j_done = client.submit_job(
+            JobSpec(cmd=["true"], workload_class=WorkloadClass.CPU_COMPUTE)
+        )
+        client.cancel_job(j_done.job_id, reason="pre-completed")
+
+        # 1. Occupy all 48 default long-poll slots (24 log wait_ms=30000 + 24 state wait_ms=5000).
+        def _hold_log_poll() -> tuple[int, dict[str, str], bytes]:
+            return _raw_http_request(
+                f"{srv.url}/v1/jobs/{j_run.job_id}/logs?offset=0&wait_ms=30000",
+                headers={"Authorization": f"Bearer {srv.token}"},
+            )
+
+        def _hold_state_poll() -> tuple[int, dict[str, str], bytes]:
+            return _raw_http_request(
+                f"{srv.url}/v1/jobs/states",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {srv.token}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"job_ids": [j_run.job_id], "wait_ms": 5000}).encode("utf-8"),
+            )
+
+        for _ in range(24):
+            holder_futures.append(pool_holders.submit(_hold_log_poll))
+            holder_futures.append(pool_holders.submit(_hold_state_poll))
+
+        wait_deadline = time.monotonic() + 5.0
+        while time.monotonic() < wait_deadline:
+            if srv.concurrency_stats()["active_long_polls"] == 48:
+                break
+            time.sleep(0.01)
+
+        mid_stats = srv.concurrency_stats()
+        assert mid_stats["active_long_polls"] == 48, f"Expected 48 active long-polls, got {mid_stats}"
+        assert mid_stats["peak_long_polls"] == 48
+        assert 48 <= mid_stats["active_http_requests"] <= 128
+
+        # 2. Fire 12 excess long-polls (6 log + 6 state) concurrently while all 48 slots are held:
+        #    MUST degrade cleanly to wait_ms=0 (immediate 200 OK + X-Fast-Worker-Long-Poll-Degraded: 1).
+        def _excess_log_poll() -> tuple[float, int, dict[str, str], dict[str, Any]]:
+            t0 = time.monotonic()
+            st, hdrs, body = _raw_http_request(
+                f"{srv.url}/v1/jobs/{j_run.job_id}/logs?offset=0&wait_ms=30000",
+                headers={"Authorization": f"Bearer {srv.token}"},
+            )
+            return time.monotonic() - t0, st, hdrs, json.loads(body.decode("utf-8"))
+
+        def _excess_state_poll() -> tuple[float, int, dict[str, str], dict[str, Any]]:
+            t0 = time.monotonic()
+            st, hdrs, body = _raw_http_request(
+                f"{srv.url}/v1/jobs/states",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {srv.token}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"job_ids": [j_run.job_id], "wait_ms": 5000}).encode("utf-8"),
+            )
+            return time.monotonic() - t0, st, hdrs, json.loads(body.decode("utf-8"))
+
+        with ThreadPoolExecutor(max_workers=12) as excess_pool:
+            ex_futs = [excess_pool.submit(_excess_log_poll) for _ in range(6)] + [
+                excess_pool.submit(_excess_state_poll) for _ in range(6)
+            ]
+            for fut in ex_futs:
+                dur, st, hdrs, payload = fut.result(timeout=2.0)
+                assert st == 200
+                assert dur < 0.5, f"Excess long-poll did not degrade immediately: {dur:.3f}s"
+                assert hdrs.get(HEADER_LONG_POLL_DEGRADED) == "1"
+                assert "data" in payload or "jobs" in payload
+
+        # 3. Immediately-ready log/state reads with wait_ms>0 MUST return data without degrading.
+        st_rl, hdrs_rl, body_rl = _raw_http_request(
+            f"{srv.url}/v1/jobs/{j_ready_log.job_id}/logs?offset=0&wait_ms=5000",
+            headers={"Authorization": f"Bearer {srv.token}"},
+        )
+        assert st_rl == 200
+        assert hdrs_rl.get(HEADER_LONG_POLL_DEGRADED) is None
+        assert json.loads(body_rl.decode("utf-8"))["data"] == "already-buffered-line\n"
+
+        st_rs, hdrs_rs, body_rs = _raw_http_request(
+            f"{srv.url}/v1/jobs/states",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {srv.token}",
+                "Content-Type": "application/json",
+            },
+            body=json.dumps({"job_ids": [j_done.job_id], "wait_ms": 5000}).encode("utf-8"),
+        )
+        assert st_rs == 200
+        assert hdrs_rs.get(HEADER_LONG_POLL_DEGRADED) is None
+        assert json.loads(body_rs.decode("utf-8"))["jobs"][0]["state"] == "cancelled"
+
+        # 4. Control-plane probes (/v1/health, node heartbeat, job heartbeat) MUST stay < 100 ms.
+        def _probe_health() -> float:
+            t0 = time.monotonic()
+            h = client.health()
+            assert h["ok"] is True and h["authenticated"] is True
+            return time.monotonic() - t0
+
+        def _probe_node_hb() -> float:
+            t0 = time.monotonic()
+            rec = client.heartbeat_node("node-stress", NodeTelemetry(free_uma_gb=32.0))
+            assert rec.node_id == "node-stress"
+            return time.monotonic() - t0
+
+        def _probe_job_hb() -> float:
+            t0 = time.monotonic()
+            hb = client.heartbeat_job(j_run.job_id, "node-stress", fencing, lease_ttl_sec=60.0)
+            assert hb.abort is False
+            return time.monotonic() - t0
+
+        for _ in range(3):
+            for fn in (_probe_health, _probe_node_hb, _probe_job_hb):
+                lat = fn()
+                assert lat < 0.1, f"{fn.__name__} latency {lat * 1000:.1f}ms exceeded 100ms under 48 long-polls"
+
+        # 5. Concurrent restart --when-idle MUST NOT pile up waiter threads (2nd fails fast with 409).
+        restart_out: dict[str, Any] = {}
+
+        def _run_first_restart() -> None:
+            try:
+                restart_out["res"] = client.restart(when_idle=True, timeout_sec=10.0, force=False)
+            except BaseException as exc:
+                restart_out["err"] = exc
+
+        restart_thread = threading.Thread(target=_run_first_restart, daemon=True)
+        restart_thread.start()
+        drain_deadline = time.monotonic() + 2.0
+        while not srv.draining_for_restart and time.monotonic() < drain_deadline:
+            time.sleep(0.01)
+        assert srv.draining_for_restart is True
+
+        t_dup = time.monotonic()
+        with pytest.raises(ConflictError, match="already draining"):
+            client.restart(when_idle=True, timeout_sec=10.0, force=False)
+        assert (time.monotonic() - t_dup) < 0.2
+
+        # Concurrency ceilings strictly respected throughout the burst.
+        pre_shutdown = srv.concurrency_stats()
+        assert pre_shutdown["peak_long_polls"] <= 48
+        assert pre_shutdown["peak_http_requests"] <= 128
+        assert pre_shutdown["long_poll_degraded"] >= 12
+        assert pre_shutdown["http_rejected_503"] == 0
+
+        # 6. Clean fast shutdown (< 1.0s) with ALL 48 long-polls + restart waiter active!
+        t_shut = time.monotonic()
+        srv.shutdown()
+        shut_elapsed = time.monotonic() - t_shut
+        assert shut_elapsed < 1.0, f"CoordinatorServer.shutdown() took {shut_elapsed:.3f}s (>= 1.0s)"
+
+        # All 48 held long-poll HTTP calls and restart waiter unblock promptly.
+        for fut in holder_futures:
+            st, _, _ = fut.result(timeout=1.5)
+            assert st == 200
+        restart_thread.join(timeout=1.5)
+        assert not restart_thread.is_alive()
+
+        post_stats = srv.concurrency_stats()
+        assert post_stats["active_long_polls"] == 0
+        assert post_stats["peak_long_polls"] == 48
+        assert post_stats["peak_http_requests"] <= 128
+    finally:
+        srv.shutdown()
+        if restart_thread is not None and restart_thread.is_alive():
+            restart_thread.join(timeout=1.0)
+        pool_holders.shutdown(wait=True)
+
+
+def test_fs_ch3m_http_overflow_503_slow_socket_and_slot_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP saturation returns fast 503 JSON without blocking accept, stalling on slow clients, or leaking slots."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fast_worker.coordinator import _CoordinatorRequestHandler
+    from fast_worker.protocol import FastWorkerError
+
+    srv = _make_server(
+        tmp_path / "overflow_srv",
+        write_daemon_json=False,
+        max_http_concurrency=4,
+        max_long_poll_concurrency=2,
+    )
+    srv.start()
+    release_blocked = threading.Event()
+    blocked_entered = threading.Event()
+    blocked_count = 0
+    blocked_lock = threading.Lock()
+    orig_handle_health = _CoordinatorRequestHandler._handle_health
+
+    def _gateable_health(self: _CoordinatorRequestHandler, *, is_healthz: bool = False) -> None:
+        nonlocal blocked_count
+        if self.headers.get("X-Test-Hold") == "1":
+            with blocked_lock:
+                blocked_count += 1
+                if blocked_count >= 2:
+                    blocked_entered.set()
+            release_blocked.wait(timeout=10.0)
+        return orig_handle_health(self, is_healthz=is_healthz)
+
+    monkeypatch.setattr(_CoordinatorRequestHandler, "_handle_health", _gateable_health)
+
+    pool = ThreadPoolExecutor(max_workers=6)
+    slow_sockets: list[socket.socket] = []
+    try:
+        client = HttpCoordinatorClient(srv.url, srv.token, timeout_sec=5.0)
+        client.register_node("node-ovf", _gpu_caps())
+        j_run = client.submit_job(
+            JobSpec(cmd=["sleep", "30"], workload_class=WorkloadClass.CPU_COMPUTE)
+        )
+        claim = client.claim_job("node-ovf", lease_ttl_sec=60.0)
+        assert claim.job is not None
+
+        # Hold 2 long-poll slots + 2 gated control-plane requests -> all 4 HTTP slots occupied.
+        lp_futs = [
+            pool.submit(
+                _raw_http_request,
+                f"{srv.url}/v1/jobs/{j_run.job_id}/logs?offset=0&wait_ms=10000",
+                headers={"Authorization": f"Bearer {srv.token}"},
+            )
+            for _ in range(2)
+        ]
+        hold_futs = [
+            pool.submit(
+                _raw_http_request,
+                f"{srv.url}/v1/health",
+                headers={"X-Test-Hold": "1"},
+            )
+            for _ in range(2)
+        ]
+
+        assert blocked_entered.wait(timeout=3.0)
+        sat_deadline = time.monotonic() + 3.0
+        while time.monotonic() < sat_deadline:
+            st_now = srv.concurrency_stats()
+            if st_now["active_http_requests"] == 4 and st_now["active_long_polls"] == 2:
+                break
+            time.sleep(0.01)
+        st_sat = srv.concurrency_stats()
+        assert st_sat["active_http_requests"] == 4
+        assert st_sat["active_long_polls"] == 2
+
+        # 1. 5th concurrent request gets HTTP 503 + Retry-After: 1 + JSON coordinator_overloaded.
+        t0 = time.monotonic()
+        status_503, hdrs_503, body_503 = _raw_http_request(f"{srv.url}/v1/health")
+        assert (time.monotonic() - t0) < 0.2
+        assert status_503 == 503
+        assert hdrs_503.get("Retry-After") == "1"
+        assert (hdrs_503.get("Connection") or "").lower() == "close"
+        assert "application/json" in (hdrs_503.get("Content-Type") or "").lower()
+        err_payload = json.loads(body_503.decode("utf-8"))
+        assert err_payload["error"] == "coordinator_overloaded"
+        assert isinstance(err_payload["message"], str) and err_payload["message"]
+
+        # 2. HttpCoordinatorClient parses 503 cleanly as FastWorkerError(503, coordinator_overloaded).
+        with pytest.raises(FastWorkerError) as exc_info:
+            client.job_states([j_run.job_id], wait_ms=0)
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.error_code == "coordinator_overloaded"
+
+        # 3. Unresponsive/stalled TCP clients during 503 overflow MUST NOT stall the accept loop.
+        for _ in range(10):
+            s = socket.create_connection(("127.0.0.1", srv.port), timeout=1.0)
+            slow_sockets.append(s)
+        t_after_slow = time.monotonic()
+        st_after, hdrs_after, body_after = _raw_http_request(f"{srv.url}/v1/health")
+        assert (time.monotonic() - t_after_slow) < 0.2
+        assert st_after == 503
+        assert hdrs_after.get("Retry-After") == "1"
+        assert json.loads(body_after.decode("utf-8"))["error"] == "coordinator_overloaded"
+
+        # Peak active handler threads never exceeded max_http_concurrency=4.
+        st_ovf = srv.concurrency_stats()
+        assert st_ovf["peak_http_requests"] == 4
+        assert st_ovf["peak_long_polls"] == 2
+        assert st_ovf["http_rejected_503"] >= 13
+
+        for s in slow_sockets:
+            s.close()
+        slow_sockets.clear()
+
+        # 4. Drain held requests and confirm zero leaked slots; subsequent requests succeed.
+        release_blocked.set()
+        for fut in hold_futs:
+            st_h, _, _ = fut.result(timeout=3.0)
+            assert st_h == 200
+        # Complete the job so the 2 long-polls exit cleanly as well.
+        client.complete_job(
+            j_run.job_id,
+            "node-ovf",
+            claim.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+        )
+        for fut in lp_futs:
+            st_lp, _, body_lp = fut.result(timeout=3.0)
+            assert st_lp == 200
+            assert json.loads(body_lp.decode("utf-8"))["eof"] is True
+
+        drain_deadline = time.monotonic() + 3.0
+        while time.monotonic() < drain_deadline:
+            st_drained = srv.concurrency_stats()
+            if st_drained["active_http_requests"] == 0 and st_drained["active_long_polls"] == 0:
+                break
+            time.sleep(0.01)
+        st_drained = srv.concurrency_stats()
+        assert st_drained["active_http_requests"] == 0
+        assert st_drained["active_long_polls"] == 0
+
+        assert client.health()["ok"] is True
+
+        # 5. If Thread.start() raises RuntimeError, HTTP slot is deterministically released (no leak).
+        orig_thread_start = threading.Thread.start
+        failed_once = False
+
+        def _flaky_start(self: threading.Thread) -> None:
+            nonlocal failed_once
+            if not failed_once and self.name == "fw-coord-req":
+                failed_once = True
+                raise RuntimeError("can't start new thread")
+            return orig_thread_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", _flaky_start)
+        with pytest.raises((CoordinatorUnreachableError, OSError, http.client.HTTPException)):
+            client.health()
+        assert failed_once is True
+
+        # Recover: all 4 HTTP slots must still be available (none leaked by failed Thread.start()).
+        assert srv.concurrency_stats()["active_http_requests"] == 0
+        release_blocked.clear()
+        with blocked_lock:
+            blocked_count = 0
+        blocked_entered.clear()
+        verify_futs = [
+            pool.submit(
+                _raw_http_request,
+                f"{srv.url}/v1/health",
+                headers={"X-Test-Hold": "1"},
+            )
+            for _ in range(4)
+        ]
+        # Wait until all 4 enter simultaneously -> proves all 4 semaphore slots are intact!
+        four_deadline = time.monotonic() + 3.0
+        while time.monotonic() < four_deadline:
+            if srv.concurrency_stats()["active_http_requests"] == 4:
+                break
+            time.sleep(0.01)
+        assert srv.concurrency_stats()["active_http_requests"] == 4
+        release_blocked.set()
+        for fut in verify_futs:
+            st_ok, _, _ = fut.result(timeout=3.0)
+            assert st_ok == 200
+    finally:
+        release_blocked.set()
+        for s in slow_sockets:
+            try:
+                s.close()
+            except OSError:
+                pass
+        srv.shutdown()
+        pool.shutdown(wait=True)
+
+
+def test_owner_prefix_http_client_and_cli_with_150_foreign_jobs(tmp_path: Path) -> None:
+    """/v1/status, /v1/jobs, client, and CLI filter cleanly by owner_prefix under 150+ foreign jobs."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from fast_worker import cli as fw_cli
+
+    st_dir = tmp_path / "owner_prefix_srv"
+    with _make_server(st_dir) as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.register_node("node-1", _gpu_caps())
+
+        # Seed 150 active foreign jobs + near-prefix foreign jobs + empty owner directly in store for speed.
+        for i in range(150):
+            srv.store.submit_job(
+                JobSpec(
+                    cmd=["echo", f"foreign-{i}"],
+                    workload_class=WorkloadClass.CPU_COMPUTE,
+                    owner=f"foreign-{i:03d}",
+                ),
+                now=100.0 + i,
+            )
+        for idx, near_owner in enumerate(("fa-run10-1", "fa-run1x-1", "fa-run-1", "fa-run1", "")):
+            srv.store.submit_job(
+                JobSpec(
+                    cmd=["echo", f"near-{idx}"],
+                    workload_class=WorkloadClass.CPU_COMPUTE,
+                    owner=near_owner,
+                ),
+                now=300.0 + idx,
+            )
+        target_ids: list[str] = []
+        for i in range(5):
+            rec = srv.store.submit_job(
+                JobSpec(
+                    cmd=["echo", f"target-{i}"],
+                    workload_class=WorkloadClass.CPU_COMPUTE,
+                    owner=f"fa-run1-{i}",
+                ),
+                now=400.0 + i,
+            )
+            target_ids.append(rec.job_id)
+        done_target = srv.store.submit_job(
+            JobSpec(
+                cmd=["echo", "target-done"],
+                workload_class=WorkloadClass.CPU_COMPUTE,
+                owner="fa-run1-done",
+            ),
+            now=410.0,
+        )
+        with srv.store._write_tx() as tx:
+            tx.execute(
+                "UPDATE jobs SET state = ?, finished_at = ? WHERE job_id = ?",
+                (str(JobState.SUCCEEDED), 415.0, done_target.job_id),
+            )
+
+        # Unfiltered default limit=100 is capped at 100, while owner_prefix returns all 5 target jobs cleanly.
+        unfiltered = client.status(limit=100)
+        assert len(unfiltered.jobs) == 100
+
+        st_pref = client.status(owner_prefix="fa-run1-", limit=100)
+        assert {j.job_id for j in st_pref.jobs} == set(target_ids)
+        assert all(j.spec.owner.startswith("fa-run1-") for j in st_pref.jobs)
+
+        st_pref_all = client.status(owner_prefix="fa-run1-", include_terminal=True, limit=100)
+        assert {j.job_id for j in st_pref_all.jobs} == {*target_ids, done_target.job_id}
+
+        listed_pref = client.list_jobs(owner_prefix="fa-run1-", include_terminal=False, limit=100)
+        assert {j.job_id for j in listed_pref} == set(target_ids)
+
+        # CLI `status --owner-prefix` and `watch --once --owner-prefix` forward cleanly.
+        for subcmd in (["status"], ["watch", "--once"]):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fw_cli.main(
+                    [
+                        *subcmd,
+                        "--url",
+                        srv.url,
+                        "--token-file",
+                        str(st_dir / "token"),
+                        "--owner-prefix",
+                        "fa-run1-",
+                        "--json",
+                    ]
+                )
+            assert rc == 0
+            payload = json.loads(buf.getvalue())
+            assert {j["job_id"] for j in payload["jobs"]} == set(target_ids)
+
+        # Client validation errors (invalid owner_prefix and owner + owner_prefix conflict).
+        for bad in ("", "   ", "../escape", "bad\x00ctrl", "a" * 65):
+            with pytest.raises(ValidationError):
+                client.status(owner_prefix=bad)
+            with pytest.raises(ValidationError):
+                client.list_jobs(owner_prefix=bad)
+        with pytest.raises(ValidationError):
+            client.status(owner="fa-run1-0", owner_prefix="fa-run1-")
+        with pytest.raises(ValidationError):
+            client.list_jobs(owner="fa-run1-0", owner_prefix="fa-run1-")
+
+        # Coordinator raw HTTP 400 validation errors on BOTH /v1/status and /v1/jobs.
+        auth_headers = {"Authorization": f"Bearer {srv.token}"}
+        bad_queries = (
+            "owner_prefix=",
+            "owner_prefix=%20%20",
+            "owner_prefix=../escape",
+            "owner_prefix=bad%00ctrl",
+            f"owner_prefix={'a' * 65}",
+            "owner=fa-run1-0&owner_prefix=fa-run1-",
+            "owner=&owner_prefix=fa-run1-",
+        )
+        for endpoint in ("/v1/status", "/v1/jobs"):
+            for qs in bad_queries:
+                code, _, raw = _raw_http_request(
+                    f"{srv.url}{endpoint}?{qs}",
+                    headers=auth_headers,
+                )
+                assert code == 400, f"Expected 400 for {endpoint}?{qs}, got {code}: {raw!r}"
+                body = json.loads(raw.decode("utf-8"))
+                assert body.get("error") == "validation_error"
+
+        # CLI validation errors return exit code 2 (mutual exclusion & invalid prefix).
+        for bad_cli_args in (
+            ["status", "--owner", "fa-run1-0", "--owner-prefix", "fa-run1-"],
+            ["watch", "--once", "--owner", "fa-run1-0", "--owner-prefix", "fa-run1-"],
+            ["status", "--url", srv.url, "--token-file", str(st_dir / "token"), "--owner-prefix", ""],
+            ["status", "--url", srv.url, "--token-file", str(st_dir / "token"), "--owner-prefix", "   "],
+            ["status", "--url", srv.url, "--token-file", str(st_dir / "token"), "--owner-prefix", "../escape"],
+        ):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = fw_cli.main(bad_cli_args)
+            assert rc == 2, f"Expected rc=2 for {bad_cli_args}, got {rc} (stderr={err_buf.getvalue()!r})"
+
+
+# ---------------------------------------------------------------------------
+# fs-axd0: Coordinator GC Knobs, HTTP/CLI --vacuum, and Agent Contender Dedup
+# ---------------------------------------------------------------------------
+
+
+def test_fs_axd0_coordinator_config_validation(tmp_path: Path) -> None:
+    """Validate max_terminal_jobs and compact_terminal_after_sec on CoordinatorConfig."""
+    defaults = CoordinatorConfig(state_dir=tmp_path / "defaults")
+    assert defaults.max_terminal_jobs == 3000
+    assert defaults.compact_terminal_after_sec == 86400.0
+    CoordinatorServer._validate_config(defaults)
+
+    # Zero is valid for both knobs.
+    CoordinatorServer._validate_config(
+        CoordinatorConfig(
+            state_dir=tmp_path / "zeros",
+            max_terminal_jobs=0,
+            compact_terminal_after_sec=0.0,
+        )
+    )
+
+    for bad_max in (True, False, -1, 1.5, "100", None):
+        with pytest.raises(CoordinatorConfigError, match="max_terminal_jobs"):
+            CoordinatorServer._validate_config(
+                CoordinatorConfig(state_dir=tmp_path / "bad_max", max_terminal_jobs=bad_max)  # type: ignore[arg-type]
+            )
+
+    for bad_compact in (True, False, -0.1, float("nan"), float("inf"), "86400", None):
+        with pytest.raises(CoordinatorConfigError, match="compact_terminal_after_sec"):
+            CoordinatorServer._validate_config(
+                CoordinatorConfig(
+                    state_dir=tmp_path / "bad_compact",
+                    compact_terminal_after_sec=bad_compact,  # type: ignore[arg-type]
+                )
+            )
+
+
+def test_fs_axd0_http_cli_gc_vacuum_conflict_and_legacy_migration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /v1/gc --vacuum fails 409 on active jobs or <3x free disk, and compacts+vacuums legacy DB when idle."""
+    from collections import namedtuple
+    from contextlib import redirect_stderr, redirect_stdout
+    import io
+    import shutil
+    import sqlite3
+
+    from fast_worker import cli as fw_cli
+    from fast_worker.models import RECEIPT_SCHEMA_VERSION
+
+    st_dir = tmp_path / "gc_vac_srv"
+    st_dir.mkdir(parents=True, exist_ok=True)
+    db_path = st_dir / "queue.db"
+
+    # Seed legacy auto_vacuum=0 DB before CoordinatorServer opens it.
+    raw_conn = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        raw_conn.execute("PRAGMA auto_vacuum = NONE;")
+        raw_conn.execute("PRAGMA journal_mode = WAL;")
+        raw_conn.execute("CREATE TABLE _legacy_seed (id INTEGER PRIMARY KEY);")
+        assert int(raw_conn.execute("PRAGMA auto_vacuum;").fetchone()[0]) == 0
+    finally:
+        raw_conn.close()
+
+    with CoordinatorServer(
+        CoordinatorConfig(
+            state_dir=st_dir,
+            bind_host="127.0.0.1",
+            port=0,
+            retention_days=14.0,
+            max_terminal_jobs=2000,
+            compact_terminal_after_sec=86400.0,
+            reap_interval_sec=60.0,
+            gc_interval_sec=60.0,
+            stats_sample_interval_sec=60.0,
+        )
+    ) as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.register_node("m4pro", _gpu_caps())
+
+        # Insert 120 aged bloated terminal jobs (~100KB cmd + ~50KB contender_samples each -> ~18 MB).
+        now = time.time()
+        two_days_ago = now - 2.0 * 86400.0
+        big_cmd_arg = "payload=" + ("Z" * 100_000)
+        big_samples = [
+            {
+                "t_sec": float(k * 2),
+                "phase": "during",
+                "contender_count": 1,
+                "contenders": [f"os_indexing_or_backup:bird(pid={10 + k},{20 + k}%) " + ("q" * 700)],
+                "categories": ["os_indexing_or_backup"],
+                "tick_index": k,
+            }
+            for k in range(64)
+        ]
+        spec_json = json.dumps(
+            JobSpec(
+                cmd=[".venv/bin/python", "scripts/train_eval.py", "--cfg", big_cmd_arg],
+                queue="gpu",
+                workload_class=WorkloadClass.GPU_DECODE,
+                est_sec=20.0,
+            ).to_dict(),
+            sort_keys=True,
+        )
+        rows = []
+        for idx in range(120):
+            jid = f"job-http-vac-{idx:04d}"
+            crt = two_days_ago + idx * 10.0
+            st = crt + 1.0
+            fin = st + 15.0 + (idx % 5)
+            rec_json = json.dumps(
+                {
+                    "schema_version": RECEIPT_SCHEMA_VERSION,
+                    "job_id": jid,
+                    "node_id": "m4pro",
+                    "state": str(JobState.SUCCEEDED),
+                    "exit_code": 0,
+                    "valid_row61": idx % 2 == 0,
+                    "swap_delta_mib": 0.0,
+                    "extra": {
+                        "timing_grade": "clean" if idx % 2 == 0 else "contended",
+                        "contenders_seen": [f"os_indexing_or_backup:bird(pid=55,{10 + (idx % 30)}%)"],
+                        "contender_samples": big_samples,
+                        "launch_assessment": {
+                            "timing_grade": "clean" if idx % 2 == 0 else "contended",
+                            "paired_valid": False,
+                            "reasons": [],
+                            "suitable_for": {"untimed": True, "headroom": True, "paired": False, "strict_row61": idx % 2 == 0},
+                        },
+                    },
+                },
+                sort_keys=True,
+            )
+            rows.append(
+                (jid, "gpu", str(JobState.SUCCEEDED), "gpu_decode", spec_json, crt, crt, st, fin, "m4pro", 0, rec_json)
+            )
+        with srv.store._write_tx() as tx:
+            tx.executemany(
+                """
+                INSERT INTO jobs (
+                    job_id, queue, state, workload_class, spec_json, created_at, enqueued_at,
+                    started_at, finished_at, node_id, exit_code, receipt_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+        # Capture BEFORE stats & calibration for parity check.
+        stats_before = srv.store.build_cluster_stats(since_sec=7.0 * 86400.0, now=now)
+        hist_before = client.job_history(limit=200)
+        cal_before = srv.store.estimate_duration_from_history(
+            None,
+            cmd=[".venv/bin/python", "scripts/train_eval.py", "--cfg", "small"],
+            queue="gpu",
+        )
+        assert cal_before is not None
+
+        # 1. Active running job -> 409 Conflict via client.gc, raw query ?vacuum=1, run_disk_gc, and CLI!
+        active_job = client.submit_job(
+            JobSpec(cmd=["echo", "busy"], queue="cpu", workload_class=WorkloadClass.CPU_COMPUTE)
+        )
+        claim = client.claim_job("m4pro")
+        assert claim.job is not None and claim.job.job_id == active_job.job_id
+
+        with pytest.raises(ConflictError) as exc_active:
+            client.gc(older_than_sec=7.0 * 86400.0, vacuum=True)
+        assert exc_active.value.status_code == 409
+        assert exc_active.value.details.get("reason") == "active_jobs"
+
+        # Query param ?vacuum=1 with empty JSON body also returns 409 Conflict!
+        status_q, _, body_q = _raw_http_request(
+            f"{srv.url}/v1/gc?vacuum=1",
+            method="POST",
+            headers={"Authorization": f"Bearer {srv.token}"},
+        )
+        assert status_q == 409
+        assert json.loads(body_q.decode("utf-8"))["details"]["reason"] == "active_jobs"
+
+        # Invalid query param ?vacuum=bogus returns 400 ValidationError!
+        status_bad, _, _ = _raw_http_request(
+            f"{srv.url}/v1/gc?vacuum=bogus",
+            method="POST",
+            headers={"Authorization": f"Bearer {srv.token}"},
+        )
+        assert status_bad == 400
+
+        with pytest.raises(ConflictError):
+            srv.run_disk_gc(vacuum=True)
+
+        # CLI gc --vacuum exits 1 cleanly on 409 Conflict.
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            rc_busy = fw_cli.main(
+                [
+                    "gc",
+                    "--url",
+                    srv.url,
+                    "--token-file",
+                    str(st_dir / "token"),
+                    "--vacuum",
+                ]
+            )
+        assert rc_busy == 1
+        assert "active job" in err_buf.getvalue()
+
+        # Finish active job so cluster is idle (0 active jobs).
+        client.complete_job(
+            active_job.job_id,
+            "m4pro",
+            claim.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+        )
+
+        # 2. Free disk < 3 * db_size -> 409 Conflict!
+        db_size_cur = srv.store._db_files_size_bytes()
+        assert db_size_cur > 10 * 1024 * 1024
+        Usage = namedtuple("usage", ["total", "used", "free"])
+        orig_disk_usage = shutil.disk_usage
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: Usage(total=10 * db_size_cur, used=8 * db_size_cur, free=2 * db_size_cur),
+        )
+        with pytest.raises(ConflictError) as exc_disk:
+            client.gc(older_than_sec=7.0 * 86400.0, vacuum=True)
+        assert exc_disk.value.status_code == 409
+        assert exc_disk.value.details.get("reason") == "insufficient_disk_space"
+        monkeypatch.setattr(shutil, "disk_usage", orig_disk_usage)
+
+        # 3. Idle + >=3x free disk via CLI `gc --vacuum --json` succeeds, compacts, shrinks >=60%, migrates auto_vacuum!
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc_ok = fw_cli.main(
+                [
+                    "gc",
+                    "--url",
+                    srv.url,
+                    "--token-file",
+                    str(st_dir / "token"),
+                    "--older-than",
+                    "7d",
+                    "--vacuum",
+                    "--json",
+                ]
+            )
+        assert rc_ok == 0
+        payload = json.loads(out_buf.getvalue())
+        assert payload["vacuumed"] is True
+        assert payload["compacted_jobs"] == 120
+        assert payload["compacted_bytes_saved"] > 10 * 1024 * 1024
+        assert payload["auto_vacuum_mode"] == "incremental"
+        assert payload["db_bytes_before"] > 10 * 1024 * 1024
+        assert payload["db_bytes_after"] <= 0.40 * payload["db_bytes_before"]
+
+        # Verify exact parity after HTTP compaction + vacuum.
+        assert srv.store.build_cluster_stats(since_sec=7.0 * 86400.0, now=now) == stats_before
+        assert client.job_history(limit=200)["jobs"][1:] == hist_before["jobs"]  # +1 for active_job completed
+        assert (
+            srv.store.estimate_duration_from_history(
+                None,
+                cmd=[".venv/bin/python", "scripts/train_eval.py", "--cfg", "small"],
+                queue="gpu",
+            )
+            == cal_before
+        )
+
+    # 4. CoordinatorServer.run_disk_gc enforces max_terminal_jobs (respecting 5-minute grace) & compaction.
+    st_cap = tmp_path / "gc_cap_srv"
+    with CoordinatorServer(
+        CoordinatorConfig(
+            state_dir=st_cap,
+            bind_host="127.0.0.1",
+            port=0,
+            retention_days=30.0,
+            max_terminal_jobs=3,
+            compact_terminal_after_sec=86400.0,
+            reap_interval_sec=60.0,
+            gc_interval_sec=60.0,
+            stats_sample_interval_sec=60.0,
+        )
+    ) as srv_cap:
+        t_now = 500_000.0
+        old_spec = json.dumps(
+            JobSpec(cmd=["python3", "-c", "x='" + ("A" * 12_000) + "'"], workload_class=WorkloadClass.CPU_COMPUTE).to_dict()
+        )
+        cap_rows = [
+            # 4 old terminal jobs (> 24h old, eligible for cap pruning and compaction)
+            (f"cap-old-{i}", "cpu", "succeeded", "cpu_compute", old_spec, t_now - 200_000.0 + i, t_now - 200_000.0 + i, t_now - 190_000.0 + i)
+            for i in range(4)
+        ] + [
+            # 2 freshly completed terminal jobs (< 5 min grace, must survive max_terminal_jobs=3)
+            (f"cap-fresh-{i}", "cpu", "succeeded", "cpu_compute", old_spec, t_now - 20.0 + i, t_now - 20.0 + i, t_now - 10.0 + i)
+            for i in range(2)
+        ]
+        with srv_cap.store._write_tx() as tx:
+            tx.executemany(
+                """
+                INSERT INTO jobs (
+                    job_id, queue, state, workload_class, spec_json, created_at, enqueued_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                cap_rows,
+            )
+        gc_cap_res = srv_cap.run_disk_gc(now=t_now)
+        # Newest 3 = cap-fresh-1, cap-fresh-0, cap-old-3; oldest 3 (cap-old-0..2) pruned; cap-old-3 compacted!
+        assert gc_cap_res["pruned_jobs"] == 3
+        assert gc_cap_res["compacted_jobs"] == 1
+        assert gc_cap_res["compacted_bytes_saved"] > 8000
+        assert gc_cap_res["vacuumed"] is False
+        rem_ids = {j.job_id for j in srv_cap.store.list_jobs(include_terminal=True, limit=20)}
+        assert rem_ids == {"cap-old-3", "cap-fresh-0", "cap-fresh-1"}
+
+
+def test_fs_axd0_agent_deduplicates_contenders_seen_and_excludes_from_launch_assessment(
+    tmp_path: Path,
+) -> None:
+    """agent.py deduplicates contenders_seen across ticks and never duplicates it in launch_assessment."""
+    from fast_worker.agent import AgentConfig, WorkerAgent, _ActiveJob
+    from fast_worker.models import (
+        JobRecord,
+        NodeCapabilities,
+        NodeConfig,
+        NodeRecord,
+        NodeTelemetry,
+        QuiesceMode,
+    )
+    from fast_worker.quiescence import ContenderProcess, QuiescenceReport
+    from fast_worker.stats import compute_cluster_stats
+    from fast_worker.telemetry import HostBurdenSample
+
+    class _DummyClient:
+        pass
+
+    agent = WorkerAgent(
+        _DummyClient(),  # type: ignore[arg-type]
+        AgentConfig(state_dir=tmp_path / "agent", node_id="m4pro"),
+    )
+    job = JobRecord(
+        job_id="job-dedup-1",
+        spec=JobSpec(
+            cmd=["echo", "bench"],
+            queue="gpu",
+            workload_class=WorkloadClass.EXCLUSIVE_BENCH,
+            quiesce=QuiesceMode.STRICT,
+        ),
+        state=JobState.RUNNING,
+        created_at=100.0,
+        enqueued_at=100.0,
+        started_at=101.0,
+        node_id="m4pro",
+        attempts=1,
+        fencing_token=1,
+    )
+    entry = _ActiveJob(job=job, fencing_token=1, run_started_mono=0.0)
+    sample = HostBurdenSample(timestamp=101.0, agx_device_util_pct=1.0, thermal_state="nominal")
+
+    # Simulate 25 mid-run ticks where the same two OS daemons fluctuate CPU% and PIDs.
+    for tick in range(25):
+        q_rep = QuiescenceReport(
+            quiescent=False,
+            contender_count=2,
+            categories=["os_indexing_or_backup"],
+            contenders=[
+                ContenderProcess(
+                    pid=100 + tick,
+                    ppid=1,
+                    pgid=100 + tick,
+                    cpu_pct=20.0 + tick * 2.5,
+                    category="os_indexing_or_backup",
+                    basename="mds",
+                    command="/System/Library/Frameworks/CoreServices.framework/mds",
+                ),
+                ContenderProcess(
+                    pid=500 + tick,
+                    ppid=1,
+                    pgid=500 + tick,
+                    cpu_pct=15.0 + tick * 1.5,
+                    category="os_indexing_or_backup",
+                    basename="bird",
+                    command="/System/Library/PrivateFrameworks/CloudDocsDaemon.framework/bird",
+                ),
+            ],
+            agx_util_pct=1.0,
+            external_flock_held=False,
+            reason="external_contenders:os_indexing_or_backup",
+        )
+        agent._record_contender_sample(
+            entry,
+            sample=sample,
+            q_report=q_rep,
+            phase_label="during",
+            tick_index=tick,
+        )
+
+    assert sorted(entry.contenders_seen) == [
+        "os_indexing_or_backup:bird",
+        "os_indexing_or_backup:mds",
+    ]
+
+    receipt = agent._assemble_receipt(
+        entry=entry,
+        exec_receipt=None,
+        state=str(JobState.SUCCEEDED),
+        exit_code=0,
+        failure_reason=None,
+        pre_sample=sample,
+        post_sample=sample,
+        pre_contenders=0,
+        artifact_names=[],
+        pinned_cores=None,
+        extra={
+            "contenders_seen": sorted(entry.contenders_seen),
+            "contender_samples": list(entry.contender_samples),
+            "launch_assessment": {
+                "contenders_seen": ["os_indexing_or_backup:cloudd(pid=999,40%)"],
+            },
+        },
+    )
+
+    assert "launch_assessment" in receipt.extra
+    assert "contenders_seen" not in receipt.extra["launch_assessment"]
+    assert receipt.extra["contenders_seen"] == [
+        "os_indexing_or_backup:bird",
+        "os_indexing_or_backup:cloudd",
+        "os_indexing_or_backup:mds",
+    ]
+    assert receipt.extra["timing_grade"] == receipt.extra["launch_assessment"]["timing_grade"]
+    assert "suitable_for" in receipt.extra["launch_assessment"]
+
+    # Verify stats.py consumes the deduplicated receipt with full Top Mid-Run Contenders parity!
+    done_job = JobRecord(
+        job_id=job.job_id,
+        spec=job.spec,
+        state=JobState.SUCCEEDED,
+        created_at=100.0,
+        enqueued_at=100.0,
+        started_at=101.0,
+        finished_at=161.0,
+        node_id="m4pro",
+        exit_code=0,
+        receipt=receipt.to_dict(),
+    )
+    node = NodeRecord(
+        node_id="m4pro",
+        caps=NodeCapabilities(chip_family="M4 Pro", mem_gb=48.0, gpu_cores=20),
+        telemetry=NodeTelemetry(),
+        config=NodeConfig(),
+    )
+    stats = compute_cluster_stats(
+        jobs=[done_job],
+        nodes=[node],
+        node_rollups=[],
+        block_rollups=[],
+        window_start=50.0,
+        window_end=200.0,
+    )
+    top_contenders = {item["contender"]: item["count"] for item in stats["receipts"]["top_midrun_contenders"]}
+    assert top_contenders == {
+        "os_indexing_or_backup:bird": 1,
+        "os_indexing_or_backup:cloudd": 1,
+        "os_indexing_or_backup:mds": 1,
+    }
+    assert stats["receipts"]["timing_grades"].get(receipt.extra["timing_grade"]) == 1
+
+
+def test_coordinator_claim_quiescing_and_update_drain_epoch_guard(tmp_path: Path) -> None:
+    """P1/P2 regression (fs-jxyc): wait_claims_drained waits for in-flight claim response, pauses new claims, cancels cleanly, and guards is_idle_for_update with epoch."""
+    srv = _make_server(tmp_path / "quiesce_claims_srv", write_daemon_json=False)
+    srv.start()
+    try:
+        client = HttpCoordinatorClient(srv.url, srv.token, timeout_sec=5.0)
+        client.register_node("remote-a", _gpu_caps())
+        client.register_node("remote-b", _gpu_caps())
+        j1 = client.submit_job(JobSpec(cmd=["true"], workload_class=WorkloadClass.CPU_COMPUTE))
+        j2 = client.submit_job(JobSpec(cmd=["true"], workload_class=WorkloadClass.CPU_COMPUTE))
+
+        claim_entered = threading.Event()
+        release_claim = threading.Event()
+        orig_claim_next = srv.store.claim_next_job
+
+        def _gated_claim_next(node_id: str, *args: Any, **kwargs: Any) -> Any:
+            if node_id == "remote-a":
+                claim_entered.set()
+                release_claim.wait(timeout=5.0)
+            return orig_claim_next(node_id, *args, **kwargs)
+
+        srv.store.claim_next_job = _gated_claim_next  # type: ignore[method-assign]
+
+        # 1. Start in-flight remote claim on remote-a.
+        claim_a_out: list[Any] = []
+        t_claim_a = threading.Thread(
+            target=lambda: claim_a_out.append(client.claim_job("remote-a", lease_ttl_sec=60.0)),
+            daemon=True,
+        )
+        t_claim_a.start()
+        assert claim_entered.wait(timeout=3.0), "remote-a claim never entered store"
+
+        # 2. Arm update drain -> new remote-b claims are rejected immediately with coordinator_restarting,
+        #    while wait_claims_drained waits until remote-a finishes!
+        assert srv.begin_update_drain() is True
+        assert srv.is_idle_for_update() is False
+
+        wait_done = threading.Event()
+        wait_result: list[bool] = []
+
+        def _do_wait() -> None:
+            wait_result.append(srv.wait_claims_drained(timeout_sec=3.0))
+            wait_done.set()
+
+        t_wait = threading.Thread(target=_do_wait, daemon=True)
+        t_wait.start()
+        time.sleep(0.1)
+        assert not wait_done.is_set(), "wait_claims_drained returned while remote-a claim was still in flight"
+
+        blocked = client.claim_job("remote-b", lease_ttl_sec=60.0)
+        assert blocked.job is None
+        assert blocked.reason == "coordinator_restarting"
+
+        # 3. Release remote-a claim -> HTTP 200 response completes cleanly AND wait_claims_drained returns True!
+        release_claim.set()
+        t_claim_a.join(timeout=3.0)
+        t_wait.join(timeout=3.0)
+        assert wait_result == [True]
+        assert len(claim_a_out) == 1
+        assert claim_a_out[0].job is not None and claim_a_out[0].job.job_id == j1.job_id
+
+        # Complete j1 so 0 jobs remain running; restore claim_next_job.
+        srv.store.claim_next_job = orig_claim_next  # type: ignore[method-assign]
+        client.complete_job(
+            j1.job_id,
+            "remote-a",
+            claim_a_out[0].job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+        )
+        assert srv.is_idle_for_update() is True
+
+        # 4. Epoch guard: concurrent cancel + re-arm during store.list_jobs invalidates stale empty snapshot!
+        orig_list_jobs = srv.store.list_jobs
+        flipped_once = {"done": False}
+
+        def _flip_epoch_list_jobs(*args: Any, **kwargs: Any) -> Any:
+            rows = orig_list_jobs(*args, **kwargs)
+            if not flipped_once["done"]:
+                flipped_once["done"] = True
+                srv.cancel_update_drain()
+                srv.begin_update_drain()
+            return rows
+
+        srv.store.list_jobs = _flip_epoch_list_jobs  # type: ignore[method-assign]
+        try:
+            assert srv.is_idle_for_update() is False
+        finally:
+            srv.store.list_jobs = orig_list_jobs  # type: ignore[method-assign]
+        assert srv.is_idle_for_update() is True
+
+        # 5. Cancelling update drain resumes normal claim admission on remote-b for j2.
+        assert srv.cancel_update_drain() is True
+        resumed = client.claim_job("remote-b", lease_ttl_sec=60.0)
+        assert resumed.job is not None and resumed.job.job_id == j2.job_id
+    finally:
+        srv.shutdown()

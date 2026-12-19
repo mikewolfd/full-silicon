@@ -1,4 +1,4 @@
-"""Pure-CPU tests for `[S3]` 3D OCR Split-CRC (`fast_ocr.ocr_cascade_calibration`, )."""
+"""Pure-CPU tests for `[S3]` 3D OCR Split-CRC (`fast_ocr.ocr_cascade_calibration`, fs-ebg3)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def _sample_ocr_pages(
     n: int,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Synthetic 3D OCR page generator calibrated to empirical + T2B stats (probe5 Part B)."""
+    """Synthetic 3D OCR page generator calibrated to empirical `fs-2vja` + T2B stats (probe5 Part B)."""
     u = rng.random(n)
     is_vis_bad = u < 0.14
     is_sil_omit = (u >= 0.14) & (u < 0.21)
@@ -461,3 +461,4 @@ def test_ocr_3d_blind_review_regressions_p1_and_p2() -> None:
     assert res_off.certified is True and res_off.thresholds is not None and res_off.thresholds.use_table_drift is False
     assert should_auto_accept_ocr_page(res_off, min_window_margin=5.0, d_clust=0.01, table_drift=True) is True
     assert should_auto_accept_ocr_page(res_off, min_window_margin=5.0, d_clust=0.01, table_drift=None) is True
+

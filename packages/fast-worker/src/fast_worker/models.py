@@ -14,6 +14,14 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .redaction import (
+    redact_home_path as redact_home_path,
+    scrub_cmd_argv as scrub_cmd_argv,
+    scrub_env_map as scrub_env_map,
+    scrub_observer_mapping,
+    scrub_observer_text,
+)
+
 
 class WorkloadClass(StrEnum):
     """Hardware-oriented workload classification used by PhaseGate and placement."""
@@ -153,6 +161,10 @@ MAX_DEDUPE_KEY_LENGTH = 128
 MAX_LAST_LOG_LINE_LENGTH = 240
 MAX_OWNER_LENGTH = 64
 PREEMPT_REQUEUE_EXIT_CODE = 75
+DEFAULT_HEADROOM_AGX_WAIT_SEC = 900.0
+DEFAULT_STRICT_RESERVE_MAX_IDLE_SEC = 120.0
+DEFAULT_STRICT_RESERVE_YIELD_SEC = 120.0
+DEFAULT_STRICT_RESERVE_YIELD_MAX_EST_SEC = 120.0
 
 RECEIPT_SCHEMA_VERSION = "fast-worker.receipt.v1"
 
@@ -404,7 +416,7 @@ _HOST_SUFFIXES: tuple[str, ...] = (".local", ".lan", ".home", ".internal", ".arp
 
 
 def sanitize_owner(raw: str | None) -> str:
-    """Sanitize a job/session owner identifier so hostnames, paths, and control chars are never persisted."""
+    """Sanitize a job/session owner identifier so hostnames, paths, and control chars are never persisted (fs-yard)."""
     if not isinstance(raw, str):
         return ""
     cleaned = raw.strip()
@@ -564,11 +576,18 @@ class JobSpec:
     dedupe_key: str | None = None
     unbounded: bool = False
     stall_timeout_sec: float | None = None
+    # Executor ``[fw-tick]`` liveness cadence; None = daemon default, 0 = disabled (fs-hgmp).
+    tick_interval_sec: float | None = None
     preflight_cmd: str | None = None
     min_free_swap_mb: float = 0.0
     cow_overlay: bool = False
     artifact_sync_mode: str = "http"
     est_sec_auto: bool = False
+    est_sec_declared: float | None = None
+    est_sec_calibrated_from: str | None = None
+    mem_gb_auto: bool = False
+    mem_gb_declared: float | None = None
+    mem_gb_calibrated_from: str | None = None
     protected_node_id: str | None = None
 
     def __post_init__(self) -> None:
@@ -948,6 +967,14 @@ class JobSpec:
             if float(self.stall_timeout_sec) <= 0.0:
                 _raise_validation("stall_timeout_sec must be > 0")
 
+        if self.tick_interval_sec is not None:
+            if not _is_real_number(self.tick_interval_sec) or not math.isfinite(
+                float(self.tick_interval_sec)
+            ):
+                _raise_validation("tick_interval_sec must be a finite number >= 0")
+            if float(self.tick_interval_sec) < 0.0:
+                _raise_validation("tick_interval_sec must be >= 0")
+
         if self.preflight_cmd is not None:
             if not isinstance(self.preflight_cmd, str) or not self.preflight_cmd.strip():
                 _raise_validation("preflight_cmd must be a non-empty string or None")
@@ -973,6 +1000,46 @@ class JobSpec:
         if not isinstance(self.est_sec_auto, bool):
             _raise_validation("est_sec_auto must be a boolean")
 
+        if self.est_sec_declared is not None:
+            if not _is_real_number(self.est_sec_declared) or not math.isfinite(
+                float(self.est_sec_declared)
+            ):
+                _raise_validation("est_sec_declared must be a finite number >= 0 or None")
+            if float(self.est_sec_declared) < 0.0:
+                _raise_validation("est_sec_declared must be >= 0")
+
+        if self.est_sec_calibrated_from is not None:
+            if (
+                not isinstance(self.est_sec_calibrated_from, str)
+                or not self.est_sec_calibrated_from.strip()
+            ):
+                _raise_validation("est_sec_calibrated_from must be a non-empty string or None")
+            if len(self.est_sec_calibrated_from) > 128 or _has_control_chars(
+                self.est_sec_calibrated_from
+            ):
+                _raise_validation(
+                    "est_sec_calibrated_from must be <= 128 chars without control characters"
+                )
+
+        if not isinstance(self.mem_gb_auto, bool):
+            _raise_validation("mem_gb_auto must be a boolean")
+
+        if self.mem_gb_declared is not None:
+            if not _is_real_number(self.mem_gb_declared) or not math.isfinite(
+                float(self.mem_gb_declared)
+            ):
+                _raise_validation("mem_gb_declared must be a finite number >= 0 or None")
+            if float(self.mem_gb_declared) < 0.0:
+                _raise_validation("mem_gb_declared must be >= 0")
+
+        if self.mem_gb_calibrated_from is not None:
+            if not isinstance(self.mem_gb_calibrated_from, str) or not self.mem_gb_calibrated_from.strip():
+                _raise_validation("mem_gb_calibrated_from must be a non-empty string or None")
+            if len(self.mem_gb_calibrated_from) > 128 or _has_control_chars(self.mem_gb_calibrated_from):
+                _raise_validation(
+                    "mem_gb_calibrated_from must be <= 128 chars without control characters"
+                )
+
     @property
     def protected_command(self) -> bool:
         # Older coordinators may silently drop an unknown JobSpec field.
@@ -980,13 +1047,25 @@ class JobSpec:
             arg.startswith("--protected-node=") for arg in self.cmd
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "cmd": list(self.cmd),
-            "cwd": self.cwd,
-            "env": dict(self.env),
-            "label": self.label,
-            "group": self.group,
+    def to_dict(self, *, observer: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "cmd": scrub_cmd_argv(self.cmd) if observer else list(self.cmd),
+            "cwd": (
+                redact_home_path(self.cwd)
+                if observer and isinstance(self.cwd, str)
+                else self.cwd
+            ),
+            "env": scrub_env_map(self.env) if observer else dict(self.env),
+            "label": (
+                scrub_observer_text(self.label)
+                if observer and isinstance(self.label, str)
+                else self.label
+            ),
+            "group": (
+                scrub_observer_text(self.group)
+                if observer and isinstance(self.group, str)
+                else self.group
+            ),
             "owner": self.owner,
             "queue": self.queue,
             "workload_class": str(self.workload_class),
@@ -1019,8 +1098,8 @@ class JobSpec:
             "gpu_pausable": bool(self.gpu_pausable),
             "preemptible": bool(self.preemptible),
             "dvfs_prewarm_hint": self.dvfs_prewarm_hint,
-            "require": dict(self.require),
-            "prefer": dict(self.prefer),
+            "require": scrub_observer_mapping(self.require) if observer else dict(self.require),
+            "prefer": scrub_observer_mapping(self.prefer) if observer else dict(self.prefer),
             "depends_on": list(self.depends_on),
             "on_dep_fail": self.on_dep_fail,
             "retries": self.retries,
@@ -1029,10 +1108,22 @@ class JobSpec:
             "rerun_on_contention": int(self.rerun_on_contention),
             "sync_mode": self.sync_mode,
             "bundle_id": self.bundle_id,
-            "artifacts": list(self.artifacts),
+            "artifacts": (
+                [redact_home_path(a) if isinstance(a, str) else a for a in self.artifacts]
+                if observer
+                else list(self.artifacts)
+            ),
             "python_mode": self.python_mode,
-            "tags": list(self.tags),
-            "dedupe_key": self.dedupe_key,
+            "tags": (
+                [scrub_observer_text(t) if isinstance(t, str) else t for t in self.tags]
+                if observer
+                else list(self.tags)
+            ),
+            "dedupe_key": (
+                scrub_observer_text(self.dedupe_key)
+                if observer and isinstance(self.dedupe_key, str)
+                else self.dedupe_key
+            ),
             "unbounded": self.unbounded,
             "stall_timeout_sec": (
                 float(self.stall_timeout_sec)
@@ -1040,11 +1131,71 @@ class JobSpec:
                 and _is_real_number(self.stall_timeout_sec)
                 else self.stall_timeout_sec
             ),
-            "preflight_cmd": self.preflight_cmd,
+            **(
+                {
+                    "tick_interval_sec": (
+                        float(self.tick_interval_sec)
+                        if _is_real_number(self.tick_interval_sec)
+                        else self.tick_interval_sec
+                    )
+                }
+                if self.tick_interval_sec is not None
+                else {}
+            ),
+            "preflight_cmd": (
+                scrub_observer_text(self.preflight_cmd)
+                if observer and isinstance(self.preflight_cmd, str)
+                else self.preflight_cmd
+            ),
             "min_free_swap_mb": float(self.min_free_swap_mb),
             "cow_overlay": self.cow_overlay,
             "artifact_sync_mode": self.artifact_sync_mode,
             "est_sec_auto": self.est_sec_auto,
+            **(
+                {"est_sec_declared": float(self.est_sec_declared)}
+                if self.est_sec_declared is not None and _is_real_number(self.est_sec_declared)
+                else (
+                    {"est_sec_declared": self.est_sec_declared}
+                    if self.est_sec_declared is not None
+                    else {}
+                )
+            ),
+            **(
+                {
+                    "est_sec_calibrated_from": (
+                        scrub_observer_text(self.est_sec_calibrated_from)
+                        if observer and isinstance(self.est_sec_calibrated_from, str)
+                        else self.est_sec_calibrated_from
+                    )
+                }
+                if self.est_sec_calibrated_from is not None
+                else {}
+            ),
+            **(
+                {}
+                if self.mem_gb_auto is False
+                else {"mem_gb_auto": self.mem_gb_auto}
+            ),
+            **(
+                {"mem_gb_declared": float(self.mem_gb_declared)}
+                if self.mem_gb_declared is not None and _is_real_number(self.mem_gb_declared)
+                else (
+                    {"mem_gb_declared": self.mem_gb_declared}
+                    if self.mem_gb_declared is not None
+                    else {}
+                )
+            ),
+            **(
+                {
+                    "mem_gb_calibrated_from": (
+                        scrub_observer_text(self.mem_gb_calibrated_from)
+                        if observer and isinstance(self.mem_gb_calibrated_from, str)
+                        else self.mem_gb_calibrated_from
+                    )
+                }
+                if self.mem_gb_calibrated_from is not None
+                else {}
+            ),
             **({"protected_node_id": self.protected_node_id} if self.protected_node_id is not None else {}),
             "max_strict_wait_sec": (
                 float(self.max_strict_wait_sec)
@@ -1053,6 +1204,11 @@ class JobSpec:
                 else self.max_strict_wait_sec
             ),
         }
+        return payload
+
+    def to_observer_dict(self) -> dict[str, Any]:
+        """Serialize JobSpec for observer read projections with secrets and ``$HOME`` redacted."""
+        return self.to_dict(observer=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> JobSpec:
@@ -1131,11 +1287,17 @@ class JobSpec:
             dedupe_key=data.get("dedupe_key"),
             unbounded=data.get("unbounded", False),
             stall_timeout_sec=data.get("stall_timeout_sec"),
+            tick_interval_sec=data.get("tick_interval_sec"),
             preflight_cmd=data.get("preflight_cmd"),
             min_free_swap_mb=data.get("min_free_swap_mb", 0.0),
             cow_overlay=data.get("cow_overlay", False),
             artifact_sync_mode=data.get("artifact_sync_mode", "http"),
             est_sec_auto=data.get("est_sec_auto", False),
+            est_sec_declared=data.get("est_sec_declared"),
+            est_sec_calibrated_from=data.get("est_sec_calibrated_from"),
+            mem_gb_auto=data.get("mem_gb_auto", False),
+            mem_gb_declared=data.get("mem_gb_declared"),
+            mem_gb_calibrated_from=data.get("mem_gb_calibrated_from"),
             protected_node_id=data.get("protected_node_id"),
         )
 
@@ -1368,6 +1530,10 @@ class JobRecord:
         return self.spec.stall_timeout_sec
 
     @property
+    def tick_interval_sec(self) -> float | None:
+        return self.spec.tick_interval_sec
+
+    @property
     def preflight_cmd(self) -> str | None:
         return self.spec.preflight_cmd
 
@@ -1387,10 +1553,38 @@ class JobRecord:
     def est_sec_auto(self) -> bool:
         return bool(self.spec.est_sec_auto)
 
-    def to_dict(self) -> dict[str, Any]:
+    @property
+    def est_sec_declared(self) -> float | None:
+        return (
+            float(self.spec.est_sec_declared)
+            if self.spec.est_sec_declared is not None
+            else None
+        )
+
+    @property
+    def est_sec_calibrated_from(self) -> str | None:
+        return self.spec.est_sec_calibrated_from
+
+    @property
+    def mem_gb_auto(self) -> bool:
+        return bool(self.spec.mem_gb_auto)
+
+    @property
+    def mem_gb_declared(self) -> float | None:
+        return (
+            float(self.spec.mem_gb_declared)
+            if self.spec.mem_gb_declared is not None
+            else None
+        )
+
+    @property
+    def mem_gb_calibrated_from(self) -> str | None:
+        return self.spec.mem_gb_calibrated_from
+
+    def to_dict(self, *, observer: bool = False) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
-            "spec": self.spec.to_dict(),
+            "spec": self.spec.to_dict(observer=observer),
             "state": str(self.state),
             "created_at": float(self.created_at),
             "enqueued_at": float(self.enqueued_at),
@@ -1406,14 +1600,34 @@ class JobRecord:
             "attempts": int(self.attempts),
             "jumps_suffered": int(self.jumps_suffered),
             "exit_code": self.exit_code,
-            "failure_reason": self.failure_reason,
-            "receipt": dict(self.receipt) if self.receipt is not None else None,
+            "failure_reason": (
+                scrub_observer_text(self.failure_reason)
+                if observer and isinstance(self.failure_reason, str)
+                else self.failure_reason
+            ),
+            "receipt": (
+                (
+                    scrub_observer_mapping(self.receipt)
+                    if observer
+                    else dict(self.receipt)
+                )
+                if self.receipt is not None
+                else None
+            ),
             "artifact_ids": list(self.artifact_ids),
             "last_output_at": (
                 float(self.last_output_at) if self.last_output_at is not None else None
             ),
-            "last_log_line": self.last_log_line,
-            "phase": self.phase,
+            "last_log_line": (
+                scrub_observer_text(self.last_log_line)
+                if observer and isinstance(self.last_log_line, str)
+                else self.last_log_line
+            ),
+            "phase": (
+                scrub_observer_text(self.phase)
+                if observer and isinstance(self.phase, str)
+                else self.phase
+            ),
             "paused_since": (
                 float(self.paused_since) if self.paused_since is not None else None
             ),
@@ -1423,13 +1637,24 @@ class JobRecord:
                 float(self.last_probe_at) if self.last_probe_at is not None else None
             ),
             "contended_midrun": bool(self.contended_midrun),
-            "prior_receipts": [dict(r) for r in self.prior_receipts],
+            "prior_receipts": [
+                scrub_observer_mapping(r) if observer else dict(r)
+                for r in self.prior_receipts
+            ],
             "preempt_requested": bool(self.preempt_requested),
-            "preempted_by": self.preempted_by,
+            "preempted_by": (
+                scrub_observer_text(self.preempted_by)
+                if observer and isinstance(self.preempted_by, str)
+                else self.preempted_by
+            ),
             "pause_requested": bool(self.pause_requested),
             "paused": bool(self.paused),
             "paused_gpu_uma_mib": float(self.paused_gpu_uma_mib),
         }
+
+    def to_observer_dict(self) -> dict[str, Any]:
+        """Serialize JobRecord for observer read projections with secrets and ``$HOME`` redacted."""
+        return self.to_dict(observer=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> JobRecord:
@@ -1707,7 +1932,7 @@ class QueueConfig:
 
 @dataclass
 class OwnerConfig:
-    """Per-owner/session priority offset and fair-share weight."""
+    """Per-owner/session priority offset and fair-share weight (fs-yard)."""
 
     owner: str
     priority_offset: int = 0
@@ -1762,7 +1987,7 @@ class OwnerConfig:
 
 
 def compute_code_fingerprint(package_dir: Path | str | None = None) -> str:
-    """Compute a deterministic startup fingerprint: ``<__version__>+<sha256[:12]>`` over ``fast_worker/*.py``."""
+    """Compute a deterministic startup fingerprint: ``<__version__>+<sha256[:12]>`` over ``fast_worker/*.py`` (fs-bj2o)."""
     from . import __version__
 
     root = Path(package_dir) if package_dir is not None else Path(__file__).resolve().parent
@@ -2224,6 +2449,10 @@ class NodeConfig:
     browser_block_cpu_pct: float = 15.0
     ide_helper_block_cpu_pct: float = 60.0
     max_strict_wait_sec: float | None = None
+    max_headroom_agx_wait_sec: float | None = DEFAULT_HEADROOM_AGX_WAIT_SEC
+    strict_reserve_max_idle_sec: float = DEFAULT_STRICT_RESERVE_MAX_IDLE_SEC
+    strict_reserve_yield_sec: float = DEFAULT_STRICT_RESERVE_YIELD_SEC
+    strict_reserve_yield_max_est_sec: float = DEFAULT_STRICT_RESERVE_YIELD_MAX_EST_SEC
     external_lock_warn_sec: float = 1800.0
     legacy_gpu_lock_path: str | None = None
     evict_server_urls: list[str] = field(default_factory=list)
@@ -2290,6 +2519,26 @@ class NodeConfig:
                 or float(self.max_strict_wait_sec) < 0.0
             ):
                 _raise_validation("max_strict_wait_sec must be a finite number >= 0 or None")
+        if self.max_headroom_agx_wait_sec is not None:
+            if (
+                not _is_real_number(self.max_headroom_agx_wait_sec)
+                or not math.isfinite(float(self.max_headroom_agx_wait_sec))
+                or float(self.max_headroom_agx_wait_sec) < 0.0
+            ):
+                _raise_validation(
+                    "max_headroom_agx_wait_sec must be a finite number >= 0 or None"
+                )
+        for field_name, raw_val in (
+            ("strict_reserve_max_idle_sec", self.strict_reserve_max_idle_sec),
+            ("strict_reserve_yield_sec", self.strict_reserve_yield_sec),
+            ("strict_reserve_yield_max_est_sec", self.strict_reserve_yield_max_est_sec),
+        ):
+            if (
+                not _is_real_number(raw_val)
+                or not math.isfinite(float(raw_val))
+                or float(raw_val) < 0.0
+            ):
+                _raise_validation(f"{field_name} must be a finite number >= 0")
         if (
             not _is_real_number(self.external_lock_warn_sec)
             or not math.isfinite(float(self.external_lock_warn_sec))
@@ -2327,6 +2576,14 @@ class NodeConfig:
                 if self.max_strict_wait_sec is not None
                 else None
             ),
+            "max_headroom_agx_wait_sec": (
+                float(self.max_headroom_agx_wait_sec)
+                if self.max_headroom_agx_wait_sec is not None
+                else None
+            ),
+            "strict_reserve_max_idle_sec": float(self.strict_reserve_max_idle_sec),
+            "strict_reserve_yield_sec": float(self.strict_reserve_yield_sec),
+            "strict_reserve_yield_max_est_sec": float(self.strict_reserve_yield_max_est_sec),
             "external_lock_warn_sec": float(self.external_lock_warn_sec),
             "legacy_gpu_lock_path": self.legacy_gpu_lock_path,
             "evict_server_urls": list(self.evict_server_urls),
@@ -2378,6 +2635,37 @@ class NodeConfig:
             "max_strict_wait_sec",
             allow_none=True,
         )
+        raw_headroom_agx_wait = (
+            data["max_headroom_agx_wait_sec"]
+            if "max_headroom_agx_wait_sec" in data
+            else DEFAULT_HEADROOM_AGX_WAIT_SEC
+        )
+        max_headroom_agx_wait_sec = _parse_float(
+            raw_headroom_agx_wait,
+            "max_headroom_agx_wait_sec",
+            allow_none=True,
+        )
+        strict_reserve_max_idle_sec = _parse_float(
+            data.get("strict_reserve_max_idle_sec", DEFAULT_STRICT_RESERVE_MAX_IDLE_SEC),
+            "strict_reserve_max_idle_sec",
+            none_default=DEFAULT_STRICT_RESERVE_MAX_IDLE_SEC,
+        )
+        assert strict_reserve_max_idle_sec is not None
+        strict_reserve_yield_sec = _parse_float(
+            data.get("strict_reserve_yield_sec", DEFAULT_STRICT_RESERVE_YIELD_SEC),
+            "strict_reserve_yield_sec",
+            none_default=DEFAULT_STRICT_RESERVE_YIELD_SEC,
+        )
+        assert strict_reserve_yield_sec is not None
+        strict_reserve_yield_max_est_sec = _parse_float(
+            data.get(
+                "strict_reserve_yield_max_est_sec",
+                DEFAULT_STRICT_RESERVE_YIELD_MAX_EST_SEC,
+            ),
+            "strict_reserve_yield_max_est_sec",
+            none_default=DEFAULT_STRICT_RESERVE_YIELD_MAX_EST_SEC,
+        )
+        assert strict_reserve_yield_max_est_sec is not None
         external_lock_warn_sec = _parse_float(
             data.get("external_lock_warn_sec", 1800.0),
             "external_lock_warn_sec",
@@ -2401,6 +2689,10 @@ class NodeConfig:
             browser_block_cpu_pct=browser_block_cpu_pct,
             ide_helper_block_cpu_pct=ide_helper_block_cpu_pct,
             max_strict_wait_sec=max_strict_wait_sec,
+            max_headroom_agx_wait_sec=max_headroom_agx_wait_sec,
+            strict_reserve_max_idle_sec=strict_reserve_max_idle_sec,
+            strict_reserve_yield_sec=strict_reserve_yield_sec,
+            strict_reserve_yield_max_est_sec=strict_reserve_yield_max_est_sec,
             external_lock_warn_sec=external_lock_warn_sec,
             legacy_gpu_lock_path=data.get("legacy_gpu_lock_path"),
             evict_server_urls=evict_server_urls,
@@ -2422,24 +2714,75 @@ class NodeRecord:
     last_heartbeat_at: float = 0.0
     reserved_strict_job_id: str | None = None
     reserved_strict_since: float | None = None
+    strict_yield_until: float | None = None
+    strict_yield_job_id: str | None = None
+    strict_settling_since: float | None = None
+    strict_settling_job_id: str | None = None
 
     @property
     def all_tags(self) -> set[str]:
         """Union of boot-probed capability tags and live operator config tags."""
         return set(self.caps.tags) | set(self.config.tags)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, observer: bool = False) -> dict[str, Any]:
+        caps_dict = self.caps.to_dict()
+        tel_dict = self.telemetry.to_dict()
+        cfg_dict = self.config.to_dict()
+        if observer:
+            caps_dict["has_weights"] = [
+                redact_home_path(w) if isinstance(w, str) else w
+                for w in caps_dict.get("has_weights", [])
+            ]
+            for key in ("external_contender_summary", "external_flock_holder"):
+                if isinstance(tel_dict.get(key), str):
+                    tel_dict[key] = scrub_observer_text(tel_dict[key])
+            if isinstance(tel_dict.get("external_flock_holder_cwd"), str):
+                tel_dict["external_flock_holder_cwd"] = redact_home_path(
+                    tel_dict["external_flock_holder_cwd"]
+                )
+            if isinstance(cfg_dict.get("legacy_gpu_lock_path"), str):
+                cfg_dict["legacy_gpu_lock_path"] = redact_home_path(
+                    cfg_dict["legacy_gpu_lock_path"]
+                )
+            cfg_dict["evict_server_urls"] = [
+                scrub_observer_text(u) if isinstance(u, str) else u
+                for u in cfg_dict.get("evict_server_urls", [])
+            ]
         return {
             "node_id": self.node_id,
-            "caps": self.caps.to_dict(),
-            "telemetry": self.telemetry.to_dict(),
-            "config": self.config.to_dict(),
+            "caps": caps_dict,
+            "telemetry": tel_dict,
+            "config": cfg_dict,
             "status": self.status,
             "registered_at": float(self.registered_at),
             "last_heartbeat_at": float(self.last_heartbeat_at),
             "reserved_strict_job_id": self.reserved_strict_job_id,
             "reserved_strict_since": self.reserved_strict_since,
+            **(
+                {"strict_yield_until": float(self.strict_yield_until)}
+                if self.strict_yield_until is not None
+                else {}
+            ),
+            **(
+                {"strict_yield_job_id": self.strict_yield_job_id}
+                if self.strict_yield_job_id is not None
+                else {}
+            ),
+            **(
+                {"strict_settling_since": float(self.strict_settling_since)}
+                if self.strict_settling_since is not None
+                else {}
+            ),
+            **(
+                {"strict_settling_job_id": self.strict_settling_job_id}
+                if self.strict_settling_job_id is not None
+                else {}
+            ),
         }
+
+    def to_observer_dict(self) -> dict[str, Any]:
+        """Serialize NodeRecord for observer read projections with secrets and ``$HOME`` redacted."""
+        return self.to_dict(observer=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NodeRecord:
@@ -2474,6 +2817,24 @@ class NodeRecord:
             "reserved_strict_since",
             allow_none=True,
         )
+        strict_yield_until = _parse_float(
+            data.get("strict_yield_until"),
+            "strict_yield_until",
+            allow_none=True,
+        )
+        strict_yield_job_id = _parse_optional_str(
+            data.get("strict_yield_job_id"),
+            "strict_yield_job_id",
+        )
+        strict_settling_since = _parse_float(
+            data.get("strict_settling_since"),
+            "strict_settling_since",
+            allow_none=True,
+        )
+        strict_settling_job_id = _parse_optional_str(
+            data.get("strict_settling_job_id"),
+            "strict_settling_job_id",
+        )
         return cls(
             node_id=str(data["node_id"]),
             caps=caps,
@@ -2484,6 +2845,10 @@ class NodeRecord:
             last_heartbeat_at=last_heartbeat_at,
             reserved_strict_job_id=data.get("reserved_strict_job_id"),
             reserved_strict_since=reserved_strict_since,
+            strict_yield_until=strict_yield_until,
+            strict_yield_job_id=strict_yield_job_id,
+            strict_settling_since=strict_settling_since,
+            strict_settling_job_id=strict_settling_job_id,
         )
 
 
@@ -2537,8 +2902,8 @@ class JobReceipt:
     valid_row61: bool | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, observer: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "job_id": self.job_id,
             "node_id": self.node_id,
@@ -2587,6 +2952,11 @@ class JobReceipt:
             "valid_row61": self.valid_row61,
             "extra": dict(self.extra),
         }
+        return scrub_observer_mapping(payload) if observer else payload
+
+    def to_observer_dict(self) -> dict[str, Any]:
+        """Serialize JobReceipt for observer projections without altering numeric fields."""
+        return self.to_dict(observer=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> JobReceipt:
@@ -2783,13 +3153,51 @@ def _is_blocking_during_sample(sample: Mapping[str, Any]) -> bool:
     return False
 
 
+def _has_end_external_agx(
+    data: Mapping[str, Any],
+    extra: Mapping[str, Any],
+) -> tuple[bool, float | None]:
+    """Return ``(detected, agx_util_pct)`` when confirmed external GPU contention was recorded at exit."""
+    detected = data.get("end_external_agx") is True or extra.get("end_external_agx") is True
+    pct: float | None = None
+    raw_samples = extra.get("contender_samples")
+    if not isinstance(raw_samples, list):
+        raw_samples = data.get("contender_samples")
+    if isinstance(raw_samples, list):
+        for s in raw_samples:
+            if (
+                isinstance(s, Mapping)
+                and str(s.get("phase", "")).strip().lower() == "end"
+                and s.get("external_agx") is True
+            ):
+                detected = True
+                raw_pct = s.get("agx_util_pct")
+                if _is_real_number(raw_pct) and math.isfinite(float(raw_pct)):
+                    val = float(raw_pct)
+                    pct = val if pct is None else max(pct, val)
+    if detected and pct is None:
+        raw_end = data.get("agx_util_end_pct")
+        if _is_real_number(raw_end) and math.isfinite(float(raw_end)):
+            pct = float(raw_end)
+    return detected, pct
+
+
 def evaluate_midrun_contention(
     receipt: JobReceipt | Mapping[str, Any],
     *,
     min_consec_samples: int = 2,
     max_duty_cycle: float = 0.05,
 ) -> tuple[bool, str | None]:
-    'Evaluate mid-run external contender samples on a receipt'
+    """Evaluate mid-run external contender samples on a receipt (fs-k8ad).
+
+    Returns ``(is_invalid, invalid_reason)`` where ``invalid_reason`` has the form
+    ``"midrun_contention:<sorted_categories>"`` when external contenders during execution
+    breach either:
+    - ``>= min_consec_samples`` consecutive contended ticks (default 2), OR
+    - ``>= max_duty_cycle`` fraction of run ticks (default 0.05) with at least
+      ``min(2, max(1, min_consec_samples))`` contended ticks (so a single isolated blip on
+      a very short run never false-positives).
+    """
     data: Mapping[str, Any] = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
     if not isinstance(data, Mapping):
         return False, None
@@ -2902,7 +3310,7 @@ def compute_valid_row61(
     - ``quiesce_degraded`` is not ``True``,
     - ``quiescence_contenders_start`` / ``external_contenders_pre`` is ``None`` or ``0``,
     - mid-run ``'during'`` external contender samples stay below duty-cycle / consecutive thresholds,
-    - ``swap_delta_mib`` is ``None`` or ``<= 0.0``,
+    - ``swap_delta_mib`` is ``None`` or ``<= 0.0`` and ``vm_swapouts_delta`` is ``None`` or ``<= 0``,
     - ``cltm_clamped`` is not ``True`` and ``gpu_cltm_frac`` is ``None`` or ``<= cltm_clamp_threshold``,
     - ``recovery_count_delta`` / ``agx_recovery_count_delta`` is ``None`` or ``0``,
     - ``agx_util_start_pct`` / ``agx_util_pre_pct`` is ``None`` or ``< max_agx_util_pre_pct``.
@@ -2965,6 +3373,14 @@ def compute_valid_row61(
         ):
             return False
 
+    for swapouts_val in (
+        data.get("vm_swapouts_delta"),
+        extra.get("vm_swapouts_delta"),
+    ):
+        if swapouts_val is not None:
+            if not _is_real_int(swapouts_val) or int(swapouts_val) > 0:
+                return False
+
     for container in (data, extra):
         if container.get("cltm_clamped") is True:
             return False
@@ -2999,6 +3415,19 @@ def compute_valid_row61(
                 or float(val) >= float(max_agx_util_pre_pct)
             ):
                 return False
+
+    end_ext_agx, _ = _has_end_external_agx(data, extra)
+    if end_ext_agx:
+        return False
+
+    for val in (
+        data.get("managed_coexec_cpu_jobs"),
+        extra.get("managed_coexec_cpu_jobs"),
+        data.get("managed_coexec_mem_jobs"),
+        extra.get("managed_coexec_mem_jobs"),
+    ):
+        if _is_real_int(val) and int(val) > 0:
+            return False
 
     return True
 
@@ -3110,6 +3539,23 @@ def assess_launch_and_timing(
             mild_noise = True
             reasons.append(f"minor_swap_growth(+{swap_delta_val:.1f}MiB)")
 
+    vm_swapouts_vals = [
+        int(v)
+        for v in (data.get("vm_swapouts_delta"), extra.get("vm_swapouts_delta"))
+        if _is_real_int(v)
+    ]
+    vm_swapouts_val = max(vm_swapouts_vals) if vm_swapouts_vals else None
+    vm_swapouts_active = vm_swapouts_val is not None and vm_swapouts_val > 0
+    if vm_swapouts_active:
+        assert vm_swapouts_val is not None
+        if quiesce_mode in ("headroom", "paired", "strict") or (
+            swap_delta_val is not None and swap_delta_val > float(swap_delta_halt_mib)
+        ):
+            throttled = True
+        else:
+            mild_noise = True
+        reasons.append(f"vm_swapouts(+{vm_swapouts_val})")
+
     for rec_val in (
         data.get("recovery_count_delta"),
         extra.get("recovery_count_delta"),
@@ -3137,9 +3583,18 @@ def assess_launch_and_timing(
 
     raw_ext_agx_ticks = extra.get("during_external_agx_ticks")
     ext_agx_ticks = int(raw_ext_agx_ticks) if _is_real_int(raw_ext_agx_ticks) else 0
+    end_ext_agx, end_ext_agx_pct = _has_end_external_agx(data, extra)
     if ext_agx_ticks > 0:
         contended = True
         reasons.append(f"midrun_external_agx({ext_agx_ticks}t)")
+    elif end_ext_agx:
+        contended = True
+        if end_ext_agx_pct is not None:
+            reasons.append(
+                f"end_external_agx({end_ext_agx_pct:.1f}%>={float(max_agx_util_pre_pct):.1f}%)"
+            )
+        else:
+            reasons.append("end_external_agx")
 
     if data.get("quiesce_degraded") is True or extra.get("quiesce_degraded") is True:
         contended = True
@@ -3147,6 +3602,22 @@ def assess_launch_and_timing(
     if data.get("quiescence_passed") is False or extra.get("quiescence_passed") is False:
         contended = True
         reasons.append("quiescence_scan_failed")
+
+    managed_coexec_cpu = 0
+    for val in (data.get("managed_coexec_cpu_jobs"), extra.get("managed_coexec_cpu_jobs")):
+        if _is_real_int(val) and int(val) > managed_coexec_cpu:
+            managed_coexec_cpu = int(val)
+    managed_coexec_mem = 0
+    for val in (data.get("managed_coexec_mem_jobs"), extra.get("managed_coexec_mem_jobs")):
+        if _is_real_int(val) and int(val) > managed_coexec_mem:
+            managed_coexec_mem = int(val)
+    managed_coexec_overlap = managed_coexec_cpu > 0 or managed_coexec_mem > 0
+    if managed_coexec_mem > 0:
+        contended = True
+        reasons.append(f"managed_mem_coexec({managed_coexec_mem})")
+    if managed_coexec_cpu > 0:
+        contended = True
+        reasons.append(f"managed_cpu_coexec({managed_coexec_cpu})")
 
     # 4. External CPU contenders (distinguish steady background load from abrupt mid-run surge).
     raw_pre_cnt = data.get("quiescence_contenders_start")
@@ -3174,7 +3645,7 @@ def assess_launch_and_timing(
         reasons.append(f"contender_surge(+{contender_delta})")
     elif midrun_contended_flag:
         if quiesce_mode == "paired" and pre_contenders > 0 and ext_agx_ticks == 0 and not contender_surge:
-
+            # Steady background desktop CPU load already present at launch cancels in ABBA.
             mild_noise = True
             reasons.append(f"steady_background_contenders({pre_contenders})")
         else:
@@ -3200,13 +3671,17 @@ def assess_launch_and_timing(
         min_midrun_consec_samples=min_midrun_consec_samples,
         max_midrun_duty_cycle=max_midrun_duty_cycle,
     )
-
-    # no GPU recoveries, no external AGX GPU contention, and no abrupt contender surge.
+    # Paired ABBA validity: succeeded, no thermal/CLTM throttle or drift, no swap growth
+    # or active VM swapouts, no GPU recoveries, no external AGX GPU contention, and no
+    # abrupt contender surge.
     paired_ok = (
         succeeded
         and not throttled
+        and not vm_swapouts_active
         and not agx_pre_busy
         and ext_agx_ticks == 0
+        and not end_ext_agx
+        and not managed_coexec_overlap
         and not contender_surge
         and data.get("quiesce_degraded") is not True
         and extra.get("quiesce_degraded") is not True
@@ -3217,7 +3692,19 @@ def assess_launch_and_timing(
             and pre_contenders == 0
         )
     )
-    headroom_ok = succeeded and not throttled and not agx_pre_busy and ext_agx_ticks == 0
+    headroom_ok = (
+        succeeded
+        and not throttled
+        and not vm_swapouts_active
+        and not agx_pre_busy
+        and ext_agx_ticks == 0
+        and not end_ext_agx
+        and not managed_coexec_overlap
+        and data.get("quiesce_degraded") is not True
+        and extra.get("quiesce_degraded") is not True
+        and data.get("quiescence_passed") is not False
+        and extra.get("quiescence_passed") is not False
+    )
 
     result: dict[str, Any] = {
         "timing_grade": timing_grade,

@@ -1,2 +1,8 @@
-"""Compatibility imports for dense retrieval."""
-from fast_search.index import CompactRetrievalIndex as CompactRetrievalIndex
+"""Backward-compatible re-export shim for ``fast_search.index``."""
+
+from __future__ import annotations
+
+import importlib
+import sys
+
+sys.modules[__name__] = importlib.import_module("fast_search.index")

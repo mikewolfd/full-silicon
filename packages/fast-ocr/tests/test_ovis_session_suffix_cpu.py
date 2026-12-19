@@ -1,4 +1,18 @@
-'Pure-CPU unit & integration tests for bounded per-PDF `SessionSuffixTree`'
+"""Pure-CPU unit & integration tests for bounded per-PDF `SessionSuffixTree` (`fs-xg7a` Part A).
+
+Verifies:
+  1. Strict `<= 4 MiB` hard memory bound even after 200,000+ streamed tokens.
+  2. Strict `0` cross-PDF leakage across back-to-back documents (including exception exits)
+     and zero leakage across standalone `ocr_image()` calls outside a document scope.
+  3. ReCue heterogeneity safety (`arXiv:2611.40301v1`): page-local Vision/self `OCRPLDDrafter`
+     always takes strict priority over cross-page text, and `adaptive_gate=True` falls back
+     cleanly to exact `K=0` on visually distinct non-repeating pages.
+  4. Multi-page repeated-schema Markdown table decoding alongside plain-text Vision hints at
+     base `draft_k=4` (strictly `<= 4`, respecting `fs-i4xn`) achieves real cross-page draft
+     acceptance and 100% bit-exact greedy parity vs `cross_page_suffix=False`.
+  5. Full compatibility & bit-exact greedy parity with `fs-h1fl` zero-clone `GaaD` JSON grammar.
+  6. `AutoOCRPipeline.ocr_pdf` per-PDF lifecycle scoping without eager VLM load + `--no-cross-page-suffix` CLI flag.
+"""
 
 from __future__ import annotations
 
@@ -468,7 +482,7 @@ def test_multipage_repeated_template_hits_alongside_vision_hints_at_k4_cpu(
 def test_gaad_zero_clone_grammar_parity_with_session_suffix_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cross-page SessionSuffixTree composes cleanly with zero-clone GaaD JSON grammar."""
+    """Cross-page SessionSuffixTree composes cleanly with `fs-h1fl` zero-clone GaaD JSON grammar."""
     tok = _SimpleOCRTokenizer()
     schema = {
         "type": "object",
@@ -503,7 +517,7 @@ def test_gaad_zero_clone_grammar_parity_with_session_suffix_cpu(
         )
         off_texts.append(r.text)
 
-
+    # Arm B: GaaD WITH per-PDF bounded SessionSuffixTree + spy verifying 0 `deep_copy()` calls (`fs-h1fl` invariant)
     import fast_shared.grammar as gram_mod
 
     deep_copy_calls = [0]
@@ -710,9 +724,25 @@ def test_pipeline_ocr_pdf_per_document_scope_and_cli_flag_cpu(
     assert len(out_nat) == 1
     assert pipe_native._ovis is None
 
-    # 3. CLI `--no-cross-page-suffix` flag defaults to enabled (`False` flag -> `cross_page_suffix=True`).
+    # 3. `cross_page_suffix` defaults to False (opt-in after live M5 fs-xg7a Part B <1.10x gate);
+    #    `--cross-page-suffix` opts in, `--no-cross-page-suffix` disables, and `--reuse-batch-suffix` is orthogonal.
+    import inspect
+    from fast_ocr.ovis_engine import FastOvisOCREngine
+
+    assert inspect.signature(AutoOCRPipeline.__init__).parameters["cross_page_suffix"].default is False
+    assert inspect.signature(FastOvisOCREngine.__init__).parameters["cross_page_suffix"].default is False
     parser = build_parser()
     ns_default = parser.parse_args(["run", "in.pdf"])
-    assert ns_default.no_cross_page_suffix is False
+    assert ns_default.no_cross_page_suffix is True
+    assert ns_default.reuse_batch_suffix is False
+    ns_on = parser.parse_args(["run", "in.pdf", "--cross-page-suffix"])
+    assert ns_on.no_cross_page_suffix is False
     ns_off = parser.parse_args(["run", "in.pdf", "--no-cross-page-suffix"])
     assert ns_off.no_cross_page_suffix is True
+    ns_flip_on = parser.parse_args(["run", "in.pdf", "--no-cross-page-suffix", "--cross-page-suffix"])
+    assert ns_flip_on.no_cross_page_suffix is False
+    ns_flip_off = parser.parse_args(["run", "in.pdf", "--cross-page-suffix", "--no-cross-page-suffix"])
+    assert ns_flip_off.no_cross_page_suffix is True
+    ns_reuse = parser.parse_args(["run", "in.pdf", "--reuse-batch-suffix"])
+    assert ns_reuse.no_cross_page_suffix is True
+    assert ns_reuse.reuse_batch_suffix is True

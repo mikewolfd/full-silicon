@@ -1,7 +1,7 @@
 """High-throughput `gpt-oss` (`20B` & `120B`) engine for Apple Silicon M4 & M5.
 
 Combines:
-  - `FastGptOssModel` (`MXFP4-Q8` default with offline `MXFP4-Q4` fallback, `MXFP4` 120B
+  - `FastGptOssModel` (`MXFP4-Q8` default with offline `MXFP4-Q4` fallback, `oMX-XORT` 120B
     support with zero-spike `MMapEmbeddingTable` + `q4_quarot` Full-Attn KV, streamed
     per-shard loading, Apple10 `NAX` + Apple9 Metal 4 `MPP::matmul2d` Hybrid MoE,
     Hydragen v2 zero-prefix-clone SDPA, circular SWA-128, asymmetric `o200k` vocab
@@ -21,16 +21,17 @@ Combines:
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import gc
+import inspect
 import json
 import math
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 import warnings
 
 import numpy as np
@@ -42,6 +43,7 @@ from fast_shared.grammar import (
     detect_catastrophic_token_loop,
     gather_topk_stats_mlx,
     normalize_json_schema,
+    resolve_grammar_termination,
     rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
@@ -70,6 +72,22 @@ from .tokenizer import (
 )
 
 PromptInput = str | Sequence[dict[str, Any]]
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Return True if `fn` accepts `name` as a keyword argument (or `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    param = params.get(name)
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 _EFFORT_DEFAULT_BUDGET = {
     "skip": 0,
@@ -554,9 +572,9 @@ class FastGptOssEngine:
         self._wave_reclaimer = self._memory_lifecycle.reclaimer
         self._prev_cache_limit: int | None = self._memory_lifecycle.prev_cache_limit_bytes
         self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
-        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
         try:
+            self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
             self.tokenizer = FastGptOssTokenizer(tok_json)
             pre_active = 0
             get_am = getattr(mx, "get_active_memory", None)
@@ -602,14 +620,14 @@ class FastGptOssEngine:
             self._suffix_speculative: bool = (
                 self._suffix_speculative_cfg
                 if self._suffix_speculative_cfg is not None
-                else self._is_large_model
+                else bool(self._is_large_model or getattr(self.model, "is_omx_xort", False))
             )
             self._session_suffix_tree: SessionSuffixTree = SessionSuffixTree(
                 max_bytes=_SUFFIX_TREE_MAX_BYTES,
                 adaptive_gate=True,
             )
 
-            self._grammar_cache: OrderedDict[tuple[str, bool | None, int | None], GrammarHelper] = OrderedDict()
+            self._grammar_cache: OrderedDict[tuple[Any, ...], GrammarHelper] = OrderedDict()
             self._max_prefix_cache = max(1, int(max_prefix_cache_entries))
             self._max_grammar_cache = max(1, int(max_grammar_cache_entries))
             if prefix_cache_mb is None or prefix_cache_mb == 0:
@@ -649,6 +667,8 @@ class FastGptOssEngine:
                 else None
             )
             self._last_prefix_reused_tokens: int = 0
+            self._last_prefix_inserted_chunks: int = 0
+            self._last_prefix_tip_key: str | None = None
             self._batch_pre_chunk_keys: frozenset[str] | None = None
             self._batch_pre_header_keys: frozenset[str] | None = None
 
@@ -659,11 +679,11 @@ class FastGptOssEngine:
 
             if warmup:
                 self.warmup()
-        except Exception:
-            model_obj = getattr(self, "model", None)
-            if model_obj is not None and callable(getattr(model_obj, "close", None)):
-                model_obj.close()
-            self._restore_wired_limit()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
             raise
 
     def _estimate_model_weight_bytes(self, *, post_load_active_bytes: int | None = None) -> int:
@@ -688,20 +708,52 @@ class FastGptOssEngine:
             except Exception:
                 live_bytes = 0
 
+        # 1. Analytical estimate from model geometry (`is_omx_xort` / `num_layers` / `num_experts`).
         geom_bytes = 0
         cfg = getattr(model, "config", None)
         n_layers = int(getattr(model, "num_layers", getattr(cfg, "num_hidden_layers", 0)) or 0)
         n_experts = int(getattr(model, "num_local_experts", getattr(cfg, "num_local_experts", 0)) or 0)
         h_dim = int(getattr(model, "H", getattr(cfg, "hidden_size", 0)) or 0)
         d_ff = int(getattr(model, "d_ff", getattr(cfg, "intermediate_size", h_dim)) or 0)
+        is_omx = bool(getattr(model, "is_omx_xort", False))
         if n_layers > 0 and n_experts > 0 and h_dim > 0 and d_ff > 0:
             per_exp_params = 3 * h_dim * d_ff
-            moe_bytes = int(n_layers * n_experts * per_exp_params * (4.25 / 8.0))
+            omx_meta = getattr(model, "omx_xort_meta", None)
+            if is_omx:
+                n_hot_list = omx_meta.get("n_hot_per_layer") if isinstance(omx_meta, dict) else None
+                tot_hot = (
+                    sum(max(0, int(v)) for v in n_hot_list)
+                    if isinstance(n_hot_list, (list, tuple)) and len(n_hot_list) == n_layers
+                    else 0
+                )
+                tot_cold = max(0, n_layers * n_experts - tot_hot)
+                from fast_shared.moe_xort_mixed_metal import normalize_cold_codec
+
+                raw_cc = omx_meta.get("cold_codec") if isinstance(omx_meta, dict) else None
+                cold_codec = normalize_cold_codec(raw_cc)
+                raw_hf = omx_meta.get("hot_format") if isinstance(omx_meta, dict) else None
+                hot_format = str(raw_hf) if raw_hf is not None else "mxfp4"
+                if cold_codec != "xort_g128":
+                    from fast_shared.sub2_moe_metal import sub2_wire_bytes_per_group
+
+                    wpg = sub2_wire_bytes_per_group(cold_codec)
+                    gu_ng = (h_dim + 127) // 128
+                    dn_ng = (d_ff + 127) // 128
+                    per_exp_cold_bytes = (2 * d_ff * gu_ng + h_dim * dn_ng) * wpg
+                else:
+                    per_exp_cold_bytes = per_exp_params * (2.30 / 8.0)
+                hot_bpw = 3.25 if hot_format == "xort3_g128" else 4.25
+                moe_bytes = int(
+                    tot_cold * per_exp_cold_bytes
+                    + tot_hot * per_exp_params * (hot_bpw / 8.0)
+                )
+            else:
+                moe_bytes = int(n_layers * n_experts * per_exp_params * (4.25 / 8.0))
 
             q_dim = int(getattr(model, "q_dim", getattr(cfg, "q_dim", 0)) or 0)
             kv_dim = int(getattr(model, "kv_dim", getattr(cfg, "kv_dim", 0)) or 0)
             attn_params_per_layer = (q_dim + 2 * kv_dim) * h_dim + h_dim * q_dim
-            attn_bpp = 1.0
+            attn_bpp = 2.0 if is_omx else 1.0
             attn_bytes = int(n_layers * attn_params_per_layer * attn_bpp)
             router_bytes = int(n_layers * n_experts * h_dim * 2)
             vocab_n = int(getattr(model, "vocab_n", getattr(cfg, "vocab_size", 0)) or 0)
@@ -764,12 +816,13 @@ class FastGptOssEngine:
         cfg = getattr(model, "config", None)
         n_layers = int(getattr(model, "num_layers", getattr(cfg, "num_hidden_layers", 0)) or 0)
         n_experts = int(getattr(model, "num_local_experts", getattr(cfg, "num_local_experts", 0)) or 0)
+        is_omx = bool(getattr(model, "is_omx_xort", False))
         is_120b_scale = bool(
             n_layers >= 32
             or n_experts >= 64
             or self._model_weight_bytes >= _LARGE_MODEL_WEIGHT_THRESHOLD_BYTES
         )
-        if not is_120b_scale and requested_model_dir is None:
+        if not is_120b_scale and not is_omx and requested_model_dir is None:
             self.model_name = DEFAULT_HF_REPO
             return
         if isinstance(requested_model_dir, str):
@@ -787,6 +840,10 @@ class FastGptOssEngine:
         )
         if not is_generic_or_hash:
             self.model_name = dir_name
+            return
+        omx_meta = getattr(model, "omx_xort_meta", None)
+        if isinstance(omx_meta, dict) and omx_meta.get("source_repo"):
+            self.model_name = str(omx_meta["source_repo"])
             return
         self.model_name = DEFAULT_120B_HF_REPO if is_120b_scale else DEFAULT_HF_REPO
 
@@ -851,7 +908,7 @@ class FastGptOssEngine:
                 st.reset_session()
 
     def _on_memory_shed(self, *_args: Any) -> None:
-        """Drop transient prefix/grammar/suffix caches under Mach VM memory pressure."""
+        """Drop transient prefix/grammar/suffix caches under Mach VM memory pressure (`fs-ae3e`)."""
         with self._lock:
             ptree = getattr(self, "prefix_tree", None)
             if ptree is not None and callable(getattr(ptree, "clear", None)):
@@ -873,30 +930,38 @@ class FastGptOssEngine:
                     pass
 
     def _restore_wired_limit(self) -> None:
-        if getattr(self, "_wired_limit_restored", True):
-            return
-        self._wired_limit_restored = True
         lifecycle = getattr(self, "_memory_lifecycle", None)
+        if getattr(self, "_wired_limit_restored", lifecycle is None):
+            return
         if lifecycle is not None:
             lifecycle.close()
+            self._wired_limit_restored = True
             self._prev_cache_limit = None
             self._prev_wired_limit = None
             return
-        prev_cl = getattr(self, "_prev_cache_limit", None)
-        if prev_cl is not None:
-            try:
-                import mlx.core as mx
+        self._wired_limit_restored = True
+        with ExitStack() as cleanup:
+            prev = getattr(self, "_prev_wired_limit", None)
+            if prev is not None:
+                def _restore_wl(val: int = prev) -> None:
+                    restore_wired_limit(val)
+                    self._prev_wired_limit = None
 
-                set_cache = getattr(mx, "set_cache_limit", None)
-                if callable(set_cache):
-                    set_cache(prev_cl)
-            except Exception:
-                pass
-            self._prev_cache_limit = None
-        prev = getattr(self, "_prev_wired_limit", None)
-        if prev is not None:
-            restore_wired_limit(prev)
-            self._prev_wired_limit = None
+                cleanup.callback(_restore_wl)
+            prev_cl = getattr(self, "_prev_cache_limit", None)
+            if prev_cl is not None:
+                def _restore_cl(val: int = prev_cl) -> None:
+                    try:
+                        import mlx.core as mx
+
+                        set_cache = getattr(mx, "set_cache_limit", None)
+                        if callable(set_cache):
+                            set_cache(val)
+                    except Exception:
+                        pass
+                    self._prev_cache_limit = None
+
+                cleanup.callback(_restore_cl)
 
     def pin_prefix_session(self, token_ids: Sequence[int] | str, *, pinned: bool = True) -> bool:
         """Explicitly pin or unpin a prompt token prefix for 1st-turn L2 disk persistence."""
@@ -962,38 +1027,77 @@ class FastGptOssEngine:
         return out
 
     def close(self) -> None:
-        with self._lock:
-            ptree = getattr(self, "prefix_tree", None)
-            if ptree is not None:
-                if getattr(ptree, "disk_store", None) is not None:
+        lock = getattr(self, "_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            with ExitStack() as cleanup:
+                # LIFO teardown: callbacks registered first execute last.
+                def _clear_mlx_cache() -> None:
                     try:
-                        ptree.flush_to_disk()
+                        import mlx.core as mx
+
+                        mx.clear_cache()
                     except Exception:
                         pass
-                ptree.clear()
-            pc = getattr(self, "_prefix_cache", None)
-            if pc is not None:
-                pc.clear()
-            gc_map = getattr(self, "_grammar_cache", None)
-            if gc_map is not None:
-                gc_map.clear()
-            st = getattr(self, "_session_suffix_tree", None)
-            if st is not None:
-                try:
-                    st.reset_session()
-                except Exception:
-                    pass
-            model_obj = getattr(self, "model", None)
-            if model_obj is not None and callable(getattr(model_obj, "close", None)):
-                model_obj.close()
-            gc.collect()
-            self._restore_wired_limit()
-            try:
-                import mlx.core as mx
 
-                mx.clear_cache()
-            except Exception:
-                pass
+                cleanup.callback(_clear_mlx_cache)
+                cleanup.callback(self._restore_wired_limit)
+                cleanup.callback(gc.collect)
+
+                model_obj = getattr(self, "model", None)
+                close_model = getattr(model_obj, "close", None)
+                if callable(close_model):
+                    cleanup.callback(close_model)
+
+                ptree = getattr(self, "prefix_tree", None)
+                seen_store_ids: set[int] = set()
+                for cand_store in (
+                    getattr(self, "prefix_disk_store", None),
+                    getattr(ptree, "disk_store", None) if ptree is not None else None,
+                ):
+                    if cand_store is None or id(cand_store) in seen_store_ids:
+                        continue
+                    seen_store_ids.add(id(cand_store))
+                    close_pds = getattr(cand_store, "close", None)
+                    if callable(close_pds):
+                        def _close_disk_store(store: Any = cand_store, fn: Any = close_pds) -> None:
+                            closed_ids = getattr(self, "_closed_disk_store_ids", None)
+                            if closed_ids is None:
+                                closed_ids = set()
+                                self._closed_disk_store_ids = closed_ids
+                            if id(store) not in closed_ids:
+                                fn()
+                                closed_ids.add(id(store))
+
+                        cleanup.callback(_close_disk_store)
+
+                def _clear_local_caches() -> None:
+                    pc = getattr(self, "_prefix_cache", None)
+                    if pc is not None:
+                        pc.clear()
+                    gc_map = getattr(self, "_grammar_cache", None)
+                    if gc_map is not None:
+                        gc_map.clear()
+                    st = getattr(self, "_session_suffix_tree", None)
+                    if st is not None:
+                        try:
+                            st.reset_session()
+                        except Exception:
+                            pass
+
+                cleanup.callback(_clear_local_caches)
+
+                if ptree is not None:
+                    cleanup.callback(ptree.clear)
+                    if getattr(ptree, "disk_store", None) is not None and callable(
+                        getattr(ptree, "flush_to_disk", None)
+                    ):
+                        def _flush_tree_best_effort(t: Any = ptree) -> None:
+                            try:
+                                t.flush_to_disk()
+                            except Exception:
+                                pass
+
+                        cleanup.callback(_flush_tree_best_effort)
 
     def __enter__(self) -> "FastGptOssEngine":
         return self
@@ -1073,14 +1177,38 @@ class FastGptOssEngine:
         *,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
     ) -> GrammarHelper | Any | None:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
         if json_schema is None:
             return None
         if not isinstance(json_schema, (str, dict)):
             return json_schema
         schema_str = normalize_json_schema(json_schema)
         norm_ws: bool | None = None if whitespace_flexible is None else bool(whitespace_flexible)
-        key = (schema_str, norm_ws, max_whitespace_run)
+        if isinstance(max_tokens, bool):
+            raise ValueError(f"max_tokens must be an integer or None, got {max_tokens!r}")
+        eff_max_tokens = None if max_tokens is None else int(max_tokens)
+        eff_fst = bool(finite_set_trie)
+        eff_unordered = unordered_object_keys
+        model_obj = getattr(self, "model", None)
+        has_full_vocab_fb = bool(
+            getattr(model_obj, "_cold_lm_head", None) is not None
+            or getattr(model_obj, "has_full_vocab_fallback", False)
+        )
+        base_key = (schema_str, norm_ws, max_whitespace_run, eff_unordered)
+        key: Any = (
+            base_key
+            if (eff_max_tokens is None and not eff_fst)
+            else (
+                (*base_key, eff_max_tokens, eff_fst, True)
+                if (has_full_vocab_fb and eff_max_tokens is not None)
+                else (*base_key, eff_max_tokens, eff_fst)
+            )
+        )
         helper = self._grammar_cache.get(key)
         if helper is None:
             helper = GrammarHelper(
@@ -1090,24 +1218,32 @@ class FastGptOssEngine:
                 whitespace_flexible=norm_ws,
                 max_whitespace_run=max_whitespace_run,
                 eos_token_id=self.tokenizer.return_token_id,
+                unordered_object_keys=eff_unordered,
+                max_tokens=eff_max_tokens,
+                finite_set_trie=eff_fst,
+                budget_full_vocab=has_full_vocab_fb,
             )
             self._grammar_cache[key] = helper
             if len(self._grammar_cache) > self._max_grammar_cache:
                 self._grammar_cache.popitem(last=False)
         else:
-            self._grammar_cache.move_to_end(key)
+            if hasattr(self._grammar_cache, "move_to_end"):
+                self._grammar_cache.move_to_end(key)
         return helper
 
     get_grammar = _get_grammar
 
     def _can_use_prefix_tree(self) -> bool:
+        if getattr(self, "supports_prefix_cache", True) is False:
+            return False
         ptree = getattr(self, "prefix_tree", None)
         if ptree is None or ptree.chunk_tokens <= 0:
             return False
         m = getattr(self, "model", None)
+        if m is None or getattr(m, "supports_prefix_cache", True) is False:
+            return False
         return bool(
-            m is not None
-            and hasattr(m, "layer_types")
+            hasattr(m, "layer_types")
             and hasattr(m, "swa")
             and callable(getattr(m, "make_b1_cache", None))
             and callable(getattr(m, "forward_b1", None))
@@ -1255,6 +1391,7 @@ class FastGptOssEngine:
         parent_key: str | None,
         start_depth: int,
         n_full_chunks: int,
+        session_id: str | None = None,
     ) -> int:
         """Prefill chunks `(start_depth+1 .. n_full_chunks)` into `c1` and atomically publish KV + SWA snapshots."""
         import mlx.core as mx
@@ -1265,8 +1402,14 @@ class FastGptOssEngine:
         hd = int(self.model.hd)
         start_pos = start_depth * ct
         cur_parent = parent_key
+        self._last_prefix_inserted_chunks = 0
+        self._last_prefix_tip_key = None
         if any(lc.get("qcache") is not None for lc in c1):
             return start_pos
+        inserted_chunks = 0
+        last_published_key: str | None = None
+        ram_nodes = getattr(ptree, "_nodes", None)
+        ram_lock = getattr(ptree, "_lock", None)
         for d in range(start_depth + 1, n_full_chunks + 1):
             c_start = (d - 1) * ct
             c_end = d * ct
@@ -1297,15 +1440,88 @@ class FastGptOssEngine:
                     to_eval.extend((k_buf, v_buf))
             if to_eval:
                 mx.eval(*to_eval)  # guard: allow-eval
-            new_key = ptree.insert(parent=cur_parent, tokens=c_toks, depth=d, chunk=tuple(kv_chunk))
-            if new_key is None:
+
+            cand_key = chain_key(cur_parent if cur_parent is not None else ROOT_KEY, c_toks)
+            lock_ctx = ram_lock if ram_lock is not None else nullcontext()
+            with lock_ctx:
+                if ptree.has_snapshot(cand_key):
+                    if session_id is not None:
+                        if isinstance(ram_nodes, dict) and cand_key in ram_nodes:
+                            tag_fn = getattr(ptree, "_tag_node_and_ancestors_unlocked", None)
+                            if callable(tag_fn):
+                                tag_fn(cand_key, session_id)
+                        else:
+                            ds_pt = getattr(ptree, "disk_store", None)
+                            if ds_pt is not None and callable(getattr(ds_pt, "tag_session", None)):
+                                ds_pt.tag_session(cand_key, session_id)
+                    cur_parent = cand_key
+                    last_published_key = cand_key
+                    start_pos = c_end
+                    continue
+
+                if isinstance(ram_nodes, dict):
+                    existed_in_ram = cand_key in ram_nodes
+                else:
+                    pre_m = ptree.match(ids_list[:c_end], limit=c_end, needs_snapshot=False)
+                    existed_in_ram = bool(pre_m.keys and len(pre_m.keys) == d and pre_m.keys[-1] == cand_key)
+
+                ins_kw: dict[str, Any] = {
+                    "parent": cur_parent,
+                    "tokens": c_toks,
+                    "depth": d,
+                    "chunk": tuple(kv_chunk),
+                }
+                if session_id is not None:
+                    ins_kw["session_id"] = session_id
+                new_key = ptree.insert(**ins_kw)
+                if new_key is None:
+                    start_pos = c_end
+                    break
+
+                newly_inserted = not existed_in_ram
+                rb_keys = [new_key] if newly_inserted else []
+                try:
+                    if ptree.has_snapshot(new_key):
+                        if session_id is not None:
+                            tag_fn = getattr(ptree, "_tag_node_and_ancestors_unlocked", None)
+                            if callable(tag_fn) and isinstance(ram_nodes, dict) and new_key in ram_nodes:
+                                tag_fn(new_key, session_id)
+                        if newly_inserted:
+                            inserted_chunks += 1
+                        cur_parent = new_key
+                        last_published_key = new_key
+                        start_pos = c_end
+                        continue
+
+                    att_kw: dict[str, Any] = {"rollback_keys_on_fail": rb_keys}
+                    if session_id is not None:
+                        att_kw["session_id"] = session_id
+                    if not ptree.attach_snapshot(new_key, tuple(swa_snap), **att_kw):
+                        if rb_keys:
+                            if isinstance(ram_nodes, dict):
+                                rem = [k for k in rb_keys if k in ram_nodes]
+                                if rem:
+                                    ptree.rollback_keys(rem)
+                            else:
+                                ptree.rollback_keys(rb_keys)
+                        start_pos = c_end
+                        break
+                except BaseException:
+                    if rb_keys:
+                        if isinstance(ram_nodes, dict):
+                            rem = [k for k in rb_keys if k in ram_nodes]
+                            if rem:
+                                ptree.rollback_keys(rem)
+                        else:
+                            ptree.rollback_keys(rb_keys)
+                    raise
+                if newly_inserted:
+                    inserted_chunks += 1
+                cur_parent = new_key
+                last_published_key = new_key
                 start_pos = c_end
-                break
-            if not ptree.attach_snapshot(new_key, tuple(swa_snap), rollback_keys_on_fail=[new_key]):
-                start_pos = c_end
-                break
-            cur_parent = new_key
-            start_pos = c_end
+        self._last_prefix_inserted_chunks = inserted_chunks
+        self._last_prefix_tip_key = last_published_key
         if hasattr(self.model, "_last_hf_2d"):
             self.model._last_hf_2d = None
         return start_pos
@@ -1351,12 +1567,17 @@ class FastGptOssEngine:
         max_full_len: int,
         sightings: int = 1,
         kv_mode: str | None = None,
+        session_id: str | None = None,
+        pin_session: bool = False,
+        cache_control: Any | None = None,
     ) -> tuple[list[dict[str, Any]], int, bool]:
         """Restore longest `PrefixTree` branch into a fresh `B=1` cache or admit-and-publish `256`-tok chunks."""
         eff_kv = getattr(self, "kv_mode", "auto") if kv_mode is None else str(kv_mode)
+        self._last_prefix_reused_tokens = 0
+        self._last_prefix_inserted_chunks = 0
+        self._last_prefix_tip_key = None
         if not self._can_use_prefix_tree():
             return _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv), 0, False
-        self._last_prefix_reused_tokens = 0
         ptree = self.prefix_tree
         assert ptree is not None
         ct = int(ptree.chunk_tokens)
@@ -1365,10 +1586,39 @@ class FastGptOssEngine:
             return _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv), 0, False
 
         ids_list = [int(t) for t in prompt_ids]
+        pds = getattr(ptree, "disk_store", None)
+        if pds is None:
+            pds = getattr(self, "prefix_disk_store", None)
+        fkey = chain_key(ROOT_KEY, ids_list[:ct])
+
+        def _apply_pin_session() -> None:
+            if not (pin_session and pds is not None):
+                return
+            if getattr(ptree, "disk_store", None) is not None and callable(
+                getattr(ptree, "pin_session", None)
+            ):
+                ptree.pin_session(fkey, pinned=True)
+            elif callable(getattr(pds, "pin_session", None)):
+                pds.pin_session(fkey, pinned=True)
+
         match = ptree.match(ids_list, limit=limit, needs_snapshot=True)
         n_full_chunks = limit // ct
         if not match.is_empty and match.snapshot is not None:
-            ptree.record(match, restored=True, count_for_circuit_breaker=True)
+            _apply_pin_session()
+            ptree.record(
+                match,
+                restored=True,
+                count_for_circuit_breaker=True,
+                session_id=session_id,
+            )
+            if (
+                session_id is not None
+                and pds is not None
+                and getattr(ptree, "disk_store", None) is None
+                and callable(getattr(pds, "tag_session", None))
+            ):
+                for mk in match.keys:
+                    pds.tag_session(mk, session_id)
             try:
                 c1 = self._restore_b1_cache_from_match(match, max_full_len=max_full_len, kv_mode=eff_kv)
             except TypeError:
@@ -1377,6 +1627,7 @@ class FastGptOssEngine:
             pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
             self._last_prefix_reused_tokens = ptree.preexisting_reused_tokens(match, pre_keys)
             depth = len(match.keys)
+            pin_target_key: str | None = match.keys[-1] if match.keys else None
             if n_full_chunks > depth and ptree.should_write_snapshots():
                 start_pos = self._publish_chunks_into_tree(
                     ptree,
@@ -1385,11 +1636,41 @@ class FastGptOssEngine:
                     parent_key=match.keys[-1],
                     start_depth=depth,
                     n_full_chunks=n_full_chunks,
+                    session_id=session_id,
                 )
+                if self._last_prefix_tip_key is not None:
+                    pin_target_key = self._last_prefix_tip_key
+            if (
+                cache_control is not None
+                and pin_target_key is not None
+                and callable(getattr(ptree, "pin_key", None))
+            ):
+                try:
+                    ptree.pin_key(
+                        pin_target_key,
+                        cache_control=cache_control,
+                        session_id=session_id,
+                    )
+                except ValueError:
+                    pass
             return c1, start_pos, True
 
-        pds = getattr(ptree, "disk_store", None)
-        if pds is not None and n_full_chunks > 0 and pds.is_pinned(chain_key(ROOT_KEY, ids_list[:ct])):
+        c1 = _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv)
+        if any(lc.get("qcache") is not None for lc in c1):
+            # `_publish_chunks_into_tree` bails on quantized `qcache` caches; skip `pin_session`,
+            # `admit_prefix`, and circuit-breaker miss accounting so cold `q4_quarot`/`q8` traffic
+            # never poisons `PrefixTree` or leaks disk pre-pins for subsequent `fp16` requests.
+            ptree.record(match, restored=False, count_for_circuit_breaker=False)
+            return c1, 0, False
+
+        _apply_pin_session()
+        is_pinned_disk = bool(
+            pds is not None
+            and n_full_chunks > 0
+            and callable(getattr(pds, "is_pinned", None))
+            and pds.is_pinned(fkey)
+        )
+        if is_pinned_disk:
             should_write = bool(
                 ptree.admit_prefix(ids_list, profile="auto", sightings=sightings, admission_min_hits=1)
             )
@@ -1402,7 +1683,6 @@ class FastGptOssEngine:
                 should_write or ptree.circuit_breaker_open or ptree.admission_min_hits <= 1
             ),
         )
-        c1 = _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv)
         if not should_write:
             return c1, 0, False
         start_pos = self._publish_chunks_into_tree(
@@ -1412,7 +1692,21 @@ class FastGptOssEngine:
             parent_key=None,
             start_depth=0,
             n_full_chunks=n_full_chunks,
+            session_id=session_id,
         )
+        if (
+            cache_control is not None
+            and self._last_prefix_tip_key is not None
+            and callable(getattr(ptree, "pin_key", None))
+        ):
+            try:
+                ptree.pin_key(
+                    self._last_prefix_tip_key,
+                    cache_control=cache_control,
+                    session_id=session_id,
+                )
+            except ValueError:
+                pass
         return c1, start_pos, False
 
     def _get_or_compute_prefix(
@@ -1420,6 +1714,7 @@ class FastGptOssEngine:
         prefix_ids: list[int],
         *,
         sightings: int = 2,
+        session_id: str | None = None,
     ) -> tuple[dict[str, Any], float, bool]:
         self._last_prefix_reused_tokens = 0
         if len(prefix_ids) < self.min_prefix_cache_tokens:
@@ -1432,6 +1727,7 @@ class FastGptOssEngine:
         assert ptree is not None
         ct = int(ptree.chunk_tokens)
         if len(prefix_ids) < ct:
+            # fs-xzgh: bounded <=4-entry, <256-tok (<8 MiB) LRU header cache avoids 150-250ms/wave recompute.
             t0 = time.perf_counter()
             ids_hdr = [int(t) for t in prefix_ids]
             cached_sp = ptree.match_header(ids_hdr)
@@ -1453,7 +1749,19 @@ class FastGptOssEngine:
         match = ptree.match(ids_list, limit=limit, needs_snapshot=True)
 
         if not match.is_empty and match.snapshot is not None:
-            ptree.record(match, restored=True, count_for_circuit_breaker=True)
+            rec_kw: dict[str, Any] = {"restored": True, "count_for_circuit_breaker": True}
+            if session_id is not None:
+                rec_kw["session_id"] = session_id
+            ptree.record(match, **rec_kw)
+            pds_hit = getattr(self, "prefix_disk_store", None)
+            if (
+                session_id is not None
+                and pds_hit is not None
+                and getattr(ptree, "disk_store", None) is None
+                and callable(getattr(pds_hit, "tag_session", None))
+            ):
+                for mk in match.keys:
+                    pds_hit.tag_session(mk, session_id)
             pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
             self._last_prefix_reused_tokens = ptree.preexisting_reused_tokens(match, pre_keys)
             if int(match.reused_tokens) == len(ids_list):
@@ -1470,6 +1778,7 @@ class FastGptOssEngine:
                     parent_key=match.keys[-1],
                     start_depth=depth,
                     n_full_chunks=n_full_chunks,
+                    session_id=session_id,
                 )
             tail = ids_list[start_pos:]
             if tail:
@@ -1509,6 +1818,7 @@ class FastGptOssEngine:
             parent_key=None,
             start_depth=0,
             n_full_chunks=n_full_chunks,
+            session_id=session_id,
         )
         tail = ids_list[start_pos:]
         if tail:
@@ -1519,7 +1829,12 @@ class FastGptOssEngine:
         del c1
         return sp, time.perf_counter() - t0, False
 
-    def _match_cached_prefix_for_single(self, ids: list[int]) -> tuple[dict[str, Any] | None, list[int]]:
+    def _match_cached_prefix_for_single(
+        self,
+        ids: list[int],
+        *,
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, list[int]]:
         """Return longest cached shared prefix `sp` that strictly prefixes `ids`, if any."""
         if not self._can_use_prefix_tree():
             return None, ids
@@ -1531,7 +1846,19 @@ class FastGptOssEngine:
         match = ptree.match([int(t) for t in ids], limit=limit, needs_snapshot=True)
         if match.is_empty or match.snapshot is None:
             return None, ids
-        ptree.record(match, restored=True, count_for_circuit_breaker=True)
+        rec_kw: dict[str, Any] = {"restored": True, "count_for_circuit_breaker": True}
+        if session_id is not None:
+            rec_kw["session_id"] = session_id
+        ptree.record(match, **rec_kw)
+        pds_hit = getattr(self, "prefix_disk_store", None)
+        if (
+            session_id is not None
+            and pds_hit is not None
+            and getattr(ptree, "disk_store", None) is None
+            and callable(getattr(pds_hit, "tag_session", None))
+        ):
+            for mk in match.keys:
+                pds_hit.tag_session(mk, session_id)
         reused = int(match.reused_tokens)
         return self._build_sp_from_match(match), ids[reused:]
 
@@ -2135,7 +2462,7 @@ class FastGptOssEngine:
         return doc_grammar.new_matcher()
 
     def _get_loop_decode_fn(self) -> Callable[[Sequence[int]], str] | None:
-        """Return a cached decode callback for loop-breaker / catastrophic-loop checks."""
+        """Return a cached decode callback for loop-breaker / catastrophic-loop checks (`fs-88os`)."""
         cached = getattr(self, "_cached_loop_decode_fn", None)
         if cached is not None:
             return cached
@@ -2155,7 +2482,7 @@ class FastGptOssEngine:
         return _decode_seq
 
     def _is_catastrophic_loop(self, seq: Sequence[int]) -> bool:
-        """Detect catastrophic token repetition with structural/numeric exemptions."""
+        """Detect catastrophic token repetition with structural/numeric exemptions (`fs-88os`)."""
         return (
             detect_catastrophic_token_loop(
                 seq,
@@ -2427,6 +2754,8 @@ class FastGptOssEngine:
         per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
         doc_index: int = 0,
         whitespace_flexible: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         shared_prefix: dict[str, Any] | None,
         prefix_len: int,
         max_tokens: int,
@@ -2441,14 +2770,36 @@ class FastGptOssEngine:
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
         shared_prefix_reused: int = 0,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        eff_max_tokens = int(max_tokens)
         import mlx.core as mx
 
+        b1_gram_opt_kw: dict[str, Any] = (
+            {
+                "max_tokens": (
+                    max(1, eff_max_tokens - int(analysis_budget))
+                    if (auto_answer_reserve_applied and not started_in_final and int(analysis_budget) > 0)
+                    else eff_max_tokens
+                )
+            }
+            if budget_closure
+            else {}
+        )
         eff_grammar = grammar
         if per_doc_grammars is not None and len(per_doc_grammars) > 0:
             sel = per_doc_grammars[doc_index if doc_index < len(per_doc_grammars) else 0]
             if sel is not None:
-                eff_grammar = self._get_grammar(sel, whitespace_flexible=whitespace_flexible)
+                eff_grammar = self._get_grammar(
+                    sel,
+                    whitespace_flexible=whitespace_flexible,
+                    unordered_object_keys=unordered_object_keys,
+                    **b1_gram_opt_kw,
+                )
 
         ff_skipped = 0
         mask_hits = 0
@@ -2487,10 +2838,16 @@ class FastGptOssEngine:
             b1_prefix_reused_tokens = max(0, int(shared_prefix_reused))
             b1_prefix_hit = b1_prefix_reused_tokens > 0
         else:
-            c1, prefix_len, b1_prefix_hit = self._prepare_b1_cache_with_tree(
+            prep_fn = self._prepare_b1_cache_with_tree
+            prep_kw: dict[str, Any] = {
+                "max_full_len": len(prompt_ids) + cache_extra_ana + max_out_cap,
+                "sightings": 1,
+            }
+            if session_id is not None and _accepts_kwarg(prep_fn, "session_id"):
+                prep_kw["session_id"] = session_id
+            c1, prefix_len, b1_prefix_hit = prep_fn(
                 prompt_ids,
-                max_full_len=len(prompt_ids) + cache_extra_ana + max_out_cap,
-                sightings=1,
+                **prep_kw,
             )
             b1_prefix_reused_tokens = (
                 int(getattr(self, "_last_prefix_reused_tokens", 0)) if b1_prefix_hit else 0
@@ -2616,6 +2973,7 @@ class FastGptOssEngine:
                 out_ids = list(ff0)
                 ff_ref = [ff_skipped]
                 loop_abort_p2_ref = [False]
+                consume_ok_p2_ref = [True]
                 out_ids, mask_hits, fallbacks, steps_p2 = self._finish_b1_grammar_loop(
                     c1,
                     eval_pack,
@@ -2631,6 +2989,7 @@ class FastGptOssEngine:
                     ff_skipped_ref=ff_ref,
                     stats_counters=samp_stats,
                     loop_aborted_ref=loop_abort_p2_ref,
+                    consume_ok_ref=consume_ok_p2_ref,
                     suffix_tree=suffix_tree,
                     ctx_ids=ctx_ids,
                     suffix_stats=suffix_stats,
@@ -2640,7 +2999,15 @@ class FastGptOssEngine:
                 )
                 ff_skipped = ff_ref[0]
                 loop_aborted_p2 = bool(loop_abort_p2_ref[0])
-                finished_p2 = bool(matcher.is_stopped())
+                term_p2 = resolve_grammar_termination(
+                    matcher,
+                    emitted_len=len(out_ids),
+                    max_tokens=max_tokens,
+                    hit_eos=bool(out_ids and out_ids[-1] in self.tokenizer.final_stop_token_ids),
+                    consume_ok=bool(consume_ok_p2_ref[0]),
+                )
+                finished_p2 = term_p2 == "stop"
+                hit_length_p2 = (not finished_p2) and (not loop_aborted_p2)
             else:
                 chunk = inj_prefix + trans_part
                 if not chunk:
@@ -2671,6 +3038,7 @@ class FastGptOssEngine:
                 out_ids = p2_res["out_ids"]
                 finished_p2 = bool(p2_res["finished"])
                 loop_aborted_p2 = bool(p2_res["loop_aborted"])
+                hit_length_p2 = bool(p2_res.get("hit_length", False))
                 steps_p2 = int(p2_res["steps"])
 
             t_dec = time.perf_counter() - t_dec0
@@ -2689,6 +3057,7 @@ class FastGptOssEngine:
                 "decode_sec": t_dec,
                 "steps": steps + steps_p2,
                 "finished": finished_p2,
+                "hit_length": hit_length_p2,
                 "loop_aborted": loop_aborted_p2,
                 "ff_lm_head_skipped_steps": 0,
                 "top128_fast_hits": samp_stats["top128_fast_hits"],
@@ -2714,6 +3083,7 @@ class FastGptOssEngine:
             t_dec0 = time.perf_counter()
             ff_ref = [ff_skipped]
             loop_abort_ref = [False]
+            consume_ok_ref = [True]
             out_ids, mask_hits, fallbacks, steps = self._finish_b1_grammar_loop(
                 c1,
                 eval_pack,
@@ -2729,6 +3099,7 @@ class FastGptOssEngine:
                 ff_skipped_ref=ff_ref,
                 stats_counters=samp_stats,
                 loop_aborted_ref=loop_abort_ref,
+                consume_ok_ref=consume_ok_ref,
                 suffix_tree=suffix_tree,
                 ctx_ids=ctx_ids,
                 suffix_stats=suffix_stats,
@@ -2738,6 +3109,15 @@ class FastGptOssEngine:
             )
             t_dec = time.perf_counter() - t_dec0
             del c1
+            term_c2 = resolve_grammar_termination(
+                matcher,
+                emitted_len=len(out_ids),
+                max_tokens=max_tokens,
+                hit_eos=bool(out_ids and out_ids[-1] in self.tokenizer.final_stop_token_ids),
+                consume_ok=bool(consume_ok_ref[0]),
+            )
+            finished_c2 = term_c2 == "stop"
+            loop_aborted_c2 = bool(loop_abort_ref[0])
             return {
                 "out_ids": out_ids,
                 "ana_ids": ana_ids,
@@ -2750,8 +3130,9 @@ class FastGptOssEngine:
                 "prefill_sec": t_pp,
                 "decode_sec": t_dec,
                 "steps": steps,
-                "finished": bool(matcher.is_stopped()),
-                "loop_aborted": bool(loop_abort_ref[0]),
+                "finished": finished_c2,
+                "hit_length": (not finished_c2) and (not loop_aborted_c2),
+                "loop_aborted": loop_aborted_c2,
                 "ff_lm_head_skipped_steps": 0,
                 "top128_fast_hits": samp_stats["top128_fast_hits"],
                 "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
@@ -2827,6 +3208,7 @@ class FastGptOssEngine:
         ff_skipped_ref: list[int],
         stats_counters: dict[str, int] | None = None,
         loop_aborted_ref: list[bool] | None = None,
+        consume_ok_ref: list[bool] | None = None,
         suffix_tree: SessionSuffixTree | None = None,
         ctx_ids: list[int] | None = None,
         suffix_stats: dict[str, int] | None = None,
@@ -2862,17 +3244,25 @@ class FastGptOssEngine:
                 )
                 cur_pack = None
                 mask_hits += int(was_masked)
+                if tok_orig in stop_ids:
+                    out_ids.append(tok_orig)
+                    eff_ctx.append(tok_orig)
+                    if suffix_tree is not None:
+                        suffix_tree.commit_tokens([tok_orig])
+                    break
                 vsz_g = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
                 eff_vsz_g = int(vsz_g) if isinstance(vsz_g, int) and vsz_g > 0 else None
                 if not consume_tokens_non_poisoning(
                     matcher, [tok_orig], allow_guard_fail_open=True, vocab_size=eff_vsz_g
                 ):
+                    if consume_ok_ref is not None:
+                        consume_ok_ref[0] = False
                     break
                 out_ids.append(tok_orig)
                 eff_ctx.append(tok_orig)
                 if suffix_tree is not None:
                     suffix_tree.commit_tokens([tok_orig])
-                if tok_orig in stop_ids or matcher.is_stopped() or len(out_ids) >= max_tokens:
+                if matcher.is_stopped() or len(out_ids) >= max_tokens:
                     break
                 if self._is_catastrophic_loop(out_ids):
                     if loop_aborted_ref is not None:
@@ -2892,18 +3282,23 @@ class FastGptOssEngine:
                 rem = max(0, max_tokens - len(out_ids))
                 if rem < len(ff):
                     take = ff[:rem]
-                    if take and consume_tokens_non_poisoning(
-                        matcher, take, allow_guard_fail_open=True, vocab_size=eff_vsz_ff
-                    ):
-                        out_ids.extend(take)
-                        eff_ctx.extend(take)
-                        if suffix_tree is not None:
-                            suffix_tree.commit_tokens(take)
-                        ff_skipped_ref[0] += len(take)
+                    if take:
+                        if consume_tokens_non_poisoning(
+                            matcher, take, allow_guard_fail_open=True, vocab_size=eff_vsz_ff
+                        ):
+                            out_ids.extend(take)
+                            eff_ctx.extend(take)
+                            if suffix_tree is not None:
+                                suffix_tree.commit_tokens(take)
+                            ff_skipped_ref[0] += len(take)
+                        elif consume_ok_ref is not None:
+                            consume_ok_ref[0] = False
                     break
                 if not consume_tokens_non_poisoning(
                     matcher, ff, allow_guard_fail_open=True, vocab_size=eff_vsz_ff
                 ):
+                    if consume_ok_ref is not None:
+                        consume_ok_ref[0] = False
                     break
                 out_ids.extend(ff)
                 eff_ctx.extend(ff)
@@ -2912,6 +3307,7 @@ class FastGptOssEngine:
                 ff_skipped_ref[0] += len(ff)
                 if matcher.is_stopped() or any(t in stop_ids for t in ff) or len(out_ids) >= max_tokens:
                     break
+                # Strict Row-216 / fs-6aj0 discipline: NO non-MTP suffix drafting spliced onto grammar FF runs.
                 feed = [tok_orig] + ff
                 lg_2d = self.model.forward_b1(mx.array([feed], dtype=mx.int32), c1, last_only=True)[0]
                 cur_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p, has_grammar=True)
@@ -2993,6 +3389,11 @@ class FastGptOssEngine:
                                     recent_ids=out_ids,
                                 )
                                 mask_hits += int(was_masked)
+                                if pred_j in stop_ids:
+                                    out_ids.append(pred_j)
+                                    emitted.append(pred_j)
+                                    stop_now = True
+                                    break
                                 vsz_v = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
                                 if not consume_tokens_non_poisoning(
                                     matcher,
@@ -3000,12 +3401,14 @@ class FastGptOssEngine:
                                     allow_guard_fail_open=True,
                                     vocab_size=int(vsz_v) if isinstance(vsz_v, int) and vsz_v > 0 else None,
                                 ):
+                                    if consume_ok_ref is not None:
+                                        consume_ok_ref[0] = False
                                     stop_now = True
                                     break
                                 m_consumed_verify += 1
                                 out_ids.append(pred_j)
                                 emitted.append(pred_j)
-                                if pred_j in stop_ids or matcher.is_stopped() or len(out_ids) >= max_tokens:
+                                if matcher.is_stopped() or len(out_ids) >= max_tokens:
                                     stop_now = True
                                     break
                                 if self._is_catastrophic_loop(out_ids):
@@ -3059,6 +3462,8 @@ class FastGptOssEngine:
         grammar: GrammarHelper | Any | None,
         per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
         whitespace_flexible: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         max_tokens: int,
         temperature: float,
         top_p: float,
@@ -3071,6 +3476,11 @@ class FastGptOssEngine:
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        eff_max_tokens = int(max_tokens)
         import mlx.core as mx
 
         b_sz = len(prompt_ids_wave)
@@ -3078,13 +3488,31 @@ class FastGptOssEngine:
         slot_telemetry: list[list[dict[str, Any]] | None] = [
             [] if want_telemetry else None for _ in range(b_sz)
         ]
+        wave_gram_opt_kw: dict[str, Any] = (
+            {
+                "max_tokens": (
+                    max(1, eff_max_tokens - int(analysis_budget))
+                    if (auto_answer_reserve_applied and not started_in_final and int(analysis_budget) > 0)
+                    else eff_max_tokens
+                )
+            }
+            if budget_closure
+            else {}
+        )
         if per_doc_grammars is not None:
             if len(per_doc_grammars) != b_sz:
                 raise ValueError(
                     f"Mismatched per_doc_grammars length={len(per_doc_grammars)} vs wave={b_sz}"
                 )
             doc_grammars: list[Any] = [
-                grammar if g is None else self._get_grammar(g, whitespace_flexible=whitespace_flexible)
+                grammar
+                if g is None
+                else self._get_grammar(
+                    g,
+                    whitespace_flexible=whitespace_flexible,
+                    unordered_object_keys=unordered_object_keys,
+                    **wave_gram_opt_kw,
+                )
                 for g in per_doc_grammars
             ]
         else:
@@ -3328,16 +3756,34 @@ class FastGptOssEngine:
                             or (matchers[orig_i].is_stopped() and not ff_q[orig_i])
                             or len(out_ids[orig_i]) >= max_tokens
                         ):
-                            finished_flags[orig_i] = bool(
-                                tok in stop_ids or (matchers[orig_i].is_stopped() and not ff_q[orig_i])
-                            )
+                            is_clean = (
+                                resolve_grammar_termination(
+                                    matchers[orig_i],
+                                    emitted_len=len(out_ids[orig_i]),
+                                    max_tokens=max_tokens,
+                                    hit_eos=(tok in stop_ids),
+                                )
+                                == "stop"
+                            ) and (tok in stop_ids or not ff_q[orig_i])
+                            finished_flags[orig_i] = is_clean
+                            slot_hit_length[orig_i] = not is_clean
                             continue
                         keep_local.append(loc_i)
                         keep_orig.append(orig_i)
                         next_toks.append(tok)
                         continue
                     if matchers[orig_i].is_stopped():
-                        finished_flags[orig_i] = True
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=False,
+                            )
+                            == "stop"
+                        )
+                        finished_flags[orig_i] = is_clean
+                        slot_hit_length[orig_i] = not is_clean
                         if cur_pack is not None:
                             samp_row += 1
                         continue
@@ -3359,16 +3805,51 @@ class FastGptOssEngine:
                     )
                     samp_row += 1
                     mask_hits[orig_i] += int(was_masked)
-                    vsz_b = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                    if tok in stop_ids:
+                        out_ids[orig_i].append(tok)
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=True,
+                            )
+                            == "stop"
+                        )
+                        finished_flags[orig_i] = is_clean
+                        slot_hit_length[orig_i] = not is_clean
+                        continue
+                    vsz_b = getattr(getattr(g_i, "ltok", None), "vocab_size", None)
                     eff_vsz_b = int(vsz_b) if isinstance(vsz_b, int) and vsz_b > 0 else None
                     if not consume_tokens_non_poisoning(
                         matchers[orig_i], [tok], allow_guard_fail_open=True, vocab_size=eff_vsz_b
                     ):
-                        finished_flags[orig_i] = True
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=False,
+                                consume_ok=False,
+                            )
+                            == "stop"
+                        )
+                        finished_flags[orig_i] = is_clean
+                        slot_hit_length[orig_i] = not is_clean
                         continue
                     out_ids[orig_i].append(tok)
-                    if tok in stop_ids or matchers[orig_i].is_stopped() or len(out_ids[orig_i]) >= max_tokens:
-                        finished_flags[orig_i] = bool(tok in stop_ids or matchers[orig_i].is_stopped())
+                    if matchers[orig_i].is_stopped() or len(out_ids[orig_i]) >= max_tokens:
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=False,
+                            )
+                            == "stop"
+                        )
+                        finished_flags[orig_i] = is_clean
+                        slot_hit_length[orig_i] = not is_clean
                         continue
                     if self._is_catastrophic_loop(out_ids[orig_i]):
                         slot_loop_aborted[orig_i] = True
@@ -3378,11 +3859,32 @@ class FastGptOssEngine:
                         if not consume_tokens_non_poisoning(
                             matchers[orig_i], ff, allow_guard_fail_open=True, vocab_size=eff_vsz_b
                         ):
-                            finished_flags[orig_i] = True
+                            is_clean = (
+                                resolve_grammar_termination(
+                                    matchers[orig_i],
+                                    emitted_len=len(out_ids[orig_i]),
+                                    max_tokens=max_tokens,
+                                    hit_eos=False,
+                                    consume_ok=False,
+                                )
+                                == "stop"
+                            )
+                            finished_flags[orig_i] = is_clean
+                            slot_hit_length[orig_i] = not is_clean
                             continue
                         ff_q[orig_i].extend(ff)
                         if matchers[orig_i].is_stopped() and not ff_q[orig_i]:
-                            finished_flags[orig_i] = True
+                            is_clean = (
+                                resolve_grammar_termination(
+                                    matchers[orig_i],
+                                    emitted_len=len(out_ids[orig_i]),
+                                    max_tokens=max_tokens,
+                                    hit_eos=False,
+                                )
+                                == "stop"
+                            )
+                            finished_flags[orig_i] = is_clean
+                            slot_hit_length[orig_i] = not is_clean
                             continue
                     keep_local.append(loc_i)
                     keep_orig.append(orig_i)
@@ -3557,10 +4059,21 @@ class FastGptOssEngine:
                     or len(out_ids[orig_i]) >= max_tokens
                     or any(t in stop_ids for t in feed[1:])
                 ):
-                    finished_flags[orig_i] = bool(
-                        (g_i is not None and matchers[orig_i].is_stopped() and not ff_q[orig_i])
-                        or any(t in stop_ids for t in feed[1:])
-                    )
+                    hit_ff_eos = any(t in stop_ids for t in feed[1:])
+                    if g_i is not None:
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=hit_ff_eos,
+                            )
+                            == "stop"
+                        ) and (hit_ff_eos or not ff_q[orig_i])
+                    else:
+                        is_clean = hit_ff_eos
+                    finished_flags[orig_i] = is_clean
+                    slot_hit_length[orig_i] = not is_clean
                     keep_orig = []
                     break
 
@@ -3586,17 +4099,53 @@ class FastGptOssEngine:
                         telemetry_out=slot_telemetry[orig_i],
                     )
                     mask_hits[orig_i] += int(was_masked)
-                    vsz_b1 = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                    if tok in stop_ids:
+                        out_ids[orig_i].append(tok)
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=True,
+                            )
+                            == "stop"
+                        )
+                        finished_flags[orig_i] = is_clean
+                        slot_hit_length[orig_i] = not is_clean
+                        keep_orig = []
+                        break
+                    vsz_b1 = getattr(getattr(g_i, "ltok", None), "vocab_size", None)
                     eff_vsz_b1 = int(vsz_b1) if isinstance(vsz_b1, int) and vsz_b1 > 0 else None
                     if not consume_tokens_non_poisoning(
                         matchers[orig_i], [tok], allow_guard_fail_open=True, vocab_size=eff_vsz_b1
                     ):
-                        finished_flags[orig_i] = True
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=False,
+                                consume_ok=False,
+                            )
+                            == "stop"
+                        )
+                        finished_flags[orig_i] = is_clean
+                        slot_hit_length[orig_i] = not is_clean
                         keep_orig = []
                         break
                     out_ids[orig_i].append(tok)
-                    if tok in stop_ids or matchers[orig_i].is_stopped() or len(out_ids[orig_i]) >= max_tokens:
-                        finished_flags[orig_i] = bool(tok in stop_ids or matchers[orig_i].is_stopped())
+                    if matchers[orig_i].is_stopped() or len(out_ids[orig_i]) >= max_tokens:
+                        is_clean = (
+                            resolve_grammar_termination(
+                                matchers[orig_i],
+                                emitted_len=len(out_ids[orig_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=False,
+                            )
+                            == "stop"
+                        )
+                        finished_flags[orig_i] = is_clean
+                        slot_hit_length[orig_i] = not is_clean
                         keep_orig = []
                         break
                     if self._is_catastrophic_loop(out_ids[orig_i]):
@@ -3608,7 +4157,18 @@ class FastGptOssEngine:
                         if not consume_tokens_non_poisoning(
                             matchers[orig_i], ff, allow_guard_fail_open=True, vocab_size=eff_vsz_b1
                         ):
-                            finished_flags[orig_i] = True
+                            is_clean = (
+                                resolve_grammar_termination(
+                                    matchers[orig_i],
+                                    emitted_len=len(out_ids[orig_i]),
+                                    max_tokens=max_tokens,
+                                    hit_eos=False,
+                                    consume_ok=False,
+                                )
+                                == "stop"
+                            )
+                            finished_flags[orig_i] = is_clean
+                            slot_hit_length[orig_i] = not is_clean
                             keep_orig = []
                             break
                         ff_q[orig_i].extend(ff)
@@ -3780,6 +4340,8 @@ class FastGptOssEngine:
         speculative: bool | None = None,
         use_chat_template: bool = True,
         whitespace_flexible: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
@@ -3788,7 +4350,14 @@ class FastGptOssEngine:
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
         ignore_eos: bool = False,
+        session_id: str | None = None,
     ) -> GenerationItem:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
         res = self.generate_batch(
             [prompt],
             system_prompt=system_prompt,
@@ -3801,6 +4370,8 @@ class FastGptOssEngine:
             speculative=speculative,
             use_chat_template=use_chat_template,
             whitespace_flexible=whitespace_flexible,
+            unordered_object_keys=unordered_object_keys,
+            budget_closure=budget_closure,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             reasoning_budget=reasoning_budget,
@@ -3809,8 +4380,47 @@ class FastGptOssEngine:
             collect_telemetry=collect_telemetry,
             collect_valid_lse=collect_valid_lse,
             ignore_eos=ignore_eos,
+            session_id=session_id,
         )
         return res.items[0]
+
+    @staticmethod
+    def _validate_locality_args(
+        sort_by_length: Any,
+        locality_order: Any,
+    ) -> None:
+        if not isinstance(sort_by_length, bool):
+            raise ValueError(f"sort_by_length must be a bool, got {sort_by_length!r}")
+        if not isinstance(locality_order, str) or locality_order not in (
+            "off",
+            "token_svd",
+            "auto",
+        ):
+            raise ValueError(
+                "locality_order must be one of ('off', 'token_svd', 'auto'), "
+                f"got {locality_order!r}"
+            )
+
+    @staticmethod
+    def _strip_shared_token_prefix(
+        seqs: Sequence[Sequence[int]],
+    ) -> list[Sequence[int]]:
+        if len(seqs) < 2:
+            return list(seqs)
+        min_len = min(len(s) for s in seqs)
+        if min_len == 0:
+            return list(seqs)
+        first = seqs[0]
+        lcp = 0
+        while lcp < min_len:
+            tok = first[lcp]
+            if all(s[lcp] == tok for s in seqs[1:]):
+                lcp += 1
+            else:
+                break
+        if lcp > 0 and any(len(s) > lcp for s in seqs):
+            return [s[lcp:] for s in seqs]
+        return list(seqs)
 
     def generate_batch(
         self,
@@ -3828,6 +4438,8 @@ class FastGptOssEngine:
         speculative: bool | None = None,
         use_chat_template: bool = True,
         whitespace_flexible: bool | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
@@ -3837,7 +4449,18 @@ class FastGptOssEngine:
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
         ignore_eos: bool = False,
+        session_id: str | None = None,
+        sort_by_length: bool = True,
+        locality_order: Literal["off", "token_svd", "auto"] = "off",
     ) -> GenerationBatchResult:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        self._validate_locality_args(sort_by_length, locality_order)
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        eff_max_tokens = int(max_tokens)
         n_docs = len(prompts)
         if per_doc_grammars is not None and len(per_doc_grammars) != n_docs:
             raise ValueError(
@@ -3886,10 +4509,33 @@ class FastGptOssEngine:
             mx.reset_peak_memory()
             t_all0 = time.perf_counter()
 
-            default_grammar = self._get_grammar(json_schema, whitespace_flexible=eff_ws)
+            batch_gram_opt_kw: dict[str, Any] = (
+                {
+                    "max_tokens": (
+                        max(1, eff_max_tokens - int(ana_budget))
+                        if (auto_answer_reserve_applied and not started_in_final and int(ana_budget) > 0)
+                        else eff_max_tokens
+                    )
+                }
+                if budget_closure
+                else {}
+            )
+            default_grammar = self._get_grammar(
+                json_schema,
+                whitespace_flexible=eff_ws,
+                unordered_object_keys=unordered_object_keys,
+                **batch_gram_opt_kw,
+            )
             if per_doc_grammars is not None:
                 doc_grammars = [
-                    default_grammar if g is None else self._get_grammar(g, whitespace_flexible=eff_ws)
+                    default_grammar
+                    if g is None
+                    else self._get_grammar(
+                        g,
+                        whitespace_flexible=eff_ws,
+                        unordered_object_keys=unordered_object_keys,
+                        **batch_gram_opt_kw,
+                    )
                     for g in per_doc_grammars
                 ]
             else:
@@ -3938,6 +4584,8 @@ class FastGptOssEngine:
             per_doc_reused: list[int] = [0] * n_docs
             waves: list[tuple[int, int]] = []
 
+            single_session_id = session_id if n_docs == 1 else None
+            used_locality_order: str | None = None
             if path_mode == "b1":
                 shared_sp = None
                 shared_len = 0
@@ -3949,7 +4597,22 @@ class FastGptOssEngine:
                     tot_prefix_sec += prefix_sec
                     shared_len = int(shared_sp["L_sys"])
                     lcp_val = shared_len
-                for idx in range(n_docs):
+                if locality_order in ("token_svd", "auto") and n_docs >= 2:
+                    from fast_shared.batch_locality import schedule_token_batch_locality
+
+                    loc_seqs = self._strip_shared_token_prefix(prompt_ids_list)
+                    loc_sched = schedule_token_batch_locality(
+                        loc_seqs,
+                        lengths=[len(p) for p in prompt_ids_list],
+                        mode="rolling_envelope_tsp",
+                        batch_size=1,
+                        seed=int(seed) if (seed is not None and int(seed) >= 0) else 0,
+                    )
+                    b1_order = list(loc_sched.order)
+                    used_locality_order = locality_order
+                else:
+                    b1_order = list(range(n_docs))
+                for idx in b1_order:
                     waves.append((idx, idx + 1))
                     ids = prompt_ids_list[idx]
                     if n_docs == 1:
@@ -3965,6 +4628,8 @@ class FastGptOssEngine:
                         grammar=doc_grammars[idx],
                         doc_index=idx,
                         whitespace_flexible=eff_ws,
+                        unordered_object_keys=unordered_object_keys,
+                        budget_closure=budget_closure,
                         shared_prefix=sp_use,
                         prefix_len=sp_len,
                         max_tokens=max_tokens,
@@ -3979,6 +4644,7 @@ class FastGptOssEngine:
                         collect_telemetry=bool(collect_telemetry),
                         collect_valid_lse=bool(collect_valid_lse),
                         shared_prefix_reused=sp_reused,
+                        session_id=single_session_id,
                     )
                     all_out_ids[idx] = res_1["out_ids"]
                     all_ana_ids[idx] = res_1["ana_ids"]
@@ -4012,7 +4678,23 @@ class FastGptOssEngine:
                         mx_mod=mx,
                     )
             else:
-                order = sorted(range(n_docs), key=lambda idx: len(prompt_ids_list[idx]))
+                if locality_order in ("token_svd", "auto") and n_docs >= 2:
+                    from fast_shared.batch_locality import schedule_token_batch_locality
+
+                    loc_seqs = self._strip_shared_token_prefix(prompt_ids_list)
+                    loc_sched = schedule_token_batch_locality(
+                        loc_seqs,
+                        lengths=[len(p) for p in prompt_ids_list],
+                        mode="rolling_envelope_tsp",
+                        batch_size=max(1, min(int(wave_bs), n_docs)),
+                        seed=int(seed) if (seed is not None and int(seed) >= 0) else 0,
+                    )
+                    order = list(loc_sched.order)
+                    used_locality_order = locality_order
+                elif sort_by_length:
+                    order = sorted(range(n_docs), key=lambda idx: len(prompt_ids_list[idx]))
+                else:
+                    order = list(range(n_docs))
                 for start in range(0, n_docs, wave_bs):
                     end = min(n_docs, start + wave_bs)
                     wave_orig = order[start:end]
@@ -4026,6 +4708,8 @@ class FastGptOssEngine:
                             grammar=sub_grammars[0],
                             doc_index=orig_0,
                             whitespace_flexible=eff_ws,
+                            unordered_object_keys=unordered_object_keys,
+                            budget_closure=budget_closure,
                             shared_prefix=None,
                             prefix_len=0,
                             max_tokens=max_tokens,
@@ -4039,6 +4723,7 @@ class FastGptOssEngine:
                             speculative=speculative,
                             collect_telemetry=bool(collect_telemetry),
                             collect_valid_lse=bool(collect_valid_lse),
+                            session_id=single_session_id,
                         )
                         all_out_ids[orig_0] = res_1["out_ids"]
                         all_ana_ids[orig_0] = res_1["ana_ids"]
@@ -4076,6 +4761,8 @@ class FastGptOssEngine:
                             grammar=default_grammar,
                             per_doc_grammars=sub_grammars,
                             whitespace_flexible=eff_ws,
+                            unordered_object_keys=unordered_object_keys,
+                            budget_closure=budget_closure,
                             max_tokens=max_tokens,
                             temperature=temperature,
                             top_p=top_p,
@@ -4188,7 +4875,7 @@ class FastGptOssEngine:
                     if all_loop_aborted[idx]
                     else (
                         "stop"
-                        if (all_finished[idx] or (doc_g is not None and is_schema))
+                        if (all_finished[idx] or (doc_g is not None and is_schema and not all_hit_length[idx]))
                         else ("length" if (all_hit_length[idx] or len(gen_ids) >= max_tokens) else "stop")
                     )
                 )
@@ -4252,6 +4939,8 @@ class FastGptOssEngine:
                 "suffix_draft_steps": tot_suffix_draft_steps,
                 "peak_gb": peak_gb,
             }
+            if used_locality_order is not None:
+                stats["locality_order"] = used_locality_order
             ptree_stat = getattr(self, "prefix_tree", None)
             if ptree_stat is not None:
                 stats["prefix_tree"] = ptree_stat.stats()

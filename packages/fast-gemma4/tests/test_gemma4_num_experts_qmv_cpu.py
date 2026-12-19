@@ -1,4 +1,4 @@
-"""Pure-CPU spy tests for (`Gemma4SwitchGLU` forwarding `num_experts` to `supports_moe_qmv_metal`)."""
+"""Pure-CPU spy tests for `fs-8ik9` (`Gemma4SwitchGLU` forwarding `num_experts` to `supports_moe_qmv_metal`)."""
 
 from __future__ import annotations
 

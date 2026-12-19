@@ -27,6 +27,9 @@ fast-shared = { workspace = true }
 dev = [
     "pytest>=8.0.0",
 ]
+ane-build = [
+    "coremltools>=8.0",
+]
 vision = [
     "pillow>=10.0.0",
 ]
@@ -34,12 +37,5 @@ vision = [
 [project.scripts]
 embeddinggemma-2 = "fast_embeddinggemma_2.cli:main"
 
-[tool.setuptools]
-packages = ["fast_embeddinggemma_2", "fast_embeddinggemma_2._native"]
-
-[tool.setuptools.package-dir]
-"" = "src"
-"fast_embeddinggemma_2._native" = "native"
-
-[tool.setuptools.package-data]
-"fast_embeddinggemma_2._native" = ["*.mm", "*.cpp", "*.h", "*.hpp"]
+[tool.setuptools.packages.find]
+where = ["src"]

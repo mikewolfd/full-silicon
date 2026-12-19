@@ -51,6 +51,7 @@ from fast_worker.legacy_lock import (
     canonical_lock_path,
 )
 from fast_worker.models import VALID_PYTHON_MODES, VALID_SYNC_MODES, sanitize_log_line
+from fast_worker.redaction import scrub_observer_text
 from fast_worker.placement import (
     TIMEOUT_SEC_ENV,
     NoopPlacement,
@@ -64,9 +65,11 @@ from fast_worker.placement import (
     list_descendant_tree,
     list_pgid_pids,
     read_pgid_footprint_mib,
+    read_pid_cpu_rss_sample,
     read_pid_footprint_mib,
     read_pid_footprint_sample,
     read_pid_lifetime_max_footprint_mib,
+    read_pid_tick_sample,
 )
 
 _ORIG_READ_PGID_FOOTPRINT_MIB = read_pgid_footprint_mib
@@ -84,9 +87,16 @@ VALID_RECEIPT_STATES: tuple[str, ...] = (
     "mem_limit_exceeded",
 )
 DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024
+DEFAULT_MAX_MARKER_BYTES = 2 * 1024 * 1024
 DEFAULT_WATCHDOG_INTERVAL_SEC = 0.25
 DEFAULT_LIVENESS_THROTTLE_SEC = 0.5
 DEFAULT_LAUNCH_TIMEOUT_SEC = 15.0
+# Executor-emitted ``[fw-tick]`` liveness line cadence (fs-hgmp). ``0`` disables ticks.
+DEFAULT_TICK_INTERVAL_SEC = 60.0
+TICK_INTERVAL_ENV = "FAST_WORKER_TICK_SEC"
+TICK_LINE_PREFIX = "[fw-tick]"
+RECEIPT_LINE_PREFIX = "[fw-receipt]"
+PYTHONUNBUFFERED_ENV = "PYTHONUNBUFFERED"
 _MAX_PARTIAL_LINE_BYTES = 4096
 _MAX_PAUSE_FIFO_BUF_BYTES = 65536
 _POLL_SLICE_SEC = 0.05
@@ -95,6 +105,25 @@ _TEARDOWN_POLL_SEC = 0.02
 _SIGKILL_WAIT_SEC = 5.0
 _LAUNCH_ERR_PREFIX = b"__FW_LAUNCH_ERR__:"
 _SAFE_FIFO_SLUG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_SAFE_TRIGGER_SLUG_RE = re.compile(r"[^a-z0-9_.-]+")
+# Receipt-specific scrubbers layered on top of ``redaction.scrub_observer_text``:
+# collapse all non-home/tilde/Windows paths (and any trailing segments after a
+# redacted ``<path>`` home prefix), emails/user@host, private hostnames, and
+# RFC1918 private IPs so ``[fw-receipt]`` lines stay completely leak-free.
+_RECEIPT_PATH_RE = re.compile(
+    r"(?:<path>(?:[/\\][^\s'\",;:)\]}]+)+|"
+    r"~(?:[/\\][^\s'\",;:)\]}]+)+|"
+    r"(?:(?<=^)|(?<=[\s'\"(\[=:,]))(?:/[A-Za-z0-9_.-]+){2,}[^\s'\",;:)\]}]*|"
+    r"[A-Za-z]:\\[^\s'\",;:)\]}]+)"
+)
+_RECEIPT_USER_HOST_RE = re.compile(r"\b[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\b")
+_RECEIPT_PRIVATE_HOST_RE = re.compile(
+    r"(?i)\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:local|lan|home|internal|arpa|localdomain)\b"
+)
+_RECEIPT_PRIVATE_IP_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+)
 
 kIOPMAssertionTypePreventUserIdleSystemSleep: bytes = b"PreventUserIdleSystemSleep"
 kIOPMAssertionLevelOn: int = 255
@@ -278,6 +307,182 @@ class LaunchCancelledError(RuntimeError):
     """Raised when cancellation or shutdown interrupts a child before exec completes."""
 
 
+def resolve_tick_interval_sec(
+    value: float | None, environ: Mapping[str, str] | None = None
+) -> float:
+    """Resolve the effective ``[fw-tick]`` interval in seconds (``0.0`` = disabled).
+
+    An explicit per-job ``value`` wins (must be a finite number ``>= 0``; ``bool``,
+    ``NaN``, ``inf``, negative, or non-numeric values raise ``ValueError``). Otherwise
+    the daemon-wide default comes from ``FAST_WORKER_TICK_SEC`` in the executor process
+    environment (finite ``>= 0``; malformed values are ignored), falling back to
+    ``DEFAULT_TICK_INTERVAL_SEC``.
+    """
+    if value is not None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0.0
+        ):
+            raise ValueError(f"tick_interval_sec must be finite >= 0, got {value!r}")
+        return float(value)
+    env = os.environ if environ is None else environ
+    raw = env.get(TICK_INTERVAL_ENV)
+    if raw is not None and raw.strip():
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = math.nan
+        if math.isfinite(parsed) and parsed >= 0.0:
+            return parsed
+    return DEFAULT_TICK_INTERVAL_SEC
+
+
+def _sanitize_receipt_failure(reason: str | None, *, max_len: int = 120) -> str | None:
+    """Sanitize a failure reason for ``[fw-receipt]`` with zero paths, secrets, or whitespace."""
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    cleaned = sanitize_log_line(reason, max_len=512)
+    if not cleaned:
+        return None
+    cleaned = scrub_observer_text(
+        cleaned,
+        home_replacement="<path>",
+        redacted="<redacted>",
+        strict_inline_labels=True,
+    )
+    cleaned = _RECEIPT_PATH_RE.sub("<path>", cleaned)
+    cleaned = _RECEIPT_USER_HOST_RE.sub("<redacted>", cleaned)
+    cleaned = _RECEIPT_PRIVATE_HOST_RE.sub("<host>", cleaned)
+    cleaned = _RECEIPT_PRIVATE_IP_RE.sub("<ip>", cleaned)
+    cleaned = "_".join(cleaned.split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip("_")
+    return cleaned or None
+
+
+def classify_termination_trigger(
+    state: str,
+    exit_code: int | None = None,
+    failure_reason: str | None = None,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    """Classify a terminal job outcome into a compact, deterministic trigger label."""
+    st = str(state or "").strip().lower()
+    reason = str(failure_reason or "").strip()
+    reason_low = reason.lower()
+    if st == "succeeded":
+        return "normal"
+    if (
+        st == "mem_limit_exceeded"
+        or reason_low == "mem_limit_exceeded"
+        or reason_low.startswith("mem_limit_exceeded")
+    ):
+        return "mem_limit_exceeded"
+    if st == "timed_out":
+        if reason_low == "stall_timeout" or "stall_timeout" in reason_low:
+            return "stall_timeout"
+        return "timeout"
+    if st == "lease_lost" or reason_low == "lease_lost" or reason_low.startswith("lease_lost"):
+        return "lease_lost"
+    if reason_low == "fencing_abort" or reason_low.startswith("fencing_abort"):
+        return "fencing_abort"
+    if st == "cancelled":
+        return "cancelled"
+    if reason_low == "stall_timeout" or "stall_timeout" in reason_low:
+        return "stall_timeout"
+    if reason_low in ("timed_out", "timeout"):
+        return "timeout"
+    if (
+        (isinstance(extra, Mapping) and bool(extra.get("preflight_failed")))
+        or reason_low.startswith(("preflight_", "precheck_"))
+    ):
+        return "precheck_failed"
+    if reason_low.startswith(("launch_error", "launch_failed", "launch_timeout")):
+        return "launch_failed"
+    if (
+        isinstance(exit_code, int)
+        and not isinstance(exit_code, bool)
+        and exit_code != 0
+        and not reason_low.startswith(("artifact_error", "sync_error"))
+    ):
+        return "nonzero_exit"
+    if reason:
+        head = reason.split(":", 1)[0].strip().lower()
+        slug = _SAFE_TRIGGER_SLUG_RE.sub("_", head).strip("_.-")[:48]
+        if slug:
+            return slug
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code == 0:
+        return "normal"
+    return _SAFE_TRIGGER_SLUG_RE.sub("_", st).strip("_.-")[:48] or "unknown"
+
+
+def format_terminal_receipt_line(
+    *,
+    state: str,
+    exit_code: int | None = None,
+    termination_trigger: str | None = None,
+    wall_s: float | None = None,
+    peak_mib: float | None = None,
+    swap_mib: float | None = None,
+    artifacts: int | None = None,
+    failure_reason: str | None = None,
+) -> str:
+    """Format one single-line, leak-free ``[fw-receipt]`` terminal marker for job logs."""
+    st = _SAFE_TRIGGER_SLUG_RE.sub("_", str(state or "unknown").strip().lower()).strip("_.-") or "unknown"
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        exit_str = str(exit_code)
+    else:
+        exit_str = "none"
+    if isinstance(termination_trigger, str) and termination_trigger.strip():
+        trig = (
+            _SAFE_TRIGGER_SLUG_RE.sub("_", termination_trigger.strip().lower()).strip("_.-")[:48]
+            or "unknown"
+        )
+    else:
+        trig = classify_termination_trigger(
+            state=st,
+            exit_code=exit_code,
+            failure_reason=failure_reason,
+        )
+    parts: list[str] = [
+        RECEIPT_LINE_PREFIX,
+        f"state={st}",
+        f"exit_code={exit_str}",
+        f"trigger={trig}",
+    ]
+    if (
+        wall_s is not None
+        and not isinstance(wall_s, bool)
+        and isinstance(wall_s, (int, float))
+        and math.isfinite(wall_s)
+    ):
+        parts.append(f"wall_s={max(0.0, float(wall_s)):.1f}")
+    if (
+        peak_mib is not None
+        and not isinstance(peak_mib, bool)
+        and isinstance(peak_mib, (int, float))
+        and math.isfinite(peak_mib)
+    ):
+        parts.append(f"peak_mib={max(0.0, float(peak_mib)):.0f}")
+    if (
+        swap_mib is not None
+        and not isinstance(swap_mib, bool)
+        and isinstance(swap_mib, (int, float))
+        and math.isfinite(swap_mib)
+    ):
+        norm_swap = 0.0 if abs(float(swap_mib)) < 0.05 else float(swap_mib)
+        parts.append(f"swap_mib={norm_swap:+.1f}")
+    if artifacts is not None and not isinstance(artifacts, bool) and isinstance(artifacts, int):
+        parts.append(f"artifacts={max(0, artifacts)}")
+    sanitized_failure = _sanitize_receipt_failure(failure_reason)
+    if sanitized_failure:
+        parts.append(f"failure={sanitized_failure}")
+    return " ".join(parts)
+
+
 @dataclass(frozen=True)
 class ExecutionSpec:
     """Complete execution specification for a single local job run."""
@@ -288,6 +493,7 @@ class ExecutionSpec:
     env: dict[str, str] = field(default_factory=dict)
     placement: PlacementRequest = field(default_factory=PlacementRequest)
     timeout_sec: float | None = None
+    max_paused_wall_sec: float | None = None
     kill_grace_sec: float = 15.0
     mem_limit_gb: float | None = None
     legacy_lock_path: str | None = None
@@ -303,6 +509,8 @@ class ExecutionSpec:
     python_mode: str = "none"
     base_repo_dir: str | None = None
     stall_timeout_sec: float | None = None
+    # ``None`` = daemon default (``FAST_WORKER_TICK_SEC`` env, else 60 s); ``0`` disables.
+    tick_interval_sec: float | None = None
     launch_timeout_sec: float = DEFAULT_LAUNCH_TIMEOUT_SEC
     launch_cancel_event: threading.Event | None = field(
         default=None,
@@ -334,6 +542,17 @@ class ExecutionSpec:
             ):
                 raise ValueError(f"timeout_sec must be finite > 0, got {self.timeout_sec!r}")
             object.__setattr__(self, "timeout_sec", float(self.timeout_sec))
+        if self.max_paused_wall_sec is not None:
+            if (
+                isinstance(self.max_paused_wall_sec, bool)
+                or not isinstance(self.max_paused_wall_sec, (int, float))
+                or not math.isfinite(self.max_paused_wall_sec)
+                or self.max_paused_wall_sec <= 0.0
+            ):
+                raise ValueError(
+                    f"max_paused_wall_sec must be finite > 0, got {self.max_paused_wall_sec!r}"
+                )
+            object.__setattr__(self, "max_paused_wall_sec", float(self.max_paused_wall_sec))
         if (
             isinstance(self.kill_grace_sec, bool)
             or not isinstance(self.kill_grace_sec, (int, float))
@@ -398,6 +617,17 @@ class ExecutionSpec:
                     f"stall_timeout_sec must be finite > 0, got {self.stall_timeout_sec!r}"
                 )
             object.__setattr__(self, "stall_timeout_sec", float(self.stall_timeout_sec))
+        if self.tick_interval_sec is not None:
+            if (
+                isinstance(self.tick_interval_sec, bool)
+                or not isinstance(self.tick_interval_sec, (int, float))
+                or not math.isfinite(self.tick_interval_sec)
+                or self.tick_interval_sec < 0.0
+            ):
+                raise ValueError(
+                    f"tick_interval_sec must be finite >= 0, got {self.tick_interval_sec!r}"
+                )
+            object.__setattr__(self, "tick_interval_sec", float(self.tick_interval_sec))
         if (
             isinstance(self.launch_timeout_sec, bool)
             or not isinstance(self.launch_timeout_sec, (int, float))
@@ -441,6 +671,7 @@ class ExecutionSpec:
             "python_mode": self.python_mode,
             "base_repo_dir": self.base_repo_dir,
             "stall_timeout_sec": self.stall_timeout_sec,
+            "tick_interval_sec": self.tick_interval_sec,
         }
 
     @classmethod
@@ -454,6 +685,7 @@ class ExecutionSpec:
         timeout_raw = data.get("timeout_sec")
         mem_raw = data.get("mem_limit_gb")
         stall_raw = data.get("stall_timeout_sec")
+        tick_raw = data.get("tick_interval_sec")
         return cls(
             job_id=str(data["job_id"]),
             cmd=[str(x) for x in data["cmd"]],
@@ -480,6 +712,13 @@ class ExecutionSpec:
                 str(data["base_repo_dir"]) if data.get("base_repo_dir") is not None else None
             ),
             stall_timeout_sec=(float(stall_raw) if stall_raw is not None else None),
+            tick_interval_sec=(
+                float(tick_raw)
+                if tick_raw is not None
+                and isinstance(tick_raw, (int, float))
+                and not isinstance(tick_raw, bool)
+                else tick_raw
+            ),
         )
 
 
@@ -609,6 +848,7 @@ class CappedLogWriter:
         log_path: str | Path,
         max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
         *,
+        max_marker_bytes: int = DEFAULT_MAX_MARKER_BYTES,
         file_obj: BinaryIO | None = None,
         started_at: float | None = None,
         started_mono: float | None = None,
@@ -619,11 +859,13 @@ class CappedLogWriter:
     ) -> None:
         self._log_path = Path(log_path)
         self._max_log_bytes = max(0, int(max_log_bytes))
+        self._max_marker_bytes = max(0, int(max_marker_bytes))
         self._file_obj: BinaryIO | None = file_obj
         self._monotonic_fn = monotonic_fn
         self._time_fn = time_fn
         self._bytes_written = 0
         self._job_bytes_written = 0
+        self._marker_bytes_written = 0
         self._truncated = False
         self._last_output_at: float = (
             float(started_at)
@@ -636,8 +878,13 @@ class CappedLogWriter:
             else (monotonic_fn() if monotonic_fn is not None else time.monotonic())
         )
         self._last_log_line: str | None = None
+        self._live_out: BinaryIO | None = None
+        self._at_line_start = True
         self._on_output_liveness: Callable[[float, str], None] | None = on_output_liveness
         self._liveness_throttle_sec: float = max(0.0, float(liveness_throttle_sec))
+        # Lock order: always acquire ``_io_lock`` before ``_lock`` (never the reverse),
+        # and never hold either lock across blocking pipe reads or liveness callbacks.
+        self._io_lock = threading.Lock()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._pipe: Any = None
@@ -677,6 +924,39 @@ class CappedLogWriter:
     ) -> None:
         with self._lock:
             self._on_output_liveness = callback
+
+    def write_marker(self, text: str) -> bool:
+        """Append an executor-generated line (e.g. ``[fw-tick]``) to the live job log.
+
+        Markers never advance ``last_output_at`` / ``last_output_mono`` (stall-timeout
+        anchor), never replace ``last_log_line``, never fire the output-liveness callback,
+        and never count against the child's ``max_log_bytes`` budget (capped independently
+        by ``max_marker_bytes`` to guard against sub-second tick floods). If the child
+        left a partial line, a newline is inserted first so the marker stays on its own
+        line. Returns ``False`` when the drain thread is not (or no longer) writing the
+        log or the marker budget is exhausted.
+        """
+        data = text.encode("utf-8", errors="replace")
+        if not data.endswith(b"\n"):
+            data += b"\n"
+        with self._io_lock:
+            out = self._live_out
+            if out is None:
+                return False
+            if not self._at_line_start:
+                data = b"\n" + data
+            if (self._marker_bytes_written + len(data)) > self._max_marker_bytes:
+                return False
+            try:
+                out.write(data)
+                out.flush()
+            except (OSError, ValueError):
+                return False
+            self._marker_bytes_written += len(data)
+            self._at_line_start = True
+            with self._lock:
+                self._bytes_written += len(data)
+        return True
 
     def _invoke_liveness(self, ts: float, line: str) -> None:
         with self._lock:
@@ -761,61 +1041,77 @@ class CappedLogWriter:
                 fd = -1
 
             notice = f"\n[fast-worker] log truncated at {self._max_log_bytes} bytes\n".encode("utf-8")
-            with out:
-                while True:
-                    try:
-                        if fd >= 0:
-                            chunk = os.read(fd, 16384)
-                        else:
-                            chunk = pipe.read(16384)
-                    except InterruptedError:
-                        continue
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
+            with self._io_lock:
+                self._live_out = out
+            while True:
+                try:
+                    if fd >= 0:
+                        chunk = os.read(fd, 16384)
+                    else:
+                        chunk = pipe.read(16384)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
 
-                    now_mono = self._monotonic_fn() if self._monotonic_fn is not None else time.monotonic()
-                    now_wall = self._time_fn() if self._time_fn is not None else time.time()
-                    completed_line = self._extract_last_completed_line(chunk, line_buf)
+                now_mono = self._monotonic_fn() if self._monotonic_fn is not None else time.monotonic()
+                now_wall = self._time_fn() if self._time_fn is not None else time.time()
+                completed_line = self._extract_last_completed_line(chunk, line_buf)
 
-                    with self._lock:
-                        if now_mono > self._last_output_mono:
-                            self._last_output_mono = now_mono
-                        if now_wall > self._last_output_at:
-                            self._last_output_at = now_wall
-                        emit_ts = self._last_output_at
-                        if completed_line:
-                            self._last_log_line = completed_line
+                with self._lock:
+                    if now_mono > self._last_output_mono:
+                        self._last_output_mono = now_mono
+                    if now_wall > self._last_output_at:
+                        self._last_output_at = now_wall
+                    emit_ts = self._last_output_at
+                    if completed_line:
+                        self._last_log_line = completed_line
 
-                        if not self._truncated:
-                            remaining = self._max_log_bytes - self._job_bytes_written
-                            if len(chunk) <= remaining:
-                                out.write(chunk)
-                                out.flush()
-                                self._job_bytes_written += len(chunk)
+                with self._io_lock:
+                    if not self._truncated:
+                        remaining = self._max_log_bytes - self._job_bytes_written
+                        if len(chunk) <= remaining:
+                            out.write(chunk)
+                            out.flush()
+                            self._job_bytes_written += len(chunk)
+                            self._at_line_start = chunk.endswith(b"\n")
+                            with self._lock:
                                 self._bytes_written += len(chunk)
-                            else:
-                                if remaining > 0:
-                                    part = chunk[:remaining]
-                                    out.write(part)
-                                    self._job_bytes_written += len(part)
-                                    self._bytes_written += len(part)
-                                out.write(notice)
-                                out.flush()
-                                self._bytes_written += len(notice)
+                        else:
+                            added = 0
+                            if remaining > 0:
+                                part = chunk[:remaining]
+                                out.write(part)
+                                self._job_bytes_written += len(part)
+                                added += len(part)
+                            out.write(notice)
+                            out.flush()
+                            added += len(notice)
+                            self._at_line_start = True
+                            with self._lock:
+                                self._bytes_written += added
                                 self._truncated = True
 
-                    if completed_line:
-                        if (
-                            last_cb_mono is None
-                            or (now_mono - last_cb_mono) >= self._liveness_throttle_sec
-                        ):
-                            self._invoke_liveness(emit_ts, completed_line)
-                            last_cb_mono = now_mono
-                            pending_cb = None
-                        else:
-                            pending_cb = (emit_ts, completed_line)
+                if completed_line:
+                    if (
+                        last_cb_mono is None
+                        or (now_mono - last_cb_mono) >= self._liveness_throttle_sec
+                    ):
+                        self._invoke_liveness(emit_ts, completed_line)
+                        last_cb_mono = now_mono
+                        pending_cb = None
+                    else:
+                        pending_cb = (emit_ts, completed_line)
+
+            with self._io_lock:
+                self._live_out = None
+            try:
+                out.close()
+            except Exception:
+                pass
+            out = None
 
             if line_buf:
                 trailing = sanitize_log_line(bytes(line_buf).decode("utf-8", errors="replace"))
@@ -828,6 +1124,8 @@ class CappedLogWriter:
                 self._invoke_liveness(pending_cb[0], pending_cb[1])
                 pending_cb = None
         finally:
+            with self._io_lock:
+                self._live_out = None
             if out is not None:
                 try:
                     out.close()
@@ -1405,11 +1703,27 @@ class RunningProcessHandle:
         self._paused_total_sec: float = 0.0
         self._paused_gpu_uma_mib: float = 0.0
         self._paused_at_exit = False
+        self._timeout_sec: float | None = (
+            float(spec.timeout_sec) if spec.timeout_sec is not None else None
+        )
         self._timeout_deadline: float | None = (
             started_mono + spec.timeout_sec if spec.timeout_sec is not None else None
         )
+        if spec.max_paused_wall_sec is not None:
+            self._max_paused_budget: float | None = float(spec.max_paused_wall_sec)
+        elif spec.timeout_sec is not None and not spec.gpu_pausable:
+            # Generous safety cap so SIGSTOP-paused CPU/MEM jobs never get killed
+            # during normal benchmark pauses, while still preventing infinite wedging.
+            self._max_paused_budget = max(3600.0, 4.0 * float(spec.timeout_sec))
+        else:
+            self._max_paused_budget = None
         self._stall_last_output_mono: float = started_mono
         self._stall_anchor_mono: float = started_mono
+        self._tick_interval_sec: float = resolve_tick_interval_sec(spec.tick_interval_sec)
+        self._tick_count = 0
+        # Per-PID cumulative CPU seconds at the previous tick (baseline: job start = 0).
+        self._tick_prev_mono: float = started_mono
+        self._tick_prev_cpu: dict[int, float] = {}
         self._demoted = False
         self._demoted_count = 0
         self._paused_count = 0
@@ -1519,6 +1833,47 @@ class RunningProcessHandle:
     def watchdog_runs(self) -> int:
         with self._state_lock:
             return int(self._watchdog_runs)
+
+    @property
+    def timeout_sec(self) -> float | None:
+        with self._state_lock:
+            return self._timeout_sec
+
+    @property
+    def timeout_deadline(self) -> float | None:
+        with self._state_lock:
+            return self._timeout_deadline
+
+    def extend_timeout(self, new_timeout_sec: float) -> bool:
+        """Monotonically extend the wall-clock timeout deadline on a running handle.
+
+        Returns True when ``new_timeout_sec`` strictly increases the active timeout,
+        or False for no-op (already done/terminating, unbounded handle, or non-increasing).
+        """
+        if (
+            isinstance(new_timeout_sec, bool)
+            or not isinstance(new_timeout_sec, (int, float))
+            or not math.isfinite(float(new_timeout_sec))
+            or float(new_timeout_sec) <= 0.0
+        ):
+            raise ValueError(f"new_timeout_sec must be finite > 0, got {new_timeout_sec!r}")
+        target = float(new_timeout_sec)
+        with self._state_lock:
+            if self._done or self._terminating:
+                return False
+            if self._timeout_sec is None or self._timeout_deadline is None:
+                return False
+            if target <= self._timeout_sec:
+                return False
+            delta = target - self._timeout_sec
+            self._timeout_sec = target
+            self._timeout_deadline += delta
+            if self._spec.max_paused_wall_sec is None and not self._spec.gpu_pausable:
+                new_pause_cap = max(3600.0, 4.0 * target)
+                if self._max_paused_budget is None or new_pause_cap > self._max_paused_budget:
+                    self._max_paused_budget = new_pause_cap
+        self._wake_monitor()
+        return True
 
     @property
     def paused_sec(self) -> float:
@@ -2116,14 +2471,24 @@ class RunningProcessHandle:
                         continue
                 if self._paused:
                     now_m = self._monotonic()
+                    paused_delta = (
+                        max(0.0, now_m - self._pause_started_mono)
+                        if self._pause_started_mono is not None
+                        else 0.0
+                    )
                     cur_out_mono = self._log_writer.last_output_mono
                     if cur_out_mono > self._stall_last_output_mono:
                         self._stall_last_output_mono = cur_out_mono
                         self._stall_anchor_mono = now_m
                     elif self._pause_started_mono is not None:
-                        self._stall_anchor_mono += max(0.0, now_m - self._pause_started_mono)
+                        self._stall_anchor_mono += paused_delta
+                    if (
+                        self._timeout_deadline is not None
+                        and self._pause_started_mono is not None
+                    ):
+                        self._timeout_deadline += paused_delta
                     if self._pause_started_mono is not None:
-                        self._paused_total_sec += max(0.0, now_m - self._pause_started_mono)
+                        self._paused_total_sec += paused_delta
                     self._pause_started_mono = None
                     self._pause_started_at = None
                 self._paused = False
@@ -2384,6 +2749,82 @@ class RunningProcessHandle:
         inst_mib, _live_lmax_mib, _max_proc_mib = self._sample_tree_footprint_mib()
         return inst_mib
 
+    def _sample_tick_cpu_rss(
+        self, now_mono: float
+    ) -> tuple[float | None, float | None, float | None]:
+        """Return ``(rss_mib, fp_mib, cpu_pct)`` for the job tree since the previous tick.
+
+        Uses native per-PID probes (``proc_pid_rusage`` / ``/proc/<pid>/stat``) and
+        ``list_pgid_pids`` (``libproc.proc_listpgrppids`` / ``/proc``); no subprocesses.
+        ``fp_mib`` is Darwin ``ri_phys_footprint`` from the same ``proc_pid_rusage`` call
+        (``None`` on Linux or when unavailable). ``cpu_pct`` is the interval-average CPU
+        across the PGID plus tracked detached descendants (100 = one fully busy core).
+        """
+        try:
+            pids: set[int] = set(list_pgid_pids(self._pgid))
+            with self._state_lock:
+                pids.update(self._detached_pid_pgid.keys())
+                detached_pgids = set(self._detached_pgids)
+            for dpg in detached_pgids:
+                pids.update(list_pgid_pids(dpg))
+        except Exception:
+            return None, None, None
+        self_pid = os.getpid()
+        cpu_now: dict[int, float] = {}
+        rss_total = 0.0
+        fp_total = 0.0
+        has_fp = False
+        for pid in pids:
+            if pid <= 1 or pid == self_pid:
+                continue
+            try:
+                sample = read_pid_tick_sample(pid)
+            except Exception:
+                sample = None
+            if sample is None:
+                continue
+            cpu_now[pid] = sample[0]
+            rss_total += sample[1]
+            if sample[2] is not None and sample[2] > 0.0:
+                fp_total += sample[2]
+                has_fp = True
+        prev_mono = self._tick_prev_mono
+        prev_cpu = self._tick_prev_cpu
+        self._tick_prev_mono = now_mono
+        self._tick_prev_cpu = cpu_now
+        if not cpu_now:
+            return None, None, None
+        cpu_pct: float | None = None
+        dt = now_mono - prev_mono
+        if dt > 0.0:
+            delta = sum(max(0.0, cpu - prev_cpu.get(pid, 0.0)) for pid, cpu in cpu_now.items())
+            cpu_pct = 100.0 * delta / dt
+        return rss_total, (fp_total if has_fp else None), cpu_pct
+
+    def _emit_liveness_tick(self, now_mono: float) -> None:
+        """Append one ``[fw-tick]`` line to the job log (fs-hgmp).
+
+        Written through ``CappedLogWriter.write_marker`` so it never advances
+        ``last_output_at``, never resets the stall-timeout anchor, and never replaces
+        ``last_log_line``; ``idle`` therefore stays an honest measure of child silence.
+        """
+        elapsed = max(0.0, now_mono - self._started_mono)
+        idle = max(0.0, now_mono - self._log_writer.last_output_mono)
+        parts = [TICK_LINE_PREFIX, f"elapsed={elapsed:.1f}", f"idle={idle:.1f}"]
+        rss_mib, fp_mib, cpu_pct = self._sample_tick_cpu_rss(now_mono)
+        if rss_mib is not None:
+            parts.append(f"rss_mib={rss_mib:.0f}")
+        if fp_mib is not None:
+            parts.append(f"fp_mib={fp_mib:.0f}")
+        if cpu_pct is not None:
+            parts.append(f"cpu_pct={cpu_pct:.0f}")
+        with self._state_lock:
+            paused = bool(self._paused)
+        if paused:
+            parts.append("paused=1")
+        if self._log_writer.write_marker(" ".join(parts)):
+            self._tick_count += 1
+
     def _has_live_descendants(self) -> bool:
         if list_pgid_pids(self._pgid):
             return True
@@ -2472,6 +2913,11 @@ class RunningProcessHandle:
             else None
         )
         next_watchdog_mono = self._started_mono + min(0.05, self._spec.watchdog_interval_sec)
+        # getattr: tolerate partially constructed handles (object.__new__ test stubs).
+        tick_interval = float(getattr(self, "_tick_interval_sec", 0.0) or 0.0)
+        next_tick_mono: float | None = (
+            self._started_mono + tick_interval if tick_interval > 0.0 else None
+        )
 
         peak_mib = 0.0
         peak_inst_mib = 0.0
@@ -2580,14 +3026,27 @@ class RunningProcessHandle:
                     break
 
                 now_mono = self._monotonic()
+                pause_cap_deadline: float | None = None
                 with self._state_lock:
                     timeout_deadline = self._timeout_deadline
-                    is_gpu_paused_now = bool(self._spec.gpu_pausable and self._paused)
-                    if (
-                        timeout_deadline is not None
-                        and not is_gpu_paused_now
-                        and now_mono >= timeout_deadline
-                    ):
+                    is_paused_now = bool(self._paused)
+                    if is_paused_now:
+                        if (
+                            self._max_paused_budget is not None
+                            and self._pause_started_mono is not None
+                        ):
+                            rem_pause = max(
+                                0.0, self._max_paused_budget - self._paused_total_sec
+                            )
+                            pause_cap_deadline = self._pause_started_mono + rem_pause
+                            if now_mono >= pause_cap_deadline:
+                                self._terminating = True
+                                self._close_active_pause_locked(
+                                    now_mono, mark_paused_at_exit=True
+                                )
+                                termination_trigger = "timed_out"
+                                failure_reason = "timed_out"
+                    elif timeout_deadline is not None and now_mono >= timeout_deadline:
                         self._terminating = True
                         self._close_active_pause_locked(now_mono, mark_paused_at_exit=True)
                         termination_trigger = "timed_out"
@@ -2630,6 +3089,16 @@ class RunningProcessHandle:
                         failure_reason = "mem_limit_exceeded"
                         break
 
+                if next_tick_mono is not None and now_mono >= next_tick_mono:
+                    try:
+                        self._emit_liveness_tick(now_mono)
+                    except Exception:
+                        pass
+                    next_tick_mono += tick_interval
+                    if next_tick_mono <= now_mono:
+                        # Monitor overslept (host sleep / heavy load): skip missed ticks, no catch-up burst.
+                        next_tick_mono = now_mono + tick_interval
+
                 if self._cancel_event.is_set() or self._watchdog_now_event.is_set():
                     continue
 
@@ -2638,9 +3107,14 @@ class RunningProcessHandle:
                     sleep_s = max(0.0, next_watchdog_mono - now_after)
                 else:
                     sleep_s = min(_POLL_SLICE_SEC, max(0.005, next_watchdog_mono - now_after))
+                if next_tick_mono is not None:
+                    sleep_s = min(sleep_s, max(0.0, next_tick_mono - now_after))
                 if proc_exit_pending:
                     sleep_s = min(sleep_s, _TEARDOWN_POLL_SEC)
-                if timeout_deadline is not None and not is_gpu_paused_now:
+                if is_paused_now:
+                    if pause_cap_deadline is not None:
+                        sleep_s = min(sleep_s, max(0.0, pause_cap_deadline - now_after))
+                elif timeout_deadline is not None:
                     sleep_s = min(sleep_s, max(0.0, timeout_deadline - now_after))
                 if stall_deadline is not None:
                     sleep_s = min(sleep_s, max(0.0, stall_deadline - now_after))
@@ -2703,7 +3177,7 @@ class RunningProcessHandle:
                     termination_trigger = "mem_limit_exceeded"
                     failure_reason = "mem_limit_exceeded"
 
-
+                # Guarantee zero orphan grandchildren survive leader exit before lock release (K1 / fs-917e).
                 if not self._protected and self._has_live_descendants():
                     _record_tree_sample(include_leader=False)
                     orphan_grace = (
@@ -2865,10 +3339,18 @@ class JobExecutor:
             self._default_launch_timeout_sec = None
         self._monotonic_fn = monotonic_fn
         self._time_fn = time_fn
+        self._launching_lock = threading.Lock()
+        self._launching_pids: set[int] = set()
 
     @property
     def placement_backend(self) -> PlacementBackend:
         return self._placement
+
+    def snapshot_launching_ids(self) -> tuple[set[int], set[int]]:
+        """Return a thread-safe snapshot of ``(pids, pgids)`` currently in pre-handle launch."""
+        with self._launching_lock:
+            pids = set(self._launching_pids)
+        return pids, set(pids)
 
     def launch(
         self,
@@ -2898,6 +3380,7 @@ class JobExecutor:
 
         plan: PlacementPlan | None = None
         proc: subprocess.Popen[bytes] | None = None
+        launched_pid: int | None = None
         log_file: BinaryIO | None = None
         log_writer: CappedLogWriter | None = None
         log_started = False
@@ -3003,6 +3486,11 @@ class JobExecutor:
                 child_env.pop("FAST_WORKER_PAUSABLE", None)
             if not spec.demotable and "FAST_WORKER_DEMOTABLE" not in resolved_spec_env:
                 child_env.pop("FAST_WORKER_DEMOTABLE", None)
+            # fs-hgmp: block-buffered child Python stdout hides progress from the log until
+            # exit. Force unbuffered output unless the job itself chose a value (any value,
+            # including "0" or empty, is preserved verbatim).
+            if PYTHONUNBUFFERED_ENV not in resolved_spec_env:
+                child_env[PYTHONUNBUFFERED_ENV] = "1"
 
             full_cmd = [*plan.argv_prefix, *resolved_cmd]
             keep_fds = tuple(fd for fd in (control_fd, lease_fd) if fd is not None)
@@ -3045,7 +3533,7 @@ class JobExecutor:
             # start_new_session=False, close_fds=False) or pure-C fork_exec (with pass_fds=keep_fds,
             # still zero preexec_fn) into our single-threaded bootstrap helper, which runs setsid(),
             # chdir(), sched_setaffinity(), setpriority(), FD cleanup, and os.execvp() with a bounded
-
+            # O_CLOEXEC sync pipe on stderr (fs-badk).
             popen_kwargs: dict[str, Any] = {
                 "env": child_env,
                 "stdin": subprocess.DEVNULL,
@@ -3056,6 +3544,11 @@ class JobExecutor:
             if keep_fds:
                 popen_kwargs["pass_fds"] = keep_fds
             proc = subprocess.Popen(bootstrap_argv, **popen_kwargs)
+            pid_val = int(proc.pid)
+            if pid_val > 1:
+                with self._launching_lock:
+                    self._launching_pids.add(pid_val)
+                launched_pid = pid_val
             if lock_guard is not None:
                 lock_guard.bind_child_proof(child_env, proc.pid)
             _wait_for_launch_ready(
@@ -3184,6 +3677,10 @@ class JobExecutor:
                 except Exception:
                     pass
             raise
+        finally:
+            if launched_pid is not None:
+                with self._launching_lock:
+                    self._launching_pids.discard(launched_pid)
 
     def run(
         self,
@@ -3226,17 +3723,25 @@ __all__ = [
     "CappedLogWriter",
     "DEFAULT_LIVENESS_THROTTLE_SEC",
     "DEFAULT_MAX_LOG_BYTES",
+    "DEFAULT_MAX_MARKER_BYTES",
+    "DEFAULT_TICK_INTERVAL_SEC",
     "DEFAULT_WATCHDOG_INTERVAL_SEC",
     "DarwinPowerAssertion",
     "ExecutionReceipt",
     "ExecutionSpec",
     "JobExecutor",
+    "RECEIPT_LINE_PREFIX",
     "RECEIPT_SCHEMA_VERSION",
     "RunningProcessHandle",
+    "TICK_INTERVAL_ENV",
+    "TICK_LINE_PREFIX",
     "VALID_RECEIPT_STATES",
+    "classify_termination_trigger",
     "execute_job",
+    "format_terminal_receipt_line",
     "kIOPMAssertionLevelOn",
     "kIOPMAssertionTypePreventUserIdleSystemSleep",
     "launch_job",
     "read_pgid_footprint_mib",
+    "resolve_tick_interval_sec",
 ]

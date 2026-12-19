@@ -1,2 +1,8 @@
-"""Compatibility imports for lexical and dense retrieval."""
-from fast_search.hybrid import *  # noqa: F403
+"""Backward-compatible re-export shim for ``fast_search.hybrid``."""
+
+from __future__ import annotations
+
+import importlib
+import sys
+
+sys.modules[__name__] = importlib.import_module("fast_search.hybrid")

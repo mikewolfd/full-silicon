@@ -593,7 +593,7 @@ def test_prefix_tree_budget_cap_branching_and_gdn_modes_cpu() -> None:
     assert max(abs(a - b) for a, b in zip(ref_a[0], got_tiny[0], strict=True)) == 0.0
 
     # 2. Branching tree reuses shared root across distinct branch suffixes across GDN state modes.
-    for gdn_mode in ("fp32", "bf16", "int8_blk32"):
+    for gdn_mode in ("fp32", "bf16", "int8_blk32", "int8_ef4"):
         br_tree = DecisionPrefixTree(chunk_tokens=64, byte_budget=8 << 20, admission_min_hits=1)
         out_a_cold = score_next_token_logprobs_mlx(
             eng,
@@ -630,3 +630,169 @@ def test_prefix_tree_budget_cap_branching_and_gdn_modes_cpu() -> None:
         )
         assert max(abs(a - b) for a, b in zip(out_a_cold[0], out_a_warm[0], strict=True)) == 0.0
         assert max(abs(a - b) for a, b in zip(out_b_warm[0], out_b_warm2[0], strict=True)) == 0.0
+
+
+def test_genrm_int8_ef4_zero_copy_snapshot_and_no_blk32_downgrade_cpu() -> None:
+    """Verify fs-bpws Part B: int8_ef4 snapshots skip rec_state FP32 getter and preserve 0.0 ULP EF4."""
+    from fast_decision_models.genrm import (
+        _restore_cache_from_prefix_match,
+        _snapshot_gdn_layers,
+    )
+    from fast_shared.prefix_tree import payload_nbytes
+
+    class _NoGetterDeltaSlotCache(DeltaSlotCache):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.rec_state_getter_calls = 0
+            super().__init__(*args, **kwargs)
+
+        @property
+        def rec_state(self) -> mx.array | None:
+            self.rec_state_getter_calls += 1
+            return super().rec_state
+
+        @rec_state.setter
+        def rec_state(self, value: Any) -> None:
+            DeltaSlotCache.rec_state.fset(self, value)  # type: ignore[misc]
+
+    rng = np.random.default_rng(1234)
+    ref_fp32 = rng.normal(0.0, 0.75, size=(1, 4, 16, 128)).astype(np.float32)
+    conv_fp = mx.array(rng.normal(0.0, 0.2, size=(1, 3, 128)).astype(np.float32), dtype=mx.bfloat16)
+    src = _NoGetterDeltaSlotCache(state_mode="int8_ef4", conv_state=conv_fp)
+    src.rec_state = mx.array(ref_fp32, dtype=mx.float32)
+    mx.eval(src.conv_state, src.rec_codes, src.rec_scales, src.rec_ef)
+    assert src.rec_codes is not None and src.rec_scales is not None and src.rec_ef is not None
+
+    # 1. Zero-copy capture must NEVER call .rec_state getter (for both compress_int8=True and False).
+    for compress_flag in (True, False):
+        src.rec_state_getter_calls = 0
+        conv_snap, rec_snap, eval_tensors, pending_updates = _snapshot_gdn_layers(
+            mx, [src], compress_int8=compress_flag
+        )
+        assert src.rec_state_getter_calls == 0
+        assert pending_updates == []
+        assert isinstance(rec_snap[0], tuple) and len(rec_snap[0]) == 4
+        assert rec_snap[0][0] == b"int8_ef4"
+        mx.eval(*eval_tensors)
+        expected_bytes = (
+            int(src.conv_state.nbytes)
+            + int(src.rec_codes.nbytes)
+            + int(src.rec_scales.nbytes)
+            + int(src.rec_ef.nbytes)
+            + len(b"int8_ef4")
+        )
+        assert payload_nbytes((conv_snap, rec_snap)) == expected_bytes
+
+        # 2. Restore into fresh int8_ef4 slot preserves exact codes/scales/ef (0.0 ULP) and >= 60 dB SQNR.
+        dst = _NoGetterDeltaSlotCache(state_mode="int8_ef4")
+        fake_match = SimpleNamespace(reused_tokens=64, chunks=(), snapshot=(conv_snap, rec_snap))
+        _restore_cache_from_prefix_match(mx, [dst], fake_match)
+        mx.eval(dst.rec_codes, dst.rec_scales, dst.rec_ef)
+        assert np.array_equal(np.asarray(dst.rec_codes), np.asarray(src.rec_codes))
+        assert np.array_equal(
+            np.asarray(dst.rec_scales.view(mx.uint16)),
+            np.asarray(src.rec_scales.view(mx.uint16)),
+        )
+        assert np.array_equal(np.asarray(dst.rec_ef), np.asarray(src.rec_ef))
+
+        restored_fp32 = np.asarray(DeltaSlotCache.rec_state.fget(dst).astype(mx.float32))  # type: ignore[misc]
+        err = restored_fp32 - ref_fp32
+        sqnr_db = 10.0 * math.log10(float(np.mean(ref_fp32**2)) / max(1e-18, float(np.mean(err**2))))
+        assert sqnr_db >= 60.0, f"Expected EF4 SQNR >= 60 dB, got {sqnr_db:.2f} dB"
+
+        # 3. Cross-mode restore (fp32/bf16/int8_blk32) also restores cleanly without error.
+        for other_mode in ("fp32", "bf16", "int8_blk32"):
+            dst_other = DeltaSlotCache(state_mode=other_mode)
+            _restore_cache_from_prefix_match(mx, [dst_other], fake_match)
+            if other_mode == "int8_blk32":
+                assert dst_other.rec_codes is not None and dst_other.rec_ef is None
+            else:
+                got_other = np.asarray(dst_other.rec_state.astype(mx.float32))
+                assert got_other.shape == ref_fp32.shape
+                assert np.allclose(got_other, restored_fp32, atol=2e-2 if other_mode == "bf16" else 1e-6)
+
+    # 4. Uninitialized int8_ef4 entry snapshots to None with 0 getter calls.
+    empty_slot = _NoGetterDeltaSlotCache(state_mode="int8_ef4")
+    _, rec_empty, _, pend_empty = _snapshot_gdn_layers(mx, [empty_slot], compress_int8=True)
+    assert empty_slot.rec_state_getter_calls == 0
+    assert rec_empty == (None,)
+    assert pend_empty == []
+
+    # 5. ReplaySSM ring flush before capture (0 getter calls) + fast_shared DeltaSlotCache variants + ef=None + stub fallback.
+    from fast_shared.gdn_cache import DeltaSlotCache as SharedDeltaSlotCache
+    from fast_shared.gdn_kernels import quantize_gdn_state_blk32, quantize_gdn_state_ef4
+
+    class _FakePendingRing:
+        def __init__(self, payload: Any) -> None:
+            self.has_pending = True
+            self.flushes = 0
+            self._payload = payload
+
+        def flush(self, base: Any, *, state_mode: str, exact_order: bool = False) -> Any:
+            _ = base, state_mode, exact_order
+            self.flushes += 1
+            self.has_pending = False
+            return self._payload
+
+        def reset(self) -> None:
+            self.has_pending = False
+
+    ring_slot = _NoGetterDeltaSlotCache(state_mode="int8_ef4")
+    ring_slot.rec_state = mx.array(ref_fp32, dtype=mx.float32)
+    updated_ef4 = quantize_gdn_state_ef4(mx.array(ref_fp32 * 0.5, dtype=mx.float32))
+    mx.eval(*updated_ef4)
+    fake_ring = _FakePendingRing(updated_ef4)
+    ring_slot._replay_ring = fake_ring  # type: ignore[assignment]
+    ring_slot.rec_state_getter_calls = 0
+    _, rec_ring, ring_eval, _ = _snapshot_gdn_layers(mx, [ring_slot], compress_int8=True)
+    mx.eval(*ring_eval)
+    assert fake_ring.flushes == 1
+    assert ring_slot.rec_state_getter_calls == 0
+    assert isinstance(rec_ring[0], tuple) and rec_ring[0][0] == b"int8_ef4"
+    assert np.array_equal(np.asarray(rec_ring[0][1]), np.asarray(updated_ef4[0]))
+
+    # fast_shared.gdn_cache.DeltaSlotCache: ef=None synthesizes 3-tuple; int8_blk32 with compress_int8=False does not crash.
+    blk_tuple = quantize_gdn_state_blk32(mx.array(ref_fp32, dtype=mx.float32))
+    mx.eval(*blk_tuple)
+    shared_ef4_dst = SharedDeltaSlotCache(state_mode="int8_ef4")
+    match_no_ef = SimpleNamespace(
+        reused_tokens=64, chunks=(), snapshot=((None,), ((b"int8_ef4", blk_tuple[0], blk_tuple[1], None),))
+    )
+    _restore_cache_from_prefix_match(mx, [shared_ef4_dst], match_no_ef)
+    assert isinstance(shared_ef4_dst.rec_state, tuple) and len(shared_ef4_dst.rec_state) == 3
+    assert shared_ef4_dst.rec_state[2].dtype == mx.uint16
+
+    shared_blk_src = SharedDeltaSlotCache(state_mode="int8_blk32", rec_state=blk_tuple)
+    _, rec_blk_uncomp, blk_eval, _ = _snapshot_gdn_layers(mx, [shared_blk_src], compress_int8=False)
+    mx.eval(*blk_eval)
+    assert isinstance(rec_blk_uncomp[0], mx.array) and rec_blk_uncomp[0].shape == ref_fp32.shape
+
+    # Legacy 3-tuple int8_blk32 snapshot restored into int8_ef4 synthesizes zero ef without FP32 roundtrip.
+    ef4_from_blk = SharedDeltaSlotCache(state_mode="int8_ef4")
+    match_blk3 = SimpleNamespace(reused_tokens=64, chunks=(), snapshot=((None,), ((blk_tuple[0], blk_tuple[1], mx.float32),)))
+    _restore_cache_from_prefix_match(mx, [ef4_from_blk], match_blk3)
+    assert isinstance(ef4_from_blk.rec_state, tuple) and len(ef4_from_blk.rec_state) == 3
+
+    # Stub without _raw_rec_snapshot storing dense rec_state under state_mode="int8_ef4" preserves state.
+    dense_stub = SimpleNamespace(state_mode="int8_ef4", conv_state=None, rec_state=mx.array(ref_fp32, dtype=mx.float32))
+    _, rec_stub, stub_eval, _ = _snapshot_gdn_layers(mx, [dense_stub], compress_int8=False)
+    mx.eval(*stub_eval)
+    assert isinstance(rec_stub[0], mx.array) and rec_stub[0].shape == ref_fp32.shape
+
+    # 6. End-to-end GenRMScorer cached vs uncached score parity on gdn_state_mode="int8_ef4".
+    eng = _make_fake_engine(exact_int8_gdn=False)
+    cands = [[10, 11], [20, 21]]
+    shared_root = [101 + (i % 80) for i in range(64)]
+    seq = shared_root + [110 + (i % 70) for i in range(48)]
+    tree = DecisionPrefixTree(chunk_tokens=64, byte_budget=8 << 20, admission_min_hits=1)
+    ref_uncached = score_next_token_logprobs_mlx(eng, [seq], cands, gdn_state_mode="int8_ef4")
+    cold_cached = score_next_token_logprobs_mlx(
+        eng, [seq], cands, gdn_state_mode="int8_ef4", prefix_tree=tree, compress_gdn_prefix_int8=True
+    )
+    warm_cached = score_next_token_logprobs_mlx(
+        eng, [seq], cands, gdn_state_mode="int8_ef4", prefix_tree=tree, compress_gdn_prefix_int8=True
+    )
+    assert tree.hits == 1
+    assert max(abs(a - b) for a, b in zip(ref_uncached[0], cold_cached[0], strict=True)) == 0.0
+    assert max(abs(a - b) for a, b in zip(ref_uncached[0], warm_cached[0], strict=True)) == 0.0
+
+

@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for unified `should_force_fused_d256_sdpa` and all 4 wired SDPA dispatch sites."""
+"""Pure-CPU unit tests for unified `should_force_fused_d256_sdpa` and all 4 wired SDPA dispatch sites (`fs-jkxx`)."""
 
 from __future__ import annotations
 

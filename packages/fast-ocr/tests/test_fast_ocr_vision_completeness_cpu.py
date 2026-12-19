@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for vertical ink-coverage and interior strip-drop guard."""
+"""Pure-CPU unit tests for vertical ink-coverage and interior strip-drop guard (fs-uj1q)."""
 
 from __future__ import annotations
 

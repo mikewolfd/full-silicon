@@ -14,7 +14,10 @@ import time
 from typing import Any
 
 from ._common import acquire_hw_lock
-from .setup import add_setup_weights_arguments, setup_weights
+try:
+    from .builder import add_setup_weights_arguments, run_build_args
+except ImportError:
+    from .setup import add_setup_weights_arguments, setup_weights as run_build_args
 from .kev_mlx import Kev08bMlxBackend, Kev4bMlxBackend
 from .laya_ane import LayaAneBackend
 from .laya_hetero import LayaHeteroEngine, LayaMlxGpuBackend
@@ -1210,9 +1213,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="decision-models", description="fast-decision-models ANE + MLX CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sw = sub.add_parser("setup-weights", help="Prepare the native runner and download released Laya and Kev weights")
+    sw = sub.add_parser("setup-weights", help="Compile native dylib and/or build CoreML ANE / MLX W8 weights")
     add_setup_weights_arguments(sw)
-    sw.set_defaults(func=setup_weights)
+    sw.set_defaults(func=run_build_args)
 
     sc = sub.add_parser("score", help="Check groundedness, choose a label, or compare candidates")
     sc.add_argument(
@@ -1238,7 +1241,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opt-in GenRM binary faithfulness audit mode (rk3_deep_faithfulness; requires --backend genrm and --type noul)",
     )
     sc.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
-    sc.add_argument("--prompt-first", action="store_true", help="Opt-in shared-prefix prompt-first ordering for Kev & GenRM RAGTruth")
+    sc.add_argument("--prompt-first", action="store_true", help="Opt-in shared-prefix prompt-first ordering for Kev & GenRM RAGTruth (fs-xzgh)")
     sc.add_argument("--json", action="store_true")
     sc.set_defaults(func=_cmd_score)
 
@@ -1306,7 +1309,7 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--laya-dir", default=None)
     bn.add_argument("--kev-dir", default=None)
     bn.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
-    bn.add_argument("--prompt-first", action="store_true", help="Opt-in shared-prefix prompt-first ordering for Kev benchmarks")
+    bn.add_argument("--prompt-first", action="store_true", help="Opt-in shared-prefix prompt-first ordering for Kev benchmarks (fs-xzgh)")
     bn.set_defaults(func=_cmd_bench)
 
     cc = sub.add_parser("check-constraints", help="Deterministic CPU Precise-IF constraint verification & candidate ranking")

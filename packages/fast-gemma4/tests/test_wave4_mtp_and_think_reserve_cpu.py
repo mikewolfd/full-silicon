@@ -1,3 +1,4 @@
+"""Wave-4 (`fs-ul5e` & `fs-h5fo`) CPU tests for Gemma-4 MTP `decode_fn` seams & auto answer-reserve."""
 
 from __future__ import annotations
 
@@ -294,6 +295,11 @@ def _benign_seqs() -> dict[str, list[int]]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Task A (`fs-ul5e`): Gemma-4 MTP decode_fn seams (unconstrained, constrained, engine callers)
+# ---------------------------------------------------------------------------
+
+
 def test_gemma4_mtp_unconstrained_and_constrained_decode_fn_cpu() -> None:
     """Both `run_decode_mtp` paths exempt LaTeX/Markdown/JSON/Python while breaking prose & `p=1..8` loops."""
     for fn in (run_decode_mtp, _run_decode_mtp_unconstrained):
@@ -550,6 +556,11 @@ def test_gemma4_engine_plumbs_decode_fn_to_all_three_mtp_call_sites_cpu(monkeypa
     for idx, dfn in enumerate(seen_decode_fns):
         assert callable(dfn), f"call site {idx + 1} did not pass callable decode_fn"
         assert dfn((10, 11, 12, 13)) == "\\frac{1}{"
+
+
+# ---------------------------------------------------------------------------
+# Task B (`fs-h5fo`): Gemma-4 default tail answer-reserve budget guard
+# ---------------------------------------------------------------------------
 
 
 def test_gemma4_auto_answer_reserve_resolver_boundaries_cpu() -> None:

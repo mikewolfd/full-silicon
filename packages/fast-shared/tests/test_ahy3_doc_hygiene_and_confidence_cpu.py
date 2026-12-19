@@ -1,5 +1,19 @@
+"""Pure-CPU unit, bugfix, and adversarial tests for `fs-ahy3` Parts B & C.
 
-
+Covers:
+- Pure-stdlib import isolation (`fast_shared`, `fast_shared.confidence`,
+  `fast_shared.doc_hygiene`, `fast_shared.conformal_escalation`) with zero eager
+  `mlx`, `numpy`, `pyarrow`, `fast_ocr`, or `fast_decision_models` imports.
+- Part B: Unified `doc_hygiene.py` PDFium `0x02` soft-hyphen bugfix in
+  `fewshot_router.py`, corrupt control-char preservation, and structural packet
+  boundary parity (`aggregate="sum"` vs `"max"`, `exclude_page0_header_rules`,
+  pluggable domain detectors).
+- Part C: Certified subtraction-free Van Herk + Shewchuk `math.fsum` sliding-window
+  minimum means in `confidence.py` and `extractconf.py` (adversarial catastrophic
+  cancellation, within-`[-1e4, 1e4]` drift immunity, `float_info.max` overflow
+  immunity, order-invariant `NaN` propagation, exact `+-Inf` window semantics),
+  and domain-agnostic `fast_shared.conformal_escalation` with zero OCR threshold drift.
+"""
 
 from __future__ import annotations
 
@@ -408,3 +422,204 @@ def test_part_c_generic_conformal_escalation_and_zero_ocr_threshold_drift_cpu(tm
     tbl = build_conformal_threshold_table((0.05, 0.10), calibration=ds, warn=False)
     assert set(tbl.keys()) == {"0.05", "0.1"}
     assert tbl["0.1"]["model"] == "custom-json-extractor-v1"
+
+
+def test_fs_muhs_wingdings_pua_cp1252_length_scaling_and_negative_controls_cpu() -> None:
+    """fs-muhs Part A: sparse Wingdings PUA bullets and low-ratio C1/mojibake in long prose pass while hard corruption fails."""
+    from fast_shared.doc_hygiene import check_text_hygiene
+    from fast_shared.extraction_abstention import preflight_document_abstention
+
+    # 1. Clean multi-page prose with 44 Word/PDFium Wingdings bullets (0xF020..0xF0FF) must pass
+    bullet_lines = [
+        f"\uf0b7 Section {i}: Operational oversight review covering infrastructure budgets and quarterly compliance."
+        for i in range(44)
+    ]
+    wingdings_prose = "\n".join(bullet_lines)
+    res_wd = check_text_hygiene(wingdings_prose)
+    assert res_wd.is_usable is True
+    assert res_wd.control_ratio == 0.0
+    assert preflight_document_abstention(wingdings_prose).should_abstain is False
+
+    # 2. Compact vote-sheet form (~1,450 chars) with 35 Wingdings checkboxes (~2.4% symbol PUA) must pass
+    vote_sheet = (
+        "BOARD VOTE TALLY SHEET\nIn compliance with applicable rules, the recorded vote is summarized below.\n"
+        + "\n".join(f"\uf0fc Member {i:02d} Aye \uf0a8 Nay — recorded roll call vote." for i in range(18))
+    )
+    res_vote = check_text_hygiene(vote_sheet)
+    assert res_vote.is_usable is True
+    assert preflight_document_abstention(vote_sheet).should_abstain is False
+
+    # 3. Long readable prose (~7,500 chars) with 24 legacy Windows-1252 C1 smart quotes (~0.32% ratio) must pass
+    cp1252_long = (
+        "Board Session Notice on \x93Regional Infrastructure\x94 and \x92Public\x92 Safety Modernization.\n" * 6
+        + ("Prepared agency briefing summarizing capital project schedules, audit findings, and deliverables. " * 70)
+    )
+    res_c1 = check_text_hygiene(cp1252_long)
+    assert res_c1.is_usable is True
+    assert preflight_document_abstention(cp1252_long).should_abstain is False
+
+    # 4. Long readable prose (~8,500 chars) with 24 sparse UTF-8-as-Latin-1 smart-quote pairs (~0.6% ratio) must pass
+    moj_long = (
+        ("The review panel evaluated \u00e2\u20ac\u0153long-term care\u00e2\u20ac\u009d funding benchmarks across districts. " * 12)
+        + ("Detailed technical statements and statutory references confirm baseline service levels across agencies. " * 75)
+    )
+    res_moj_long = check_text_hygiene(moj_long)
+    assert res_moj_long.is_usable is True
+    assert preflight_document_abstention(moj_long).should_abstain is False
+
+    # --- Planted negative controls (MUST STILL REJECT) ---
+
+    # N1. Dense Symbol PUA burst (> 2.5 * max_control_ratio = 5%) fails as control_or_nonprintable
+    dense_sym_pua = "Document header text " + ("\uf0b7\uf0a7\uf0fc\uf0a8" * 10) + " end"
+    res_n1 = check_text_hygiene(dense_sym_pua)
+    assert res_n1.is_usable is False and "control_or_nonprintable" in res_n1.reasons
+
+    # N2. Sparse Symbol PUA inside low-alpha non-prose fails as control_or_nonprintable
+    low_alpha_sym = ("12345 67890 !@# $%^ " * 30) + ("\uf0b7" * 20) + " summary text here now ok"
+    res_n2 = check_text_hygiene(low_alpha_sym)
+    assert res_n2.is_usable is False and "control_or_nonprintable" in res_n2.reasons
+
+    # N3. Explicit caller max_control_ratio=0.0 overrides benign Symbol PUA allowance
+    res_n3 = check_text_hygiene(wingdings_prose, max_control_ratio=0.0)
+    assert res_n3.is_usable is False and "control_or_nonprintable" in res_n3.reasons
+
+    # N4. Hard C0 NUL bytes (>= 24) inside a long clean document STILL fail
+    long_base = "Clean regulatory oversight text discussing annual audit standards and compliance. " * 110
+    res_n4 = check_text_hygiene(long_base + ("\x00" * 24))
+    assert res_n4.is_usable is False and "control_or_nonprintable" in res_n4.reasons
+
+    # N5. Non-Symbol PUA (>= 24, outside 0xF020..0xF0FF) inside a long clean document STILL fail
+    res_n5 = check_text_hygiene(long_base + ("\ue001\ue002\ue003\ue004" * 6))
+    assert res_n5.is_usable is False and "control_or_nonprintable" in res_n5.reasons
+
+    # N6. Long clean document whose C1 ratio exceeds max_control_ratio (> 2%) STILL fails
+    res_n6 = check_text_hygiene(long_base + ("\x93" * 250))
+    assert res_n6.is_usable is False and "control_or_nonprintable" in res_n6.reasons
+
+    # N7. Long clean document whose mojibake ratio exceeds max_mojibake_ratio (> 3%) STILL fails
+    res_n7 = check_text_hygiene(long_base + ("\u00e2\u20ac\u0153" * 160))
+    assert res_n7.is_usable is False and "mojibake_spike" in res_n7.reasons
+
+    # N8. Short document (< 1500 non-space chars) with >= 12 mojibake hits STILL fails flat cap
+    short_moj = ("Quarterly policy review notes covering regional funding and staffing. " * 14) + ("\u00c3\u00a9" * 12)
+    res_n8 = check_text_hygiene(short_moj)
+    assert res_n8.is_usable is False and "mojibake_spike" in res_n8.reasons
+
+    # N9. Contiguous multi-char CID-broken Symbol-font words (run >= 3) fail both <= 5% and <= 2% (flat 24 cap)
+    cid_words = " ".join("".join(chr(0xF061 + ((i + j) % 26)) for j in range(7)) for i in range(28))
+    clean_4k = "Standard technical specification covering operational benchmarks and safety reviews. " * 50
+    res_n9 = check_text_hygiene(clean_4k + "\n\n" + cid_words)
+    assert res_n9.is_usable is False and "control_or_nonprintable" in res_n9.reasons
+    res_n9b = check_text_hygiene(clean_4k + ("\uf061" * 60))
+    assert res_n9b.is_usable is False and "control_or_nonprintable" in res_n9b.reasons
+    cid_words_20 = " ".join("".join(chr(0xF061 + ((i + j) % 26)) for j in range(7)) for i in range(20))
+    res_n9c = check_text_hygiene(long_base + "\n\n" + cid_words_20)
+    assert res_n9c.is_usable is False and "control_or_nonprintable" in res_n9c.reasons
+
+    # N10. Whitespace-diluted Symbol PUA fails (denominator is nonspace_chars, not total_chars)
+    ws_diluted = ("abcd " * 10) + ("\uf021" * 39) + (" " * 800)
+    res_n10 = check_text_hygiene(ws_diluted)
+    assert res_n10.is_usable is False and "control_or_nonprintable" in res_n10.reasons
+    res_n10b = check_text_hygiene("abcd\uf0b7\uf0b7" + (" " * 40), min_alpha_chars=1)
+    assert res_n10b.is_usable is False and "control_or_nonprintable" in res_n10b.reasons
+
+    # N11. Mixed hard binary corruption (n_hard_ctrl > 0) disables sym_pua_benign and flat-cap relaxation
+    short_mixed = (
+        ("Quarterly financial summary covering regional operations and annual budgets. " * 8)
+        + ("\x00" * 11)
+        + ("\uf0b7" * 30)
+    )
+    res_n11a = check_text_hygiene(short_mixed)
+    assert res_n11a.is_usable is False and "control_or_nonprintable" in res_n11a.reasons
+    res_n11b = check_text_hygiene(long_base + ("\x00" * 23) + ("\x93" * 150) + ("\uf0b7" * 450))
+    assert res_n11b.is_usable is False and "control_or_nonprintable" in res_n11b.reasons
+    res_n11c = check_text_hygiene(long_base + ("\x00" * 23) + ("\x93" * 150))
+    assert res_n11c.is_usable is False and "control_or_nonprintable" in res_n11c.reasons
+
+    # N12. NaN thresholds fail closed rather than silently disabling guards on long prose
+    res_n12a = check_text_hygiene(long_base + ("\uf0b7" * 500), max_control_ratio=float("nan"))
+    assert res_n12a.is_usable is False and "control_or_nonprintable" in res_n12a.reasons
+    res_n12b = check_text_hygiene(long_base + ("\u00e2\u20ac\u0153" * 500), max_mojibake_ratio=float("nan"))
+    assert res_n12b.is_usable is False and "mojibake_spike" in res_n12b.reasons
+
+    # N13. Indic combining marks (Mn/Mc) preserve alpha_ratio on clean Devanagari prose with isolated bullets while standalone marks fail
+    devanagari_line = "भारत सरकार की वार्षिक आर्थिक समीक्षा और आधारभूत संरचना विकास योजना का विस्तृत विवरण।"
+    devanagari = "\n".join(f"\uf0b7 {devanagari_line}" for _ in range(35))
+    res_hi = check_text_hygiene(devanagari)
+    assert res_hi.is_usable is True and res_hi.alpha_ratio >= 0.85 and res_hi.control_ratio == 0.0
+    res_comb_only = check_text_hygiene("\u0301" * 60)
+    assert res_comb_only.is_usable is False and "too_few_alpha_chars" in res_comb_only.reasons
+
+    # N14. 3-char mojibake triplets are counted by matched char length (~3.5% > 3.0% fails)
+    res_n14 = check_text_hygiene(long_base + ("\u00e2\u20ac\u0153" * 95))
+    assert res_n14.is_usable is False and "mojibake_spike" in res_n14.reasons
+
+
+def test_fs_muhs_outcome_eval_pep562_lazy_import_and_no_pyarrow_cpu() -> None:
+    """fs-muhs Part B: PEP 562 lazy outcome_eval/__init__.py keeps pure-stdlib submodules pyarrow-free and fast."""
+    for mod_name in (
+        "fast_shared.outcome_eval",
+        "fast_shared.outcome_eval.coding",
+        "fast_shared.outcome_eval.evidence",
+        "fast_shared.outcome_eval.qualification",
+        "fast_shared.outcome_eval.rank_aggregate",
+    ):
+        code = (
+            f"import sys, time\n"
+            f"sys.path.insert(0, {str(SHARED_SRC)!r})\n"
+            f"t0 = time.perf_counter()\n"
+            f"__import__({mod_name!r})\n"
+            f"dt_ms = (time.perf_counter() - t0) * 1000.0\n"
+            "banned = ('pyarrow', 'numpy', 'mlx', 'mlx.core', 'scipy', 'PIL', 'pandas')\n"
+            "loaded = [m for m in banned if m in sys.modules]\n"
+            "assert not loaded, f'Unexpected eager heavy imports for "
+            + mod_name
+            + ": {loaded}'\n"
+            "assert dt_ms < 250.0, f'Import too slow: {dt_ms:.2f} ms'\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"{mod_name} lazy isolation failed:\n{proc.stderr}\n{proc.stdout}"
+
+    # Blocking pyarrow must NOT break outcome_eval or rank_aggregate, while ALL 5 pyarrow-dependent
+    # submodules (both symbol exports and submodule attributes) raise informative optional-dep ImportError.
+    no_pa_code = (
+        f"import sys; sys.path.insert(0, {str(SHARED_SRC)!r})\n"
+        "sys.modules['pyarrow'] = None\n"
+        "sys.modules['pyarrow.ipc'] = None\n"
+        "sys.modules['pyarrow.parquet'] = None\n"
+        "import fast_shared.outcome_eval as oe\n"
+        "import fast_shared.outcome_eval.rank_aggregate as ra\n"
+        "assert oe.rank_aggregate is ra\n"
+        "assert 'rank_aggregate' in dir(oe)\n"
+        "res = ra.raw_borda_rank_scores([[0.9, 0.8], [0.7, 0.6]], model_names=('a', 'b'))\n"
+        "assert res.ranking == ('a', 'b')\n"
+        "for attr in (\n"
+        "    'load_banking77',\n"
+        "    'evaluate_clinc_two_stage',\n"
+        "    'load_us_gov_ocr',\n"
+        "    'DEFAULT_HARDEST_MANIFEST_FILENAME',\n"
+        "    'PTQ_DEFAULT_BATCH_SIZE',\n"
+        "    'decisions',\n"
+        "    'gov_corpora',\n"
+        "    'hardest',\n"
+        "    'hub_loader',\n"
+        "    'ptq_freerun',\n"
+        "):\n"
+        "    try:\n"
+        "        getattr(oe, attr)\n"
+        "        raise AssertionError(f'Expected ImportError for {attr} when pyarrow is absent')\n"
+        "    except ImportError as exc:\n"
+        "        assert 'requires an optional dependency' in str(exc), f'{attr}: {exc}'\n"
+    )
+    proc_pa = subprocess.run([sys.executable, "-B", "-c", no_pa_code], capture_output=True, text=True, check=False)
+    assert proc_pa.returncode == 0, f"no-pyarrow check failed:\n{proc_pa.stderr}\n{proc_pa.stdout}"
+
+    # All public __all__ exports and aliased PTQ_DEFAULT_BATCH_SIZE resolve identically
+    import fast_shared.outcome_eval as oe
+
+    assert len(oe.__all__) >= 318
+    for sym in oe.__all__:
+        _ = getattr(oe, sym)
+    assert oe.PTQ_DEFAULT_BATCH_SIZE == oe.ptq_freerun.DEFAULT_BATCH_SIZE
+    with pytest.raises(AttributeError):
+        _ = oe._nonexistent_symbol_fs_muhs

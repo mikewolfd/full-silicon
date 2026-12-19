@@ -1,5 +1,29 @@
-"""Subprocess-isolated idle-UMA auto-eviction and single-flight reload manager."""
+"""Subprocess-isolated idle-UMA auto-eviction and single-flight reload manager (`fs-sgzx` Part B).
 
+Why subprocess isolation is mandatory on macOS Apple Silicon:
+  Empirical 5-cycle verification on M4 Pro (macOS 26.6, MLX 0.32.4, Gemma-4 E2B 4-bit;
+  `scratch/steal_competitors/p2_rolling_sse/receipt.json` & `subproc_idle_receipt.json`)
+  proved that in-process ``engine.close() + clear_mlx_arena(0) + gc.collect()`` zeroes
+  MLX's internal counters (``mlx_active_mb = 0.0``, ``mlx_cache_mb = 0.0``), yet macOS
+  ``IOAccelerator`` / Metal heaps retain ``3.2-3.6 GiB`` in OS ``phys_footprint``
+  (``< 16%`` recovery) and leak ``+386 MiB`` ``phys_footprint`` / ``+479 MiB`` RSS across
+  5 reload cycles.
+
+  Hosting the inference engine inside a killable worker subprocess controlled by a
+  lightweight parent manager (``~45 MiB`` idle footprint, zero top-level MLX import)
+  lets the XNU kernel destroy the entire Mach task and ``IOAccelerator`` Metal heap upon
+  idle worker exit:
+    - ``98.78%`` UMA recovery (``3,769.67 MiB`` active -> ``45.84 MiB`` idle)
+    - ``0.09 MiB`` 5-cycle parent footprint drift (``17.81 MiB`` active drift)
+    - ``1.6248 s`` P50 cold respawn + warmup
+    - ``100%`` bit-exact greedy SHA-256 parity, ``0`` zombie workers, ``0.0 MiB`` swap delta
+
+IPC framing:
+  The worker entrypoint (``python -m fast_shared.idle_evict --factory <module:qualname>``)
+  redirects normal ``sys.stdout`` to ``sys.stderr`` after capturing the original pipe and
+  emits every JSON control/data frame prefixed with ``_IPC_MARKER``. Stray prints or
+  library warnings from MLX/HuggingFace tokenizers can never corrupt IPC framing.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +31,7 @@ import argparse
 import atexit
 import collections
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass, field
 import importlib
 import inspect
@@ -278,6 +303,31 @@ def _discover_local_prefix_trees(engine: Any, rolling_dispatcher: Any = None) ->
     return found
 
 
+def _tree_has_live_ram_pin_unlocked(tree: Any, first_chunk_key: str) -> bool:
+    """Return True if `tree` holds an unexpired in-RAM pin anchored at `first_chunk_key`."""
+    pinned_entries = getattr(tree, "_pinned_entries", None)
+    if not isinstance(pinned_entries, Mapping) or not pinned_entries:
+        return False
+    nodes = getattr(tree, "_nodes", None)
+    now_fn = getattr(tree, "_now_fn", None)
+    now: float | None = None
+    if callable(now_fn):
+        try:
+            now = float(now_fn())
+        except Exception:
+            now = None
+    for key, entry in pinned_entries.items():
+        if getattr(entry, "first_chunk_key", None) != first_chunk_key:
+            continue
+        if isinstance(nodes, Mapping) and key not in nodes:
+            continue
+        exp = getattr(entry, "expires_at_mono", None)
+        if now is not None and exp is not None and now >= float(exp):
+            continue
+        return True
+    return False
+
+
 def _flush_engine_prefix_trees(engine: Any, rolling_dispatcher: Any = None) -> int:
     """Best-effort flush all disk-backed PrefixTrees on `engine` before teardown (`0 ms` no-op if none)."""
     total_flushed = 0
@@ -336,6 +386,20 @@ class _SubprocessDiskStoreProxy:
     def pin_session(self, first_chunk_key: str, *, pinned: bool = True) -> bool:
         return self._manager.pin_session(first_chunk_key, pinned=pinned)
 
+    def is_pinned(self, first_chunk_key: str) -> bool:
+        st = self._manager.disk_pin_state(first_chunk_key)
+        return bool(st["is_pinned"]) if st is not None else False
+
+    def has_intact_chain_for_first_chunk(self, first_chunk_key: str) -> bool:
+        st = self._manager.disk_pin_state(first_chunk_key)
+        return bool(st["has_intact_chain"]) if st is not None else False
+
+    def disk_pin_state(self, first_chunk_key: str) -> dict[str, bool] | None:
+        return self._manager.disk_pin_state(first_chunk_key)
+
+    def unpin_if_unconsumed(self, first_chunk_key: str) -> bool:
+        return self._manager.unpin_if_unconsumed(first_chunk_key)
+
     def release_session(self, session_id: str, *, evict: bool = False) -> int:
         return self._manager.release_session(session_id, evict=evict)
 
@@ -388,6 +452,12 @@ class _SubprocessPrefixTreeProxy:
 
     def pin_session(self, tokens_or_key: Sequence[int] | str, *, pinned: bool = True) -> bool:
         return self._manager.pin_session(tokens_or_key, pinned=pinned)
+
+    def disk_pin_state(self, first_chunk_key: str) -> dict[str, bool] | None:
+        return self._manager.disk_pin_state(first_chunk_key)
+
+    def unpin_if_unconsumed(self, first_chunk_key: str) -> bool:
+        return self._manager.unpin_if_unconsumed(first_chunk_key)
 
     def release_session(self, session_id: str, *, evict: bool = False) -> int:
         return self._manager.release_session(session_id, evict=evict)
@@ -443,6 +513,9 @@ class _WorkerHandle:
     max_seq_len: int = 512
     ane_query_max_len: int = 512
     supports_dimensions: bool = False
+    default_enable_thinking: bool = False
+    default_thinking_budget: int = 0
+    default_reasoning_effort: str | None = None
     stdin_lock: threading.Lock = field(default_factory=threading.Lock)
     pending_lock: threading.Lock = field(default_factory=threading.Lock)
     pending: dict[int, queue.SimpleQueue[dict[str, Any]]] = field(default_factory=dict)
@@ -568,6 +641,27 @@ class SubprocessIdleEngineManager:
 
         self.ane_available: bool = False
         self.default_mode: str = "gpu"
+        raw_fk_det = self._factory_kwargs.get("default_enable_thinking")
+        if raw_fk_det is None:
+            raw_fk_det = self._factory_kwargs.get("enable_thinking")
+        self.default_enable_thinking: bool = bool(raw_fk_det) if isinstance(raw_fk_det, bool) else False
+        raw_fk_dtb = self._factory_kwargs.get("default_thinking_budget")
+        if raw_fk_dtb is None:
+            raw_fk_dtb = self._factory_kwargs.get("thinking_budget_tokens")
+        if raw_fk_dtb is None:
+            raw_fk_dtb = self._factory_kwargs.get("thinking_budget")
+        self.default_thinking_budget: int = (
+            int(raw_fk_dtb)
+            if isinstance(raw_fk_dtb, int) and not isinstance(raw_fk_dtb, bool) and raw_fk_dtb > 0
+            else 0
+        )
+        raw_fk_dre = self._factory_kwargs.get("default_reasoning_effort")
+        if raw_fk_dre is None:
+            raw_fk_dre = self._factory_kwargs.get("reasoning_effort")
+        self.default_reasoning_effort: str | None = (
+            raw_fk_dre.strip() if isinstance(raw_fk_dre, str) and raw_fk_dre.strip() else None
+        )
+        self._discovered_thinking_defaults: bool = False
         self._explicit_dim: int | None = int(dim) if dim is not None else None
         self._discovered_dim: int | None = None
         self._explicit_max_dim: int | None = int(max_dim) if max_dim is not None else None
@@ -984,6 +1078,20 @@ class SubprocessIdleEngineManager:
                 else self.ane_query_max_len
             ),
             supports_dimensions=bool(payload.get("supports_dimensions", self.supports_dimensions)),
+            default_enable_thinking=bool(payload.get("default_enable_thinking", self.default_enable_thinking)),
+            default_thinking_budget=(
+                int(payload["default_thinking_budget"])
+                if isinstance(payload.get("default_thinking_budget"), int)
+                and not isinstance(payload.get("default_thinking_budget"), bool)
+                and int(payload["default_thinking_budget"]) > 0
+                else 0
+            ),
+            default_reasoning_effort=(
+                payload["default_reasoning_effort"].strip()
+                if isinstance(payload.get("default_reasoning_effort"), str)
+                and payload["default_reasoning_effort"].strip()
+                else (self.default_reasoning_effort if "default_reasoning_effort" not in payload else None)
+            ),
             stderr_tail=stderr_tail,
             stderr_thread=stderr_thread,
         )
@@ -1263,6 +1371,10 @@ class SubprocessIdleEngineManager:
                         self._discovered_model_name = spawned.model_name
                         self.ane_available = spawned.ane_available
                         self.default_mode = spawned.default_mode
+                        self.default_enable_thinking = spawned.default_enable_thinking
+                        self.default_thinking_budget = spawned.default_thinking_budget
+                        self.default_reasoning_effort = spawned.default_reasoning_effort
+                        self._discovered_thinking_defaults = True
                         if spawned.dim is not None:
                             self._discovered_dim = spawned.dim
                         if spawned.max_dim is not None:
@@ -1543,9 +1655,84 @@ class SubprocessIdleEngineManager:
                     "pinned": bool(pinned),
                 },
             )
-            return bool(res.get("pinned", False))
+            if not isinstance(res, Mapping):
+                return False
+            raw_has_disk = res.get("has_disk_store")
+            if isinstance(raw_has_disk, bool):
+                with self._lock:
+                    self._has_disk_store_hint = raw_has_disk or (
+                        self._prefix_disk_dir is not None
+                    )
+            raw_pinned = res.get("pinned")
+            return raw_pinned if isinstance(raw_pinned, bool) else False
         finally:
             self._release_worker_lease(handle, touch_activity=True)
+
+    def disk_pin_state(self, first_chunk_key: str) -> dict[str, bool] | None:
+        """Query worker disk-pin and intact-chain status over IPC without spawning a cold worker (`fs-zwdc`)."""
+        if not first_chunk_key:
+            return None
+        handle = self._acquire_live_worker_lease_if_ready(touch_activity=False)
+        if handle is None:
+            return None
+        try:
+            res = self._run_rpc_on_handle(
+                handle,
+                "disk_pin_state",
+                {"first_chunk_key": str(first_chunk_key)},
+            )
+            if not isinstance(res, Mapping):
+                return None
+            raw_has_disk = res.get("has_disk_store")
+            if isinstance(raw_has_disk, bool):
+                with self._lock:
+                    self._has_disk_store_hint = raw_has_disk or (
+                        self._prefix_disk_dir is not None
+                    )
+            if raw_has_disk is False:
+                return {
+                    "is_pinned": False,
+                    "has_intact_chain": False,
+                    "has_disk_store": False,
+                }
+            raw_is_pinned = res.get("is_pinned")
+            raw_has_intact = res.get("has_intact_chain")
+            if not isinstance(raw_is_pinned, bool) or not isinstance(raw_has_intact, bool):
+                # Fail closed on missing/malformed worker fields so callers never enqueue a blind rollback.
+                return None
+            return {
+                "is_pinned": raw_is_pinned,
+                "has_intact_chain": raw_has_intact,
+                "has_disk_store": bool(raw_has_disk) if isinstance(raw_has_disk, bool) else True,
+            }
+        finally:
+            self._release_worker_lease(handle, touch_activity=False)
+
+    def unpin_if_unconsumed(self, first_chunk_key: str) -> bool:
+        """Atomically unpin `first_chunk_key` in the live worker only if no intact disk chain or RAM pin holds it (`fs-zwdc`)."""
+        if not first_chunk_key:
+            return False
+        handle = self._acquire_live_worker_lease_if_ready(touch_activity=False)
+        if handle is None:
+            return False
+        try:
+            res = self._run_rpc_on_handle(
+                handle,
+                "unpin_if_unconsumed",
+                {"first_chunk_key": str(first_chunk_key)},
+            )
+            if not isinstance(res, Mapping):
+                return False
+            raw_has_disk = res.get("has_disk_store")
+            if isinstance(raw_has_disk, bool):
+                with self._lock:
+                    self._has_disk_store_hint = raw_has_disk or (
+                        self._prefix_disk_dir is not None
+                    )
+            raw_unpinned = res.get("unpinned")
+            return raw_unpinned if isinstance(raw_unpinned, bool) else False
+        finally:
+            self._release_worker_lease(handle, touch_activity=False)
 
     def release_session(self, session_id: str, *, evict: bool = False) -> int:
         """Relay `PrefixTree.release_session(...)` over IPC if worker is live; clean 0 no-spawn when UNLOADED."""
@@ -1737,6 +1924,8 @@ class SubprocessIdleEngineManager:
         messages: Sequence[Mapping[str, Any]] | str,
         *,
         session_id: str | None = None,
+        cache_control: Mapping[str, Any] | None = None,
+        pin_session: bool | None = None,
         **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
         """Stream incremental token/delta dicts from the isolated worker subprocess.
@@ -1756,6 +1945,10 @@ class SubprocessIdleEngineManager:
             eff_kwargs = dict(kwargs)
             if session_id is not None:
                 eff_kwargs["session_id"] = session_id
+            if cache_control is not None:
+                eff_kwargs["cache_control"] = cache_control
+            if pin_session is not None:
+                eff_kwargs["pin_session"] = pin_session
             req_id, q = self._register_request(handle)
             self._send_command(
                 handle,
@@ -1826,20 +2019,36 @@ class SubprocessIdleEngineManager:
         messages: Sequence[Mapping[str, Any]] | str,
         *,
         session_id: str | None = None,
+        cache_control: Mapping[str, Any] | None = None,
+        pin_session: bool | None = None,
         **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
         """Alias for ``iter_generate_stream``."""
-        return self.iter_generate_stream(messages, session_id=session_id, **kwargs)
+        return self.iter_generate_stream(
+            messages,
+            session_id=session_id,
+            cache_control=cache_control,
+            pin_session=pin_session,
+            **kwargs,
+        )
 
     def generate_chat_stream(
         self,
         messages: Sequence[Mapping[str, Any]] | str,
         *,
         session_id: str | None = None,
+        cache_control: Mapping[str, Any] | None = None,
+        pin_session: bool | None = None,
         **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
         """OpenAI/Anthropic adapter-compatible streaming entrypoint."""
-        return self.iter_generate_stream(messages, session_id=session_id, **kwargs)
+        return self.iter_generate_stream(
+            messages,
+            session_id=session_id,
+            cache_control=cache_control,
+            pin_session=pin_session,
+            **kwargs,
+        )
 
     def generate_multimodal_batch(
         self,
@@ -2245,6 +2454,20 @@ def _run_worker_main(
             "model_name": str(getattr(engine, "model_name", "fast-subprocess-engine") or "fast-subprocess-engine"),
             "ane_available": bool(getattr(engine, "ane_available", False)),
             "default_mode": str(getattr(engine, "default_mode", "gpu") or "gpu"),
+            "default_enable_thinking": bool(getattr(engine, "default_enable_thinking", False)),
+            "default_thinking_budget": (
+                int(getattr(engine, "default_thinking_budget", 0))
+                if isinstance(getattr(engine, "default_thinking_budget", 0), int)
+                and not isinstance(getattr(engine, "default_thinking_budget", 0), bool)
+                and int(getattr(engine, "default_thinking_budget", 0)) > 0
+                else 0
+            ),
+            "default_reasoning_effort": (
+                getattr(engine, "default_reasoning_effort", None).strip()
+                if isinstance(getattr(engine, "default_reasoning_effort", None), str)
+                and getattr(engine, "default_reasoning_effort", None).strip()
+                else None
+            ),
             "dim": (int(raw_dim) if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) and raw_dim > 0 else None),
             "max_dim": (
                 int(raw_max_dim)
@@ -2313,8 +2536,9 @@ def _run_worker_main(
             return False
         raw_kw = req.get("kwargs") or {}
         backend = getattr(rolling_dispatcher, "backend", None)
-        if qwen_slot_backends and isinstance(backend, qwen_slot_backends) and callable(
-            getattr(engine, "generate_chat_stream", None)
+        if qwen_slot_backends and isinstance(backend, qwen_slot_backends) and (
+            callable(getattr(engine, "generate_chat_stream", None))
+            or callable(getattr(engine, "generate_batch", None))
         ):
             # Keep native grammar, tool parsing, two-pass thinking, stop-sequence,
             # speculative/suffix drafting, and PROUD adapter streams on the loading
@@ -2326,7 +2550,7 @@ def _run_worker_main(
             eff = raw_kw.get("reasoning_effort")
             if eff is not None and not (isinstance(eff, str) and eff.strip().lower() in ("off", "none", "skip")):
                 return False
-            for flag_key in ("enable_thinking", "speculative", "suffix_cascade"):
+            for flag_key in ("enable_thinking", "speculative", "suffix_cascade", "deer_early_exit", "budget_closure"):
                 flag_val = raw_kw.get(flag_key)
                 if flag_val is not None and flag_val is not False:
                     return False
@@ -2616,7 +2840,90 @@ def _run_worker_main(
                     if callable(ps_fn):
                         if bool(ps_fn(toks_or_key, pinned=pinned_flag)):
                             any_pinned = True
-                result = {"pinned": any_pinned, "tree_count": len(trees)}
+                meta = _prefix_meta()
+                result = {
+                    "pinned": any_pinned,
+                    "tree_count": len(trees),
+                    "has_disk_store": meta["has_disk_store"],
+                }
+            elif cmd == "disk_pin_state":
+                trees = _discover_local_prefix_trees(engine, rolling_dispatcher)
+                fkey = str(req.get("first_chunk_key") or "")
+                is_pinned = False
+                has_intact = False
+                if fkey:
+                    for tree in trees:
+                        ds = getattr(tree, "disk_store", None)
+                        if ds is None:
+                            continue
+                        ip_fn = getattr(ds, "is_pinned", None)
+                        if callable(ip_fn) and ip_fn(fkey):
+                            is_pinned = True
+                        hi_fn = getattr(ds, "has_intact_chain_for_first_chunk", None)
+                        if callable(hi_fn) and hi_fn(fkey):
+                            has_intact = True
+                meta = _prefix_meta()
+                result = {
+                    "is_pinned": is_pinned,
+                    "has_intact_chain": has_intact,
+                    "has_disk_store": meta["has_disk_store"],
+                    "tree_count": meta["count"],
+                }
+            elif cmd == "unpin_if_unconsumed":
+                trees = _discover_local_prefix_trees(engine, rolling_dispatcher)
+                fkey = str(req.get("first_chunk_key") or "")
+                unpinned_any = False
+                if fkey:
+                    ds_groups: dict[int, tuple[Any, list[Any]]] = {}
+                    for tree in trees:
+                        ds = getattr(tree, "disk_store", None)
+                        if ds is None:
+                            continue
+                        ds_id = id(ds)
+                        grp = ds_groups.get(ds_id)
+                        if grp is None:
+                            ds_groups[ds_id] = (ds, [tree])
+                        else:
+                            grp[1].append(tree)
+                    for ds, group_trees in ds_groups.values():
+                        ip_fn = getattr(ds, "is_pinned", None)
+                        hi_fn = getattr(ds, "has_intact_chain_for_first_chunk", None)
+                        ds_pin = getattr(ds, "pin_session", None)
+                        locks_by_id: dict[int, Any] = {}
+                        for t in group_trees:
+                            pt_lock = getattr(t, "_lock", None)
+                            if pt_lock is not None:
+                                locks_by_id[id(pt_lock)] = pt_lock
+                        fallback_trees: list[Any] = []
+                        was_pinned = False
+                        unpinned_this = False
+                        with contextlib.ExitStack() as lock_stack:
+                            for lid in sorted(locks_by_id):
+                                lock_stack.enter_context(locks_by_id[lid])
+                            if callable(hi_fn) and hi_fn(fkey):
+                                continue
+                            if any(_tree_has_live_ram_pin_unlocked(t, fkey) for t in group_trees):
+                                continue
+                            was_pinned = bool(ip_fn(fkey)) if callable(ip_fn) else True
+                            if callable(ds_pin):
+                                ds_pin(fkey, pinned=False)
+                                unpinned_this = True
+                                if not callable(ip_fn) or (was_pinned and not bool(ip_fn(fkey))):
+                                    unpinned_any = True
+                            else:
+                                fallback_trees = [
+                                    t for t in group_trees if callable(getattr(t, "pin_session", None))
+                                ]
+                        if not unpinned_this and fallback_trees:
+                            fallback_trees[0].pin_session(fkey, pinned=False)
+                            if not callable(ip_fn) or (was_pinned and not bool(ip_fn(fkey))):
+                                unpinned_any = True
+                meta = _prefix_meta()
+                result = {
+                    "unpinned": unpinned_any,
+                    "has_disk_store": meta["has_disk_store"],
+                    "tree_count": meta["count"],
+                }
             elif cmd == "release_session":
                 trees = _discover_local_prefix_trees(engine, rolling_dispatcher)
                 sid = str(req.get("session_id") or "")

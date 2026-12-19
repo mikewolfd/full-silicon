@@ -134,3 +134,4 @@ def test_boundary_tie_group_excluded_uniform_fallback_cpu() -> None:
     ti_t, tv_t, lse_t = gather_topk_stats_mlx(mx.array(tie_logits[None, :], dtype=mx.float32), temperature=0.6, top_k=128)
     assert try_sample_topk_row(ti_t[0], tv_t[0], float(lse_t[0]), nto, temperature=0.6, top_p=0.50, rng=np.random.default_rng(0)) is None
     assert try_sample_topk_row(ti_t[0], tv_t[0], float(lse_t[0]), nto, temperature=0.6, top_p=0.15, rng=np.random.default_rng(0)) == 0
+

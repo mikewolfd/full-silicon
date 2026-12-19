@@ -416,12 +416,13 @@ def test_reconcile_only_cancels_exact_active_owners(tmp_path, monkeypatch):
     def command(cmd, **kwargs):
         if cmd[1] == "cancel":
             cancelled.append(cmd[2])
+            return hw.subprocess.CompletedProcess(cmd, 0)
         else:
             return hw.subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
                 "running": True, "jobs": [job for job in jobs if job["job_id"] not in cancelled]}))
 
     monkeypatch.setattr(hw, "resolve_fast_worker_bin", lambda path: path / "fast-worker")
-    monkeypatch.setattr(hw.subprocess, "run", command)
+    monkeypatch.setattr(hw, "run_capture_in_group", command)
     assert hw.reconcile_jobs(tmp_path, {owner}, "test") == ["j1", "j2"]
     assert cancelled == ["j1", "j2"]
 
@@ -1025,7 +1026,7 @@ def test_offline_worker_cannot_confirm_cancellation(tmp_path, monkeypatch, offli
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(status))
 
     monkeypatch.setattr(hw, "resolve_fast_worker_bin", lambda path: path / "fast-worker")
-    monkeypatch.setattr(hw.subprocess, "run", command)
+    monkeypatch.setattr(hw, "run_capture_in_group", command)
     runner = DagRunner(load_dag_spec(manifest(), base_dir=tmp_path), backend=Backend(),
                        poll_interval_s=0.005, retry_backoff_base_s=0)
     summary = runner.run(install_signals=False)
@@ -1058,9 +1059,10 @@ def test_json_output_without_quiet_is_one_document(tmp_path, capsys):
     ]:
         assert main([*command, "--json"]) == 0
         assert json.loads(capsys.readouterr().out)[field]
-    for option in ("--watch", "--fw"):
-        assert main(["status", directory, "--json", option]) == 2
-        assert not capsys.readouterr().out
+    for options in (["--watch"], ["--watch", "--fw"]):
+        assert main(["status", directory, "--json", *options]) == 2
+        out, err = capsys.readouterr()
+        assert not out and "--watch" in err
 
 
 @pytest.mark.parametrize("field", [
@@ -1253,7 +1255,7 @@ def test_unconfirmed_cleanup_survives_offline_resume_and_manifest_replacement(tm
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"running": coordinator["online"], "jobs": jobs}))
 
     monkeypatch.setattr(hw, "resolve_fast_worker_bin", lambda path: path / "fast-worker")
-    monkeypatch.setattr(hw.subprocess, "run", command)
+    monkeypatch.setattr(hw, "run_capture_in_group", command)
     config = manifest()
     config["nodes"] = config["nodes"][:1]
     config["nodes"][0]["review_enabled"] = False

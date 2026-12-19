@@ -1,4 +1,4 @@
-
+"""Pure-CPU 10,000-trial exact Monte Carlo & 4-engine wiring tests for `fs-yoiv` Part C."""
 
 from __future__ import annotations
 

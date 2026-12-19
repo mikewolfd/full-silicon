@@ -1,4 +1,4 @@
-"""CPU regression tests for O(K) candidate grammar fallback in fast-ocr OvisOCR."""
+"""CPU regression tests for O(K) candidate grammar fallback in fast-ocr OvisOCR (`fs-9pxn`)."""
 
 from __future__ import annotations
 

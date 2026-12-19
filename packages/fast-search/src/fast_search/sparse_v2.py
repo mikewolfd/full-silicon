@@ -40,6 +40,7 @@ from .bm25_wire import (
     validate_doc_id_perm,
     write_sectioned_container,
 )
+from .codecs.adaptive_rescore import close_handles
 from .sparse import SparseInvertedIndex, _canonicalize_terms
 
 FSSP_V2_MAGIC: bytes = b"FSSP0002"
@@ -454,17 +455,10 @@ class SparseIndexV2:
         return base
 
     def close(self) -> None:
-        for attr in ("_postings_doc", "_postings_val"):
-            val = getattr(self, attr, None)
-            if isinstance(val, memoryview):
-                val.release()
-            setattr(self, attr, b"")
-        if self._mm is not None:
-            self._mm.close()
-            self._mm = None
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        """Close views, mapping and file; idempotent, and safe to retry after an interrupted close."""
+        close_handles(self._postings_doc, self._postings_val, self._mm, self._file)
+        self._postings_doc = self._postings_val = b""
+        self._mm = self._file = None
 
     def __enter__(self) -> SparseIndexV2:
         return self
@@ -529,10 +523,11 @@ class SparseIndexV2:
 
         mm: mmap_mod.mmap | None = None
         fp: Any | None = None
+        fp_handle: Any | None = None
         raw_mv: memoryview | None = None
         held_views: list[memoryview] = []
-        fp_handle, file_size = open_regular_file_nofollow(in_path)
         try:
+            fp_handle, file_size = open_regular_file_nofollow(in_path)
             for sname, meta in secs.items():
                 if int(meta["offset"]) + int(meta["nbytes"]) > file_size:
                     raise ValueError(f"Section {sname!r} exceeds file size in {in_path}")
@@ -665,22 +660,7 @@ class SparseIndexV2:
                 **kw,
             )
         except BaseException:
-            for mv in held_views:
-                try:
-                    mv.release()
-                except Exception:
-                    pass
-            if raw_mv is not None:
-                try:
-                    raw_mv.release()
-                except Exception:
-                    pass
-            if mm is not None:
-                mm.close()
-            if fp is not None:
-                fp.close()
-            elif not fp_handle.closed:
-                fp_handle.close()
+            close_handles(*held_views, raw_mv, mm, fp_handle)
             raise
 
     def _ensure_offline_gaps(self) -> np.ndarray:
@@ -1990,10 +1970,22 @@ class StaticLutExpander:
         query: str,
         base_terms: Sequence[tuple[int, float]] | Mapping[int, float],
         *,
-        max_terms: int = 64,
+        max_terms: int | None = 64,
     ) -> list[tuple[int, float]]:
-        """Expand `base_terms` with `LUT-max` subject to ALL 5 `fs-qtsb` SAFE-QE guards."""
-        canon_orig = _canonicalize_terms(base_terms, vocab_size=self.vocab_size, max_terms=max_terms)
+        """Expand `base_terms` with `LUT-max` subject to ALL 5 `fs-qtsb` SAFE-QE guards.
+
+        Never evicts original query terms: all valid canonical `base_terms` are preserved
+        verbatim (even when `len(base_terms) > max_terms` or on exact-identifier queries),
+        and only remaining budget up to `max_terms` (or up to `max_exp_terms` when
+        `max_terms is None`) is filled with top-weighted expansions.
+        """
+        if max_terms is not None:
+            mt = require_strict_int(max_terms, "max_terms")
+            if mt < 0:
+                raise ValueError(f"max_terms must be >= 0 or None, got {max_terms!r}")
+        else:
+            mt = None
+        canon_orig = _canonicalize_terms(base_terms, vocab_size=self.vocab_size, max_terms=None)
         if not canon_orig or not str(query or "").strip():
             return canon_orig
         # Guard 5: Exact numeric / code / ID pass-through sentinel
@@ -2005,8 +1997,8 @@ class StaticLutExpander:
         orig_map: dict[int, float] = {tid: w for tid, w in canon_orig}
         exp_cap = (
             self.max_exp_terms
-            if max_terms is None
-            else min(self.max_exp_terms, max(0, int(max_terms) - len(orig_map)))
+            if mt is None
+            else min(self.max_exp_terms, max(0, mt - len(orig_map)))
         )
         if exp_cap == 0:
             return canon_orig
@@ -2056,7 +2048,7 @@ class StaticLutExpander:
             w_final = ew * scale_exp
             if w_final > 0.0:
                 merged[tid] = w_final
-        return _canonicalize_terms(merged, vocab_size=self.vocab_size, max_terms=max_terms)
+        return _canonicalize_terms(merged, vocab_size=self.vocab_size, max_terms=None)
 
     def save(self, out_path: str | Path) -> Path:
         """Persist `StaticLutExpander` as a compact 64B-aligned `FSLUT001` binary file."""

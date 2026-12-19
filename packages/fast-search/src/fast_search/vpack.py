@@ -1,4 +1,4 @@
-"""Production `.vpack v3` compressed-domain retrieval codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, dense-only `e8q_c4`).
+"""Production `.vpack v3` compressed-domain retrieval codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`, dense-only `e8q_c4`).
 
 Dependency-light (`numpy` + lazy `mlx`) implementation of compressed-domain Dense and
 multi-vector `MaxSim` retrieval across Apple Silicon Metal GPU and portable NumPy CPU:
@@ -8,13 +8,19 @@ multi-vector `MaxSim` retrieval across Apple Silicon Metal GPU and portable NumP
   2. Two-sided Sabin-Gray DC-mean centering (`d' = d - mu`, `q' = q - mu`) via the exact
      unit-sphere identity:
          <q, d> = (1 - 0.5 * ||q - mu||^2) - 0.5 * ||d - mu||^2 + <q - mu, d - mu>
-  3. Selected `.vpack v3` codecs (`schemaVersion = "3"`, magic `RFVP0001`):
+  3. Four backward-compatible `.vpack v3` codecs (`schemaVersion = "3"`, magic `RFVP0001`):
      - `gw1b_fwht`: `~15.7x` vs FP16, Goemans-Williamson 1-bit `XOR+popcount` + register-resident
        `uint4` broadcast `MaxSim` kernel (`0 B` TG SRAM, `metal::fast::cos`, zero `D=1024` cliff).
      - `pq4d_c16`: `~16.0x` vs FP16, Homomorphic 4D-PQ `C=16` (`256 B` shared codebook, TG SRAM
        L2-folded ADC LUT `T[G, 16]`, zero multiplies in inner loop, Dense + `MaxSim`).
      - `e8_2b`: `~7.9x` vs FP16, `0 B` codebook Conway-Sloane algebraic `E8-2.0b` pure-register
        lattice decode (`Dense` + `MaxSim`).
+     - `l5_r4`: `~5.7x` vs FP16 (`~2.9x` smaller than `INT8`, `136 / 180 / 356 B` for
+       `384 / 512 / 1024D`), 32D `L_5` Zador-breaking lattice (`R=4`, `2.75 bpw` payload =
+       `11 uint32 / 128D` SoA with zero cross-word fields + separate FP16 `(scale, bias)` +
+       6-bit per-64D log-ratio sub-gain), delivering `+7.4 to +9.8 pp` Raw Stage-1 `R@10` over
+       `e8_2b` with zero-barrier Metal decode (`B_sep(reg)` / `A_once`) and fused `B2_4x2`/`B2_1x1`
+       Metal encoding (`28.6x` faster than `e8_2b` CPU).
 """
 
 from __future__ import annotations
@@ -22,7 +28,6 @@ from __future__ import annotations
 import atexit
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -48,6 +53,7 @@ from fast_search.backends.cpu import (
     e8_2b_score_dense_fastscan as e8_2b_score_dense_fastscan,
     e8_2b_score_maxsim_fastscan,
     e8_2b_topk_dense_fastscan,
+    exact_topk_rows,
     fp16_maxsim_rerank_candidates_fast,
     gw1b_1bq_maxsim_search_topk_fast,
     gw1b_1bq_score_dense as gw1b_1bq_score_dense,
@@ -57,6 +63,10 @@ from fast_search.backends.cpu import (
     gw1b_4bq_score_dense_fast,
     gw1b_4bq_score_maxsim_fast,
     gw1b_4bq_topk_dense_fast,
+    l5_r4_maxsim_search_topk_fastscan,
+    l5_r4_score_dense_fastscan as l5_r4_score_dense_fastscan,
+    l5_r4_score_maxsim_fastscan,
+    l5_r4_topk_dense_fastscan,
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_maxsim_search_topk_fastscan,
     pq4d_c16_score_dense_fastscan,
@@ -67,6 +77,7 @@ from fast_search.backends.cpu import (
 )
 from fast_search.index import (
     EMB2_Q512_QR_VECTOR_SPACE,
+    L5_R4_DEFAULT_COMPAND_MODE,
     VALID_VECTOR_SPACES,
     VectorSpace,
     _fn_accepts_kwarg,
@@ -187,6 +198,136 @@ from fast_search.codecs.gw1b import (  # noqa: F401
     quantize_query_4bit_planes_cpu,
     quantize_query_4bit_planes_mlx,
 )
+try:
+    from fast_search.codecs.l5 import (  # noqa: F401
+        L5R4AlphaMode,
+        L5R4CompandMode,
+        L5R4CompandSpec,
+        L5_DIM,
+        L5_R4_DEFAULT_ALPHA,
+        L5_R4_DEFAULT_ALPHA_MODE,
+        L5_R4_WORDS_PER_128D,
+        VALID_L5_R4_ALPHA_MODES,
+        VALID_L5_R4_COMPAND_MODES,
+        _L5_R4_COMPAND_SPECS,
+        _L5_R4_QTILED_DISPATCH_BY_DIM,
+        _L5_R4_QTILED_F4_HEADER,
+        _L5_R4_QTILED_MAX_TG_SRAM_BYTES,
+        _build_l5_r4_block_encoder_kernel,
+        _build_l5_r4_dense_kernel,
+        _build_l5_r4_dense_qtiled_kernel,
+        _build_l5_r4_dual_pack_finalize_kernel,
+        _build_l5_r4_encoder_header,
+        _build_l5_r4_pack_finalize_kernel,
+        _build_l5_r4_qtiled_header,
+        _build_l5_r4_query_header,
+        _build_l5_r4_warped_block_encoder_kernel,
+        _c_mask_to_rm_msg_np,
+        _encode_l5_r4_blocks_cpu,
+        _encode_l5_r4_blocks_multialpha_cpu,
+        _encode_l5_r4_warped_blocks_metal,
+        _fht_last_axis_np,
+        _finalize_l5_r4_dual_cpu,
+        _l5_gf32_mul,
+        _l5_gf32_pow,
+        _l5_gf32_trace,
+        _l5_popcount_u32,
+        _l5_r4_qtiled_dispatch,
+        _l5_vpack_tables,
+        _resolve_l5_compand_mode_for_codec,
+        dequantize_l5_r4,
+        encode_l5_r4,
+        l5_r4_compand_spec,
+        l5_r4_dense_batch_score_metal,
+        l5_r4_dense_score_metal,
+        l5_r4_score_dense_cpu,
+        l5_r4_shift_base,
+        l5_r4_subgain_lut,
+        l5_r4_words_per_vec,
+        pack_l5_r4_codes_np,
+        unpack_l5_r4_codes_np,
+        validate_l5_r4_alpha_mode,
+        validate_l5_r4_compand_mode,
+    )
+    _HAS_L5_CODEC = True
+except ImportError:
+    _HAS_L5_CODEC = False
+    VALID_L5_R4_COMPAND_MODES = frozenset({"none", "dg_55_75", "dg_65_75"})
+    L5R4CompandMode = Literal["none", "dg_55_75", "dg_65_75"]  # type: ignore[misc]
+    VALID_L5_R4_ALPHA_MODES = frozenset({"1a", "4a"})
+    L5R4AlphaMode = Literal["1a", "4a"]  # type: ignore[misc]
+    L5R4CompandSpec = Any  # type: ignore[misc,assignment]
+    L5_DIM = 32
+    L5_R4_WORDS_PER_128D = 11
+    L5_R4_DEFAULT_ALPHA = 3.65
+    L5_R4_DEFAULT_ALPHA_MODE = "1a"  # type: ignore[assignment]
+    _L5_R4_COMPAND_SPECS: dict[str, Any] = {}
+    _L5_R4_QTILED_DISPATCH_BY_DIM: dict[int, Any] = {}
+    _L5_R4_QTILED_F4_HEADER = ""
+    _L5_R4_QTILED_MAX_TG_SRAM_BYTES = 0
+
+    def _l5_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise ImportError("fast_search.codecs.l5 (l5_r4 codec) is not included in this build")
+
+    _build_l5_r4_block_encoder_kernel = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_dense_kernel = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_dense_qtiled_kernel = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_dual_pack_finalize_kernel = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_encoder_header = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_pack_finalize_kernel = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_qtiled_header = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_query_header = _l5_unavailable  # type: ignore[assignment]
+    _build_l5_r4_warped_block_encoder_kernel = _l5_unavailable  # type: ignore[assignment]
+    _c_mask_to_rm_msg_np = _l5_unavailable  # type: ignore[assignment]
+    _encode_l5_r4_blocks_cpu = _l5_unavailable  # type: ignore[assignment]
+    _encode_l5_r4_blocks_multialpha_cpu = _l5_unavailable  # type: ignore[assignment]
+    _encode_l5_r4_warped_blocks_metal = _l5_unavailable  # type: ignore[assignment]
+    _fht_last_axis_np = _l5_unavailable  # type: ignore[assignment]
+    _finalize_l5_r4_dual_cpu = _l5_unavailable  # type: ignore[assignment]
+    _l5_gf32_mul = _l5_unavailable  # type: ignore[assignment]
+    _l5_gf32_pow = _l5_unavailable  # type: ignore[assignment]
+    _l5_gf32_trace = _l5_unavailable  # type: ignore[assignment]
+    _l5_popcount_u32 = _l5_unavailable  # type: ignore[assignment]
+    _l5_r4_qtiled_dispatch = _l5_unavailable  # type: ignore[assignment]
+    _l5_vpack_tables = _l5_unavailable  # type: ignore[assignment]
+    def validate_l5_r4_compand_mode(compand_mode: str) -> L5R4CompandMode:
+        if not isinstance(compand_mode, str) or compand_mode not in VALID_L5_R4_COMPAND_MODES:
+            raise ValueError(
+                f"Unsupported l5_r4 compand_mode {compand_mode!r}; expected one of {sorted(VALID_L5_R4_COMPAND_MODES)}"
+            )
+        return str(compand_mode)  # type: ignore[return-value]
+
+    def _resolve_l5_compand_mode_for_codec(
+        raw_codec: VPackV3Codec,
+        l5_compand_mode: str | None,
+    ) -> L5R4CompandMode:
+        if l5_compand_mode is None:
+            return L5_R4_DEFAULT_COMPAND_MODE if raw_codec == "l5_r4" else "none"
+        eff = validate_l5_r4_compand_mode(l5_compand_mode)
+        if raw_codec != "l5_r4" and eff != "none":
+            raise ValueError(
+                f"l5_compand_mode={eff!r} is only valid for codec='l5_r4', got codec={raw_codec!r}"
+            )
+        return eff
+
+    def validate_l5_r4_alpha_mode(alpha_mode: str) -> L5R4AlphaMode:
+        if not isinstance(alpha_mode, str) or alpha_mode not in VALID_L5_R4_ALPHA_MODES:
+            raise ValueError(
+                f"Unsupported l5_r4 alpha_mode {alpha_mode!r}; expected one of {sorted(VALID_L5_R4_ALPHA_MODES)}"
+            )
+        return alpha_mode  # type: ignore[return-value]
+
+    dequantize_l5_r4 = _l5_unavailable  # type: ignore[assignment]
+    encode_l5_r4 = _l5_unavailable  # type: ignore[assignment]
+    l5_r4_compand_spec = _l5_unavailable  # type: ignore[assignment]
+    l5_r4_dense_batch_score_metal = _l5_unavailable  # type: ignore[assignment]
+    l5_r4_dense_score_metal = _l5_unavailable  # type: ignore[assignment]
+    l5_r4_score_dense_cpu = _l5_unavailable  # type: ignore[assignment]
+    l5_r4_shift_base = _l5_unavailable  # type: ignore[assignment]
+    l5_r4_subgain_lut = _l5_unavailable  # type: ignore[assignment]
+    l5_r4_words_per_vec = _l5_unavailable  # type: ignore[assignment]
+    pack_l5_r4_codes_np = _l5_unavailable  # type: ignore[assignment]
+    unpack_l5_r4_codes_np = _l5_unavailable  # type: ignore[assignment]
 from fast_search.codecs import packed10 as _vpack_packed10
 from fast_search.codecs import pq4d_builder as _vpack_pq4d_builder
 from fast_search.codecs.grouped9 import Grouped9, PACKED_TYPES
@@ -195,6 +336,7 @@ from fast_search.codecs.pq4d import (  # noqa: F401
     _build_pq4d_c16_dense_kernel,
     _build_pq4d_c16_dense_qtiled_kernel,
     _build_pq4d_c16_maxsim_kernel,
+    _pq4d_flat_grid_device,
     _build_pq4d_c16_maxsim_q8_kernel,
     _build_pq4d_c16_maxsim_lut_kernel,
     _build_pq4d_dequant_f16_kernel,
@@ -219,10 +361,21 @@ from fast_search.codecs.adaptive_rescore import (  # noqa: F401
     adaptive_grouped9_rerank_fast,
     adaptive_maxsim_fp16_rerank_fast,
     adaptive_packed10_rerank_fast,
+    close_handles,
     compute_pq4d_sigma_u8,
     is_adaptive_rescore_eligible,
     validate_rescore_width_z,
 )
+
+def __getattr__(name: str) -> Any:
+    if name == "_L5_METAL_ENC_HEADER_CACHE":
+        try:
+            from fast_search.codecs import l5 as _vpack_l5
+        except ImportError as exc:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+        return _vpack_l5._L5_METAL_ENC_HEADER_CACHE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 VPACK_MAGIC: bytes = b"RFVP0001"
 VPACK_V2_SCHEMA_VERSION: str = "2"
@@ -557,8 +710,16 @@ def resolve_v3_codec(
     codec: str,
     *,
     use_metal: bool | Literal["auto"] | None = "auto",
+    fallback_to_e8: bool = False,
 ) -> VPackV3Codec:
+    """Validate `codec` and optionally fall back from `l5_r4` to `e8_2b` on CPU-only hosts.
+
+    When `fallback_to_e8=True` and Metal GPU is unavailable (or `use_metal=False`), `l5_r4`
+    cleanly degrades to `e8_2b` for fast CPU-only builds while keeping `l5_r4` on Metal GPUs.
+    """
     eff = validate_v3_codec(codec)
+    if eff == "l5_r4" and fallback_to_e8 and _resolve_use_metal(use_metal) is None:
+        return "e8_2b"
     return eff
 
 
@@ -1622,11 +1783,20 @@ def _pq4d_q8_flat_grid(mx: Any, dim: int, batch: int, slabs: int) -> bool:
     # Use the actual chunk after scratch limiting. Small grids favor the original launch.
     if dim != 1024 or batch < 8 or slabs < 1024 or slabs * batch * 128 >= 2**31:
         return False
-    # The short-query win is chip-specific. Architecture IDs also match untested variants.
-    try:
-        return mx.device_info().get("device_name") in ("Apple M4 Pro", "Apple M5")
-    except (AttributeError, RuntimeError, TypeError):
+    return _pq4d_flat_grid_device(mx, include_m4pro_default=True)
+
+
+def _pq4d_q16_flat_grid(mx: Any, dim: int, batch: int, slabs: int) -> bool:
+    """Route `Q_CHUNK=16` MaxSim chunks to the query-serial 1D grid (`fs-6pnc`).
+
+    Each query reads a 128-256 KiB LUT at D=512..1024. Paired Base M5 screens (`paired_valid=True`)
+    measured 1.03x-1.61x at 2-8 queries and 1.68x-5.64x at 16-64 over 256 or more document slabs;
+    one query is neutral and dimensions below 512 were not measured. M4 Pro stays opt-in via
+    `FAST_SILICON_PQ4D_FLAT_GRID_M4PRO=1` until quiet M4 Pro paired certification completes.
+    """
+    if not 512 <= dim <= 1024 or batch < 2 or slabs < 256 or slabs * batch * 128 >= 2**31:
         return False
+    return _pq4d_flat_grid_device(mx)
 
 
 def pq4d_c16_maxsim_score_metal(
@@ -1678,11 +1848,12 @@ def pq4d_c16_maxsim_score_metal(
     for q0 in range(0, n_q, q_batch_cap):
         q1 = min(q0 + q_batch_cap, n_q)
         b_q = q1 - q0
-        flat_grid = q_tile == 8 and _pq4d_q8_flat_grid(mx, dim, b_q, n_tg)
         if q_tile == 8:
+            flat_grid = _pq4d_q8_flat_grid(mx, dim, b_q, n_tg)
             kern = _build_pq4d_c16_maxsim_q8_kernel(dim, use_sb, agg_max, flat_grid=flat_grid)
         else:
-            kern = _build_pq4d_c16_maxsim_kernel(dim, use_sb, agg_max)
+            flat_grid = _pq4d_q16_flat_grid(mx, dim, b_q, n_tg)
+            kern = _build_pq4d_c16_maxsim_kernel(dim, use_sb, agg_max, flat_grid=flat_grid)
         grid = (n_tg * 128 * b_q, 1, 1) if flat_grid else (n_tg * 128, b_q, 1)
         acc: Any | None = None
         for st in range(0, total_q, q_tile):
@@ -2177,6 +2348,513 @@ def rerank_dense_fp16_batch_metal(
     return scores
 
 
+def _desc_key32_mlx(mx: Any, scores: Any) -> Any:
+    """Device twin of `desc_score_key_u32`: ascending uint32 order is `np.lexsort(-score)` order."""
+    u32 = mx.uint32
+    bits = scores.view(u32)
+    mag = bits & mx.array(0x7FFFFFFF, dtype=u32)
+    key = mx.where(bits > mx.array(0x80000000, dtype=u32), bits, mx.array(0x7FFFFFFF, dtype=u32) - mag)
+    return mx.where(mag > mx.array(0x7F800000, dtype=u32), mx.array(0xFFFFFFFF, dtype=u32), key)
+
+
+# Final ordered top-K on the GPU for batched search (`fs-n7un` Parts B/C).
+# "kernel" (single-load register-sorted simdgroup / 48-96 B TG-SRAM Metal
+# kernel) is the default; "off" keeps host `exact_topk_rows` and "mlx" runs
+# packed uint64 keys + `mx.argsort`.
+FINAL_TOPK_METAL: str = "kernel"
+FINAL_TOPK_METAL_MIN_ROWS: int = 1
+_FINAL_TOPK_METAL_MAX_K: int = 64
+# Cap default kernel dispatch to the register-resident layouts (R <= 1024); larger R uses
+# O(K*R) streaming scans (`m0`) so default calls fall back to O(R + K log K) host `exact_topk_rows`.
+FINAL_TOPK_METAL_MAX_COLS: int = 1024
+_INVALID_ID_U32: int = 0xFFFFFFFF
+
+_FINAL_TOPK_METAL_HEADER: str = r"""
+// Ascending order == np.lexsort(-score) order: -0.0 ties +0.0, every NaN last.
+inline uint vpack_desc_key32(float x) {
+    const uint b = as_type<uint>(x);
+    const uint mag = b & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u) return 0xFFFFFFFFu;
+    return (b > 0x80000000u) ? b : (0x7FFFFFFFu - mag);
+}
+
+inline bool vpack_key_less(uint ah, uint al, uint ap, uint bh, uint bl, uint bp) {
+    return ah < bh || (ah == bh && (al < bl || (al == bl && ap < bp)));
+}
+
+inline bool vpack_pair_less(ulong ak, uint ap, ulong bk, uint bp) {
+    return ak < bk || (ak == bk && ap < bp);
+}
+
+inline void vpack_cswap(thread ulong &ak, thread uint &ap, thread ulong &bk, thread uint &bp) {
+    if (vpack_pair_less(bk, bp, ak, ap)) {
+        const ulong tk = ak; ak = bk; bk = tk;
+        const uint tp = ap; ap = bp; bp = tp;
+    }
+}
+"""
+
+
+def _final_topk_layout(n_cols: int) -> tuple[int, int]:
+    """Return `(threadgroup_size, items_per_thread)` for a row of `n_cols` candidates.
+
+    `items_per_thread in (1, 2, 4)` caches the row in registers with one coalesced
+    load and sorts locally (`0 B` TG-SRAM for `tg=32`, `48 B` ping-pong for
+    `tg=64`, `96 B` ping-pong for `tg=128`, `192 B` ping-pong for `tg=256`).
+    `items_per_thread == 0` streams arbitrary `n_cols > 1024` across 4 simdgroups.
+    """
+    if n_cols <= 32:
+        return 32, 1
+    if n_cols <= 64:
+        return 32, 2
+    if n_cols <= 128:
+        return 32, 4
+    if n_cols <= 256:
+        return 64, 4
+    if n_cols <= 512:
+        return 128, 4
+    if n_cols <= 1024:
+        return 256, 4
+    return 128, 0
+
+
+@lru_cache(maxsize=128)
+def _build_final_topk_kernel(
+    k: int,
+    tg_size: int,
+    items_per_thread: int,
+    *,
+    drop_invalid: bool,
+    signed_ids: bool,
+    pos_ids: bool,
+    stage1_nan_first: bool = False,
+    out_i64: bool = False,
+) -> Any:
+    """Emit the `k` smallest `(score key, id key, column)` triples per row in order.
+
+    Matches per-row `np.lexsort((ids, -scores))[:k]` (stable on exact
+    duplicates via the column). `items_per_thread in (1, 2, 4)` performs a
+    single coalesced load per candidate into sorted scalar registers (zero
+    repeat global scans, zero stack spill); `items_per_thread == 0` streams
+    rows wider than 1024. With `stage1_nan_first`, rows containing NaNs match
+    the IVF Stage-1 `argpartition` (NaN ranked first) followed by host
+    `lexsort` (NaN ranked last) in a single pass with zero extra TG-SRAM.
+    """
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_sg = tg_size // 32
+    id_of = "(j)" if pos_ids else "uint(ids[base + (j)])"
+    keep = "id != 0xFFFFFFFFu" if drop_invalid else "true"
+    pad_id = "-1L" if out_i64 else "0xFFFFFFFFu"
+    if out_i64:
+        out_id_expr = "long(int(x))" if signed_ids else "long(x)"
+    else:
+        out_id_expr = "(x)"
+
+    tg_decl = (
+        f"    threadgroup uint tg_h[{2 * n_sg}];\n"
+        f"    threadgroup uint tg_l[{2 * n_sg}];\n"
+        f"    threadgroup uint tg_p[{2 * n_sg}];\n"
+        if n_sg > 1
+        else ""
+    )
+
+    if n_sg > 1:
+        reduce_sg = f"""
+        const uint bank = (t & 1u) * {n_sg}u;
+        if (lane == 0u) {{
+            tg_h[bank + sg] = b_h;
+            tg_l[bank + sg] = b_l;
+            tg_p[bank + sg] = b_p;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint w_h = tg_h[bank], w_l = tg_l[bank], w_p = tg_p[bank];
+        for (uint s = 1u; s < {n_sg}u; ++s) {{
+            const uint sh = tg_h[bank + s], sl = tg_l[bank + s], sp = tg_p[bank + s];
+            if (vpack_key_less(sh, sl, sp, w_h, w_l, w_p)) {{
+                w_h = sh;
+                w_l = sl;
+                w_p = sp;
+            }}
+        }}"""
+        nan_reduce = f"""
+        uint sg_nan = simd_sum(local_nan);
+        uint sg_val = simd_sum(local_val);
+        if (lane == 0u) {{
+            tg_h[sg] = sg_nan;
+            tg_l[sg] = sg_val;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tot_nan = 0u, tot_val = 0u;
+        for (uint s = 0u; s < {n_sg}u; ++s) {{
+            tot_nan += tg_h[s];
+            tot_val += tg_l[s];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);"""
+    else:
+        reduce_sg = (
+            "\n        const uint w_h = b_h, w_l = b_l, w_p = b_p;"
+            if items_per_thread == 0
+            else "\n        const uint w_p = b_p;"
+        )
+        nan_reduce = """
+        const uint tot_nan = simd_sum(local_nan);
+        const uint tot_val = simd_sum(local_val);"""
+
+    simd_min = """
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const uint o_h = simd_shuffle_xor(b_h, off);
+            const uint o_l = simd_shuffle_xor(b_l, off);
+            const uint o_p = simd_shuffle_xor(b_p, off);
+            if (vpack_key_less(o_h, o_l, o_p, b_h, b_l, b_p)) {
+                b_h = o_h;
+                b_l = o_l;
+                b_p = o_p;
+            }
+        }"""
+
+    emit_or_pad = f"""
+        if (w_p == EMPTY_P) {{
+            if (tid == 0u) {{
+                for (uint u = t; u < K; ++u) {{
+                    out_ids[obase + u] = {pad_id};
+                    out_scores[obase + u] = -1e30f;
+                }}
+            }}
+            return;
+        }}
+        if (tid == 0u) {{
+            out_ids[obase + t] = OUT_ID(ID_OF(w_p));
+            out_scores[obase + t] = scores[base + w_p];
+        }}"""
+
+    if items_per_thread > 0:
+        m_items = items_per_thread
+        decls = "\n".join(
+            f"    ulong k{i} = EMPTY_K; uint p{i} = EMPTY_P;" for i in range(m_items)
+        )
+        nan_init = "    uint local_nan = 0u, local_val = 0u;" if stage1_nan_first else ""
+        nan_acc = (
+            "\n                local_val += 1u;\n                if (h == 0xFFFFFFFFu) local_nan += 1u;"
+            if stage1_nan_first
+            else ""
+        )
+        loads = "\n".join(
+            f"""    {{
+        const uint j = tid + {i * tg_size}u;
+        if (j < R) {{
+            const uint id = ID_OF(j);
+            if ({keep}) {{
+                const uint h = vpack_desc_key32(scores[base + j]);
+                const uint l = ID_KEY(id);
+                k{i} = (ulong(h) << 32) | ulong(l);
+                p{i} = j;{nan_acc}
+            }}
+        }}
+    }}"""
+            for i in range(m_items)
+        )
+        if m_items == 1:
+            sort_net = ""
+            pop_stmt = "k0 = EMPTY_K; p0 = EMPTY_P;"
+        elif m_items == 2:
+            sort_net = "    vpack_cswap(k0, p0, k1, p1);"
+            pop_stmt = "k0 = k1; p0 = p1; k1 = EMPTY_K; p1 = EMPTY_P;"
+        elif m_items == 4:
+            sort_net = (
+                "    vpack_cswap(k0, p0, k1, p1);\n"
+                "    vpack_cswap(k2, p2, k3, p3);\n"
+                "    vpack_cswap(k0, p0, k2, p2);\n"
+                "    vpack_cswap(k1, p1, k3, p3);\n"
+                "    vpack_cswap(k1, p1, k2, p2);"
+            )
+            pop_stmt = (
+                "k0 = k1; p0 = p1; k1 = k2; p1 = p2; "
+                "k2 = k3; p2 = p3; k3 = EMPTY_K; p3 = EMPTY_P;"
+            )
+        else:
+            raise ValueError(f"Unsupported items_per_thread={m_items}")
+
+        if stage1_nan_first:
+            nan_setup = f"""
+    uint cut_to_nan = K;
+    {{{nan_reduce}
+        if (tot_nan > 0u && tot_val > K) {{
+            cut_to_nan = (tot_nan >= K) ? 0u : (K - tot_nan);
+        }}
+    }}"""
+            nan_discard = (
+                "        if (t == cut_to_nan) {\n"
+                + "\n".join(
+                    f"            if (uint(k0 >> 32) < 0xFFFFFFFFu) {{ {pop_stmt} }}"
+                    for _ in range(m_items)
+                )
+                + "\n        }"
+            )
+        else:
+            nan_setup = ""
+            nan_discard = ""
+
+        body = f"""{tg_decl}
+{decls}
+{nan_init}
+{loads}
+{sort_net}
+{nan_setup}
+    for (uint t = 0u; t < K; ++t) {{
+{nan_discard}
+        uint b_h = uint(k0 >> 32);
+        uint b_l = uint(k0);
+        uint b_p = p0;{simd_min}{reduce_sg}{emit_or_pad}
+        if (p0 == w_p) {{
+            {pop_stmt}
+        }}
+    }}"""
+    else:
+        if stage1_nan_first:
+            nan_setup = f"""
+    uint local_nan = 0u, local_val = 0u;
+    for (uint j = tid; j < R; j += {tg_size}u) {{
+        const uint id = ID_OF(j);
+        if (!({keep})) continue;
+        local_val += 1u;
+        if (vpack_desc_key32(scores[base + j]) == 0xFFFFFFFFu) local_nan += 1u;
+    }}
+    uint cut_to_nan = K;
+    {{{nan_reduce}
+        if (tot_nan > 0u && tot_val > K) {{
+            cut_to_nan = (tot_nan >= K) ? 0u : (K - tot_nan);
+        }}
+    }}
+    bool nan_only = false;"""
+            nan_switch = "        if (t == cut_to_nan) { nan_only = true; have_last = false; }\n"
+            nan_filter = "            if (nan_only && h != 0xFFFFFFFFu) continue;\n"
+        else:
+            nan_setup = ""
+            nan_switch = ""
+            nan_filter = ""
+
+        body = f"""{tg_decl}{nan_setup}
+    uint last_h = 0u, last_l = 0u, last_p = 0u;
+    bool have_last = false;
+    for (uint t = 0u; t < K; ++t) {{
+{nan_switch}        uint b_h = 0xFFFFFFFFu, b_l = 0xFFFFFFFFu, b_p = EMPTY_P;
+        for (uint j = tid; j < R; j += {tg_size}u) {{
+            const uint id = ID_OF(j);
+            if (!({keep})) continue;
+            const uint h = vpack_desc_key32(scores[base + j]);
+{nan_filter}            const uint l = ID_KEY(id);
+            const bool after = !have_last || vpack_key_less(last_h, last_l, last_p, h, l, j);
+            if (after && vpack_key_less(h, l, j, b_h, b_l, b_p)) {{
+                b_h = h;
+                b_l = l;
+                b_p = j;
+            }}
+        }}{simd_min}{reduce_sg}{emit_or_pad}
+        last_h = w_h;
+        last_l = w_l;
+        last_p = w_p;
+        have_last = true;
+    }}"""
+
+    src = f"""
+    #define ID_OF(j) {id_of}
+    #define ID_KEY(id) {"((id) ^ 0x80000000u)" if signed_ids else "(id)"}
+    #define OUT_ID(x) {out_id_expr}
+    constexpr ulong EMPTY_K = 0xFFFFFFFFFFFFFFFFULL;
+    constexpr uint EMPTY_P = 0xFFFFFFFFu;
+    constexpr uint K = {int(k)}u;
+    const uint R = uint(scores_shape[1]);
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t base = (size_t)row * R;
+    const size_t obase = (size_t)row * K;
+{body}
+    #undef ID_OF
+    #undef ID_KEY
+    #undef OUT_ID
+    """
+    tag = (
+        f"k{int(k)}_tg{tg_size}_m{items_per_thread}{'_drop' if drop_invalid else ''}"
+        f"{'_i32' if signed_ids else '_u32'}{'_pos' if pos_ids else ''}"
+        f"{'_s1' if stage1_nan_first else ''}{'_i64' if out_i64 else ''}"
+    )
+    return mx.fast.metal_kernel(
+        name=f"vpack_final_topk_f32_{tag}",
+        input_names=["scores"] if pos_ids else ["scores", "ids"],
+        output_names=["out_ids", "out_scores"],
+        header=_FINAL_TOPK_METAL_HEADER,
+        source=src,
+    )
+
+
+def _final_topk_mlx(
+    mx: Any,
+    scores: Any,
+    ids: Any | None,
+    k: int,
+    *,
+    drop_invalid: bool,
+    stage1_nan_first: bool = False,
+    out_i64: bool = False,
+) -> tuple[Any, Any]:
+    """MLX-primitive twin of `_build_final_topk_kernel` (packed uint64 keys, unique ids per row)."""
+    u32, u64 = mx.uint32, mx.uint64
+    n_rows, n_cols = int(scores.shape[0]), int(scores.shape[1])
+    signed = ids is not None and ids.dtype == mx.int32
+    if ids is None:
+        ids_u = mx.broadcast_to(mx.arange(n_cols, dtype=u32)[None, :], (n_rows, n_cols))
+        lo = ids_u
+    elif signed:
+        ids_u = ids.view(u32)
+        lo = ids_u ^ mx.array(0x80000000, dtype=u32)
+    else:
+        ids_u = ids.astype(u32)
+        lo = ids_u
+    hi = _desc_key32_mlx(mx, scores)
+    if drop_invalid:
+        # Map NaN from 0xFFFFFFFF to 0xFFFFFFFE (still > -inf = 0xFF800000) so valid
+        # (NaN, INT32_MAX) never collides with the 0xFFFFFFFFFFFFFFFF dropped-sentinel key.
+        hi = mx.where(hi == mx.array(0xFFFFFFFF, dtype=u32), mx.array(0xFFFFFFFE, dtype=u32), hi)
+    lo64 = lo.astype(u64)
+    last = mx.array(np.array(0xFFFFFFFFFFFFFFFF, dtype=np.uint64))
+    invalid = ids_u == mx.array(_INVALID_ID_U32, dtype=u32) if drop_invalid else None
+    key = (hi.astype(u64) << 32) | lo64
+    if invalid is not None:
+        key = mx.where(invalid, last, key)
+    pick = key
+    if stage1_nan_first:
+        pick = (mx.where(mx.isnan(scores), mx.array(0, dtype=u32), hi).astype(u64) << 32) | lo64
+        if invalid is not None:
+            pick = mx.where(invalid, last, pick)
+    if 4 * k < n_cols or stage1_nan_first:
+        part = mx.argpartition(pick, kth=k - 1, axis=-1)[:, :k] if k < n_cols else mx.argsort(pick, axis=-1)
+        order = mx.take_along_axis(part, mx.argsort(mx.take_along_axis(key, part, axis=-1), axis=-1), axis=-1)
+    else:
+        order = mx.argsort(key, axis=-1)[:, :k]
+    out_ids = mx.take_along_axis(ids_u, order, axis=-1)
+    out_sc = mx.take_along_axis(scores, order, axis=-1)
+    if drop_invalid:
+        is_inv = out_ids == mx.array(_INVALID_ID_U32, dtype=u32)
+        out_sc = mx.where(is_inv, mx.array(-1e30, dtype=scores.dtype), out_sc)
+        if out_i64:
+            valid_i64 = (out_ids.view(mx.int32) if signed else out_ids).astype(mx.int64)
+            out_ids = mx.where(is_inv, mx.array(-1, dtype=mx.int64), valid_i64)
+    elif out_i64:
+        out_ids = (out_ids.view(mx.int32) if signed else out_ids).astype(mx.int64)
+    return out_ids, out_sc
+
+
+def final_topk_metal(
+    mx: Any,
+    scores: Any,
+    ids: Any | None,
+    k: int,
+    *,
+    drop_invalid: bool = False,
+    stage1_nan_first: bool = False,
+    out_i64: bool = False,
+) -> tuple[Any, Any] | None:
+    """Device `(ids [Q, w], scores [Q, w])`, `w = min(k, R)`, in per-row `np.lexsort((ids, -scores))` order.
+
+    Returns `None` (caller keeps host `exact_topk_rows`) unless `FINAL_TOPK_METAL`
+    selects a device path and the batch passes its gates. `ids=None` means ids
+    are column positions; int32 ids order as signed. Ids must be unique per row
+    apart from `0xFFFFFFFF` sentinels, which `drop_invalid` removes and pads.
+    `stage1_nan_first` keeps the entries an IVF Stage-1 key partition would keep
+    (NaN first) before ordering them, as the Stage-1 + host-sort path does.
+    With `out_i64=True`, `ids` is emitted directly as `int64` with `-1` padding.
+    """
+    mode = FINAL_TOPK_METAL
+    if mode == "off" or scores.ndim != 2 or scores.dtype != mx.float32:  # guard: allow-fp32
+        return None
+    n_rows, n_cols = int(scores.shape[0]), int(scores.shape[1])
+    if ids is not None:
+        valid_id_dtypes = tuple(
+            t for t in (getattr(mx, "uint32", None), getattr(mx, "int32", None)) if t is not None
+        )
+        if ids.ndim != 2 or tuple(ids.shape) != (n_rows, n_cols) or ids.dtype not in valid_id_dtypes:
+            return None
+    width = min(int(k), n_cols)
+    if n_rows < FINAL_TOPK_METAL_MIN_ROWS or width <= 0 or width > _FINAL_TOPK_METAL_MAX_K:
+        return None
+    if mode == "mlx":
+        if getattr(mx, "uint32", None) is None or getattr(mx, "uint64", None) is None:
+            return None
+        return _final_topk_mlx(
+            mx,
+            scores,
+            ids,
+            width,
+            drop_invalid=drop_invalid,
+            stage1_nan_first=stage1_nan_first,
+            out_i64=out_i64,
+        )
+    if mode != "kernel":
+        raise ValueError(f"FINAL_TOPK_METAL must be 'off', 'kernel' or 'mlx', got {mode!r}")
+    if FINAL_TOPK_METAL_MAX_COLS > 0 and n_cols > FINAL_TOPK_METAL_MAX_COLS:
+        return None
+    if getattr(getattr(mx, "fast", None), "metal_kernel", None) is None:
+        return None
+    signed = ids is not None and ids.dtype == mx.int32
+    tg_size, items_per_thread = _final_topk_layout(n_cols)
+    kern = _build_final_topk_kernel(
+        width,
+        tg_size,
+        items_per_thread,
+        drop_invalid=drop_invalid,
+        signed_ids=signed,
+        pos_ids=ids is None,
+        stage1_nan_first=stage1_nan_first,
+        out_i64=out_i64,
+    )
+    inputs = [mx.contiguous(scores)] if ids is None else [mx.contiguous(scores), mx.contiguous(ids)]
+    out_ids, out_sc = kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(n_rows, width), (n_rows, width)],
+        output_dtypes=[mx.int64 if out_i64 else mx.uint32, mx.float32],
+        grid=(tg_size, n_rows, 1),
+        threadgroup=(tg_size, 1, 1),
+    )
+    return out_ids, out_sc
+
+
+def _final_topk_into(
+    mx: Any, scores: Any, ids: Any | None, k: int, out_idx: np.ndarray, out_sc: np.ndarray, rows: slice
+) -> bool:
+    """Write `final_topk_metal` results into `out_idx[rows]`/`out_sc[rows]`; False means run the host path."""
+    dev = final_topk_metal(mx, scores, ids, k)
+    if dev is None:
+        return False
+    mx.eval(*dev)  # guard: allow-eval
+    width = int(dev[0].shape[1])
+    out_idx[rows, :width] = np.asarray(dev[0], dtype=np.uint32).view(np.int32)
+    out_sc[rows, :width] = np.asarray(dev[1], dtype=np.float32)
+    return True
+
+
+def _topk_desc_by_id_metal(mx: Any, scores: Any, ids: Any, k: int) -> tuple[Any, Any]:
+    """Top-`k` of `[..., R]` scores ordered like `np.lexsort((ids, -scores))` on device (`fs-n7un`).
+
+    `mx.argsort(-scores)` leaves equal scores in arbitrary order, so tied
+    documents could swap or cross the `k` cut between runs. Ids are unique per
+    row, so one sort of `(score key << 32) | id` is a total order. Backends
+    without 64-bit integers (CPU test stubs) pre-sort by id and rely on a
+    stable score sort instead.
+    """
+    key = _desc_key32_mlx(mx, scores)
+    u64 = getattr(mx, "uint64", None)
+    if u64 is not None:
+        order = mx.argsort((key.astype(u64) << 32) | ids.astype(u64), axis=-1)[..., :k]
+    else:
+        by_id = mx.argsort(ids, axis=-1)
+        order = mx.take_along_axis(by_id, mx.argsort(mx.take_along_axis(key, by_id, axis=-1), axis=-1), axis=-1)
+        order = order[..., :k]
+    return mx.take_along_axis(ids, order, axis=-1), mx.take_along_axis(scores, order, axis=-1)
+
+
 def rerank_dense_fp16_metal(
     stage1_scores: Any,
     q_f16: Any,
@@ -2199,8 +2877,7 @@ def rerank_dense_fp16_metal(
         cand_idx = mx.arange(n, dtype=mx.uint32)
     q2 = q_f16[None, :] if q_f16.ndim == 1 else q_f16
     cand_scores = mx.matmul(docs_f16[cand_idx], q2.T).squeeze(-1).astype(mx.float32)  # guard: allow-fp32
-    order = mx.argsort(-cand_scores)[:eff_k]
-    return cand_idx[order], cand_scores[order]
+    return _topk_desc_by_id_metal(mx, cand_scores, cand_idx, eff_k)
 
 
 def rerank_maxsim_fp16_metal(
@@ -2309,9 +2986,7 @@ def rerank_maxsim_fp16_metal(
             if not sort_output and eff_k == eff_r:
                 chunk_d, chunk_s = cand_docs, cand_scores
             else:
-                order = mx.argsort(-cand_scores, axis=-1)[:, :eff_k]
-                chunk_d = mx.take_along_axis(cand_docs, order, axis=-1)
-                chunk_s = mx.take_along_axis(cand_scores, order, axis=-1)
+                chunk_d, chunk_s = _topk_desc_by_id_metal(mx, cand_scores, cand_docs, eff_k)
             if b_chunk < b_q:
                 mx.eval(chunk_d, chunk_s)  # guard: allow-eval
             out_d_chunks.append(chunk_d)
@@ -2348,8 +3023,7 @@ def rerank_maxsim_fp16_metal(
             mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
             mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
         )
-        order = mx.argsort(-cand_scores)[:eff_k]
-        return cand_docs[order], cand_scores[order]
+        return _topk_desc_by_id_metal(mx, cand_scores, cand_docs, eff_k)
     doc_inputs = doc_toks_f16.metal_buffers(mx) if grouped9 else (mx.contiguous(doc_toks_f16),)
     q_c = mx.contiguous(q_f16 if q_f16.dtype == mx.float16 else q_f16.astype(mx.float16))
     q_tile = 16 if total_q <= 16 else 32
@@ -2369,8 +3043,7 @@ def rerank_maxsim_fp16_metal(
     assert cand_scores is not None
     if not sort_output and eff_k == eff_r:
         return cand_docs, cand_scores
-    order = mx.argsort(-cand_scores)[:eff_k]
-    return cand_docs[order], cand_scores[order]
+    return _topk_desc_by_id_metal(mx, cand_scores, cand_docs, eff_k)
 
 
 _DEFAULT_RERANK_MAXSIM_FP16_METAL = rerank_maxsim_fp16_metal
@@ -2418,7 +3091,7 @@ def _select_topk_indices_2d_metal(
 
 @dataclass
 class CompressedVPackIndex:
-    """Compressed-domain retrieval index backing `.vpack v3` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, dense-only `e8q_c4`).
+    """Compressed-domain retrieval index backing `.vpack v3` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`, dense-only `e8q_c4`).
 
     Holds contiguous or zero-copy `mmap`-backed NumPy buffers and lazily caches Metal GPU
     mirrors when queried with `use_metal=True` (or `use_metal=None` on Apple Silicon GPU).
@@ -2436,6 +3109,7 @@ class CompressedVPackIndex:
     rerank_fp16: np.ndarray | None = None
     rerank_sidecar_name: str | None = None
     vector_space: str | None = None
+    l5_compand_mode: L5R4CompandMode = "none"
     rerank_packed10: _vpack_packed10.Packed10 | None = None
     rerank_grouped9: Grouped9 | None = None
     sigma_u8: np.ndarray | None = None
@@ -2460,6 +3134,11 @@ class CompressedVPackIndex:
             )
         self.dim = validate_v3_dim(self.dim)
         self.vector_space = validate_vector_space(self.vector_space, dim=self.dim)
+        self.l5_compand_mode = validate_l5_r4_compand_mode(self.l5_compand_mode)
+        if self.codec != "l5_r4" and self.l5_compand_mode != "none":
+            raise ValueError(
+                f"l5_compand_mode={self.l5_compand_mode!r} is only valid for codec='l5_r4', got codec={self.codec!r}"
+            )
         if self.codec == "e8q_c4":
             if self.doc_offsets_i32 is not None:
                 raise ValueError("e8q_c4 supports dense indexes only")
@@ -2821,6 +3500,10 @@ class CompressedVPackIndex:
         include_rerank_fp16: bool = True,
         rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
         pq_iters: int = 12,
+        l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
+        l5_compand_mode: L5R4CompandMode | None = None,
+        l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
+        fallback_to_e8: bool = False,
         use_metal: bool | Literal["auto"] | None = "auto",
         e8_fused_encode: bool = False,
         vector_space: str | None = None,
@@ -2833,9 +3516,12 @@ class CompressedVPackIndex:
             raise ValueError(
                 f"Codec {raw_codec!r} is backed by OsqIndex; use OsqIndex.build(...) or write_vpack_v3(..., codec={raw_codec!r})"
             )
-        eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal)
+        eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
+        eff_l5_am = validate_l5_r4_alpha_mode(l5_alpha_mode)
+        eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         if e8_fused_encode and eff_codec != "e8_2b":
             raise ValueError("e8_fused_encode requires codec=e8_2b")
+        applied_l5_cm: L5R4CompandMode = eff_l5_cm if eff_codec == "l5_r4" else "none"
         arr = np.asarray(vectors)
         if arr.ndim != 2:
             raise ValueError(f"vectors must be a 2D array [N, D], got shape {arr.shape}")
@@ -2918,6 +3604,19 @@ class CompressedVPackIndex:
                     vector_space=eff_vs,
                     sigma_u8=np.zeros((n_empty_docs,), dtype=np.uint8) if include_sigma_u8 else None,
                     sigma_scale=0.0,
+                )
+            if eff_codec == "l5_r4":
+                return cls(
+                    codec=eff_codec,
+                    dim=dim,
+                    fwht_seed=fwht_seed,
+                    mu_f32=mu_f32,
+                    codes_u32=np.empty((0, l5_r4_words_per_vec(dim)), dtype=np.uint32),
+                    scale_bias_f16=np.empty((0, 2), dtype=np.float16),
+                    doc_offsets_i32=offs_i32,
+                    rerank_fp16=rerank_f16,
+                    vector_space=eff_vs,
+                    l5_compand_mode=applied_l5_cm,
                 )
             return cls(
                 codec=eff_codec,
@@ -3060,6 +3759,31 @@ class CompressedVPackIndex:
                 sigma_scale=sig_scale_built,
             )
 
+        if eff_codec == "l5_r4":
+            codes_u32, sb_f16 = encode_l5_r4(
+                d_c_rot,
+                symmetric=True,
+                encoder=l5_encoder,
+                compand_mode=applied_l5_cm,
+                alpha_mode=eff_l5_am,
+                use_metal=use_metal,
+            )
+            if has_zero:
+                codes_u32[zero_mask] = np.uint32(0)
+                sb_f16[zero_mask, 0] = np.float16(0.0)
+                sb_f16[zero_mask, 1] = np.float16(1.0)
+            return cls(
+                codec=eff_codec,
+                dim=dim,
+                fwht_seed=fwht_seed,
+                mu_f32=mu_f32,
+                codes_u32=codes_u32,
+                scale_bias_f16=sb_f16,
+                doc_offsets_i32=offs_i32,
+                rerank_fp16=rerank_f16,
+                vector_space=eff_vs,
+                l5_compand_mode=applied_l5_cm,
+            )
 
         if eff_codec == "e8q_c4":
             codes_u32, sb_f16 = encode_e8q_c4(d_c_rot)
@@ -3092,6 +3816,10 @@ class CompressedVPackIndex:
         include_rerank_fp16: bool = True,
         rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
         pq_iters: int = 12,
+        l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
+        l5_compand_mode: L5R4CompandMode | None = None,
+        l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
+        fallback_to_e8: bool = False,
         use_metal: bool | Literal["auto"] | None = "auto",
         e8_fused_encode: bool = False,
         vector_space: str | None = None,
@@ -3106,6 +3834,10 @@ class CompressedVPackIndex:
             include_rerank_fp16=include_rerank_fp16,
             rerank_precision=rerank_precision,
             pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            l5_compand_mode=l5_compand_mode,
+            l5_alpha_mode=l5_alpha_mode,
+            fallback_to_e8=fallback_to_e8,
             use_metal=use_metal,
             e8_fused_encode=e8_fused_encode,
             vector_space=vector_space,
@@ -3139,6 +3871,8 @@ class CompressedVPackIndex:
         use_metal: bool | Literal["auto"] | None = "auto",
         e8_fused_encode: bool = False,
         pq_iters: int = 12,
+        l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
+        l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
     ) -> int:
         """Incrementally append `[M, D]` vectors against frozen `mu_f32` and `codebook_f32` (O(1) refit)."""
         if e8_fused_encode and self.codec != "e8_2b":
@@ -3191,6 +3925,9 @@ class CompressedVPackIndex:
                 include_rerank_fp16=(self.rerank_fp16 is not None),
                 rerank_precision=self.packed_refinement.precision if self.packed_refinement is not None else None,
                 pq_iters=pq_iters,
+                l5_encoder=l5_encoder,
+                l5_compand_mode=self.l5_compand_mode,
+                l5_alpha_mode=l5_alpha_mode,
                 e8_fused_encode=e8_fused_encode,
                 use_metal=use_metal,
                 vector_space=self.vector_space,
@@ -3302,6 +4039,27 @@ class CompressedVPackIndex:
             )
             self.norms_f16 = np.ascontiguousarray(
                 np.concatenate([self.norms_f16, new_norms], axis=0), dtype=np.float16
+            )
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            new_rot = fwht128x2(normed - self.mu_f32[None, :], self._r1_f32, self._r2_f32)
+            new_codes, new_sb = encode_l5_r4(
+                new_rot,
+                symmetric=True,
+                encoder=l5_encoder,
+                compand_mode=self.l5_compand_mode,
+                alpha_mode=l5_alpha_mode,
+                use_metal=use_metal,
+            )
+            if has_zero:
+                new_codes[zero_mask] = np.uint32(0)
+                new_sb[zero_mask, 0] = np.float16(0.0)
+                new_sb[zero_mask, 1] = np.float16(1.0)
+            self.codes_u32 = np.ascontiguousarray(
+                np.concatenate([self.codes_u32, new_codes], axis=0), dtype=np.uint32
+            )
+            self.scale_bias_f16 = np.ascontiguousarray(
+                np.concatenate([self.scale_bias_f16, new_sb], axis=0), dtype=np.float16
             )
         else:
             assert self.scale_bias_f16 is not None
@@ -3425,6 +4183,33 @@ class CompressedVPackIndex:
         act_mx = None if bool(active.all()) else mx.array(active, dtype=mx.bool_)
         return q_in_mx, qc_ovr_mx, act_mx, a_safe, True
 
+    def _score_l5_split_r512_metal(
+        self,
+        mx: Any,
+        bufs: dict[str, Any],
+        q_mx: Any,
+        *,
+        q_const_override: Any | None = None,
+        cone_active_mx: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Return global row IDs and full L5 scores for the single-query sign shortlist."""
+        if "l5_sign_scan" not in bufs:
+            words = self.dim // 32
+            signs = mx.contiguous(bufs["codes"][:, words : 2 * words])
+            bias = bufs["scale_bias"][:, 1].astype(mx.float32)  # guard: allow-fp32
+            # L5 stores +1 bias for zero embeddings. The sign scorer uses a negative norm.
+            norms = mx.where(bias > 0, -1, mx.sqrt(mx.maximum(-2 * bias, 0))).astype(mx.float16)
+            mx.eval(signs, norms)  # guard: allow-eval
+            bufs["l5_sign_scan"] = (signs, norms)
+        signs, norms = bufs["l5_sign_scan"]
+        rot, const = _q_center_fwht_rotate_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+        const = _override_q_const_metal(mx, const, q_const_override, cone_active_mx)
+        planes, delta = quantize_query_4bit_planes_mlx(rot)
+        coarse = gw1b_4bq_dense_batch_score_metal(planes, delta, const, signs, norms, self.dim)
+        rows = _select_topk_indices_2d_metal(mx, coarse, 512, out_dtype=mx.uint32)
+        scores = l5_r4_dense_batch_score_metal(rot, const, bufs["codes"][rows[0]], bufs["scale_bias"][rows[0]])
+        return rows, scores
+
     def _score_dense_stage1_metal(
         self,
         mx: Any,
@@ -3465,6 +4250,14 @@ class CompressedVPackIndex:
                     bufs["cb_half_n2"],
                     bufs["codes"],
                     bufs.get("scale_bias"),
+                )
+            elif self.codec == "l5_r4":
+                sc = l5_r4_dense_batch_score_metal(
+                    q_rot,
+                    q_const,
+                    bufs["codes"],
+                    bufs["scale_bias"],
+                    compand_mode=self.l5_compand_mode,
                 )
             elif self.codec == "e8q_c4":
                 sc = e8q_c4_score_metal(mx, q_rot, q_const, bufs["codes"], bufs["scale_bias"], bufs["c4_roots"])
@@ -3569,6 +4362,16 @@ class CompressedVPackIndex:
         elif self.codec == "e8q_c4":
             assert self.scale_bias_f16 is not None
             out = e8q_c4_score_cpu(q_rot, q_const, self.codes_u32, self.scale_bias_f16)
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            out = l5_r4_score_dense_cpu(
+                q_rot,
+                q_const,
+                self.codes_u32,
+                self.scale_bias_f16,
+                compand_mode=self.l5_compand_mode,
+                use_fastscan=fastscan,
+            )
         else:
             assert self.scale_bias_f16 is not None
             out = e8_2b_score_dense_cpu(
@@ -3728,12 +4531,28 @@ class CompressedVPackIndex:
                 agg=agg,
                 allow_bitset=allow_bitset,
             )
+        elif fastscan and self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
+            q_rot, _, q_const = _rotate_query_cpu(
+                q_flat, self.mu_f32, self._r1_f32, self._r2_f32
+            )
+            out = l5_r4_score_maxsim_fastscan(
+                q_rot.reshape(n_q, q_toks, self.dim),
+                q_const.reshape(n_q, q_toks),
+                self.codes_u32,
+                self.scale_bias_f16,
+                offs,
+                compand_mode=self.l5_compand_mode,
+                agg=agg,
+                allow_bitset=allow_bitset,
+            )
         else:
             out = np.empty((n_q, n_docs), dtype=np.float32)
             use_metal_dense = (
                 use_metal
                 if (
-                    self.codec == "e8_2b"
+                    self.codec in ("e8_2b", "l5_r4")
                     or (self.codec == "gw1b_fwht" and eff_qbits == 4)
                 )
                 else False
@@ -3796,7 +4615,7 @@ class CompressedVPackIndex:
             and n_docs <= 262144
             and (
                 (self.codec == "gw1b_fwht" and eff_qbits in (1, 4))
-                or self.codec == "e8_2b"
+                or self.codec in ("e8_2b", "l5_r4")
             )
         )
         if use_fused_docids:
@@ -3838,6 +4657,18 @@ class CompressedVPackIndex:
                             agg=agg,
                             doc_ids=allowed_docs,
                         )
+                elif self.codec == "l5_r4":
+                    assert self.scale_bias_f16 is not None
+                    full_sc = l5_r4_score_maxsim_fastscan(
+                        q_rot.reshape(n_q, qt, self.dim),
+                        q_const.reshape(n_q, qt),
+                        self.codes_u32,
+                        self.scale_bias_f16,
+                        offs,
+                        compand_mode=self.l5_compand_mode,
+                        agg=agg,
+                        doc_ids=allowed_docs,
+                    )
                 else:
                     assert self.scale_bias_f16 is not None
                     full_sc = e8_2b_score_maxsim_fastscan(
@@ -3968,7 +4799,7 @@ class CompressedVPackIndex:
 
         Computes `S_DC(Q+, Q-, D) = MaxSim(Q+, D) - neg_weight * Agg_neg(max_{d in D} s(q-, d))`
         with zero index format changes and zero extra index RAM across `gw1b_fwht` (`query_bits=1`
-        or `4`), `pq4d_c16` and `e8_2b`. When `q_neg is None`, `neg_weight == 0.0`, or
+        or `4`), `pq4d_c16`, `e8_2b`, and `l5_r4`. When `q_neg is None`, `neg_weight == 0.0`, or
         `q_neg` is empty (`Q- == 0`), returns exact bit-identical `score_maxsim` scores.
         """
         self._check_maxsim_refinement(doc_offsets)
@@ -4195,7 +5026,7 @@ class CompressedVPackIndex:
             out = np.array(sc_mx, dtype=np.float32).reshape(n_q, n_docs)
             return out[0] if was_2d else out
 
-        # CPU fallback (covers all codecs; match Metal `gw1b_maxsim_score_metal` 1bQ)
+        # CPU fallback (covers all 4 codecs including `e8_2b` & `l5_r4`; match Metal `gw1b_maxsim_score_metal` 1bQ)
         if fastscan and self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             packed = self._get_pq4d_fastscan_blocks()
@@ -4246,11 +5077,27 @@ class CompressedVPackIndex:
                 agg="sum",
             )
             return out[0] if was_2d else out
+        if fastscan and self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
+            q_rot, _, q_const = _rotate_query_cpu(
+                q_flat, self.mu_f32, self._r1_f32, self._r2_f32
+            )
+            out = l5_r4_score_maxsim_fastscan(
+                q_rot.reshape(n_q, q_toks, self.dim),
+                q_const.reshape(n_q, q_toks),
+                self.codes_u32,
+                self.scale_bias_f16,
+                offs,
+                compand_mode=self.l5_compand_mode,
+                agg="sum",
+            )
+            return out[0] if was_2d else out
         out = np.empty((n_q, n_docs), dtype=np.float32)
         for qi in range(n_q):
             tok_scores = self.score_dense(
                 q_normed[qi],
-                use_metal=use_metal if self.codec == "e8_2b" else False,
+                use_metal=use_metal if self.codec in ("e8_2b", "l5_r4") else False,
                 query_bits=1 if self.codec == "gw1b_fwht" else 4,
                 query_vector_space=query_vector_space,
                 fastscan=fastscan,
@@ -4299,6 +5146,13 @@ class CompressedVPackIndex:
                 else None
             )
             out = pq4d_c16_score_dense_cpu(q_rot, q_const, self.codebook_f32, sub_codes, sub_sb)
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
+            out = l5_r4_score_dense_cpu(
+                q_rot, q_const, sub_codes, sub_sb, compand_mode=self.l5_compand_mode, use_fastscan=fastscan,
+                cpu_backend=cpu_backend, max_threads=max_threads,
+            )
         else:
             assert self.scale_bias_f16 is not None
             sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
@@ -4551,7 +5405,7 @@ class CompressedVPackIndex:
                 out_sc[qi, :take] = cand_sc[order]
             return out_idx, out_sc
 
-        if mx is None and self.codec == "e8_2b":
+        if mx is None and self.codec in ("l5_r4", "e8_2b"):
             assert self.scale_bias_f16 is not None
             q_rot, _, q_const, a_safe, any_active = _rotate_query_cone_cpu(
                 q2,
@@ -4562,16 +5416,29 @@ class CompressedVPackIndex:
                 mu_n2=self._mu_n2(),
                 need_q_sq=False,
             )
-            cand_ids_all, cand_sc_all = e8_2b_topk_dense_fastscan(
-                q_rot,
-                q_const,
-                self.codes_u32,
-                self.scale_bias_f16,
-                k=stage1_k,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-                allow_bitset=allow_bitset,
-            )
+            if self.codec == "l5_r4":
+                cand_ids_all, cand_sc_all = l5_r4_topk_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codes_u32,
+                    self.scale_bias_f16,
+                    k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
+                    compand_mode=self.l5_compand_mode,
+                    allow_bitset=allow_bitset,
+                )
+            else:
+                cand_ids_all, cand_sc_all = e8_2b_topk_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codes_u32,
+                    self.scale_bias_f16,
+                    k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
+                    allow_bitset=allow_bitset,
+                )
             if rr_store is None:
                 cand_sc_all = apply_query_cone_scale_cpu(cand_sc_all, a_safe, any_active)
                 out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
@@ -4636,6 +5503,7 @@ class CompressedVPackIndex:
         use_rerank: bool = True,
         use_metal: bool | Literal["auto"] | None = "auto",
         query_bits: int = 4,
+        l5_split_r512: bool = False,
         prefer_masked_scan: bool = False,
         rerank_on_cpu: bool | Literal["auto"] = "auto",
         mma_escape: bool | Literal["auto"] = "auto",
@@ -4656,6 +5524,12 @@ class CompressedVPackIndex:
         With `prefer_masked_scan=True`, filtered PQ4D grouped9 requests prefer native
         CPU bitset scoring over subset scoring. The shortlist can change, including
         at score ties. The same eligibility mask applies in both paths.
+
+        With `l5_split_r512=True`, a single unfiltered Metal query on a uniform L5
+        index scans its sign bits, then scores 512 candidates with full L5. This
+        approximate shortlist can change recall. Other shapes, codecs, filters,
+        CPU searches and requests needing over 512 candidates use the regular path.
+        The first eligible call caches a sign mirror and FP16 norms on the GPU.
 
         With opt-in `rescore_width_z` (e.g. `3.25`), eligible CPU `pq4d_c16`
         `Packed10` (`B >= 2`, `64 < R <= 384`) and `Grouped9` (`B >= 8`,
@@ -4828,13 +5702,13 @@ class CompressedVPackIndex:
                     else:
                         top_ids_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.uint32)[None, :], (cb, n_vecs))
                     rr_sc_mx = rerank_dense_fp16_batch_metal(q_f16_sub, rr_mx, top_ids_mx, self.dim)
+                    dev_ids = top_ids_mx if polish_r < n_vecs else None
+                    if _final_topk_into(mx, rr_sc_mx, dev_ids, eff_k, out_idx, out_sc, slice(q0, q1)):
+                        continue
                     mx.eval(top_ids_mx, rr_sc_mx)  # guard: allow-eval
                     cid_np = np.array(top_ids_mx, dtype=np.int32)
                     rsc_np = np.array(rr_sc_mx, dtype=np.float32)
-                    for li in range(cb):
-                        order = np.lexsort((cid_np[li], -rsc_np[li]))[:eff_k]
-                        out_idx[q0 + li, :eff_k] = cid_np[li, order]
-                        out_sc[q0 + li, :eff_k] = rsc_np[li, order]
+                    out_idx[q0:q1, :eff_k], out_sc[q0:q1, :eff_k] = exact_topk_rows(rsc_np, cid_np, eff_k)
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
             def _run_stage1_topk_metal(
@@ -4893,14 +5767,30 @@ class CompressedVPackIndex:
                         k=depth_req,
                     )
                     return c_ids_mx, c_sc_mx
-                s1_mx = self._score_dense_stage1_metal(
-                    mx,
-                    bufs,
-                    q_sub_mx,
-                    query_bits=query_bits,
-                    q_const_override=q_const_override,
-                    cone_active_mx=cone_active_mx,
-                )
+                shortlist = None
+                if (
+                    l5_split_r512
+                    and self.codec == "l5_r4"
+                    and self.l5_compand_mode == "none"
+                    and cb == 1
+                    and depth_req <= 512 < n_vecs
+                ):
+                    shortlist, s1_mx = self._score_l5_split_r512_metal(
+                        mx,
+                        bufs,
+                        q_sub_mx,
+                        q_const_override=q_const_override,
+                        cone_active_mx=cone_active_mx,
+                    )
+                else:
+                    s1_mx = self._score_dense_stage1_metal(
+                        mx,
+                        bufs,
+                        q_sub_mx,
+                        query_bits=query_bits,
+                        q_const_override=q_const_override,
+                        cone_active_mx=cone_active_mx,
+                    )
                 loc_ids = _select_topk_indices_2d_metal(
                     mx,
                     s1_mx,
@@ -4910,8 +5800,8 @@ class CompressedVPackIndex:
                         self.codec == "pq4d_c16" and self.dim == 1024 and isinstance(packed, Grouped9)
                     ),
                 )
-                c_ids_mx = loc_ids
-                if depth_req == n_vecs:
+                c_ids_mx = loc_ids if shortlist is None else mx.take_along_axis(shortlist, loc_ids, axis=-1)
+                if depth_req == n_vecs and shortlist is None:
                     return c_ids_mx, s1_mx
                 return c_ids_mx, mx.take_along_axis(s1_mx, loc_ids, axis=-1)
 
@@ -5023,6 +5913,12 @@ class CompressedVPackIndex:
                 else:
                     assert s1_cand_sc_mx is not None
                     cand_sc_mx = s1_cand_sc_mx
+            host_cone = not need_orig_q_mx and any_active_metal and a_safe_metal is not None
+            if packed is None and not host_cone:
+                out_idx = np.full((q_n, k), -1, dtype=np.int32)
+                out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+                if _final_topk_into(mx, cand_sc_mx, cand_mx, eff_k, out_idx, out_sc, slice(None)):
+                    return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
             mx.eval(cand_mx, cand_sc_mx)  # guard: allow-eval
             cand_ids = np.array(cand_mx, dtype=np.int32)
             cand_sc = np.array(cand_sc_mx, dtype=np.float32)
@@ -5033,10 +5929,7 @@ class CompressedVPackIndex:
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
             out_idx = np.full((q_n, k), -1, dtype=np.int32)
             out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
-            for qi in range(q_n):
-                order = np.lexsort((cand_ids[qi], -cand_sc[qi]))[:eff_k]
-                out_idx[qi, :eff_k] = cand_ids[qi, order]
-                out_sc[qi, :eff_k] = cand_sc[qi, order]
+            out_idx[:, :eff_k], out_sc[:, :eff_k] = exact_topk_rows(cand_sc, cand_ids, eff_k)
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
         need_q_sq_s = (self.codec == "gw1b_fwht" and query_bits == 1) or (z_opt is not None)
@@ -5063,6 +5956,18 @@ class CompressedVPackIndex:
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
                 raw_codes=self.codes_u32,
+            )
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            cand_ids_all, cand_sc_all = l5_r4_topk_dense_fastscan(
+                q_rot,
+                q_const,
+                self.codes_u32,
+                self.scale_bias_f16,
+                k=stage1_k,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+                compand_mode=self.l5_compand_mode,
             )
         elif self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
@@ -5244,7 +6149,7 @@ class CompressedVPackIndex:
                 return out_idx, out_sc
 
             # Zero-copy C++ fused MaxSim Top-K over allowed_docs (avoids token gather copy)
-            if self.codec in ("gw1b_fwht", "e8_2b"):
+            if self.codec in ("gw1b_fwht", "e8_2b", "l5_r4"):
                 stage1_k = eff_r if rr_store is not None else eff_k
                 c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
                 for qi in range(n_q):
@@ -5282,6 +6187,19 @@ class CompressedVPackIndex:
                                 agg="sum",
                                 doc_ids=allowed_docs,
                             )
+                    elif self.codec == "l5_r4":
+                        assert self.scale_bias_f16 is not None
+                        c_ids, c_sc = l5_r4_maxsim_search_topk_fastscan(
+                            q_rot,
+                            q_const,
+                            self.codes_u32,
+                            self.scale_bias_f16,
+                            offs,
+                            k=stage1_k,
+                            compand_mode=self.l5_compand_mode,
+                            agg="sum",
+                            doc_ids=allowed_docs,
+                        )
                     else:
                         assert self.scale_bias_f16 is not None
                         c_ids, c_sc = e8_2b_maxsim_search_topk_fastscan(
@@ -5439,7 +6357,7 @@ class CompressedVPackIndex:
 
         assert allow_bitset is not None
         # Dense filter: feature-detect Wave 1 C++ MaxSim topk allow_bitset fast-path if available.
-        # Note: `e8_2b`, and `gw1b_4bq` have no Metal MaxSim kernel, and `gw1b_1bq`/`pq4d_c16` Metal
+        # Note: `e8_2b`, `l5_r4`, and `gw1b_4bq` have no Metal MaxSim kernel, and `gw1b_1bq`/`pq4d_c16` Metal
         # kernels cannot skip disallowed docs via `allow_bitset`; preserve Metal when explicitly
         # requested (`use_metal is True`) or when no docs are excluded and a Metal MaxSim kernel exists.
         mx = _resolve_use_metal(use_metal)
@@ -5535,7 +6453,7 @@ class CompressedVPackIndex:
                     out_sc[qi, :take] = cand_sc[order]
             return out_idx, out_sc
 
-        if not prefer_metal_filtered and self.codec in ("gw1b_fwht", "e8_2b"):
+        if not prefer_metal_filtered and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4"):
             stage1_k = eff_r if rr_store is not None else eff_k
             c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
             for qi in range(n_q):
@@ -5573,6 +6491,19 @@ class CompressedVPackIndex:
                             agg="sum",
                             allow_bitset=allow_bitset,
                         )
+                elif self.codec == "l5_r4":
+                    assert self.scale_bias_f16 is not None
+                    c_ids, c_sc = l5_r4_maxsim_search_topk_fastscan(
+                        q_rot,
+                        q_const,
+                        self.codes_u32,
+                        self.scale_bias_f16,
+                        offs,
+                        k=stage1_k,
+                        compand_mode=self.l5_compand_mode,
+                        agg="sum",
+                        allow_bitset=allow_bitset,
+                    )
                 else:
                     assert self.scale_bias_f16 is not None
                     c_ids, c_sc = e8_2b_maxsim_search_topk_fastscan(
@@ -5977,7 +6908,7 @@ class CompressedVPackIndex:
         q_normed = l2_normalize_f32(q_arr)
         rr_store = self._maxsim_refinement(rerank_fp16)
 
-        # Opt-in Probabilistic RaBitQ/SiftMax pruning over exact FP16 Stage-2.
+        # Opt-in Probabilistic RaBitQ/SiftMax pruning (Paper #7) over exact FP16 Stage-2.
         if (
             eff_prune_mode == "siftmax"
             and rr_store is not None and not isinstance(rr_store, Grouped9)
@@ -6033,10 +6964,7 @@ class CompressedVPackIndex:
                 if eff_r >= n_docs:
                     all_cand = np.broadcast_to(np.arange(n_docs, dtype=np.int32)[None, :], (n_q, n_docs))
                     all_cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, offs, all_cand)
-                    for qi in range(n_q):
-                        order = np.lexsort((all_cand[qi], -all_cand_sc[qi]))[:eff_k]
-                        out_idx[qi, :eff_k] = all_cand[qi, order]
-                        out_sc[qi, :eff_k] = all_cand_sc[qi, order]
+                    out_idx[:, :eff_k], out_sc[:, :eff_k] = exact_topk_rows(all_cand_sc, all_cand[0], eff_k)
                     return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
                 if can_metal_ms:
                     bufs = self._get_mlx_buffers(mx, need_rerank=False, rerank_on_cpu=True)
@@ -6075,12 +7003,9 @@ class CompressedVPackIndex:
                         cand_sc_np = _rerank_maxsim_fp16_candidates_cpu(
                             q_chunk_np, rr_store, offs, cand_docs_np
                         )
-                        for li in range(cb):
-                            c_ids_r = cand_docs_np[li]
-                            c_sc_r = cand_sc_np[li]
-                            order = np.lexsort((c_ids_r, -c_sc_r))[:eff_k]
-                            out_idx[q0 + li, :eff_k] = c_ids_r[order]
-                            out_sc[q0 + li, :eff_k] = c_sc_r[order]
+                        out_idx[q0:q1, :eff_k], out_sc[q0:q1, :eff_k] = exact_topk_rows(
+                            cand_sc_np, cand_docs_np, eff_k
+                        )
                     return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
             else:
                 bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and self.rerank_fp16 is not None))
@@ -6115,14 +7040,12 @@ class CompressedVPackIndex:
                             offs_mx,
                             max_scratch_bytes=_MAXSIM_METAL_SCRATCH_CAP_BYTES,
                         )
+                        if _final_topk_into(mx, doc_sc_mx, None, eff_k, out_idx, out_sc, slice(None)):
+                            return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
                         mx.eval(doc_sc_mx)  # guard: allow-eval
                         doc_sc_np = np.array(doc_sc_mx, dtype=np.float32)
                         all_docs = np.arange(n_docs, dtype=np.int32)
-                        for qi in range(n_q):
-                            row = doc_sc_np[qi]
-                            order = np.lexsort((all_docs, -row))[:eff_k]
-                            out_idx[qi, :eff_k] = all_docs[order]
-                            out_sc[qi, :eff_k] = row[order]
+                        out_idx[:, :eff_k], out_sc[:, :eff_k] = exact_topk_rows(doc_sc_np, all_docs, eff_k)
                         return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
 
                     def _dummy_s1(shape: tuple[int, ...]) -> Any:
@@ -6220,21 +7143,20 @@ class CompressedVPackIndex:
                             offs_mx,
                             **rerank_kw,
                         )
+                        if top_d_mx.ndim == 2 and _final_topk_into(
+                            mx, top_s_mx, top_d_mx, eff_k, out_idx, out_sc, slice(q0, q1)
+                        ):
+                            continue
                         mx.eval(top_d_mx, top_s_mx)  # guard: allow-eval
                         c_ids_2d = np.array(top_d_mx, dtype=np.int32)
                         c_sc_2d = np.array(top_s_mx, dtype=np.float32)
                         take = min(eff_k, int(c_ids_2d.shape[1])) if c_ids_2d.ndim == 2 else 0
                         if take > 0:
-                            for li in range(cb):
-                                c_ids_r = c_ids_2d[li]
-                                c_sc_r = c_sc_2d[li]
-                                order = np.lexsort((c_ids_r, -c_sc_r))[:take]
-                                out_idx[q0 + li, :take] = c_ids_r[order]
-                                out_sc[q0 + li, :take] = c_sc_r[order]
+                            out_idx[q0:q1, :take], out_sc[q0:q1, :take] = exact_topk_rows(c_sc_2d, c_ids_2d, take)
                     return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
 
         can_metal_ms_s1 = mx is not None and self.dim <= 2048 and can_metal_ms
-        if not can_metal_ms_s1 and self.codec in ("gw1b_fwht", "e8_2b", "pq4d_c16"):
+        if not can_metal_ms_s1 and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4", "pq4d_c16"):
             stage1_k = eff_r if rr_store is not None else eff_k
             packed = self._get_pq4d_fastscan_blocks() if self.codec == "pq4d_c16" else None
             c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
@@ -6274,6 +7196,18 @@ class CompressedVPackIndex:
                     assert self.scale_bias_f16 is not None
                     c_ids, c_sc = e8_2b_maxsim_search_topk_fastscan(
                         q_rot, q_const, self.codes_u32, self.scale_bias_f16, offs, k=stage1_k, agg="sum"
+                    )
+                elif self.codec == "l5_r4":
+                    assert self.scale_bias_f16 is not None
+                    c_ids, c_sc = l5_r4_maxsim_search_topk_fastscan(
+                        q_rot,
+                        q_const,
+                        self.codes_u32,
+                        self.scale_bias_f16,
+                        offs,
+                        k=stage1_k,
+                        compand_mode=self.l5_compand_mode,
+                        agg="sum",
                     )
                 else:
                     assert self.codebook_f32 is not None and packed is not None
@@ -6386,6 +7320,17 @@ class CompressedVPackIndex:
             if bias > 0:
                 return np.zeros(self.dim, dtype=np.float32)
             d_rot_hat = C4_ROOTS[unpack_nibbles_u32(self.codes_u32[vidx])].reshape(-1) * scale
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            if float(self.scale_bias_f16[vidx, 1]) > 0.0:
+                return np.zeros((self.dim,), dtype=np.float32)
+            d_hat, _ = dequantize_l5_r4(
+                self.codes_u32[vidx : vidx + 1],
+                self.scale_bias_f16[vidx : vidx + 1],
+                dim=self.dim,
+                compand_mode=self.l5_compand_mode,
+            )
+            d_rot_hat = d_hat[0]
         else:
             assert self.scale_bias_f16 is not None
             if float(self.scale_bias_f16[vidx, 1]) > 0.0:
@@ -6419,6 +7364,10 @@ def write_vpack_v3(
     default_rerank_top_r: int | None = None,
     rid_layout: Literal["explicit", "identity"] = "explicit",
     pq_iters: int = 12,
+    l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
+    l5_compand_mode: L5R4CompandMode | None = None,
+    l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
+    fallback_to_e8: bool = False,
     pack_sha256: str = "sha256:" + "0" * 64,
     source_manifest_digest: str = "sha256:" + "0" * 64,
     model_id: str = "unknown",
@@ -6439,7 +7388,7 @@ def write_vpack_v3(
 ) -> str:
     """Write a `.vpack v3` (`RFVP0001`, `schemaVersion = "3"`) container.
 
-    Supports both `CompressedVPackIndex` codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`,
+    Supports both `CompressedVPackIndex` codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`,
     `e8q_c4`) and pure-CPU `OsqIndex` codecs (`osq_2b`, `osq_4b`, with optional `rotMode`,
     `quantMode`, and fused `pcaProjection`). `mode` is accepted as an alias for `codec` so
     `vpack_profile(...).write_kwargs` round-trips cleanly.
@@ -6466,6 +7415,7 @@ def write_vpack_v3(
     if rid_layout == "identity" and rids_per_doc is not None:
         raise ValueError("The identity RID layout requires default sequential resource IDs")
     validate_vector_space(vector_space)
+    eff_l5_am_arg = validate_l5_r4_alpha_mode(l5_alpha_mode)
     target = Path(out_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -6578,6 +7528,13 @@ def write_vpack_v3(
             raise ValueError("rerank_precision disagrees with the built index")
 
         eff_codec = cidx.codec
+        if l5_compand_mode is not None:
+            eff_l5_cm_arg = validate_l5_r4_compand_mode(l5_compand_mode)
+            if eff_l5_cm_arg != cidx.l5_compand_mode:
+                raise ValueError(
+                    f"write_vpack_v3 l5_compand_mode ({eff_l5_cm_arg!r}) disagrees with "
+                    f"index.l5_compand_mode ({cidx.l5_compand_mode!r})"
+                )
         cidx_vs = validate_vector_space(cidx.vector_space, dim=cidx.dim)
         arg_vs = validate_vector_space(vector_space, dim=cidx.dim) if vector_space is not None else None
         if arg_vs is not None and cidx_vs is not None and arg_vs != cidx_vs:
@@ -6605,7 +7562,9 @@ def write_vpack_v3(
             raise ValueError(f"pca_dim is only supported for OSQ codecs, got {raw_codec!r}")
         if clip_sigma is not None:
             raise ValueError(f"clip_sigma is only supported for OSQ codecs, got {raw_codec!r}")
-        eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal)
+        eff_l5_cm_arg = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
+        eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
+        applied_l5_cm: L5R4CompandMode = eff_l5_cm_arg if eff_codec == "l5_r4" else "none"
         cidx = CompressedVPackIndex.build(
             vectors,
             codec=eff_codec,
@@ -6614,6 +7573,10 @@ def write_vpack_v3(
             include_rerank_fp16=include_rerank_fp16,
             rerank_precision=rerank_precision,
             pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            l5_compand_mode=applied_l5_cm,
+            l5_alpha_mode=eff_l5_am_arg,
+            fallback_to_e8=False,
             use_metal=use_metal,
             e8_fused_encode=e8_fused_encode,
             vector_space=vector_space,
@@ -6811,6 +7774,8 @@ def write_vpack_v3(
         base_header[packed_store.digest_key] = packed_digest
     if eff_vector_space is not None:
         base_header["vectorSpace"] = eff_vector_space
+    if cidx is not None and eff_codec == "l5_r4" and cidx.l5_compand_mode != "none":
+        base_header["l5CompandMode"] = cidx.l5_compand_mode
     if cidx is not None and cidx.sigma_u8 is not None:
         base_header["sigmaScale"] = float(cidx.sigma_scale)
 
@@ -6875,6 +7840,7 @@ class VPackV3MmapHandle:
         self.header = header
         self.index = index
         self.vector_space: str | None = index.vector_space
+        self.l5_compand_mode: L5R4CompandMode = getattr(index, "l5_compand_mode", "none")
         self.rid_offsets_u32 = rid_offsets_u32
         self.rids_u32 = rids_u32
         self.rid_to_vidx_u32 = rid_to_vidx_u32
@@ -6885,32 +7851,21 @@ class VPackV3MmapHandle:
         self._closed = False
 
     def close(self) -> None:
-        if self._closed:
-            return
+        """Release views and close mappings/files; idempotent, and safe to retry after an interrupt.
+
+        The handles stay owned until they are closed: if ``release_views`` is interrupted, the
+        mappings it still pins are unmapped by the retry instead of staying open for the handle's life.
+        """
         self._closed = True
-        if self.index is not None:
-            self.index.release_views()
         self.rid_offsets_u32 = None  # type: ignore[assignment]
         self.rids_u32 = None  # type: ignore[assignment]
         self.rid_to_vidx_u32 = None  # type: ignore[assignment]
         try:
-            if self._rerank_mm is not None:
-                with contextlib.suppress(BufferError):
-                    self._rerank_mm.close()
-                self._rerank_mm = None
+            if self.index is not None:
+                self.index.release_views()
         finally:
-            if self._rerank_file is not None:
-                self._rerank_file.close()
-                self._rerank_file = None
-            try:
-                if self._mm is not None:
-                    with contextlib.suppress(BufferError):
-                        self._mm.close()
-                    self._mm = None
-            finally:
-                if self._file is not None:
-                    self._file.close()
-                    self._file = None
+            close_handles(self._rerank_mm, self._rerank_file, self._mm, self._file)
+        self._rerank_mm = self._rerank_file = self._mm = self._file = None
 
     def __enter__(self) -> VPackV3MmapHandle:
         return self
@@ -7284,6 +8239,21 @@ def open_vpack_v3(
                     raise ValueError(f"Invalid vpack v3 header field 'unbiased': expected bool, got {header['unbiased']!r}")
                 osq_unbiased = header["unbiased"]
 
+        if "l5CompandMode" in header:
+            raw_cm = header["l5CompandMode"]
+            if not isinstance(raw_cm, str) or raw_cm not in VALID_L5_R4_COMPAND_MODES:
+                raise ValueError(
+                    f"Invalid vpack v3 header field 'l5CompandMode': expected one of "
+                    f"{sorted(VALID_L5_R4_COMPAND_MODES)}, got {raw_cm!r} in {resolved}"
+                )
+            l5_compand_mode = validate_l5_r4_compand_mode(raw_cm)
+            if codec != "l5_r4" and l5_compand_mode != "none":
+                raise ValueError(
+                    f"Invalid vpack v3 header field 'l5CompandMode'={l5_compand_mode!r} "
+                    f"for non-l5_r4 codec {codec!r} in {resolved}"
+                )
+        else:
+            l5_compand_mode = "none"
 
         secs = header.get("sections")
         if not isinstance(secs, dict):
@@ -7401,6 +8371,10 @@ def open_vpack_v3(
             off_cb = _checked_section("codebook_f32", 16 * 4 * 4, align=4)
             if "scale_bias_f16" in secs:
                 off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
+        elif codec == "l5_r4":
+            code_words = l5_r4_words_per_vec(dim)
+            off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
+            off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
         else:
             code_words = dim // (64 if codec == "e8q_c4" else 16)
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
@@ -7663,6 +8637,7 @@ def open_vpack_v3(
                 rerank_grouped9=packed_view if precision == "grouped9" else None,
                 rerank_sidecar_name=sidecar_name if isinstance(sidecar_name, str) else None,
                 vector_space=vector_space,
+                l5_compand_mode=l5_compand_mode,
                 sigma_u8=sigma_view,
                 sigma_scale=sigma_scale_val,
             )
@@ -7697,15 +8672,7 @@ def open_vpack_v3(
         sigma_view = None
         pca_mean_view = None
         pca_proj_view = None
-        if rerank_mm is not None:
-            with contextlib.suppress(BufferError):
-                rerank_mm.close()
-        if rerank_file is not None:
-            rerank_file.close()
-        if mm is not None:
-            with contextlib.suppress(BufferError):
-                mm.close()
-        file_obj.close()
+        close_handles(rerank_mm, rerank_file, mm, file_obj)
         raise
 
 
@@ -7715,6 +8682,11 @@ __all__ = [
     "DEFAULT_MAXSIM_RERANK_TOP_R",
     "E8_DIM",
     "EMB2_Q512_QR_VECTOR_SPACE",
+    "L5_DIM",
+    "L5_R4_DEFAULT_ALPHA",
+    "L5_R4_DEFAULT_ALPHA_MODE",
+    "L5_R4_DEFAULT_COMPAND_MODE",
+    "L5_R4_WORDS_PER_128D",
     "QUANT_MODE_ECSQ_4B",
     "QUANT_MODE_NAMES",
     "QUANT_MODE_NTQ_4B",
@@ -7726,6 +8698,8 @@ __all__ = [
     "ROT_MODE_Q3_FWHT",
     "ROT_MODE_RESERVED_RHT128",
     "VALID_DC_NEG_AGGS",
+    "VALID_L5_R4_ALPHA_MODES",
+    "VALID_L5_R4_COMPAND_MODES",
     "VALID_OSQ_CODECS",
     "VALID_QUANT_MODES",
     "VALID_QUERY_CONE_PROJ_MODES",
@@ -7740,6 +8714,9 @@ __all__ = [
     "CHIMERA_UMA_RERANK_CPU_THRESHOLD_BYTES",
     "CompressedVPackIndex",
     "DCNegAgg",
+    "L5R4AlphaMode",
+    "L5R4CompandMode",
+    "L5R4CompandSpec",
     "QueryConeProjMode",
     "VPackPruneMode",
     "VPackV3Codec",
@@ -7756,10 +8733,12 @@ __all__ = [
     "compute_pq4d_sigma_u8",
     "dc_maxsim_aggregate_cpu",
     "dequantize_e8_2b",
+    "dequantize_l5_r4",
     "e8_2b_dense_score_metal",
     "e8_2b_score_dense_cpu",
     "e8_shift_base",
     "encode_e8_2b",
+    "encode_l5_r4",
     "encode_pq4d_c16_with_codebook",
     "fit_and_encode_pq4d_c16",
     "fwht128x2",
@@ -7773,6 +8752,13 @@ __all__ = [
     "gw1b_maxsim_score_metal",
     "gw1b_score_dense_cpu",
     "l2_normalize_f32",
+    "l5_r4_compand_spec",
+    "l5_r4_dense_batch_score_metal",
+    "l5_r4_dense_score_metal",
+    "l5_r4_score_dense_cpu",
+    "l5_r4_shift_base",
+    "l5_r4_subgain_lut",
+    "l5_r4_words_per_vec",
     "make_fwht_signs",
     "make_sgha_signs",
     "maxsim_aggregate_cpu",
@@ -7780,6 +8766,7 @@ __all__ = [
     "open_vpack_v3",
     "pack_allow_bitset",
     "pack_e8_2b_codes_np",
+    "pack_l5_r4_codes_np",
     "pack_nibbles_u32",
     "pack_sign_bits_u32",
     "pack_sign_bits_u32_mlx",
@@ -7808,9 +8795,12 @@ __all__ = [
     "search_dc_maxsim",
     "snake3_permutation",
     "unpack_e8_2b_codes_np",
+    "unpack_l5_r4_codes_np",
     "unpack_nibbles_u32",
     "unpack_sign_bits_u32",
     "validate_dc_neg_agg",
+    "validate_l5_r4_alpha_mode",
+    "validate_l5_r4_compand_mode",
     "validate_prune_mode",
     "validate_quant_mode",
     "validate_query_cone_proj",

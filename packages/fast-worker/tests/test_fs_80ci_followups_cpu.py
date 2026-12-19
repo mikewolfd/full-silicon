@@ -1,4 +1,21 @@
-'Pure-CPU unit tests for'
+"""Pure-CPU unit tests for ``fs-80ci`` follow-up fixes (FW-10 & peer-review items).
+
+Covers:
+1. FW-10: ``--gpu-pausable`` UMA cap guard on tight 8/16/24 GiB hosts (and conservative
+   ``job.mem_gb`` fallback when ``paused_gpu_uma_mib`` is unknown/zero) in
+   ``scheduler.py`` and ``agent.py``.
+2. ``telemetry.py`` ``parse_vm_stat64_bytes`` conservative ``credit_p`` (zero credit
+   when ``compressor_p == 0``, under non-normal pressure, and excluding ``purgeable``
+   from ``internal`` to avoid double-counting volatile pages).
+3. ``quiescence.py`` ``duetexpertd`` and ``spindump`` classification under
+   ``os_indexing_or_backup`` at ``>= 5.0%`` CPU.
+4. ``agent.py`` + ``executor.py`` thread-safe detached PID/PGID exclusion in
+   ``_snapshot_managed_state`` and ``scan_quiescence``.
+5. ``agent.py`` direct strict-job sync-before-quiesce ordering (evict -> materialize ->
+   ``_wait_for_strict_quiescence``) with cleanup on quiesce failure and fail-fast on
+   sync error.
+6. ``cli.py`` ``_check_code_fingerprint_warning`` wording (``different``, not ``older``).
+"""
 
 from __future__ import annotations
 

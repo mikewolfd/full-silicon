@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import gc
 import json
@@ -13,13 +13,21 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import numpy as np
 
 from fast_shared.argmax import gpu_argmax_conf, stats_to_logprob_margin
 from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
+from fast_shared.deer_controller import (
+    DEFAULT_DEER_EXACT_CHUNK_LIMIT,
+    DEERConfig,
+    DEERController,
+    resolve_calm_blocked_token_ids,
+    should_enable_deer_b1,
+    strip_inducer_think_prefix,
+)
 from fast_shared.grammar import (
     DEFAULT_MAX_WHITESPACE_RUN,
     GrammarHelper,
@@ -29,8 +37,11 @@ from fast_shared.grammar import (
     consume_tokens_non_poisoning,
     detect_catastrophic_token_loop,
     gather_topk_stats_mlx,
+    grammar_is_accepting,
+    grammar_is_clean_stop,
     _effective_rollback_cap,
     normalize_json_schema,
+    resolve_grammar_termination,
     rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
@@ -50,23 +61,49 @@ from fast_shared.kv_quant import (
 from fast_shared.pld_drafter import PromptLookupDrafter, filter_drafts_with_grammar
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
+    DEFAULT_SHORT_PREFIX_MAX_TOKENS,
     ROOT_KEY,
+    PrefixMatch,
     PrefixTree,
+    allow_dense_short_ram_snapshots,
     chain_key,
+    choose_ram_snapshot_depths,
     dequantize_gdn_state_block32,
+    near_tail_checkpoint_pos,
+    payload_nbytes,
     recommended_prefix_budget_bytes,
     snapshot_boundaries,
 )
-from fast_shared.runtime_lessons import LiveMemoryGovernor, resolve_prefill_chunk_size
+from fast_shared.runtime_lessons import (
+    LiveMemoryGovernor,
+    recommended_safe_wired_limit_bytes,
+    resolve_prefill_chunk_size,
+)
+from fast_shared.sparse_kv import (
+    DEFAULT_UMA_POLICY_FRACTION,
+    SPARSE_KV_DTYPE_BYTES,
+    SPARSE_PAGE_SIZE_BYTES,
+    SparseKvPagePool,
+    _decimal_uma_cap_bytes,
+    _host_decimal_bucket_gb,
+    _resolve_env_wired_limit_bytes,
+    compute_sparse_kv_geometry,
+    probe_sparse_kv_capabilities,
+    validate_use_placement_sparse,
+)
 from fast_shared.suffix_drafter import (
+    MOE_C_TGT,
     MOE_SUFFIX_MAX_DRAFT_K,
     CascadeRouterState,
     SessionSuffixTree,
 )
 
 from .gdn_kernels import (
+    GDN_BLK32_STATE_MODES,
+    dequantize_gdn_state_ef4,
+    gdn_layer_state_mode,
     normalize_gdn_state_mode,
-    quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
 )
 from .model import (
     DeltaSlotCache,
@@ -74,6 +111,8 @@ from .model import (
     GrowingKVCache,
     HybridPrefixSnapshot,
     PermutedTiedEmbedding,
+    _unmap_sparse_trailing_pages,
+    close_hybrid_cache,
     compact_hybrid_cache,
     exact_verify_context,
     restore_hybrid_cache,
@@ -84,9 +123,18 @@ from .multimodal_batch import (
     batched_multimodal_generate,
     pack_length_waves,
 )
+from .static_varlen import (
+    can_use_static_varlen_for_cache,
+    forward_hidden_static_varlen,
+    plan_static_varlen_step,
+    resolve_static_ff_coalesce_budget,
+    resolve_static_ff_coalesce_max,
+    static_cache_sparse_capacity,
+)
 from .mtp_drafter import (
     CASCADE_SUFFIX_MIN_MATCH_LEN,
     DEFAULT_MAX_PENDING_CATCHUP,
+    DENSE_QWEN3_C_TGT,
     DENSE_SUFFIX_MAX_DRAFT_K,
     Qwen3MtpCatchupController,
     Qwen3MtpDrafter,
@@ -98,13 +146,20 @@ from .mtp_drafter import (
     _snapshot_target_cache,
     draft_suffix_candidates_qwen3,
     recommended_draft_k,
+    resolve_qwen3_mtp_step_cost,
     resolve_qwen3_vision_excluded_ids,
+    resolve_session_survival_table_qwen3,
     sanitize_suffix_tokens,
     should_use_speculative_qwen,
     verify_draft_sequence_b1,
 )
 from .paths import DEFAULT_HF_REPO, Qwen3Paths, resolve_paths
-from .rolling import RollingHybridCache, run_qwen3_decode_rolling
+from .rolling import (
+    RollingDeltaSlotCache,
+    RollingHybridCache,
+    RollingKVCache,
+    run_qwen3_decode_rolling,
+)
 from .tokenizer import (
     FastQwen3Tokenizer,
     QwenVocabRemapper,
@@ -158,36 +213,65 @@ def split_lcp_ids(prompt_ids_list: Sequence[Sequence[int]], *, min_lcp: int = 32
 
 
 _REAL_MX_ARRAY = mx.array
+_SPARSE_POOL_UNSET: Any = object()
 
 
 def _gpu_stats_to_step_telemetry(
     top1_val: float,
     top2_val: float,
     lse: float,
+    nll_top1: float | None = None,
     *,
     was_masked: bool = False,
 ) -> dict[str, float]:
-    """Convert GPU-native `(top1_val, top2_val, lse)` scalars into `ExtractConf`-compatible step telemetry."""
+    """Convert GPU-native `(top1_val, top2_val, lse[, nll_top1])` scalars into `ExtractConf`-compatible step telemetry."""
     t1 = float(top1_val)
     t2 = float(top2_val)
     lse_f = float(lse)
-    lp, margin = stats_to_logprob_margin(t1, t2, lse_f)
+    if not math.isfinite(t1):
+        out_nf: dict[str, float] = {
+            "logprob": -60.0,
+            "prob": 0.0,
+            "p_rest": 0.0,
+            "margin": 0.0,
+            "top2_margin": 0.0,
+            "entropy": 0.0,
+            "h_pre": 0.0,
+            "mask_fallback": 1.0 if was_masked else 0.0,
+        }
+        if math.isfinite(lse_f):
+            out_nf["lse_all"] = lse_f
+        return out_nf
+    lp, margin = stats_to_logprob_margin(t1, t2, lse_f, nll_top1)
     margin = max(0.0, float(margin))
-    p1 = math.exp(max(-60.0, min(0.0, lp)))
-    if math.isfinite(t2) and math.isfinite(lse_f) and t2 > -1e29:
-        lp2 = min(0.0, t2 - lse_f)
-        p2 = min(math.exp(max(-60.0, lp2)), max(0.0, 1.0 - p1))
+    lp_clamped = max(-60.0, min(0.0, lp))
+    p1 = math.exp(lp_clamped)
+    one_minus_p1 = max(0.0, -math.expm1(lp_clamped))
+    if math.isfinite(t2) and t2 > -1e29:
+        if nll_top1 is not None and math.isfinite(nll_top1):
+            lp2 = min(0.0, (t2 - t1) - max(0.0, float(nll_top1)))
+        elif math.isfinite(lse_f):
+            lp2 = min(0.0, t2 - lse_f)
+        else:
+            lp2 = -700.0
+        lp2_clamped = max(-700.0, lp2)
+        p2 = min(math.exp(lp2_clamped), one_minus_p1)
     else:
+        lp2_clamped = -700.0
         p2 = 0.0
-    p_rest = max(0.0, 1.0 - p1 - p2)
+    p_rest = max(0.0, one_minus_p1 - p2)
     # Exact 3-bucket Shannon entropy lower bound H(p1, p2, 1-p1-p2) <= H(p)
     h_lb = 0.0
-    for pk in (p1, p2, p_rest):
-        if pk > 1e-12:
-            h_lb -= pk * math.log(pk)
+    if p1 > 0.0:
+        h_lb += p1 * (-lp_clamped)
+    if p2 > 0.0 and math.isfinite(lp2_clamped):
+        h_lb += p2 * (-lp2_clamped)
+    if p_rest > 0.0:
+        h_lb -= p_rest * math.log(p_rest)
     out: dict[str, float] = {
         "logprob": float(lp),
         "prob": float(p1),
+        "p_rest": float(p_rest),
         "margin": margin,
         "top2_margin": margin,
         "entropy": max(0.0, h_lb),
@@ -258,13 +342,13 @@ def _compute_step_telemetry(
 
 
 def _safe_argmax_conf_with_nan_guard(logits_2d: mx.array) -> tuple[mx.array, mx.array]:
-    """Compute `(top1_idx[M], stats[M, 3])` on GPU via `gpu_argmax_conf` with spy-array CPU fallback."""
+    """Compute `(top1_idx[M], stats[M, 4])` on GPU via `gpu_argmax_conf` with spy-array CPU fallback."""
     if isinstance(logits_2d, _REAL_MX_ARRAY):
         return gpu_argmax_conf(logits_2d)
     arr = np.asarray(logits_2d, dtype=np.float64)
     rows, vocab_n = int(arr.shape[0]), int(arr.shape[1])
     idx_np = np.full((rows,), -1, dtype=np.int32)
-    stats_np = np.full((rows, 3), np.nan, dtype=np.float32)
+    stats_np = np.full((rows, 4), np.nan, dtype=np.float32)
     for r in range(rows):
         row = arr[r]
         if vocab_n == 0 or bool(np.any(np.isnan(row))):
@@ -284,17 +368,26 @@ def _safe_argmax_conf_with_nan_guard(logits_2d: mx.array) -> tuple[mx.array, mx.
             top2_v = other
         if has_pos_inf:
             lse_v = float("inf")
+            nll_v = float("inf")
+        elif not math.isfinite(top1_v):
+            lse_v = float("-inf")
+            nll_v = float("inf")
         else:
-            fin = np.isfinite(row)
-            if bool(np.any(fin)):
-                mv = float(np.max(row[fin]))
-                lse_v = mv + math.log(float(np.sum(np.exp(row[fin] - mv))))
+            other_mask = np.isfinite(row)
+            other_mask[top1_i] = False
+            if bool(np.any(other_mask)):
+                ov = row[other_mask] - top1_v
+                om = float(np.max(ov))
+                s_other = float(np.sum(np.exp(ov - om))) * math.exp(om)
+                nll_v = math.log1p(s_other)
             else:
-                lse_v = float("-inf")
+                nll_v = 0.0
+            lse_v = top1_v + nll_v
         idx_np[r] = top1_i
         stats_np[r, 0] = top1_v
         stats_np[r, 1] = top2_v
         stats_np[r, 2] = lse_v
+        stats_np[r, 3] = nll_v
     return (
         mx.array(idx_np, dtype=mx.int32),
         mx.array(stats_np, dtype=mx.float32),  # guard: allow-fp32
@@ -328,6 +421,9 @@ _ROLLING_AUTO_MAX_HOST_GB: int = 28
 _AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS: int = 512
 _AUTO_ANSWER_RESERVE_MAX_TOKENS: int = 128
 
+# Adaptive B=1 prefill chunking (`fs-3u0l`): decouples internal prefill chunk width from
+# 256-tok PrefixTree boundaries (preserved strictly when `should_write=True`), eliminating
+# the 7.85x weight-DRAM sweep & O(L^2 / C) quantized-KV dequantization amplification cliff.
 _DEFAULT_PREFILL_CHUNK_HIGH_RAM: int = 2048
 _DEFAULT_PREFILL_CHUNK_LOW_RAM: int = 1024
 _DEFAULT_PREFILL_CHUNK_TIGHT_UMA_BYTES: int = 4 << 30
@@ -340,12 +436,132 @@ def _validate_engine_gdn_state_mode(mode: str | None) -> str:
         return "auto"
     if isinstance(mode, (bool, np.bool_)):
         raise ValueError(
-            f"Unsupported gdn_state_mode={mode!r}; expected 'auto', 'fp32', 'bf16', or 'int8_blk32'"
+            f"Unsupported gdn_state_mode={mode!r}; expected 'auto', 'fp32', 'bf16', 'int8_blk32', or 'int8_ef4'"
         )
     raw = str(mode).strip().lower()
     if raw in ("", "auto"):
         return "auto"
     return normalize_gdn_state_mode(raw)
+
+
+def _estimate_qwen3_gdn_snapshot_bytes(model: Any, *, exact_fp32: bool = False) -> int | None:
+    """Estimate exact byte size of one `PrefixTree` GDN snapshot for `model.cfg`.
+
+    Returns `0` for verified pure `full_attention` models (zero GDN layers), and
+    `None` when `cfg` / `layer_types` or hybrid linear-attention geometry is missing
+    or unreadable so callers fail-safe to leaf-only snapshots.
+    """
+    cfg = getattr(model, "cfg", None)
+    if cfg is None:
+        return None
+    layer_types = getattr(cfg, "layer_types", None)
+    if not layer_types:
+        return None
+    linear_indices = [idx for idx, lt in enumerate(layer_types) if lt == "linear_attention"]
+    if not linear_indices:
+        return 0
+    try:
+        hv = int(cfg.linear_num_value_heads)
+        hk = int(cfg.linear_num_key_heads)
+        dk = int(cfg.linear_key_head_dim)
+        dv = int(cfg.linear_value_head_dim)
+        conv_k = int(cfg.linear_conv_kernel_dim)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if hv <= 0 or dk <= 0 or dv <= 0:
+        return None
+    conv_depth = max(0, conv_k - 1)
+    conv_channels = max(0, 2 * max(0, hk) * dk + hv * dv)
+    conv_bytes = conv_depth * conv_channels * 2
+    rec_elems = hv * dv * dk
+    ef4_ok = dk >= 32 and (dk % 32) == 0
+    rec_f32_bytes = rec_elems * 4
+    rec_ef4_bytes = rec_elems + (rec_elems // 32) * 2 + (rec_elems // 4) * 2 if ef4_ok else rec_f32_bytes
+    total = 0
+    for layer_idx in linear_indices:
+        use_f32 = exact_fp32 or layer_idx == 0 or not ef4_ok
+        total += conv_bytes + (rec_f32_bytes if use_f32 else rec_ef4_bytes)
+    return int(total)
+
+
+def _estimate_qwen3_rolling_gdn_snapshot_bytes(gdn_entries: Sequence[Any]) -> int | None:
+    """Estimate exact byte size of one rolling-slot GDN snapshot from live `RollingDeltaSlotCache` entries.
+
+    Returns `0` for verified pure `full_attention` caches (`gdn_entries` empty), and
+    `None` if any GDN entry's dimensions cannot be read. Note: `_capture_rolling_gdn_snapshot`
+    upcasts dense `bf16` recurrent state to `float32`, so both `bf16` and `fp32` count as `4 B/elem`.
+    """
+    if not gdn_entries:
+        return 0
+    total = 0
+    for entry in gdn_entries:
+        try:
+            conv_bytes = int(entry.conv_depth) * int(entry.channels) * int(entry.conv_dtype.size)
+            rec_elems = int(entry.hv) * int(entry.dv) * int(entry.dk)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if rec_elems <= 0:
+            total += max(0, conv_bytes)
+            continue
+        mode = str(getattr(entry, "state_mode", "fp32"))
+        if mode == "int8_ef4":
+            rec_bytes = rec_elems + (rec_elems // 32) * 2 + (rec_elems // 4) * 2
+        elif mode == "int8_blk32":
+            rec_bytes = rec_elems + (rec_elems // 32) * 2
+        else:
+            rec_bytes = rec_elems * 4
+        total += max(0, conv_bytes) + rec_bytes
+    return int(total)
+
+
+def _allow_qwen3_dense_short_ram_snapshots(
+    *,
+    total_tok: int,
+    new_chunks: int,
+    byte_budget: int,
+    est_gdn_snapshot_bytes: int | None,
+) -> bool:
+    """Delegate Qwen3 `<= 1024`-tok dense RAM snapshot gating to `fast_shared.prefix_tree`.
+
+    Requires verified non-negative `est_gdn_snapshot_bytes` (`None` fails safe to leaf-only;
+    `0` on pure `full_attention` models preserves `<= 1024`-tok partial-prefix hits at 0 B GDN
+    cost), a single GDN snapshot `<= 1%` of `byte_budget`, AND all `new_chunks` snapshots
+    combined `<= 5%` of `byte_budget`.
+    """
+    if total_tok > DEFAULT_SHORT_PREFIX_MAX_TOKENS or total_tok < 0 or new_chunks <= 0 or byte_budget <= 0:
+        return False
+    if est_gdn_snapshot_bytes is not None and est_gdn_snapshot_bytes < 0:
+        return False
+    return allow_dense_short_ram_snapshots(
+        est_state_bytes_per_snapshot=est_gdn_snapshot_bytes,
+        prefix_budget_bytes=int(byte_budget),
+        total_chunks=int(new_chunks),
+        chunk_tokens=1,
+        start_chunks=0,
+        short_prefix_max_tokens=int(new_chunks),
+    )
+
+
+def _select_qwen3_ram_snap_depths(
+    *,
+    depth: int,
+    n_full_chunks: int,
+    chunk_tokens: int,
+    snap_stride: int,
+    byte_budget: int,
+    est_gdn_snapshot_bytes: int | None,
+) -> set[int]:
+    """Select RAM GDN snapshot chunk depths via `fast_shared.prefix_tree.choose_ram_snapshot_depths` (`fs-hjug`, `fs-j8im`)."""
+    if n_full_chunks <= depth or chunk_tokens <= 0:
+        return set()
+    return choose_ram_snapshot_depths(
+        est_state_bytes_per_snapshot=est_gdn_snapshot_bytes,
+        prefix_budget_bytes=max(0, int(byte_budget)),
+        total_chunks=int(n_full_chunks),
+        chunk_tokens=int(chunk_tokens),
+        base_stride=max(1, int(snap_stride)),
+        start_chunks=max(0, int(depth)),
+    )
 
 
 def _resolve_qwen3_thinking_budget(
@@ -487,6 +703,498 @@ def _call_forward_hidden_keep_from_col(
     return model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
 
 
+def _estimate_qwen3_cfg_weight_floor_bytes(
+    model: Any, *, offload_ratio: float = 0.0
+) -> int:
+    """Conservative 4-bit resident-weight floor from `model.cfg` (never fails open under offload)."""
+    cfg = getattr(model, "cfg", None)
+    if cfg is None:
+        return 0
+    hidden = int(getattr(cfg, "hidden_size", 0) or 0)
+    n_layers = int(getattr(cfg, "num_hidden_layers", 0) or 0)
+    if hidden <= 0 or n_layers <= 0:
+        return 0
+    vocab = int(getattr(cfg, "vocab_size", 0) or 0)
+    inter = int(getattr(cfg, "intermediate_size", 0) or 0)
+    n_experts = int(getattr(cfg, "num_experts", 0) or 0)
+    moe_inter = int(getattr(cfg, "moe_intermediate_size", 0) or 0)
+    shared_inter = int(getattr(cfg, "shared_expert_intermediate_size", 0) or 0)
+    keep_frac = max(0.25, 1.0 - max(0.0, min(0.75, float(offload_ratio))))
+    emb_params = vocab * hidden * (1 if bool(getattr(cfg, "tie_word_embeddings", False)) else 2)
+    # Approximate resident per-layer attention/GDN + FFN parameter count at ~0.5625 B/param (4-bit + scales).
+    attn_params = 4 * hidden * hidden
+    if n_experts > 1 and moe_inter > 0:
+        ffn_params = int(3 * hidden * moe_inter * n_experts * keep_frac) + (3 * hidden * shared_inter)
+    else:
+        ffn_params = 3 * hidden * max(inter, hidden)
+    total_params = emb_params + n_layers * (attn_params + ffn_params)
+    return int(total_params * 9 // 16)
+
+
+def estimate_qwen3_resident_model_and_runtime_bytes(
+    model: Any,
+    *,
+    b_slots: int = 1,
+    gdn_state_mode: str = "auto",
+    resident_weight_gib: float | None = None,
+) -> int | None:
+    """Estimate GPU-resident Qwen3 weights + GDN slot state + runtime headroom fail-closed.
+
+    Returns ``None`` (never coercing ``None -> 0.0``) when resident weights cannot be measured
+    from `resident_weight_gib`, `model.parameters()`, live MLX active memory, or `model.cfg`.
+    """
+    if resident_weight_gib is not None:
+        if (
+            isinstance(resident_weight_gib, (bool, np.bool_))
+            or not isinstance(resident_weight_gib, (int, float, np.number))
+            or not math.isfinite(float(resident_weight_gib))
+            or float(resident_weight_gib) <= 0.0
+        ):
+            raise ValueError(
+                f"resident_weight_gib must be None or a positive finite float; got {resident_weight_gib!r}"
+            )
+        weight_bytes = int(float(resident_weight_gib) * (1 << 30))
+    else:
+        if model is None:
+            return None
+        seen: set[int] = set()
+        seen_c: set[int] = set()
+        inspected_bytes = 0
+        params_fn = getattr(model, "parameters", None)
+        if callable(params_fn):
+            stack: list[Any] = [params_fn()]
+            while stack:
+                obj = stack.pop()
+                if obj is None:
+                    continue
+                if isinstance(obj, mx.array):
+                    oid = id(obj)
+                    if oid not in seen:
+                        seen.add(oid)
+                        inspected_bytes += int(obj.nbytes)
+                elif isinstance(obj, Mapping):
+                    cid = id(obj)
+                    if cid not in seen_c:
+                        seen_c.add(cid)
+                        stack.extend(obj.values())
+                elif isinstance(obj, (list, tuple)):
+                    cid = id(obj)
+                    if cid not in seen_c:
+                        seen_c.add(cid)
+                        stack.extend(obj)
+        cold_head = getattr(model, "_cold_lm_head", None)
+        if cold_head is not None and id(cold_head) not in seen:
+            try:
+                raw_wired = getattr(cold_head, "wired_bytes", 0)
+            except Exception:
+                raw_wired = 0
+            if (
+                not isinstance(raw_wired, (bool, np.bool_))
+                and isinstance(raw_wired, (int, np.integer))
+                and int(raw_wired) > 0
+            ):
+                already = 0
+                seen_already: set[int] = set()
+                seen_cold_c: set[int] = set()
+                cold_stack: list[Any] = []
+                cold_dict = getattr(cold_head, "__dict__", None)
+                if isinstance(cold_dict, Mapping):
+                    cold_stack.extend(cold_dict.values())
+                cold_params_fn = getattr(cold_head, "parameters", None)
+                if callable(cold_params_fn):
+                    try:
+                        cold_stack.append(cold_params_fn())
+                    except Exception:
+                        pass
+                inner_cold = getattr(cold_head, "_cold", None)
+                if inner_cold is not None and isinstance(getattr(inner_cold, "__dict__", None), Mapping):
+                    cold_stack.extend(inner_cold.__dict__.values())
+                while cold_stack:
+                    attr_val = cold_stack.pop()
+                    if attr_val is None:
+                        continue
+                    if isinstance(attr_val, mx.array):
+                        aid = id(attr_val)
+                        if aid in seen and aid not in seen_already:
+                            seen_already.add(aid)
+                            already += int(attr_val.nbytes)
+                    elif isinstance(attr_val, Mapping):
+                        cid = id(attr_val)
+                        if cid not in seen_cold_c:
+                            seen_cold_c.add(cid)
+                            cold_stack.extend(attr_val.values())
+                    elif isinstance(attr_val, (list, tuple)):
+                        cid = id(attr_val)
+                        if cid not in seen_cold_c:
+                            seen_cold_c.add(cid)
+                            cold_stack.extend(attr_val)
+                inspected_bytes += max(0, int(raw_wired) - already)
+                seen.add(id(cold_head))
+            else:
+                # Resident nn.Module (`nn.Linear`/`nn.QuantizedLinear`) stored on `_cold_lm_head`
+                # is excluded from `model.parameters()` because MLX omits `_`-prefixed attributes.
+                cold_params_fn = getattr(cold_head, "parameters", None)
+                if callable(cold_params_fn):
+                    try:
+                        cold_root = cold_params_fn()
+                    except Exception:
+                        cold_root = None
+                    cold_mod_stack: list[Any] = [cold_root]
+                    seen_cold_mc: set[int] = set()
+                    while cold_mod_stack:
+                        attr_val = cold_mod_stack.pop()
+                        if attr_val is None:
+                            continue
+                        if isinstance(attr_val, mx.array):
+                            aid = id(attr_val)
+                            if aid not in seen:
+                                seen.add(aid)
+                                inspected_bytes += int(attr_val.nbytes)
+                        elif isinstance(attr_val, Mapping):
+                            cid = id(attr_val)
+                            if cid not in seen_cold_mc:
+                                seen_cold_mc.add(cid)
+                                cold_mod_stack.extend(attr_val.values())
+                        elif isinstance(attr_val, (list, tuple)):
+                            cid = id(attr_val)
+                            if cid not in seen_cold_mc:
+                                seen_cold_mc.add(cid)
+                                cold_mod_stack.extend(attr_val)
+                seen.add(id(cold_head))
+        active_bytes = 0
+        get_act = getattr(mx, "get_active_memory", None)
+        if callable(get_act):
+            try:
+                active_bytes = max(0, int(get_act()))
+            except Exception:
+                active_bytes = 0
+        offload_ratio = float(getattr(model, "_cold_expert_offload_ratio", 0.0) or 0.0)
+        has_offload = bool(
+            offload_ratio > 0.0
+            or getattr(model, "_expert_offload_pool", None) is not None
+        )
+        cfg_floor = _estimate_qwen3_cfg_weight_floor_bytes(model, offload_ratio=offload_ratio)
+        if has_offload:
+            weight_bytes = max(inspected_bytes, active_bytes, cfg_floor)
+        elif inspected_bytes > 0:
+            weight_bytes = inspected_bytes
+        else:
+            weight_bytes = max(active_bytes, cfg_floor)
+        if weight_bytes <= 0:
+            return None
+
+    gdn_bytes = 0
+    for li, layer in enumerate(getattr(model, "layers", ()) or ()):
+        if getattr(layer, "is_linear", False):
+            la = getattr(layer, "linear_attn", None)
+            if la is not None:
+                conv_d = max(0, int(getattr(la, "conv_k", 4)) - 1)
+                conv_dim = int(getattr(la, "conv_dim", 0))
+                nv = int(getattr(la, "num_v_heads", 0))
+                hv = int(getattr(la, "head_v_dim", 0))
+                hk = int(getattr(la, "head_k_dim", 0))
+                lmode = gdn_layer_state_mode(gdn_state_mode, li)
+                rec_bpe = 1 if lmode in GDN_BLK32_STATE_MODES else 4
+                gdn_bytes += max(1, int(b_slots)) * (conv_d * conv_dim * 2 + nv * hv * hk * rec_bpe)
+    runtime_headroom = (512 << 20) if weight_bytes >= (256 << 20) else (64 << 20)
+    return weight_bytes + gdn_bytes + runtime_headroom
+
+
+def _estimate_materialized_cache_bytes(
+    cache: Sequence[DeltaSlotCache | GrowingKVCache],
+) -> int:
+    """Return exact resident bytes held by a materialized `DeltaSlotCache`/`GrowingKVCache` list."""
+    total = 0
+    for entry in cache:
+        if isinstance(entry, DeltaSlotCache):
+            if entry.conv_state is not None:
+                total += int(entry.conv_state.nbytes)
+            raw_rec = entry._raw_rec_snapshot()
+            if isinstance(raw_rec, tuple):
+                for part in raw_rec:
+                    if part is not None:
+                        total += int(part.nbytes)
+            elif raw_rec is not None:
+                total += int(raw_rec.nbytes)
+        elif isinstance(entry, GrowingKVCache):
+            total += int(entry.allocated_nbytes(include_shared_prefix=True))
+            total += int(entry.sketch_nbytes())
+    return total
+
+
+def _recommended_tree_leaf_cache_limits(
+    host_ram_bytes: int,
+    *,
+    uma_headroom_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Return `(max_entries, max_bytes)` for `tree_cache_by_leaf` bounded by host RAM and UMA headroom.
+
+    Strictly enforces `<= 1` materialized snapshot on `<= 16 GB` hosts and bounds retained
+    dequantized bytes across `24/36/48+ GB` hosts under live UMA headroom.
+    """
+    ram = int(host_ram_bytes)
+    bucket_gb = _host_decimal_bucket_gb(ram) if ram > 0 else 16
+    if bucket_gb <= 16:
+        max_entries = 1
+        base_bytes = (128 << 20) if bucket_gb <= 8 else (256 << 20)
+    elif bucket_gb <= 24:
+        max_entries = 2
+        base_bytes = 512 << 20
+    elif bucket_gb <= 36:
+        max_entries = 4
+        base_bytes = 1024 << 20
+    else:
+        max_entries = 8
+        uma_cap = _decimal_uma_cap_bytes(bucket_gb, DEFAULT_UMA_POLICY_FRACTION)
+        base_bytes = min(2048 << 20, max(512 << 20, uma_cap // 16))
+    if uma_headroom_bytes is not None:
+        hr = int(uma_headroom_bytes)
+        if hr <= 0:
+            return 0, 0
+        base_bytes = min(base_bytes, hr // 4)
+        if base_bytes <= 0:
+            return 0, 0
+    return max_entries, base_bytes
+
+
+class _BoundedTreeLeafCache:
+    """Byte- and entry-bounded LRU cache for materialized `PrefixTree` leaf caches within a rolling batch."""
+
+    def __init__(self, *, max_entries: int, max_bytes: int) -> None:
+        self.max_entries: int = max(0, int(max_entries))
+        self.max_bytes: int = max(0, int(max_bytes))
+        self._entries: OrderedDict[
+            str,
+            tuple[list[DeltaSlotCache | GrowingKVCache], tuple[int, ...], tuple[str, ...], int],
+        ] = OrderedDict()
+        self.bytes_held: int = 0
+        self.peak_entries: int = 0
+        self.peak_bytes: int = 0
+        self.hits: int = 0
+        self.evictions: int = 0
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._entries
+
+    def get(
+        self, key: str
+    ) -> tuple[list[DeltaSlotCache | GrowingKVCache], tuple[int, ...], tuple[str, ...]] | None:
+        item = self._entries.get(key)
+        if item is None:
+            return None
+        self._entries.move_to_end(key)
+        self.hits += 1
+        return item[0], item[1], item[2]
+
+    def peek_tokens_and_keys(
+        self, key: str
+    ) -> tuple[tuple[int, ...], tuple[str, ...]] | None:
+        item = self._entries.get(key)
+        if item is None:
+            return None
+        return item[1], item[2]
+
+    def pop(self, key: str) -> None:
+        item = self._entries.pop(key, None)
+        if item is not None:
+            self.bytes_held = max(0, self.bytes_held - item[3])
+            close_hybrid_cache(item[0])
+
+    def evict_if_single_slot(self) -> None:
+        """Evict any cached leaf before materializing a replacement on `<= 1`-entry hosts."""
+        if self.max_entries <= 1 and self._entries:
+            while self._entries:
+                _, (ev_c, _, _, ev_b) = self._entries.popitem(last=False)
+                self.bytes_held = max(0, self.bytes_held - ev_b)
+                self.evictions += 1
+                close_hybrid_cache(ev_c)
+
+    def put(
+        self,
+        key: str,
+        cache: list[DeltaSlotCache | GrowingKVCache],
+        tokens: tuple[int, ...],
+        keys: tuple[str, ...],
+        *,
+        nbytes: int | None = None,
+    ) -> bool:
+        size = _estimate_materialized_cache_bytes(cache) if nbytes is None else max(0, int(nbytes))
+        if key in self._entries:
+            old_c, _, _, old_b = self._entries.pop(key)
+            self.bytes_held = max(0, self.bytes_held - old_b)
+            if old_c is not cache:
+                close_hybrid_cache(old_c)
+        if self.max_entries <= 0 or self.max_bytes <= 0 or size > self.max_bytes:
+            if size > self.max_bytes:
+                while self._entries:
+                    _, (ev_c, _, _, ev_b) = self._entries.popitem(last=False)
+                    self.bytes_held = max(0, self.bytes_held - ev_b)
+                    self.evictions += 1
+                    close_hybrid_cache(ev_c)
+            return False
+        while self._entries and (
+            len(self._entries) >= self.max_entries
+            or (self.bytes_held + size) > self.max_bytes
+        ):
+            _, (ev_c, _, _, ev_b) = self._entries.popitem(last=False)
+            self.bytes_held = max(0, self.bytes_held - ev_b)
+            self.evictions += 1
+            close_hybrid_cache(ev_c)
+        self._entries[key] = (cache, tokens, keys, size)
+        self.bytes_held += size
+        if len(self._entries) > self.peak_entries:
+            self.peak_entries = len(self._entries)
+        if self.bytes_held > self.peak_bytes:
+            self.peak_bytes = self.bytes_held
+        return True
+
+    def clear(self) -> None:
+        while self._entries:
+            _, (ev_c, _, _, _) = self._entries.popitem(last=False)
+            close_hybrid_cache(ev_c)
+        self.bytes_held = 0
+
+
+def recommended_qwen3_quant_sparse_kv_budget_bytes(
+    *,
+    n_full_layers: int,
+    b_slots: int,
+    cap: int,
+    n_kv: int,
+    head_dim: int,
+    kv_mode: str = "q4_quarot",
+    group_size: int = 64,
+    dtype_bytes: int = 2,
+    host_ram_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+    uma_policy_fraction: float = DEFAULT_UMA_POLICY_FRACTION,
+    model_and_runtime_bytes: int | None = None,
+    page_size_bytes: int = SPARSE_PAGE_SIZE_BYTES,
+) -> int:
+    """Compute Two-Cap fail-closed `SparseKvPagePool` ceiling for quantized `GrowingKVCache` (`b_h_t_d`).
+
+    Combines exact decimal bucket cap (`bucket_gb * 10^9 * uma_policy_fraction`) with the
+    wired-limit policy cap (`recommended_safe_wired_limit_bytes`), and NEVER coerces
+    `model_and_runtime_bytes is None` to `0`.
+    """
+    if kv_mode not in ("q8", "q4_quarot"):
+        raise ValueError(
+            f"Quantized GrowingKVCache sparse budget requires kv_mode in ('q8', 'q4_quarot'), got {kv_mode!r}"
+        )
+    if (
+        isinstance(dtype_bytes, (bool, np.bool_))
+        or not isinstance(dtype_bytes, (int, np.integer))
+        or int(dtype_bytes) != 2
+    ):
+        raise ValueError(
+            f"Quantized GrowingKVCache sparse KV requires 2-byte floating scales, got dtype_bytes={dtype_bytes!r}"
+        )
+    if model_and_runtime_bytes is None:
+        raise MemoryError(
+            "Cannot size placement-sparse KV budget without resident model weight estimate (fail-closed)"
+        )
+    if (
+        isinstance(model_and_runtime_bytes, (bool, np.bool_))
+        or not isinstance(model_and_runtime_bytes, (int, np.integer))
+        or int(model_and_runtime_bytes) < 0
+    ):
+        raise ValueError(
+            f"model_and_runtime_bytes must be a non-negative integer, got {model_and_runtime_bytes!r}"
+        )
+    n_full = int(n_full_layers)
+    b = int(b_slots)
+    c = int(cap)
+    h_kv = int(n_kv)
+    hd = int(head_dim)
+    gs = int(group_size)
+    pg = int(page_size_bytes)
+    if min(n_full, b, c, h_kv, hd, gs, pg) <= 0:
+        raise ValueError("Sparse KV budget geometry parameters must all be positive")
+    if hd % gs != 0:
+        raise ValueError(f"head_dim={hd} must be divisible by group_size={gs}")
+    bits = 4 if kv_mode == "q4_quarot" else 8
+    words = (hd * bits) // 32
+    groups = hd // gs
+    if (groups * 2) <= 0 or pg % (groups * 2) != 0:
+        raise ValueError(f"groups*2={groups * 2} must divide page_size_bytes={pg}")
+    meta_tpp = pg // (groups * 2)
+    cap_aligned = ((c + meta_tpp - 1) // meta_tpp) * meta_tpp
+    pages_per_slot_all_planes = 0
+    for width, dname in ((words, "uint32"), (groups, "bfloat16"), (groups, "bfloat16")):
+        _, _, _, groups_per_slot = compute_sparse_kv_geometry(
+            cap_aligned,
+            1,
+            width,
+            dtype_bytes=SPARSE_KV_DTYPE_BYTES[dname],
+            page_size_bytes=pg,
+        )
+        pages_per_slot_all_planes += groups_per_slot * h_kv
+    full_virtual_bytes = 2 * n_full * b * pages_per_slot_all_planes * pg
+    min_pages = max(2 * n_full * 3 * h_kv, 2)
+    explicit_host = host_ram_bytes is not None
+    if explicit_host:
+        if isinstance(host_ram_bytes, (bool, np.bool_)) or not isinstance(
+            host_ram_bytes, (int, np.integer)
+        ):
+            raise ValueError(f"host_ram_bytes must be an integer, got {host_ram_bytes!r}")
+        eff_host = int(host_ram_bytes)
+    else:
+        try:
+            eff_host = int(host_phys_memory_bytes(default=0))
+        except Exception:
+            eff_host = 0
+
+    env_wired = _resolve_env_wired_limit_bytes()
+    if wired_limit_bytes is not None:
+        if (
+            isinstance(wired_limit_bytes, (bool, np.bool_))
+            or not isinstance(wired_limit_bytes, (int, np.integer))
+            or int(wired_limit_bytes) <= 0
+        ):
+            raise ValueError(
+                f"wired_limit_bytes must be positive, got {wired_limit_bytes!r}"
+            )
+        eff_wired: int | None = int(wired_limit_bytes)
+        if not explicit_host and env_wired is not None:
+            eff_wired = min(eff_wired, env_wired)
+    elif not explicit_host:
+        eff_wired = env_wired
+    else:
+        eff_wired = None
+
+    if eff_host <= 0:
+        if eff_host < 0 or eff_wired is None:
+            raise MemoryError(
+                "Insufficient Two-Cap UMA headroom: cannot size placement-sparse KV budget "
+                "when host_ram_bytes <= 0 and wired_limit_bytes is unset (fail-closed)"
+            )
+        binding_cap = eff_wired
+        cap_desc = f"wired_limit cap ({eff_wired} B)"
+    else:
+        bucket_gb = _host_decimal_bucket_gb(eff_host)
+        decimal_cap = _decimal_uma_cap_bytes(bucket_gb, float(uma_policy_fraction))
+        wired_cap = recommended_safe_wired_limit_bytes(eff_host, 0)
+        if eff_wired is not None:
+            wired_cap = min(wired_cap, eff_wired)
+        binding_cap = min(decimal_cap, wired_cap)
+        cap_desc = (
+            f"{bucket_gb} GB binding cap "
+            f"({binding_cap} B; decimal={decimal_cap} B, wired={wired_cap} B)"
+        )
+    avail_for_kv = binding_cap - int(model_and_runtime_bytes)
+    if avail_for_kv < min_pages * pg:
+        raise MemoryError(
+            f"Insufficient Two-Cap UMA headroom under {cap_desc} "
+            f"after model+runtime ({int(model_and_runtime_bytes)} B)"
+        )
+    cap_budget = min(full_virtual_bytes, avail_for_kv)
+    pages = max(min_pages, cap_budget // pg)
+    return pages * pg
+
+
 class FastQwen3Engine:
     """Unified Qwen3.5 / Qwen3.6 inference & structured-extraction engine (`M4` / `M5`)."""
 
@@ -514,18 +1222,82 @@ class FastQwen3Engine:
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_precision: str = "fp32",
         prefix_disk_snapshot_codec: str = "auto",
+        prompt_cache_tail: bool = True,
         suffix_cascade: bool | str | None = "auto",
         session_drafter_max_bytes: int = _MAX_SESSION_DRAFTER_BYTES,
         max_drafter_sessions: int = 8,
         kv_i8: bool | str = "auto",
         gdn_state_mode: str = "auto",
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_len: int = 16384,
+        kv_sketch_n_sinks: int = 16,
+        kv_sketch_n_local: int = 128,
         mlx_cache_limit_mb: int = 256,
         max_b_slots: int | None = None,
         local_files_only: bool = True,
         allow_oversubscribe: bool = False,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
         proud_basis: str | Path | None = None,
+        use_placement_sparse: bool | Literal["auto"] = False,
+        sparse_kv_budget_bytes: int | None = None,
+        sparse_pool: SparseKvPagePool | None = None,
+        prefill_chunk_size: int | str = "auto",
+        deterministic: bool = False,
         warmup: bool = True,
     ) -> None:
+        if l5_backend not in ("auto", "nax", "simdgroup"):
+            raise ValueError(
+                f"Unsupported l5_backend={l5_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
+            )
+        self.deterministic: bool = bool(deterministic)
+        if isinstance(prefill_chunk_size, str):
+            if prefill_chunk_size.strip().lower() != "auto":
+                raise ValueError(
+                    "prefill_chunk_size must be 'auto' or a positive integer; "
+                    f"got {prefill_chunk_size!r}"
+                )
+            _explicit_pchunk: int | None = 512 if self.deterministic else None
+        elif (
+            isinstance(prefill_chunk_size, (bool, np.bool_))
+            or not isinstance(prefill_chunk_size, (int, np.integer))
+            or int(prefill_chunk_size) < 1
+        ):
+            raise ValueError(
+                "prefill_chunk_size must be 'auto' or a positive integer; "
+                f"got {prefill_chunk_size!r}"
+            )
+        else:
+            _explicit_pchunk = int(prefill_chunk_size)
+        self._prefill_chunk_size_policy: int | str = prefill_chunk_size
+        self._explicit_prefill_chunk_size: int | None = _explicit_pchunk
+        self.prefill_chunk_size: int | None = _explicit_pchunk
+        eff_placement_sparse = validate_use_placement_sparse(use_placement_sparse)
+        if sparse_kv_budget_bytes is not None:
+            if (
+                isinstance(sparse_kv_budget_bytes, (bool, np.bool_))
+                or not isinstance(sparse_kv_budget_bytes, (int, np.integer))
+                or int(sparse_kv_budget_bytes) <= 0
+            ):
+                raise ValueError(
+                    "sparse_kv_budget_bytes must be None or a positive integer; "
+                    f"got {sparse_kv_budget_bytes!r}"
+                )
+            eff_sparse_budget_bytes: int | None = int(sparse_kv_budget_bytes)
+        else:
+            eff_sparse_budget_bytes = None
+        if sparse_pool is not None and not isinstance(sparse_pool, SparseKvPagePool):
+            raise TypeError(
+                f"sparse_pool must be a SparseKvPagePool or None; got {type(sparse_pool).__name__}"
+            )
+        if eff_placement_sparse is True and sparse_pool is None:
+            caps = probe_sparse_kv_capabilities()
+            if not caps.available:
+                raise RuntimeError(
+                    "use_placement_sparse=True requested for FastQwen3Engine GrowingKVCache, "
+                    f"but Metal 4 Placement Sparse is unavailable: {caps.reason}"
+                )
         norm_suffix_cascade = _normalize_suffix_cascade(suffix_cascade)
         if (
             isinstance(session_drafter_max_bytes, (bool, np.bool_))
@@ -547,21 +1319,39 @@ class FastQwen3Engine:
         self.max_prefix_cache_entries = max(0, int(max_prefix_cache_entries))
         self.kv_i8_mode = kv_i8
         self.gdn_state_mode: str = _validate_engine_gdn_state_mode(gdn_state_mode)
+        self.kv_sketch_k: int | None = None if kv_sketch_k is None else int(kv_sketch_k)
+        self.kv_sketch_min_len: int = int(kv_sketch_min_len)
+        self.kv_sketch_n_sinks: int = int(kv_sketch_n_sinks)
+        self.kv_sketch_n_local: int = int(kv_sketch_n_local)
+        if self.kv_sketch_k is not None:
+            if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
+                raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
+            if not isinstance(kv_i8, bool) and str(kv_i8).strip().lower() != "auto":
+                normalize_kv_mode(kv_i8)
         self._mlx_cache_limit_mb = int(mlx_cache_limit_mb)
         self._lock = threading.RLock()
-        self._grammar_cache: OrderedDict[tuple[str, bool | None], GrammarHelper] = OrderedDict()
+        self._grammar_cache: OrderedDict[tuple[Any, ...], GrammarHelper] = OrderedDict()
         self._prefix_cache: OrderedDict[tuple[int, ...], HybridPrefixSnapshot] = OrderedDict()
-        self._suffix_cascade_policy: bool | None = norm_suffix_cascade
+        self._suffix_cascade_policy: bool | None = (
+            False if self.deterministic else norm_suffix_cascade
+        )
         self._session_drafter_max_bytes: int = int(session_drafter_max_bytes)
         self._max_drafter_sessions: int = int(max_drafter_sessions)
         self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
         self._ephemeral_suffix_drafter: SessionSuffixTree | None = None
         self._active_stream: bool = False
         self.last_spec_stats: dict[str, Any] | None = None
+        self.last_deer_stats: dict[str, Any] | None = None
         self._vision_model: Any | None = None
         self._memory_governor = LiveMemoryGovernor(min_b_slots=1)
+        self.use_placement_sparse: bool | Literal["auto"] = eff_placement_sparse
+        self.sparse_kv_budget_bytes: int | None = eff_sparse_budget_bytes
+        self._external_sparse_pool: SparseKvPagePool | None = sparse_pool
+        self._active_sparse_pools: set[SparseKvPagePool] = set()
+        self._closed_disk_store_ids: set[int] = set()
 
         host_ram_bytes = host_phys_memory_bytes(default=24 * (1 << 30))
+        self._host_ram_bytes: int = int(host_ram_bytes)
         self._is_low_ram: bool = 0 < host_ram_bytes <= (32 * (1 << 30))
         try:
             from fast_shared.hw_check import supports_apple10_nax
@@ -570,6 +1360,8 @@ class FastQwen3Engine:
         except Exception:
             self._is_apple10 = False
         self._rolling_auto_host: bool = self._is_apple10 and 0 < host_ram_bytes <= _ROLLING_AUTO_MAX_HOST_GB * (1 << 30)
+        if self.deterministic and l5_backend == "auto":
+            l5_backend = "nax" if self._is_apple10 else "simdgroup"
         self.default_max_b_slots: int = (
             max(1, int(max_b_slots)) if max_b_slots is not None else (8 if self._is_low_ram else 64)
         )
@@ -584,10 +1376,10 @@ class FastQwen3Engine:
             tree_admission_min_hits = 1
         self.prefix_disk_snapshot_stride: int = max(0, int(prefix_disk_snapshot_stride))
         snap_prec_norm = str(prefix_disk_snapshot_precision).strip().lower()
-        if snap_prec_norm not in ("fp32", "int8_blk32"):
+        if snap_prec_norm not in ("fp32", "int8_ef4"):
             raise ValueError(
                 f"Unsupported prefix_disk_snapshot_precision={prefix_disk_snapshot_precision!r}; "
-                "expected 'fp32' or 'int8_blk32'"
+                "expected 'fp32' or 'int8_ef4'"
             )
         self.prefix_disk_snapshot_precision: str = snap_prec_norm
         from fast_shared.prefix_disk import resolve_snapshot_codec
@@ -595,7 +1387,12 @@ class FastQwen3Engine:
         snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
         resolve_snapshot_codec(snap_codec_norm)
         self.prefix_disk_snapshot_codec: str = snap_codec_norm
+        self.prompt_cache_tail: bool = bool(prompt_cache_tail)
         self.prefix_disk_store: Any | None = None
+        self.prefix_tree: PrefixTree | None = None
+        self._prev_cache_limit: int | None = None
+        self._prev_wired_limit: int | None = None
+        self._governor_shed_cb: Any | None = None
         if prefix_disk_dir is not None and tree_budget > 0:
             from fast_shared.prefix_disk import PrefixDiskStore
 
@@ -607,101 +1404,239 @@ class FastQwen3Engine:
                 pin_session=bool(prefix_disk_pin_sessions),
                 snapshot_codec=self.prefix_disk_snapshot_codec,
             )
-        self.prefix_tree: PrefixTree | None = (
-            PrefixTree(
-                chunk_tokens=DEFAULT_CHUNK_TOKENS,
-                byte_budget=tree_budget,
-                admission_min_hits=tree_admission_min_hits,
-                disk_store=self.prefix_disk_store,
-            )
-            if tree_budget > 0
-            else None
-        )
-
-        self._prev_cache_limit: int | None = None
-        if mlx_cache_limit_mb > 0 and hasattr(mx, "set_cache_limit"):
-            try:
-                self._prev_cache_limit = int(mx.set_cache_limit(int(mlx_cache_limit_mb) << 20))
-            except Exception:
-                self._prev_cache_limit = None
-
-        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(mx_mod=mx)
-
-        self._governor_shed_cb = self._on_memory_shed
-        self._memory_governor.register_shed_callback(self._governor_shed_cb)
-
-        if model is not None and tokenizer is not None:
-            self.model_dir: Path | None = model.model_dir
-            self.model = model
-            self.tokenizer = tokenizer
-            self.mtp_drafter = None if isinstance(mtp_drafter, bool) else mtp_drafter
-            self.model_name = str(repo_id or (model.model_dir.name if model.model_dir else "fast-qwen3"))
-        else:
-            resolved_dir = self.paths.resolve_model_dir(
-                model_dir,
-                repo_id=repo_id or DEFAULT_HF_REPO,
-                local_files_only=local_files_only,
-            )
-            self.model_dir = resolved_dir
-            self.model_name = str(repo_id or resolved_dir.name)
-            tok_path = self.paths.resolve_tokenizer_json(resolved_dir)
-            raw_cfg = json.loads((resolved_dir / "config.json").read_text(encoding="utf-8"))
-            tcfg = raw_cfg.get("text_config") or raw_cfg
-            full_v = int(tcfg.get("vocab_size", 248320))
-            self.tokenizer = tokenizer or FastQwen3Tokenizer(tok_path, full_vocab_size=full_v)
-
-            remap: QwenVocabRemapper | None = None
-            if vocab_out is not None and 0 < int(vocab_out) < full_v:
-                remap = QwenVocabRemapper.build_ascii_latin_subset(
-                    self.tokenizer.backend_tokenizer,
-                    full_vocab_size=full_v,
-                    target_size=int(vocab_out),
+        try:
+            self.prefix_tree = (
+                PrefixTree(
+                    chunk_tokens=DEFAULT_CHUNK_TOKENS,
+                    byte_budget=tree_budget,
+                    admission_min_hits=tree_admission_min_hits,
+                    disk_store=self.prefix_disk_store,
                 )
-
-            loaded_model, mtp_w = FastQwen3Model.from_pretrained(
-                resolved_dir,
-                vocab_remap=remap,
-                load_mtp_tensors=(mtp_drafter is not False),
-                allow_oversubscribe=allow_oversubscribe,
+                if tree_budget > 0
+                else None
             )
-            self.model = loaded_model
-            if mtp_drafter is False:
-                self.mtp_drafter = None
-            elif mtp_drafter is None or mtp_drafter is True:
-                self.mtp_drafter = Qwen3MtpDrafter.from_mtp_weights(loaded_model, mtp_w)
+
+            if mlx_cache_limit_mb > 0 and hasattr(mx, "set_cache_limit"):
+                try:
+                    self._prev_cache_limit = int(mx.set_cache_limit(int(mlx_cache_limit_mb) << 20))
+                except Exception:
+                    self._prev_cache_limit = None
+
+            self._applied_wired_limit, self._prev_wired_limit = apply_safe_wired_limit(mx_mod=mx)
+
+            self._governor_shed_cb = self._on_memory_shed
+            self._memory_governor.register_shed_callback(self._governor_shed_cb)
+
+            xort_loaded_direct = False
+            if model is not None and tokenizer is not None:
+                self.model_dir: Path | None = model.model_dir
+                self.model = model
+                self.tokenizer = tokenizer
+                self.mtp_drafter = None if isinstance(mtp_drafter, bool) else mtp_drafter
+                self.model_name = str(repo_id or (model.model_dir.name if model.model_dir else "fast-qwen3"))
             else:
-                self.mtp_drafter = mtp_drafter
+                resolved_dir = self.paths.resolve_model_dir(
+                    model_dir,
+                    repo_id=repo_id or DEFAULT_HF_REPO,
+                    local_files_only=local_files_only,
+                )
+                self.model_dir = resolved_dir
+                self.model_name = str(repo_id or resolved_dir.name)
+                tok_path = self.paths.resolve_tokenizer_json(resolved_dir)
+                raw_cfg = json.loads((resolved_dir / "config.json").read_text(encoding="utf-8"))
+                tcfg = raw_cfg.get("text_config") or raw_cfg
+                full_v = int(tcfg.get("vocab_size", 248320))
+                self.tokenizer = tokenizer or FastQwen3Tokenizer(tok_path, full_vocab_size=full_v)
 
+                remap: QwenVocabRemapper | None = None
+                if vocab_out is not None and 0 < int(vocab_out) < full_v:
+                    remap = QwenVocabRemapper.build_ascii_latin_subset(
+                        self.tokenizer.backend_tokenizer,
+                        full_vocab_size=full_v,
+                        target_size=int(vocab_out),
+                    )
 
-        if lora_adapter is not None:
-            self.model.load_lora_adapter(lora_adapter)
-        self.proud_runtime: Any | None = None
-        if proud_basis is not None:
-            from fast_shared.subspace_adapter import ProudAdapterRuntime, load_proud_adapter_npz
+                loaded_model, mtp_w = FastQwen3Model.from_pretrained(
+                    resolved_dir,
+                    vocab_remap=remap,
+                    load_mtp_tensors=(mtp_drafter is not False),
+                    allow_oversubscribe=allow_oversubscribe,
+                    l5_dir=l5_dir,
+                    l5_backend=l5_backend,
+                    xort_dir=xort_dir,
+                )
+                xort_loaded_direct = xort_dir is not None
+                self.model = loaded_model
+                if mtp_drafter is False:
+                    self.mtp_drafter = None
+                elif mtp_drafter is None or mtp_drafter is True:
+                    self.mtp_drafter = Qwen3MtpDrafter.from_mtp_weights(loaded_model, mtp_w)
+                else:
+                    self.mtp_drafter = mtp_drafter
 
-            self.proud_runtime = ProudAdapterRuntime(self.model, load_proud_adapter_npz(proud_basis))
+            if self.deterministic:
+                set_det_fn = getattr(self.model, "set_deterministic_dispatch", None)
+                if callable(set_det_fn):
+                    set_det_fn(True)
+                mtp_block = getattr(self.mtp_drafter, "block", None)
+                mtp_mlp = getattr(mtp_block, "mlp", None)
+                if mtp_mlp is not None:
+                    setattr(mtp_mlp, "_deterministic_dispatch", True)
+                    if hasattr(mtp_mlp, "fp32_router"):
+                        mtp_mlp.fp32_router = True
 
-        tok_real_vocab = int(self.tokenizer.backend_tokenizer.get_vocab_size(with_added_tokens=True))
-        self._new_to_old: np.ndarray = (
-            self.model.vocab_remap.new_to_old
-            if self.model.vocab_remap is not None
-            else np.arange(min(self.model.vocab_n, tok_real_vocab), dtype=np.int32)
-        )
-        self._new_to_old_mx: mx.array | None = (
-            mx.array(self._new_to_old, dtype=mx.int32) if self.model.vocab_remap is not None else None
-        )
+            self._l5_dir: Path | None = getattr(self.model, "_l5_dir", None)
+            self._l5_backend: str | None = getattr(self.model, "_l5_backend", None)
+            self._xort_dir: Path | None = getattr(self.model, "_xort_dir", None)
+            if xort_dir is not None and not xort_loaded_direct:
+                req_xort = Path(xort_dir).expanduser().resolve()
+                if not (
+                    self._xort_dir is not None
+                    and Path(self._xort_dir).expanduser().resolve() == req_xort
+                ):
+                    from fast_shared.xort_io import install_xort_adapters_from_dir
 
-        if warmup:
-            self._run_warmup()
+                    install_xort_adapters_from_dir(self.model, xort_dir)
+                    self._xort_dir = req_xort
+
+            if lora_adapter is not None:
+                self.model.load_lora_adapter(lora_adapter)
+            self.proud_runtime: Any | None = None
+            if proud_basis is not None:
+                from fast_shared.subspace_adapter import ProudAdapterRuntime, load_proud_adapter_npz
+
+                self.proud_runtime = ProudAdapterRuntime(self.model, load_proud_adapter_npz(proud_basis))
+
+            tok_real_vocab = int(self.tokenizer.backend_tokenizer.get_vocab_size(with_added_tokens=True))
+            self._tok_real_vocab: int = tok_real_vocab
+            self._new_to_old: np.ndarray = (
+                self.model.vocab_remap.new_to_old
+                if self.model.vocab_remap is not None
+                else np.arange(min(self.model.vocab_n, tok_real_vocab), dtype=np.int32)
+            )
+            self._new_to_old_mx: mx.array | None = (
+                mx.array(self._new_to_old, dtype=mx.int32) if self.model.vocab_remap is not None else None
+            )
+
+            if warmup:
+                self._run_warmup()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     def _effective_gdn_state_mode(self) -> str:
         return str(getattr(self, "gdn_state_mode", "auto") or "auto")
+
+    def _acquire_growing_sparse_pool(
+        self,
+        *,
+        kv_mode: KVMode,
+        batch_size: int,
+        capacity: int,
+    ) -> tuple[SparseKvPagePool | None, int | None, SparseKvPagePool | None]:
+        """Return `(pool_to_use, sparse_capacity, owned_pool_to_close)` for quantized `GrowingKVCache`.
+
+        Honors default-OFF (`use_placement_sparse=False`), Two-Cap fail-closed resident-weight
+        budgeting (never coercing `None -> 0.0`), and caller-owned injected `sparse_pool`.
+        """
+        eff_sparse = getattr(self, "use_placement_sparse", False)
+        if eff_sparse is False or kv_mode == "bf16":
+            return None, None, None
+        eff_cap = max(1, int(capacity))
+        ext_pool = getattr(self, "_external_sparse_pool", None)
+        if ext_pool is not None:
+            if ext_pool.closed:
+                raise RuntimeError("Injected sparse_pool is closed")
+            return ext_pool, eff_cap, None
+        caps = probe_sparse_kv_capabilities()
+        if not caps.available:
+            if eff_sparse is True:
+                raise RuntimeError(
+                    "use_placement_sparse=True requested for FastQwen3Engine GrowingKVCache, "
+                    f"but Metal 4 Placement Sparse is unavailable: {caps.reason}"
+                )
+            return None, None, None
+        layers = getattr(self.model, "layers", None) or ()
+        full_layers = [ly for ly in layers if not getattr(ly, "is_linear", False)]
+        if not full_layers:
+            return None, None, None
+        explicit_budget = getattr(self, "sparse_kv_budget_bytes", None)
+        try:
+            if explicit_budget is not None:
+                eff_budget = int(explicit_budget)
+            else:
+                sa0 = getattr(full_layers[0], "self_attn", None)
+                cfg = getattr(self.model, "cfg", None)
+                n_kv = int(
+                    getattr(
+                        sa0,
+                        "num_kv_heads",
+                        getattr(cfg, "num_key_value_heads", 4),
+                    )
+                )
+                hd = int(getattr(sa0, "head_dim", getattr(cfg, "head_dim", 256)))
+                model_rt_bytes = estimate_qwen3_resident_model_and_runtime_bytes(
+                    self.model,
+                    b_slots=max(1, int(batch_size)),
+                    gdn_state_mode=self._effective_gdn_state_mode(),
+                )
+                eff_budget = recommended_qwen3_quant_sparse_kv_budget_bytes(
+                    n_full_layers=len(full_layers),
+                    b_slots=max(1, int(batch_size)),
+                    cap=eff_cap,
+                    n_kv=n_kv,
+                    head_dim=hd,
+                    kv_mode=kv_mode,
+                    group_size=64,
+                    wired_limit_bytes=getattr(self, "_applied_wired_limit", None),
+                    model_and_runtime_bytes=model_rt_bytes,
+                )
+            owned_pool = SparseKvPagePool(budget_bytes=eff_budget)
+        except MemoryError:
+            if eff_sparse == "auto":
+                return None, None, None
+            raise
+        pools = getattr(self, "_active_sparse_pools", None)
+        if isinstance(pools, set):
+            pools.add(owned_pool)
+        return owned_pool, eff_cap, owned_pool
+
+    def _release_growing_sparse_cache(
+        self,
+        cache: Sequence[Any] | None,
+        owned_pool: SparseKvPagePool | None = None,
+    ) -> None:
+        """Close sparse `GrowingKVCache` buffers and any engine-owned `SparseKvPagePool`."""
+        try:
+            close_hybrid_cache(cache, owned_pool=owned_pool)
+        finally:
+            if owned_pool is not None:
+                pools = getattr(self, "_active_sparse_pools", None)
+                if isinstance(pools, set):
+                    pools.discard(owned_pool)
 
     def _make_model_cache(self, **kwargs: Any) -> Any:
         mode = self._effective_gdn_state_mode()
         make_fn = self.model.make_cache
         if mode != "auto" or _fn_accepts_kwarg(make_fn, "gdn_state_mode"):
             kwargs.setdefault("gdn_state_mode", mode)
+        if kwargs.get("sparse_pool") is None:
+            kwargs.pop("sparse_pool", None)
+            kwargs.pop("sparse_capacity", None)
+        elif not (
+            _fn_accepts_kwarg(make_fn, "sparse_pool")
+            and _fn_accepts_kwarg(make_fn, "sparse_capacity")
+        ):
+            if getattr(self, "use_placement_sparse", False) is True:
+                raise RuntimeError(
+                    "use_placement_sparse=True requested, but model.make_cache does not accept "
+                    "sparse_pool/sparse_capacity"
+                )
+            kwargs.pop("sparse_pool", None)
+            kwargs.pop("sparse_capacity", None)
         return make_fn(**kwargs)
 
     def _run_warmup(self) -> None:
@@ -783,38 +1718,96 @@ class FastQwen3Engine:
     def close(self) -> None:
         with self._engine_lock():
             self._check_no_active_stream("close")
-            cb = getattr(self, "_governor_shed_cb", None)
-            if cb is not None and hasattr(self, "_memory_governor"):
-                self._memory_governor.unregister_shed_callback(cb)
-            self._prefix_cache.clear()
-            self.clear_session_drafters()
-            if self.prefix_tree is not None:
-                if getattr(self.prefix_tree, "disk_store", None) is not None:
-                    try:
-                        self.prefix_tree.flush_to_disk()
-                    except Exception:
-                        pass
-                self.prefix_tree.clear()
-            self._grammar_cache.clear()
-            self._vision_model = None
-            if hasattr(self, "model"):
-                if hasattr(self.model, "close"):
-                    self.model.close()
-                elif hasattr(self.model, "clear_mpp_packed_weights"):
-                    self.model.clear_mpp_packed_weights()
-            gc.collect()
-            prev_cl = getattr(self, "_prev_cache_limit", None)
-            if prev_cl is not None and hasattr(mx, "set_cache_limit"):
-                try:
-                    mx.set_cache_limit(prev_cl)
-                except Exception:
-                    pass
-                self._prev_cache_limit = None
-            prev_wl = getattr(self, "_prev_wired_limit", None)
-            if prev_wl is not None:
-                restore_wired_limit(prev_wl, mx_mod=mx)
-                self._prev_wired_limit = None
-            mx.clear_cache()
+            with ExitStack() as cleanup:
+                if hasattr(mx, "clear_cache"):
+                    cleanup.callback(mx.clear_cache)
+
+                def _restore_wired() -> None:
+                    prev_wl = getattr(self, "_prev_wired_limit", None)
+                    if prev_wl is not None:
+                        restore_wired_limit(prev_wl, mx_mod=mx)
+                        self._prev_wired_limit = None
+
+                cleanup.callback(_restore_wired)
+
+                def _restore_cache_limit() -> None:
+                    prev_cl = getattr(self, "_prev_cache_limit", None)
+                    if prev_cl is not None and hasattr(mx, "set_cache_limit"):
+                        try:
+                            mx.set_cache_limit(prev_cl)
+                        except Exception:
+                            pass
+                        self._prev_cache_limit = None
+
+                cleanup.callback(_restore_cache_limit)
+                cleanup.callback(gc.collect)
+
+                model = getattr(self, "model", None)
+                if model is not None:
+                    if hasattr(model, "close"):
+                        cleanup.callback(model.close)
+                    elif hasattr(model, "clear_mpp_packed_weights"):
+                        cleanup.callback(model.clear_mpp_packed_weights)
+
+                pools_attr = getattr(self, "_active_sparse_pools", None)
+                active_pools = list(pools_attr) if pools_attr is not None else []
+                for sp_pool in active_pools:
+                    def _close_pool(p: Any = sp_pool, pool_set: Any = pools_attr) -> None:
+                        try:
+                            p.close()
+                        except Exception:
+                            if isinstance(pool_set, set):
+                                pool_set.discard(p)
+                            return
+                        if isinstance(pool_set, set):
+                            pool_set.discard(p)
+
+                    cleanup.callback(_close_pool)
+
+                ds = getattr(self, "prefix_disk_store", None)
+                close_ds = getattr(ds, "close", None)
+                if callable(close_ds):
+                    def _close_disk_store(store: Any = ds, fn: Any = close_ds) -> None:
+                        closed_ids = getattr(self, "_closed_disk_store_ids", None)
+                        if closed_ids is None:
+                            closed_ids = set()
+                            self._closed_disk_store_ids = closed_ids
+                        if id(store) not in closed_ids:
+                            fn()
+                            closed_ids.add(id(store))
+
+                    cleanup.callback(_close_disk_store)
+
+                def _clear_local_caches() -> None:
+                    self._vision_model = None
+                    if hasattr(self, "_grammar_cache"):
+                        self._grammar_cache.clear()
+                    if hasattr(self, "_prefix_cache"):
+                        self._prefix_cache.clear()
+                    if hasattr(self, "_session_drafters"):
+                        self.clear_session_drafters()
+
+                cleanup.callback(_clear_local_caches)
+
+                ptree = getattr(self, "prefix_tree", None)
+                if ptree is not None:
+                    cleanup.callback(ptree.clear)
+                    if getattr(ptree, "disk_store", None) is not None:
+                        def _flush_tree_best_effort(t: Any = ptree) -> None:
+                            try:
+                                t.flush_to_disk()
+                            except Exception:
+                                pass
+
+                        cleanup.callback(_flush_tree_best_effort)
+
+                cb = getattr(self, "_governor_shed_cb", None)
+                if cb is not None and hasattr(self, "_memory_governor"):
+                    def _unreg_shed(c: Any = cb) -> None:
+                        self._memory_governor.unregister_shed_callback(c)
+                        self._governor_shed_cb = None
+
+                    cleanup.callback(_unreg_shed)
 
     def __enter__(self) -> FastQwen3Engine:
         return self
@@ -829,7 +1822,7 @@ class FastQwen3Engine:
         enable_thinking: bool = False,
         use_proud_adapter: bool = True,
     ) -> Iterator[int]:
-        """Activate reversible batch-scoped PROUD bypass strictly when non-thinking."""
+        """Activate reversible batch-scoped PROUD bypass strictly when non-thinking (`fs-bdfx`)."""
         pr_rt = getattr(self, "proud_runtime", None)
         if pr_rt is None or not bool(use_proud_adapter) or bool(enable_thinking):
             yield 0
@@ -837,6 +1830,15 @@ class FastQwen3Engine:
         with pr_rt.batch_scope(enabled=True) as n_wrapped:
             yield n_wrapped
 
+    def _kv_sketch_kwargs(self, batch_size: int = 1) -> dict[str, Any]:
+        if self.kv_sketch_k is None or int(batch_size) != 1:
+            return {}
+        return {
+            "kv_sketch_k": self.kv_sketch_k,
+            "kv_sketch_min_len": self.kv_sketch_min_len,
+            "kv_sketch_n_sinks": self.kv_sketch_n_sinks,
+            "kv_sketch_n_local": self.kv_sketch_n_local,
+        }
 
     def _resolve_kv_i8(self, batch_size: int, kv_alloc: int) -> KVMode:
         """Resolve lossless KV precision (`'bf16'` short, `'q4_quarot'` long/heavy batch `3.56x` KV & `2.13x` faster than `q8`)."""
@@ -862,43 +1864,120 @@ class FastQwen3Engine:
         schema: str | Mapping[str, Any],
         *,
         whitespace_flexible: bool | None = None,
+        separators: tuple[str, str] | None = None,
+        unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
         **_ignored: Any,
     ) -> GrammarHelper:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
         with self._engine_lock():
             self._check_no_active_stream("get_grammar")
-            return self._get_grammar_helper(schema, whitespace_flexible)
+            return self._get_grammar_helper(
+                schema,
+                whitespace_flexible,
+                separators=separators,
+                unordered_object_keys=unordered_object_keys,
+                max_tokens=max_tokens,
+                finite_set_trie=finite_set_trie,
+            )
 
     def _get_grammar(
         self,
         schema: str | Mapping[str, Any],
         *,
         whitespace_flexible: bool | None = None,
+        separators: tuple[str, str] | None = None,
+        unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
         **_ignored: Any,
     ) -> GrammarHelper:
-        return self._get_grammar_helper(schema, whitespace_flexible)
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        return self._get_grammar_helper(
+            schema,
+            whitespace_flexible,
+            separators=separators,
+            unordered_object_keys=unordered_object_keys,
+            max_tokens=max_tokens,
+            finite_set_trie=finite_set_trie,
+        )
 
     def _get_grammar_helper(
         self,
         schema: str | Mapping[str, Any],
         whitespace_flexible: bool | None,
+        *,
+        separators: tuple[str, str] | None = None,
+        unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
     ) -> GrammarHelper:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if separators is not None:
+            if (
+                not isinstance(separators, tuple)
+                or len(separators) != 2
+                or not isinstance(separators[0], str)
+                or not isinstance(separators[1], str)
+            ):
+                raise ValueError(f"separators must be a 2-tuple of strings or None, got {separators!r}")
+            eff_separators = separators
+        else:
+            # Keep compact-comma default `(",", ": ")` when whitespace_flexible is None:
+            # Base M5 B=16 paired ABBA (fs-d4ju, job-5ff0ac48550a) proved unconditional `(", ", ": ")`
+            # regresses rolling decode latency +12.69% (65.47 -> 73.78 s) because +23% forced `mid_ff`
+            # `' "'` tokens are stepped 1/step in `rolling.py:4371-4396`, despite +2.67 pp BFCL AST.
+            # Explicit opt-in `separators=(", ", ": ")` stays supported above until rolling FF coalescing lands.
+            eff_separators = (",", ": ") if whitespace_flexible is None else (",", ":")
         norm_s = normalize_json_schema(dict(schema) if isinstance(schema, Mapping) else schema)
-        key = (norm_s, whitespace_flexible)
+        if isinstance(max_tokens, bool):
+            raise ValueError(f"max_tokens must be an integer or None, got {max_tokens!r}")
+        eff_max_tokens = None if max_tokens is None else int(max_tokens)
+        eff_fst = bool(finite_set_trie)
+        eff_unordered = unordered_object_keys
+        model_obj = getattr(self, "model", None)
+        has_full_vocab_fb = bool(
+            getattr(model_obj, "_cold_lm_head", None) is not None
+            or getattr(model_obj, "has_full_vocab_fallback", False)
+        )
+        base_key = (norm_s, whitespace_flexible, eff_separators, eff_unordered)
+        key: Any = (
+            base_key
+            if (eff_max_tokens is None and not eff_fst)
+            else (
+                (*base_key, eff_max_tokens, eff_fst, True)
+                if (has_full_vocab_fb and eff_max_tokens is not None)
+                else (*base_key, eff_max_tokens, eff_fst)
+            )
+        )
         with self._engine_lock():
             if key in self._grammar_cache:
-                self._grammar_cache.move_to_end(key)
+                if hasattr(self._grammar_cache, "move_to_end"):
+                    self._grammar_cache.move_to_end(key)
                 return self._grammar_cache[key]
             gh = GrammarHelper(
                 self.tokenizer,
                 norm_s,
                 new_to_old=self._new_to_old,
+                separators=eff_separators,
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=(DEFAULT_MAX_WHITESPACE_RUN if whitespace_flexible is True else 0),
                 eos_token_id=self.tokenizer.eos_token_id,
+                unordered_object_keys=eff_unordered,
+                max_tokens=eff_max_tokens,
+                finite_set_trie=eff_fst,
+                budget_full_vocab=has_full_vocab_fb,
             )
             self._grammar_cache[key] = gh
             if len(self._grammar_cache) > 32:
-                self._grammar_cache.popitem(last=False)
+                if isinstance(self._grammar_cache, OrderedDict):
+                    self._grammar_cache.popitem(last=False)
+                else:
+                    self._grammar_cache.pop(next(iter(self._grammar_cache)))
             return gh
 
     def pin_prefix_session(self, token_ids: Sequence[int], *, pinned: bool = True) -> bool:
@@ -978,7 +2057,9 @@ class FastQwen3Engine:
         *,
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
-    ) -> tuple[SessionSuffixTree, bool]:
+    ) -> tuple[SessionSuffixTree | None, bool]:
+        if getattr(self, "deterministic", False):
+            return None, False
         with self._engine_lock():
             if session_drafter is not None:
                 return session_drafter, True
@@ -1006,6 +2087,8 @@ class FastQwen3Engine:
         session_id: str | None = None,
     ) -> tuple[SessionSuffixTree | None, bool]:
         """Resolve `SessionSuffixTree` for Suffix->MTP cascade honoring engine/request opt-in precedence."""
+        if getattr(self, "deterministic", False):
+            return None, False
         req_policy = _normalize_suffix_cascade(suffix_cascade)
         if req_policy is False:
             return None, False
@@ -1027,6 +2110,36 @@ class FastQwen3Engine:
                 session_id=session_id,
             )
 
+    def _select_qwen3_tail_snap_depth(
+        self,
+        ids_list: Sequence[int],
+        *,
+        depth: int,
+        n_full_chunks: int,
+        ct: int,
+        prefill_chunk_size: int,
+        ram_snap_depths: set[int],
+        prev_stop_depth: int | None = None,
+    ) -> int | None:
+        """Select at most 1 evict-first chunk-aligned near-tail depth (`fs-n20i` Part A, 0.0 drift)."""
+        anchor_d = depth if prev_stop_depth is None else max(depth, int(prev_stop_depth))
+        if ct <= 0 or n_full_chunks <= anchor_d + 1 or not getattr(self, "prompt_cache_tail", True):
+            return None
+        base_c = math.lcm(max(1, int(prefill_chunk_size)), ct)
+        eff_c = 1024 if (base_c <= 1024 and (1024 % base_c) == 0) else base_c
+        total_tok = min(len(ids_list), n_full_chunks * ct)
+        tail_pos = near_tail_checkpoint_pos(
+            total_tok,
+            eff_c,
+            ct,
+            start_pos=anchor_d * ct,
+        )
+        if tail_pos > anchor_d * ct:
+            tail_d = tail_pos // ct
+            if anchor_d < tail_d < n_full_chunks and tail_d not in ram_snap_depths:
+                return tail_d
+        return None
+
     def _restore_from_tree_and_advance_chunks(
         self,
         token_ids: Sequence[int],
@@ -1037,14 +2150,23 @@ class FastQwen3Engine:
         sightings: int = 1,
         prefix_profile: str = "auto",
         request_stats: dict[str, Any] | None = None,
+        sparse_pool: SparseKvPagePool | None = None,
+        sparse_capacity: int | None = None,
+        session_id: str | None = None,
     ) -> tuple[list[DeltaSlotCache | GrowingKVCache], int]:
         """Restore longest cached `PrefixTree` branch and atomically publish newly crossed `256`-tok chunks."""
         ptree = self.prefix_tree
         ct = ptree.chunk_tokens if ptree is not None else 0
+        sketch_kw = self._kv_sketch_kwargs(1)
+        sp_kw: dict[str, Any] = (
+            {"sparse_pool": sparse_pool, "sparse_capacity": sparse_capacity}
+            if sparse_pool is not None
+            else {}
+        )
         if ptree is None or ct <= 0 or limit < ct:
             if request_stats is not None:
                 request_stats["cache_read_input_tokens"] = 0
-            return self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8), 0
+            return self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw, **sp_kw), 0
 
         ids_list = [int(t) for t in token_ids]
         ds = ptree.disk_store
@@ -1054,98 +2176,127 @@ class FastQwen3Engine:
             else ptree.match(ids_list, limit=limit, needs_snapshot=True)
         )
         n_full_chunks = limit // ct
-        if not match.is_empty and match.snapshot is not None:
-            ptree.record(match, restored=True)
-            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8)
-            gdn_idx = 0
-            kv_idx = 0
-            for entry in cache:
-                if isinstance(entry, DeltaSlotCache):
-                    snap_item = match.snapshot[gdn_idx]
-                    conv = snap_item[0]
-                    entry.conv_state = conv
-                    if len(snap_item) == 3:
-                        _, codes, scales = snap_item
-                        entry.rec_state = (
-                            dequantize_gdn_state_block32(codes, scales, out_dtype=mx.float32)
-                            if codes is not None
-                            else None
-                        )
-                    else:
-                        _, rec_raw = snap_item
-                        entry.rec_state = (
-                            rec_raw if (rec_raw is None or rec_raw.dtype == mx.float32) else rec_raw.astype(mx.float32)
-                        )
-                    gdn_idx += 1
-                elif isinstance(entry, GrowingKVCache):
-                    entry.append_chunk_payloads([ch[kv_idx] for ch in match.chunks])
-                    kv_idx += 1
-            start_pos = match.reused_tokens
-            if request_stats is not None:
-                pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
-                request_stats["cache_read_input_tokens"] = ptree.preexisting_reused_tokens(match, pre_keys)
-            parent_key: str | None = match.keys[-1]
-            depth = len(match.keys)
-            should_write = bool(ptree.should_write_snapshots()) and n_full_chunks > depth
-        else:
-            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8)
-            start_pos = 0
-            if request_stats is not None:
-                request_stats["cache_read_input_tokens"] = 0
-            parent_key = None
-            depth = 0
-            if n_full_chunks > 0:
-                admit_fn = getattr(ptree, "admit_prefix", None)
-                if callable(admit_fn):
-                    if ds is not None and ds.is_pinned(chain_key(ROOT_KEY, ids_list[:ct])):
-                        should_write = bool(
-                            admit_fn(
-                                ids_list,
-                                profile=prefix_profile,
-                                sightings=sightings,
-                                admission_min_hits=1,
-                            )
-                        )
-                    else:
-                        should_write = bool(admit_fn(ids_list, profile=prefix_profile, sightings=sightings))
+        cache: list[DeltaSlotCache | GrowingKVCache] | None = None
+        uncommitted_keys: list[str] = []
+        try:
+            if not match.is_empty and match.snapshot is not None:
+                if session_id is not None:
+                    ptree.record(match, restored=True, session_id=session_id)
                 else:
-                    should_write = bool(ptree.should_write_snapshots())
+                    ptree.record(match, restored=True)
+                cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw, **sp_kw)
+                gdn_idx = 0
+                kv_idx = 0
+                for entry in cache:
+                    if isinstance(entry, DeltaSlotCache):
+                        snap_item = match.snapshot[gdn_idx]
+                        conv = snap_item[0]
+                        entry.conv_state = conv
+                        if len(snap_item) == 4:
+                            _, codes, scales, ef = snap_item
+                            entry.rec_state = (
+                                dequantize_gdn_state_ef4(codes, scales, ef, dtype=mx.float32)
+                                if codes is not None
+                                else None
+                            )
+                        elif len(snap_item) == 3:
+                            _, codes, scales = snap_item
+                            entry.rec_state = (
+                                dequantize_gdn_state_block32(codes, scales, out_dtype=mx.float32)
+                                if codes is not None
+                                else None
+                            )
+                        else:
+                            _, rec_raw = snap_item
+                            entry.rec_state = (
+                                rec_raw if (rec_raw is None or rec_raw.dtype == mx.float32) else rec_raw.astype(mx.float32)
+                            )
+                        gdn_idx += 1
+                    elif isinstance(entry, GrowingKVCache):
+                        entry.append_chunk_payloads([ch[kv_idx] for ch in match.chunks])
+                        kv_idx += 1
+                start_pos = match.reused_tokens
+                if request_stats is not None:
+                    pre_keys = getattr(self, "_batch_pre_chunk_keys", None)
+                    request_stats["cache_read_input_tokens"] = ptree.preexisting_reused_tokens(match, pre_keys)
+                parent_key: str | None = match.keys[-1]
+                depth = len(match.keys)
+                should_write = bool(ptree.should_write_snapshots()) and n_full_chunks > depth
             else:
-                should_write = False
-            ptree.record(
-                match,
-                restored=False,
-                count_for_circuit_breaker=(
-                    should_write
-                    or ptree.circuit_breaker_open
-                    or getattr(ptree, "admission_min_hits", 1) <= 1
-                ),
-            )
-
-        # Publish each newly crossed chunk atomically with strided GDN snapshots (roll back if budget exceeded).
-        if should_write and n_full_chunks > depth:
-            total_tok = n_full_chunks * ct
-            disk_snap_depths: set[int] = set()
-            if total_tok <= 1024:
-                ram_snap_depths = set(range(depth + 1, n_full_chunks + 1))
-            else:
-                is_quant = bool(use_kvi8) and str(use_kvi8).strip().lower() not in ("false", "bf16", "0", "none")
-                snap_stride = 16 if is_quant else 8
-                snap_pos = snapshot_boundaries(
-                    depth * ct,
-                    total_tok,
-                    chunk_tokens=ct,
-                    snapshot_stride=snap_stride,
-                    include_deepest=True,
+                cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw, **sp_kw)
+                start_pos = 0
+                if request_stats is not None:
+                    request_stats["cache_read_input_tokens"] = 0
+                parent_key = None
+                depth = 0
+                if n_full_chunks > 0:
+                    admit_fn = getattr(ptree, "admit_prefix", None)
+                    if callable(admit_fn):
+                        if ds is not None and ds.is_pinned(chain_key(ROOT_KEY, ids_list[:ct])):
+                            should_write = bool(
+                                admit_fn(
+                                    ids_list,
+                                    profile=prefix_profile,
+                                    sightings=sightings,
+                                    admission_min_hits=1,
+                                )
+                            )
+                        else:
+                            should_write = bool(admit_fn(ids_list, profile=prefix_profile, sightings=sightings))
+                    else:
+                        should_write = bool(ptree.should_write_snapshots())
+                else:
+                    should_write = False
+                ptree.record(
+                    match,
+                    restored=False,
+                    count_for_circuit_breaker=(
+                        should_write
+                        or ptree.circuit_breaker_open
+                        or getattr(ptree, "admission_min_hits", 1) <= 1
+                    ),
                 )
-                ram_snap_depths = {p // ct for p in snap_pos}
-                if (
+
+            # Publish each newly crossed chunk atomically with strided GDN snapshots (roll back if budget exceeded).
+            if should_write and n_full_chunks > depth:
+                det_mode_pfx = bool(getattr(self, "deterministic", False))
+                total_tok = n_full_chunks * ct
+                disk_snap_depths: set[int] = set()
+                use_fp32_disk = det_mode_pfx or (self.prefix_disk_snapshot_precision == "fp32")
+                first_chunk_key = chain_key(ROOT_KEY, ids_list[:ct])
+                disk_admitted = bool(
                     ds is not None
-                    and self.prefix_disk_snapshot_stride > 0
                     and ds.is_admitted(
-                        first_chunk_key=chain_key(ROOT_KEY, ids_list[:ct]),
+                        first_chunk_key=first_chunk_key,
                         total_tokens=total_tok,
                     )
+                )
+                leaf_exact_fp32 = bool(det_mode_pfx or (use_fp32_disk and disk_admitted))
+                is_quant = bool(use_kvi8) and str(use_kvi8).strip().lower() not in ("false", "bf16", "0", "none")
+                snap_stride = 16 if is_quant else 8
+                tree_budget_cur = int(getattr(ptree, "byte_budget", 0) or 0)
+                est_gdn_snap_bytes = _estimate_qwen3_gdn_snapshot_bytes(
+                    self.model, exact_fp32=leaf_exact_fp32
+                )
+                dense_short = _allow_qwen3_dense_short_ram_snapshots(
+                    total_tok=total_tok,
+                    new_chunks=n_full_chunks - depth,
+                    byte_budget=tree_budget_cur,
+                    est_gdn_snapshot_bytes=est_gdn_snap_bytes,
+                )
+                ram_snap_depths = _select_qwen3_ram_snap_depths(
+                    depth=depth,
+                    n_full_chunks=n_full_chunks,
+                    chunk_tokens=ct,
+                    snap_stride=snap_stride,
+                    byte_budget=tree_budget_cur,
+                    est_gdn_snapshot_bytes=est_gdn_snap_bytes,
+                )
+                if (
+                    not dense_short
+                    and ds is not None
+                    and self.prefix_disk_snapshot_stride > 0
+                    and disk_admitted
                 ):
                     # HiState (arXiv:2610.41508): demote fine-grained stride=2 (512-tok) GDN checkpoints
                     # straight to SSD while keeping RAM snapshots sparse (deepest-only) so KV chunks stay hot in RAM.
@@ -1159,69 +2310,1100 @@ class FastQwen3Engine:
                     ram_snap_depths = {n_full_chunks}
                     disk_snap_depths = {p // ct for p in d_pos} - ram_snap_depths
 
-            def _capture_gdn_snapshot(*, exact_fp32: bool) -> tuple[tuple[Any, ...], ...]:
-                gdn_snap: list[tuple[Any, ...]] = []
-                gdn_to_eval: list[mx.array] = []
-                for layer_idx, entry in enumerate(cache):
-                    if isinstance(entry, DeltaSlotCache):
-                        cv = mx.contiguous(entry.conv_state) if entry.conv_state is not None else None
-                        if cv is not None:
-                            gdn_to_eval.append(cv)
-                        rec = entry.rec_state
-                        if rec is None:
-                            gdn_snap.append((cv, None))
-                        elif exact_fp32 or layer_idx == 0 or int(rec.shape[-1]) < 32 or (int(rec.shape[-1]) % 32) != 0:
-                            rec_f32 = mx.contiguous(rec if rec.dtype == mx.float32 else rec.astype(mx.float32))
-                            gdn_to_eval.append(rec_f32)
-                            gdn_snap.append((cv, rec_f32))
-                        else:
-                            q_c, s_c = quantize_gdn_state_blk32(rec)
-                            gdn_to_eval.extend((q_c, s_c))
-                            gdn_snap.append((cv, q_c, s_c))
-                if gdn_to_eval:
-                    mx.eval(*gdn_to_eval)  # guard: allow-eval
-                return tuple(gdn_snap)
+                det_prefill_chunk = self._resolve_prefill_chunk_size(limit) if det_mode_pfx else ct
+                step_chunks = (
+                    det_prefill_chunk // ct
+                    if (det_mode_pfx and det_prefill_chunk >= ct and (det_prefill_chunk % ct) == 0)
+                    else 1
+                )
+                if step_chunks > 1:
+                    aligned_ram: set[int] = {n_full_chunks} if n_full_chunks in ram_snap_depths else set()
+                    for sd in ram_snap_depths:
+                        if depth < sd < n_full_chunks:
+                            al = depth + ((sd - depth) // step_chunks) * step_chunks
+                            if depth < al < n_full_chunks:
+                                aligned_ram.add(al)
+                    aligned_disk: set[int] = set()
+                    for sd in disk_snap_depths:
+                        if depth < sd < n_full_chunks:
+                            al = depth + ((sd - depth) // step_chunks) * step_chunks
+                            if depth < al < n_full_chunks and al not in aligned_ram:
+                                aligned_disk.add(al)
+                    ram_snap_depths = aligned_ram
+                    disk_snap_depths = aligned_disk
 
-            use_fp32_disk = self.prefix_disk_snapshot_precision == "fp32"
-            leaf_exact_fp32 = bool(
-                use_fp32_disk
+                prev_stop_d = max(
+                    (sd for sd in (ram_snap_depths | disk_snap_depths) if sd < n_full_chunks),
+                    default=depth,
+                )
+                tail_snap_d = self._select_qwen3_tail_snap_depth(
+                    ids_list,
+                    depth=depth,
+                    n_full_chunks=n_full_chunks,
+                    ct=ct,
+                    prefill_chunk_size=det_prefill_chunk if step_chunks > 1 else ct,
+                    ram_snap_depths=ram_snap_depths | disk_snap_depths,
+                    prev_stop_depth=prev_stop_d,
+                )
+                # Never promote an evict-first tail to FP32 over an `int8_ef4` durable leaf (`fs-n20i`).
+                tail_exact_fp32 = bool(leaf_exact_fp32)
+                est_tail_snap_bytes = (
+                    _estimate_qwen3_gdn_snapshot_bytes(self.model, exact_fp32=tail_exact_fp32)
+                    if tail_snap_d is not None
+                    else 0
+                )
+                if (
+                    tail_snap_d is not None
+                    and tree_budget_cur > 0
+                    and (
+                        est_tail_snap_bytes > tree_budget_cur
+                        or (
+                            n_full_chunks in ram_snap_depths
+                            and est_tail_snap_bytes + est_gdn_snap_bytes > tree_budget_cur
+                        )
+                    )
+                ):
+                    tail_snap_d = None
+
+                def _capture_gdn_snapshot(*, exact_fp32: bool) -> tuple[tuple[Any, ...], ...]:
+                    gdn_snap: list[tuple[Any, ...]] = []
+                    gdn_to_eval: list[mx.array] = []
+                    assert cache is not None
+                    for layer_idx, entry in enumerate(cache):
+                        if isinstance(entry, DeltaSlotCache):
+                            cv = mx.contiguous(entry.conv_state) if entry.conv_state is not None else None
+                            if cv is not None:
+                                gdn_to_eval.append(cv)
+                            rec = entry.rec_state
+                            if rec is None:
+                                gdn_snap.append((cv, None))
+                            elif exact_fp32 or layer_idx == 0 or int(rec.shape[-1]) < 32 or (int(rec.shape[-1]) % 32) != 0:
+                                # Keep model layer 0 (and non-multiple-of-32 Dk or exact SSD snapshots) FP32 (`fs-qwk2`, `fs-h2bc`).
+                                rec_f32 = mx.contiguous(rec if rec.dtype == mx.float32 else rec.astype(mx.float32))
+                                gdn_to_eval.append(rec_f32)
+                                gdn_snap.append((cv, rec_f32))
+                            else:
+                                q_c, s_c, ef_c = quantize_gdn_state_ef4(rec)
+                                gdn_to_eval.extend((q_c, s_c, ef_c))
+                                gdn_snap.append((cv, q_c, s_c, ef_c))
+                    if gdn_to_eval:
+                        mx.eval(*gdn_to_eval)  # guard: allow-eval
+                    return tuple(gdn_snap)
+
+                def _tail_fits_before_capture(need_bytes: int) -> bool:
+                    if tree_budget_cur <= 0:
+                        return True
+                    if need_bytes > tree_budget_cur:
+                        return False
+                    cur_held = int(getattr(ptree, "bytes_held", 0) or 0)
+                    if cur_held + need_bytes <= tree_budget_cur:
+                        return True
+                    ram_nodes_c = getattr(ptree, "_nodes", None)
+                    if not isinstance(ram_nodes_c, dict):
+                        return True
+                    with lock_ctx:
+                        tail_keys_c = getattr(ptree, "_tail_snapshot_keys", ())
+                        rec_keys_c = getattr(ptree, "_reclaimable_nodes", ())
+                        pinned_c = getattr(ptree, "_pinned_entries", ())
+                        reclaimable_b = sum(
+                            ram_nodes_c[k].total_bytes
+                            for k in rec_keys_c
+                            if k in ram_nodes_c and k not in pinned_c
+                        )
+                        tail_b = sum(
+                            ram_nodes_c[k].snapshot_bytes
+                            for k in tail_keys_c
+                            if (
+                                k in ram_nodes_c
+                                and k not in pinned_c
+                                and k not in rec_keys_c
+                                and ram_nodes_c[k].is_tail_checkpoint
+                                and ram_nodes_c[k].snapshot is not None
+                            )
+                        )
+                        return (int(ptree.bytes_held) - reclaimable_b - tail_b + need_bytes) <= tree_budget_cur
+
+                ram_lock = getattr(ptree, "_lock", None)
+                lock_ctx = ram_lock if ram_lock is not None else nullcontext()
+                has_snap_fn = getattr(ptree, "has_snapshot", None)
+                all_snap_depths = ram_snap_depths | disk_snap_depths | (
+                    {tail_snap_d} if tail_snap_d is not None else set()
+                )
+                d_cur = depth + 1
+                while d_cur <= n_full_chunks:
+                    batch_end_d = min(d_cur + step_chunks - 1, n_full_chunks)
+                    if step_chunks > 1:
+                        for sd in range(d_cur, batch_end_d + 1):
+                            if sd in all_snap_depths:
+                                batch_end_d = sd
+                                break
+                    b_start = (d_cur - 1) * ct
+                    b_end = batch_end_d * ct
+                    _ = self.model.forward_hidden(mx.array([ids_list[b_start:b_end]], dtype=mx.int32), cache)
+
+                    batch_kv_rows: list[tuple[int, list[int], tuple[tuple[Any, ...], ...]]] = []
+                    exp_end_key = parent_key if parent_key is not None else ROOT_KEY
+                    for d_i in range(d_cur, batch_end_d + 1):
+                        c_s = (d_i - 1) * ct
+                        c_e = d_i * ct
+                        c_t = ids_list[c_s:c_e]
+                        exp_end_key = chain_key(exp_end_key, c_t)
+                        kv_payload: list[tuple[Any, ...]] = []
+                        for entry in cache:
+                            if isinstance(entry, GrowingKVCache) and entry.offset >= c_e:
+                                kv_payload.append(entry.extract_chunk_payload(c_s, c_e))
+                        batch_kv_rows.append((d_i, c_t, tuple(kv_payload)))
+
+                    need_tail_snap = (tail_snap_d is not None) and (batch_end_d == tail_snap_d)
+                    need_disk_snap = (not need_tail_snap) and (batch_end_d in disk_snap_depths)
+                    need_ram_snap = (
+                        (not need_tail_snap) and (not need_disk_snap) and (batch_end_d in ram_snap_depths)
+                    )
+                    pre_has_snap = bool(callable(has_snap_fn) and has_snap_fn(exp_end_key))
+                    gdn_snap_t: tuple[tuple[Any, ...], ...] | None = None
+                    if need_tail_snap:
+                        if not pre_has_snap and _tail_fits_before_capture(est_tail_snap_bytes):
+                            gdn_snap_t = _capture_gdn_snapshot(exact_fp32=tail_exact_fp32)
+                    elif need_disk_snap:
+                        if not pre_has_snap:
+                            gdn_snap_t = _capture_gdn_snapshot(exact_fp32=use_fp32_disk)
+                    elif need_ram_snap:
+                        if not pre_has_snap:
+                            gdn_snap_t = _capture_gdn_snapshot(exact_fp32=leaf_exact_fp32)
+
+                    pub_failed = False
+                    with lock_ctx:
+                        ram_nodes = getattr(ptree, "_nodes", None)
+                        for d_i, c_toks, kv_p in batch_kv_rows:
+                            expected_key = chain_key(parent_key if parent_key is not None else ROOT_KEY, c_toks)
+                            existed_before = isinstance(ram_nodes, dict) and expected_key in ram_nodes
+                            if session_id is not None:
+                                new_key = ptree.insert(
+                                    parent=parent_key,
+                                    tokens=c_toks,
+                                    depth=d_i,
+                                    chunk=kv_p,
+                                    session_id=session_id,
+                                )
+                            else:
+                                new_key = ptree.insert(
+                                    parent=parent_key,
+                                    tokens=c_toks,
+                                    depth=d_i,
+                                    chunk=kv_p,
+                                )
+                            if new_key is None:
+                                if uncommitted_keys:
+                                    ptree.rollback_keys(uncommitted_keys)
+                                    uncommitted_keys.clear()
+                                pub_failed = True
+                                break
+                            if not existed_before:
+                                uncommitted_keys.append(new_key)
+                            parent_key = new_key
+
+                        if not pub_failed and parent_key is not None:
+                            already_has_snap = bool(callable(has_snap_fn) and has_snap_fn(parent_key))
+                            if need_tail_snap:
+                                if already_has_snap:
+                                    uncommitted_keys.clear()
+                                elif gdn_snap_t is not None:
+                                    att_kw: dict[str, Any] = {"is_tail_checkpoint": True}
+                                    if session_id is not None:
+                                        att_kw["session_id"] = session_id
+                                    attached = ptree.attach_snapshot(
+                                        parent_key,
+                                        gdn_snap_t,
+                                        **att_kw,
+                                    )
+                                    if attached:
+                                        uncommitted_keys.clear()
+                            elif need_disk_snap:
+                                if already_has_snap:
+                                    promote_fn = getattr(ptree, "promote_tail_snapshot", None)
+                                    promoted = bool(promote_fn(parent_key)) if callable(promote_fn) else False
+                                    if (
+                                        promoted
+                                        and ds is not None
+                                        and ds.peek_snapshot(parent_key) is None
+                                        and not ds.contains(parent_key)
+                                    ):
+                                        ptree.demote_snapshot_to_disk(parent_key, session_tokens=total_tok)
+                                    uncommitted_keys.clear()
+                                else:
+                                    if gdn_snap_t is None:
+                                        gdn_snap_t = _capture_gdn_snapshot(exact_fp32=use_fp32_disk)
+                                    if ptree.demote_snapshot_to_disk(
+                                        parent_key, snapshot=gdn_snap_t, session_tokens=total_tok
+                                    ):
+                                        uncommitted_keys.clear()
+                            elif need_ram_snap:
+                                if already_has_snap:
+                                    promote_fn = getattr(ptree, "promote_tail_snapshot", None)
+                                    if callable(promote_fn):
+                                        promote_fn(parent_key)
+                                    uncommitted_keys.clear()
+                                else:
+                                    if gdn_snap_t is None:
+                                        gdn_snap_t = _capture_gdn_snapshot(exact_fp32=leaf_exact_fp32)
+                                    if session_id is not None:
+                                        attached = ptree.attach_snapshot(
+                                            parent_key,
+                                            gdn_snap_t,
+                                            rollback_keys_on_fail=uncommitted_keys,
+                                            session_id=session_id,
+                                        )
+                                    else:
+                                        attached = ptree.attach_snapshot(
+                                            parent_key,
+                                            gdn_snap_t,
+                                            rollback_keys_on_fail=uncommitted_keys,
+                                        )
+                                    if not attached:
+                                        uncommitted_keys.clear()
+                                        pub_failed = True
+                                    else:
+                                        uncommitted_keys.clear()
+                    start_pos = b_end
+                    d_cur = batch_end_d + 1
+                    if pub_failed:
+                        break
+                if uncommitted_keys:
+                    ptree.rollback_keys(uncommitted_keys)
+                    uncommitted_keys.clear()
+        except BaseException:
+            if uncommitted_keys:
+                try:
+                    ptree.rollback_keys(uncommitted_keys)
+                except Exception:
+                    pass
+            if sparse_pool is not None and cache is not None:
+                close_hybrid_cache(cache)
+            raise
+
+        assert cache is not None
+        return cache, start_pos
+
+    def _restore_prefix_into_rolling_slot(
+        self,
+        cache: Any,
+        slot_id: int,
+        prompt_ids: Sequence[int],
+        *,
+        session_id: str | None = None,
+        pin_session: bool = False,
+        cache_control: Any | None = None,
+        record_miss: bool = True,
+    ) -> int:
+        """Restore longest RAM or L2-disk `PrefixTree` branch atomically into a `RollingHybridCache` slot."""
+        if getattr(self, "supports_prefix_cache", True) is False:
+            return 0
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None:
+            return 0
+        ct = int(getattr(ptree, "chunk_tokens", 0) or 0)
+        budget = int(getattr(ptree, "byte_budget", 0) or 0)
+        if ct <= 0 or budget <= 0:
+            return 0
+
+        ids_list = [int(t) for t in prompt_ids]
+        if len(ids_list) - 1 < ct:
+            return 0
+        limit = ((len(ids_list) - 1) // ct) * ct
+        if limit < ct:
+            return 0
+
+        layer_caches = getattr(cache, "layer_caches", None)
+        if not isinstance(layer_caches, Sequence) or not layer_caches:
+            return 0
+        b_slots = int(getattr(cache, "b_slots", 0) or 0)
+        cap = int(getattr(cache, "cap", 0) or 0)
+        sid = int(slot_id)
+        if not (0 <= sid < b_slots) or cap < ct:
+            return 0
+        if int(getattr(cache, "shared_prefix_len", 0) or 0) > 0:
+            return 0
+
+        gdn_entries = [e for e in layer_caches if isinstance(e, RollingDeltaSlotCache)]
+        kv_entries = [e for e in layer_caches if isinstance(e, RollingKVCache)]
+        if len(gdn_entries) + len(kv_entries) != len(layer_caches):
+            return 0
+
+        ds = getattr(ptree, "disk_store", None)
+        if ds is None:
+            ds = getattr(self, "prefix_disk_store", None)
+        fkey = chain_key(ROOT_KEY, ids_list[:ct])
+        if pin_session and ds is not None:
+            if getattr(ptree, "disk_store", None) is not None and callable(
+                getattr(ptree, "pin_session", None)
+            ):
+                ptree.pin_session(fkey, pinned=True)
+            elif callable(getattr(ds, "pin_session", None)):
+                ds.pin_session(fkey, pinned=True)
+
+        match = (
+            ptree.match(
+                ids_list,
+                limit=limit,
+                needs_snapshot=True,
+                restore_deepest_snapshot_from_disk=True,
+            )
+            if ds is not None
+            else ptree.match(ids_list, limit=limit, needs_snapshot=True)
+        )
+        if match.is_empty or match.snapshot is None or not match.chunks:
+            if record_miss:
+                ptree.record(match, restored=False, count_for_circuit_breaker=False)
+            return 0
+
+        reused = int(match.reused_tokens)
+        if reused < ct or reused > min(limit, cap) or reused != len(match.chunks) * ct:
+            if record_miss:
+                ptree.record(match, restored=False, count_for_circuit_breaker=False)
+            return 0
+
+        # Phase 1: validate EVERY GDN and KV layer format/shape BEFORE mutating cache.
+        if not isinstance(match.snapshot, (tuple, list)) or len(match.snapshot) != len(gdn_entries):
+            if record_miss:
+                ptree.record(match, restored=False, count_for_circuit_breaker=False)
+            return 0
+        for ch in match.chunks:
+            if not isinstance(ch, (tuple, list)) or len(ch) != len(kv_entries):
+                if record_miss:
+                    ptree.record(match, restored=False, count_for_circuit_breaker=False)
+                return 0
+
+        from fast_shared.gdn_kernels import quantize_gdn_state_blk32
+
+        prepared_gdn: list[tuple[RollingDeltaSlotCache, tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]]] = []
+        try:
+            for g_entry, snap_item in zip(gdn_entries, match.snapshot):
+                if not isinstance(snap_item, tuple) or len(snap_item) not in (2, 3, 4):
+                    raise ValueError("Invalid GDN snapshot tuple length")
+                conv = snap_item[0]
+                if conv is not None:
+                    if not isinstance(conv, mx.array) or conv.shape != (1, g_entry.conv_depth, g_entry.channels):
+                        raise ValueError("GDN snapshot conv shape/type mismatch")
+                exp_rec_shape = (1, g_entry.hv, g_entry.dv, g_entry.dk)
+                rec_val: mx.array | tuple[mx.array, ...] | None = None
+                if len(snap_item) == 2:
+                    _, rec_raw = snap_item
+                    if rec_raw is not None:
+                        if not isinstance(rec_raw, mx.array) or rec_raw.shape != exp_rec_shape:
+                            raise ValueError("GDN dense snapshot rec shape/type mismatch")
+                        if g_entry.state_mode == "fp32":
+                            rec_val = rec_raw if rec_raw.dtype == mx.float32 else rec_raw.astype(mx.float32)
+                        elif g_entry.state_mode == "bf16":
+                            rec_val = rec_raw if rec_raw.dtype == mx.bfloat16 else rec_raw.astype(mx.bfloat16)
+                        elif g_entry.state_mode == "int8_ef4":
+                            rec_val = quantize_gdn_state_ef4(rec_raw)
+                        else:
+                            rec_val = quantize_gdn_state_blk32(rec_raw)
+                elif len(snap_item) == 4:
+                    _, codes, scales, ef = snap_item
+                    if codes is not None:
+                        if (
+                            not isinstance(codes, mx.array)
+                            or not isinstance(scales, mx.array)
+                            or not isinstance(ef, mx.array)
+                            or codes.shape != exp_rec_shape
+                            or scales.shape != (1, g_entry.hv, g_entry.dv, g_entry.dk // 32)
+                            or ef.shape != (1, g_entry.hv, g_entry.dv, g_entry.dk // 4)
+                        ):
+                            raise ValueError("GDN int8_ef4 snapshot shape/type mismatch")
+                        if (
+                            g_entry.state_mode == "int8_ef4"
+                            and codes.dtype == mx.int8
+                            and scales.dtype == mx.bfloat16
+                            and ef.dtype == mx.uint16
+                        ):
+                            rec_val = (codes, scales, ef)
+                        else:
+                            rec_f32 = dequantize_gdn_state_ef4(codes, scales, ef, dtype=mx.float32)
+                            if g_entry.state_mode == "fp32":
+                                rec_val = rec_f32
+                            elif g_entry.state_mode == "bf16":
+                                rec_val = rec_f32.astype(mx.bfloat16)
+                            elif g_entry.state_mode == "int8_ef4":
+                                rec_val = quantize_gdn_state_ef4(rec_f32)
+                            else:
+                                rec_val = quantize_gdn_state_blk32(rec_f32)
+                else:
+                    _, codes, scales = snap_item
+                    if codes is not None:
+                        if (
+                            not isinstance(codes, mx.array)
+                            or not isinstance(scales, mx.array)
+                            or codes.shape != exp_rec_shape
+                            or scales.shape != (1, g_entry.hv, g_entry.dv, g_entry.dk // 32)
+                        ):
+                            raise ValueError("GDN int8_blk32 snapshot shape/type mismatch")
+                        if (
+                            g_entry.state_mode == "int8_blk32"
+                            and codes.dtype == mx.int8
+                            and scales.dtype == mx.bfloat16
+                        ):
+                            rec_val = (codes, scales)
+                        else:
+                            rec_f32 = dequantize_gdn_state_block32(codes, scales, out_dtype=mx.float32)
+                            if g_entry.state_mode == "fp32":
+                                rec_val = rec_f32
+                            elif g_entry.state_mode == "bf16":
+                                rec_val = rec_f32.astype(mx.bfloat16)
+                            elif g_entry.state_mode == "int8_ef4":
+                                rec_val = quantize_gdn_state_ef4(rec_f32)
+                            else:
+                                rec_val = quantize_gdn_state_blk32(rec_f32)
+                prepared_gdn.append((g_entry, (conv, rec_val)))
+
+            prepared_kv: list[tuple[RollingKVCache, tuple[mx.array, mx.array]]] = []
+            for k_i, kv_entry in enumerate(kv_entries):
+                layer_chunks = [ch[k_i] for ch in match.chunks]
+                if not layer_chunks or not all(isinstance(c, tuple) for c in layer_chunks):
+                    raise ValueError("Invalid KV chunk container")
+                if all(len(c) == 2 and isinstance(c[0], mx.array) and isinstance(c[1], mx.array) for c in layer_chunks):
+                    tot_t = 0
+                    for kc, vc in layer_chunks:
+                        if (
+                            kc.ndim != 4
+                            or vc.ndim != 4
+                            or int(kc.shape[0]) != 1
+                            or int(kc.shape[1]) != kv_entry.n_kv
+                            or int(kc.shape[3]) != kv_entry.head_dim
+                            or vc.shape != kc.shape
+                            or kc.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+                            or vc.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+                        ):
+                            raise ValueError("BF16 KV chunk shape mismatch")
+                        tot_t += int(kc.shape[2])
+                    if tot_t != reused:
+                        raise ValueError("BF16 KV chunk token count mismatch")
+                    # Cast non-BF16 chunks BEFORE concatenate to avoid 2x float32 transient upcast on mixed bf16/fp16.
+                    ks_bf16 = [
+                        c[0] if c[0].dtype == mx.bfloat16 else c[0].astype(mx.bfloat16)
+                        for c in layer_chunks
+                    ]
+                    vs_bf16 = [
+                        c[1] if c[1].dtype == mx.bfloat16 else c[1].astype(mx.bfloat16)
+                        for c in layer_chunks
+                    ]
+                    k_cat = ks_bf16[0] if len(ks_bf16) == 1 else mx.concatenate(ks_bf16, axis=2)
+                    v_cat = vs_bf16[0] if len(vs_bf16) == 1 else mx.concatenate(vs_bf16, axis=2)
+                else:
+                    if not all(
+                        (
+                            (len(c) == 2 and isinstance(c[0], mx.array) and isinstance(c[1], mx.array))
+                            or (len(c) == 3 and c[0] == b"kv_win_v1")
+                            or (
+                                len(c) == 7
+                                and isinstance(c[0], (bytes, bytearray, str))
+                                and (
+                                    (bytes(c[0]).decode("ascii") if isinstance(c[0], (bytes, bytearray)) else str(c[0]))
+                                    in ("q8", "q4_quarot")
+                                )
+                            )
+                            or (len(c) == 4 and all(isinstance(p, mx.array) for p in c))
+                        )
+                        for c in layer_chunks
+                    ):
+                        raise ValueError("Unsupported or mismatched KV chunk format")
+                    tmp_kv = GrowingKVCache(step=max(1, reused), kv_i8="bf16")
+                    tmp_kv.append_chunk_payloads(layer_chunks)
+                    if (
+                        tmp_kv.offset != reused
+                        or tmp_kv.keys is None
+                        or tmp_kv.values is None
+                        or tmp_kv.keys.shape[:2] != (1, kv_entry.n_kv)
+                        or int(tmp_kv.keys.shape[3]) != kv_entry.head_dim
+                        or tmp_kv.values.shape != tmp_kv.keys.shape
+                    ):
+                        raise ValueError("Decoded KV chunk shape/length mismatch")
+                    k_slice = tmp_kv.keys[:, :, :reused, :]
+                    v_slice = tmp_kv.values[:, :, :reused, :]
+                    k_cat = k_slice if k_slice.dtype == mx.bfloat16 else k_slice.astype(mx.bfloat16)
+                    v_cat = v_slice if v_slice.dtype == mx.bfloat16 else v_slice.astype(mx.bfloat16)
+                prepared_kv.append((kv_entry, (k_cat, v_cat)))
+        except (ValueError, TypeError, KeyError, IndexError):
+            if record_miss:
+                ptree.record(match, restored=False, count_for_circuit_breaker=False)
+            return 0
+
+        # Phase 2: commit atomically into `slot_id` (rolling back slot completely on any failure).
+        try:
+            cache.reset_slots([sid])
+            has_sparse = getattr(cache, "sparse_pool", None) is not None
+            if has_sparse:
+                cache.ensure_sparse_pages_for_step([sid], [0], reused)
+            idx_mx = mx.array([sid], dtype=mx.int32)
+            for kv_entry, (k_cat, v_cat) in prepared_kv:
+                kv_entry.scatter_prefill(
+                    sid,
+                    k_cat,
+                    v_cat,
+                    start_pos=0,
+                    already_mapped=has_sparse,
+                )
+            for g_entry, (conv_val, rec_val) in prepared_gdn:
+                if conv_val is not None:
+                    g_entry.conv_state[idx_mx] = (
+                        conv_val if conv_val.dtype == g_entry.conv_dtype else conv_val.astype(g_entry.conv_dtype)
+                    )
+                if rec_val is not None:
+                    g_entry.write_slots(idx_mx, rec_val)
+            cache.slot_pos[sid] = reused
+            cache.slot_valid_len[sid] = reused
+            mx.eval(*cache.state_arrays())  # guard: allow-eval
+        except BaseException:
+            try:
+                cache.reset_slots([sid])
+            except Exception:
+                pass
+            raise
+
+        ptree.record(
+            match,
+            restored=True,
+            count_for_circuit_breaker=True,
+            session_id=session_id,
+        )
+        if (
+            session_id is not None
+            and ds is not None
+            and getattr(ptree, "disk_store", None) is None
+            and callable(getattr(ds, "tag_session", None))
+        ):
+            for mk in match.keys:
+                ds.tag_session(mk, session_id)
+        if (
+            cache_control is not None
+            and match.keys
+            and callable(getattr(ptree, "pin_key", None))
+        ):
+            try:
+                ptree.pin_key(
+                    match.keys[-1],
+                    cache_control=cache_control,
+                    session_id=session_id,
+                )
+            except ValueError:
+                pass
+        return reused
+
+    def _advance_and_publish_prefix_for_rolling_slot(
+        self,
+        cache: Any,
+        slot_id: int,
+        prompt_ids: Sequence[int],
+        *,
+        start_pos: int = 0,
+        sightings: int = 1,
+        session_id: str | None = None,
+        pin_session: bool = False,
+        cache_control: Any | None = None,
+        prefill_chunk_size: int = 512,
+    ) -> tuple[int, int]:
+        """Advance a rolling slot across chunk-aligned prefix boundaries and atomically publish KV+GDN state."""
+        cur_start = int(start_pos)
+        if getattr(self, "supports_prefix_cache", True) is False:
+            return cur_start, 0
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None:
+            return cur_start, 0
+        ct = int(getattr(ptree, "chunk_tokens", 0) or 0)
+        budget = int(getattr(ptree, "byte_budget", 0) or 0)
+        if ct <= 0 or budget <= 0:
+            return cur_start, 0
+
+        ids_list = [int(t) for t in prompt_ids]
+        limit = ((len(ids_list) - 1) // ct) * ct
+        if limit <= cur_start or limit < ct:
+            return cur_start, 0
+        if (cur_start % ct) != 0:
+            return cur_start, 0
+
+        layer_caches = getattr(cache, "layer_caches", None)
+        if not isinstance(layer_caches, Sequence) or not layer_caches:
+            return cur_start, 0
+        if not callable(getattr(cache, "_prefill_single_chunked", None)):
+            return cur_start, 0
+        sid = int(slot_id)
+        if not (0 <= sid < int(getattr(cache, "b_slots", 0) or 0)) or limit > int(getattr(cache, "cap", 0) or 0):
+            return cur_start, 0
+        if int(getattr(cache, "shared_prefix_len", 0) or 0) > 0:
+            return cur_start, 0
+
+        gdn_entries = [e for e in layer_caches if isinstance(e, RollingDeltaSlotCache)]
+        kv_entries = [e for e in layer_caches if isinstance(e, RollingKVCache)]
+        if len(gdn_entries) + len(kv_entries) != len(layer_caches):
+            return cur_start, 0
+
+        ds = getattr(ptree, "disk_store", None)
+        if ds is None:
+            ds = getattr(self, "prefix_disk_store", None)
+        fkey = chain_key(ROOT_KEY, ids_list[:ct])
+        if pin_session and ds is not None:
+            if getattr(ptree, "disk_store", None) is not None and callable(
+                getattr(ptree, "pin_session", None)
+            ):
+                ptree.pin_session(fkey, pinned=True)
+            elif callable(getattr(ds, "pin_session", None)):
+                ds.pin_session(fkey, pinned=True)
+
+        if cur_start == 0:
+            admit_fn = getattr(ptree, "admit_prefix", None)
+            is_pinned_disk = bool(
+                ds is not None and callable(getattr(ds, "is_pinned", None)) and ds.is_pinned(fkey)
+            )
+            if callable(admit_fn):
+                if is_pinned_disk:
+                    should_write = bool(
+                        admit_fn(ids_list, profile="auto", sightings=sightings, admission_min_hits=1)
+                    )
+                else:
+                    should_write = bool(admit_fn(ids_list, profile="auto", sightings=sightings))
+            else:
+                should_write = bool(ptree.should_write_snapshots("auto"))
+            ptree.record(
+                PrefixMatch(),
+                restored=False,
+                count_for_circuit_breaker=(
+                    should_write
+                    or bool(getattr(ptree, "circuit_breaker_open", False))
+                    or int(getattr(ptree, "admission_min_hits", 1) or 1) <= 1
+                ),
+            )
+        else:
+            should_write = bool(ptree.should_write_snapshots("auto"))
+
+        if not should_write:
+            return cur_start, 0
+
+        depth = cur_start // ct
+        n_full_chunks = limit // ct
+        total_tok = n_full_chunks * ct
+        parent_key: str | None = None
+        for d in range(1, depth + 1):
+            c_toks = ids_list[(d - 1) * ct : d * ct]
+            parent_key = chain_key(parent_key if parent_key is not None else ROOT_KEY, c_toks)
+
+        has_quant_gdn = any(e.state_mode in ("int8_ef4", "int8_blk32") for e in gdn_entries)
+        est_rolling_gdn_bytes = _estimate_qwen3_rolling_gdn_snapshot_bytes(gdn_entries)
+        disk_snap_depths: set[int] = set()
+        if has_quant_gdn:
+            # Align GDN snapshot stops with `prefill_chunk_size` so quantized GDN state
+            # experiences the exact same chunk boundaries as cold rolling prefill (0.0 ULP),
+            # while striding RAM snapshots so short `<= 1024`-tok prefixes stay leaf-only.
+            step_chunks = max(1, int(prefill_chunk_size) // ct) if int(prefill_chunk_size) >= ct else 1
+            eff_ram_stride = max(step_chunks, ((8 + step_chunks - 1) // step_chunks) * step_chunks)
+            snap_pos = snapshot_boundaries(
+                depth * ct,
+                total_tok,
+                chunk_tokens=ct,
+                snapshot_stride=eff_ram_stride,
+                include_deepest=True,
+            )
+            ram_snap_depths = {p // ct for p in snap_pos}
+            if (
+                ds is not None
+                and self.prefix_disk_snapshot_stride > 0
+                and ds.is_admitted(first_chunk_key=fkey, total_tokens=total_tok)
+            ):
+                eff_stride = max(step_chunks, int(self.prefix_disk_snapshot_stride))
+                d_pos = snapshot_boundaries(
+                    depth * ct,
+                    total_tok,
+                    chunk_tokens=ct,
+                    snapshot_stride=eff_stride,
+                    include_deepest=True,
+                )
+                ram_snap_depths = {n_full_chunks}
+                disk_snap_depths = {p // ct for p in d_pos} - ram_snap_depths
+        else:
+            dense_short = _allow_qwen3_dense_short_ram_snapshots(
+                total_tok=total_tok,
+                new_chunks=n_full_chunks - depth,
+                byte_budget=budget,
+                est_gdn_snapshot_bytes=est_rolling_gdn_bytes,
+            )
+            ram_snap_depths = _select_qwen3_ram_snap_depths(
+                depth=depth,
+                n_full_chunks=n_full_chunks,
+                chunk_tokens=ct,
+                snap_stride=8,
+                byte_budget=budget,
+                est_gdn_snapshot_bytes=est_rolling_gdn_bytes,
+            )
+            if (
+                not dense_short
                 and ds is not None
-                and ds.is_admitted(
-                    first_chunk_key=chain_key(ROOT_KEY, ids_list[:ct]),
-                    total_tokens=total_tok,
+                and self.prefix_disk_snapshot_stride > 0
+                and ds.is_admitted(first_chunk_key=fkey, total_tokens=total_tok)
+            ):
+                d_pos = snapshot_boundaries(
+                    depth * ct,
+                    total_tok,
+                    chunk_tokens=ct,
+                    snapshot_stride=self.prefix_disk_snapshot_stride,
+                    include_deepest=True,
+                )
+                ram_snap_depths = {n_full_chunks}
+                disk_snap_depths = {p // ct for p in d_pos} - ram_snap_depths
+
+        from fast_shared.gdn_cache import _detach_copy
+
+        def _capture_rolling_gdn_snapshot() -> tuple[tuple[Any, ...], ...]:
+            gdn_snap: list[tuple[Any, ...]] = []
+            to_eval: list[mx.array] = []
+            for entry in gdn_entries:
+                entry.flush_replay_ring()
+                cv = _detach_copy(entry.conv_state[sid : sid + 1])
+                to_eval.append(cv)
+                if entry.state_mode == "int8_ef4":
+                    pools = entry._blk32_pools()
+                    parts = tuple(_detach_copy(p[sid : sid + 1]) for p in pools)
+                    to_eval.extend(parts)
+                    gdn_snap.append((cv, parts[0], parts[1], parts[2]))
+                elif entry.state_mode == "int8_blk32":
+                    pools = entry._blk32_pools()
+                    parts = tuple(_detach_copy(p[sid : sid + 1]) for p in pools)
+                    to_eval.extend(parts)
+                    gdn_snap.append((cv, parts[0], parts[1]))
+                else:
+                    assert entry.rec_state is not None
+                    rec_c = _detach_copy(entry.rec_state[sid : sid + 1])
+                    rec_f32 = rec_c if rec_c.dtype == mx.float32 else rec_c.astype(mx.float32)
+                    to_eval.append(rec_f32)
+                    gdn_snap.append((cv, rec_f32))
+            if to_eval:
+                mx.eval(*to_eval)  # guard: allow-eval
+            return tuple(gdn_snap)
+
+        def _extract_rolling_kv_chunk(c_start: int, c_end: int) -> tuple[tuple[mx.array, mx.array], ...]:
+            idx_mx = mx.array([sid], dtype=mx.int32)
+            chunk_layers: list[tuple[mx.array, mx.array]] = []
+            to_eval: list[mx.array] = []
+            for entry in kv_entries:
+                if entry._sparse_slot is not None:
+                    entry.apply_alias_fence()
+                assert entry.k_buf is not None and entry.v_buf is not None
+                kc = mx.contiguous(
+                    mx.take(entry.k_buf[:, c_start:c_end], idx_mx, axis=0).transpose(0, 2, 1, 3)
+                )
+                vc = mx.contiguous(
+                    mx.take(entry.v_buf[:, c_start:c_end], idx_mx, axis=0).transpose(0, 2, 1, 3)
+                )
+                chunk_layers.append((kc, vc))
+                to_eval.extend((kc, vc))
+            if to_eval:
+                mx.eval(*to_eval)  # guard: allow-eval
+            return tuple(chunk_layers)
+
+        if cur_start == 0:
+            cache.reset_slots([sid])
+
+        # Align all intermediate periodic stops (`< n_full_chunks`) relative to `depth` modulo
+        # `step_chunks = prefill_chunk_size // ct` so odd `depth` NEVER splits 512-tok GDN chunks (`fs-n20i`).
+        roll_step_chunks = (
+            int(prefill_chunk_size) // ct
+            if (int(prefill_chunk_size) >= ct and (int(prefill_chunk_size) % ct) == 0)
+            else 1
+        )
+        if roll_step_chunks > 1:
+            al_ram_r: set[int] = {n_full_chunks} if n_full_chunks in ram_snap_depths else set()
+            for sd in ram_snap_depths:
+                if depth < sd < n_full_chunks:
+                    al = depth + ((sd - depth) // roll_step_chunks) * roll_step_chunks
+                    if depth < al < n_full_chunks:
+                        al_ram_r.add(al)
+            al_disk_r: set[int] = set()
+            for sd in disk_snap_depths:
+                if depth < sd < n_full_chunks:
+                    al = depth + ((sd - depth) // roll_step_chunks) * roll_step_chunks
+                    if depth < al < n_full_chunks and al not in al_ram_r:
+                        al_disk_r.add(al)
+            ram_snap_depths = al_ram_r
+            disk_snap_depths = al_disk_r
+
+        prev_stop_d_roll = max(
+            (sd for sd in (ram_snap_depths | disk_snap_depths) if sd < n_full_chunks),
+            default=depth,
+        )
+        tail_snap_d = self._select_qwen3_tail_snap_depth(
+            ids_list,
+            depth=depth,
+            n_full_chunks=n_full_chunks,
+            ct=ct,
+            prefill_chunk_size=prefill_chunk_size,
+            ram_snap_depths=ram_snap_depths | disk_snap_depths,
+            prev_stop_depth=prev_stop_d_roll,
+        )
+        if (
+            tail_snap_d is not None
+            and budget > 0
+            and (
+                est_rolling_gdn_bytes > budget
+                or (
+                    n_full_chunks in ram_snap_depths
+                    and 2 * est_rolling_gdn_bytes > budget
                 )
             )
-            uncommitted_keys: list[str] = []
-            for d in range(depth + 1, n_full_chunks + 1):
-                c_start = (d - 1) * ct
-                c_end = d * ct
-                c_toks = ids_list[c_start:c_end]
-                _ = self.model.forward_hidden(mx.array([c_toks], dtype=mx.int32), cache)
-                kv_payload: list[tuple[Any, ...]] = []
-                for entry in cache:
-                    if isinstance(entry, GrowingKVCache) and entry.offset >= c_end:
-                        kv_payload.append(entry.extract_chunk_payload(c_start, c_end))
-                new_key = ptree.insert(parent=parent_key, tokens=c_toks, depth=d, chunk=tuple(kv_payload))
-                if new_key is None:
-                    if uncommitted_keys:
-                        ptree.rollback_keys(uncommitted_keys)
-                    start_pos = c_end
-                    break
-                uncommitted_keys.append(new_key)
-                if d in disk_snap_depths:
-                    gdn_snap_t = _capture_gdn_snapshot(exact_fp32=use_fp32_disk)
-                    if ptree.demote_snapshot_to_disk(new_key, snapshot=gdn_snap_t, session_tokens=total_tok):
-                        uncommitted_keys.clear()
-                elif d in ram_snap_depths:
-                    gdn_snap_t = _capture_gdn_snapshot(exact_fp32=leaf_exact_fp32)
-                    if not ptree.attach_snapshot(new_key, gdn_snap_t, rollback_keys_on_fail=uncommitted_keys):
-                        start_pos = c_end
-                        break
-                    uncommitted_keys.clear()
-                parent_key = new_key
-                start_pos = c_end
+        ):
+            tail_snap_d = None
+        tail_snap_depths: set[int] = {tail_snap_d} if tail_snap_d is not None else set()
+        stop_depths = sorted(ram_snap_depths | disk_snap_depths | tail_snap_depths)
+        cur_pos = cur_start
+        cur_d = depth
+        uncommitted_keys: list[str] = []
+        inserted_chunks = 0
+        last_attached_key: str | None = None
+        all_kv_chunks_cache: list[tuple[tuple[mx.array, mx.array], ...]] = []
 
-        return cache, start_pos
+        has_snap_fn = getattr(ptree, "has_snapshot", None)
+        ram_lock = getattr(ptree, "_lock", None)
+        lock_ctx = ram_lock if ram_lock is not None else nullcontext()
+        try:
+            for stop_d in stop_depths:
+                stop_tok = stop_d * ct
+                cache._prefill_single_chunked(
+                    sid,
+                    ids_list[:stop_tok],
+                    start_pos=cur_pos,
+                    prefill_chunk_size=max(1, int(prefill_chunk_size)),
+                )
+                step_kv_payloads: list[tuple[int, list[int], tuple[tuple[mx.array, mx.array], ...]]] = []
+                exp_stop_key = parent_key if parent_key is not None else ROOT_KEY
+                for d in range(cur_d + 1, stop_d + 1):
+                    c_s = (d - 1) * ct
+                    c_e = d * ct
+                    c_t = ids_list[c_s:c_e]
+                    exp_stop_key = chain_key(exp_stop_key, c_t)
+                    kv_p = _extract_rolling_kv_chunk(c_s, c_e)
+                    step_kv_payloads.append((d, c_t, kv_p))
+                    all_kv_chunks_cache.append(kv_p)
+
+                pre_has_snap = bool(callable(has_snap_fn) and has_snap_fn(exp_stop_key))
+                gdn_snap_t: tuple[tuple[Any, ...], ...] | None = None
+                if not pre_has_snap:
+                    if stop_d in tail_snap_depths:
+                        should_cap_tail = True
+                        if budget > 0 and (int(getattr(ptree, "bytes_held", 0) or 0) + est_rolling_gdn_bytes > budget):
+                            ram_nodes_r = getattr(ptree, "_nodes", None)
+                            if isinstance(ram_nodes_r, dict):
+                                with lock_ctx:
+                                    rec_k = getattr(ptree, "_reclaimable_nodes", ())
+                                    tail_k = getattr(ptree, "_tail_snapshot_keys", ())
+                                    pin_k = getattr(ptree, "_pinned_entries", ())
+                                    rec_b = sum(
+                                        ram_nodes_r[k].total_bytes
+                                        for k in rec_k
+                                        if k in ram_nodes_r and k not in pin_k
+                                    )
+                                    tl_b = sum(
+                                        ram_nodes_r[k].snapshot_bytes
+                                        for k in tail_k
+                                        if (
+                                            k in ram_nodes_r
+                                            and k not in pin_k
+                                            and k not in rec_k
+                                            and ram_nodes_r[k].is_tail_checkpoint
+                                            and ram_nodes_r[k].snapshot is not None
+                                        )
+                                    )
+                                    should_cap_tail = (int(ptree.bytes_held) - rec_b - tl_b + est_rolling_gdn_bytes) <= budget
+                        if should_cap_tail:
+                            gdn_snap_t = _capture_rolling_gdn_snapshot()
+                    else:
+                        gdn_snap_t = _capture_rolling_gdn_snapshot()
+
+                ram_failed = False
+                with lock_ctx:
+                    ram_nodes = getattr(ptree, "_nodes", None)
+                    existing_in_step: set[str] = set()
+                    if isinstance(ram_nodes, dict):
+                        wk = parent_key if parent_key is not None else ROOT_KEY
+                        for _d_i, c_toks, _kv_p in step_kv_payloads:
+                            wk = chain_key(wk, c_toks)
+                            if wk in ram_nodes:
+                                existing_in_step.add(wk)
+
+                    for d_i, c_toks, kv_p in step_kv_payloads:
+                        new_key = ptree.insert(
+                            parent=parent_key,
+                            tokens=c_toks,
+                            depth=d_i,
+                            chunk=kv_p,
+                            session_id=session_id,
+                        )
+                        if new_key is None:
+                            if uncommitted_keys:
+                                ptree.rollback_keys(uncommitted_keys)
+                                uncommitted_keys.clear()
+                            ram_failed = True
+                            break
+                        if new_key not in existing_in_step:
+                            uncommitted_keys.append(new_key)
+                        parent_key = new_key
+
+                    if not ram_failed and parent_key is not None:
+                        already_has_snap = bool(callable(has_snap_fn) and has_snap_fn(parent_key))
+                        if stop_d in tail_snap_depths:
+                            if already_has_snap:
+                                inserted_chunks += len(uncommitted_keys)
+                                uncommitted_keys.clear()
+                                last_attached_key = parent_key
+                            elif gdn_snap_t is not None:
+                                att_kw: dict[str, Any] = {"is_tail_checkpoint": True}
+                                if session_id is not None:
+                                    att_kw["session_id"] = session_id
+                                attached = ptree.attach_snapshot(
+                                    parent_key,
+                                    gdn_snap_t,
+                                    **att_kw,
+                                )
+                                if attached:
+                                    inserted_chunks += len(uncommitted_keys)
+                                    uncommitted_keys.clear()
+                                    last_attached_key = parent_key
+                        elif stop_d in disk_snap_depths:
+                            if already_has_snap:
+                                promote_fn = getattr(ptree, "promote_tail_snapshot", None)
+                                promoted = bool(promote_fn(parent_key)) if callable(promote_fn) else False
+                                if (
+                                    promoted
+                                    and ds is not None
+                                    and ds.peek_snapshot(parent_key) is None
+                                    and not ds.contains(parent_key)
+                                ):
+                                    ptree.demote_snapshot_to_disk(
+                                        parent_key,
+                                        session_tokens=total_tok,
+                                        pin_session=bool(pin_session),
+                                    )
+                                inserted_chunks += len(uncommitted_keys)
+                                uncommitted_keys.clear()
+                                last_attached_key = parent_key
+                            else:
+                                if gdn_snap_t is None:
+                                    gdn_snap_t = _capture_rolling_gdn_snapshot()
+                                if ptree.demote_snapshot_to_disk(
+                                    parent_key,
+                                    snapshot=gdn_snap_t,
+                                    session_tokens=total_tok,
+                                    pin_session=bool(pin_session),
+                                ):
+                                    inserted_chunks += len(uncommitted_keys)
+                                    uncommitted_keys.clear()
+                                    last_attached_key = parent_key
+                        elif stop_d in ram_snap_depths:
+                            if already_has_snap:
+                                promote_fn = getattr(ptree, "promote_tail_snapshot", None)
+                                if callable(promote_fn):
+                                    promote_fn(parent_key)
+                                inserted_chunks += len(uncommitted_keys)
+                                uncommitted_keys.clear()
+                                last_attached_key = parent_key
+                            else:
+                                if gdn_snap_t is None:
+                                    gdn_snap_t = _capture_rolling_gdn_snapshot()
+                                if session_id is not None:
+                                    attached = ptree.attach_snapshot(
+                                        parent_key,
+                                        gdn_snap_t,
+                                        rollback_keys_on_fail=uncommitted_keys,
+                                        session_id=session_id,
+                                    )
+                                else:
+                                    attached = ptree.attach_snapshot(
+                                        parent_key,
+                                        gdn_snap_t,
+                                        rollback_keys_on_fail=uncommitted_keys,
+                                    )
+                                if not attached:
+                                    uncommitted_keys.clear()
+                                    ram_failed = True
+                                else:
+                                    inserted_chunks += len(uncommitted_keys)
+                                    uncommitted_keys.clear()
+                                    last_attached_key = parent_key
+
+                cur_pos = stop_tok
+                cur_d = stop_d
+                if ram_failed:
+                    # If RAM budget could not fit the chain, finish prefilling to `total_tok`
+                    # and spill directly to L2 disk when admitted (`cur_start == 0`).
+                    if (
+                        cur_start == 0
+                        and ds is not None
+                        and total_tok >= int(getattr(ds, "min_disk_tokens", 0) or 0)
+                        and (bool(pin_session) or ds.is_admitted(first_chunk_key=fkey, total_tokens=total_tok))
+                    ):
+                        if cur_d < n_full_chunks:
+                            cache._prefill_single_chunked(
+                                sid,
+                                ids_list[:total_tok],
+                                start_pos=cur_pos,
+                                prefill_chunk_size=max(1, int(prefill_chunk_size)),
+                            )
+                            gdn_snap_t = _capture_rolling_gdn_snapshot()
+                            for d_rem in range(cur_d + 1, n_full_chunks + 1):
+                                all_kv_chunks_cache.append(
+                                    _extract_rolling_kv_chunk((d_rem - 1) * ct, d_rem * ct)
+                                )
+                            cur_pos = total_tok
+                            cur_d = n_full_chunks
+                        if len(all_kv_chunks_cache) == n_full_chunks:
+                            tip_k = ROOT_KEY
+                            tok_chunks: list[list[int]] = []
+                            for d_j in range(n_full_chunks):
+                                ct_j = ids_list[d_j * ct : (d_j + 1) * ct]
+                                tok_chunks.append(ct_j)
+                                tip_k = chain_key(tip_k, ct_j)
+                            tot_b = payload_nbytes(all_kv_chunks_cache) + payload_nbytes(gdn_snap_t)
+                            if tot_b + total_tok * 4 + 16384 <= int(getattr(ds, "disk_byte_budget", 0) or 0):
+                                ok_disk = bool(
+                                    ds.put(
+                                        chain_key=tip_k,
+                                        parent_chain_key=ROOT_KEY,
+                                        first_chunk_key=fkey,
+                                        start_depth=1,
+                                        end_depth=n_full_chunks,
+                                        chunk_tokens=ct,
+                                        tokens=tok_chunks,
+                                        chunks=list(all_kv_chunks_cache),
+                                        snapshot=gdn_snap_t,
+                                        payload_bytes=tot_b,
+                                        pin_session=bool(pin_session),
+                                    )
+                                )
+                                if ok_disk and session_id is not None and callable(getattr(ds, "tag_session", None)):
+                                    ds.tag_session(tip_k, session_id)
+                    break
+        except BaseException:
+            if uncommitted_keys:
+                try:
+                    ptree.rollback_keys(uncommitted_keys)
+                except Exception:
+                    pass
+                uncommitted_keys.clear()
+            raise
+
+        if uncommitted_keys:
+            ptree.rollback_keys(uncommitted_keys)
+            uncommitted_keys.clear()
+        if (
+            cache_control is not None
+            and last_attached_key is not None
+            and callable(getattr(ptree, "pin_key", None))
+        ):
+            try:
+                ptree.pin_key(
+                    last_attached_key,
+                    cache_control=cache_control,
+                    session_id=session_id,
+                )
+            except ValueError:
+                pass
+        return cur_pos, inserted_chunks
 
     def _resolve_prefill_chunk_size(
         self,
@@ -1230,6 +3412,11 @@ class FastQwen3Engine:
         uma_headroom_bytes: int | None = None,
     ) -> int:
         """Select adaptive `B=1` prefill chunk width via canonical `fast_shared.runtime_lessons.resolve_prefill_chunk_size`."""
+        explicit_chunk = getattr(self, "_explicit_prefill_chunk_size", None)
+        if explicit_chunk is not None:
+            return int(explicit_chunk)
+        if getattr(self, "deterministic", False):
+            return 512
         cfg = getattr(self.model, "cfg", None)
         return resolve_prefill_chunk_size(
             total_tokens=total_tokens,
@@ -1269,17 +3456,32 @@ class FastQwen3Engine:
         seal_after: bool = True,
         uma_headroom_bytes: int | None = None,
     ) -> mx.array:
-        """Prefill `run_ids` with adaptive `1024/2048` chunking and UMA-gated BF16 defer-seal."""
+        """Prefill `run_ids` with adaptive `1024/2048` chunking and UMA-gated BF16 defer-seal (`fs-3u0l`).
+
+        Preserves exact 256-tok `PrefixTree` alignment strictly inside `_restore_from_tree_and_advance_chunks`
+        when `should_write=True`; all cold and warm-tail prefills routed here use `1024`/`2048` chunks
+        and defer `q4_quarot`/`q8` quantization to a single layer-by-layer seal pass at prefill end
+        whenever `uma_headroom >= 2.5x bf16_kv_bytes` (skipping caches with `kv_sketch_k` enabled so
+        sparse sketch decode never reads unsealed quantized buffers).
+
+        Throwaway-cache contract (`seal_after=False`): intended strictly for single-pass scoring callers
+        such as `first_token_logits()` that discard `cache` immediately after reading `out_h`; deferred
+        BF16 staging buffers are dropped via `discard_deferred_prefill()` once `out_h` is evaluated,
+        leaving deferred layers at their pre-call offset rather than committing quantized KV.
+        """
         ids = [int(t) for t in run_ids]
         qcaches: list[QuantizedKVCache] = [
             entry._qcache
             for entry in cache
             if isinstance(entry, GrowingKVCache)
             and entry._qcache is not None
+            and not getattr(entry, "kv_sketch_k", None)
+            and getattr(entry, "_sketch", None) is None
         ]
 
-        eff_headroom = uma_headroom_bytes
-        if eff_headroom is None and (len(ids) > _DEFAULT_PREFILL_CHUNK_LOW_RAM or bool(qcaches)):
+        det_mode = bool(getattr(self, "deterministic", False))
+        eff_headroom = None if det_mode else uma_headroom_bytes
+        if not det_mode and eff_headroom is None and (len(ids) > _DEFAULT_PREFILL_CHUNK_LOW_RAM or bool(qcaches)):
             eff_headroom = estimate_uma_headroom_bytes()
 
         eff_chunk = (
@@ -1298,6 +3500,21 @@ class FastQwen3Engine:
             if worthwhile:
                 if defer_seal is True:
                     use_defer_seal = True
+                elif det_mode:
+                    # Static host-RAM-bucket cap (zero live UMA probe): eliminates the 128K
+                    # quadratic KV dequant DRAM cliff on 36/48 GB hosts while protecting <=24 GB
+                    # hosts and preserving bit-deterministic on-host replay.
+                    host_ram_det = int(getattr(self, "_host_ram_bytes", 0) or 0)
+                    static_kv_cap = (
+                        (8 << 30)
+                        if host_ram_det >= (44 << 30)
+                        else ((5 << 30) if host_ram_det >= (32 << 30) else 0)
+                    )
+                    static_det_headroom = int(math.ceil(2.5 * static_kv_cap)) if static_kv_cap > 0 else 0
+                    use_defer_seal = should_defer_seal_bf16_kv(
+                        bf16_kv_bytes,
+                        uma_headroom_bytes=static_det_headroom,
+                    )
                 else:
                     use_defer_seal = should_defer_seal_bf16_kv(
                         bf16_kv_bytes,
@@ -1305,10 +3522,28 @@ class FastQwen3Engine:
                     )
 
         started_defer: list[QuantizedKVCache] = []
-        if use_defer_seal:
-            for qc in qcaches:
-                if not qc.defer_seal_active and qc.begin_deferred_prefill(expected_total_tokens=total_tokens):
-                    started_defer.append(qc)
+        non_qcache_kv_states: list[tuple[GrowingKVCache, int, bool, int | None]] = [
+            (
+                entry,
+                int(entry._offset),
+                entry.keys is not None,
+                int(entry._sketch.offset) if entry._sketch is not None else None,
+            )
+            for entry in cache
+            if isinstance(entry, GrowingKVCache) and entry._qcache is None
+        ]
+        all_qcache_entries: list[tuple[GrowingKVCache, QuantizedKVCache, int, bool, int | None]] = [
+            (
+                entry,
+                entry._qcache,
+                int(entry._qcache.offset),
+                entry._qcache._sparse is not None,
+                int(entry._sketch.offset) if entry._sketch is not None else None,
+            )
+            for entry in cache
+            if isinstance(entry, GrowingKVCache) and entry._qcache is not None
+        ]
+        gdn_backups: list[tuple[DeltaSlotCache, Any, Any]] = []
 
         def _maybe_clear_defer_cache() -> None:
             if (
@@ -1317,7 +3552,105 @@ class FastQwen3Engine:
             ):
                 mx.clear_cache()
 
+        def _restore_non_defer_layers() -> None:
+            for gdn_entry, conv_bk, rec_bk in gdn_backups:
+                gdn_entry.conv_state = conv_bk
+                gdn_entry.rec_state = rec_bk
+            for kv_entry, prev_kv_off, had_kv_bufs, prev_sketch_off in non_qcache_kv_states:
+                kv_entry._offset = prev_kv_off
+                if prev_kv_off == 0 and not had_kv_bufs:
+                    kv_entry.keys = None
+                    kv_entry.values = None
+                    kv_entry.k_scales = None
+                    kv_entry.v_scales = None
+                if kv_entry._sketch is not None:
+                    if prev_sketch_off is None:
+                        kv_entry._sketch = None
+                    elif kv_entry._sketch.offset > prev_sketch_off:
+                        kv_entry._sketch.rewind_to(prev_sketch_off)
+            started_ids = {id(qc) for qc in started_defer}
+            for kv_entry, qc, prev_qc_off, had_sparse, prev_sketch_off in all_qcache_entries:
+                if kv_entry._sketch is not None:
+                    if prev_sketch_off is None:
+                        kv_entry._sketch = None
+                    elif kv_entry._sketch.offset > prev_sketch_off:
+                        kv_entry._sketch.rewind_to(prev_sketch_off)
+                if id(qc) in started_ids:
+                    continue
+                if int(qc.offset) > prev_qc_off:
+                    qc.rewind_to(prev_qc_off)
+                    if qc.is_placement_sparse and qc._sparse is not None:
+                        try:
+                            keep_toks = (
+                                int(qc.n_sealed)
+                                if getattr(qc, "has_bf16_window", True)
+                                else max(0, int(qc.offset) - int(getattr(qc, "shared_prefix_len", 0)))
+                            )
+                            if not had_sparse and keep_toks == 0:
+                                qc._sparse.close()
+                                qc._sparse = None
+                                qc._set_packed((None,) * 6)
+                            else:
+                                _unmap_sparse_trailing_pages(qc._sparse.planes, keep_toks)
+                                set_packed = getattr(qc, "_set_packed", None)
+                                arrays_fn = getattr(qc._sparse, "arrays", None)
+                                if callable(set_packed) and callable(arrays_fn):
+                                    set_packed(arrays_fn())
+                        except Exception:
+                            pass
+                    elif (
+                        prev_qc_off == int(getattr(qc, "shared_prefix_len", 0))
+                        and int(qc.sink_len) == 0
+                        and int(qc.n_sealed) == 0
+                        and int(qc.hot_len) == 0
+                    ):
+                        qc.k_sink = qc.v_sink = qc.k_hot = qc.v_hot = None
+                        set_packed = getattr(qc, "_set_packed", None)
+                        if callable(set_packed):
+                            set_packed((None,) * 6)
+
         try:
+            if use_defer_seal:
+                for qc in qcaches:
+                    if not qc.defer_seal_active and qc.begin_deferred_prefill(expected_total_tokens=total_tokens):
+                        started_defer.append(qc)
+
+            gdn_eval: list[mx.array] = []
+            for entry in cache:
+                if not isinstance(entry, DeltaSlotCache):
+                    continue
+                conv = entry.conv_state
+                raw_snap_fn = getattr(entry, "_raw_rec_snapshot", None)
+                raw_rec = raw_snap_fn() if callable(raw_snap_fn) else entry.rec_state
+                if conv is None and raw_rec is None:
+                    gdn_backups.append((entry, None, None))
+                else:
+                    conv_bk: Any
+                    if isinstance(conv, mx.array):
+                        conv_bk = mx.contiguous(conv)
+                        gdn_eval.append(conv_bk)
+                    else:
+                        conv_bk = conv
+                    rec_bk: Any
+                    if isinstance(raw_rec, tuple):
+                        rec_parts: list[Any] = []
+                        for part in raw_rec:
+                            if isinstance(part, mx.array):
+                                c_part = mx.contiguous(part)
+                                gdn_eval.append(c_part)
+                                rec_parts.append(c_part)
+                            else:
+                                rec_parts.append(part)
+                        rec_bk = tuple(rec_parts)
+                    elif isinstance(raw_rec, mx.array):
+                        rec_bk = mx.contiguous(raw_rec)
+                        gdn_eval.append(rec_bk)
+                    else:
+                        rec_bk = raw_rec
+                    gdn_backups.append((entry, conv_bk, rec_bk))
+            if gdn_eval:
+                mx.eval(*gdn_eval)  # guard: allow-eval
+
             if len(ids) <= eff_chunk:
                 h = self.model.forward_hidden(mx.array([ids], dtype=mx.int32), cache)
                 out_h = h[:, -keep_tail_hidden:, :] if int(h.shape[1]) > keep_tail_hidden else h
@@ -1342,21 +3675,156 @@ class FastQwen3Engine:
                 if started_defer or len(tail_parts) > 1:
                     mx.eval(out_h)  # guard: allow-eval
         except BaseException:
-            for qc in started_defer:
-                qc.discard_deferred_prefill()
-            if started_defer:
-                _maybe_clear_defer_cache()
+            try:
+                for qc in started_defer:
+                    try:
+                        qc.discard_deferred_prefill()
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    _restore_non_defer_layers()
+                finally:
+                    if started_defer:
+                        _maybe_clear_defer_cache()
             raise
 
         if started_defer:
             if seal_after:
+                pre_seal_states: list[
+                    tuple[
+                        QuantizedKVCache,
+                        int,
+                        int,
+                        int,
+                        int,
+                        Any,
+                        bool,
+                        tuple[mx.array, mx.array] | None,
+                        tuple[mx.array, mx.array] | None,
+                    ]
+                ] = []
                 try:
+                    for qc in started_defer:
+                        prev_off = int(qc._defer_base_offset) if qc.defer_seal_active else int(qc.offset)
+                        prev_sink = int(qc.sink_len)
+                        prev_sealed = int(qc.n_sealed)
+                        prev_hot = int(qc.hot_len)
+                        hot_bk: tuple[mx.array, mx.array] | None = None
+                        if qc.has_bf16_window and prev_hot > 0 and qc.k_hot is not None and qc.v_hot is not None:
+                            hot_bk = (
+                                mx.contiguous(qc.k_hot[:, :, :prev_hot, :]),
+                                mx.contiguous(qc.v_hot[:, :, :prev_hot, :]),
+                            )
+                        sink_bk: tuple[mx.array, mx.array] | None = None
+                        if (
+                            qc.has_bf16_window
+                            and 0 < prev_sink < qc._effective_local_n_sinks()
+                            and qc.k_sink is not None
+                            and qc.v_sink is not None
+                        ):
+                            sink_bk = (
+                                mx.contiguous(qc.k_sink[:, :, :prev_sink, :]),
+                                mx.contiguous(qc.v_sink[:, :, :prev_sink, :]),
+                            )
+                        pre_seal_states.append(
+                            (
+                                qc,
+                                prev_off,
+                                prev_sink,
+                                prev_sealed,
+                                prev_hot,
+                                qc._last_seal_backup,
+                                qc._sparse is not None,
+                                hot_bk,
+                                sink_bk,
+                            )
+                        )
                     for qc in started_defer:
                         qc.seal_deferred_prefill(eval_on_seal=True)
                 except BaseException:
-                    for qc in started_defer:
-                        qc.discard_deferred_prefill()
-                    _maybe_clear_defer_cache()
+                    try:
+                        try:
+                            for qc in started_defer:
+                                try:
+                                    qc.discard_deferred_prefill()
+                                except Exception:
+                                    pass
+                        finally:
+                            for (
+                                qc,
+                                prev_off,
+                                prev_sink,
+                                prev_sealed,
+                                prev_hot,
+                                prev_backup,
+                                had_sparse,
+                                hot_bk,
+                                sink_bk,
+                            ) in pre_seal_states:
+                                if qc.is_placement_sparse and qc._sparse is not None:
+                                    try:
+                                        keep_toks = (
+                                            prev_sealed
+                                            if getattr(qc, "has_bf16_window", True)
+                                            else max(0, prev_off - int(getattr(qc, "shared_prefix_len", 0)))
+                                        )
+                                        if not had_sparse and keep_toks == 0:
+                                            qc._sparse.close()
+                                            qc._sparse = None
+                                            qc._set_packed((None,) * 6)
+                                        else:
+                                            _unmap_sparse_trailing_pages(qc._sparse.planes, keep_toks)
+                                            set_packed = getattr(qc, "_set_packed", None)
+                                            arrays_fn = getattr(qc._sparse, "arrays", None)
+                                            if callable(set_packed) and callable(arrays_fn):
+                                                set_packed(arrays_fn())
+                                    except Exception:
+                                        pass
+                                qc.sink_len = prev_sink
+                                qc.n_sealed = prev_sealed
+                                qc.hot_len = prev_hot
+                                qc.offset = prev_off
+                                qc._last_seal_backup = prev_backup
+                                if prev_sink == 0 and prev_sealed == 0 and prev_hot == 0:
+                                    qc.k_sink = qc.v_sink = qc.k_hot = qc.v_hot = None
+                                    if (
+                                        prev_off == int(getattr(qc, "shared_prefix_len", 0))
+                                        and not getattr(qc, "is_placement_sparse", False)
+                                    ):
+                                        set_packed = getattr(qc, "_set_packed", None)
+                                        if callable(set_packed):
+                                            set_packed((None,) * 6)
+                                else:
+                                    if prev_hot == 0:
+                                        qc.k_hot = qc.v_hot = None
+                                    elif hot_bk is not None:
+                                        if (
+                                            qc.k_hot is not None
+                                            and qc.v_hot is not None
+                                            and int(qc.k_hot.shape[2]) >= prev_hot
+                                        ):
+                                            qc.k_hot[:, :, :prev_hot, :] = hot_bk[0]
+                                            qc.v_hot[:, :, :prev_hot, :] = hot_bk[1]
+                                        else:
+                                            qc.k_hot, qc.v_hot = hot_bk
+                                    if prev_sink == 0:
+                                        qc.k_sink = qc.v_sink = None
+                                    elif sink_bk is not None:
+                                        if (
+                                            qc.k_sink is not None
+                                            and qc.v_sink is not None
+                                            and int(qc.k_sink.shape[2]) >= prev_sink
+                                        ):
+                                            qc.k_sink[:, :, :prev_sink, :] = sink_bk[0]
+                                            qc.v_sink[:, :, :prev_sink, :] = sink_bk[1]
+                                        else:
+                                            qc.k_sink, qc.v_sink = sink_bk
+                    finally:
+                        try:
+                            _restore_non_defer_layers()
+                        finally:
+                            _maybe_clear_defer_cache()
                     raise
             else:
                 for qc in started_defer:
@@ -1371,6 +3839,7 @@ class FastQwen3Engine:
         *,
         sightings: int = 1,
         request_stats: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ) -> HybridPrefixSnapshot:
         key = tuple(int(t) for t in prefix_ids)
         if key in self._prefix_cache:
@@ -1385,21 +3854,37 @@ class FastQwen3Engine:
                         reused_map.get(key, 0) if isinstance(reused_map, dict) else 0
                     )
             return self._prefix_cache[key]
-        use_kvi8 = self._resolve_kv_i8(1, max(256, len(key) + 64))
+        kv_alloc = max(256, len(key) + 64)
+        use_kvi8 = self._resolve_kv_i8(1, kv_alloc)
         local_stats: dict[str, Any] = {} if request_stats is None else request_stats
-        c1, start_pos = self._restore_from_tree_and_advance_chunks(
-            key,
-            kv_alloc=max(256, len(key) + 64),
-            use_kvi8=use_kvi8,
-            limit=len(key),
-            sightings=sightings,
-            request_stats=local_stats,
+        sp_pool, sp_cap, owned_sp_pool = self._acquire_growing_sparse_pool(
+            kv_mode=use_kvi8,
+            batch_size=1,
+            capacity=kv_alloc,
         )
-        tail = list(key[start_pos:])
-        if tail:
-            h = self._prefill_tail_chunked(c1, tail, keep_tail_hidden=1)
-            mx.eval(h)
-        snap = snapshot_hybrid_cache(key, c1, compress_gdn_int8=False)
+        c1: list[DeltaSlotCache | GrowingKVCache] | None = None
+        try:
+            c1, start_pos = self._restore_from_tree_and_advance_chunks(
+                key,
+                kv_alloc=kv_alloc,
+                use_kvi8=use_kvi8,
+                limit=len(key),
+                sightings=sightings,
+                request_stats=local_stats,
+                sparse_pool=sp_pool,
+                sparse_capacity=sp_cap,
+                session_id=session_id,
+            )
+            tail = list(key[start_pos:])
+            if tail:
+                h = self._prefill_tail_chunked(c1, tail, keep_tail_hidden=1)
+                mx.eval(h)
+            # Never INT8-compress the single O(1) shared-prefix GDN snapshot (`fs-qwk2`):
+            # compressing it injects INT8 drift into all B files for negligible RAM savings.
+            snap = snapshot_hybrid_cache(key, c1, compress_gdn_int8=False)
+        finally:
+            if sp_pool is not None or owned_sp_pool is not None:
+                self._release_growing_sparse_cache(c1, owned_sp_pool)
         if self.max_prefix_cache_entries > 0:
             self._prefix_cache[key] = snap
             reused_map = getattr(self, "_batch_pfx_cache_reused", None)
@@ -1408,6 +3893,74 @@ class FastQwen3Engine:
             while len(self._prefix_cache) > self.max_prefix_cache_entries:
                 self._prefix_cache.popitem(last=False)
         return snap
+
+    def _build_deer_controller(self, config: DEERConfig) -> DEERController:
+        inducer_ids = self.tokenizer.encode(config.inducer_text, add_special_tokens=False)
+        calm_blocked = resolve_calm_blocked_token_ids(
+            self.tokenizer.encode,
+            think_open_id=self.tokenizer.think_open_id,
+            stems=config.calm_block_stems,
+        )
+        return DEERController(
+            config=config,
+            inducer_ids=inducer_ids,
+            calm_blocked_ids=calm_blocked,
+            stop_token_ids=self.tokenizer.stop_token_ids,
+            think_close_id=self.tokenizer.think_close_id,
+            active=True,
+        )
+
+    def _deer_best_token_and_prob(self, h_3d: mx.array) -> tuple[int, float]:
+        tok_real_vocab = getattr(self, "_tok_real_vocab", None)
+        if tok_real_vocab is None:
+            bt = getattr(getattr(self, "tokenizer", None), "backend_tokenizer", None)
+            tok_real_vocab = (
+                int(bt.get_vocab_size(with_added_tokens=True))
+                if bt is not None and callable(getattr(bt, "get_vocab_size", None))
+                else int(len(self._new_to_old))
+            )
+        emb = getattr(self.model, "embed_tokens", None)
+        has_cold = getattr(self.model, "_cold_lm_head", None) is not None
+        is_permuted_tied = (
+            isinstance(emb, PermutedTiedEmbedding)
+            and getattr(self.model, "lm_head", None) is None
+            and not has_cold
+        )
+        # Keep in-RAM full-vocab scoring on tied embeddings; avoid disk-streaming `_cold_lm_head`
+        # when a pruned active vocab remap is already resident.
+        use_full = bool(
+            is_permuted_tied
+            or self.model.vocab_remap is None
+            or (getattr(self.model, "has_full_vocab_fallback", False) and not has_cold)
+        )
+        z_2d = self.model.project_logits(h_3d[:, -1, :], full_vocab=use_full)
+        if z_2d.ndim == 1:
+            z_2d = z_2d[None, :]
+        if is_permuted_tied:
+            assert isinstance(emb, PermutedTiedEmbedding)
+            real_limit = min(int(tok_real_vocab), int(len(emb.old_to_perm)))
+            old_to_perm_mx = getattr(emb, "old_to_perm_mx", None)
+            if old_to_perm_mx is None:
+                old_to_perm_mx = mx.array(emb.old_to_perm[:real_limit], dtype=mx.int32)
+            else:
+                old_to_perm_mx = old_to_perm_mx[:real_limit]
+            z_2d = mx.take(z_2d, old_to_perm_mx, axis=-1)
+        elif use_full:
+            if int(z_2d.shape[-1]) > int(tok_real_vocab):
+                z_2d = z_2d[:, : int(tok_real_vocab)]
+        elif int(z_2d.shape[-1]) > len(self._new_to_old):
+            z_2d = z_2d[:, : len(self._new_to_old)]
+        idx_mx, stats_mx = _safe_argmax_conf_with_nan_guard(z_2d)
+        mx.eval(idx_mx, stats_mx)  # guard: allow-eval
+        k_i = int(idx_mx[0].item())  # guard: allow-sync
+        stats_row = stats_mx[0].tolist()  # guard: allow-sync
+        top1_v = float(stats_row[0])
+        lse_v = float(stats_row[2])
+        if k_i < 0 or not math.isfinite(top1_v) or not math.isfinite(lse_v):
+            return -1, 0.0
+        tok_id = k_i if (use_full or is_permuted_tied) else int(self._new_to_old[k_i])
+        prob = math.exp(min(0.0, top1_v - lse_v))
+        return tok_id, prob
 
     def _loop_decode_fn(self) -> Callable[[Sequence[int]], str] | None:
         return _make_loop_decode_fn(getattr(self, "tokenizer", None))
@@ -1425,6 +3978,7 @@ class FastQwen3Engine:
         rng: np.random.Generator | None = None,
         repeat_penalty: bool,
         collect_telemetry: bool,
+        extra_logit_biases: Mapping[int, float] | None = None,
     ) -> tuple[int, dict[str, float] | None, bool]:
         work = logits_1d[: len(self._new_to_old)] if (self.model.vocab_remap is None and len(logits_1d) > len(self._new_to_old)) else logits_1d
         argmax_idx = safe_argmax_1d(work)
@@ -1441,6 +3995,21 @@ class FastQwen3Engine:
             if pen:
                 old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
                 work, argmax_idx = apply_loop_breaker_penalties_1d(work, pen, old_to_new)
+        if extra_logit_biases:
+            work = np.array(work, dtype=np.float32, copy=True)
+            old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
+            v_len = len(work)
+            for raw_tid, raw_bias in extra_logit_biases.items():
+                tid_i = int(raw_tid)
+                if old_to_new is not None:
+                    if not (0 <= tid_i < len(old_to_new)):
+                        continue
+                    idx_i = int(old_to_new[tid_i])
+                else:
+                    idx_i = tid_i
+                if 0 <= idx_i < v_len:
+                    work[idx_i] += float(raw_bias)
+            argmax_idx = safe_argmax_1d(work)
 
         was_masked = False
         if matcher is not None and gram is not None:
@@ -1528,6 +4097,7 @@ class FastQwen3Engine:
         rng: np.random.Generator | None = None,
         repeat_penalty: bool,
         collect_telemetry: bool,
+        extra_logit_biases: Mapping[int, float] | None = None,
     ) -> tuple[int, dict[str, float] | None]:
         tok_id, tel, _ = self._select_next_token_with_meta(
             logits_1d,
@@ -1540,6 +4110,7 @@ class FastQwen3Engine:
             rng=rng,
             repeat_penalty=repeat_penalty,
             collect_telemetry=collect_telemetry,
+            extra_logit_biases=extra_logit_biases,
         )
         return tok_id, tel
 
@@ -1593,8 +4164,8 @@ class FastQwen3Engine:
         h_2d: mx.array,
         need_rows: list[int],
         row_count: int,
-    ) -> tuple[mx.array | None, dict[int, int], dict[int, tuple[float, float, float]]]:
-        """Project active rows and evaluate compact `[M]` argmax + `[M, 3]` `(top1, top2, lse)` on GPU."""
+    ) -> tuple[mx.array | None, dict[int, int], dict[int, tuple[float, float, float, float]]]:
+        """Project active rows and evaluate compact `[M]` argmax + `[M, 4]` `(top1, top2, lse, nll_top1)` on GPU."""
         if not need_rows:
             getattr(mx, "async_eval", mx.eval)(h_2d)
             return None, {}, {}
@@ -1605,7 +4176,12 @@ class FastQwen3Engine:
         st_rows = stats_mx.tolist()
         greedy_map = {r: am_list[pos] for pos, r in enumerate(need_rows)}
         stats_map = {
-            r: (float(st_rows[pos][0]), float(st_rows[pos][1]), float(st_rows[pos][2]))
+            r: (
+                float(st_rows[pos][0]),
+                float(st_rows[pos][1]),
+                float(st_rows[pos][2]),
+                float(st_rows[pos][3]) if len(st_rows[pos]) > 3 else float("nan"),
+            )
             for pos, r in enumerate(need_rows)
         }
         return sl_eff, greedy_map, stats_map
@@ -1683,6 +4259,7 @@ class FastQwen3Engine:
         top_p: float,
         repeat_penalty: bool,
         collect_telemetry: bool,
+        extra_logit_biases_by_row: Sequence[Mapping[int, float] | None] | None = None,
     ) -> tuple[dict[int, int], dict[int, dict[str, float] | None], int]:
         """Select next tokens via lazy GPU argmax or exact GPU top-K sampling (unconstrained + grammar-masked)."""
         if not need_rows:
@@ -1710,10 +4287,12 @@ class FastQwen3Engine:
         eager_fp32 = bool(float(temperature) > 0.0 and not use_gpu_topk)
         sl_eff: mx.array | None = None
         greedy_map: dict[int, int] = {}
-        stats_map: dict[int, tuple[float, float, float]] = {}
+        stats_map: dict[int, tuple[float, float, float, float]] = {}
         logits_map: dict[int, np.ndarray] = {}
         topk_map: dict[int, tuple[np.ndarray, np.ndarray, float]] | None = None
         if mixed_grammar_topk:
+            # Slice grammar FP32 host copies strictly to active constrained rows (`fs-1tuc`),
+            # keeping unconstrained rows on compact GPU top-K stats in a single coalesced eval.
             sl_eff = self._project_logits_for_rows(h_2d, need_rows, row_count)
             c_pos_mx = mx.array([pos for pos, _ in constrained_pos_rows], dtype=mx.int32)
             u_pos_mx = mx.array([pos for pos, _ in unconstrained_pos_rows], dtype=mx.int32)
@@ -1790,7 +4369,9 @@ class FastQwen3Engine:
                 m_r = matchers[r]
                 g_r = grammars[r]
                 has_pen = False
-                if repeat_penalty:
+                if extra_logit_biases_by_row is not None and extra_logit_biases_by_row[r]:
+                    has_pen = True
+                elif repeat_penalty:
                     min_hits = 5 if m_r is not None else 4
                     pen = compute_loop_breaker_penalties(
                         recent_tokens_by_row[r],
@@ -1843,7 +4424,19 @@ class FastQwen3Engine:
                 if 0 <= argmax_idx < n_vocab:
                     cand_tid = int(self._new_to_old[argmax_idx])
                     is_penalized = False
-                    if repeat_penalty:
+                    row_biases = (
+                        extra_logit_biases_by_row[r]
+                        if extra_logit_biases_by_row is not None
+                        else None
+                    )
+                    if row_biases:
+                        if (
+                            cand_tid in row_biases
+                            or use_gpu_conf
+                            or any(float(v) > 0.0 for v in row_biases.values())
+                        ):
+                            is_penalized = True
+                    if not is_penalized and repeat_penalty:
                         min_hits = 5 if m is not None else 4
                         pen = compute_loop_breaker_penalties(
                             recent_tokens_by_row[r],
@@ -1857,11 +4450,12 @@ class FastQwen3Engine:
                     if not is_penalized and (m is None or bool(m.validate_tokens([cand_tid]))):
                         picked_tid[r] = cand_tid
                         if use_gpu_conf:
-                            t1, t2, lse_v = stats_map[r]
+                            t1, t2, lse_v, nll_v = stats_map[r]
                             picked_tel[r] = _gpu_stats_to_step_telemetry(
                                 t1,
                                 t2,
                                 lse_v,
+                                nll_v,
                                 was_masked=False,
                             )
                         else:
@@ -1893,6 +4487,11 @@ class FastQwen3Engine:
                 rng=rngs[r],
                 repeat_penalty=repeat_penalty,
                 collect_telemetry=collect_telemetry,
+                extra_logit_biases=(
+                    extra_logit_biases_by_row[r]
+                    if extra_logit_biases_by_row is not None
+                    else None
+                ),
             )
             picked_tid[r] = tid
             picked_tel[r] = tel
@@ -1967,35 +4566,76 @@ class FastQwen3Engine:
         extra_tail_ids: Sequence[int] = (),
         prefix_profile: str = "auto",
         request_stats: dict[str, Any] | None = None,
+        sparse_pool: SparseKvPagePool | None = _SPARSE_POOL_UNSET,
+        sparse_capacity: int | None = None,
+        session_id: str | None = None,
     ) -> tuple[list[DeltaSlotCache | GrowingKVCache], mx.array, list[int]]:
         """Prefill `B=1` using `prefix_snap` (`>=32` LCP), `PrefixTree` (`256`-tok chunks), or cold chunked publish."""
         ext = [int(t) for t in extra_tail_ids]
         kv_alloc = max(256, len(prompt_ids) + len(ext) + max_tokens + 64)
         use_kvi8 = self._resolve_kv_i8(1, kv_alloc)
-
-        if prefix_snap is not None:
-            cache = restore_hybrid_cache(
-                prefix_snap,
-                batch_size=1,
-                kv_step=kv_alloc,
-                kv_i8=use_kvi8,
-                gdn_state_mode=self._effective_gdn_state_mode(),
-            )
-            run_ids = list(suffix_ids) + ext
-            hidden = self._prefill_tail_chunked(cache, run_ids)
-            return cache, hidden, run_ids
-
-        cache, start_pos = self._restore_from_tree_and_advance_chunks(
-            prompt_ids,
-            kv_alloc=kv_alloc,
-            use_kvi8=use_kvi8,
-            limit=max(0, len(prompt_ids) - 1),
-            prefix_profile=prefix_profile,
-            request_stats=request_stats,
+        eff_sp_pool: SparseKvPagePool | None
+        eff_sp_cap: int | None = sparse_capacity
+        if sparse_pool is _SPARSE_POOL_UNSET:
+            # Direct callers do not receive an owned pool handle; only reuse an injected external pool.
+            ext_pool = getattr(self, "_external_sparse_pool", None)
+            if (
+                ext_pool is not None
+                and getattr(self, "use_placement_sparse", False) is not False
+                and use_kvi8 != "bf16"
+            ):
+                if ext_pool.closed:
+                    raise RuntimeError("Injected sparse_pool is closed")
+                eff_sp_pool = ext_pool
+                eff_sp_cap = max(1, int(kv_alloc)) if eff_sp_cap is None else max(1, int(eff_sp_cap))
+            else:
+                eff_sp_pool = None
+                eff_sp_cap = None
+        else:
+            eff_sp_pool = sparse_pool
+            if eff_sp_pool is not None and eff_sp_cap is None:
+                eff_sp_cap = max(1, int(kv_alloc))
+        sp_kw: dict[str, Any] = (
+            {"sparse_pool": eff_sp_pool, "sparse_capacity": eff_sp_cap}
+            if eff_sp_pool is not None
+            else {}
         )
-        tail_ids = list(prompt_ids[start_pos:]) + ext
-        hidden = self._prefill_tail_chunked(cache, tail_ids)
-        return cache, hidden, tail_ids
+        cache: list[DeltaSlotCache | GrowingKVCache] | None = None
+        try:
+            if prefix_snap is not None:
+                sketch_kw = self._kv_sketch_kwargs(1)
+                if sketch_kw:
+                    sketch_kw["kv_sketch_profile"] = self.model._kv_sketch_rope_profile()
+                cache = restore_hybrid_cache(
+                    prefix_snap,
+                    batch_size=1,
+                    kv_step=kv_alloc,
+                    kv_i8=use_kvi8,
+                    gdn_state_mode=self._effective_gdn_state_mode(),
+                    **sketch_kw,
+                    **sp_kw,
+                )
+                run_ids = list(suffix_ids) + ext
+                hidden = self._prefill_tail_chunked(cache, run_ids)
+                return cache, hidden, run_ids
+
+            cache, start_pos = self._restore_from_tree_and_advance_chunks(
+                prompt_ids,
+                kv_alloc=kv_alloc,
+                use_kvi8=use_kvi8,
+                limit=max(0, len(prompt_ids) - 1),
+                prefix_profile=prefix_profile,
+                request_stats=request_stats,
+                session_id=session_id,
+                **sp_kw,
+            )
+            tail_ids = list(prompt_ids[start_pos:]) + ext
+            hidden = self._prefill_tail_chunked(cache, tail_ids)
+            return cache, hidden, tail_ids
+        except BaseException:
+            if eff_sp_pool is not None:
+                self._release_growing_sparse_cache(cache, None)
+            raise
 
     def _iter_decode_single(
         self,
@@ -2033,8 +4673,102 @@ class FastQwen3Engine:
         ignore_eos: bool = False,
         repeat_penalty: bool = True,
         abort_on_catastrophic_loop: bool = True,
+        enable_thinking: bool = False,
+        deer_early_exit: bool = False,
+        deer_config: DEERConfig | None = None,
     ) -> Iterator[tuple[list[int], GenerationItem | None]]:
         """Stream verified token batches and final `GenerationItem` for `B == 1` decode (+ Suffix->MTP cascade)."""
+        sparse_holder: list[Any] = [None, None]
+        try:
+            yield from self._iter_decode_single_impl(
+                prompt_ids,
+                _sparse_holder=sparse_holder,
+                prefix_snap=prefix_snap,
+                suffix_ids=suffix_ids,
+                gram=gram,
+                schema_obj=schema_obj,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                seed=seed,
+                thinking_budget=thinking_budget,
+                bound_answer_to_total=bound_answer_to_total,
+                speculative=speculative,
+                collect_telemetry=collect_telemetry,
+                inputs_embeds=inputs_embeds,
+                rope_trig=rope_trig,
+                rope_offset_delta=rope_offset_delta,
+                fallback_counter=fallback_counter,
+                session_drafter=session_drafter,
+                session_id=session_id,
+                allow_ff_jump=allow_ff_jump,
+                allow_session_suffix=allow_session_suffix,
+                prefix_profile=prefix_profile,
+                spec_stats=spec_stats,
+                suffix_cascade=suffix_cascade,
+                suffix_max_draft_k=suffix_max_draft_k,
+                suffix_min_match_len=suffix_min_match_len,
+                cascade_hysteresis_k0=cascade_hysteresis_k0,
+                max_pending_catchup=max_pending_catchup,
+                suffix_excluded_ids=suffix_excluded_ids,
+                mtp_exact_catchup=mtp_exact_catchup,
+                ignore_eos=ignore_eos,
+                repeat_penalty=repeat_penalty,
+                abort_on_catastrophic_loop=abort_on_catastrophic_loop,
+                enable_thinking=enable_thinking,
+                deer_early_exit=deer_early_exit,
+                deer_config=deer_config,
+            )
+        finally:
+            if sparse_holder[0] is not None or sparse_holder[1] is not None:
+                self._release_growing_sparse_cache(sparse_holder[0], sparse_holder[1])
+
+    def _iter_decode_single_impl(
+        self,
+        prompt_ids: list[int],
+        *,
+        _sparse_holder: list[Any],
+        prefix_snap: HybridPrefixSnapshot | None,
+        suffix_ids: list[int],
+        gram: GrammarHelper | None,
+        schema_obj: dict[str, Any] | None,
+        max_tokens: int,
+        temperature: float,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        thinking_budget: int,
+        bound_answer_to_total: bool = False,
+        speculative: bool | None,
+        collect_telemetry: bool,
+        inputs_embeds: mx.array | None = None,
+        rope_trig: tuple[mx.array, mx.array] | None = None,
+        rope_offset_delta: int = 0,
+        fallback_counter: list[int] | None = None,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+        allow_ff_jump: bool = False,
+        allow_session_suffix: bool = True,
+        prefix_profile: str = "auto",
+        spec_stats: dict[str, Any] | None = None,
+        suffix_cascade: bool | str | None = None,
+        suffix_max_draft_k: int | None = None,
+        suffix_min_match_len: int | None = None,
+        cascade_hysteresis_k0: int = 1,
+        max_pending_catchup: int = DEFAULT_MAX_PENDING_CATCHUP,
+        suffix_excluded_ids: AbstractSet[int] | None = None,
+        mtp_exact_catchup: bool = False,
+        ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
+        enable_thinking: bool = False,
+        deer_early_exit: bool = False,
+        deer_config: DEERConfig | None = None,
+    ) -> Iterator[tuple[list[int], GenerationItem | None]]:
+        """Stream verified token batches and final `GenerationItem` for `B == 1` decode (+ Suffix->MTP cascade)."""
+        if not isinstance(deer_early_exit, bool):
+            raise ValueError(f"deer_early_exit must be a bool, got {deer_early_exit!r}")
+        if deer_config is not None and not isinstance(deer_config, DEERConfig):
+            raise TypeError(f"deer_config must be a DEERConfig or None; got {type(deer_config).__name__}")
         eff_repeat_penalty = bool(repeat_penalty)
         eff_abort_loop = bool(abort_on_catastrophic_loop)
         eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
@@ -2069,23 +4803,47 @@ class FastQwen3Engine:
             raise ValueError(f"max_pending_catchup must be >= 1; got {max_pending_catchup}")
         eff_excluded_suffix_ids = resolve_qwen3_vision_excluded_ids(self.tokenizer, suffix_excluded_ids)
 
-        rng = np.random.default_rng(int(seed)) if seed is not None else None
-        matcher = gram.new_matcher() if gram is not None else None
+        det_mode = bool(getattr(self, "deterministic", False))
+        eff_mtp_exact_catchup = True if det_mode else bool(mtp_exact_catchup)
+        rng = (
+            np.random.default_rng(int(seed))
+            if seed is not None
+            else (np.random.default_rng(0) if det_mode else None)
+        )
         telemetry: list[dict[str, float]] | None = [] if collect_telemetry else None
         single_mask_fallbacks = 0
         self.last_spec_stats = None
+        self.last_deer_stats = None
         eff_req_stats: dict[str, Any] = spec_stats if spec_stats is not None else {}
 
         if eff_max_tokens <= 0:
+            if gram is None:
+                hm_zero = True
+            else:
+                up_zero = [
+                    int(t)
+                    for t in (getattr(gram, "upfront_ff", None) or ())
+                    if int(t) not in self.tokenizer.stop_token_ids
+                ]
+                if up_zero:
+                    hm_zero = True
+                else:
+                    try:
+                        m_zero = gram.new_matcher(consume_upfront=False)
+                    except TypeError:
+                        m_zero = gram.new_matcher()
+                    hm_zero = not grammar_is_clean_stop(m_zero)
             yield [], self._finalize_item(
                 prompt_tokens=len(prompt_ids),
                 answer_ids=[],
                 reasoning_text=None,
-                hit_max_tokens=not (matcher is not None and matcher.is_accepting()),
+                hit_max_tokens=hm_zero,
                 schema_obj=schema_obj,
                 telemetry=telemetry,
             )
             return
+
+        matcher = gram.new_matcher() if gram is not None else None
 
         folded_ff: list[int] = []
         if thinking_budget <= 0 and matcher is not None and gram is not None and gram.upfront_ff:
@@ -2098,8 +4856,11 @@ class FastQwen3Engine:
                 folded_ff.append(ti)
             if len(folded_ff) >= eff_max_tokens:
                 cap_ff = folded_ff[:eff_max_tokens]
-                is_done_ok = len(folded_ff) == eff_max_tokens and (
-                    hit_stop_up or (matcher.is_stopped() and matcher.is_accepting())
+                term_up = resolve_grammar_termination(
+                    matcher,
+                    emitted_len=len(folded_ff),
+                    max_tokens=eff_max_tokens,
+                    hit_eos=hit_stop_up,
                 )
                 if cap_ff:
                     yield list(cap_ff), None
@@ -2107,29 +4868,49 @@ class FastQwen3Engine:
                     prompt_tokens=len(prompt_ids),
                     answer_ids=cap_ff,
                     reasoning_text=None,
-                    hit_max_tokens=not is_done_ok,
+                    hit_max_tokens=(term_up != "stop"),
                     schema_obj=schema_obj,
                     telemetry=telemetry,
                 )
                 return
             if hit_stop_up or matcher.is_stopped():
+                term_up = resolve_grammar_termination(
+                    matcher,
+                    emitted_len=len(folded_ff),
+                    max_tokens=eff_max_tokens,
+                    hit_eos=hit_stop_up,
+                )
                 if folded_ff:
                     yield list(folded_ff), None
                 yield [], self._finalize_item(
                     prompt_tokens=len(prompt_ids),
                     answer_ids=folded_ff,
                     reasoning_text=None,
-                    hit_max_tokens=False,
+                    hit_max_tokens=(term_up != "stop"),
                     schema_obj=schema_obj,
                     telemetry=telemetry,
                 )
                 return
 
         if inputs_embeds is not None:
-            est_mm_ctx = len(prompt_ids) + len(folded_ff) + eff_max_tokens + 64
+            est_mm_ctx = len(prompt_ids) + len(folded_ff) + eff_max_tokens + max(0, int(thinking_budget)) + 64
             kv_alloc = max(256, min(512, est_mm_ctx))
             use_kvi8 = self._resolve_kv_i8(1, est_mm_ctx)
-            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8)
+            sp_pool_mm, sp_cap_mm, owned_sp_mm = self._acquire_growing_sparse_pool(
+                kv_mode=use_kvi8,
+                batch_size=1,
+                capacity=max(256, est_mm_ctx),
+            )
+            _sparse_holder[1] = owned_sp_mm
+            cache = self._make_model_cache(
+                kv_step=kv_alloc,
+                kv_i8=use_kvi8,
+                sparse_pool=sp_pool_mm,
+                sparse_capacity=sp_cap_mm,
+                **self._kv_sketch_kwargs(1),
+            )
+            if sp_pool_mm is not None:
+                _sparse_holder[0] = cache
             h_mm = self.model.forward_hidden(
                 None,
                 cache,
@@ -2153,6 +4934,15 @@ class FastQwen3Engine:
                 prefill_in.extend(folded_ff)
         else:
             eff_req_stats = spec_stats if spec_stats is not None else {}
+            est_single_alloc = max(256, len(prompt_ids) + len(folded_ff) + eff_max_tokens + 64)
+            est_single_cap = max(est_single_alloc, est_single_alloc + max(0, int(thinking_budget)))
+            use_kvi8_s = self._resolve_kv_i8(1, est_single_alloc)
+            sp_pool_s, sp_cap_s, owned_sp_s = self._acquire_growing_sparse_pool(
+                kv_mode=use_kvi8_s,
+                batch_size=1,
+                capacity=est_single_cap,
+            )
+            _sparse_holder[1] = owned_sp_s
             cache, hidden, prefill_in = self._prefill_single_with_caches(
                 prompt_ids,
                 prefix_snap=prefix_snap,
@@ -2161,11 +4951,69 @@ class FastQwen3Engine:
                 extra_tail_ids=folded_ff,
                 prefix_profile=prefix_profile,
                 request_stats=eff_req_stats,
+                sparse_pool=sp_pool_s,
+                sparse_capacity=sp_cap_s,
+                session_id=session_id,
             )
+            if sp_pool_s is not None:
+                _sparse_holder[0] = cache
+        eff_ignore_eos = bool(ignore_eos and gram is None and schema_obj is None)
+        eff_stop_ids: frozenset[int] = frozenset() if eff_ignore_eos else self.tokenizer.stop_token_ids
+        eff_deer_active = should_enable_deer_b1(
+            deer_early_exit=bool(deer_early_exit),
+            enable_thinking=bool(enable_thinking or thinking_budget > 0),
+            batch_size=1,
+            temperature=float(temperature),
+            has_grammar=bool(gram is not None or matcher is not None),
+            ignore_eos=eff_ignore_eos,
+            config=deer_config,
+        )
+        deer_ctrl: DEERController | None = (
+            self._build_deer_controller(deer_config if deer_config is not None else DEERConfig())
+            if eff_deer_active
+            else None
+        )
+        if deer_ctrl is not None:
+            q_pages = [
+                int(getattr(entry._qcache, "page_size", 0) or 0)
+                for entry in cache
+                if isinstance(entry, GrowingKVCache) and getattr(entry, "_qcache", None) is not None
+            ]
+            pos_pages = [ps for ps in q_pages if ps > 0]
+            if pos_pages:
+                deer_ctrl.validate_quant_kv_rollback_span(min(pos_pages))
+
+        def _deer_decode(tids: Sequence[int]) -> str:
+            return self.tokenizer.decode(tids, skip_special_tokens=False)
+
+        def _deer_eval_inducer(ind_ids: tuple[int, ...]) -> tuple[int, float]:
+            with exact_verify_context(True):
+                h_ind: mx.array | None = None
+                for pos_d in range(0, len(ind_ids), DEFAULT_DEER_EXACT_CHUNK_LIMIT):
+                    chunk_d = ind_ids[pos_d : pos_d + DEFAULT_DEER_EXACT_CHUNK_LIMIT]
+                    h_ind = self.model.forward_hidden(
+                        mx.array([list(chunk_d)], dtype=mx.int32),
+                        cache,
+                        rope_offset_delta=rope_offset_delta,
+                    )
+                assert h_ind is not None
+            return self._deer_best_token_and_prob(h_ind)
+
+        def _deer_step_token(tok_id: int) -> tuple[int, float]:
+            h_st = self.model.forward_hidden(
+                mx.array([[int(tok_id)]], dtype=mx.int32),
+                cache,
+                rope_offset_delta=rope_offset_delta,
+            )
+            return self._deer_best_token_and_prob(h_st)
+
         last_h = hidden[:, -1:, :]
         logits: mx.array | None = None
         reasoning_text: str | None = None
         think_tokens_used = 0
+        deer_committed_phase1: list[int] | None = None
+        deer_phase1_done = False
+        deer_clean_stop = False
         # Optional Phase 1: Two-phase budgeted thinking (`thinking_budget >= 384`)
         if thinking_budget > 0:
             logits = self.model.project_logits(last_h)
@@ -2193,11 +5041,31 @@ class FastQwen3Engine:
                 think_ids.append(tid)
                 if self.tokenizer.think_close_id is not None and tid == self.tokenizer.think_close_id:
                     closed_naturally = True
+                    if deer_ctrl is not None:
+                        deer_ctrl.on_token_emitted(tid)
                     break
                 # Check string-level `</think>` for multi-token BPE splits
                 if len(think_ids) >= 2 and "</think>" in self.tokenizer.decode(think_ids[-4:], skip_special_tokens=False):
                     closed_naturally = True
+                    if deer_ctrl is not None:
+                        deer_ctrl.active = False
                     break
+                if deer_ctrl is not None and deer_ctrl.should_probe(
+                    think_ids, cap=thinking_budget, decode_fn=_deer_decode
+                ):
+                    accepted_p1, committed_p1, _ = deer_ctrl.run_probe(
+                        generated_len=len(think_ids),
+                        snapshot_fn=lambda: _snapshot_target_cache(cache),
+                        restore_fn=lambda snap: _restore_target_cache(cache, snap),
+                        eval_inducer_fn=_deer_eval_inducer,
+                        step_token_fn=_deer_step_token,
+                        decode_fn=_deer_decode,
+                    )
+                    if accepted_p1:
+                        think_ids.pop()
+                        deer_committed_phase1 = committed_p1
+                        closed_naturally = True
+                        break
                 step_in = mx.array([[tid]], dtype=mx.int32)
                 sh = self.model.forward_hidden(step_in, cache, rope_offset_delta=rope_offset_delta)
                 sl = self.model.project_logits(sh)
@@ -2208,16 +5076,19 @@ class FastQwen3Engine:
             think_tokens_used = len(think_ids)
             raw_think = self.tokenizer.decode(think_ids, skip_special_tokens=False)
             reasoning_text = raw_think.split("</think>")[0].strip()
-            close_suffix = (
-                self.tokenizer.encode("\n\n", add_special_tokens=False)
-                if closed_naturally
-                else self.tokenizer.encode_think_close_suffix(trailing_newline_before_close=True)
-            )
-            suf_arr = mx.array([close_suffix], dtype=mx.int32)
-            sh = self.model.forward_hidden(suf_arr, cache, rope_offset_delta=rope_offset_delta)
-            last_h = sh[:, -1:, :]
-            logits = self.model.project_logits(last_h)
-            mx.eval(last_h, logits)
+            if deer_committed_phase1 is None:
+                if deer_ctrl is not None:
+                    deer_ctrl.active = False
+                close_suffix = (
+                    self.tokenizer.encode("\n\n", add_special_tokens=False)
+                    if closed_naturally
+                    else self.tokenizer.encode_think_close_suffix(trailing_newline_before_close=True)
+                )
+                suf_arr = mx.array([close_suffix], dtype=mx.int32)
+                sh = self.model.forward_hidden(suf_arr, cache, rope_offset_delta=rope_offset_delta)
+                last_h = sh[:, -1:, :]
+                logits = self.model.project_logits(last_h)
+                mx.eval(last_h, logits)
 
         answer_max_tokens = (
             max(1, eff_max_tokens - think_tokens_used)
@@ -2226,6 +5097,39 @@ class FastQwen3Engine:
         )
         answer_ids: list[int] = list(folded_ff)
         hit_max_tokens = False
+        if deer_committed_phase1 is not None:
+            p1_prefix = strip_inducer_think_prefix(
+                deer_committed_phase1,
+                think_close_id=self.tokenizer.think_close_id,
+                decode_fn=_deer_decode,
+            )
+            answer_ids = list(p1_prefix[:answer_max_tokens])
+            if (
+                len(answer_ids) >= answer_max_tokens
+                or deer_committed_phase1[-1] in eff_stop_ids
+                or not (deer_ctrl is not None and deer_ctrl.calm_active)
+            ):
+                deer_phase1_done = True
+                p1_truncated = len(p1_prefix) > answer_max_tokens
+                if (
+                    p1_truncated
+                    or (
+                        len(answer_ids) >= answer_max_tokens
+                        and deer_committed_phase1[-1] not in eff_stop_ids
+                        and (deer_ctrl is not None and deer_ctrl.calm_active)
+                    )
+                ):
+                    hit_max_tokens = True
+                else:
+                    deer_clean_stop = True
+            else:
+                sh = self.model.forward_hidden(
+                    mx.array([[deer_committed_phase1[-1]]], dtype=mx.int32),
+                    cache,
+                    rope_offset_delta=rope_offset_delta,
+                )
+                last_h = sh[:, -1:, :]
+                logits = None
 
         # When two-phase thinking ran first, advance over upfront deterministic grammar prefix after `</think>\n\n`
         if thinking_budget > 0 and matcher is not None and gram is not None and gram.upfront_ff:
@@ -2240,17 +5144,29 @@ class FastQwen3Engine:
             ff0_cap = ff0[:answer_max_tokens]
             answer_ids.extend(ff0_cap)
             if len(answer_ids) >= answer_max_tokens:
-                hit_max_tokens = not (
-                    len(ff0) == answer_max_tokens and (hit_stop_t or (matcher.is_stopped() and matcher.is_accepting()))
+                hit_max_tokens = (
+                    resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(ff0),
+                        max_tokens=answer_max_tokens,
+                        hit_eos=hit_stop_t,
+                    )
+                    != "stop"
                 )
             elif hit_stop_t or matcher.is_stopped():
+                term_t = resolve_grammar_termination(
+                    matcher,
+                    emitted_len=len(answer_ids),
+                    max_tokens=answer_max_tokens,
+                    hit_eos=hit_stop_t,
+                )
                 if answer_ids:
                     yield list(answer_ids), None
                 yield [], self._finalize_item(
                     prompt_tokens=len(prompt_ids),
                     answer_ids=answer_ids,
                     reasoning_text=reasoning_text,
-                    hit_max_tokens=False,
+                    hit_max_tokens=(term_t != "stop"),
                     schema_obj=schema_obj,
                     telemetry=telemetry,
                     cache_read_input_tokens=int(eff_req_stats.get("cache_read_input_tokens", 0) or 0),
@@ -2270,7 +5186,8 @@ class FastQwen3Engine:
             matcher is None or supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher)
         )
         use_native_mtp = (
-            self.mtp_drafter is not None
+            deer_ctrl is None
+            and self.mtp_drafter is not None
             and should_use_speculative_qwen(
                 1,
                 temperature,
@@ -2288,8 +5205,10 @@ class FastQwen3Engine:
         keep_session = False
         use_suffix_cascade_init = False
         if use_native_mtp:
+            # Remove mutual exclusion (`fs-e6uu` Part A): cascade `SessionSuffixTree` -> lazy-catchup MTP!
             if (
-                bool(allow_session_suffix)
+                not det_mode
+                and bool(allow_session_suffix)
                 and matcher_rollback_ok
                 and should_use_session_suffix_b1_qwen(
                     self.model,
@@ -2309,11 +5228,12 @@ class FastQwen3Engine:
                 )
                 use_suffix_cascade_init = suffix_drafter is not None
         else:
-            eng_cascade_off = req_cascade_policy is False or (
+            eng_cascade_off = det_mode or req_cascade_policy is False or (
                 req_cascade_policy is None and getattr(self, "_suffix_cascade_policy", None) is False
             )
             use_session_suffix = (
-                (not eng_cascade_off)
+                deer_ctrl is None
+                and (not eng_cascade_off)
                 and bool(allow_session_suffix)
                 and matcher_rollback_ok
                 and should_use_session_suffix_b1_qwen(
@@ -2351,7 +5271,8 @@ class FastQwen3Engine:
                 apple10_nax=getattr(self, "_is_apple10", None),
             )
             if (
-                use_native_mtp
+                not det_mode
+                and use_native_mtp
                 and speculative is None
                 and self.mtp_drafter is not None
                 and hasattr(self.mtp_drafter, "make_circuit_breaker")
@@ -2362,10 +5283,25 @@ class FastQwen3Engine:
             hysteresis_k0=eff_hysteresis_k0,
             mtp_breaker=mtp_breaker,
         )
+        # Keep MoE (`is_moe=True`) on the legacy `w <= 3` suffix path without `OnlineSurvivalTable`
+        # until a live Qwen3 MoE checkpoint clears GPU `C_tgt(w)`/`c_mtp_step` calibration & parity.
+        survival_table = (
+            None
+            if (is_moe or det_mode)
+            else resolve_session_survival_table_qwen3(
+                suffix_drafter,
+                preserve_session=keep_session,
+            )
+        )
+        suffix_cost_curve = MOE_C_TGT if is_moe else DENSE_QWEN3_C_TGT
+        mtp_step_cost = resolve_qwen3_mtp_step_cost(
+            self.model,
+            is_moe=is_moe,
+            has_grammar=(matcher is not None),
+        )
+        suffix_yielded_to_mtp = 0
         history_ids = list(prompt_ids) + list(answer_ids)
         _decode_tokens = self._loop_decode_fn() if (eff_repeat_penalty or eff_abort_loop) else None
-        eff_ignore_eos = bool(ignore_eos and gram is None and schema_obj is None)
-        eff_stop_ids: frozenset[int] = frozenset() if eff_ignore_eos else self.tokenizer.stop_token_ids
         suffix_stop_ids: frozenset[int] = eff_stop_ids | eff_excluded_suffix_ids
         suffix_ctx: list[int] = []
         ewma_suffix_p: float = 0.85
@@ -2400,7 +5336,13 @@ class FastQwen3Engine:
         try:
             # Sample first non-FF token from prefill logits (lazy GPU argmax when thinking_budget <= 0)
             step0_emitted: list[int] = []
-            if len(answer_ids) < answer_max_tokens and (matcher is None or not matcher.is_stopped()):
+            if (
+                not deer_phase1_done
+                and len(answer_ids) < answer_max_tokens
+                and (matcher is None or not matcher.is_stopped())
+            ):
+                calm_active_s0 = bool(deer_ctrl is not None and deer_ctrl.calm_active)
+                calm_biases_s0 = deer_ctrl.calm_logit_biases if calm_active_s0 and deer_ctrl is not None else None
                 if logits is not None:
                     cur_h_1d = last_h[0, 0]
                     cur_logits_1d = np.asarray(logits[0, 0].astype(mx.float32))
@@ -2415,6 +5357,7 @@ class FastQwen3Engine:
                         rng=rng,
                         repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
+                        extra_logit_biases=calm_biases_s0,
                     )
                     if first_masked:
                         single_mask_fallbacks += 1
@@ -2432,21 +5375,30 @@ class FastQwen3Engine:
                         top_p=top_p,
                         repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
+                        extra_logit_biases_by_row=([calm_biases_s0] if calm_biases_s0 else None),
                     )
                     single_mask_fallbacks += fb0
                     cur_h_1d = h_2d_0[0]
                     first_tok, first_tel = tids0[0], tels0[0]
+                calm_done_s0 = deer_ctrl.consume_calm_step() if (calm_active_s0 and deer_ctrl is not None) else False
                 if first_tel is not None and telemetry is not None:
                     telemetry.append(first_tel)
                 if first_tok >= 0 and first_tok not in eff_stop_ids:
                     answer_ids.append(first_tok)
                     history_ids.append(first_tok)
                     step0_emitted.append(first_tok)
-                    if matcher is not None:
+                    if deer_ctrl is not None:
+                        deer_ctrl.on_token_emitted(first_tok)
+                    if calm_done_s0:
+                        deer_clean_stop = True
+                        pending_tokens = []
+                        stopped_final = True
+                    elif matcher is not None:
                         vsz_s0 = int(getattr(getattr(gram, "ltok", None), "vocab_size", 0) or 0) or None
                         if not consume_tokens_non_poisoning(
                             matcher, [first_tok], allow_guard_fail_open=True, vocab_size=vsz_s0
                         ):
+                            hit_max_tokens = True
                             pending_tokens = []
                             stopped_final = True
                         elif not matcher.is_stopped():
@@ -2458,6 +5410,7 @@ class FastQwen3Engine:
                             if ff_more:
                                 rem = answer_max_tokens - len(answer_ids)
                                 used_ff = ff_more[:rem]
+                                ff_s0_ok = True
                                 if used_ff and consume_tokens_non_poisoning(
                                     matcher, used_ff, allow_guard_fail_open=True, vocab_size=vsz_s0
                                 ):
@@ -2465,8 +5418,19 @@ class FastQwen3Engine:
                                     history_ids.extend(used_ff)
                                     step0_emitted.extend(used_ff)
                                 elif used_ff:
+                                    ff_s0_ok = False
                                     used_ff = []
                                 if matcher.is_stopped() or len(answer_ids) >= answer_max_tokens:
+                                    hit_max_tokens = (
+                                        resolve_grammar_termination(
+                                            matcher,
+                                            emitted_len=len(answer_ids),
+                                            max_tokens=answer_max_tokens,
+                                            hit_eos=False,
+                                            consume_ok=ff_s0_ok,
+                                        )
+                                        != "stop"
+                                    )
                                     pending_tokens = []
                                     stopped_final = True
                                 else:
@@ -2477,6 +5441,15 @@ class FastQwen3Engine:
                             else:
                                 pending_tokens = [first_tok]
                         else:
+                            hit_max_tokens = (
+                                resolve_grammar_termination(
+                                    matcher,
+                                    emitted_len=len(answer_ids),
+                                    max_tokens=answer_max_tokens,
+                                    hit_eos=False,
+                                )
+                                != "stop"
+                            )
                             pending_tokens = []
                             stopped_final = True
                     elif len(answer_ids) >= answer_max_tokens:
@@ -2521,7 +5494,7 @@ class FastQwen3Engine:
                 seed_kw: dict[str, Any] = {}
                 if mtp_accepts_rope and rope_offset_delta != 0:
                     seed_kw["rope_offset_delta"] = rope_offset_delta
-                if mtp_accepts_exact and mtp_exact_catchup:
+                if mtp_accepts_exact and eff_mtp_exact_catchup:
                     seed_kw["exact_verify"] = True
                 if seed_kw:
                     _ = self.mtp_drafter.forward_hidden(seed_next, seed_prev_h, self.model, mtp_cache, **seed_kw)
@@ -2535,7 +5508,7 @@ class FastQwen3Engine:
                     mtp_cache,
                     max_pending=eff_max_pending_catchup,
                     rope_offset_delta=rope_offset_delta,
-                    exact_verify=bool(mtp_exact_catchup),
+                    exact_verify=bool(eff_mtp_exact_catchup),
                 )
 
             draft_k = recommended_draft_k(1, has_grammar=gram is not None) if use_native_mtp else 0
@@ -2592,29 +5565,53 @@ class FastQwen3Engine:
                         else {}
                     )
 
+                    cap_k_mtp = min(draft_k, rem_draft_room) if use_native_mtp else 0
                     suffix_drafts: list[int] = []
+                    suffix_match_len = 0
+                    suffix_top_share = 0.0
+                    yielded_cur = False
                     if suffix_drafter is not None and not pen_near:
                         suffix_cap_k = min(eff_suffix_max_k, rem_draft_room)
                         if suffix_cap_k >= 1:
-                            suffix_drafts = draft_suffix_candidates_qwen3(
-                                suffix_drafter,
-                                suffix_ctx,
-                                cap_k=suffix_cap_k,
-                                is_moe=is_moe,
-                                min_match_len=eff_suffix_min_match_len,
-                                max_draft_k=eff_suffix_max_k,
-                                ewma_suffix_p=ewma_suffix_p,
-                                base_rows=1,
-                                matcher=matcher,
-                                stop_ids=suffix_stop_ids,
-                                gram=gram,
-                                vocab_size=self.model.vocab_n,
-                                new_to_old=self._new_to_old,
-                                old_to_new=old_to_new,
-                                strict_ff_boundary=True,
+                            min_rate_mtp: float | None = None
+                            if (
+                                survival_table is not None
+                                and use_native_mtp
+                                and mtp_catchup is not None
+                                and self.mtp_drafter is not None
+                                and cap_k_mtp >= 1
+                                and (router.consec_suffix_misses + 1) >= router.hysteresis_k0
+                            ):
+                                min_rate_mtp = router.live_mtp_rate(
+                                    suffix_cost_curve,
+                                    draft_step_cost=mtp_step_cost,
+                                    k_mtp=cap_k_mtp,
+                                    base_rows=1,
+                                )
+                            suffix_drafts, suffix_match_len, suffix_top_share, yielded_cur = (
+                                draft_suffix_candidates_qwen3(
+                                    suffix_drafter,
+                                    suffix_ctx,
+                                    cap_k=suffix_cap_k,
+                                    is_moe=is_moe,
+                                    min_match_len=eff_suffix_min_match_len,
+                                    max_draft_k=eff_suffix_max_k,
+                                    ewma_suffix_p=ewma_suffix_p,
+                                    base_rows=1,
+                                    matcher=matcher,
+                                    stop_ids=suffix_stop_ids,
+                                    gram=gram,
+                                    vocab_size=self.model.vocab_n,
+                                    new_to_old=self._new_to_old,
+                                    old_to_new=old_to_new,
+                                    strict_ff_boundary=True,
+                                    survival_table=survival_table,
+                                    min_rate=min_rate_mtp,
+                                    cost_curve=suffix_cost_curve,
+                                    return_meta=True,
+                                )
                             )
 
-                    cap_k_mtp = min(draft_k, rem_draft_room) if use_native_mtp else 0
                     route = router.choose_route(
                         suffix_drafts,
                         has_mtp=bool(use_native_mtp and mtp_catchup is not None and self.mtp_drafter is not None),
@@ -2772,7 +5769,7 @@ class FastQwen3Engine:
                                 def _pick_greedy_gpu(
                                     step_idx: int,
                                     top1_idx: int,
-                                    _stats: tuple[float, float, float] | None,
+                                    _stats: tuple[float, float, float, float] | tuple[float, float, float] | None,
                                     lazy_logits_fn: Callable[[], np.ndarray],
                                 ) -> int:
                                     nonlocal round_mask_fallbacks, spec_consumed
@@ -2894,11 +5891,7 @@ class FastQwen3Engine:
                                     if len(cand_answer_ids) >= answer_max_tokens:
                                         round_stopped = True
                                         round_next_pending = []
-                                        if not (
-                                            matcher_tx.work is not None
-                                            and matcher_tx.work.is_stopped()
-                                            and matcher_tx.work.is_accepting()
-                                        ):
+                                        if not grammar_is_clean_stop(matcher_tx.work):
                                             round_hit_max = True
                                         break
                                     if (
@@ -2990,9 +5983,23 @@ class FastQwen3Engine:
                                 ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
                                     float(n_drafts_matched) / float(max(1, len(drafts)))
                                 )
+                                if survival_table is not None:
+                                    survival_table.update(
+                                        suffix_match_len,
+                                        suffix_top_share,
+                                        len(drafts),
+                                        n_drafts_matched,
+                                    )
                                 router.record_suffix(len(drafts), n_drafts_matched, suffix_drafter)
                             else:
-                                router.record_mtp(len(drafts), n_drafts_matched, observe_breaker=False)
+                                if yielded_cur:
+                                    suffix_yielded_to_mtp += 1
+                                router.record_mtp(
+                                    len(drafts),
+                                    n_drafts_matched,
+                                    observe_breaker=False,
+                                    k_cfg=(draft_k if draft_k >= 1 else None),
+                                )
                                 if mtp_breaker is not None and use_native_mtp:
                                     tripped = mtp_breaker.observe(
                                         len(drafts),
@@ -3111,6 +6118,13 @@ class FastQwen3Engine:
                         sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
                         last_h = sh[:, -1:, :]
 
+                    calm_active_k0 = bool(deer_ctrl is not None and deer_ctrl.calm_active)
+                    calm_biases_k0 = (
+                        deer_ctrl.calm_logit_biases if calm_active_k0 and deer_ctrl is not None else None
+                    )
+                    k0_deer_saw_close = False
+                    k0_deer_accepted = False
+                    k0_deer_clean_stop = False
                     h_2d = last_h[:, 0, :]
                     tids_step, tels_step, step_fb = self._select_tokens_from_hidden(
                         h_2d,
@@ -3124,6 +6138,7 @@ class FastQwen3Engine:
                         top_p=top_p,
                         repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
+                        extra_logit_biases_by_row=([calm_biases_k0] if calm_biases_k0 else None),
                     )
                     nxt_tok, nxt_tel = tids_step[0], tels_step[0]
                     matcher_tx_k0 = _MatcherRoundTx(matcher)
@@ -3159,14 +6174,14 @@ class FastQwen3Engine:
                         else:
                             k0_next_pending = [nxt_tok]
 
-                        if not k0_stopped and len(cand_ans_k0) >= answer_max_tokens:
+                        if not k0_stopped and calm_active_k0 and deer_ctrl is not None and deer_ctrl.calm_remaining == 1:
+                            k0_stopped = True
+                            k0_deer_clean_stop = True
+                            k0_next_pending = []
+                        elif not k0_stopped and len(cand_ans_k0) >= answer_max_tokens:
                             k0_stopped = True
                             k0_next_pending = []
-                            if not (
-                                matcher_tx_k0.work is not None
-                                and matcher_tx_k0.work.is_stopped()
-                                and matcher_tx_k0.work.is_accepting()
-                            ):
+                            if not grammar_is_clean_stop(matcher_tx_k0.work):
                                 k0_hit_max = True
                         elif not k0_stopped and (
                             eff_abort_loop
@@ -3177,6 +6192,44 @@ class FastQwen3Engine:
                             k0_stopped = True
                             k0_hit_max = True
                             k0_next_pending = []
+                        elif not k0_stopped and deer_ctrl is not None and deer_ctrl.active:
+                            if (
+                                (deer_ctrl.think_close_id is not None and nxt_tok == deer_ctrl.think_close_id)
+                                or (len(cand_ans_k0) >= 2 and "</think>" in _deer_decode(cand_ans_k0[-4:]))
+                            ):
+                                k0_deer_saw_close = True
+                            elif deer_ctrl.should_probe(
+                                cand_ans_k0, cap=answer_max_tokens, decode_fn=_deer_decode
+                            ):
+                                accepted_d, committed_d, _ = deer_ctrl.run_probe(
+                                    generated_len=len(cand_ans_k0),
+                                    snapshot_fn=lambda: _snapshot_target_cache(cache),
+                                    restore_fn=lambda snap: _restore_target_cache(cache, snap),
+                                    eval_inducer_fn=_deer_eval_inducer,
+                                    step_token_fn=_deer_step_token,
+                                    decode_fn=_deer_decode,
+                                )
+                                if accepted_d:
+                                    k0_deer_accepted = True
+                                    staged_k0 = list(committed_d)
+                                    cand_ans_k0 = list(answer_ids) + staged_k0
+                                    if (
+                                        len(cand_ans_k0) >= answer_max_tokens
+                                        or staged_k0[-1] in eff_stop_ids
+                                        or not deer_ctrl.calm_active
+                                    ):
+                                        k0_stopped = True
+                                        k0_next_pending = []
+                                        if (
+                                            len(cand_ans_k0) >= answer_max_tokens
+                                            and staged_k0[-1] not in eff_stop_ids
+                                            and deer_ctrl.calm_active
+                                        ):
+                                            k0_hit_max = True
+                                        else:
+                                            k0_deer_clean_stop = True
+                                    else:
+                                        k0_next_pending = [staged_k0[-1]]
 
                     if (
                         use_native_mtp
@@ -3205,6 +6258,12 @@ class FastQwen3Engine:
                     raise
 
                 # Pure host-state commit strictly OUTSIDE `try ... except BaseException:`!
+                if calm_active_k0 and deer_ctrl is not None:
+                    deer_ctrl.consume_calm_step()
+                if k0_deer_saw_close and deer_ctrl is not None:
+                    deer_ctrl.active = False
+                if k0_deer_clean_stop:
+                    deer_clean_stop = True
                 if matcher_tx_k0 is not None:
                     matcher = matcher_tx_k0.commit()
                 assert h_2d is not None
@@ -3214,7 +6273,7 @@ class FastQwen3Engine:
                 single_mask_fallbacks += step_fb
                 cur_h_1d = h_2d[0]
                 mtp_pos += k_span
-                if nxt_tel is not None and telemetry is not None:
+                if nxt_tel is not None and telemetry is not None and not k0_deer_accepted:
                     telemetry.append(nxt_tel)
                 if staged_k0:
                     answer_ids.extend(staged_k0)
@@ -3366,11 +6425,7 @@ class FastQwen3Engine:
                             if not bh_stopped and len(cand_ans_bh) >= answer_max_tokens:
                                 bh_stopped = True
                                 bh_next_pending = []
-                                if not (
-                                    matcher_tx_bh.work is not None
-                                    and matcher_tx_bh.work.is_stopped()
-                                    and matcher_tx_bh.work.is_accepting()
-                                ):
+                                if not grammar_is_clean_stop(matcher_tx_bh.work):
                                     bh_hit_max = True
                             elif not bh_stopped and (
                                 eff_abort_loop
@@ -3442,12 +6497,18 @@ class FastQwen3Engine:
                         "mtp_cache_resets": int(mtp_catchup.cache_resets) if mtp_catchup is not None else 0,
                         "max_lq_observed": int(max_lq_observed),
                         "max_suffix_lq_observed": int(max_suffix_lq_observed),
+                        "deterministic": det_mode,
+                        "circuit_breaker_enabled": bool(mtp_breaker is not None),
                         "circuit_breaker_tripped": bool(mtp_breaker is not None and mtp_breaker.tripped),
                         "breaker_handoff": bool(breaker_handoff),
                     }
                 )
                 if suffix_drafter is not None:
                     run_stats["suffix_memory_bytes"] = int(suffix_drafter.memory_bytes())
+                    run_stats["suffix_yielded_to_mtp"] = int(suffix_yielded_to_mtp)
+                    run_stats["suffix_survival_state_bytes"] = (
+                        int(survival_table.state_bytes()) if survival_table is not None else 0
+                    )
             if ff_jump_steps > 0:
                 run_stats["ff_jump_steps"] = ff_jump_steps
                 run_stats["ff_jump_tokens"] = ff_jump_tokens
@@ -3502,6 +6563,8 @@ class FastQwen3Engine:
                     spec_stats["max_suffix_lq_observed"] = max(
                         int(spec_stats.get("max_suffix_lq_observed", 0)), int(max_suffix_lq_observed)
                     )
+                    spec_stats["deterministic"] = det_mode
+                    spec_stats["circuit_breaker_enabled"] = bool(mtp_breaker is not None)
                     spec_stats["circuit_breaker_tripped"] = bool(
                         spec_stats.get("circuit_breaker_tripped", False)
                         or (mtp_breaker is not None and mtp_breaker.tripped)
@@ -3509,12 +6572,30 @@ class FastQwen3Engine:
                     spec_stats["breaker_handoff"] = bool(spec_stats.get("breaker_handoff", False) or breaker_handoff)
                     if suffix_drafter is not None:
                         spec_stats["suffix_memory_bytes"] = int(suffix_drafter.memory_bytes())
+                        spec_stats["suffix_yielded_to_mtp"] = (
+                            int(spec_stats.get("suffix_yielded_to_mtp", 0)) + int(suffix_yielded_to_mtp)
+                        )
+                        spec_stats["suffix_survival_state_bytes"] = (
+                            int(survival_table.state_bytes()) if survival_table is not None else 0
+                        )
                 if ff_jump_steps > 0:
                     spec_stats["ff_jump_steps"] = int(spec_stats.get("ff_jump_steps", 0)) + ff_jump_steps
                     spec_stats["ff_jump_tokens"] = int(spec_stats.get("ff_jump_tokens", 0)) + ff_jump_tokens
+            if deer_ctrl is not None:
+                deer_summary = deer_ctrl.to_stats_dict()
+                self.last_deer_stats = deer_summary
+                if spec_stats is not None:
+                    spec_stats["deer"] = deer_summary
 
-        if len(answer_ids) >= answer_max_tokens and not (
-            matcher is not None and matcher.is_stopped() and matcher.is_accepting()
+        if not deer_clean_stop and (
+            (
+                len(answer_ids) >= answer_max_tokens
+                and not grammar_is_clean_stop(matcher)
+            )
+            or (
+                matcher is not None
+                and not grammar_is_accepting(matcher)
+            )
         ):
             hit_max_tokens = True
 
@@ -3568,6 +6649,9 @@ class FastQwen3Engine:
         ignore_eos: bool = False,
         repeat_penalty: bool = True,
         abort_on_catastrophic_loop: bool = True,
+        enable_thinking: bool = False,
+        deer_early_exit: bool = False,
+        deer_config: DEERConfig | None = None,
     ) -> GenerationItem:
         final_item: GenerationItem | None = None
         for _toks, item in self._iter_decode_single(
@@ -3604,6 +6688,9 @@ class FastQwen3Engine:
             ignore_eos=ignore_eos,
             repeat_penalty=repeat_penalty,
             abort_on_catastrophic_loop=abort_on_catastrophic_loop,
+            enable_thinking=enable_thinking,
+            deer_early_exit=deer_early_exit,
+            deer_config=deer_config,
         ):
             if item is not None:
                 final_item = item
@@ -3628,16 +6715,77 @@ class FastQwen3Engine:
         ignore_eos: bool = False,
         repeat_penalty: bool = True,
         abort_on_catastrophic_loop: bool = True,
+        ff_coalesce_max_tokens: int | None = None,
+        ff_coalesce_token_budget: int | None = None,
+        wave_stats: dict[str, int] | None = None,
     ) -> list[GenerationItem]:
         """Right-padded batched prefill + multi-token FF + active-row `lm_head` decode wave (`B >= 2`, zero pad leakage)."""
+        sparse_holder: list[Any] = [None, None]
+        try:
+            return self._decode_wave_batched_impl(
+                wave_prompt_ids,
+                _sparse_holder=sparse_holder,
+                prefix_snap=prefix_snap,
+                wave_suffix_ids=wave_suffix_ids,
+                grammars=grammars,
+                schema_objs=schema_objs,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                slot_seeds=slot_seeds,
+                collect_telemetry=collect_telemetry,
+                compact_active=compact_active,
+                fallback_counter=fallback_counter,
+                ignore_eos=ignore_eos,
+                repeat_penalty=repeat_penalty,
+                abort_on_catastrophic_loop=abort_on_catastrophic_loop,
+                ff_coalesce_max_tokens=ff_coalesce_max_tokens,
+                ff_coalesce_token_budget=ff_coalesce_token_budget,
+                wave_stats=wave_stats,
+            )
+        finally:
+            if sparse_holder[0] is not None or sparse_holder[1] is not None:
+                self._release_growing_sparse_cache(sparse_holder[0], sparse_holder[1])
+
+    def _decode_wave_batched_impl(
+        self,
+        wave_prompt_ids: list[list[int]],
+        *,
+        _sparse_holder: list[Any],
+        prefix_snap: HybridPrefixSnapshot | None,
+        wave_suffix_ids: list[list[int]],
+        grammars: list[GrammarHelper | None],
+        schema_objs: list[dict[str, Any] | None],
+        max_tokens: int,
+        temperature: float,
+        top_p: float = 1.0,
+        slot_seeds: Sequence[int | None] | None = None,
+        collect_telemetry: bool,
+        compact_active: bool = True,
+        fallback_counter: list[int] | None = None,
+        ignore_eos: bool = False,
+        repeat_penalty: bool = True,
+        abort_on_catastrophic_loop: bool = True,
+        ff_coalesce_max_tokens: int | None = None,
+        ff_coalesce_token_budget: int | None = None,
+        wave_stats: dict[str, int] | None = None,
+    ) -> list[GenerationItem]:
+        """Right-padded batched prefill + multi-token FF + active-row `lm_head` decode wave (`B >= 2`, zero pad leakage)."""
+        eff_ff_coalesce_max = resolve_static_ff_coalesce_max(ff_coalesce_max_tokens)
+        eff_ff_coalesce_budget = resolve_static_ff_coalesce_budget(
+            ff_coalesce_token_budget, batch_size=max(1, len(wave_prompt_ids))
+        )
         eff_repeat_penalty = bool(repeat_penalty)
         eff_abort_loop = bool(abort_on_catastrophic_loop)
         b_sz = len(wave_prompt_ids)
         doc_ignore_eos = [
             bool(ignore_eos and grammars[i] is None and schema_objs[i] is None) for i in range(b_sz)
         ]
+        det_wave = bool(getattr(self, "deterministic", False))
         rngs = [
-            np.random.default_rng(int(slot_seeds[i])) if (slot_seeds is not None and slot_seeds[i] is not None) else None
+            np.random.default_rng(int(slot_seeds[i]))
+            if (slot_seeds is not None and slot_seeds[i] is not None)
+            else (np.random.default_rng(i) if det_wave else None)
             for i in range(b_sz)
         ]
         pad_id = self.tokenizer.eos_token_id
@@ -3666,14 +6814,28 @@ class FastQwen3Engine:
             if len(up_clean) >= max_tokens:
                 ans_ids[i] = up_clean[:max_tokens]
                 done[i] = True
-                is_done_ok = len(up_clean) == max_tokens and (
-                    hit_stop_up or (m is not None and m.is_stopped() and m.is_accepting())
+                hit_max[i] = (
+                    resolve_grammar_termination(
+                        m,
+                        emitted_len=len(up_clean),
+                        max_tokens=max_tokens,
+                        hit_eos=hit_stop_up,
+                    )
+                    != "stop"
                 )
-                hit_max[i] = not is_done_ok
                 aug_sufs.append(list(wave_suffix_ids[i]))
             elif hit_stop_up or (m is not None and m.is_stopped()):
                 ans_ids[i] = up_clean
                 done[i] = True
+                hit_max[i] = (
+                    resolve_grammar_termination(
+                        m,
+                        emitted_len=len(up_clean),
+                        max_tokens=max_tokens,
+                        hit_eos=hit_stop_up,
+                    )
+                    != "stop"
+                )
                 aug_sufs.append(list(wave_suffix_ids[i]))
             else:
                 ans_ids[i] = list(up_clean)
@@ -3700,18 +6862,43 @@ class FastQwen3Engine:
 
         lcp_len = len(prefix_snap.prefix_tokens) if prefix_snap is not None else 0
         est_ctx = lcp_len + max_suf + max_tokens + 64
+        local_sparse_cap = max(256, max_suf + max_tokens + 64) if prefix_snap is not None else max(256, est_ctx)
         kv_alloc = max(256, min(512, est_ctx))
         use_kvi8 = self._resolve_kv_i8(b_sz, est_ctx)
+        sketch_kw = self._kv_sketch_kwargs(b_sz)
+        sp_pool_w, sp_cap_w, owned_sp_w = self._acquire_growing_sparse_pool(
+            kv_mode=use_kvi8,
+            batch_size=b_sz,
+            capacity=local_sparse_cap,
+        )
+        _sparse_holder[1] = owned_sp_w
+        sp_kw_w: dict[str, Any] = (
+            {"sparse_pool": sp_pool_w, "sparse_capacity": sp_cap_w}
+            if sp_pool_w is not None
+            else {}
+        )
         if prefix_snap is not None:
+            if sketch_kw:
+                sketch_kw["kv_sketch_profile"] = self.model._kv_sketch_rope_profile()
             cache = restore_hybrid_cache(
                 prefix_snap,
                 batch_size=b_sz,
                 kv_step=kv_alloc,
                 kv_i8=use_kvi8,
                 gdn_state_mode=self._effective_gdn_state_mode(),
+                **sketch_kw,
+                **sp_kw_w,
             )
         else:
-            cache = self._make_model_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz)
+            cache = self._make_model_cache(
+                kv_step=kv_alloc,
+                kv_i8=use_kvi8,
+                batch_size=b_sz,
+                **sketch_kw,
+                **sp_kw_w,
+            )
+        if sp_pool_w is not None:
+            _sparse_holder[0] = cache
 
         # Right-padded suffixes stay contiguous with `LCP[-3:]` (`0` conv1d boundary corruption, `"causal"` SDPA!)
         if any_ragged:
@@ -3768,8 +6955,11 @@ class FastQwen3Engine:
             cur_h = mx.stack([slot_cur_h[i] for i in range(b_sz)], axis=0)  # type: ignore[misc]
 
         true_pos = [lcp_len + sl for sl in suf_lens]
+        kv_local_pos = list(suf_lens)
         kv_cursor = lcp_len + max_suf
         live_rows = list(range(b_sz))
+        cur_h_rows = list(range(b_sz))
+        cur_h_pos: dict[int, int] = {r: r for r in range(b_sz)}
         any_ragged_live = any_ragged
         suf_end_arr = (
             mx.array([lcp_len + suf_lens[w_i] for w_i in live_rows], dtype=mx.int32)[:, None, None, None]
@@ -3778,6 +6968,16 @@ class FastQwen3Engine:
         )
         pending_q: list[list[int]] = [[] for _ in range(b_sz)]
         wave_mask_fallbacks = 0
+        wave_has_grammar = any(m is not None for m in matchers)
+        use_static_varlen = bool(
+            eff_ff_coalesce_max > 1
+            and b_sz > 1
+            and wave_has_grammar
+            and can_use_static_varlen_for_cache(cache, model=self.model, any_ragged=any_ragged)
+        )
+        sparse_cap_w = static_cache_sparse_capacity(cache) if use_static_varlen else None
+        if wave_stats is not None:
+            wave_stats["static_ff_coalesce_max"] = int(eff_ff_coalesce_max)
         def _decode_tokens(tids: Sequence[int]) -> str:
             return self.tokenizer.decode(tids)
 
@@ -3791,21 +6991,39 @@ class FastQwen3Engine:
                 m = matchers[w_i]
                 if len(ans_ids[w_i]) >= max_tokens:
                     done[w_i] = True
-                    hit_max[w_i] = not (m is not None and m.is_stopped() and m.is_accepting())
+                    hit_max[w_i] = (
+                        resolve_grammar_termination(
+                            m,
+                            emitted_len=len(ans_ids[w_i]),
+                            max_tokens=max_tokens,
+                            hit_eos=False,
+                        )
+                        != "stop"
+                    )
                     continue
                 if m is not None and m.is_stopped():
                     done[w_i] = True
+                    hit_max[w_i] = (
+                        resolve_grammar_termination(
+                            m,
+                            emitted_len=len(ans_ids[w_i]),
+                            max_tokens=max_tokens,
+                            hit_eos=False,
+                        )
+                        != "stop"
+                    )
                     continue
                 need_rows.append(r)
 
-            picked_tid, picked_tel, step_fb = self._select_tokens_from_hidden(
+            need_pos = [cur_h_pos[r] for r in need_rows]
+            picked_tid_pos, picked_tel_pos, step_fb = self._select_tokens_from_hidden(
                 cur_h,
-                need_rows,
-                cur_b,
-                matchers=[matchers[w_i] for w_i in live_rows],
-                grammars=[grammars[w_i] for w_i in live_rows],
-                recent_tokens_by_row=[ans_ids[w_i] for w_i in live_rows],
-                rngs=[rngs[w_i] for w_i in live_rows],
+                need_pos,
+                len(cur_h_rows),
+                matchers=[matchers[live_rows[r]] for r in cur_h_rows],
+                grammars=[grammars[live_rows[r]] for r in cur_h_rows],
+                recent_tokens_by_row=[ans_ids[live_rows[r]] for r in cur_h_rows],
+                rngs=[rngs[live_rows[r]] for r in cur_h_rows],
                 temperature=temperature,
                 top_p=top_p,
                 repeat_penalty=eff_repeat_penalty,
@@ -3813,15 +7031,25 @@ class FastQwen3Engine:
             )
             wave_mask_fallbacks += step_fb
 
-            for r in need_rows:
+            for r, pos_r in zip(need_rows, need_pos):
                 w_i = live_rows[r]
                 m = matchers[w_i]
-                tid = picked_tid[r]
-                tel = picked_tel[r]
+                tid = picked_tid_pos[pos_r]
+                tel = picked_tel_pos[pos_r]
                 if tel is not None and tels[w_i] is not None:
                     tels[w_i].append(tel)  # type: ignore[union-attr]
                 if (not doc_ignore_eos[w_i]) and tid in self.tokenizer.stop_token_ids:
                     done[w_i] = True
+                    if m is not None:
+                        hit_max[w_i] = (
+                            resolve_grammar_termination(
+                                m,
+                                emitted_len=len(ans_ids[w_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=True,
+                            )
+                            != "stop"
+                        )
                     continue
                 ans_ids[w_i].append(tid)
 
@@ -3831,9 +7059,28 @@ class FastQwen3Engine:
                         m, [tid], allow_guard_fail_open=True, vocab_size=vsz_w
                     ):
                         done[w_i] = True
+                        hit_max[w_i] = (
+                            resolve_grammar_termination(
+                                m,
+                                emitted_len=len(ans_ids[w_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=False,
+                                consume_ok=False,
+                            )
+                            != "stop"
+                        )
                         continue
                     if m.is_stopped():
                         done[w_i] = True
+                        hit_max[w_i] = (
+                            resolve_grammar_termination(
+                                m,
+                                emitted_len=len(ans_ids[w_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=False,
+                            )
+                            != "stop"
+                        )
                         continue
                     if len(ans_ids[w_i]) >= max_tokens:
                         done[w_i] = True
@@ -3849,15 +7096,27 @@ class FastQwen3Engine:
                         if len(ans_ids[w_i]) + len(ff_clean) >= max_tokens:
                             break
                         ff_clean.append(fti)
+                    ff_consume_ok = True
                     if ff_clean:
                         if consume_tokens_non_poisoning(
                             m, ff_clean, allow_guard_fail_open=True, vocab_size=vsz_w
                         ):
                             ans_ids[w_i].extend(ff_clean)
                         else:
+                            ff_consume_ok = False
                             ff_clean = []
                     if stopped_by_ff or m.is_stopped():
                         done[w_i] = True
+                        hit_max[w_i] = (
+                            resolve_grammar_termination(
+                                m,
+                                emitted_len=len(ans_ids[w_i]),
+                                max_tokens=max_tokens,
+                                hit_eos=stopped_by_ff,
+                                consume_ok=ff_consume_ok,
+                            )
+                            != "stop"
+                        )
                         continue
                     if len(ans_ids[w_i]) >= max_tokens:
                         done[w_i] = True
@@ -3905,71 +7164,123 @@ class FastQwen3Engine:
                         else None
                     )
 
-            # Advance `step_w >= 1` common queued tokens across all alive slots in a single forward pass!
-            step_w = min(len(pending_q[live_rows[r]]) for r in alive_r)
-            step_rows: list[list[int]] = []
-            for r in range(cur_b):
-                w_i = live_rows[r]
-                if done[w_i]:
-                    step_rows.append([pad_id] * step_w)
-                else:
-                    step_rows.append(pending_q[w_i][:step_w])
-                    del pending_q[w_i][:step_w]
-
-            step_inp = mx.array(step_rows, dtype=mx.int32)
-            kv_prev = kv_cursor
-            kv_now = kv_prev + step_w
-            kv_cursor = kv_now
-
-            has_ragged_qcache = any(
-                isinstance(c, GrowingKVCache) and c._qcache is not None and c._qcache.row_ends is not None
-                for c in cache
-            )
-            step_valid_lens: mx.array | None = None
-            if has_ragged_qcache:
-                p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
-                r_trig_s: tuple[mx.array, mx.array] | None = self.model.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
-                d_mask_s: str | mx.array = "causal"
-                if len(alive_r) < cur_b:
-                    step_valid_lens = mx.array(
-                        [0 if done[live_rows[r]] else step_w for r in range(cur_b)],
-                        dtype=mx.int32,
-                    )
-            elif any_ragged_live:
-                assert suf_end_arr is not None
-                p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
-                r_trig_s = self.model.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
-                k_pos = mx.arange(kv_now, dtype=mx.int32)[None, None, None, :]
-                in_pad = (k_pos >= suf_end_arr) & (k_pos < (lcp_len + max_suf))
-                if step_w == 1:
-                    allow = ~in_pad
-                else:
-                    q_kv = mx.arange(step_w, dtype=mx.int32)[None, None, :, None] + kv_prev
-                    allow = (~in_pad) & (k_pos <= q_kv)
-                d_mask_s = mx.where(
-                    allow, mx.array(0.0, dtype=mx.bfloat16), mx.array(-float("inf"), dtype=mx.bfloat16)
+            if use_static_varlen:
+                q_lens_act = [len(pending_q[live_rows[r]]) for r in alive_r]
+                row_caps_act = (
+                    [sparse_cap_w - kv_local_pos[live_rows[r]] for r in alive_r]
+                    if sparse_cap_w is not None
+                    else None
                 )
+                step_lens = plan_static_varlen_step(
+                    q_lens_act,
+                    max_tokens_per_row=eff_ff_coalesce_max,
+                    token_budget=eff_ff_coalesce_budget,
+                    row_rem_caps=row_caps_act,
+                )
+                flat_toks: list[int] = []
+                for pos_a, r in enumerate(alive_r):
+                    w_i = live_rows[r]
+                    lr = step_lens[pos_a]
+                    flat_toks.extend(pending_q[w_i][:lr])
+                    del pending_q[w_i][:lr]
+                kv_ends_live = [kv_local_pos[w_i] for w_i in live_rows]
+                rope_starts_act = [true_pos[live_rows[r]] for r in alive_r]
+                cur_h = forward_hidden_static_varlen(
+                    self.model,
+                    cache,
+                    flat_toks,
+                    active_rows=alive_r,
+                    step_lens=step_lens,
+                    kv_local_ends=kv_ends_live,
+                    rope_start_positions=rope_starts_act,
+                    cur_b=cur_b,
+                )
+                cur_h_rows = list(alive_r)
+                cur_h_pos = {r: pos_a for pos_a, r in enumerate(alive_r)}
+                if wave_stats is not None:
+                    wave_stats["llm_steps"] = wave_stats.get("llm_steps", 0) + 1
+                    wave_stats["static_varlen_steps"] = wave_stats.get("static_varlen_steps", 0) + 1
+                    wave_stats["ff_coalesced_tokens"] = wave_stats.get("ff_coalesced_tokens", 0) + sum(
+                        lr - 1 for lr in step_lens
+                    )
+                for pos_a, r in enumerate(alive_r):
+                    w_i = live_rows[r]
+                    lr = step_lens[pos_a]
+                    kv_local_pos[w_i] += lr
+                    true_pos[w_i] += lr
             else:
-                r_trig_s = None
-                d_mask_s = "causal"
+                # Advance `step_w >= 1` common queued tokens across all alive slots in a single forward pass!
+                step_w = min(len(pending_q[live_rows[r]]) for r in alive_r)
+                step_rows: list[list[int]] = []
+                for r in range(cur_b):
+                    w_i = live_rows[r]
+                    if done[w_i]:
+                        step_rows.append([pad_id] * step_w)
+                    else:
+                        step_rows.append(pending_q[w_i][:step_w])
+                        del pending_q[w_i][:step_w]
 
-            v_scale_s = (
-                mx.array([[[0.0] if done[live_rows[r]] else [1.0]] * step_w for r in range(cur_b)], dtype=mx.bfloat16)
-                if len(alive_r) < cur_b
-                else None
-            )
-            sh = self.model.forward_hidden(
-                step_inp,
-                cache,
-                valid_token_scale=v_scale_s,
-                valid_lengths=step_valid_lens,
-                attn_mask=d_mask_s,
-                rope_trig=r_trig_s,
-            )
-            cur_h = sh[:, -1, :]
-            for w_i in live_rows:
-                if not done[w_i]:
-                    true_pos[w_i] += step_w
+                step_inp = mx.array(step_rows, dtype=mx.int32)
+                kv_prev = kv_cursor
+                kv_now = kv_prev + step_w
+                kv_cursor = kv_now
+
+                has_ragged_qcache = any(
+                    isinstance(c, GrowingKVCache) and c._qcache is not None and c._qcache.row_ends is not None
+                    for c in cache
+                )
+                step_valid_lens: mx.array | None = None
+                if has_ragged_qcache:
+                    p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
+                    r_trig_s: tuple[mx.array, mx.array] | None = self.model.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
+                    d_mask_s: str | mx.array = "causal"
+                    if len(alive_r) < cur_b:
+                        step_valid_lens = mx.array(
+                            [0 if done[live_rows[r]] else step_w for r in range(cur_b)],
+                            dtype=mx.int32,
+                        )
+                elif any_ragged_live:
+                    assert suf_end_arr is not None
+                    p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
+                    r_trig_s = self.model.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
+                    k_pos = mx.arange(kv_now, dtype=mx.int32)[None, None, None, :]
+                    in_pad = (k_pos >= suf_end_arr) & (k_pos < (lcp_len + max_suf))
+                    if step_w == 1:
+                        allow = ~in_pad
+                    else:
+                        q_kv = mx.arange(step_w, dtype=mx.int32)[None, None, :, None] + kv_prev
+                        allow = (~in_pad) & (k_pos <= q_kv)
+                    d_mask_s = mx.where(
+                        allow, mx.array(0.0, dtype=mx.bfloat16), mx.array(-float("inf"), dtype=mx.bfloat16)
+                    )
+                else:
+                    r_trig_s = None
+                    d_mask_s = "causal"
+
+                v_scale_s = (
+                    mx.array([[[0.0] if done[live_rows[r]] else [1.0]] * step_w for r in range(cur_b)], dtype=mx.bfloat16)
+                    if len(alive_r) < cur_b
+                    else None
+                )
+                sh = self.model.forward_hidden(
+                    step_inp,
+                    cache,
+                    valid_token_scale=v_scale_s,
+                    valid_lengths=step_valid_lens,
+                    attn_mask=d_mask_s,
+                    rope_trig=r_trig_s,
+                )
+                cur_h = sh[:, -1, :]
+                cur_h_rows = list(range(cur_b))
+                cur_h_pos = {r: r for r in range(cur_b)}
+                if wave_stats is not None:
+                    wave_stats["llm_steps"] = wave_stats.get("llm_steps", 0) + 1
+                    wave_stats["ff_coalesced_tokens"] = wave_stats.get("ff_coalesced_tokens", 0) + (
+                        len(alive_r) * (step_w - 1)
+                    )
+                for w_i in live_rows:
+                    if not done[w_i]:
+                        true_pos[w_i] += step_w
 
         if fallback_counter is not None:
             fallback_counter[0] += wave_mask_fallbacks
@@ -4006,6 +7317,7 @@ class FastQwen3Engine:
         mode: str | None = None,
         speculative: bool | None = None,
         whitespace_flexible: bool | None = None,
+        unordered_object_keys: bool = False,
         enable_thinking: bool | None = None,
         thinking_budget_tokens: int | None = None,
         allow_short_thinking_budget: bool = False,
@@ -4030,17 +7342,28 @@ class FastQwen3Engine:
         ignore_eos: bool = False,
         repeat_penalty: bool = True,
         abort_on_catastrophic_loop: bool = True,
+        deer_early_exit: bool = False,
+        deer_config: DEERConfig | None = None,
+        budget_closure: bool = False,
         **_ignored_kwargs: Any,
     ) -> GenerationBatchResult:
         """Generate structured or free-text completions over a batch of prompts with LCP hybrid caching."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(deer_early_exit, bool):
+            raise ValueError(f"deer_early_exit must be a bool, got {deer_early_exit!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
         _normalize_suffix_cascade(suffix_cascade)
-        _require_non_bool_int(max_tokens, "max_tokens")
+        eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
         if suffix_max_draft_k is not None:
             _require_non_bool_int(suffix_max_draft_k, "suffix_max_draft_k")
         if suffix_min_match_len is not None:
             _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
         _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
         _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
+        if deer_config is not None and not isinstance(deer_config, DEERConfig):
+            raise TypeError(f"deer_config must be a DEERConfig or None; got {type(deer_config).__name__}")
         if fim_suffix is not None:
             if not isinstance(fim_suffix, str):
                 raise ValueError("suffix must be a string")
@@ -4123,6 +7446,16 @@ class FastQwen3Engine:
             enable_thinking=bool(eff_think or use_two_phase),
             use_proud_adapter=bool(use_proud_adapter),
         ):
+            budget_max_tokens: int | None = (
+                (max(1, eff_max_tokens - eff_budget) if (eff_budget > 0 and bound_answer_to_total) else eff_max_tokens)
+                if budget_closure
+                else None
+            )
+            gh_opt_kw: dict[str, Any] = {}
+            if unordered_object_keys:
+                gh_opt_kw["unordered_object_keys"] = True
+            if budget_max_tokens is not None:
+                gh_opt_kw["max_tokens"] = budget_max_tokens
             grammars: list[GrammarHelper | None] = []
             schema_objs: list[dict[str, Any] | None] = []
             if per_doc_grammars is not None:
@@ -4134,7 +7467,11 @@ class FastQwen3Engine:
                         grammars.append(g_spec)
                         schema_objs.append(g_spec.schema_obj)
                     else:
-                        gh = self._get_grammar_helper(g_spec, whitespace_flexible)
+                        gh = (
+                            self._get_grammar_helper(g_spec, whitespace_flexible, **gh_opt_kw)
+                            if gh_opt_kw
+                            else self._get_grammar_helper(g_spec, whitespace_flexible)
+                        )
                         grammars.append(gh)
                         schema_objs.append(gh.schema_obj)
             else:
@@ -4151,15 +7488,26 @@ class FastQwen3Engine:
                             if reasoning_prefix_field
                             else sch
                         )
-                        gh = self._get_grammar_helper(eff_sch, whitespace_flexible)
+                        gh = (
+                            self._get_grammar_helper(eff_sch, whitespace_flexible, **gh_opt_kw)
+                            if gh_opt_kw
+                            else self._get_grammar_helper(eff_sch, whitespace_flexible)
+                        )
                         grammars.append(gh)
                         schema_objs.append(gh.schema_obj)
+            det_batch = bool(getattr(self, "deterministic", False))
+            eff_batch_seed: int | None = 0 if (det_batch and seed is None) else seed
+            eff_batch_pchunk: int = int(getattr(self, "_explicit_prefill_chunk_size", None) or 512)
             base_wave_bs = int(batch_size) if batch_size is not None else min(n_docs, self.default_max_b_slots)
-            eff_wave_bs = self._memory_governor.adapt(
-                max(1, base_wave_bs),
-                base_cache_limit_mb=self._mlx_cache_limit_mb,
-                apply_mlx=True,
-            ).b_slots
+            eff_wave_bs = (
+                max(1, base_wave_bs)
+                if det_batch
+                else self._memory_governor.adapt(
+                    max(1, base_wave_bs),
+                    base_cache_limit_mb=self._mlx_cache_limit_mb,
+                    apply_mlx=True,
+                ).b_slots
+            )
             results: list[GenerationItem | None] = [None] * n_docs
             max_lcp_seen = 0
             fb_counter = [0]
@@ -4176,12 +7524,15 @@ class FastQwen3Engine:
                 "ignore_eos": bool(ignore_eos),
                 "repeat_penalty": eff_repeat_penalty,
                 "abort_on_catastrophic_loop": eff_abort_loop,
+                "enable_thinking": bool(prompt_enable_thinking),
+                "deer_early_exit": bool(deer_early_exit and (n_docs == 1 or eff_wave_bs <= 1)),
+                "deer_config": deer_config,
             }
 
             if norm_images is not None:
                 if n_docs == 1 or eff_wave_bs <= 1 or use_two_phase:
                     for idx in range(n_docs):
-                        seed_i = (int(seed) + idx) if seed is not None else None
+                        seed_i = (int(eff_batch_seed) + idx) if eff_batch_seed is not None else None
                         item_req_stats: dict[str, Any] = {}
                         if norm_images[idx]:
                             p_ids, inp_emb, r_trig, r_delta = self._prepare_multimodal_prefill(
@@ -4285,7 +7636,7 @@ class FastQwen3Engine:
                         max_tokens=int(max_tokens),
                         temperature=float(temperature),
                         top_p=float(top_p),
-                        slot_seeds=[(int(seed) + i) if seed is not None else None for i in range(n_docs)],
+                        slot_seeds=[(int(eff_batch_seed) + i) if eff_batch_seed is not None else None for i in range(n_docs)],
                         repeat_penalty=eff_repeat_penalty,
                         collect_telemetry=collect_telemetry,
                         batch_size=eff_wave_bs,
@@ -4301,7 +7652,8 @@ class FastQwen3Engine:
                             else self.tokenizer.stop_token_ids
                         ),
                         pad_token_id=self.tokenizer.eos_token_id,
-                        prefill_chunk_size=512,
+                        prefill_chunk_size=eff_batch_pchunk,
+                        deterministic=det_batch,
                     )
                     for idx, mm_res in enumerate(mm_items):
                         results[idx] = self._finalize_item(
@@ -4401,7 +7753,10 @@ class FastQwen3Engine:
                     ):
                         b1_req_stats: dict[str, Any] = {}
                         b1_snap = self._lookup_or_build_prefix(
-                            sys_prefix_ids, sightings=n_docs, request_stats=b1_req_stats
+                            sys_prefix_ids,
+                            sightings=n_docs,
+                            request_stats=b1_req_stats,
+                            session_id=(session_id if n_docs == 1 else None),
                         )
                         b1_snap_reused = int(b1_req_stats.get("cache_read_input_tokens", 0) or 0)
                         max_lcp_seen = len(sys_prefix_ids)
@@ -4482,12 +7837,21 @@ class FastQwen3Engine:
                         for enc in encoded:
                             if len(enc) > ct:
                                 chunk_groups.setdefault(tuple(enc[:ct]), []).append(enc)
+                        has_snap_grp = getattr(ptree, "has_snapshot", None)
                         for grp_encs in chunk_groups.values():
                             if len(grp_encs) < 2:
                                 continue
                             grp_lcp, _ = split_lcp_ids(grp_encs, min_lcp=ct)
                             grp_full_len = (len(grp_lcp) // ct) * ct
                             if grp_full_len > roll_pfx_len:
+                                if callable(has_snap_grp):
+                                    grp_tip_key = ROOT_KEY
+                                    for d_idx in range(grp_full_len // ct):
+                                        grp_tip_key = chain_key(
+                                            grp_tip_key, grp_lcp[d_idx * ct : (d_idx + 1) * ct]
+                                        )
+                                    if has_snap_grp(grp_tip_key):
+                                        continue
                                 _, _ = self._restore_from_tree_and_advance_chunks(
                                     grp_lcp,
                                     kv_alloc=max(ct, grp_full_len),
@@ -4496,7 +7860,21 @@ class FastQwen3Engine:
                                     sightings=len(grp_encs),
                                 )
 
-                    tree_cache_by_leaf: dict[str, list[DeltaSlotCache | GrowingKVCache]] = {}
+                    eff_host_ram = int(getattr(self, "_host_ram_bytes", 0) or 0) or host_phys_memory_bytes(
+                        default=24 * (1 << 30)
+                    )
+                    eff_leaf_hr = (
+                        None
+                        if getattr(self, "deterministic", False)
+                        else estimate_uma_headroom_bytes()
+                    )
+                    leaf_max_entries, leaf_max_bytes = _recommended_tree_leaf_cache_limits(
+                        eff_host_ram, uma_headroom_bytes=eff_leaf_hr
+                    )
+                    tree_cache_by_leaf = _BoundedTreeLeafCache(
+                        max_entries=leaf_max_entries,
+                        max_bytes=leaf_max_bytes,
+                    )
                     roll_reused_by_doc: list[int] = [0] * n_docs
 
                     def _materialize_tree_match(match: Any) -> list[DeltaSlotCache | GrowingKVCache]:
@@ -4509,7 +7887,14 @@ class FastQwen3Engine:
                             if isinstance(entry, DeltaSlotCache):
                                 snap_item = match.snapshot[g_i]
                                 entry.conv_state = snap_item[0]
-                                if len(snap_item) == 3:
+                                if len(snap_item) == 4:
+                                    _, codes, scales, ef = snap_item
+                                    entry.rec_state = (
+                                        dequantize_gdn_state_ef4(codes, scales, ef, dtype=mx.float32)
+                                        if codes is not None
+                                        else None
+                                    )
+                                elif len(snap_item) == 3:
                                     _, codes, scales = snap_item
                                     entry.rec_state = (
                                         dequantize_gdn_state_block32(codes, scales, out_dtype=mx.float32)
@@ -4546,6 +7931,58 @@ class FastQwen3Engine:
                         if ptree is not None and ct > 0 and len(full_ids) - 1 >= ct:
                             ds = ptree.disk_store
                             limit_i = len(full_ids) - 1
+                            has_snap_fn = getattr(ptree, "has_snapshot", None)
+                            # Pre-match lookup against in-pass LRU cache BEFORE triggering SSD restores.
+                            if len(tree_cache_by_leaf) > 0:
+                                max_chunks = limit_i // ct
+                                cand_keys: list[str] = []
+                                ck = ROOT_KEY
+                                for d_idx in range(max_chunks):
+                                    ck = chain_key(ck, full_ids[d_idx * ct : (d_idx + 1) * ct])
+                                    cand_keys.append(ck)
+                                for hit_idx in range(max_chunks - 1, -1, -1):
+                                    cached_reused = (hit_idx + 1) * ct
+                                    if cached_reused <= roll_pfx_len:
+                                        break
+                                    cand_key = cand_keys[hit_idx]
+                                    if cand_key not in tree_cache_by_leaf:
+                                        continue
+                                    meta_peek = tree_cache_by_leaf.peek_tokens_and_keys(cand_key)
+                                    if meta_peek is None:
+                                        continue
+                                    cached_toks, cached_keys = meta_peek
+                                    if tuple(int(t) for t in full_ids[:cached_reused]) != cached_toks:
+                                        continue
+                                    # Verify no deeper snapshot exists in `ptree` (metadata-only, 0 SSD reads).
+                                    if callable(has_snap_fn):
+                                        if not has_snap_fn(cand_key):
+                                            tree_cache_by_leaf.pop(cand_key)
+                                            continue
+                                        if any(
+                                            has_snap_fn(cand_keys[d_i])
+                                            for d_i in range(max_chunks - 1, hit_idx, -1)
+                                        ):
+                                            break
+                                    elif hit_idx < max_chunks - 1:
+                                        break
+                                    hit_item = tree_cache_by_leaf.get(cand_key)
+                                    if hit_item is not None:
+                                        tree_c, _, hit_keys = hit_item
+                                        cached_match = PrefixMatch(
+                                            keys=hit_keys,
+                                            reused_tokens=cached_reused,
+                                            disk_tokens=0,
+                                        )
+                                        ptree.record(cached_match, restored=True)
+                                        max_lcp_seen = max(max_lcp_seen, cached_reused)
+                                        restored_n = rcache.restore_slot_from_hybrid_cache(slot_id, tree_c)
+                                        eff_reused = min(
+                                            ptree.preexisting_reused_tokens(cached_match, pre_keys),
+                                            max_prompt_cap,
+                                        )
+                                        if doc_idx is not None and 0 <= doc_idx < n_docs:
+                                            roll_reused_by_doc[doc_idx] = eff_reused
+                                        return restored_n
                             match = (
                                 ptree.match(
                                     full_ids,
@@ -4563,12 +8000,26 @@ class FastQwen3Engine:
                             ):
                                 ptree.record(match, restored=True)
                                 leaf_key = match.keys[-1]
-                                tree_c = tree_cache_by_leaf.get(leaf_key)
-                                if tree_c is None:
+                                hit_after = tree_cache_by_leaf.get(leaf_key)
+                                cached_ok = True
+                                if hit_after is not None:
+                                    tree_c = hit_after[0]
+                                else:
+                                    tree_cache_by_leaf.evict_if_single_slot()
                                     tree_c = _materialize_tree_match(match)
-                                    tree_cache_by_leaf[leaf_key] = tree_c
+                                    reused_i = int(match.reused_tokens)
+                                    cached_ok = tree_cache_by_leaf.put(
+                                        leaf_key,
+                                        tree_c,
+                                        tuple(int(t) for t in full_ids[:reused_i]),
+                                        tuple(match.keys),
+                                    )
                                 max_lcp_seen = max(max_lcp_seen, int(match.reused_tokens))
-                                restored_n = rcache.restore_slot_from_hybrid_cache(slot_id, tree_c)
+                                try:
+                                    restored_n = rcache.restore_slot_from_hybrid_cache(slot_id, tree_c)
+                                finally:
+                                    if not cached_ok:
+                                        close_hybrid_cache(tree_c)
                                 eff_reused = min(
                                     ptree.preexisting_reused_tokens(match, pre_keys),
                                     max_prompt_cap,
@@ -4591,117 +8042,126 @@ class FastQwen3Engine:
 
                     _roll_prefix_restore._accepts_doc_idx = True  # type: ignore[attr-defined]
 
-                    all_share_roll_pfx = (
-                        roll_pfx_cache is not None
-                        and roll_pfx_len > 0
-                        and roll_b > 1
-                        and all(
-                            len(enc) > roll_pfx_len and list(enc[:roll_pfx_len]) == roll_pfx_ids
-                            for enc in encoded
+                    try:
+                        all_share_roll_pfx = (
+                            roll_pfx_cache is not None
+                            and roll_pfx_len > 0
+                            and roll_b > 1
+                            and all(
+                                len(enc) > roll_pfx_len and list(enc[:roll_pfx_len]) == roll_pfx_ids
+                                for enc in encoded
+                            )
                         )
-                    )
-                    roll_is_moe = bool(getattr(self.model.cfg, "is_moe", False))
-                    roll_b1_enabled = (
-                        (not roll_is_moe)
-                        and float(temperature) <= 0.0
-                        and (not collect_telemetry)
-                        and speculative is not False
-                    )
-                    _eng_mtp_dr = getattr(self, "mtp_drafter", None)
-                    roll_mtp_dr = (
-                        _eng_mtp_dr
+                        roll_is_moe = bool(getattr(self.model.cfg, "is_moe", False))
+                        roll_b1_enabled = (
+                            (not roll_is_moe)
+                            and float(temperature) <= 0.0
+                            and (not collect_telemetry)
+                            and speculative is not False
+                        )
+                        _eng_mtp_dr = getattr(self, "mtp_drafter", None)
+                        roll_mtp_dr = (
+                            _eng_mtp_dr
+                            if (
+                                roll_b1_enabled
+                                and _eng_mtp_dr is not None
+                                and should_use_speculative_qwen(
+                                    1,
+                                    float(temperature),
+                                    speculative=speculative,
+                                    has_drafter_or_lookup=True,
+                                    has_native_mtp=True,
+                                    hidden_size=self.model.cfg.hidden_size,
+                                    is_moe=False,
+                                )
+                            )
+                            else None
+                        )
+                        roll_suf_dr: SessionSuffixTree | None = None
+                        norm_roll_sc = _normalize_suffix_cascade(suffix_cascade)
                         if (
                             roll_b1_enabled
-                            and _eng_mtp_dr is not None
-                            and should_use_speculative_qwen(
-                                1,
-                                float(temperature),
-                                speculative=speculative,
-                                has_drafter_or_lookup=True,
-                                has_native_mtp=True,
-                                hidden_size=self.model.cfg.hidden_size,
-                                is_moe=False,
-                            )
-                        )
-                        else None
-                    )
-                    roll_suf_dr: SessionSuffixTree | None = None
-                    norm_roll_sc = _normalize_suffix_cascade(suffix_cascade)
-                    if (
-                        roll_b1_enabled
-                        and norm_roll_sc is not False
-                        and (norm_roll_sc is not None or getattr(self, "_suffix_cascade_policy", None) is not False)
-                        and should_use_session_suffix_b1_qwen(
-                            self.model,
-                            batch_size=1,
-                            temperature=float(temperature),
-                            speculative=speculative,
-                            has_native_mtp=(roll_mtp_dr is not None),
-                            collect_telemetry=collect_telemetry,
-                            has_session_context=False,
-                            allow_cascade=(roll_mtp_dr is not None),
-                        )
-                    ):
-                        roll_suf_dr, _ = self._resolve_session_suffix_drafter()
-
-                    roll_b1_handoff_fn: Callable[..., Any] | None = None
-                    if roll_b1_enabled and (roll_mtp_dr is not None or roll_suf_dr is not None):
-                        from .rolling import continue_qwen3_b1_from_rolling  # noqa: PLC0415
-
-                        def _roll_b1_handoff(handoff_state: Any) -> tuple[Any, dict[str, Any]]:
-                            return continue_qwen3_b1_from_rolling(
+                            and norm_roll_sc is not False
+                            and (norm_roll_sc is not None or getattr(self, "_suffix_cascade_policy", None) is not False)
+                            and should_use_session_suffix_b1_qwen(
                                 self.model,
-                                self.tokenizer,
-                                handoff_state,
-                                self._finalize_item,
-                                self._select_tokens_from_hidden,
-                                select_from_logits_fn=self._select_next_token_with_meta,
-                                new_to_old=self._new_to_old,
-                                new_to_old_mx=self._new_to_old_mx,
-                                mtp_drafter=roll_mtp_dr,
-                                suffix_drafter=roll_suf_dr,
-                                preserve_session=False,
-                                allow_ff_jump=bool(allow_ff_jump),
-                                ignore_eos=bool(
-                                    ignore_eos
-                                    and handoff_state.grammar is None
-                                    and handoff_state.schema_obj is None
-                                ),
+                                batch_size=1,
+                                temperature=float(temperature),
+                                speculative=speculative,
+                                has_native_mtp=(roll_mtp_dr is not None),
+                                collect_telemetry=collect_telemetry,
+                                has_session_context=False,
+                                allow_cascade=(roll_mtp_dr is not None),
                             )
+                        ):
+                            roll_suf_dr, _ = self._resolve_session_suffix_drafter()
 
-                        roll_b1_handoff_fn = _roll_b1_handoff
+                        roll_b1_handoff_fn: Callable[..., Any] | None = None
+                        if roll_b1_enabled and (roll_mtp_dr is not None or roll_suf_dr is not None):
+                            from .rolling import continue_qwen3_b1_from_rolling  # noqa: PLC0415
 
-                    roll_items, roll_stats = run_qwen3_decode_rolling(
-                        self.model,
-                        self.tokenizer,
-                        encoded,
-                        grammars,
-                        schema_objs,
-                        self._finalize_item,
-                        self._select_tokens_from_hidden,
-                        B_slots=roll_b,
-                        Cap=eff_roll_cap,
-                        max_tokens=int(max_tokens),
-                        temperature=float(temperature),
-                        top_p=float(top_p),
-                        slot_seeds=[(int(seed) + i) if seed is not None else None for i in range(n_docs)],
-                        gdn_state_mode=self._effective_gdn_state_mode(),
-                        collect_telemetry=collect_telemetry,
-                        prefill_chunk_size=512,
-                        prefix_restore_fn=(
-                            _roll_prefix_restore
-                            if (roll_pfx_cache is not None or (ptree is not None and ct > 0))
-                            else None
-                        ),
-                        shared_prefix_cache=roll_pfx_cache if all_share_roll_pfx else None,
-                        b1_handoff_fn=roll_b1_handoff_fn,
-                        mtp_drafter=roll_mtp_dr,
-                        suffix_drafter=roll_suf_dr,
-                        b1_mtp_handoff=roll_b1_enabled,
-                        ignore_eos=bool(ignore_eos),
-                    )
-                    tree_cache_by_leaf.clear()
-                    roll_pfx_cache = None
+                            def _roll_b1_handoff(handoff_state: Any) -> tuple[Any, dict[str, Any]]:
+                                return continue_qwen3_b1_from_rolling(
+                                    self.model,
+                                    self.tokenizer,
+                                    handoff_state,
+                                    self._finalize_item,
+                                    self._select_tokens_from_hidden,
+                                    select_from_logits_fn=self._select_next_token_with_meta,
+                                    new_to_old=self._new_to_old,
+                                    new_to_old_mx=self._new_to_old_mx,
+                                    mtp_drafter=roll_mtp_dr,
+                                    suffix_drafter=roll_suf_dr,
+                                    preserve_session=False,
+                                    allow_ff_jump=bool(allow_ff_jump),
+                                    ignore_eos=bool(
+                                        ignore_eos
+                                        and handoff_state.grammar is None
+                                        and handoff_state.schema_obj is None
+                                    ),
+                                    deterministic=det_batch,
+                                )
+
+                            roll_b1_handoff_fn = _roll_b1_handoff
+
+                        roll_items, roll_stats = run_qwen3_decode_rolling(
+                            self.model,
+                            self.tokenizer,
+                            encoded,
+                            grammars,
+                            schema_objs,
+                            self._finalize_item,
+                            self._select_tokens_from_hidden,
+                            B_slots=roll_b,
+                            Cap=eff_roll_cap,
+                            max_tokens=int(max_tokens),
+                            temperature=float(temperature),
+                            top_p=float(top_p),
+                            slot_seeds=[(int(eff_batch_seed) + i) if eff_batch_seed is not None else None for i in range(n_docs)],
+                            gdn_state_mode=self._effective_gdn_state_mode(),
+                            collect_telemetry=collect_telemetry,
+                            prefill_chunk_size=eff_batch_pchunk,
+                            prefix_restore_fn=(
+                                _roll_prefix_restore
+                                if (roll_pfx_cache is not None or (ptree is not None and ct > 0))
+                                else None
+                            ),
+                            shared_prefix_cache=roll_pfx_cache if all_share_roll_pfx else None,
+                            b1_handoff_fn=roll_b1_handoff_fn,
+                            mtp_drafter=roll_mtp_dr,
+                            suffix_drafter=roll_suf_dr,
+                            b1_mtp_handoff=roll_b1_enabled,
+                            ignore_eos=bool(ignore_eos),
+                            wired_limit_bytes=getattr(self, "_applied_wired_limit", None),
+                            deterministic=det_batch,
+                        )
+                    finally:
+                        tree_cache_by_leaf.clear()
+                        roll_pfx_cache = None
+                    extra_stats["tree_leaf_cache_peak_entries"] = tree_cache_by_leaf.peak_entries
+                    extra_stats["tree_leaf_cache_peak_bytes"] = tree_cache_by_leaf.peak_bytes
+                    extra_stats["tree_leaf_cache_hits"] = tree_cache_by_leaf.hits
+                    extra_stats["tree_leaf_cache_evictions"] = tree_cache_by_leaf.evictions
                     for idx, item in enumerate(roll_items):
                         item.cache_read_input_tokens = int(roll_reused_by_doc[idx])
                         results[idx] = item
@@ -4723,11 +8183,15 @@ class FastQwen3Engine:
                     for _wave in range(n_docs):
                         if cursor >= n_docs:
                             break
-                        cur_bs = self._memory_governor.adapt(
-                            eff_wave_bs,
-                            base_cache_limit_mb=self._mlx_cache_limit_mb,
-                            apply_mlx=True,
-                        ).b_slots
+                        cur_bs = (
+                            eff_wave_bs
+                            if det_batch
+                            else self._memory_governor.adapt(
+                                eff_wave_bs,
+                                base_cache_limit_mb=self._mlx_cache_limit_mb,
+                                apply_mlx=True,
+                            ).b_slots
+                        )
                         apply_pad_ratio = any(
                             len(encoded[i]) > 512 for i in order[cursor : cursor + max(1, cur_bs)]
                         )
@@ -4779,7 +8243,7 @@ class FastQwen3Engine:
                                 max_tokens=int(max_tokens),
                                 temperature=float(temperature),
                                 top_p=float(top_p),
-                                seed=(int(seed) + i0 if seed is not None else None),
+                                seed=(int(eff_batch_seed) + i0 if eff_batch_seed is not None else None),
                                 thinking_budget=0,
                                 speculative=speculative,
                                 collect_telemetry=collect_telemetry,
@@ -4811,6 +8275,7 @@ class FastQwen3Engine:
                                 w_sufs = wave_encs
                             elif w_snap is not None:
                                 max_lcp_seen = max(max_lcp_seen, len(w_lcp))
+                            w_stat_acc: dict[str, int] = {}
                             wave_items = self._decode_wave_batched(
                                 wave_encs,
                                 prefix_snap=w_snap,
@@ -4820,14 +8285,29 @@ class FastQwen3Engine:
                                 max_tokens=int(max_tokens),
                                 temperature=float(temperature),
                                 top_p=float(top_p),
-                                slot_seeds=[(int(seed) + i) if seed is not None else None for i in chunk_idx],
+                                slot_seeds=[(int(eff_batch_seed) + i) if eff_batch_seed is not None else None for i in chunk_idx],
                                 collect_telemetry=collect_telemetry,
                                 compact_active=compact_active,
                                 fallback_counter=fb_counter,
                                 ignore_eos=bool(ignore_eos),
                                 repeat_penalty=eff_repeat_penalty,
                                 abort_on_catastrophic_loop=eff_abort_loop,
+                                wave_stats=w_stat_acc,
                             )
+                            if w_stat_acc:
+                                extra_stats["llm_steps"] = int(extra_stats.get("llm_steps", 0)) + int(
+                                    w_stat_acc.get("llm_steps", 0)
+                                )
+                                extra_stats["ff_coalesced_tokens"] = int(
+                                    extra_stats.get("ff_coalesced_tokens", 0)
+                                ) + int(w_stat_acc.get("ff_coalesced_tokens", 0))
+                                extra_stats["static_varlen_steps"] = int(
+                                    extra_stats.get("static_varlen_steps", 0)
+                                ) + int(w_stat_acc.get("static_varlen_steps", 0))
+                                if "static_ff_coalesce_max" in w_stat_acc:
+                                    extra_stats["static_ff_coalesce_max"] = int(
+                                        w_stat_acc["static_ff_coalesce_max"]
+                                    )
                             for i, it in zip(chunk_idx, wave_items):
                                 it.cache_read_input_tokens = w_reused
                                 results[i] = it
@@ -5119,27 +8599,55 @@ class FastQwen3Engine:
                 wave_ids = prompt_ids_list[start : start + eff_bs]
                 b_sz = len(wave_ids)
                 h_rows: list[mx.array] = []
-                for ids in wave_ids:
-                    kv_alloc = max(256, len(ids) + 16)
-                    cache = self._make_model_cache(
-                        batch_size=1,
-                        kv_step=kv_alloc,
-                        kv_i8=self._resolve_kv_i8(1, kv_alloc),
-                    )
-                    h_last = self._prefill_tail_chunked(
-                        cache,
-                        ids,
-                        keep_tail_hidden=1,
-                        seal_after=False,
-                    )[:, -1:, :]
-                    h_rows.append(h_last)
-                    del cache
-                h_wave = mx.concatenate(h_rows, axis=0) if len(h_rows) > 1 else h_rows[0]
-                lg_proj = self.model.project_logits(h_wave, full_vocab=True)
-                lg_2d = lg_proj[:, 0, :] if getattr(lg_proj, "ndim", len(lg_proj.shape)) == 3 else lg_proj
-                lg_f32 = lg_2d.astype(mx.float32)
-                mx.eval(lg_f32)  # guard: allow-eval
-                raw = np.asarray(lg_f32, dtype=np.float32)  # guard: allow-sync
+                wave_sparse_handles: list[tuple[Any, SparseKvPagePool | None]] = []
+                try:
+                    for ids in wave_ids:
+                        kv_alloc = max(256, len(ids) + 16)
+                        use_kvi8 = self._resolve_kv_i8(1, kv_alloc)
+                        sp_pool_f, sp_cap_f, owned_sp_f = self._acquire_growing_sparse_pool(
+                            kv_mode=use_kvi8,
+                            batch_size=1,
+                            capacity=kv_alloc,
+                        )
+                        cache = None
+                        try:
+                            sp_kw_f: dict[str, Any] = (
+                                {"sparse_pool": sp_pool_f, "sparse_capacity": sp_cap_f}
+                                if sp_pool_f is not None
+                                else {}
+                            )
+                            cache = self._make_model_cache(
+                                batch_size=1,
+                                kv_step=kv_alloc,
+                                kv_i8=use_kvi8,
+                                **sp_kw_f,
+                            )
+                            if sp_pool_f is not None or owned_sp_f is not None:
+                                wave_sparse_handles.append((cache, owned_sp_f))
+                            h_last = self._prefill_tail_chunked(
+                                cache,
+                                ids,
+                                keep_tail_hidden=1,
+                                seal_after=False,
+                            )[:, -1:, :]
+                            h_rows.append(h_last)
+                        except BaseException:
+                            if (sp_pool_f is not None or owned_sp_f is not None) and (
+                                not wave_sparse_handles or wave_sparse_handles[-1] != (cache, owned_sp_f)
+                            ):
+                                self._release_growing_sparse_cache(cache, owned_sp_f)
+                            raise
+                        if sp_pool_f is None and owned_sp_f is None:
+                            del cache
+                    h_wave = mx.concatenate(h_rows, axis=0) if len(h_rows) > 1 else h_rows[0]
+                    lg_proj = self.model.project_logits(h_wave, full_vocab=True)
+                    lg_2d = lg_proj[:, 0, :] if getattr(lg_proj, "ndim", len(lg_proj.shape)) == 3 else lg_proj
+                    lg_f32 = lg_2d.astype(mx.float32)
+                    mx.eval(lg_f32)  # guard: allow-eval
+                    raw = np.asarray(lg_f32, dtype=np.float32)  # guard: allow-sync
+                finally:
+                    for sp_cache, sp_owned in wave_sparse_handles:
+                        self._release_growing_sparse_cache(sp_cache, sp_owned)
 
                 if is_permuted_tied:
                     raw = raw[:, self.model.embed_tokens.old_to_perm]
@@ -5179,6 +8687,7 @@ class FastQwen3Engine:
         seed: int | None = None,
         speculative: bool | None = None,
         whitespace_flexible: bool | None = None,
+        unordered_object_keys: bool = False,
         enable_thinking: bool | None = None,
         thinking_budget_tokens: int | None = None,
         allow_short_thinking_budget: bool = False,
@@ -5199,8 +8708,19 @@ class FastQwen3Engine:
         ignore_eos: bool = False,
         repeat_penalty: bool = True,
         abort_on_catastrophic_loop: bool = True,
+        deer_early_exit: bool = False,
+        deer_config: DEERConfig | None = None,
+        budget_closure: bool = False,
     ) -> Iterator[tuple[list[int], GenerationItem | None]]:
         """Stream verified `(token_ids_batch, final_item_or_none)` chunks for `B == 1` generation."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(deer_early_exit, bool):
+            raise ValueError(f"deer_early_exit must be a bool, got {deer_early_exit!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if deer_config is not None and not isinstance(deer_config, DEERConfig):
+            raise TypeError(f"deer_config must be a DEERConfig or None; got {type(deer_config).__name__}")
         _normalize_suffix_cascade(suffix_cascade)
         eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
         if suffix_max_draft_k is not None:
@@ -5239,7 +8759,20 @@ class FastQwen3Engine:
                     if reasoning_prefix_field
                     else json_schema
                 )
-                gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
+                stream_gh_kw: dict[str, Any] = {}
+                if unordered_object_keys:
+                    stream_gh_kw["unordered_object_keys"] = True
+                if budget_closure:
+                    stream_gh_kw["max_tokens"] = (
+                        max(1, eff_max_tokens - eff_budget)
+                        if (eff_budget > 0 and bound_answer_to_total)
+                        else eff_max_tokens
+                    )
+                gram = (
+                    self._get_grammar_helper(eff_sch, whitespace_flexible, **stream_gh_kw)
+                    if stream_gh_kw
+                    else self._get_grammar_helper(eff_sch, whitespace_flexible)
+                )
                 schema_obj = gram.schema_obj
             if images:
                 prompt_ids, inputs_embeds, rope_trig, rope_delta = self._prepare_multimodal_prefill(
@@ -5290,6 +8823,9 @@ class FastQwen3Engine:
                 ignore_eos=bool(ignore_eos),
                 repeat_penalty=bool(repeat_penalty),
                 abort_on_catastrophic_loop=bool(abort_on_catastrophic_loop),
+                enable_thinking=prompt_think_stream,
+                deer_early_exit=bool(deer_early_exit),
+                deer_config=deer_config,
             )
 
     def generate(
@@ -5306,6 +8842,7 @@ class FastQwen3Engine:
         mode: str | None = None,
         speculative: bool | None = None,
         whitespace_flexible: bool | None = None,
+        unordered_object_keys: bool = False,
         enable_thinking: bool | None = None,
         thinking_budget_tokens: int | None = None,
         allow_short_thinking_budget: bool = False,
@@ -5326,8 +8863,17 @@ class FastQwen3Engine:
         ignore_eos: bool = False,
         repeat_penalty: bool = True,
         abort_on_catastrophic_loop: bool = True,
+        deer_early_exit: bool = False,
+        deer_config: DEERConfig | None = None,
+        budget_closure: bool = False,
         **extra_kwargs: Any,
     ) -> GenerationItem:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(deer_early_exit, bool):
+            raise ValueError(f"deer_early_exit must be a bool, got {deer_early_exit!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
         _normalize_suffix_cascade(suffix_cascade)
         eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
         if suffix_max_draft_k is not None:
@@ -5336,6 +8882,8 @@ class FastQwen3Engine:
             _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
         _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
         _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
+        if deer_config is not None and not isinstance(deer_config, DEERConfig):
+            raise TypeError(f"deer_config must be a DEERConfig or None; got {type(deer_config).__name__}")
         if images:
             eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
             has_gram_img = bool(json_schema is not None or reasoning_prefix_field)
@@ -5366,7 +8914,20 @@ class FastQwen3Engine:
                         if reasoning_prefix_field
                         else json_schema
                     )
-                    gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
+                    img_gh_kw: dict[str, Any] = {}
+                    if unordered_object_keys:
+                        img_gh_kw["unordered_object_keys"] = True
+                    if budget_closure:
+                        img_gh_kw["max_tokens"] = (
+                            max(1, eff_max_tokens - eff_budget)
+                            if (eff_budget > 0 and bound_answer_to_total)
+                            else eff_max_tokens
+                        )
+                    gram = (
+                        self._get_grammar_helper(eff_sch, whitespace_flexible, **img_gh_kw)
+                        if img_gh_kw
+                        else self._get_grammar_helper(eff_sch, whitespace_flexible)
+                    )
                     schema_obj = gram.schema_obj
                 prompt_ids, inputs_embeds, rope_trig, rope_delta = self._prepare_multimodal_prefill(
                     prompt,
@@ -5404,6 +8965,9 @@ class FastQwen3Engine:
                     ignore_eos=bool(ignore_eos),
                     repeat_penalty=bool(repeat_penalty),
                     abort_on_catastrophic_loop=bool(abort_on_catastrophic_loop),
+                    enable_thinking=prompt_think_img,
+                    deer_early_exit=bool(deer_early_exit),
+                    deer_config=deer_config,
                 )
 
         batch_res = self.generate_batch(
@@ -5418,6 +8982,7 @@ class FastQwen3Engine:
             mode=mode,
             speculative=speculative,
             whitespace_flexible=whitespace_flexible,
+            unordered_object_keys=unordered_object_keys,
             enable_thinking=enable_thinking,
             thinking_budget_tokens=thinking_budget_tokens,
             allow_short_thinking_budget=allow_short_thinking_budget,
@@ -5438,6 +9003,9 @@ class FastQwen3Engine:
             ignore_eos=bool(ignore_eos),
             repeat_penalty=bool(repeat_penalty),
             abort_on_catastrophic_loop=bool(abort_on_catastrophic_loop),
+            deer_early_exit=bool(deer_early_exit),
+            deer_config=deer_config,
+            budget_closure=budget_closure,
             **extra_kwargs,
         )
         return batch_res.items[0]

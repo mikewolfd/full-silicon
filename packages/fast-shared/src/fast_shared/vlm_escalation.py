@@ -1,4 +1,18 @@
-"""Run escalation in a short-lived process so Metal heaps are released on exit."""
+"""Unified Tier-3 VLM escalation with ephemeral subprocess isolation (`fs-ahy3` Part A).
+
+Consolidates hard-page escalation heuristics and sequential Tier-2 -> Tier-3 handoff across
+``fast-ocr`` (`pipeline.py`) and ``fast-qwen4`` (`vision.py`).
+
+Why ephemeral subprocess isolation is required on macOS Apple Silicon (dead-ends-registry Rows 25,
+148, 175):
+  Sequential ``OvisOCR3 -> Qwen4-35B-A3B -> OvisOCR3`` waves run in-process leave ~16–18 GiB of
+  ``IOAccelerator`` / Metal heaps pinned in OS ``phys_footprint`` even after ``close()`` and
+  ``mx.clear_cache()``. Running each flagged Tier-3 VLM escalation wave inside an ephemeral
+  session-leader child process (``start_new_session=True`` + ``os.killpg`` teardown) lets the XNU
+  kernel destroy the child Mach task and reclaim 100% of its Metal heap immediately on wave exit.
+
+Hard invariant: bare ``import fast_shared.vlm_escalation`` never imports ``mlx`` or ``fast_ocr``.
+"""
 
 from __future__ import annotations
 
@@ -123,9 +137,11 @@ def should_escalate_ocr_result(
     word_disagree_threshold: float | None = None,
     min_vision_words: int = DEFAULT_OCR_MIN_VISION_WORDS,
 ) -> tuple[bool, str]:
-    """Return ``(should_escalate, reason)`` from zero-overhead ``logprob_confidence`` + opt-in Vision disagreement."""
+    """Return ``(should_escalate, reason)`` from zero-overhead ``logprob_confidence`` + opt-in Vision disagreement.
 
-
+    Preserves Row 160 & Row 187 invariants: uses exact ``min_window_margin`` (no attention hallucination
+    detectors) and keeps ``word_disagree_threshold`` strictly opt-in (``None`` by default).
+    """
     finish_reason = str(getattr(ocr_result, "finish_reason", "") or "").strip().lower()
     if finish_reason in ("length", "loop"):
         return True, f"finish_reason={finish_reason}"

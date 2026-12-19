@@ -932,7 +932,7 @@ def test_make_chat_handler_lifecycle_and_anthropic_integration(
 
 
 _MOCK_EMBED_ENGINE_SOURCE = '''
-"""Tiny pure-Python mock embedding engine for subprocess idle-eviction tests."""
+"""Tiny pure-Python mock embedding engine for fs-dfwu subprocess idle-eviction tests."""
 from __future__ import annotations
 
 import hashlib
@@ -992,7 +992,7 @@ def test_embedding_http_server_idle_evict_lifecycle_and_registry_fs_dfwu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify EmbeddingHTTPServer + SubprocessIdleEngineManager + IdleEvictHttpHook + 0o600 registry."""
+    """Verify EmbeddingHTTPServer + SubprocessIdleEngineManager + IdleEvictHttpHook + 0o600 registry (fs-dfwu)."""
     import stat as stat_mod
     import numpy as np
     from fast_shared.server import EmbeddingHTTPServer, SERVER_REGISTRY_SCHEMA

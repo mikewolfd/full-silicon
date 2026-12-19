@@ -9,7 +9,7 @@ from typing import Any, Literal, get_args
 
 import numpy as np
 
-VPackV3Codec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "e8q_c4", "osq_2b", "osq_4b"]
+VPackV3Codec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4", "e8q_c4", "osq_2b", "osq_4b"]
 VALID_VPACK_V3_CODECS: frozenset[str] = frozenset(get_args(VPackV3Codec))
 DCNegAgg = Literal["sum", "mean", "max"]
 QueryConeProjMode = Literal["auto", "off"]

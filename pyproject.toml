@@ -1,7 +1,7 @@
 [project]
 name = "full-silicon"
 version = "0.1.0"
-description = "Local inference, document recognition and retrieval for Apple Silicon."
+description = "Your Mac is the cloud you've been renting — full-chip Apple Silicon (Metal GPU + 16-core ANE + CPU SIMD) engines for bulk embeddings, OCR, JSON extraction, decision scoring, and MoE inference."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
@@ -28,6 +28,11 @@ dev = [
     "pytest>=8.0.0",
     # test_qwen35_vision_cpu.py writes a toy checkpoint with it; without it `make test-cpu` stops at collection.
     "safetensors",
+]
+build = [
+    "coremltools>=8.0",
+    "safetensors",
+    "torch>=2.4",
 ]
 # Structured extraction, JSON Schema validation, Parquet I/O, and postal-address parsing deps
 # so a single workspace `.venv` can run end-to-end extraction pipelines without split environments.

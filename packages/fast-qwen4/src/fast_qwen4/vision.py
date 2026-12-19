@@ -1,4 +1,4 @@
-"""Opt-in Qwen4-35B-A3B 27L vision tower, M-RoPE multimodal prefill, and sequential OCR escalation."""
+"""Opt-in Qwen4-35B-A3B 27L vision tower, M-RoPE multimodal prefill, and sequential OCR escalation (`fs-ygtw`)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 from PIL import Image
 
+from fast_shared.cold_head import MMapEmbeddingTable
 from fast_shared.markdown_struct import validate_markdown
 from fast_shared.qwen35_vision import (
     FastQwen35VisionModel,
@@ -27,6 +28,8 @@ from fast_shared.vlm_escalation import (
     escalate_flagged_vlm_pages,
     should_escalate_ocr_result,
 )
+
+from .model import _is_device_ple
 
 QWEN4_VISION_START_ID: int = 248053
 QWEN4_VISION_END_ID: int = 248054
@@ -85,7 +88,11 @@ def build_qwen4_multimodal_prompt(
     vision_end_id: int = QWEN4_VISION_END_ID,
     image_token_id: int = QWEN4_IMAGE_TOKEN_ID,
 ) -> list[int]:
-    """Build exact Qwen4 multimodal chat token IDs with contiguous `<|image_pad|>` placeholders."""
+    """Build exact Qwen4 multimodal chat token IDs with contiguous `<|image_pad|>` placeholders.
+
+    When ``prompt_first=True`` (opt-in, ``fs-xzgh``), places ``prompt_text`` ahead of
+    ``<|vision_start|>`` so batched OCR pages share the identical instruction prefix.
+    """
     if n_vis < 1:
         raise ValueError(f"n_vis must be >= 1, got {n_vis}")
     im_start = list(tokenizer.encode("<|im_start|>", allow_special=True))
@@ -140,8 +147,15 @@ def build_multimodal_embeddings(
     if ids_list[start_idx : start_idx + n_vis] != [int(image_token_id)] * n_vis:
         raise ValueError("image_token_id span in prompt_ids must be contiguous and match vision_embeds length")
 
-    inputs = mx.array([ids_list], dtype=mx.int32)
-    embeddings = model.embed_tokens(inputs)
+    ids_np = np.asarray([ids_list], dtype=np.int32)
+    inputs = mx.array(ids_np, dtype=mx.int32)
+    embed_fn = getattr(model, "_embed_tokens", None)
+    if callable(embed_fn):
+        embeddings = embed_fn(inputs, host_token_ids=ids_np)
+    elif isinstance(getattr(model, "embed_tokens", None), MMapEmbeddingTable):
+        embeddings = model.embed_tokens(inputs, host_token_ids=ids_np)
+    else:
+        embeddings = model.embed_tokens(inputs)
     vis_cast = vision_embeds.astype(embeddings.dtype)
     parts: list[mx.array] = []
     if start_idx > 0:
@@ -174,7 +188,13 @@ def qwen4_multimodal_prefill(
     rope_offset_delta: int = 0,
     use_fused_prefill: bool | None = None,
 ) -> mx.array | tuple[mx.array, mx.array]:
-    """Chunkwise M-RoPE multimodal prefill on `Qwen4LanguageModel` with optional Lightning MTP warming."""
+    """Chunkwise M-RoPE multimodal prefill on `Qwen4LanguageModel` with optional Lightning MTP warming.
+
+    When `mtp_tracker` is supplied, feeds shifted `(inputs_embeds[:, i+1], target_streams[:, i], pos[:, :, i+1])`
+    into `mtp_tracker.warm_chunk_embeds(...)` so native Lightning MTP decodes seamlessly after multimodal prefill.
+    When `rope_offset_delta` is supplied, stamps it onto every `BatchQSAKVCache` in `cache.layers` so subsequent
+    `B=1` decode calls can pass `position_ids=None` and stay on `start_decode_b1` + zero-copy sparse QSA (`fs-cf80`).
+    """
     ids_list = [int(t) for t in prompt_ids]
     total_len = len(ids_list)
     if total_len < 1:
@@ -209,6 +229,7 @@ def qwen4_multimodal_prefill(
         emb_chunk = embeddings[:, sl, :]
         pos_chunk = _slice_position_ids(position_ids, sl)
         tok_chunk = tokens_host[:, sl]
+        tok_chunk_mx: mx.array | None = None
         hidden = mx.tile(emb_chunk, (1, 1, hc_count))
         chunk_fused = can_fuse and (stop - start > 1) and hidden.dtype == mx.bfloat16
         normed = None
@@ -218,11 +239,19 @@ def qwen4_multimodal_prefill(
             precomputed = None
             if getattr(layer, "ple", None) is not None:
                 table = model.ple_embeddings[i]
-                precomputed = (
-                    state.lookup_cpu(table, tok_chunk)
-                    if state is not None
-                    else table.lookup_cpu(tok_chunk)[0]
-                )
+                if _is_device_ple(table):
+                    if tok_chunk_mx is None:
+                        tok_chunk_mx = mx.array(tok_chunk, dtype=mx.int32)
+                    prev_host = state.prev_tokens.copy() if state is not None else None
+                    precomputed = table.lookup_device(tok_chunk_mx, prev_host)
+                    if state is not None:
+                        state.advance_history(tok_chunk)
+                else:
+                    precomputed = (
+                        state.lookup_cpu(table, tok_chunk)
+                        if state is not None
+                        else table.lookup_cpu(tok_chunk)[0]
+                    )
             if chunk_fused:
                 next_hc = (
                     model.hyper_connection_mixer
@@ -275,10 +304,9 @@ def qwen4_multimodal_prefill(
             last_mixed = model.hyper_connection_mixer(last_streams)
 
     if cache is not None:
-        if rope_offset_delta != 0:
-            for entry in cache.layers:
-                if hasattr(entry, "rope_offset_delta"):
-                    entry.rope_offset_delta = int(rope_offset_delta)
+        for entry in cache.layers:
+            if hasattr(entry, "rope_offset_delta"):
+                entry.rope_offset_delta = int(rope_offset_delta)
         rel = getattr(cache, "release_prefill_pooled_bf16", None)
         if callable(rel):
             rel()
@@ -287,6 +315,10 @@ def qwen4_multimodal_prefill(
                 entry_rel = getattr(entry, "release_prefill_pooled_bf16", None)
                 if callable(entry_rel):
                     entry_rel()
+    if mtp_tracker is not None:
+        mtp_cache = getattr(mtp_tracker, "cache", None)
+        if mtp_cache is not None and hasattr(mtp_cache, "rope_offset_delta"):
+            mtp_cache.rope_offset_delta = int(rope_offset_delta)
 
     assert last_streams is not None and last_mixed is not None
     if return_streams:

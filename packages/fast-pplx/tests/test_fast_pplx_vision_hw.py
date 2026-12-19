@@ -65,3 +65,4 @@ def test_fast_pplx_encode_images_batched_whitepad_grid_bucket() -> None:
     scores_bkt = [float((v[0] @ q[0])) for v in bkt]
     assert int(np.argmax(scores_nat)) == 2
     assert int(np.argmax(scores_bkt)) == 2
+

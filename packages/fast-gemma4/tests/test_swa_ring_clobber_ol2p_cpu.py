@@ -1,4 +1,17 @@
-"""Pure-CPU regression tests for: SWA ring-wrap multi-token clobber in `fast-gemma4` & `fast-shared`."""
+"""Pure-CPU regression tests for `fs-ol2p`: SWA ring-wrap multi-token clobber in `fast-gemma4` & `fast-shared`.
+
+Covers all acceptance criteria of `fs-ol2p`:
+1. Shared `compute_safe_spec_swa_ring_cap(window_size, max_l_q)` helper, `make_slot_cache` / `make_batch_cache`
+   capacity guards, and all 6 previously hardcoded `1024` sites (`fast-gemma4/engine.py` + `fast-shared/pipeline_llm.py`)
+   plus `_B1_SLOT_CACHE_MAX_SWA_CAP` / `_max_b1_slot_cache_swa_cap()` for 31B/26B (`W=1024`).
+2. Exact pre-SDPA clobber boundary `priv = window_size - L_q + 1` for BOTH `W=512` (E2B/E4B) and `W=1024` (31B/26B)
+   across all 5 multi-token model entrypoints (`forward_verify_mtp_slot`, `forward_ff_jump_slot`, `forward_step_slot`,
+   `forward_step_ragged`, `forward_early14_slot`) proving 0.0 max abs drift vs `L_q=1` reference (plus a non-vacuity
+   negative control proving an unguarded `swa_cap == W` scatter genuinely drifts at `priv = W - L_q + 1`).
+3. Step-time SWA wrap clamps in `mtp_drafter.py` (`run_decode_mtp` and `_run_decode_mtp_unconstrained`) and
+   `speculative.py` (`run_decode_prompt_lookup`) with forced `swa_ring_cap == W` and draft rejections across wrap,
+   proving exact token parity vs `L_q=1` reference.
+"""
 
 from __future__ import annotations
 

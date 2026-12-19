@@ -1025,6 +1025,7 @@ fn parse_split_osq_prefix(raw: &[u8]) -> Result<StreamingSplitOsqBuilder, VpackE
         quant_mode,
         rid_layout: crate::format::vpack_v3::RidLayout::Identity,
         multi_vector: false,
+        l5_compand_mode: crate::format::vpack_v3::L5CompandMode::None,
         vector_space: None,
         clip_sigma: None,
         unbiased: true,

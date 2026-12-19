@@ -681,7 +681,14 @@ def strip_running_headers_footers(
     dropped: list[str] | None = None,
     pre_reflow: bool = False,
 ) -> str:
-    'Strip likely running page headers and footers from leading/trailing OCR Markdown edges.'
+    """Strip likely running page headers and footers from leading/trailing OCR Markdown edges.
+
+    Preserves tables, code fences, display math, equation numbers `(2)`, titles without running
+    page-number markers, and body prose. Never empties a non-empty document. When ``dropped`` is
+    given, every removed line is appended to it in page order: the stripped furniture (GPO
+    authentication stamps, page numbers, footer URLs) is provenance signal for downstream
+    consumers, so callers surface it in result metadata instead of destroying it (fs-61uu audit).
+    """
     if not markdown_text or not markdown_text.strip():
         return markdown_text
 
@@ -1040,7 +1047,16 @@ def strip_multipage_headers_footers(
     min_fraction: float = 0.5,
     dropped_by_page: list[list[str]] | None = None,
 ) -> list[str]:
-    'Strip unnumbered running headers and footers repeated across a multi-page document.'
+    """Strip unnumbered running headers and footers repeated across a multi-page document.
+
+    Matches normalized top/bottom edge lines repeated on `>= min_pages` pages or `>= min_fraction`
+    of pages (strictly no-op when `len(pages) < 3`). Guards against stripping repeated table headers
+    (`<table>`, `<thead>`, GFM pipes, multi-column headers, captions preceding tables), numbered or
+    structural section titles, large-font display titles (when spatial boxes are available), and
+    unique printed page codes. Never empties a non-empty page. When ``dropped_by_page`` is given
+    it is reset to one list per page holding that page's removed lines in order, so callers can
+    surface stripped furniture as metadata instead of destroying it (fs-61uu audit).
+    """
     n_pages = len(pages)
     if dropped_by_page is not None:
         dropped_by_page[:] = [[] for _ in range(n_pages)]
@@ -2199,9 +2215,15 @@ def render_pdf_pages(
                         if pil_img is raw_pil:
                             pil_img = raw_pil.copy()
                     finally:
-                        raw_pil.close()
+                        try:
+                            raw_pil.close()
+                        finally:
+                            del raw_pil
                 finally:
-                    bmp.close()
+                    try:
+                        bmp.close()
+                    finally:
+                        del bmp
                 out.append(
                     RenderedPDFPage(
                         page_index=idx,
@@ -2234,7 +2256,12 @@ def render_pdf_pages(
 
 
 class PDFiumRenderOwner:
-    'Single-owner thread-serialized `pypdfium2` document renderer'
+    """Single-owner thread-serialized `pypdfium2` document renderer (`fs-hrag`).
+
+    PDFium (`FPDF_DOCUMENT` / `FPDF_FORMHANDLE`) is NOT thread-safe. This owner pins document open,
+    `init_forms()`, all page rasterizations (initial waves, adaptive high-DPI upscales, triage
+    hi-DPI re-renders, and escalation re-renders), and teardown to ONE dedicated worker thread.
+    """
 
     def __init__(self, pdf_path: str | Path) -> None:
         self.pdf_path = str(Path(pdf_path).expanduser())
@@ -2321,9 +2348,15 @@ class PDFiumRenderOwner:
                         if pil_img is raw_pil:
                             pil_img = raw_pil.copy()
                     finally:
-                        raw_pil.close()
+                        try:
+                            raw_pil.close()
+                        finally:
+                            del raw_pil
                 finally:
-                    bmp.close()
+                    try:
+                        bmp.close()
+                    finally:
+                        del bmp
                 imgs.append(pil_img)
                 idxs.append(idx)
             except BaseException:

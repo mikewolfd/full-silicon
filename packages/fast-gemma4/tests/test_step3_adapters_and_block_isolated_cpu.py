@@ -1,4 +1,4 @@
-"""Pure-CPU tests for Step 3 wiring + + `fast_gemma4.kie`)."""
+"""Pure-CPU tests for Step 3 wiring (`fs-bdfx` + `fs-lscu` + `fast_gemma4.kie`)."""
 
 from __future__ import annotations
 
@@ -173,7 +173,7 @@ def test_step3_cli_flags_and_kie_prompt_wiring() -> None:
 
 
 def test_lora_accel_chunked_softcap_ce_loss_custom_vjp_parity_cpu() -> None:
-    """Verify `lora_accel.chunked_softcap_ce_loss` routes through single-pass `@mx.custom_function`."""
+    """Verify `fs-3mg8` `lora_accel.chunked_softcap_ce_loss` routes through single-pass `@mx.custom_function`."""
     from fast_gemma4.lora_accel import chunked_softcap_ce_loss
 
     mx.random.seed(909)
@@ -208,3 +208,4 @@ def test_lora_accel_chunked_softcap_ce_loss_custom_vjp_parity_cpu() -> None:
                 mx.eval(v_ref, g_ref, v_got, g_got)
                 assert abs(float(v_ref.item()) - float(v_got.item())) <= 1e-5
                 assert float(mx.max(mx.abs(g_ref - g_got)).item()) <= 1e-5
+

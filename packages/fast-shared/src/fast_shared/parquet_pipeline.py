@@ -15,7 +15,7 @@ import queue
 import re
 import threading
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 import pyarrow as pa
@@ -24,7 +24,7 @@ import pyarrow.parquet as pq
 
 from .bench import clear_mlx_arena, wired_limit
 from .embeddings import accepts_kwarg, resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
-from .hw_check import probe_host_hardware
+from .hw_check import host_phys_memory_gib, probe_host_hardware
 from .runtime_lessons import (
     DEFAULT_MLX_CACHE_LIMIT_MB,
     WIRED_MEMORY_CEILING_FRACTION,
@@ -181,6 +181,74 @@ def resolve_input_files(input_path: str | Path) -> list[Path]:
     return files
 
 
+def resolve_parquet_use_threads(
+    use_threads: bool | None = None,
+    *,
+    host_mem_gb: float | None = None,
+) -> bool:
+    """Default Parquet column-decode threads to ``False`` on ``<= 24 GB`` hosts to avoid multi-RG RSS bloat."""
+    if use_threads is not None:
+        return bool(use_threads)
+    mem = host_mem_gb
+    if mem is None:
+        try:
+            mem = float(host_phys_memory_gib(default=24.0))
+        except Exception:
+            mem = 24.0
+    return float(mem) > 24.5
+
+
+def read_parquet_column_slice(
+    parquet_path: str | Path,
+    text_col: str | None = None,
+    *,
+    limit: int,
+    use_threads: bool = False,
+    batch_size: int | None = None,
+) -> list[Any]:
+    """Read at most ``limit`` values from one text column via bounded ``iter_batches`` (no full-table materialization)."""
+    n_lim = int(limit)
+    if n_lim <= 0:
+        return []
+    out: list[Any] = []
+    batches: Any = None
+    try:
+        try:
+            pf_ctx = pq.ParquetFile(parquet_path, pre_buffer=False)
+        except TypeError:
+            pf_ctx = pq.ParquetFile(parquet_path)
+        with pf_ctx as pf:
+            col = resolve_text_column(pf.schema_arrow, text_col)
+            eff_batch = max(1, min(n_lim, 1024 if batch_size is None else int(batch_size)))
+            try:
+                batches = pf.iter_batches(batch_size=eff_batch, columns=[col], use_threads=bool(use_threads))
+            except TypeError:
+                batches = pf.iter_batches(batch_size=eff_batch, columns=[col])
+            for rb in batches:
+                rem = n_lim - len(out)
+                if rem <= 0:
+                    break
+                vals = rb.column(0).to_pylist()
+                if len(vals) >= rem:
+                    out.extend(vals[:rem])
+                    break
+                out.extend(vals)
+    finally:
+        close_it = getattr(batches, "close", None)
+        if callable(close_it):
+            try:
+                close_it()
+            except Exception:
+                pass
+        pool_fn = getattr(pa, "default_memory_pool", None)
+        if callable(pool_fn):
+            try:
+                pool_fn().release_unused()
+            except Exception:
+                pass
+    return out
+
+
 def resolve_text_column(schema: pa.Schema, text_col: str | None) -> str:
     names = set(schema.names)
     if text_col is not None:
@@ -221,10 +289,12 @@ def _iter_source_batches(
     limit: int | None,
     use_nocache: bool = False,
     skip_rows: int = 0,
+    use_threads: bool | None = None,
 ) -> Iterable[pa.RecordBatch]:
     eff_skip = max(0, int(skip_rows))
     if limit is not None and eff_skip >= int(limit):
         return
+    eff_use_threads = resolve_parquet_use_threads(use_threads)
     skipped = 0
     emitted = eff_skip
 
@@ -250,7 +320,12 @@ def _iter_source_batches(
                     if skipped + n_rg <= eff_skip:
                         skipped += n_rg
                         continue
-                    for rb in pf.iter_batches(batch_size=batch_rows, row_groups=[rg_idx], columns=read_cols):
+                    for rb in pf.iter_batches(
+                        batch_size=batch_rows,
+                        row_groups=[rg_idx],
+                        columns=read_cols,
+                        use_threads=eff_use_threads,
+                    ):
                         if skipped < eff_skip:
                             drop_n = min(eff_skip - skipped, rb.num_rows)
                             skipped += drop_n
@@ -270,7 +345,7 @@ def _iter_source_batches(
                 pre_col = "is_ocr" if "is_ocr" in names else ("ocr_pages" if "ocr_pages" in names else None)
                 if pre_col is not None:
                     for rg_idx in range(pf.num_row_groups):
-                        pre_tbl = pf.read_row_group(rg_idx, columns=[pre_col])
+                        pre_tbl = pf.read_row_group(rg_idx, columns=[pre_col], use_threads=eff_use_threads)
                         if pre_col == "is_ocr":
                             mask = pc.equal(pre_tbl.column("is_ocr"), True)
                         else:
@@ -280,7 +355,12 @@ def _iter_source_batches(
                         if skipped + n_match <= eff_skip:
                             skipped += n_match
                             continue
-                        for rb in pf.iter_batches(batch_size=batch_rows, row_groups=[rg_idx], columns=read_cols):
+                        for rb in pf.iter_batches(
+                            batch_size=batch_rows,
+                            row_groups=[rg_idx],
+                            columns=read_cols,
+                            use_threads=eff_use_threads,
+                        ):
                             if "is_ocr" in names:
                                 rb = rb.filter(pc.equal(rb.column("is_ocr"), True))
                             elif "ocr_pages" in names:
@@ -302,7 +382,11 @@ def _iter_source_batches(
                                 return
                     continue
 
-            for rb in pf.iter_batches(batch_size=batch_rows, columns=read_cols):
+            for rb in pf.iter_batches(
+                batch_size=batch_rows,
+                columns=read_cols,
+                use_threads=eff_use_threads,
+            ):
                 if filter_ocr:
                     if "is_ocr" in names:
                         mask = pc.equal(rb.column("is_ocr"), True)
@@ -1428,6 +1512,7 @@ def embed_parquet(
     lookahead_shard_multiplier: int | None = None,
     lookahead_max_tokens: int | None = None,
     use_nocache: bool = False,
+    use_threads: bool | None = None,
     memory_governor: LiveMemoryGovernor | bool | None = True,
     uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
     sink_format: str | None = None,
@@ -1678,6 +1763,7 @@ def embed_parquet(
                 limit=limit,
                 use_nocache=use_nocache,
                 skip_rows=early_skip_src_rows,
+                use_threads=use_threads,
             ):
                 if prod_stop.is_set():
                     break

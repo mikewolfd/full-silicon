@@ -1,4 +1,15 @@
-"""CPU batch query encoding for BGE with optional Accelerate support."""
+"""Zero-MLX FP32 Accelerate AMX / portable C++17 batched CPU encoder for BGE-small-en-v1.5.
+
+Ports the ``fs-hfim`` (GCD ``dispatch_apply_f`` batching + per-handle workspace pool with zero
+global scratch) and ``fs-rzmv`` (lossless Apple Accelerate AMX blocked ``cblas_sgemm`` SDPA +
+strict concurrent/retained workspace cap) architecture to BGE-small-en-v1.5:
+
+- Keeps FP32 Accelerate AMX ``cblas_sgemm`` on macOS Apple Silicon (Dead-End Row 34: never
+  hand-roll INT8 NEON matvec over AMX for 384d encoders).
+- Zero global mutable scratch buffers; per-handle leased workspaces strictly capped ``<= 128 MiB``.
+- Full Linux / non-Apple portability (optional OpenBLAS or multi-threaded C++17 SIMD fallback).
+- Zero MLX / Metal / Core ML imports at module import or runtime.
+"""
 
 from __future__ import annotations
 
@@ -55,11 +66,7 @@ _OPENBLAS_PROBE_CACHE: dict[str, bool] = {}
 
 
 def _native_dir() -> Path:
-    package = Path(__file__).resolve().parent
-    bundled = package / "_native"
-    if (bundled / "bge_cpu_query.mm").is_file():
-        return bundled
-    return package.parent.parent / "native"
+    return Path(__file__).resolve().parent.parent.parent / "native"
 
 
 def _bind_bge_cpu_lib(lib: ctypes.CDLL) -> ctypes.CDLL:

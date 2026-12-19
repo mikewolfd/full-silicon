@@ -230,7 +230,7 @@ def _b1_reference_confidence(lm: _ConfStatefulLM, marker: int) -> tuple[list[int
         if tok == lm.eos_id:
             break
         s0 = st_mx.tolist()[0]
-        lp, mar = stats_to_logprob_margin(float(s0[0]), float(s0[1]), float(s0[2]))
+        lp, mar = stats_to_logprob_margin(float(s0[0]), float(s0[1]), float(s0[2]), float(s0[3]))
         toks.append(tok)
         lps.append(lp)
         margins.append(mar)

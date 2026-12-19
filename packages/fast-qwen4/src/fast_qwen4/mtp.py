@@ -12,12 +12,15 @@ from typing import TYPE_CHECKING, Any
 import mlx.core as mx
 import numpy as np
 
+from fast_shared.cold_head import MMapEmbeddingTable
 from fast_shared.grammar import (
     _effective_rollback_cap,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
     consume_tokens_non_poisoning,
+    grammar_is_clean_stop,
     preserve_whitespace_guards,
+    resolve_grammar_termination,
     rollback_matcher_exact,
     take_ff_prefix,
     validate_token_non_poisoning,
@@ -52,7 +55,8 @@ from fast_shared.suffix_drafter import (
 )
 
 from ._head import lm_head_argmax_rows, lm_head_topk_row
-from .engine import GenerationItem, _is_repeat_abort
+from .engine import GenerationItem, _is_repeat_abort, _try_cold_loop_breaker_argmax_1d
+from .model import ColdLMHeadWrapper, Qwen4MTPModule
 from .qsa import BatchQSAKVCache
 
 if TYPE_CHECKING:
@@ -66,6 +70,7 @@ _TOP_M_CONSTRAINED = 16
 DECIMAL_MEMORY_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
 _DECIMAL_GB: int = 1_000_000_000
 _DECIMAL_BUCKET_MATCH_TOL_GIB: float = 0.5
+_INDEXER_32B_BYTES_PER_BLOCK: int = 32
 # Canonical Qwen4 vision control/pad IDs (`QWEN4_VISION_START_ID`, `QWEN4_VISION_END_ID`,
 # `QWEN4_IMAGE_TOKEN_ID` from `.vision`, kept inline here to avoid importing PIL on text paths).
 _QWEN4_VISION_TOKEN_IDS: frozenset[int] = frozenset((248053, 248054, 248056))
@@ -96,7 +101,7 @@ def _require_non_bool_int(val: Any, name: str) -> int:
 
 @dataclass(frozen=True)
 class MtpCacheByteEstimate:
-    """Exact byte breakdown for a single-layer QSA MTP draft cache."""
+    """Exact byte breakdown for a single-layer QSA MTP draft cache (`fs-mwzc`)."""
 
     kv_bytes: int
     bf16_window_bytes: int
@@ -104,6 +109,7 @@ class MtpCacheByteEstimate:
     positions_bytes: int
     pooled_keys_bytes: int
     transient_pooled_bf16_bytes: int
+    indexer_32b_bytes: int
 
     @property
     def steady_bytes(self) -> int:
@@ -113,6 +119,7 @@ class MtpCacheByteEstimate:
             + self.index_keys_bytes
             + self.positions_bytes
             + self.pooled_keys_bytes
+            + self.indexer_32b_bytes
         )
 
     @property
@@ -122,7 +129,7 @@ class MtpCacheByteEstimate:
 
 @dataclass(frozen=True)
 class MtpTwoCapDecision:
-    """Two-Cap UMA gate decision for allocating a Qwen4 MTP draft cache."""
+    """Two-Cap UMA gate decision for allocating a Qwen4 MTP draft cache (`fs-mwzc`)."""
 
     allow_mtp: bool
     bucket_gb: int
@@ -224,8 +231,9 @@ def estimate_mtp_cache_bytes(
     bf16_window: bool | None = None,
     n_sinks: int = 8,
     n_hot: int = 32,
+    metal_32b_available: bool = True,
 ) -> MtpCacheByteEstimate:
-    """Estimate exact QSA cache byte allocation matching `BatchQSAKVCache` layout."""
+    """Estimate exact QSA cache byte allocation matching `BatchQSAKVCache` layout (`fs-mwzc`)."""
     cap = _require_non_bool_int(capacity, "capacity")
     b = _require_non_bool_int(batch_size, "batch_size")
     h_kv = (
@@ -258,8 +266,10 @@ def estimate_mtp_cache_bytes(
         or (kv_mode == "q4_quarot" and (gs != 64 or hd % 64 != 0))
     ):
         raise ValueError(f"invalid QSA KV quantization: kv_mode={kv_mode!r}, group_size={gs}")
-    if indexer_mode != "bf16":
+    if indexer_mode not in ("bf16", "rb2_112_32b", "composed_jensen_32b"):
         raise ValueError(f"invalid QSA indexer_mode {indexer_mode!r}")
+    if indexer_mode != "bf16" and d_idx != 128:
+        raise ValueError("32B QSA indexer requires index_head_dim=128")
     if index_tail_ring is not None:
         ring = _require_non_bool_int(index_tail_ring, "index_tail_ring")
         if ring < ratio or ring % ratio != 0:
@@ -280,7 +290,8 @@ def estimate_mtp_cache_bytes(
     kv_bytes = 2 * b * cap * h_kv * kv_per_head_tok
 
     has_window = (kv_mode == "q4_quarot") if bf16_window is None else bool(bf16_window and kv_mode != "bf16")
-    bf16_window_bytes = 2 * b * (eff_sinks + eff_hot) * h_kv * hd * elem if has_window else 0
+    eff_hot_cap = 64 if (has_window and b == 1 and eff_hot == 32) else eff_hot
+    bf16_window_bytes = 2 * b * (eff_sinks + eff_hot_cap) * h_kv * hd * elem if has_window else 0
 
     idx_cap = ring if (ring is not None and cap > ring) else cap
     index_keys_bytes = b * idx_cap * d_idx * elem
@@ -288,8 +299,18 @@ def estimate_mtp_cache_bytes(
 
     n_blocks = cap // ratio
     full_pooled_bf16 = b * n_blocks * d_idx * elem
-    pooled_keys_bytes = full_pooled_bf16
-    transient_pooled_bf16_bytes = 0
+    drop_pooled = bool(indexer_mode != "bf16" and metal_32b_available)
+    if drop_pooled:
+        pooled_keys_bytes = 0
+        transient_pooled_bf16_bytes = (
+            full_pooled_bf16 if (indexer_transient_bf16_prefill and b == 1) else 0
+        )
+    else:
+        pooled_keys_bytes = full_pooled_bf16
+        transient_pooled_bf16_bytes = 0
+    indexer_32b_bytes = (
+        b * n_blocks * _INDEXER_32B_BYTES_PER_BLOCK if indexer_mode != "bf16" else 0
+    )
     return MtpCacheByteEstimate(
         kv_bytes=kv_bytes,
         bf16_window_bytes=bf16_window_bytes,
@@ -297,6 +318,7 @@ def estimate_mtp_cache_bytes(
         positions_bytes=positions_bytes,
         pooled_keys_bytes=pooled_keys_bytes,
         transient_pooled_bf16_bytes=transient_pooled_bf16_bytes,
+        indexer_32b_bytes=indexer_32b_bytes,
     )
 
 
@@ -391,6 +413,7 @@ def check_mtp_two_cap(
     host_bytes: int | None = None,
     policy_fraction: float = 0.78,
     wired_limit_bytes: int | None = None,
+    metal_32b_available: bool | None = None,
     include_transient_prefill: bool = True,
 ) -> MtpTwoCapDecision | None:
     """Auto-gate MTP draft-cache allocation against the active host/bucket Two-Cap ceiling.
@@ -399,6 +422,11 @@ def check_mtp_two_cap(
     be determined. Non-canonical RAM sizes (e.g. `64 GiB`) are bounded by
     `wired_policy_bytes` without artificially clamping to the `48 GB` bucket.
     """
+    eff_metal = (
+        bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+        if metal_32b_available is None
+        else bool(metal_32b_available)
+    )
     mtp_cap = max(_require_non_bool_int(capacity, "capacity"), 16)
     mtp_est = estimate_mtp_cache_bytes(
         mtp_cap,
@@ -408,6 +436,7 @@ def check_mtp_two_cap(
         kv_mode=kv_mode,
         indexer_mode=indexer_mode,
         indexer_transient_bf16_prefill=indexer_transient_bf16_prefill,
+        metal_32b_available=eff_metal,
     )
     if target_bytes is not None:
         eff_target = _require_non_bool_int(target_bytes, "target_bytes")
@@ -426,6 +455,7 @@ def check_mtp_two_cap(
                     kv_mode=kv_mode,
                     indexer_mode=indexer_mode,
                     indexer_transient_bf16_prefill=indexer_transient_bf16_prefill,
+                    metal_32b_available=eff_metal,
                 )
                 eff_target += n_qsa * (
                     per_layer.peak_bytes if include_transient_prefill else per_layer.steady_bytes
@@ -494,6 +524,16 @@ def mtp_cache_kwargs_from_target(
     for entry in layers:
         if isinstance(entry, BatchQSAKVCache):
             out: dict[str, Any] = {"kv_mode": str(entry.kv_mode)}
+            indexer_mode = str(entry.indexer_mode)
+            if indexer_mode != "bf16":
+                out["indexer_mode"] = indexer_mode
+                out["indexer_jensen_beta"] = entry.indexer_jensen_beta
+                out["indexer_seed"] = entry.indexer_seed
+                out["indexer_transient_bf16_prefill"] = bool(
+                    getattr(entry, "_transient_bf16_prefill_init", False)
+                    if indexer_transient_bf16_prefill is None
+                    else indexer_transient_bf16_prefill
+                )
             return out
     return {}
 
@@ -548,7 +588,9 @@ def recommended_mtp_draft_k(
     or allocating draft caches:
     - `B != 1`: returns `0` immediately (auto-bypassed to avoid 256-expert MoE verify fan-out).
     - `B == 1` on Apple10+ NAX (M5): `K = 3` (prose & constrained JSON).
-    - `B == 1` on positively identified Apple9 (M4): `K = 4` (prose) / `K = 3` (JSON).
+    - `B == 1` on positively identified Apple9 (M4): `K = 3` (prose & constrained JSON;
+      calibrated on M4 Pro Qwen4-35B-A3B oQ4e two_sync_staged to avoid `T=5` 256E MoE
+      verify fan-out when `k4` acceptance is ~0%, `fs-riwi`).
     - Unknown / unsupported host: `0` (false NAX never implies M4).
     """
     if int(batch_size) != 1:
@@ -559,7 +601,7 @@ def recommended_mtp_draft_k(
     if apple10_nax is None and supports_apple10_nax(info):
         return 3
     if _is_apple9(info):
-        return 3 if has_grammar else 4
+        return 3
     return 0
 
 
@@ -576,6 +618,45 @@ def _resolve_model_codec_metadata(model: Any) -> tuple[str | None, str | None]:
                 return stripped
         return None
 
+    omx = getattr(cfg, "omx_xort", None)
+    if isinstance(omx, Mapping):
+        hot_format = _non_empty_str(omx.get("hot_format"))
+        codec = (
+            _non_empty_str(omx.get("cold_format"))
+            or _non_empty_str(omx.get("codec"))
+            or _non_empty_str(omx.get("cold_codec"))
+        )
+        if codec is None:
+            omx_fmt = _non_empty_str(omx.get("format"))
+            if (omx_fmt is not None and omx_fmt.lower() == "omx_xort_v1") or (
+                omx.get("xort_L") is not None
+            ):
+                codec = "xort_g128"
+    if codec is None:
+        xort_stats = getattr(model, "_xort_load_stats", None)
+        if isinstance(xort_stats, Mapping):
+            codec = _non_empty_str(xort_stats.get("codec"))
+    if codec is None:
+        l5_stats = getattr(model, "_l5_load_stats", None)
+        if isinstance(l5_stats, Mapping):
+            codec = _non_empty_str(l5_stats.get("codec"))
+            if codec is None:
+                box_bits = l5_stats.get("box_bits")
+                if box_bits is not None:
+                    if (
+                        isinstance(box_bits, (int, np.integer))
+                        and not isinstance(box_bits, (bool, np.bool_))
+                        and int(box_bits) > 0
+                    ):
+                        codec = f"l5_box_{max(1, int(box_bits) - 1)}bpw"
+                else:
+                    cnt = l5_stats.get("loaded_l5_layer_count")
+                    if (
+                        isinstance(cnt, (int, np.integer))
+                        and not isinstance(cnt, (bool, np.bool_))
+                        and int(cnt) > 0
+                    ):
+                        codec = "l5_box_g64"
     if codec is None:
         quant = getattr(cfg, "quantization", None)
         if isinstance(quant, Mapping):
@@ -604,6 +685,7 @@ def recommended_mtp_breaker_config(
     hot_format: str | None = None,
     k_cfg: int | None = None,
     dram_bw_gbs: float | None = None,
+    is_moe: bool = False,
     reprobe_after_tokens: int | None = DEFAULT_REPROBE_AFTER_TOKENS,
     probe_rounds: int = 2,
     probe_draft_k: int | None = None,
@@ -611,7 +693,7 @@ def recommended_mtp_breaker_config(
     max_reprobe_after_tokens: int | None = None,
     min_probe_tokens_per_round: float | None = None,
 ) -> MtpCircuitBreakerConfig:
-    """Return chip-, mode-, replay-, codec-, horizon-, and BW-aware breaker thresholds for `auto` MTP."""
+    """Return chip-, mode-, replay-, codec-, horizon-, BW-, and MoE-aware breaker thresholds for `auto` MTP."""
     return _shared_recommended_mtp_breaker_config(
         has_grammar=has_grammar,
         single_submission=single_submission,
@@ -622,6 +704,7 @@ def recommended_mtp_breaker_config(
         hot_format=hot_format,
         k_cfg=k_cfg,
         dram_bw_gbs=dram_bw_gbs,
+        is_moe=is_moe,
         reprobe_after_tokens=reprobe_after_tokens,
         probe_rounds=probe_rounds,
         probe_draft_k=probe_draft_k,
@@ -632,7 +715,13 @@ def recommended_mtp_breaker_config(
 
 
 def can_use_single_submission_mtp(model: Qwen4LanguageModel) -> bool:
-    """True iff every active PLE table supports device-side lookup with zero host token read."""
+    """True iff token embeddings and every active PLE table support device-side lookup with zero host token read."""
+    embed = getattr(model, "embed_tokens", None)
+    if isinstance(embed, MMapEmbeddingTable):
+        return False
+    if embed is not None and hasattr(embed, "is_device_readable"):
+        if not bool(getattr(embed, "is_device_readable", False)):
+            return False
     ple_layers = [
         i
         for i, layer in enumerate(model.layers)
@@ -647,6 +736,52 @@ def can_use_single_submission_mtp(model: Qwen4LanguageModel) -> bool:
     )
 
 
+def _embed_model_tokens(
+    model: Any,
+    tokens: mx.array,
+    *,
+    host_token_ids: np.ndarray | Sequence[int] | None = None,
+) -> mx.array:
+    """Embed `tokens` via `model._embed_tokens(..., host_token_ids=...)` with safe mock fallback."""
+    embed_fn = getattr(model, "_embed_tokens", None)
+    if callable(embed_fn):
+        return embed_fn(tokens, host_token_ids=host_token_ids)
+    if host_token_ids is not None and isinstance(
+        getattr(model, "embed_tokens", None), MMapEmbeddingTable
+    ):
+        return model.embed_tokens(tokens, host_token_ids=host_token_ids)
+    return model.embed_tokens(tokens)
+
+
+def _call_mtp_step(
+    model: Any,
+    emb: mx.array,
+    streams: mx.array,
+    cache: Any,
+    rot_pos: int,
+) -> tuple[mx.array, mx.array]:
+    """Invoke `model.mtp` for a `T == 1` step, eliding `position_ids` strictly on verified fast-B1 paths."""
+    mtp = model.mtp
+    rot_i = int(rot_pos)
+    if (
+        type(mtp) is Qwen4MTPModule
+        and isinstance(cache, BatchQSAKVCache)
+        and int(cache.left_padding[0]) == 0
+        and rot_i
+        == int(cache.offsets[0])
+        + int(getattr(cache, "shared_prefix_len", 0))
+        + int(getattr(cache, "rope_offset_delta", 0))
+        and mtp.can_use_fast_b1(emb, streams, cache)
+    ):
+        return mtp(emb, streams, cache=cache, position_ids=None)
+    return mtp(
+        emb,
+        streams,
+        cache=cache,
+        position_ids=mx.array([[rot_i]], dtype=mx.int32),
+    )
+
+
 class _MtpDraftTracker:
     """Manage MTP QSA physical/rotary offsets, warmup pairs, bounded `LazyMtpCatchupTracker`, and atomic rollback."""
 
@@ -658,6 +793,8 @@ class _MtpDraftTracker:
         max_pending_catchup: int = 64,
         kv_mode: str = "bf16",
         indexer_mode: str = "bf16",
+        indexer_jensen_beta: float | None = None,
+        indexer_seed: int | None = None,
         indexer_transient_bf16_prefill: bool = False,
     ) -> None:
         if model.mtp is None:
@@ -676,6 +813,8 @@ class _MtpDraftTracker:
         for name, (val, default_val) in (
             ("kv_mode", (kv_mode, "bf16")),
             ("indexer_mode", (indexer_mode, "bf16")),
+            ("indexer_jensen_beta", (indexer_jensen_beta, None)),
+            ("indexer_seed", (indexer_seed, None)),
             ("indexer_transient_bf16_prefill", (bool(indexer_transient_bf16_prefill), False)),
         ):
             if val != default_val or _accepts_kwarg(make_cache_fn, name):
@@ -748,12 +887,18 @@ class _MtpDraftTracker:
         t = len(token_ids)
         if t <= 0:
             return
-        tok_mx = mx.array([list(token_ids)], dtype=mx.int32)
-        emb = self.model.embed_tokens(tok_mx)
-        pos_mx = mx.arange(
-            int(start_rotary_pos), int(start_rotary_pos) + t, dtype=mx.int32
-        )[None, :]
-        self.model.mtp(emb, target_streams, cache=self.cache, position_ids=pos_mx)
+        tok_np = np.asarray([list(token_ids)], dtype=np.int32)
+        tok_mx = mx.array(tok_np, dtype=mx.int32)
+        emb = _embed_model_tokens(self.model, tok_mx, host_token_ids=tok_np)
+        if t == 1:
+            _call_mtp_step(
+                self.model, emb, target_streams, self.cache, int(start_rotary_pos)
+            )
+        else:
+            pos_mx = mx.arange(
+                int(start_rotary_pos), int(start_rotary_pos) + t, dtype=mx.int32
+            )[None, :]
+            self.model.mtp(emb, target_streams, cache=self.cache, position_ids=pos_mx)
 
     def warm_chunk_embeds(
         self,
@@ -787,10 +932,18 @@ class _MtpDraftTracker:
         async_eval: bool = False,
     ) -> None:
         pre_phys = int(self.cache.offsets[0])
-        pos_mx = mx.array([positions], dtype=mx.int32)
         try:
-            emb = self.model.embed_tokens(mx.array([toks], dtype=mx.int32))
-            res = self.model.mtp(emb, streams, cache=self.cache, position_ids=pos_mx)
+            tok_np = np.asarray([toks], dtype=np.int32)
+            emb = _embed_model_tokens(
+                self.model, mx.array(tok_np, dtype=mx.int32), host_token_ids=tok_np
+            )
+            if len(toks) == 1:
+                res = _call_mtp_step(
+                    self.model, emb, streams, self.cache, int(positions[0])
+                )
+            else:
+                pos_mx = mx.array([positions], dtype=mx.int32)
+                res = self.model.mtp(emb, streams, cache=self.cache, position_ids=pos_mx)
             if async_eval:
                 out_h = res[1] if isinstance(res, tuple) and len(res) >= 2 else res
                 if isinstance(out_h, mx.array):
@@ -1090,8 +1243,11 @@ def _iter_decode_mtp(
         stop_ids = state.stop_ids
         cache = state.cache
         if deferred_replay is None:
+            # fs-9sq4: keep B=1 FP32/BF16 on exact_order=True (100% baseline B=1 throughput & 0.0 ULP);
+            # auto-enable deferred ReplaySSM on RAM-constrained quantized GDN states (int8_ef4/int8_blk32)
+            # to eliminate per-round requantization drift across MTP verify/rollback cycles.
             eff_deferred_replay = any(
-                getattr(lc, "state_mode", None) == "int8_blk32"
+                getattr(lc, "state_mode", None) in ("int8_blk32", "int8_ef4")
                 for lc in cache.layers
             )
         else:
@@ -1113,6 +1269,11 @@ def _iter_decode_mtp(
             if helper is not None
             else ("single_submission" if single_sub else "two_sync_staged")
         )
+        det_mode = bool(getattr(engine, "deterministic", False))
+        if det_mode:
+            adaptive_circuit_breaker = False
+            breaker_config = None
+            suffix_drafter = None
         breaker: _MtpCircuitBreaker | None = None
         if adaptive_circuit_breaker or breaker_config is not None:
             if breaker_config is not None:
@@ -1128,6 +1289,7 @@ def _iter_decode_mtp(
                     codec=model_codec,
                     hot_format=model_hot_format,
                     k_cfg=k_cfg,
+                    is_moe=True,
                 )
             breaker = _MtpCircuitBreaker(eff_breaker_cfg)
 
@@ -1141,6 +1303,7 @@ def _iter_decode_mtp(
 
         mtp_stats: dict[str, Any] = {
             "mode": mode,
+            "deterministic": det_mode,
             "single_submission": bool(helper is None and single_sub),
             "draft_k": k_cfg,
             "rounds": 0,
@@ -1222,7 +1385,17 @@ def _iter_decode_mtp(
             ):
                 reason = "no_valid_token"
             elif picked_0 in stop_ids:
-                reason = _stop_reason(state, picked_0)
+                raw_stop = _stop_reason(state, picked_0)
+                reason = (
+                    resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(output),
+                        max_tokens=len(output) + max(0, remaining),
+                        hit_eos=True,
+                    )
+                    if (matcher is not None and raw_stop == "stop")
+                    else raw_stop
+                )
             elif matcher is not None and not consume_tokens_non_poisoning(
                 matcher, [picked_0], allow_guard_fail_open=True, vocab_size=vsz_m0
             ):
@@ -1235,23 +1408,25 @@ def _iter_decode_mtp(
                 ):
                     reason = "loop"
                 elif matcher is not None and matcher.is_stopped():
-                    reason = "stop"
-                elif remaining <= 0:
-                    reason = (
-                        "stop"
-                        if (matcher is not None and matcher.is_accepting())
-                        else "length"
+                    reason = resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(output),
+                        max_tokens=len(output) + max(0, remaining),
+                        hit_eos=False,
                     )
+                elif remaining <= 0:
+                    reason = "stop" if grammar_is_clean_stop(matcher) else "length"
                 else:
                     anchor = int(picked_0)
-        elif matcher is not None and (matcher.is_stopped() or matcher.is_accepting()):
+        elif grammar_is_clean_stop(matcher) and (
+            helper is None or len(output) >= len(helper.upfront_ff)
+        ):
             reason = "stop"
 
         if anchor is None:
             if (
                 reason == "length"
-                and matcher is not None
-                and matcher.is_accepting()
+                and grammar_is_clean_stop(matcher)
                 and (helper is None or len(output) >= len(helper.upfront_ff))
             ):
                 reason = "stop"
@@ -1511,7 +1686,12 @@ def _iter_decode_mtp(
                 suffix_drafter.begin_request(suffix_ctx)
             while remaining > 0:
                 if matcher is not None and matcher.is_stopped():
-                    reason = "stop"
+                    reason = resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(output),
+                        max_tokens=len(output) + max(0, remaining),
+                        hit_eos=False,
+                    )
                     break
 
                 if breaker_handoff:
@@ -1522,14 +1702,23 @@ def _iter_decode_mtp(
                     if can_reprobe and not supports_return_streams:
                         mtp_exhausted = True
                     pos_matches_cache = all(
-                        int(lc.offsets[0]) == p and int(lc.left_padding[0]) == 0
+                        int(lc.offsets[0])
+                        + int(getattr(lc, "shared_prefix_len", 0))
+                        + int(getattr(lc, "rope_offset_delta", 0))
+                        == p
+                        and int(lc.left_padding[0]) == 0
                         for lc in cache.layers
                         if isinstance(lc, BatchQSAKVCache)
                     )
                     replay_flushed = False
                     while remaining > 0:
                         if matcher is not None and matcher.is_stopped():
-                            reason = "stop"
+                            reason = resolve_grammar_termination(
+                                matcher,
+                                emitted_len=len(output),
+                                max_tokens=len(output) + max(0, remaining),
+                                hit_eos=False,
+                            )
                             break
                         suffix_standby = bool(
                             suffix_drafter is not None
@@ -2031,19 +2220,22 @@ def _iter_decode_mtp(
                         else:
                             n_draft = k_eff
                             max_lq_observed = max(max_lq_observed, 1 + n_draft)
-                            cur_tok_mx = mx.array([[anchor]], dtype=mx.int32)
+                            cur_host_ids: np.ndarray | None = np.asarray([[anchor]], dtype=np.int32)
+                            cur_tok_mx = mx.array(cur_host_ids, dtype=mx.int32)
                             cur_streams = seed_streams
                             draft_toks_mx: list[mx.array] = []
                             for j in range(n_draft):
-                                pos_j = mx.array([[p - 1 + j]], dtype=mx.int32)
-                                emb_j = model.embed_tokens(cur_tok_mx)
-                                d_mixed, cur_streams = model.mtp(
-                                    emb_j,
-                                    cur_streams,
-                                    cache=tracker.cache,
-                                    position_ids=pos_j,
+                                emb_j = _embed_model_tokens(
+                                    model, cur_tok_mx, host_token_ids=cur_host_ids
                                 )
-                                act_idx = lm_head_argmax_rows(d_mixed, model.lm_head)
+                                d_mixed, cur_streams = _call_mtp_step(
+                                    model, emb_j, cur_streams, tracker.cache, p - 1 + j
+                                )
+                                act_idx = (
+                                    model.lm_head.argmax_rows(d_mixed)
+                                    if isinstance(model.lm_head, ColdLMHeadWrapper)
+                                    else lm_head_argmax_rows(d_mixed, model.lm_head)
+                                )
                                 safe_idx = mx.maximum(
                                     act_idx, mx.array(0, dtype=mx.int32)
                                 )
@@ -2059,6 +2251,7 @@ def _iter_decode_mtp(
                                 )
                                 draft_toks_mx.append(draft_tok_mx)
                                 cur_tok_mx = orig_tok
+                                cur_host_ids = None
                             drafts_mx = mx.concatenate(draft_toks_mx, axis=1)  # [1, K]
                             pos_verify = mx.arange(
                                 p, p + n_draft + 1, dtype=mx.int32
@@ -2258,34 +2451,42 @@ def _iter_decode_mtp(
                             cur_streams = seed_streams
                             # Teacher-force any multi-token pending FF anchor prefix through MTP cache.
                             for p_idx in range(m_pend - 1):
-                                pos_p = mx.array([[p - 1 + p_idx]], dtype=mx.int32)
-                                emb_p = model.embed_tokens(
-                                    mx.array([[pending_tokens[p_idx]]], dtype=mx.int32)
+                                pend_np = np.asarray([[pending_tokens[p_idx]]], dtype=np.int32)
+                                emb_p = _embed_model_tokens(
+                                    model,
+                                    mx.array(pend_np, dtype=mx.int32),
+                                    host_token_ids=pend_np,
                                 )
-                                _, cur_streams = model.mtp(
+                                _, cur_streams = _call_mtp_step(
+                                    model,
                                     emb_p,
                                     cur_streams,
-                                    cache=tracker.cache,
-                                    position_ids=pos_p,
+                                    tracker.cache,
+                                    p - 1 + p_idx,
                                 )
-                            cur_tok_mx = mx.array(
-                                [[pending_tokens[-1]]], dtype=mx.int32
+                            cur_host_ids = np.asarray(
+                                [[pending_tokens[-1]]], dtype=np.int32
                             )
+                            cur_tok_mx = mx.array(cur_host_ids, dtype=mx.int32)
                             top_m = min(_TOP_M_CONSTRAINED, model.lm_head.size)
                             cands_list: list[mx.array] = []
                             for j in range(k_eff):
-                                pos_j = mx.array(
-                                    [[p - 1 + (m_pend - 1) + j]], dtype=mx.int32
+                                emb_j = _embed_model_tokens(
+                                    model, cur_tok_mx, host_token_ids=cur_host_ids
                                 )
-                                emb_j = model.embed_tokens(cur_tok_mx)
-                                d_mixed, cur_streams = model.mtp(
+                                d_mixed, cur_streams = _call_mtp_step(
+                                    model,
                                     emb_j,
                                     cur_streams,
-                                    cache=tracker.cache,
-                                    position_ids=pos_j,
+                                    tracker.cache,
+                                    p - 1 + (m_pend - 1) + j,
                                 )
-                                top_act = lm_head_topk_row(
-                                    d_mixed[0, 0], model.lm_head, k=top_m
+                                top_act = (
+                                    model.lm_head.topk_row(d_mixed[0, 0], k=top_m)
+                                    if isinstance(model.lm_head, ColdLMHeadWrapper)
+                                    else lm_head_topk_row(
+                                        d_mixed[0, 0], model.lm_head, k=top_m
+                                    )
                                 )
                                 top_orig = (
                                     top_act
@@ -2294,6 +2495,7 @@ def _iter_decode_mtp(
                                 )
                                 cands_list.append(top_orig)
                                 cur_tok_mx = top_orig[0:1].reshape(1, 1)
+                                cur_host_ids = None
                             cands_mx = mx.stack(cands_list, axis=0)[
                                 None, :, :
                             ]  # [1, K, top_m]
@@ -2450,8 +2652,7 @@ def _iter_decode_mtp(
 
         if (
             reason == "length"
-            and matcher is not None
-            and matcher.is_accepting()
+            and grammar_is_clean_stop(matcher)
             and (helper is None or len(output) >= len(helper.upfront_ff))
         ):
             reason = "stop"
@@ -2550,6 +2751,15 @@ def _choose_verify_row(
     )
     if penalties and (argmax_idx < 0 or orig_id in penalties):
         mtp_stats["penalty_fallbacks"] += 1
+        if argmax_idx >= 0 and getattr(engine.model, "sample_indices", None) is None:
+            fast_idx = _try_cold_loop_breaker_argmax_1d(
+                getattr(engine.model, "lm_head", None),
+                mixed_row.reshape(-1),
+                penalties,
+                engine.old_to_new,
+            )
+            if fast_idx is not None:
+                return int(engine.new_to_old[fast_idx])
         row_logits = engine.model.lm_head(mixed_row.reshape(-1))
         _, adj_idx = apply_loop_breaker_penalties_1d(
             np.asarray(row_logits.astype(mx.float32)),

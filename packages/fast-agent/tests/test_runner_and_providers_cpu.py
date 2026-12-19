@@ -652,3 +652,52 @@ def test_version_manager_links_keep_runtime_and_doctor_reports_failures(tmp_path
     providers = json.loads(capsys.readouterr().out)["providers"]
     assert providers["codex"]["ok"] and providers["codex"]["version"] == "sibling-runtime"
     assert not providers["claude"]["ok"] and "42" in providers["claude"]["error"]
+
+
+def test_agy_command_builder_and_stream_json_parser(tmp_path: Path) -> None:
+    from fast_agent.providers import build_agy_command, parse_agy_stream_json
+
+    req = ProviderRequest(
+        node_id="E01",
+        lane_id="L0",
+        role="review",
+        role_config=RoleConfig(
+            provider=ProviderKind.AGY,
+            model="gemini-4-neon-xhigh",
+            effort=EffortLevel.XHIGH,
+            mode=PermissionMode.READ_ONLY,
+        ),
+        repo_dir=tmp_path,
+        run_dir=tmp_path / "run",
+        node_dir=tmp_path / "run" / "E01",
+        prompt_text="Review E01 carefully.",
+        log_file=tmp_path / "run" / "E01" / "review.log",
+        timeout_s=300,
+        resume_session="conv-123",
+        add_dirs=(tmp_path / "run",),
+    )
+    cmd = build_agy_command(req, binary=Path("/usr/local/bin/agy"))
+    assert "--output-format" in cmd and "stream-json" in cmd
+    assert "--disable-slash-commands" in cmd
+    assert "--dangerously-skip-permissions" in cmd
+    assert "--model" in cmd and "gemini-4-neon-xhigh" in cmd
+    assert "--effort" in cmd and "xhigh" in cmd
+    assert "--resume" in cmd and "conv-123" in cmd
+    assert "--print=Review E01 carefully." in cmd
+
+    stream = "\n".join(
+        [
+            '{"event":"init","conversation_id":"conv-123","init":{"model":"gemini-4-neon-xhigh"}}',
+            '{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"PASS_OK","num_turns":2,"usage":{"input_tokens":100,"cache_read_tokens":80}}}',
+        ]
+    )
+    sid, text, usage = parse_agy_stream_json(stream)
+    assert sid == "conv-123"
+    assert text == "PASS_OK"
+    assert usage["cache_read_tokens"] == 80
+    assert not usage.get("is_error")
+
+    err_stream = '{"event":"result","result":{"conversation_id":"conv-123","status":"ERROR","response":"boom"}}'
+    _, err_text, err_usage = parse_agy_stream_json(err_stream)
+    assert err_text == ""
+    assert err_usage.get("is_error") is True

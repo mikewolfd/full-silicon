@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 import json
+from types import SimpleNamespace
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -17,6 +18,8 @@ from fast_qwen4 import (
 from fast_qwen4.cli import _validate_common_args, build_parser
 from fast_qwen4.expert_offload import (
     DEFAULT_24GB_OFFLOAD_RATIO,
+    DEFAULT_LFU_DECAY,
+    ExpertOffloadPool,
     select_hot_expert_ids,
     slab_capacity_for_ratio,
 )
@@ -358,10 +361,170 @@ def test_offload_slab_shrinks_active_memory(tmp_path):
 
 def test_cli_cold_expert_offload_validation():
     parser = build_parser()
-    for val in ("auto", "off", "0.0", "0.20", "0.50", "0.75"):
+    for val in ("auto", "off", "0.0", "0.20", "0.50", "0.75", "0.8", "1.0"):
         args = parser.parse_args(["generate", "hi", "--cold-expert-offload", val])
         _validate_common_args(args)
-    for bad in ("0.8", "-0.1", "invalid"):
+    for bad in ("1.01", "-0.1", "invalid"):
         args = parser.parse_args(["generate", "hi", "--cold-expert-offload", bad])
         with pytest.raises(ValueError):
             _validate_common_args(args)
+
+
+def test_default_lfu_decay_and_validation(tmp_path):
+    assert DEFAULT_LFU_DECAY == 0.970
+
+    with ExpertOffloadPool() as default_pool:
+        assert default_pool.eviction_policy == "decaying_lfu"
+        assert default_pool.lfu_decay == 0.970
+
+    # Explicit overrides remain configurable across (0.0, 1.0].
+    for valid_decay in (0.5, 0.970, 0.995, 1.0):
+        with ExpertOffloadPool(lfu_decay=valid_decay) as pool:
+            assert pool.lfu_decay == pytest.approx(valid_decay)
+
+    # Default model-loaded offload pool and layer stores inherit DEFAULT_LFU_DECAY.
+    cfg = _tiny_cfg(num_experts=16, top_k=4)
+    _save_synthetic_checkpoint(tmp_path, cfg, layout="split_stacked", quantized=True)
+    offloaded = load_qwen4_model(tmp_path, cold_expert_offload_ratio=0.50)
+    try:
+        pool = offloaded._expert_offload_pool
+        assert pool is not None
+        assert pool.lfu_decay == 0.970
+        for store in pool.layers.values():
+            assert store._lfu_decay == 0.970
+    finally:
+        offloaded.close()
+
+    # Fail-closed validation on out-of-range, non-finite, bool, and non-numeric values.
+    for bad_decay in (
+        0.0,
+        -0.1,
+        1.01,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        None,
+        "bad",
+    ):
+        with pytest.raises(ValueError, match="lfu_decay"):
+            ExpertOffloadPool(lfu_decay=bad_decay)  # type: ignore[arg-type]
+
+
+def test_lfu_decay_phase_shift_adapts_faster_and_retains_shared_hot(tmp_path):
+    """Non-stationary domain shift: default 0.970 cuts misses vs legacy 0.995 and protects shared hot experts vs LRU."""
+    num_experts = 64
+    slab_capacity = 16
+    shard_path = tmp_path / "replay_experts.safetensors"
+    mx.save_safetensors(
+        str(shard_path),
+        {
+            "gate_up": mx.zeros((num_experts, 4, 4), dtype=mx.bfloat16),
+            "down": mx.zeros((num_experts, 2, 4), dtype=mx.bfloat16),
+        },
+    )
+
+    shared_hot = [0, 1, 2, 3]
+    domain_a = list(range(4, 16))   # 12 experts; shared_hot U domain_a fills slab (16)
+    domain_b = list(range(16, 26))  # 10 experts; shared_hot U domain_b = 14 <= 16
+    cold_tail = list(range(26, 64)) # 38 rotating one-off cold experts
+
+    # Phase 1: Heavy Domain-A warmup (140 steps) saturates stale Domain-A frequencies.
+    phase1_trace: list[np.ndarray] = []
+    for t in range(140):
+        sh = [shared_hot[(2 * t + j) % len(shared_hot)] for j in range(2)]
+        da = [domain_a[(4 * t + j) % len(domain_a)] for j in range(4)]
+        phase1_trace.append(np.asarray(sh + da, dtype=np.int32))
+
+    # Phase 2: Sharp shift to Domain B with periodic 3-step cold-tail bursts (160 steps).
+    phase2_trace: list[np.ndarray] = []
+    burst_end_steps: list[int] = []
+    tail_cursor = 0
+    for t in range(160):
+        cycle = t % 20
+        if cycle in (14, 15, 16):
+            # 3-step scan of 18 unique cold-tail experts (exceeds slab_capacity=16) without shared_hot.
+            step_ids = [cold_tail[(tail_cursor + j) % len(cold_tail)] for j in range(6)]
+            tail_cursor += 6
+            if cycle == 16:
+                burst_end_steps.append(t)
+        else:
+            sh = [shared_hot[(2 * t + j) % len(shared_hot)] for j in range(2)]
+            db = [domain_b[(3 * t + j) % len(domain_b)] for j in range(3)]
+            tl = [cold_tail[tail_cursor % len(cold_tail)]]
+            tail_cursor += 1
+            step_ids = sh + db + tl
+        phase2_trace.append(np.asarray(step_ids, dtype=np.int32))
+
+    class _Proj(dict):
+        spec = None
+
+    def _run_replay(
+        *, eviction_policy: str, lfu_decay: float | None = None
+    ) -> dict[str, int]:
+        pool_kwargs: dict[str, object] = {
+            "use_mmap": True,
+            "io_workers": 1,
+            "eviction_policy": eviction_policy,
+        }
+        if lfu_decay is not None:
+            pool_kwargs["lfu_decay"] = lfu_decay
+        with ExpertOffloadPool(**pool_kwargs) as pool:
+            store = pool.register_layer(
+                0,
+                num_experts=num_experts,
+                slab_capacity=slab_capacity,
+                gate_up_mode="fused_stacked",
+                gate_up_sources={"weight": (shard_path, "gate_up")},
+                down_mode="stacked",
+                down_sources={"weight": (shard_path, "down")},
+            )
+            store.allocate_and_bind_slab(
+                SimpleNamespace(gate_up_proj=_Proj(), down_proj=_Proj())
+            )
+            for step in phase1_trace:
+                store.ensure_experts(step)
+            phase1_loads = pool.experts_loaded
+
+            stale_cleared_step = len(phase2_trace)
+            shared_hot_retained_after_bursts = 0
+            for t, step in enumerate(phase2_trace):
+                store.ensure_experts(step)
+                if stale_cleared_step == len(phase2_trace) and not np.any(
+                    store.slot_of[domain_a] >= 0
+                ):
+                    stale_cleared_step = t
+                if t in burst_end_steps:
+                    shared_hot_retained_after_bursts += int(
+                        np.sum(store.slot_of[shared_hot] >= 0)
+                    )
+
+            return {
+                "phase1_loads": phase1_loads,
+                "phase2_loads": pool.experts_loaded - phase1_loads,
+                "total_loads": pool.experts_loaded,
+                "stale_cleared_step": stale_cleared_step,
+                "shared_hot_retained_after_bursts": shared_hot_retained_after_bursts,
+            }
+
+    res_default = _run_replay(eviction_policy="decaying_lfu")
+    res_legacy = _run_replay(eviction_policy="decaying_lfu", lfu_decay=0.995)
+    res_lru = _run_replay(eviction_policy="lru")
+
+    # Warmup fills the exact 16-expert Domain-A + shared-hot working set identically.
+    assert res_default["phase1_loads"] == slab_capacity
+    assert res_legacy["phase1_loads"] == slab_capacity
+    assert res_lru["phase1_loads"] == slab_capacity
+
+    # Default lfu_decay=0.970 evicts stale Domain-A experts much faster and cuts Phase-2 misses vs 0.995.
+    assert res_default["stale_cleared_step"] < res_legacy["stale_cleared_step"]
+    assert res_default["phase2_loads"] < int(0.80 * res_legacy["phase2_loads"])
+
+    # Default lfu_decay=0.970 also beats naive LRU overall and retains globally shared hot experts across tail bursts.
+    assert res_default["phase2_loads"] < res_lru["phase2_loads"]
+    max_possible_retained = len(burst_end_steps) * len(shared_hot)
+    assert res_default["shared_hot_retained_after_bursts"] == max_possible_retained
+    assert res_lru["shared_hot_retained_after_bursts"] == 0

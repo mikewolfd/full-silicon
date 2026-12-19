@@ -1,4 +1,4 @@
-"""Pure-CPU unit and regression tests for pre-reflow native header/footer stripping, short-page split headers, and 0x02 line parity."""
+"""Pure-CPU unit and regression tests for pre-reflow native header/footer stripping, short-page split headers, and 0x02 line parity (fs-ohbe)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Pure-CPU tests for archival prep parity and bounded 3-stage streaming PDF ring."""
+"""Pure-CPU tests for `fs-yc0j` archival prep parity and `fs-hrag` bounded 3-stage streaming PDF ring."""
 
 from __future__ import annotations
 
@@ -953,3 +953,401 @@ def test_finalize_stream_qwen4_multi_wave_summary_merge_and_temp_png_single_load
     assert all(not p.exists() for p in staged_paths)
     for i, r in enumerate(out_iso):
         assert r.text == (f"QWEN4_ISO:{i}" if i in flagged_set else f"ovis_page_{i}")
+
+
+@pytest.mark.parametrize("mode", ["images", "serial", "single_wave"])
+def test_vision_batch_follows_host_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """Four large pages must respect the two-worker cap on a small host."""
+    requested: list[int] = []
+    fake = _DeterministicFakeVision(set())
+
+    def dispatch(pool: Any, vision: Any, sources: Any, indices: Any, *, n_workers: int, **kwargs: Any):
+        requested.append(n_workers)
+        return [fake.recognize_image(src, page_index=i) for src, i in zip(sources, indices, strict=True)]
+
+    monkeypatch.setattr(pipeline_mod, "_default_vision_workers", lambda: 2)
+    monkeypatch.setattr(pipeline_mod, "_get_or_create_vision_pool", lambda workers: object())
+    monkeypatch.setattr(pipeline_mod, "_run_vision_batch_shm", dispatch)
+    pipe = AutoOCRPipeline(
+        backend="apple-vision", deskew="off", normalize_faded_scans=False, strip_headers_footers=False,
+    )
+    if mode == "images":
+        with Image.new("RGB", (800, 800), "white") as image:
+            results = pipe.ocr_images([image] * 4, batch_size=4)
+    else:
+        path = _write_synthetic_pdf(tmp_path / "four.pdf", 4, w_px=800, h_px=800)
+        results = pipe.ocr_pdf(
+            path, dpi=150, batch_size=4, use_native_text=False, stream_pdf=mode == "single_wave",
+        )
+        if mode == "single_wave":
+            assert pipe.last_pdf_stream_stats["reason"] == "single_wave_bypass"
+    assert requested == [2]
+    assert [r.page_index for r in results] == list(range(4))
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_stuck_private_slots_detach_only_matching_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool,
+) -> None:
+    """A private slot ring can still be using the cached pool when a worker hangs."""
+    path = _write_synthetic_pdf(tmp_path / "stuck.pdf", 6)
+    replacement = object()
+    busy: Future[OCRResult] = Future()
+    assert busy.set_running_or_notify_cancel()
+    shutdown = []
+
+    class StuckPool:
+        def submit(self, fn: Any, task: tuple[Any, ...]) -> Future[OCRResult]:
+            if task[7] == 0:
+                return busy
+            if replaced:
+                pipeline_mod._VISION_POOL = replacement  # type: ignore[assignment]
+            failed: Future[OCRResult] = Future()
+            failed.set_exception(RuntimeError("Vision worker failed"))
+            return failed
+
+        def shutdown(self, *, wait: bool, cancel_futures: bool) -> None:
+            shutdown.append((wait, cancel_futures))
+
+    pool = StuckPool()
+    wait = pipeline_mod.wait
+
+    def fast_timeout(futures: Any, *, timeout: float, **kwargs: Any):
+        return wait(futures, timeout=0 if timeout == 5.0 else timeout, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "wait", fast_timeout)
+    monkeypatch.setattr(pipeline_mod, "_default_vision_workers", lambda: 2)
+    monkeypatch.setattr(pipeline_mod, "_VISION_POOL", pool)
+    monkeypatch.setattr(pipeline_mod, "_VISION_POOL_WORKERS", 2)
+    monkeypatch.setattr(pipeline_mod, "_VISION_SHM_SLOTS_IN_USE", True)
+    monkeypatch.setattr(pipeline_mod, "_write_source_to_shm_slot", lambda *args: (None, False))
+    pipe = AutoOCRPipeline(backend="apple-vision", deskew="off", normalize_faded_scans=False)
+    with pytest.raises(RuntimeError, match="Vision worker failed"):
+        pipe.ocr_pdf(path, dpi=72, batch_size=4, use_native_text=False, stream_pdf=True)
+    assert shutdown == [(False, True)]
+    assert pipeline_mod._VISION_POOL is (replacement if replaced else None)
+    assert pipeline_mod._VISION_POOL_WORKERS == (2 if replaced else 0)
+    assert pipeline_mod._VISION_SHM_SLOTS_IN_USE  # Still owned by the other caller.
+
+
+def test_streaming_wave_preserving_immediate_clean_emission_and_vlm_slice_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`fs-4b92` Part A: leading clean pages emit immediately before wave completion while preserving exact VLM slices."""
+    n_pages = 24
+    pdf_path = _write_synthetic_pdf(tmp_path / "wave_imm.pdf", n_pages=n_pages)
+    # Wave 0 (0..7): 0,1 clean -> 2 ESC -> 3,4,5 clean -> 6 ESC -> 7 clean
+    # Wave 1 (8..15): all clean (verifies wave_pos wrap-around back to 0)
+    # Wave 2 (16..23): 16,17 clean -> 18 ESC -> 19,20,21 clean -> 22 ESC -> 23 clean
+    esc_pages = {2, 6, 18, 22}
+
+    serial_ovis = _StatefulFakeOvis()
+    res_serial = AutoOCRPipeline(
+        backend="auto",
+        vision_ocr=_DeterministicFakeVision(esc_pages),
+        ovis_engine=serial_ovis,
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=False,
+        strip_headers_footers=False,
+    ).ocr_pdf(pdf_path, dpi=72, triage_dpi=None, batch_size=8, use_native_text=False, stream_pdf=False)
+
+    opened_ids: set[int] = set()
+    closed_ids: set[int] = set()
+    orig_render = PDFiumRenderOwner.render_pages
+    orig_close = Image.Image.close
+
+    def _track_render(self: PDFiumRenderOwner, *args: Any, **kwargs: Any):
+        imgs, idxs, ms = orig_render(self, *args, **kwargs)
+        for im in imgs:
+            opened_ids.add(id(im))
+        return imgs, idxs, ms
+
+    def _track_close(self: Image.Image) -> None:
+        if id(self) in opened_ids:
+            closed_ids.add(id(self))
+        orig_close(self)
+
+    release_p1 = threading.Event()
+    release_w0_rest = threading.Event()
+    release_w1_rest = threading.Event()
+    p0_emitted_before_p1 = threading.Event()
+    p1_emitted_before_w0_rest = threading.Event()
+    p8_emitted_before_w1_rest = threading.Event()
+    timed_out: list[int] = []
+    stage1_completed: set[int] = set()
+    stage1_lock = threading.Lock()
+    fake_vis = _DeterministicFakeVision(esc_pages)
+
+    class _GatedContinuousPool:
+        def __init__(self, max_workers: int) -> None:
+            self._ex = ThreadPoolExecutor(max_workers=max_workers)
+
+        def submit(self, _fn: Any, task: tuple[Any, ...]) -> Future[OCRResult]:
+            page_idx = int(task[7])
+
+            def _run() -> OCRResult:
+                if page_idx == 1:
+                    if not release_p1.wait(timeout=5.0):
+                        timed_out.append(page_idx)
+                elif 2 <= page_idx <= 7:
+                    if not release_w0_rest.wait(timeout=5.0):
+                        timed_out.append(page_idx)
+                elif 9 <= page_idx <= 15:
+                    if not release_w1_rest.wait(timeout=5.0):
+                        timed_out.append(page_idx)
+                with stage1_lock:
+                    stage1_completed.add(page_idx)
+                with Image.new("RGB", (320, 440), "white") as dummy:
+                    return fake_vis.recognize_image(dummy, page_index=page_idx)
+
+            return self._ex.submit(_run)
+
+        def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+            self._ex.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    mock_pool = _GatedContinuousPool(2)
+    monkeypatch.setattr(PDFiumRenderOwner, "render_pages", _track_render)
+    monkeypatch.setattr(Image.Image, "close", _track_close)
+    monkeypatch.setattr(pipeline_mod, "_default_vision_workers", lambda: 2)
+    monkeypatch.setattr(pipeline_mod, "_get_or_create_vision_pool", lambda _req: mock_pool)
+    monkeypatch.setattr(pipeline_mod, "_write_source_to_shm_slot", lambda *args: (None, False))
+
+    vis = AppleVisionOCR(bands=1)
+    vis._engine = object.__new__(pipeline_mod._NativeVisionRunner)  # type: ignore[assignment]
+    stream_ovis = _StatefulFakeOvis()
+    pipe = AutoOCRPipeline(
+        backend="auto",
+        vision_ocr=vis,
+        ovis_engine=stream_ovis,
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=False,
+        strip_headers_footers=False,
+    )
+
+    emitted_order: list[int] = []
+    emitted_before_esc_done: list[int] = []
+
+    def _on_page_done(r: OCRResult) -> None:
+        pg = int(r.page_index)
+        emitted_order.append(pg)
+        with stage1_lock:
+            done_now = set(stage1_completed)
+        if pg == 0:
+            if 1 not in done_now and 2 not in done_now:
+                p0_emitted_before_p1.set()
+            release_p1.set()
+        elif pg == 1:
+            if 2 not in done_now and 7 not in done_now:
+                p1_emitted_before_w0_rest.set()
+            release_w0_rest.set()
+        elif pg in (3, 4, 5):
+            # Clean pages AFTER an escalated page in Wave 0 must NOT emit before page 2's VLM wave completes.
+            if 2 not in emitted_order:
+                emitted_before_esc_done.append(pg)
+        elif pg == 8:
+            if 9 not in done_now and 15 not in done_now:
+                p8_emitted_before_w1_rest.set()
+            release_w1_rest.set()
+
+    try:
+        res_stream = pipe.ocr_pdf(
+            pdf_path,
+            dpi=72,
+            triage_dpi=None,
+            batch_size=8,
+            use_native_text=False,
+            stream_pdf=True,
+            on_page_done=_on_page_done,
+        )
+    finally:
+        mock_pool.shutdown(wait=True)
+
+    assert not timed_out, f"Immediate emission failed; gated Stage-1 pages timed out: {timed_out}"
+    assert p0_emitted_before_p1.is_set(), "Page 0 did not emit before page 1 finished Stage-1"
+    assert p1_emitted_before_w0_rest.is_set(), "Page 1 did not emit before Wave 0 rest finished Stage-1"
+    assert p8_emitted_before_w1_rest.is_set(), "Page 8 did not emit before Wave 1 rest finished Stage-1"
+    assert not emitted_before_esc_done, f"Out-of-order emission after escalated page: {emitted_before_esc_done}"
+    assert emitted_order == list(range(n_pages))
+    assert stream_ovis.batch_calls == [[2, 6], [18, 22]] == serial_ovis.batch_calls
+    assert _sha256_markdown(res_stream) == _sha256_markdown(res_serial)
+    assert opened_ids and opened_ids == closed_ids, f"Leaked {len(opened_ids - closed_ids)} PIL images"
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 3, 4, 8, 16])
+@pytest.mark.parametrize("esc_pages", [{2, 6, 9}, {0, 3, 7}, set()])
+def test_streaming_immediate_clean_emission_partial_waves_exact_parity(
+    tmp_path: Path,
+    batch_size: int,
+    esc_pages: set[int],
+) -> None:
+    """Non-divisible page count (11p) preserves exact SHA-256, order, and VLM slices across all batch sizes."""
+    n_pages = 11
+    pdf_path = _write_synthetic_pdf(tmp_path / f"partial_b{batch_size}_{len(esc_pages)}.pdf", n_pages=n_pages)
+
+    serial_ovis = _StatefulFakeOvis()
+    res_serial = AutoOCRPipeline(
+        backend="auto",
+        vision_ocr=_DeterministicFakeVision(esc_pages),
+        ovis_engine=serial_ovis,
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=False,
+        strip_headers_footers=False,
+    ).ocr_pdf(pdf_path, dpi=72, triage_dpi=None, batch_size=batch_size, use_native_text=False, stream_pdf=False)
+
+    stream_ovis = _StatefulFakeOvis()
+    emitted: list[int] = []
+    pipe_stream = AutoOCRPipeline(
+        backend="auto",
+        vision_ocr=_DeterministicFakeVision(esc_pages),
+        ovis_engine=stream_ovis,
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=False,
+        strip_headers_footers=False,
+    )
+    res_stream = pipe_stream.ocr_pdf(
+        pdf_path,
+        dpi=72,
+        triage_dpi=None,
+        batch_size=batch_size,
+        use_native_text=False,
+        stream_pdf=True,
+        on_page_done=lambda r: emitted.append(int(r.page_index)),
+    )
+
+    assert emitted == list(range(n_pages))
+    assert _sha256_markdown(res_stream) == _sha256_markdown(res_serial)
+    assert stream_ovis.batch_calls == serial_ovis.batch_calls
+
+
+def test_streaming_immediate_clean_emission_qwen4_vis_texts_and_callback_error_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred Qwen4 keeps `all_vis_texts` aligned and callback exceptions on clean pages leak 0 PIL images."""
+    n_pages = 10
+    pdf_path = _write_synthetic_pdf(tmp_path / "qwen4_align_and_err.pdf", n_pages=n_pages)
+
+    # Subtest A: deferred Qwen4 receives aligned `vision_texts` for immediately-emitted clean + escalated pages,
+    # and an adaptively-upscaled clean page retains `adaptive_upscale_dpi`.
+    captured_vis_texts: list[list[str | None]] = []
+
+    def _spy_qwen4(
+        self: AutoOCRPipeline,
+        results: list[OCRResult],
+        sources: Sequence[Any],
+        *,
+        vision_texts: Sequence[str | None] | None = None,
+    ) -> list[OCRResult]:
+        _ = sources
+        if vision_texts is not None:
+            captured_vis_texts.append(list(vision_texts))
+        return list(results)
+
+    monkeypatch.setattr(AutoOCRPipeline, "_maybe_escalate_qwen4_pages", _spy_qwen4)
+
+    class _LoopOn6Ovis(_StatefulFakeOvis):
+        def ocr_images(self, sources: Sequence[Any], *, page_indices: Sequence[int], **kwargs: Any) -> list[OCRResult]:
+            outs = super().ocr_images(sources, page_indices=page_indices, **kwargs)
+            return [
+                replace(r, finish_reason="loop") if int(r.page_index) == 6 else replace(r, finish_reason="stop")
+                for r in outs
+            ]
+
+    class _UpscaleResolvesPage0Vision(_DeterministicFakeVision):
+        def recognize_image(
+            self,
+            source: Any,
+            *,
+            page_index: int = 0,
+            output_format: str = "markdown",
+        ) -> OCRResult:
+            im = source if isinstance(source, Image.Image) else Image.open(source)
+            if int(page_index) == 0 and im.size[0] < 350:
+                res = super().recognize_image(im, page_index=page_index, output_format=output_format)
+                assert res.analysis is not None
+                return replace(
+                    res,
+                    analysis=replace(
+                        res.analysis,
+                        line_count=50,
+                        median_line_height=0.006,
+                        needs_vlm=True,
+                        escalation_reasons=("tiny_font_scan",),
+                    ),
+                )
+            return super().recognize_image(im, page_index=page_index, output_format=output_format)
+
+    emitted_deferred: list[int] = []
+    pipe_q4 = AutoOCRPipeline(
+        backend="auto",
+        vision_ocr=_UpscaleResolvesPage0Vision({2, 6}, tiny_font_pages={0}),
+        ovis_engine=_LoopOn6Ovis(),
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=True,
+        strip_headers_footers=False,
+        escalate_qwen4=True,
+    )
+    res_q4 = pipe_q4.ocr_pdf(
+        pdf_path,
+        dpi=100,
+        batch_size=8,
+        use_native_text=False,
+        stream_pdf=True,
+        on_page_done=lambda r: emitted_deferred.append(int(r.page_index)),
+    )
+    assert emitted_deferred == list(range(n_pages))
+    assert res_q4[0].metadata.get("adaptive_upscale_dpi") is not None
+    assert len(captured_vis_texts) == 1
+    assert captured_vis_texts[0] == [f"Vision prose page {i}" for i in range(n_pages)]
+
+    # Subtest B (negative control): exception inside `on_page_done` on an immediately-emitted clean page
+    # while later escalated PIL images are already buffered in `pend_imgs` must close every PIL image cleanly.
+    opened_ids: set[int] = set()
+    closed_ids: set[int] = set()
+    orig_render = PDFiumRenderOwner.render_pages
+    orig_close = Image.Image.close
+
+    def _track_render(self: PDFiumRenderOwner, *args: Any, **kwargs: Any):
+        imgs, idxs, ms = orig_render(self, *args, **kwargs)
+        for im in imgs:
+            opened_ids.add(id(im))
+        return imgs, idxs, ms
+
+    def _track_close(self: Image.Image) -> None:
+        if id(self) in opened_ids:
+            closed_ids.add(id(self))
+        orig_close(self)
+
+    monkeypatch.setattr(PDFiumRenderOwner, "render_pages", _track_render)
+    monkeypatch.setattr(Image.Image, "close", _track_close)
+
+    pipe_err = AutoOCRPipeline(
+        backend="auto",
+        vision_ocr=_DeterministicFakeVision({2, 6}),
+        ovis_engine=_StatefulFakeOvis(),
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=False,
+        strip_headers_footers=False,
+    )
+
+    def _boom_on_p0(r: OCRResult) -> None:
+        if int(r.page_index) == 0:
+            raise RuntimeError("callback boom on clean page 0")
+
+    with pytest.raises(RuntimeError, match="callback boom on clean page 0"):
+        pipe_err.ocr_pdf(
+            pdf_path,
+            dpi=72,
+            batch_size=8,
+            use_native_text=False,
+            stream_pdf=True,
+            on_page_done=_boom_on_p0,
+        )
+    assert opened_ids and opened_ids == closed_ids, f"Leaked {len(opened_ids - closed_ids)} PIL images on callback error"

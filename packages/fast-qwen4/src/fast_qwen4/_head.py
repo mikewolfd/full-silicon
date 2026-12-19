@@ -367,6 +367,10 @@ def lm_head_argmax_rows(x: mx.array, head: HeadRows) -> mx.array:
     n_rows = b * t
     if n_rows < 1 or n_rows > 5:
         raise ValueError(f"lm_head_argmax_rows enforces 1 <= R <= 5; got R={n_rows}")
+    if not isinstance(head, HeadRows):
+        argmax_fn = getattr(head, "argmax_rows", None)
+        if callable(argmax_fn):
+            return argmax_fn(x)
     if (
         mx.default_device() == mx.gpu
         and mx.metal.is_available()
@@ -405,11 +409,348 @@ def lm_head_argmax_rows(x: mx.array, head: HeadRows) -> mx.array:
     return mx.stack(ids, axis=0).astype(mx.int32).reshape(b, t)
 
 
+_Q6_TOPK_HEADER = r"""
+inline const device uchar* _as_uchar(const device uint32_t* p) { return (const device uchar*)p; }
+inline const constant uchar* _as_uchar(const constant uint32_t* p) { return (const constant uchar*)p; }
+
+// Exact IEEE-754 BF16 order-preserving uint32 key (immune to fast-math nnan/ninf/nsz):
+// - Direct ushort bitcast of bfloat(v) shifted into upper 16 bits (zero bfloat->float round-trip)
+// - NaN (qNaN/sNaN) -> -INFINITY (0x007fffffu)
+// - -0.0 / +0.0 -> 0x80000000u
+// - Valid values span [0x007fffffu (-inf) .. 0xff800000u (+inf)]
+// - OOB sentinel uses key = 0u, id = 0x7fffffff (strictly below -INFINITY)
+inline uint _bf_to_ordered_key(float v) {
+    uint bits = uint(as_type<ushort>(bfloat(v))) << 16u;
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        bits = 0xff800000u;
+    } else if (bits == 0x80000000u) {
+        bits = 0u;
+    }
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+inline bool _topk_better(uint ka, int ia, uint kb, int ib) {
+    return (ka > kb) || (ka == kb && ia < ib);
+}
+
+inline void _bitonic_sort_sg(
+    threadgroup uint* sk,
+    threadgroup int* si,
+    uint len,
+    uint lane,
+    bool descending
+) {
+    uint half_len = len >> 1u;
+    for (uint size = 2u; size <= len; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            if (lane < half_len) {
+                uint pos = 2u * lane - (lane & (stride - 1u));
+                uint partner = pos + stride;
+                bool dir = ((pos & size) == 0u) ? descending : !descending;
+                uint ka = sk[pos];
+                int ia = si[pos];
+                uint kb = sk[partner];
+                int ib = si[partner];
+                bool a_better = _topk_better(ka, ia, kb, ib);
+                if (dir ? !a_better : a_better) {
+                    sk[pos] = kb;
+                    si[pos] = ib;
+                    sk[partner] = ka;
+                    si[partner] = ia;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+inline void _bitonic_merge64_desc_sg(
+    threadgroup uint* sk,
+    threadgroup int* si,
+    uint lane
+) {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        uint pos = 2u * lane - (lane & (stride - 1u));
+        uint partner = pos + stride;
+        uint ka = sk[pos];
+        int ia = si[pos];
+        uint kb = sk[partner];
+        int ib = si[partner];
+        if (!_topk_better(ka, ia, kb, ib)) {
+            sk[pos] = kb;
+            si[pos] = ib;
+            sk[partner] = ka;
+            si[partner] = ia;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+"""
+
+
+@lru_cache(maxsize=16)
+def _q6_g64_topk_pass1_kernel(in_dims: int):
+    """Single-weight-pass Q6_g64 64-row tiled top-k pass 1 (512 B TG SRAM, 0 B spill)."""
+    w_stride = (in_dims * 6) // 32
+    s_stride = in_dims // 64
+    return mx.fast.metal_kernel(
+        name=f"qwen4_q6_g64_topk_p1_r64_d{in_dims}",
+        input_names=["x", "weight", "scales", "biases"],
+        output_names=["tile_keys", "tile_ids"],
+        header=_Q6_TOPK_HEADER,
+        source=f"""
+            constexpr uint IN_D = {in_dims}u;
+            constexpr uint W_STRIDE = {w_stride}u;
+            constexpr uint S_STRIDE = {s_stride}u;
+            constexpr uint ROWS_PER_TILE = 64u;
+            threadgroup uint tg_keys[ROWS_PER_TILE];
+            threadgroup int tg_ids[ROWS_PER_TILE];
+            uint lane = thread_index_in_simdgroup;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint tile = threadgroup_position_in_grid.x;
+            uint first = tile * ROWS_PER_TILE;
+
+            for (uint j = sg; j < ROWS_PER_TILE; j += 8u) {{
+                uint row = first + j;
+                float acc = 0.0f;
+                if (row < ACTIVE_ROWS) {{
+                    auto w_bytes = _as_uchar(weight + (size_t)row * W_STRIDE);
+                    auto sc = scales + (size_t)row * S_STRIDE;
+                    auto bi = biases + (size_t)row * S_STRIDE;
+                    for (uint k = 0u; k < IN_D; k += 256u) {{
+                        uint elem = k + lane * 8u;
+                        uint grp = elem >> 6u;
+                        float s = float(sc[grp]);
+                        float b = float(bi[grp]);
+                        uint boff0 = (elem >> 2u) * 3u;
+                        uint v0 = uint(w_bytes[boff0])
+                                | (uint(w_bytes[boff0 + 1u]) << 8u)
+                                | (uint(w_bytes[boff0 + 2u]) << 16u);
+                        float c0 = float(v0 & 0x3Fu);
+                        float c1 = float((v0 >> 6u) & 0x3Fu);
+                        float c2 = float((v0 >> 12u) & 0x3Fu);
+                        float c3 = float((v0 >> 18u) & 0x3Fu);
+                        uint boff1 = boff0 + 3u;
+                        uint v1 = uint(w_bytes[boff1])
+                                | (uint(w_bytes[boff1 + 1u]) << 8u)
+                                | (uint(w_bytes[boff1 + 2u]) << 16u);
+                        float c4 = float(v1 & 0x3Fu);
+                        float c5 = float((v1 >> 6u) & 0x3Fu);
+                        float c6 = float((v1 >> 12u) & 0x3Fu);
+                        float c7 = float((v1 >> 18u) & 0x3Fu);
+                        auto xr = x + elem;
+                        float x0 = float(xr[0]); float x1 = float(xr[1]);
+                        float x2 = float(xr[2]); float x3 = float(xr[3]);
+                        float x4 = float(xr[4]); float x5 = float(xr[5]);
+                        float x6 = float(xr[6]); float x7 = float(xr[7]);
+                        float dot_c = (x0 * c0 + x1 * c1 + x2 * c2 + x3 * c3)
+                                    + (x4 * c4 + x5 * c5 + x6 * c6 + x7 * c7);
+                        float sum_x = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+                        acc += s * dot_c + b * sum_x;
+                    }}
+                }}
+                float total = simd_sum(acc);
+                if (lane == 0u) {{
+                    if (row < ACTIVE_ROWS) {{
+                        tg_keys[j] = _bf_to_ordered_key(total);
+                        tg_ids[j] = int(row);
+                    }} else {{
+                        tg_keys[j] = 0u;
+                        tg_ids[j] = 0x7fffffff;
+                    }}
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {{
+                _bitonic_sort_sg(tg_keys, tg_ids, 64u, lane, true);
+                if (lane < K_OUT) {{
+                    size_t out_off = (size_t)tile * (size_t)K_OUT + (size_t)lane;
+                    tile_keys[out_off] = tg_keys[lane];
+                    tile_ids[out_off] = tg_ids[lane];
+                }}
+            }}
+        """,
+    )
+
+
+@lru_cache(maxsize=4)
+def _topk_reduce_kernel():
+    """Hierarchical bitonic top-k (`1 <= K_OUT <= 32`) reduction with runtime input length."""
+    return mx.fast.metal_kernel(
+        name="qwen4_topk_reduce_pairs",
+        input_names=["in_keys", "in_ids"],
+        output_names=["out_keys", "out_ids"],
+        header=_Q6_TOPK_HEADER,
+        source=r"""
+            threadgroup uint tg_keys[512];
+            threadgroup int tg_ids[512];
+            uint lane = thread_index_in_simdgroup;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint tile = threadgroup_position_in_grid.x;
+            uint n_in = uint(in_keys_shape[0]);
+
+            threadgroup uint* sk = tg_keys + sg * 64u;
+            threadgroup int* si = tg_ids + sg * 64u;
+
+            uint sg_base = (tile * 8u + sg) * (32u * CHUNKS_PER_SG);
+            uint idx0 = sg_base + lane;
+            uint idx1 = sg_base + 32u + lane;
+            sk[lane] = (idx0 < n_in) ? in_keys[idx0] : 0u;
+            si[lane] = (idx0 < n_in) ? in_ids[idx0] : 0x7fffffff;
+            sk[32u + lane] = (idx1 < n_in) ? in_keys[idx1] : 0u;
+            si[32u + lane] = (idx1 < n_in) ? in_ids[idx1] : 0x7fffffff;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            _bitonic_sort_sg(sk, si, 64u, lane, true);
+
+            for (uint c = 2u; c < CHUNKS_PER_SG; ++c) {
+                uint idx = sg_base + c * 32u + lane;
+                sk[32u + lane] = (idx < n_in) ? in_keys[idx] : 0u;
+                si[32u + lane] = (idx < n_in) ? in_ids[idx] : 0x7fffffff;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _bitonic_sort_sg(sk + 32u, si + 32u, 32u, lane, false);
+                _bitonic_merge64_desc_sg(sk, si, lane);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg < 4u) {
+                uint partner_base = (sg + 4u) * 64u;
+                sk[32u + lane] = tg_keys[partner_base + (31u - lane)];
+                si[32u + lane] = tg_ids[partner_base + (31u - lane)];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _bitonic_merge64_desc_sg(sk, si, lane);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg < 2u) {
+                uint partner_base = (sg + 2u) * 64u;
+                sk[32u + lane] = tg_keys[partner_base + (31u - lane)];
+                si[32u + lane] = tg_ids[partner_base + (31u - lane)];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _bitonic_merge64_desc_sg(sk, si, lane);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0u) {
+                sk[32u + lane] = tg_keys[64u + (31u - lane)];
+                si[32u + lane] = tg_ids[64u + (31u - lane)];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _bitonic_merge64_desc_sg(sk, si, lane);
+                if (lane < K_OUT) {
+                    size_t out_off = (size_t)tile * (size_t)K_OUT + (size_t)lane;
+                    out_keys[out_off] = sk[lane];
+                    out_ids[out_off] = si[lane];
+                }
+            }
+        """,
+    )
+
+
+def _can_use_fused_q6_topk(row_1d: mx.array, head, eff_k: int) -> bool:
+    """Return True iff fused single-pass Q6_g64 tiled top-k (`1 <= eff_k <= 32`) is safe and exact."""
+    if (
+        mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or not isinstance(head, HeadRows)
+        or not (1 <= int(eff_k) <= 32)
+        or head.size < 1
+        or head.spec is None
+        or head.spec.get("mode") != "affine"
+        or head.spec.get("bits") != 6
+        or head.spec.get("group_size") != 64
+        or head.bias is not None
+        or head.scales is None
+        or head.biases is None
+        or head.weight.dtype != mx.uint32
+        or row_1d.dtype != mx.bfloat16
+        or head.scales.dtype != mx.bfloat16
+        or head.biases.dtype != mx.bfloat16
+        or head.weight.ndim != 2
+        or head.scales.ndim != 2
+        or head.biases.ndim != 2
+    ):
+        return False
+    h = int(row_1d.size)
+    return (
+        h >= 256
+        and h % 256 == 0
+        and int(head.weight.shape[1]) == (h * 6) // 32
+        and int(head.scales.shape[1]) == h // 64
+        and int(head.biases.shape[1]) == h // 64
+        and int(head.weight.shape[0]) >= head.size
+        and int(head.scales.shape[0]) >= head.size
+        and int(head.biases.shape[0]) >= head.size
+    )
+
+
+def _lm_head_topk_row_q6_g64(row_1d: mx.array, head: HeadRows, eff_k: int) -> mx.array:
+    """Single-weight-pass Q6_g64 64-row tiled top-`eff_k` (`1 <= eff_k <= 32`) with exact tie-break."""
+    x_flat = mx.contiguous(row_1d.reshape(-1))
+    h = int(x_flat.shape[0])
+    k_out = 1 if eff_k == 1 else (16 if eff_k <= 16 else 32)
+    tiles = (head.size + 63) // 64
+    cur_keys, cur_ids = _q6_g64_topk_pass1_kernel(h)(
+        inputs=[x_flat, head.weight, head.scales, head.biases],
+        template=[("ACTIVE_ROWS", head.size), ("K_OUT", k_out)],
+        grid=(tiles * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(tiles, k_out), (tiles, k_out)],
+        output_dtypes=[mx.uint32, mx.int32],
+    )
+    if tiles == 1:
+        ids = cur_ids.reshape(k_out)
+        return ids if eff_k == k_out else ids[:eff_k]
+
+    reduce_k = _topk_reduce_kernel()
+    n_cur = tiles * k_out
+    cur_keys = cur_keys.reshape(n_cur)
+    cur_ids = cur_ids.reshape(n_cur)
+    while True:
+        if n_cur <= 2048:
+            chunks_per_sg = 2 if n_cur <= 512 else (4 if n_cur <= 1024 else 8)
+            _, out_ids = reduce_k(
+                inputs=[cur_keys, cur_ids],
+                template=[
+                    ("K_OUT", k_out),
+                    ("CHUNKS_PER_SG", chunks_per_sg),
+                ],
+                grid=(256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(1, k_out), (1, k_out)],
+                output_dtypes=[mx.uint32, mx.int32],
+            )
+            ids = out_ids.reshape(k_out)
+            return ids if eff_k == k_out else ids[:eff_k]
+        chunks_per_sg = 4 if k_out <= 16 else 8
+        tg_span = 256 * chunks_per_sg
+        n_tgs = (n_cur + tg_span - 1) // tg_span
+        cur_keys, cur_ids = reduce_k(
+            inputs=[cur_keys, cur_ids],
+            template=[
+                ("K_OUT", k_out),
+                ("CHUNKS_PER_SG", chunks_per_sg),
+            ],
+            grid=(n_tgs * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_tgs, k_out), (n_tgs, k_out)],
+            output_dtypes=[mx.uint32, mx.int32],
+        )
+        n_cur = n_tgs * k_out
+        cur_keys = cur_keys.reshape(n_cur)
+        cur_ids = cur_ids.reshape(n_cur)
+
+
 def lm_head_topk_row(row_1d: mx.array, head: HeadRows, k: int = 16) -> mx.array:
     """Return top-`k` active indices for one hidden vector with deterministic lowest-index tie-break."""
+    if not isinstance(head, HeadRows):
+        topk_fn = getattr(head, "topk_row", None)
+        if callable(topk_fn):
+            return topk_fn(row_1d, k=k)
     eff_k = min(int(k), head.size)
     if eff_k < 1:
         raise ValueError("top-k requires at least one candidate")
+    if _can_use_fused_q6_topk(row_1d, head, eff_k):
+        return _lm_head_topk_row_q6_g64(row_1d, head, eff_k)
     logits = head(row_1d.reshape(-1)).astype(mx.float32)
     # Replace NaNs with -inf so they sort last; deterministic tie-break via lex sort on (-val, idx)
     # using argpartition + small k-element sort, keeping lowest active index first on exact ties.

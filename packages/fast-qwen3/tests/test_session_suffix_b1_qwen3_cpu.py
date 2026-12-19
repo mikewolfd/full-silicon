@@ -1,4 +1,21 @@
-"""Pure-CPU verification suite for Part 2 (`fast-qwen3` `B == 1` `SessionSuffixTree` + exact verify + `keep_from_col`)."""
+"""Pure-CPU verification suite for `fs-28m1` Part 2 (`fast-qwen3` `B == 1` `SessionSuffixTree` + exact verify + `keep_from_col`).
+
+Exercises the real promoted symbols in `fast_qwen3.model`, `fast_qwen3.mtp_drafter`, and `fast_qwen3.engine` strictly on CPU:
+  1. Strict `B == 1` dense-only dispatch guard (`should_use_session_suffix_b1_qwen`), excluding `B > 1`, MoE, `<= 0.8B` auto,
+     `temperature > 0`, `speculative=False`, `collect_telemetry=True`, and active native MTP.
+  2. Apple10 `q_len * GQA <= 32` SDPA guard (`should_use_apple10_force_fused_sdpa` + `GrowingKVCache.attend` spy).
+  3. `exact_verify_context(True)` bit-exact `0.0` ULP parity (`T = 2..8` vs sequential `T = 1`) across GDN + full-attention layers,
+     dense BF16 and 4-bit quantized weights, tied and untied `lm_head`, and `bf16` / `q8` / `q4_quarot` KV caches, plus
+     `DeltaSlotCache.rollback_to_accepted` continuation parity.
+  4. `FastQwen3Model.forward_hidden(..., keep_from_col=k)` bit-exact parity AND verified pre-`norm` slice skip.
+  5. `verify_draft_sequence_b1(..., pick_token_gpu_fn=..., exact_verify=True)` zero-full-copy greedy parity across `0, 1, 3, 7`
+     accepted drafts.
+  6. `FastQwen3Engine` lazy 0-byte-at-boot session LRU registry (`get_or_create_session_drafter`, LRU eviction, `<= 4 MiB` cap,
+     `clear_session_drafters`, `reset_session_drafters`, `_on_memory_shed`, `close()`, ephemeral tenant isolation).
+  7. End-to-end `FastQwen3Engine.generate` / `generate_batch` multi-turn `session_id` reuse + tail sealing, cold-prose `K=0`
+     adaptive fallback, real `llguidance` JSON grammar parity (`allow_ff_jump=False` exact + `allow_ff_jump=True` opt-in jump),
+     `MtpCircuitBreaker` fallback from native MTP to `SessionSuffixTree`, and strict bypass on `B > 1`, MoE, and `temp > 0`.
+"""
 
 from __future__ import annotations
 
@@ -581,7 +598,7 @@ def test_verify_draft_sequence_b1_exact_verify_zero_full_copy_parity(n_agree: in
     def _pick_gpu(
         step_i: int,
         top1_idx: int,
-        _stats: tuple[float, float, float] | None,
+        _stats: tuple[float, float, float, float] | tuple[float, float, float] | None,
         lazy_logits_fn: Callable[[], np.ndarray],
     ) -> int:
         nonlocal lazy_calls, seen_hidden_attr
@@ -1149,6 +1166,7 @@ def test_b1_dense_k0_steps_preserve_exact_gdn_order_cpu(
 
     monkeypatch.setattr(model, "forward_hidden", _spy_fh)
     try:
+        # 1. Speculative=False: T=1 decode must preserve exact_order=None (fs-viwu min_t=2 M4 Pro throughput)
         _ = eng.generate_batch(["abcdefghij"], max_tokens=5, temperature=0.0, speculative=False)
         assert seen_t1_exact and all(v is None for v in seen_t1_exact)
 

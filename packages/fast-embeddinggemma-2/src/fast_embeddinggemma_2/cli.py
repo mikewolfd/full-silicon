@@ -33,7 +33,7 @@ from fast_shared.cli_common import (
     run_serve_command,
 )
 from fast_shared.hf import copy_tokenizer_files, resolve_hf_model_dir
-from fast_shared.parquet_pipeline import resolve_text_column
+from fast_shared.parquet_pipeline import read_parquet_column_slice
 
 from .engine import FastEmbeddingGemma2, probe_cpu_topology
 if mx is not None:
@@ -168,14 +168,32 @@ def _make_engine(args: argparse.Namespace) -> FastEmbeddingGemma2:
 
 def _cmd_setup_weights(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.home)
-    from .paths import ensure_prebuilt_artifacts
+    from_source = bool(getattr(args, "from_source", False))
+    if not from_source and not args.model_dir:
+        from .paths import ensure_prebuilt_artifacts
 
-    ensure_prebuilt_artifacts(
-        args.home,
-        local_files_only=args.local_files_only,
-        include_ane=not bool(getattr(args, "skip_ane", False)),
+        ensure_prebuilt_artifacts(
+            args.home,
+            local_files_only=args.local_files_only,
+            include_ane=not bool(getattr(args, "skip_ane", False)),
+        )
+        print(f"Materialized prebuilt artifacts into {paths.home / 'artifacts'}")
+        return 0
+
+    script = paths.home / "scripts" / "export_weights.py"
+    if script.exists():
+        cmd = [sys.executable, str(script), "--home", str(paths.home)]
+        if args.model_dir:
+            cmd.extend(["--model-dir", str(args.model_dir)])
+        if args.local_files_only:
+            cmd.append("--local-files-only")
+        return subprocess.call(cmd)
+
+    model_dir = resolve_hf_model_dir(
+        args.model_dir, "mlx-community/embeddinggemma-2-bf16", local_files_only=args.local_files_only
     )
-    print(f"Materialized prebuilt artifacts into {paths.home / 'artifacts'}")
+    copy_tokenizer_files(model_dir, paths.tokenizer_dir)
+    print(f"Tokenizer copied; run scripts/export_weights.py with {model_dir} to populate {paths.weights_npz}")
     return 0
 
 
@@ -306,11 +324,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         dimensions=getattr(args, "dimensions", None),
     ) as eng:
         if args.parquet:
-            import pyarrow.parquet as pq
-
-            pf = pq.ParquetFile(args.parquet)
-            col = resolve_text_column(pf.schema_arrow, args.text_col)
-            texts = pq.read_table(args.parquet, columns=[col]).column(col).to_pylist()[: args.n]
+            texts = read_parquet_column_slice(
+                args.parquet,
+                args.text_col,
+                limit=args.n,
+                use_threads=False,
+            )
             t0 = time.perf_counter()
             tok_lists = eng.tokenizer.encode_batch(
                 [t or "" for t in texts],
@@ -478,8 +497,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--home", default=None, help="Override FAST_EMBEDDINGGEMMA2_HOME directory")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sw = sub.add_parser("setup-weights", help="Download prebuilt ANE/FP16 artifacts")
+    sw = sub.add_parser("setup-weights", help="Download prebuilt ANE/FP16 artifacts (or export from source with --from-source)")
+    sw.add_argument("--model-dir", default=None)
     sw.add_argument("--local-files-only", action="store_true")
+    sw.add_argument("--from-source", action="store_true", help="Export weights locally from HF base checkpoint instead of pulling prebuilt bundles")
     sw.add_argument("--skip-ane", action="store_true", help="Pull only weights + tokenizer without Core ML ANE bundles")
     sw.set_defaults(func=_cmd_setup_weights)
 
@@ -513,7 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_serve_arguments(sv, mode_choices=_MODES, default_mode="hetero", allow_dimensions=True)
     sv.set_defaults(func=lambda a: run_serve_command(a, _make_engine, label="fast-embeddinggemma-2"))
 
-    ix = sub.add_parser("index", help="Build a NumPy cosine index")
+    ix = sub.add_parser("index", help="Build a .vpack v3 (l5_r4/e8_2b/pq4d_c16/gw1b_fwht) or pure-CPU IVF index")
     add_index_arguments(
         ix,
         mode_choices=_MODES,
@@ -523,7 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ix.set_defaults(func=lambda a: run_index_command(a, _make_engine))
 
-    sr = sub.add_parser("search", help="Search a NumPy index with cosine, BM25 or hybrid ranking")
+    sr = sub.add_parser("search", help="Search a .vpack v3 or pure-CPU IVF index (dense, BM25, or TMM+CC/RRF hybrid)")
     add_search_arguments(sr, mode_choices=_MODES, default_mode="hetero")
     sr.set_defaults(func=lambda a: run_search_command(a, _make_engine))
 
@@ -531,7 +552,7 @@ def build_parser() -> argparse.ArgumentParser:
     vf.add_argument("--strict", action="store_true", help="Exit non-zero if any parity, rank, or ANE-plan check fails")
     vf.set_defaults(func=_cmd_verify)
 
-    cr = sub.add_parser("check-rank", help="Measure spectral effective rank and optional drift gate against reference embeddings ()")
+    cr = sub.add_parser("check-rank", help="Measure spectral effective rank and optional drift gate against reference embeddings (fs-79mn)")
     cr.add_argument("embeddings", help="Path to candidate embeddings (.npy or .npz)")
     cr.add_argument("--reference", default=None, help="Optional reference embeddings (.npy or .npz) for drift gate")
     cr.add_argument("--key", default=None, help="Optional array key inside .npz archive")

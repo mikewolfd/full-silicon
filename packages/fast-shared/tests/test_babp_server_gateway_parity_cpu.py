@@ -1,5 +1,12 @@
-
-
+"""Pure-CPU parity tests for `fs-babp` Parts A & C:
+- Part A: `fast_shared.server.run_embedding_request` / `/v1/embeddings` prefix & span-pooling parity
+  with `FastPplx.encode_texts` (default `[D] ` document prefix + span exclusion, explicit
+  `add_document_prefix=False`, `is_query=True`, `add_query_prefix`, `prefix`, `prompt_name`,
+  and OpenAI SDK `extra_body`), while preserving default unprefixed behavior on
+  `FastEmbeddingGemma2` and `FastBgeSmall`.
+- Part C: `fast_shared.gateway` honest capability matrix (`tools` advertised only on `qwen4`,
+  not on `gemma4`, `qwen3`, `gpt-oss`, or unconfigured chat `ModelSpec.to_ollama_metadata()`).
+"""
 
 from __future__ import annotations
 

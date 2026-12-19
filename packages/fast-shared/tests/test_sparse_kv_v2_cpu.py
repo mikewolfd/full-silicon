@@ -1,5 +1,27 @@
-"""Pure-CPU unit tests for SparseKvCore v2 Part A."""
+"""Pure-CPU unit tests for SparseKvCore v2 Part A (`fs-9ugg`).
 
+Covers:
+  1. O(1) per-slot writable-window tracking (`_slot_writable_page_lo`, `_slot_mapped_page_hi`)
+     and every invalidation path (CoW, export, cross-slot alias, unattributed alias,
+     cross-buffer alias, direct/cross-thread `retain_pages`, gap writes, bounds/length errors,
+     mid-batch failure/rollback, reset, deferred unmap, slot close, pool close).
+  2. Optional multi-layer hoisted check (`SparseKvLayerGroup`): zero-lock/zero-dispatch hit
+     path, asymmetric intersection, direct per-layer mutation invalidation, mid-batch failure,
+     heterogeneous fallback, and batched fence skipping on reset/reclaim.
+  3. Watermark-gated deferred unmap reclamation (vAttention-style): above/at/below watermark,
+     immediate unmap of `refcount > 1` (including asymmetric K/V refcounts), logical exclusion
+     from export/alias, reactivation reuse, protected reactivation under pressure, rollback on
+     failed reactivation, partial shrink, alloc pressure reclamation (including open deferred
+     fence), `trim_empty_slabs` (sync/async/`keep_warm_slabs`/`reclaim_deferred=False`), and
+     same-thread / cross-thread `close()`.
+  4. Hygiene & validation: `FAST_SILICON_SPARSE_KV_CACHE_DIR` docstring fix,
+     `SPARSE_SCATTER_MSL_SOURCE` export, and `skv_unmap_pages(sync_mode=0)` / Python
+     `SparseKvPagePool.unmap_pages` validation before emitting `begin_unmap_fence`.
+  5. Deterministic 8L B=16 decode host-check invariant (zero `RLock` acquisitions and zero
+     `page_refcount()` calls on all `7/8` hit steps; no flaky timing assertions).
+
+Runs MLX-free and GPU-free (safe for Linux x86_64/ARM64 CI and `--profile cpu --pausable`).
+"""
 
 from __future__ import annotations
 
@@ -1247,7 +1269,8 @@ def test_fast_path_rejects_non_int_and_numpy_fixed_width_overflow() -> None:
                     target.ensure_mapped_batch_for_write([0], [bad_pos], sl)  # type: ignore[list-item]
                 assert lock.acquires > 0
 
-        # Non-exact-`int` (`np.int64`, `np.int8`, `np.ndarray`, `bool`, `float`) always bypass fast path (s_len=1 & >1).
+        # Non-exact-`int` integer types (`np.int64`, `np.int8`, `np.ndarray`, `_SubInt`) bypass fast path;
+        # `bool` and `float` fail closed upfront with `TypeError` (`fs-yiw7`).
         assert grp.ensure_mapped_batch_for_write([0], [0], 1) == 0
         class _SubInt(int):
             pass
@@ -1259,9 +1282,6 @@ def test_fast_path_rejects_non_int_and_numpy_fixed_width_overflow() -> None:
                 ([0], [np.int8(2)], 1),
                 ([np.int8(0)], [2], 2),
                 ([0], [np.uint8(1)], 1),
-                ([True], [0], 1),
-                ([0], [False], 1),
-                ([0], [1.0], 1),
                 ([0], [_SubInt(1)], 1),
                 ([_SubInt(0)], [1], 1),
                 (np.array([0], dtype=np.int8), np.array([0], dtype=np.int8), 1),
@@ -1269,6 +1289,16 @@ def test_fast_path_rejects_non_int_and_numpy_fixed_width_overflow() -> None:
                 lock.acquires = 0
                 assert target.ensure_mapped_batch_for_write(sids_arg, pos_arg, sl) == 0  # type: ignore[arg-type]
                 assert lock.acquires > 0
+
+            for bad_sids, bad_pos, bad_sl in (
+                ([True], [0], 1),
+                ([0], [False], 1),
+                ([0], [1.0], 1),
+            ):
+                lock.acquires = 0
+                with pytest.raises(TypeError):
+                    target.ensure_mapped_batch_for_write(bad_sids, bad_pos, bad_sl)  # type: ignore[arg-type]
+                assert lock.acquires == 0
 
             # `s_len <= 0` still returns 0 early even with non-int elements when lengths match.
             assert target.ensure_mapped_batch_for_write([np.int8(0)], [np.int8(5)], 0) == 0  # type: ignore[list-item]

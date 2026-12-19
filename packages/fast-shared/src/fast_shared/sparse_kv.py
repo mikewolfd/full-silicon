@@ -1,19 +1,65 @@
-"""Metal 4 placement sparse buffers for MLX KV caches.
+"""Metal 4 Placement Sparse Buffers (``MTLSparsePageSize16``) <-> Stock MLX zero-copy KV bridge.
 
-Set FAST_SILICON_SPARSE_KV_CACHE_DIR to override the native extension cache.
-Read active slices through a GPU copy. Direct CPU access to sparse arrays is unsafe.
-Page allocation, mapping and release run on the owning MLX thread.
+Provides hardware GPU-MMU virtual-memory KV caches (``vAttention``-style) and zero-copy
+cross-slot / ``PrefixTree`` prefix aliasing on Apple Silicon Macs running macOS 26.4+
+(``[MTLDevice supportsPlacementSparse]``), using strictly public stock MLX C++ extension
+APIs (zero MLX fork, zero private struct hacks, zero runtime ``nanobind`` dependency).
+
+Hardware invariants enforced by this module (see ``fs-h681``):
+  1. Virtual sparse buffers strictly use ``MTLResourceStorageModePrivate`` +
+     ``MTLSparsePageSize16`` (16 KiB pages). Direct CPU ``.item()`` / ``np.asarray()``
+     on wrapped sparse arrays is forbidden; readbacks must GPU-copy active slices first.
+  2. Physical backing pools allocate lazy, growable/shrinkable ``MTLHeapTypePlacement``
+     slabs (default ``16 MiB`` = ``1024`` pages per slab, ``MTLStorageModePrivate`` +
+     ``maxCompatiblePlacementSparsePageSize = MTLSparsePageSize16``) on demand up to an
+     exact decimal ``78%`` UMA ceiling, reclaiming empty slabs automatically via
+     ``MTLSharedEvent``-ordered deferred release (zero upfront monolithic allocation!).
+  3. ``MTL4CommandQueue`` is scoped strictly to sparse page mapping/unmapping +
+     ``MTLSharedEvent`` synchronization with MLX's Metal 3 command stream (never converting
+     MLX compute loops into ``MTL4CommandAllocator`` + explicit barriers). Cross-alias
+     coherency between distinct virtual slots or buffers aliasing the same physical page
+     ALWAYS emits an ``MTLSharedEvent`` fence (``SparseKvAliasFencePrimitive`` /
+     ``alias_fence_eager``) — ``MTLBarrierScopeBuffers`` alone is insufficient on Apple GPU.
+  4. Readers (``attend_rolling_flash_decode``, bounded slices) read strictly within mapped
+     ``[0, valid_len)`` ranges, and writes targeting shared aliased pages (``refcount > 1``)
+     transparently execute GPU Copy-on-Write (``skv_ext_copy_pages_u64``) onto fresh private
+     pages so shared prefixes can never be corrupted or crash on partial-page boundaries.
+     Padded cohort prefill maps only per-slot active ``rem_lens`` pages and enforces GPU-side
+     ``valid_lens`` guards on scatter so unmapped pad positions are never written; any masked
+     reads across unmapped tail lanes rely on Metal's defined zero-read semantics for
+     unmapped placement-sparse pages.
+  5. Thread affinity: MLX 0.32.x stores Metal ``CommandEncoder`` per thread in
+     ``thread_local`` storage; ``SparseKvPagePool`` binds to its owning GPU execution thread
+     and fails closed on cross-thread Metal stream mutations instead of encoding onto a
+     wrong thread's empty command queue. Off-thread ``SparseKvSlotBuffer.close()`` queues
+     retired buffers and pages for fenced unmap/reclamation on the owning GPU thread.
+
+Cold-cache native extension bootstrap:
+  - MLX 0.32.4/0.32.5 links ``nanobind`` internals ABI ``v22`` (``nanobind==3.1.0``).
+  - Once compiled into ``$HOME/.cache/fast-silicon/sparse_kv/build_<hash>/`` (or
+    ``FAST_SILICON_SPARSE_KV_CACHE_DIR``), subsequent processes load the cached ``.so`` with zero
+    ``nanobind`` environment variables or runtime dependency.
+  - On a cold cache without ``nanobind`` installed, install ``nanobind==3.1.0`` (macOS arm64)
+    or point ``FAST_SILICON_NANOBIND_DIR`` at a directory containing ``nanobind`` headers
+    matching MLX's ``NB_INTERNALS_VERSION`` before the first call.
+
+Pure-CPU & Linux safety:
+  - Importing this module does NOT import ``mlx`` and does NOT touch Metal.
+  - ``SparseKvPagePool``, ``SparseKvSlotBuffer``, ``SparsePrefixPagesChunk``, and
+    ``estimate_sparse_kv_uma_bucket_fit`` support injectable mock backends for pure-CPU
+    unit testing and Linux CI.
 """
-
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import importlib.machinery
 import importlib.util
+from itertools import islice
 import operator
 import os
 from pathlib import Path
@@ -24,16 +70,22 @@ import sys
 import sysconfig
 import tempfile
 import threading
+import time
 from typing import Any, Literal, Protocol
 import weakref
 
 SPARSE_PAGE_SIZE_BYTES: int = 16 * 1024  # MTLSparsePageSize16 = 16 KiB
 DEFAULT_SLAB_PAGES: int = 1024  # 16 MiB per growable/shrinkable MTLHeapTypePlacement slab
+DEFAULT_CLOSE_UNMAP_CHUNK_PAGES: int = 4096  # Bounded virtual pages unmapped per synced teardown batch
 _COW_STAGING_PAGES: int = 64  # 1 MiB virtual staging buffer (0 B physical RAM)
 _GIB: int = 1 << 30
 _DECIMAL_GB: int = 1_000_000_000
 STANDARD_UMA_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
+_CANONICAL_WIRED_RAM_GB: tuple[int, ...] = (8, 16, 24, 36, 48, 64, 96, 128, 192, 256, 512)
 DEFAULT_UMA_POLICY_FRACTION: float = 0.78
+_SPARSE_KV_RT_OVERHEAD_8GB_BYTES: int = 384 << 20
+_SPARSE_KV_RT_OVERHEAD_16GB_BYTES: int = 640 << 20
+_SPARSE_KV_RT_OVERHEAD_DEFAULT_BYTES: int = 1 << 30
 _IS_ALL_EXACT_INTS = frozenset((int,)).issuperset
 _FAST_INT_SEQ_TYPES = (list, tuple, range)
 SPARSE_KV_DTYPE_BYTES: dict[str, int] = {
@@ -43,6 +95,7 @@ SPARSE_KV_DTYPE_BYTES: dict[str, int] = {
     "uint8": 1,
     "uint32": 4,
 }
+_FLOAT_SPARSE_KV_DTYPES: frozenset[str] = frozenset({"bfloat16", "float16", "float32"})
 VALID_SPARSE_KV_DTYPES: frozenset[str] = frozenset(SPARSE_KV_DTYPE_BYTES.keys())
 VALID_SPARSE_KV_LAYOUTS: frozenset[str] = frozenset({"b_t_h_d", "b_h_t_d"})
 
@@ -88,6 +141,13 @@ struct CopyPagesParams {
   uint n_pages;
   uint src_vpages_limit;
   uint page_u64s;
+};
+
+struct ZeroPagesParams {
+  uint n_pages;
+  uint vpages_limit;
+  uint page_u64s;
+  uint dual;
 };
 
 kernel void skv_ext_scatter_prefill_u16_v4(
@@ -212,6 +272,23 @@ kernel void skv_ext_copy_pages_u64(
   size_t src_off = (size_t)svp * p.page_u64s + word_i;
   size_t dst_off = (size_t)page_i * p.page_u64s + word_i;
   dst_staging[dst_off] = src_buf[src_off];
+}
+
+kernel void skv_ext_zero_pages_u64(
+    device ulong* k_dst [[buffer(0)]],
+    device ulong* v_dst [[buffer(1)]],
+    device const uint* vpages [[buffer(2)]],
+    constant ZeroPagesParams& p [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]) {
+  uint total = p.n_pages * p.page_u64s;
+  if (idx >= total) return;
+  uint page_i = idx / p.page_u64s;
+  uint word_i = idx - page_i * p.page_u64s;
+  uint vp = vpages[page_i];
+  if (vp >= p.vpages_limit) return;
+  size_t off = (size_t)vp * p.page_u64s + word_i;
+  k_dst[off] = 0ul;
+  if (p.dual != 0u) v_dst[off] = 0ul;
 }
 """
 
@@ -683,14 +760,18 @@ int32_t skv_sweep_reclaims(void* ctx_ptr, int32_t sync_wait) {
   if (!ctx_ptr) return -1;
   @autoreleasepool {
     auto* ctx = static_cast<SparseKvContext*>(ctx_ptr);
+    bool timed_out = false;
     if (sync_wait) {
       uint64_t target = ctx->map_seq.load(std::memory_order_acquire);
       if (ctx->ev_map && target > 0) {
-        [ctx->ev_map waitUntilSignaledValue:target timeoutMS:5000];
+        if (![ctx->ev_map waitUntilSignaledValue:target timeoutMS:5000]) {
+          timed_out = true;
+        }
       }
     }
     std::lock_guard<std::mutex> lock(ctx->mu);
     sweep_pending_reclaims_locked(ctx);
+    if (timed_out) return -8;
     return static_cast<int32_t>(ctx->pending_slab_reclaims.size());
   }
 }
@@ -873,15 +954,27 @@ int32_t skv_unmap_pages(void* ctx_ptr,
       if (sync_mode == 0 && !ctx->ev_use) return -2;
       if (sync_mode != 2 && !ctx->ev_map) return -2;
 
-      std::vector<MTL4UpdateSparseBufferMappingOperation> ops(count);
-      for (uint64_t i = 0; i < count; ++i) {
-        if (virt_pages[i] >= vpages_limit) return -4;
-        ops[i].mode = MTLSparseTextureMappingModeUnmap;
-        ops[i].bufferRange = NSMakeRange(static_cast<NSUInteger>(virt_pages[i]), 1);
-        ops[i].heapOffset = 0;
+      // Validate all virt_pages and coalesce contiguous runs into multi-tile NSRange unmap ops
+      // BEFORE emitting the unmap fence under ctx->mu (heap:nil ignores heapOffset).
+      std::vector<MTL4UpdateSparseBufferMappingOperation> ops;
+      ops.reserve(std::min<uint64_t>(count, 64));
+      for (uint64_t i = 0; i < count; ) {
+        uint64_t start = virt_pages[i];
+        if (start >= vpages_limit) return -4;
+        uint64_t len = 1;
+        while (i + len < count) {
+          uint64_t nxt = virt_pages[i + len];
+          if (nxt >= vpages_limit) return -4;
+          if (nxt != start + len) break;
+          ++len;
+        }
+        MTL4UpdateSparseBufferMappingOperation op;
+        op.mode = MTLSparseTextureMappingModeUnmap;
+        op.bufferRange = NSMakeRange(static_cast<NSUInteger>(start), static_cast<NSUInteger>(len));
+        op.heapOffset = 0;
+        ops.push_back(op);
+        i += len;
       }
-      // Validate buf_id and all virt_pages BEFORE emitting the unmap fence under ctx->mu
-      // so invalid inputs never commit an MLX CB or strand an uncommitted waitForEvent on q4.
       if (sync_mode == 0) {
         int32_t brc = begin_unmap_fence_locked(ctx);
         if (brc != 0) return brc;
@@ -890,7 +983,7 @@ int32_t skv_unmap_pages(void* ctx_ptr,
       [ctx->q4 updateBufferMappings:buf
                                heap:nil
                          operations:ops.data()
-                              count:static_cast<NSUInteger>(count)];
+                              count:static_cast<NSUInteger>(ops.size())];
       if (sync_mode == 2) {
         ctx->has_uncommitted_q4_ops = true;
         return 0;
@@ -1182,8 +1275,15 @@ struct CopyPagesParams {
   uint32_t page_u64s;
 };
 
+struct ZeroPagesParams {
+  uint32_t n_pages;
+  uint32_t vpages_limit;
+  uint32_t page_u64s;
+  uint32_t dual;
+};
+
 MTL::Library* get_scatter_lib(mx::metal::Device& d) {
-  return d.get_library("skv_ext_scatter_bytes_v3_lib", []() { return std::string(kSparseScatterMetalSrc); });
+  return d.get_library("skv_ext_scatter_bytes_v4_lib", []() { return std::string(kSparseScatterMetalSrc); });
 }
 
 bool is_supported_scatter_dtype(mx::Dtype dt) {
@@ -1506,6 +1606,80 @@ class SparseKvCowCopyPrimitive : public mx::Primitive {
   uint32_t page_u64s_;
 };
 
+class SparseKvZeroPagesPrimitive : public mx::Primitive {
+ public:
+  explicit SparseKvZeroPagesPrimitive(mx::Stream s,
+                                      uint32_t n_pages,
+                                      uint32_t vpages_limit,
+                                      uint32_t page_u64s,
+                                      bool single_buffer)
+      : mx::Primitive(s),
+        n_pages_(n_pages),
+        vpages_limit_(vpages_limit),
+        page_u64s_(page_u64s),
+        single_buffer_(single_buffer) {}
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("SparseKvZeroPagesPrimitive requires GPU stream");
+  }
+
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    const auto& k_dst = inputs[0];
+    const mx::array* v_dst = single_buffer_ ? nullptr : &inputs[1];
+    const auto& vpages = single_buffer_ ? inputs[1] : inputs[2];
+
+    validate_scatter_destinations(k_dst, v_dst);
+    if (k_dst.offset() != 0 || (v_dst && v_dst->offset() != 0)) {
+      throw std::invalid_argument("SparseKvZeroPagesPrimitive requires zero-offset dst arrays");
+    }
+    outputs[0].copy_shared_buffer(k_dst);
+    if (!single_buffer_) {
+      outputs[1].copy_shared_buffer(*v_dst);
+    }
+    if (n_pages_ == 0) return;
+
+    uint64_t total64 = static_cast<uint64_t>(n_pages_) * static_cast<uint64_t>(page_u64s_);
+    if (total64 > static_cast<uint64_t>(UINT32_MAX)) {
+      throw std::overflow_error("SparseKvZeroPagesPrimitive thread count exceeds uint32");
+    }
+    uint32_t total = static_cast<uint32_t>(total64);
+    ZeroPagesParams p{n_pages_, vpages_limit_, page_u64s_, single_buffer_ ? 0u : 1u};
+
+    auto& dev = mx::metal::device(stream().device);
+    auto* lib = get_scatter_lib(dev);
+    auto* pso = dev.get_kernel("skv_ext_zero_pages_u64", lib);
+    auto& enc = mx::metal::get_command_encoder(stream());
+    enc.set_compute_pipeline_state(pso);
+    enc.set_output_array(outputs[0], 0);
+    enc.set_output_array(single_buffer_ ? outputs[0] : outputs[1], 1);
+    enc.set_input_array(vpages, 2);
+    enc.set_bytes(p, 3);
+    uint32_t tg = std::min(256u, std::max(1u, total));
+    enc.dispatch_threads(MTL::Size(total, 1, 1), MTL::Size(tg, 1, 1));
+    // Guarantee WAW ordering before any immediately following concurrent scatter into k_dst/v_dst.
+    enc.barrier();
+  }
+
+  const char* name() const override { return "SparseKvZeroPages"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const SparseKvZeroPagesPrimitive*>(&other);
+    return o != nullptr && o->n_pages_ == n_pages_ && o->vpages_limit_ == vpages_limit_ &&
+           o->page_u64s_ == page_u64s_ && o->single_buffer_ == single_buffer_;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    if (single_buffer_) {
+      return {inputs[0].shape()};
+    }
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
+
+ private:
+  uint32_t n_pages_;
+  uint32_t vpages_limit_;
+  uint32_t page_u64s_;
+  bool single_buffer_;
+};
+
 class SparseKvAliasFencePrimitive : public mx::Primitive {
  public:
   explicit SparseKvAliasFencePrimitive(mx::Stream s, void* ctx_ptr)
@@ -1612,7 +1786,9 @@ NB_MODULE(_fast_sparse_kv_ext, m) {
   });
 
   m.def("sweep_reclaims", [](uintptr_t ctx_ptr, bool sync_wait) -> int32_t {
-    return skv_sweep_reclaims(reinterpret_cast<void*>(ctx_ptr), sync_wait ? 1 : 0);
+    int32_t rc = skv_sweep_reclaims(reinterpret_cast<void*>(ctx_ptr), sync_wait ? 1 : 0);
+    if (rc < 0) check_map_rc("skv_sweep_reclaims", rc);
+    return rc;
   });
 
   m.def("live_sparse_arrays", []() -> int64_t {
@@ -1926,6 +2102,82 @@ NB_MODULE(_fast_sparse_kv_ext, m) {
     int32_t rc = skv_alias_fence(reinterpret_cast<void*>(ctx_ptr));
     check_map_rc("skv_alias_fence", rc);
   });
+
+  m.def("zero_pages", [](const mx::array& k_dst,
+                         std::optional<mx::array> v_dst,
+                         const std::vector<uint64_t>& vpages,
+                         uint64_t page_size_bytes,
+                         bool single_buffer) -> std::tuple<mx::array, std::optional<mx::array>> {
+    if (single_buffer) {
+      if (v_dst.has_value()) {
+        throw std::invalid_argument("sparse KV zero_pages with single_buffer=True does not accept v_dst");
+      }
+    } else {
+      if (!v_dst.has_value()) {
+        throw std::invalid_argument("sparse KV zero_pages with single_buffer=False requires v_dst");
+      }
+    }
+    validate_scatter_destinations(k_dst, v_dst ? &*v_dst : nullptr);
+    if (k_dst.offset() != 0 || (v_dst && v_dst->offset() != 0)) {
+      throw std::invalid_argument("sparse KV zero_pages requires zero-offset dst arrays");
+    }
+    if (page_size_bytes == 0 || (page_size_bytes % 8) != 0) {
+      throw std::invalid_argument("sparse KV zero_pages requires positive page_size_bytes multiple of 8");
+    }
+    uint64_t k_bytes = static_cast<uint64_t>(k_dst.nbytes());
+    if (k_bytes == 0 || (k_bytes % page_size_bytes) != 0) {
+      throw std::invalid_argument(
+          "sparse KV zero_pages requires k_dst nbytes to be a positive multiple of page_size_bytes");
+    }
+    if (v_dst && static_cast<uint64_t>(v_dst->nbytes()) != k_bytes) {
+      throw std::invalid_argument("sparse KV zero_pages requires k_dst and v_dst to have identical byte size");
+    }
+    if (vpages.empty()) {
+      return {k_dst, v_dst};
+    }
+    uint64_t vpages_limit64 = k_bytes / page_size_bytes;
+    if (vpages_limit64 > static_cast<uint64_t>(UINT32_MAX)) {
+      throw std::overflow_error("sparse KV zero_pages vpages_limit exceeds uint32");
+    }
+    uint64_t page_u64s64 = page_size_bytes / 8;
+    if (page_u64s64 > static_cast<uint64_t>(UINT32_MAX)) {
+      throw std::overflow_error("sparse KV zero_pages page_u64s exceeds uint32");
+    }
+    uint32_t vpages_limit = static_cast<uint32_t>(vpages_limit64);
+    uint32_t page_u64s = static_cast<uint32_t>(page_u64s64);
+    std::vector<uint32_t> vp32(vpages.size());
+    for (size_t i = 0; i < vpages.size(); ++i) {
+      if (vpages[i] >= vpages_limit64) {
+        throw std::invalid_argument("sparse KV zero_pages virtual page index out of bounds");
+      }
+      vp32[i] = static_cast<uint32_t>(vpages[i]);
+    }
+    uint32_t max_chunk_pages = std::max(1u, UINT32_MAX / page_u64s);
+    auto s = mx::default_stream(mx::Device::gpu);
+    mx::array cur_k = k_dst;
+    std::optional<mx::array> cur_v = v_dst;
+    for (size_t off = 0; off < vp32.size(); off += max_chunk_pages) {
+      size_t n = std::min(static_cast<size_t>(max_chunk_pages), vp32.size() - off);
+      mx::array vp_arr(vp32.data() + off, mx::Shape({static_cast<int32_t>(n)}), mx::uint32);
+      auto prim = std::make_shared<SparseKvZeroPagesPrimitive>(
+          s, static_cast<uint32_t>(n), vpages_limit, page_u64s, single_buffer);
+      if (single_buffer) {
+        auto outs = mx::array::make_arrays(
+            {cur_k.shape()}, {cur_k.dtype()}, prim, {cur_k, vp_arr});
+        cur_k = outs[0];
+      } else {
+        auto outs = mx::array::make_arrays(
+            {cur_k.shape(), cur_v->shape()},
+            {cur_k.dtype(), cur_v->dtype()},
+            prim,
+            {cur_k, cur_v.value(), vp_arr});
+        cur_k = outs[0];
+        cur_v = outs[1];
+      }
+    }
+    return {cur_k, cur_v};
+  }, nb::arg("k_dst"), nb::arg("v_dst"), nb::arg("vpages"), nb::arg("page_size_bytes"),
+     nb::arg("single_buffer") = false);
 }
 """
 
@@ -2011,6 +2263,15 @@ class _SparseNativeBackend(Protocol):
     ) -> tuple[Any, Any]: ...
     def alias_fence(self, ctx_ptr: int, a: Any, b: Any) -> tuple[Any, Any]: ...
     def alias_fence_eager(self, ctx_ptr: int) -> None: ...
+    def zero_pages(
+        self,
+        k_dst: Any,
+        v_dst: Any,
+        vpages: Sequence[int],
+        page_size_bytes: int,
+        *,
+        single_buffer: bool = False,
+    ) -> tuple[Any, Any]: ...
 
 
 _BUILD_LOCK = threading.Lock()
@@ -2412,17 +2673,1176 @@ def compute_sparse_kv_geometry(
     return tok_bytes, toks_per_page, cap_aligned, pages_per_slot
 
 
+def _is_bool_like(value: Any) -> bool:
+    """Return True for Python `bool` and NumPy `np.bool_`/`np.bool` without importing `numpy`."""
+    if isinstance(value, bool):
+        return True
+    t = type(value)
+    return t.__name__ in ("bool", "bool_") and getattr(t, "__module__", "").startswith("numpy")
+
+
 def _as_strict_int(value: Any, label: str) -> int:
     """Convert an exact integer (including `operator.index` types like `np.int64`) to `int`.
 
     Rejects `bool`, `np.bool_`, `float`, and `str` with `ValueError` without importing `numpy`.
     """
-    if isinstance(value, bool):
+    if _is_bool_like(value):
         raise ValueError(f"{label} must be an int, got {value!r}")
     try:
-        return int(operator.index(value))
+        idx = operator.index(value)
     except TypeError as exc:
         raise ValueError(f"{label} must be an int, got {value!r}") from exc
+    return idx if type(idx) is int else int(idx)
+
+
+def require_strict_int(value: Any, name: str = "value") -> int:
+    """Convert an exact integer (including `np.integer` via `operator.index`) to Python `int`.
+
+    Rejects `bool`, `np.bool_`, `float`, `str`, and other non-integer values with `TypeError`
+    without importing `numpy`.
+    """
+    if type(value) is int:
+        return value
+    if _is_bool_like(value):
+        raise TypeError(f"{name} must contain integer values, got {type(value).__name__}")
+    try:
+        idx = operator.index(value)
+    except TypeError as exc:
+        raise TypeError(f"{name} must contain integer values, got {type(value).__name__}") from exc
+    return idx if type(idx) is int else int(idx)
+
+
+def collapse_uniform_positive_span(
+    spans: int | Sequence[int], n_slots: int
+) -> int | Sequence[int]:
+    """Collapse uniform positive exact-`int` spans (or scalar `np.integer`) to Python `int`."""
+    if type(spans) is int:
+        return spans
+    if n_slots > 0 and type(spans) in _FAST_INT_SEQ_TYPES and len(spans) == n_slots:
+        first = spans[0]
+        if type(first) is int and first > 0:
+            if n_slots == 1:
+                return first
+            for x in spans:
+                if x != first or type(x) is not int:
+                    return spans
+            return first
+        return spans
+    if not _is_bool_like(spans):
+        try:
+            idx = operator.index(spans)
+        except TypeError:
+            pass
+        else:
+            return idx if type(idx) is int else int(idx)
+    return spans
+
+
+def validate_and_normalize_sparse_args(
+    slot_ids: Sequence[int],
+    start_positions: Sequence[int],
+    s_len: int | Sequence[int],
+) -> tuple[Sequence[int], Sequence[int], int | Sequence[int]]:
+    """Validate and normalize `(slot_ids, start_positions, s_len)`, rejecting `bool`/non-int upfront.
+
+    100% MLX-free and numpy-free: accepts scalar/sequence `np.integer` via `operator.index` and
+    rejects `bool`, `np.bool_`, `float`, `str`, and other non-integers with `TypeError`.
+    """
+    if isinstance(slot_ids, (str, bytes, bytearray)):
+        raise TypeError(f"slot_ids must be a sequence of ints, got {type(slot_ids).__name__}")
+    if isinstance(start_positions, (str, bytes, bytearray)):
+        raise TypeError(
+            f"start_positions must be a sequence of ints, got {type(start_positions).__name__}"
+        )
+    n_slots = len(slot_ids)
+    if len(start_positions) != n_slots:
+        raise ValueError("slot_ids and start_positions length mismatch")
+    if type(slot_ids) in _FAST_INT_SEQ_TYPES and _IS_ALL_EXACT_INTS(map(type, slot_ids)):
+        norm_slots: Sequence[int] = slot_ids
+    else:
+        norm_slots = [require_strict_int(x, "slot_ids") for x in slot_ids]
+    if type(start_positions) in _FAST_INT_SEQ_TYPES and _IS_ALL_EXACT_INTS(
+        map(type, start_positions)
+    ):
+        norm_starts: Sequence[int] = start_positions
+    else:
+        norm_starts = [require_strict_int(x, "start_positions") for x in start_positions]
+    if type(s_len) is int:
+        norm_spans: int | Sequence[int] = s_len
+    elif _is_bool_like(s_len):
+        raise TypeError(f"spans must be an int or sequence of ints, got {type(s_len).__name__}")
+    else:
+        try:
+            idx = operator.index(s_len)
+        except TypeError:
+            if isinstance(s_len, (str, bytes, bytearray)):
+                raise TypeError(
+                    f"spans must be an int or sequence of ints, got {type(s_len).__name__}"
+                ) from None
+            try:
+                raw_spans = list(s_len)  # type: ignore[arg-type]
+            except TypeError as exc:
+                raise TypeError(
+                    f"spans must be an int or sequence of ints, got {type(s_len).__name__}"
+                ) from exc
+            if len(raw_spans) != n_slots:
+                raise ValueError("slot_ids and s_len length mismatch")
+            if type(s_len) in _FAST_INT_SEQ_TYPES and _IS_ALL_EXACT_INTS(map(type, raw_spans)):
+                norm_spans = collapse_uniform_positive_span(raw_spans, n_slots)
+            else:
+                norm_list = [require_strict_int(x, "spans") for x in raw_spans]
+                norm_spans = collapse_uniform_positive_span(norm_list, n_slots)
+        else:
+            norm_spans = idx if type(idx) is int else int(idx)
+    return norm_slots, norm_starts, norm_spans
+
+
+def planes_all_hit_writable_window(
+    planes: Sequence[SparseKvSlotBuffer],
+    slot_ids: Sequence[int],
+    start_positions: Sequence[int],
+    s_len: int | Sequence[int],
+) -> bool:
+    """Return True iff every plane covers all write ranges inside its O(1) private writable window."""
+    if not planes:
+        return False
+    n_slots = len(slot_ids)
+    if n_slots == 0 or len(start_positions) != n_slots:
+        return False
+    if (
+        type(slot_ids) not in _FAST_INT_SEQ_TYPES
+        or type(start_positions) not in _FAST_INT_SEQ_TYPES
+        or not _IS_ALL_EXACT_INTS(map(type, slot_ids))
+        or not _IS_ALL_EXACT_INTS(map(type, start_positions))
+    ):
+        return False
+    if min(slot_ids) < 0:
+        return False
+    hi_s = max(slot_ids)
+    if type(s_len) is int:
+        if s_len <= 0:
+            return False
+        end_off = s_len - 1
+        for plane in planes:
+            if (
+                plane._closed
+                or plane.pool._closed
+                or plane._seen_retain_epoch != plane.pool._retain_epoch
+                or hi_s >= plane.b_slots
+            ):
+                return False
+            win_lo = plane._slot_writable_page_lo
+            win_hi = plane._slot_mapped_page_hi
+            tpp = plane.toks_per_page
+            if end_off == 0:
+                for sid, pos in zip(slot_ids, start_positions):
+                    if pos < 0 or not (win_lo[sid] <= (pos // tpp) < win_hi[sid]):
+                        return False
+            else:
+                for sid, pos in zip(slot_ids, start_positions):
+                    if pos < 0 or not (
+                        win_lo[sid] <= (pos // tpp) <= ((pos + end_off) // tpp) < win_hi[sid]
+                    ):
+                        return False
+        return True
+    if (
+        type(s_len) not in _FAST_INT_SEQ_TYPES
+        or len(s_len) != n_slots
+        or not _IS_ALL_EXACT_INTS(map(type, s_len))
+    ):
+        return False
+    has_pos = False
+    for sl in s_len:
+        if sl < 0:
+            return False
+        if sl > 0:
+            has_pos = True
+    if not has_pos:
+        return False
+    for plane in planes:
+        if (
+            plane._closed
+            or plane.pool._closed
+            or plane._seen_retain_epoch != plane.pool._retain_epoch
+            or hi_s >= plane.b_slots
+        ):
+            return False
+        win_lo = plane._slot_writable_page_lo
+        win_hi = plane._slot_mapped_page_hi
+        tpp = plane.toks_per_page
+        for sid, pos, sl in zip(slot_ids, start_positions, s_len):
+            if sl <= 0:
+                continue
+            if pos < 0 or not (
+                win_lo[sid] <= (pos // tpp) <= ((pos + sl - 1) // tpp) < win_hi[sid]
+            ):
+                return False
+    return True
+
+
+def groups_all_hit_hoisted_window(
+    groups: Sequence[SparseKvLayerGroup],
+    slot_ids: Sequence[int],
+    start_positions: Sequence[int],
+    s_len: int | Sequence[int],
+) -> bool:
+    """Return True iff every `SparseKvLayerGroup` hits its hoisted O(1) writable window."""
+    if not groups:
+        return False
+    n_slots = len(slot_ids)
+    if n_slots == 0 or len(start_positions) != n_slots:
+        return False
+    if (
+        type(slot_ids) not in _FAST_INT_SEQ_TYPES
+        or type(start_positions) not in _FAST_INT_SEQ_TYPES
+        or not _IS_ALL_EXACT_INTS(map(type, slot_ids))
+        or not _IS_ALL_EXACT_INTS(map(type, start_positions))
+    ):
+        return False
+    if min(slot_ids) < 0:
+        return False
+    hi_s = max(slot_ids)
+    if type(s_len) is int:
+        if s_len <= 0:
+            return False
+        end_off = s_len - 1
+        for group in groups:
+            pool = group.pool
+            if (
+                not group._hoistable
+                or pool is None
+                or pool._closed
+                or group._cached_retain_epoch != pool._retain_epoch
+                or hi_s >= group.b_slots
+            ):
+                return False
+            for layer, ver in group._layer_ver_pairs:
+                if layer._closed or layer._window_version != ver:
+                    return False
+            win_lo = group._slot_writable_page_lo
+            win_hi = group._slot_mapped_page_hi
+            tpp = group.toks_per_page
+            if end_off == 0:
+                for sid, pos in zip(slot_ids, start_positions):
+                    if pos < 0 or not (win_lo[sid] <= (pos // tpp) < win_hi[sid]):
+                        return False
+            else:
+                for sid, pos in zip(slot_ids, start_positions):
+                    if pos < 0 or not (
+                        win_lo[sid] <= (pos // tpp) <= ((pos + end_off) // tpp) < win_hi[sid]
+                    ):
+                        return False
+        return True
+    if (
+        type(s_len) not in _FAST_INT_SEQ_TYPES
+        or len(s_len) != n_slots
+        or not _IS_ALL_EXACT_INTS(map(type, s_len))
+    ):
+        return False
+    has_pos = False
+    for sl in s_len:
+        if sl < 0:
+            return False
+        if sl > 0:
+            has_pos = True
+    if not has_pos:
+        return False
+    for group in groups:
+        pool = group.pool
+        if (
+            not group._hoistable
+            or pool is None
+            or pool._closed
+            or group._cached_retain_epoch != pool._retain_epoch
+            or hi_s >= group.b_slots
+        ):
+            return False
+        for layer, ver in group._layer_ver_pairs:
+            if layer._closed or layer._window_version != ver:
+                return False
+        win_lo = group._slot_writable_page_lo
+        win_hi = group._slot_mapped_page_hi
+        tpp = group.toks_per_page
+        for sid, pos, sl in zip(slot_ids, start_positions, s_len):
+            if sl <= 0:
+                continue
+            if pos < 0 or not (
+                win_lo[sid] <= (pos // tpp) <= ((pos + sl - 1) // tpp) < win_hi[sid]
+            ):
+                return False
+    return True
+
+
+def snapshot_sparse_targets(
+    planes: Sequence[SparseKvSlotBuffer],
+    slot_ids: Sequence[int],
+    start_positions: Sequence[int],
+    s_len: int | Sequence[int],
+    *,
+    pin_shared: bool = False,
+) -> Any:
+    """Snapshot target `(sid, lp)` entries that are unmapped (`None`), deferred, or (when `pin_shared=True`) shared (`refcount > 1`).
+
+    When `pin_shared=False` (default, backwards-compatible), returns `(pre_unmapped, pre_deferred)`.
+    When `pin_shared=True`, pins each pre-existing shared physical page via
+    `_retain_pages_locked(..., bump_epoch=False)` and returns `(pre_unmapped, pre_deferred, pre_shared)`.
+    Callers passing `pin_shared=True` MUST call `release_sparse_shared_pins(pre_shared)` in a
+    `finally:` block on both success and failure so refcounts never leak.
+    """
+    n_slots = len(slot_ids)
+    if not planes or n_slots == 0 or len(start_positions) != n_slots:
+        return ([], [], []) if pin_shared else ([], [])
+    try:
+        norm_slots, norm_starts, norm_spans = validate_and_normalize_sparse_args(
+            slot_ids, start_positions, s_len
+        )
+    except (TypeError, ValueError):
+        return ([], [], []) if pin_shared else ([], [])
+    if type(norm_spans) is int:
+        if norm_spans <= 0:
+            return ([], [], []) if pin_shared else ([], [])
+        per_slot_lens: Sequence[int] = [norm_spans] * n_slots
+    else:
+        per_slot_lens = norm_spans
+    items: list[tuple[int, int, int]] = []
+    for sid, s0, sl in zip(norm_slots, norm_starts, per_slot_lens):
+        if sl <= 0:
+            continue
+        items.append((sid, s0, sl))
+    if not items:
+        return ([], [], []) if pin_shared else ([], [])
+
+    pre_unmapped: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]] = []
+    pre_deferred: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]] = []
+    pre_shared: list[
+        tuple[SparseKvSlotBuffer, list[tuple[int, int, int | None, int | None]]]
+    ] = []
+    by_pool: dict[int, tuple[SparseKvPagePool, list[SparseKvSlotBuffer]]] = {}
+    seen_planes: set[int] = set()
+    for plane in planes:
+        pl_id = id(plane)
+        if pl_id in seen_planes:
+            continue
+        seen_planes.add(pl_id)
+        pid = id(plane.pool)
+        entry = by_pool.get(pid)
+        if entry is None:
+            by_pool[pid] = (plane.pool, [plane])
+        else:
+            entry[1].append(plane)
+    try:
+        for pool, pool_planes in by_pool.values():
+            if pool.closed:
+                continue
+            with pool._lock:
+                if pool.closed:
+                    continue
+                refcounts = pool._refcounts
+                pool_shared_entries: list[
+                    tuple[SparseKvSlotBuffer, list[tuple[int, int, int | None, int | None]]]
+                ] = []
+                pool_pins: list[int] = []
+                for plane in pool_planes:
+                    if plane._closed:
+                        continue
+                    u_list: list[tuple[int, int]] = []
+                    d_list: list[tuple[int, int]] = []
+                    s_list: list[tuple[int, int, int | None, int | None]] = []
+                    seen: set[tuple[int, int]] = set()
+                    tpp = plane.toks_per_page
+                    ppg = plane._pages_per_group
+                    for sid, s0, sl in items:
+                        s1 = s0 + sl
+                        if sid < 0 or sid >= plane.b_slots or s0 < 0 or s1 > plane.cap_aligned:
+                            continue
+                        p0 = (s0 // tpp) * ppg
+                        p1 = ((s1 - 1) // tpp + 1) * ppg
+                        k_row = plane._slot_k_pages[sid]
+                        v_row = plane._slot_v_pages[sid]
+                        dset = plane._slot_deferred_pages[sid]
+                        for lp in range(p0, p1):
+                            key = (sid, lp)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            kp = k_row[lp]
+                            vp = None if plane.single_buffer else v_row[lp]
+                            if kp is None and (plane.single_buffer or vp is None):
+                                u_list.append(key)
+                            else:
+                                if lp in dset:
+                                    d_list.append(key)
+                                if pin_shared:
+                                    sk = kp if (kp is not None and refcounts[kp] > 1) else None
+                                    sv = vp if (vp is not None and refcounts[vp] > 1) else None
+                                    if sk is not None or sv is not None:
+                                        s_list.append((sid, lp, sk, sv))
+                                        if sk is not None:
+                                            pool_pins.append(sk)
+                                        if sv is not None:
+                                            pool_pins.append(sv)
+                    if u_list:
+                        pre_unmapped.append((plane, u_list))
+                    if d_list:
+                        pre_deferred.append((plane, d_list))
+                    if s_list:
+                        pool_shared_entries.append((plane, s_list))
+                if pool_pins:
+                    pool._retain_pages_locked(pool_pins, bump_epoch=False)
+                if pool_shared_entries:
+                    pre_shared.extend(pool_shared_entries)
+    except BaseException:
+        if pre_shared:
+            release_sparse_shared_pins(pre_shared)
+        raise
+    if pin_shared:
+        return pre_unmapped, pre_deferred, pre_shared
+    return pre_unmapped, pre_deferred
+
+
+def release_sparse_shared_pins(
+    pre_shared: Sequence[
+        tuple[SparseKvSlotBuffer, list[tuple[int, int, int | None, int | None]]]
+    ],
+) -> None:
+    """Release physical page pins acquired by `snapshot_sparse_targets(..., pin_shared=True)`."""
+    if not pre_shared:
+        return
+    by_pool: dict[int, tuple[SparseKvPagePool, list[int]]] = {}
+    for plane, entries in pre_shared:
+        if not entries:
+            continue
+        pid = id(plane.pool)
+        bucket = by_pool.get(pid)
+        if bucket is None:
+            pages: list[int] = []
+            by_pool[pid] = (plane.pool, pages)
+        else:
+            pages = bucket[1]
+        for _, _, sk, sv in entries:
+            if sk is not None:
+                pages.append(sk)
+            if sv is not None:
+                pages.append(sv)
+    for pool, pages in by_pool.values():
+        if not pages or pool.closed:
+            continue
+        try:
+            with pool._lock:
+                if not pool.closed:
+                    pool._release_pages_locked(pages, flush_slabs=True)
+        except Exception:
+            continue
+
+
+@contextmanager
+def defer_pending_zero_flushes(pools: Sequence[SparseKvPagePool]) -> Iterator[None]:
+    """Defer unrelated sibling `_pending_zero_pages` flushes inside `cow_copy_and_remap` during multi-layer transactions."""
+    unique_pools: list[SparseKvPagePool] = []
+    seen_ids: set[int] = set()
+    for p in pools:
+        if p is None:
+            continue
+        pid = id(p)
+        if pid not in seen_ids:
+            seen_ids.add(pid)
+            unique_pools.append(p)
+    entered: list[SparseKvPagePool] = []
+    try:
+        for p in unique_pools:
+            with p._lock:
+                p._defer_pending_zero_flush_depth += 1
+                entered.append(p)
+        yield
+    finally:
+        for p in reversed(entered):
+            with p._lock:
+                p._defer_pending_zero_flush_depth = max(0, p._defer_pending_zero_flush_depth - 1)
+
+
+def prune_pending_zero_targets(
+    pre_unmapped: Sequence[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]],
+) -> None:
+    """Prune `pre_unmapped` `(plane, sid, lp)` virtual pages from each pool's `_pending_zero_pages`.
+
+    Must run on rollback BEFORE `commit_map_fence()` so rolled-back pages that are about to be
+    unmapped never materialize a lazy `SparseKvZeroPagesPrimitive`.
+    """
+    by_pool: dict[
+        int, tuple[SparseKvPagePool, list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]]]
+    ] = {}
+    for plane, targets in pre_unmapped:
+        if not targets or plane._closed:
+            continue
+        pid = id(plane.pool)
+        entry = by_pool.get(pid)
+        if entry is None:
+            by_pool[pid] = (plane.pool, [(plane, targets)])
+        else:
+            entry[1].append((plane, targets))
+    for pool, items in by_pool.values():
+        if pool.closed:
+            continue
+        with pool._lock:
+            if pool.closed or not pool._pending_zero_pages:
+                continue
+            for plane, targets in items:
+                if plane._closed:
+                    continue
+                vpages = [plane._virt_page(sid, lp) for sid, lp in targets]
+                if not vpages:
+                    continue
+                if plane._k_buf_id >= 0:
+                    pool._prune_pending_zero_pages_for_buf_locked(plane._k_buf_id, vpages)
+                if not plane.single_buffer and plane._v_buf_id >= 0:
+                    pool._prune_pending_zero_pages_for_buf_locked(plane._v_buf_id, vpages)
+
+
+def _commit_unmap_side_locked(
+    pool: SparseKvPagePool,
+    plane: SparseKvSlotBuffer,
+    *,
+    is_value: bool,
+    entries: Sequence[tuple[int, int]],
+    actually_rel: list[int],
+) -> None:
+    """Commit Python page-table and deferred accounting AFTER `pool.unmap_pages` succeeds for one buffer side."""
+    removed_def_pairs = 0
+    removed_def_pages = 0
+    for sid, lp in entries:
+        k_row = plane._slot_k_pages[sid]
+        v_row = plane._slot_v_pages[sid]
+        dset = plane._slot_deferred_pages[sid]
+        if is_value:
+            old_p = v_row[lp]
+            if old_p is not None:
+                v_row[lp] = None
+                plane._mapped_v_count -= 1
+                actually_rel.append(old_p)
+                if lp in dset:
+                    removed_def_pages += 1
+                    if k_row[lp] is None:
+                        dset.remove(lp)
+                        removed_def_pairs += 1
+        else:
+            old_p = k_row[lp]
+            if old_p is not None:
+                k_row[lp] = None
+                plane._mapped_k_count -= 1
+                actually_rel.append(old_p)
+                if lp in dset:
+                    removed_def_pages += 1
+                    if plane.single_buffer or v_row[lp] is None:
+                        dset.remove(lp)
+                        removed_def_pairs += 1
+        plane._invalidate_slot_range(sid, lp, lp + 1)
+    if entries:
+        plane._bump_mapping_version()
+    if removed_def_pairs:
+        plane._deferred_page_pairs = max(0, plane._deferred_page_pairs - removed_def_pairs)
+    if removed_def_pages:
+        pool._deferred_pages = max(0, pool._deferred_pages - removed_def_pages)
+
+
+def _remap_side_locked(
+    pool: SparseKvPagePool,
+    plane: SparseKvSlotBuffer,
+    *,
+    is_value: bool,
+    entries: Sequence[tuple[int, int, int, int]],
+    actually_rel: list[int],
+) -> None:
+    """Retain, map, and commit Python page-table state atomically for one buffer side (caller holds `pool._lock`)."""
+    if not entries:
+        return
+    vpages = [vp for _, _, vp, _ in entries]
+    ppages = [pp for _, _, _, pp in entries]
+    buf_id = plane._v_buf_id if is_value else plane._k_buf_id
+    pool._retain_pages_locked(ppages, bump_epoch=False)
+    try:
+        pool.map_pages(buf_id, vpages, ppages, deferred_fence=True)
+    except BaseException:
+        if not pool.closed:
+            try:
+                pool._release_pages_locked(ppages, flush_slabs=False)
+            except Exception:
+                pass
+        raise
+    plane._needs_alias_fence = True
+    for sid, lp, _, new_pp in entries:
+        row = plane._slot_v_pages[sid] if is_value else plane._slot_k_pages[sid]
+        cur_p = row[lp]
+        if cur_p is not None:
+            actually_rel.append(cur_p)
+        elif is_value:
+            plane._mapped_v_count += 1
+        else:
+            plane._mapped_k_count += 1
+        row[lp] = new_pp
+        plane._invalidate_slot_range(sid, lp, lp + 1)
+    plane._bump_mapping_version()
+
+
+def rollback_sparse_targets(
+    pre_unmapped: Sequence[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]],
+    pre_deferred: Sequence[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]],
+    pre_shared: Sequence[
+        tuple[SparseKvSlotBuffer, list[tuple[int, int, int | None, int | None]]]
+    ] = (),
+) -> None:
+    """Unmap newly mapped pages, restore CoW-replaced shared pages, and restore reactivated deferred pages."""
+    prune_pending_zero_targets(pre_unmapped)
+    by_pool_u: dict[
+        int, tuple[SparseKvPagePool, list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]]]
+    ] = {}
+    by_pool_d: dict[
+        int, tuple[SparseKvPagePool, list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]]]
+    ] = {}
+    by_pool_s: dict[
+        int,
+        tuple[
+            SparseKvPagePool,
+            list[tuple[SparseKvSlotBuffer, list[tuple[int, int, int | None, int | None]]]],
+        ],
+    ] = {}
+    pool_order: list[int] = []
+    seen_pools: set[int] = set()
+    for plane, targets in pre_unmapped:
+        pid = id(plane.pool)
+        if pid not in by_pool_u:
+            by_pool_u[pid] = (plane.pool, [])
+            if pid not in seen_pools:
+                seen_pools.add(pid)
+                pool_order.append(pid)
+        by_pool_u[pid][1].append((plane, targets))
+    for plane, targets in pre_deferred:
+        pid = id(plane.pool)
+        if pid not in by_pool_d:
+            by_pool_d[pid] = (plane.pool, [])
+            if pid not in seen_pools:
+                seen_pools.add(pid)
+                pool_order.append(pid)
+        by_pool_d[pid][1].append((plane, targets))
+    for plane, s_entries in pre_shared:
+        pid = id(plane.pool)
+        if pid not in by_pool_s:
+            by_pool_s[pid] = (plane.pool, [])
+            if pid not in seen_pools:
+                seen_pools.add(pid)
+                pool_order.append(pid)
+        by_pool_s[pid][1].append((plane, s_entries))
+
+    for pid in pool_order:
+        if pid in by_pool_u:
+            pool = by_pool_u[pid][0]
+        elif pid in by_pool_s:
+            pool = by_pool_s[pid][0]
+        else:
+            pool = by_pool_d[pid][0]
+        try:
+            with pool._lock:
+                if pool.closed:
+                    continue
+                try:
+                    if pool.has_uncommitted_fence:
+                        pool.commit_map_fence()
+                    to_unmap: list[
+                        tuple[
+                            SparseKvSlotBuffer,
+                            list[int],
+                            list[tuple[int, int]],
+                            list[int],
+                            list[tuple[int, int]],
+                        ]
+                    ] = []
+                    to_remap: list[
+                        tuple[
+                            SparseKvSlotBuffer,
+                            list[tuple[int, int, int, int]],
+                            list[tuple[int, int, int, int]],
+                        ]
+                    ] = []
+                    for plane, targets in (by_pool_u[pid][1] if pid in by_pool_u else ()):
+                        if plane._closed:
+                            continue
+                        k_vpages: list[int] = []
+                        k_entries: list[tuple[int, int]] = []
+                        v_vpages: list[int] = []
+                        v_entries: list[tuple[int, int]] = []
+                        for sid, lp in targets:
+                            k_row = plane._slot_k_pages[sid]
+                            v_row = plane._slot_v_pages[sid]
+                            kp = k_row[lp]
+                            vp = v_row[lp]
+                            if kp is None and vp is None:
+                                continue
+                            vp_id = plane._virt_page(sid, lp)
+                            if kp is not None:
+                                k_vpages.append(vp_id)
+                                k_entries.append((sid, lp))
+                            if vp is not None:
+                                v_vpages.append(vp_id)
+                                v_entries.append((sid, lp))
+                        if k_vpages or v_vpages:
+                            to_unmap.append((plane, k_vpages, k_entries, v_vpages, v_entries))
+
+                    for plane, s_entries in (by_pool_s[pid][1] if pid in by_pool_s else ()):
+                        if plane._closed:
+                            continue
+                        k_remap: list[tuple[int, int, int, int]] = []
+                        v_remap: list[tuple[int, int, int, int]] = []
+                        for sid, lp, old_kp, old_vp in s_entries:
+                            k_row = plane._slot_k_pages[sid]
+                            v_row = plane._slot_v_pages[sid]
+                            vp_id = plane._virt_page(sid, lp)
+                            if old_kp is not None and k_row[lp] != old_kp:
+                                k_remap.append((sid, lp, vp_id, old_kp))
+                            if not plane.single_buffer and old_vp is not None and v_row[lp] != old_vp:
+                                v_remap.append((sid, lp, vp_id, old_vp))
+                        if k_remap or v_remap:
+                            to_remap.append((plane, k_remap, v_remap))
+
+                    if to_unmap or to_remap:
+                        pool.begin_unmap_fence()
+                        actually_rel: list[int] = []
+                        try:
+                            for plane, k_vpages, k_entries, v_vpages, v_entries in to_unmap:
+                                if k_vpages:
+                                    pool.unmap_pages(plane._k_buf_id, k_vpages, deferred_fence=True)
+                                    _commit_unmap_side_locked(
+                                        pool,
+                                        plane,
+                                        is_value=False,
+                                        entries=k_entries,
+                                        actually_rel=actually_rel,
+                                    )
+                                if v_vpages:
+                                    pool.unmap_pages(plane._v_buf_id, v_vpages, deferred_fence=True)
+                                    _commit_unmap_side_locked(
+                                        pool,
+                                        plane,
+                                        is_value=True,
+                                        entries=v_entries,
+                                        actually_rel=actually_rel,
+                                    )
+                            for plane, k_remap, v_remap in to_remap:
+                                if k_remap:
+                                    _remap_side_locked(
+                                        pool,
+                                        plane,
+                                        is_value=False,
+                                        entries=k_remap,
+                                        actually_rel=actually_rel,
+                                    )
+                                if v_remap:
+                                    _remap_side_locked(
+                                        pool,
+                                        plane,
+                                        is_value=True,
+                                        entries=v_remap,
+                                        actually_rel=actually_rel,
+                                    )
+                        finally:
+                            try:
+                                if not pool.closed and pool.has_uncommitted_fence:
+                                    try:
+                                        pool.commit_map_fence()
+                                    except Exception:
+                                        pass
+                            finally:
+                                if actually_rel and not pool.closed:
+                                    try:
+                                        pool.release_pages(actually_rel)
+                                    except Exception:
+                                        pass
+                finally:
+                    if not pool.closed and pid in by_pool_d:
+                        refcounts = pool._refcounts
+                        for plane, d_targets in by_pool_d[pid][1]:
+                            if plane._closed:
+                                continue
+                            restored = 0
+                            for sid, lp in d_targets:
+                                dset = plane._slot_deferred_pages[sid]
+                                if lp in dset:
+                                    continue
+                                kp = plane._slot_k_pages[sid][lp]
+                                vp = plane._slot_v_pages[sid][lp]
+                                if (
+                                    kp is not None
+                                    and refcounts[kp] == 1
+                                    and (plane.single_buffer or (vp is not None and refcounts[vp] == 1))
+                                ):
+                                    plane._invalidate_slot_range(sid, lp, lp + 1)
+                                    dset.add(lp)
+                                    restored += 1
+                            if restored:
+                                plane._deferred_page_pairs += restored
+                                pool._deferred_pages += plane._buffer_count * restored
+                                plane._bump_mapping_version()
+        except Exception:
+            continue
+
+
+def restore_sparse_slot_ranges_locked(
+    pool: SparseKvPagePool,
+    sid: int,
+    prior_state: Sequence[
+        tuple[SparseKvSlotBuffer, int, int, list[int | None], list[int | None], set[int]]
+    ],
+) -> None:
+    """Restore already-mutated sparse slot page ranges on `sid` back to pinned prior state (caller holds `pool._lock`)."""
+    if not prior_state or pool.closed:
+        return
+    staged: list[
+        tuple[
+            SparseKvSlotBuffer,
+            int,
+            int,
+            list[tuple[int, int, int, int]],
+            list[int],
+            list[tuple[int, int]],
+            list[tuple[int, int, int, int]],
+            list[int],
+            list[tuple[int, int]],
+            list[tuple[int, int | None, int | None]],
+        ]
+    ] = []
+    has_gpu_ops = False
+    for plane, p0, p1, old_k, old_v, old_def in prior_state:
+        if plane._closed:
+            continue
+        k_row = plane._slot_k_pages[sid]
+        v_row = plane._slot_v_pages[sid]
+        dset = plane._slot_deferred_pages[sid]
+        k_remap: list[tuple[int, int, int, int]] = []
+        k_unmap_vp: list[int] = []
+        k_unmap_entries: list[tuple[int, int]] = []
+        v_remap: list[tuple[int, int, int, int]] = []
+        v_unmap_vp: list[int] = []
+        v_unmap_entries: list[tuple[int, int]] = []
+        def_adds: list[tuple[int, int | None, int | None]] = []
+        for idx, lp in enumerate(range(p0, p1)):
+            cur_k = k_row[lp]
+            cur_v = v_row[lp]
+            ok = old_k[idx]
+            ov = old_v[idx]
+            vp_id = plane._virt_page(sid, lp)
+            if cur_k != ok:
+                if ok is not None:
+                    k_remap.append((sid, lp, vp_id, ok))
+                elif cur_k is not None:
+                    k_unmap_vp.append(vp_id)
+                    k_unmap_entries.append((sid, lp))
+            if not plane.single_buffer and cur_v != ov:
+                if ov is not None:
+                    v_remap.append((sid, lp, vp_id, ov))
+                elif cur_v is not None:
+                    v_unmap_vp.append(vp_id)
+                    v_unmap_entries.append((sid, lp))
+            if lp in old_def and lp not in dset:
+                def_adds.append((lp, ok, ov))
+        if k_remap or k_unmap_vp or v_remap or v_unmap_vp:
+            has_gpu_ops = True
+        if k_remap or k_unmap_vp or v_remap or v_unmap_vp or def_adds:
+            staged.append(
+                (
+                    plane,
+                    p0,
+                    p1,
+                    k_remap,
+                    k_unmap_vp,
+                    k_unmap_entries,
+                    v_remap,
+                    v_unmap_vp,
+                    v_unmap_entries,
+                    def_adds,
+                )
+            )
+    if not staged:
+        return
+    if not has_gpu_ops:
+        for plane, p0, p1, _, _, _, _, _, _, def_adds in staged:
+            dset = plane._slot_deferred_pages[sid]
+            k_row = plane._slot_k_pages[sid]
+            v_row = plane._slot_v_pages[sid]
+            restored_def = False
+            for lp, ok, ov in def_adds:
+                if lp not in dset and k_row[lp] == ok and (plane.single_buffer or v_row[lp] == ov):
+                    dset.add(lp)
+                    plane._deferred_page_pairs += 1
+                    pool._deferred_pages += (1 if ok is not None else 0) + (
+                        1 if (not plane.single_buffer and ov is not None) else 0
+                    )
+                    restored_def = True
+            if restored_def:
+                plane._bump_mapping_version()
+            plane._invalidate_slot_range(sid, p0, p1)
+        return
+
+    pool.begin_unmap_fence()
+    actually_rel: list[int] = []
+    restore_failed = False
+    commit_err: BaseException | None = None
+    try:
+        for (
+            plane,
+            p0,
+            p1,
+            k_remap,
+            k_unmap_vp,
+            k_unmap_entries,
+            v_remap,
+            v_unmap_vp,
+            v_unmap_entries,
+            def_adds,
+        ) in staged:
+            if k_remap:
+                _remap_side_locked(
+                    pool, plane, is_value=False, entries=k_remap, actually_rel=actually_rel
+                )
+            if k_unmap_vp:
+                pool.unmap_pages(plane._k_buf_id, k_unmap_vp, deferred_fence=True)
+                _commit_unmap_side_locked(
+                    pool, plane, is_value=False, entries=k_unmap_entries, actually_rel=actually_rel
+                )
+            if v_remap:
+                _remap_side_locked(
+                    pool, plane, is_value=True, entries=v_remap, actually_rel=actually_rel
+                )
+            if v_unmap_vp:
+                pool.unmap_pages(plane._v_buf_id, v_unmap_vp, deferred_fence=True)
+                _commit_unmap_side_locked(
+                    pool, plane, is_value=True, entries=v_unmap_entries, actually_rel=actually_rel
+                )
+            if def_adds:
+                dset = plane._slot_deferred_pages[sid]
+                k_row = plane._slot_k_pages[sid]
+                v_row = plane._slot_v_pages[sid]
+                restored_def = False
+                for lp, ok, ov in def_adds:
+                    if lp not in dset and k_row[lp] == ok and (plane.single_buffer or v_row[lp] == ov):
+                        dset.add(lp)
+                        plane._deferred_page_pairs += 1
+                        pool._deferred_pages += (1 if ok is not None else 0) + (
+                            1 if (not plane.single_buffer and ov is not None) else 0
+                        )
+                        restored_def = True
+                if restored_def:
+                    plane._bump_mapping_version()
+                plane._invalidate_slot_range(sid, p0, p1)
+    except BaseException:
+        restore_failed = True
+        raise
+    finally:
+        try:
+            if not pool.closed and pool.has_uncommitted_fence:
+                try:
+                    pool.commit_map_fence()
+                except BaseException as exc:
+                    if not restore_failed:
+                        commit_err = exc
+        finally:
+            if actually_rel and not pool.closed:
+                try:
+                    pool.release_pages(actually_rel)
+                except Exception:
+                    if not restore_failed and commit_err is None:
+                        raise
+    if commit_err is not None:
+        raise commit_err
+
+
+def unmap_sparse_trailing_pages(
+    planes: Sequence[SparseKvSlotBuffer],
+    keep_tokens: int,
+    *,
+    deferred_fence: bool = False,
+    slot_ids: Sequence[int] | None = None,
+) -> int:
+    """Unmap and release sparse pages strictly beyond `keep_tokens` across `slot_ids` (or all slots) on `planes`."""
+    if not planes:
+        return 0
+    raw_sids: list[int] | None = None
+    if slot_ids is not None:
+        raw_sids = list(dict.fromkeys(int(s) for s in slot_ids))
+        if not raw_sids:
+            return 0
+    n_keep = max(0, int(keep_tokens))
+    by_pool: list[tuple[SparseKvPagePool, list[SparseKvSlotBuffer]]] = []
+    pool_idx: dict[int, int] = {}
+    seen_planes: set[int] = set()
+    for plane in planes:
+        pl_id = id(plane)
+        if pl_id in seen_planes:
+            continue
+        seen_planes.add(pl_id)
+        pid = id(plane.pool)
+        idx = pool_idx.get(pid)
+        if idx is None:
+            pool_idx[pid] = len(by_pool)
+            by_pool.append((plane.pool, [plane]))
+        else:
+            by_pool[idx][1].append(plane)
+
+    # Validate explicit slot_ids across ALL open planes before mutating any pool.
+    if raw_sids is not None:
+        for pool, pool_planes in by_pool:
+            if pool.closed:
+                continue
+            for plane in pool_planes:
+                if not plane._closed:
+                    for s in raw_sids:
+                        plane._check_slot(s)
+
+    total_freed = 0
+    for pool, pool_planes in by_pool:
+        if pool.closed:
+            continue
+        with pool._lock:
+            if pool.closed:
+                continue
+            staged: list[
+                tuple[
+                    SparseKvSlotBuffer,
+                    list[int],
+                    list[tuple[int, int]],
+                    list[int],
+                    list[tuple[int, int]],
+                    list[tuple[int, int]],
+                ]
+            ] = []
+            empty_only: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]] = []
+            for plane in pool_planes:
+                if plane._closed:
+                    continue
+                sids: Sequence[int] = raw_sids if raw_sids is not None else range(plane.b_slots)
+                keep_lp = (
+                    0
+                    if n_keep <= 0
+                    else (((n_keep - 1) // plane.toks_per_page + 1) * plane._pages_per_group)
+                )
+                if keep_lp >= plane.pages_per_slot:
+                    continue
+                k_vpages: list[int] = []
+                k_entries: list[tuple[int, int]] = []
+                v_vpages: list[int] = []
+                v_entries: list[tuple[int, int]] = []
+                empty_def_ops: list[tuple[int, int]] = []
+                for sid in sids:
+                    k_row = plane._slot_k_pages[sid]
+                    v_row = plane._slot_v_pages[sid]
+                    dset = plane._slot_deferred_pages[sid]
+                    for lp in range(keep_lp, plane.pages_per_slot):
+                        kp = k_row[lp]
+                        vp = v_row[lp]
+                        if kp is None and vp is None:
+                            if lp in dset:
+                                empty_def_ops.append((sid, lp))
+                            continue
+                        vp_id = plane._virt_page(sid, lp)
+                        if kp is not None:
+                            k_vpages.append(vp_id)
+                            k_entries.append((sid, lp))
+                        if vp is not None:
+                            v_vpages.append(vp_id)
+                            v_entries.append((sid, lp))
+                if k_vpages or v_vpages:
+                    staged.append(
+                        (plane, k_vpages, k_entries, v_vpages, v_entries, empty_def_ops)
+                    )
+                elif empty_def_ops:
+                    empty_only.append((plane, empty_def_ops))
+
+            if not staged:
+                for plane, empty_def_ops in empty_only:
+                    removed_def = 0
+                    for sid, lp in empty_def_ops:
+                        dset = plane._slot_deferred_pages[sid]
+                        if lp in dset:
+                            dset.remove(lp)
+                            removed_def += 1
+                    if removed_def:
+                        plane._deferred_page_pairs = max(0, plane._deferred_page_pairs - removed_def)
+                        plane._bump_mapping_version()
+                continue
+
+            has_zero_pending = any(
+                plane._needs_zero_unmap_fence(k_vpages + v_vpages)
+                for plane, k_vpages, _, v_vpages, _, _ in staged
+            )
+            if not deferred_fence or has_zero_pending:
+                pool.begin_unmap_fence()
+
+            for plane, empty_def_ops in empty_only:
+                removed_def = 0
+                for sid, lp in empty_def_ops:
+                    dset = plane._slot_deferred_pages[sid]
+                    if lp in dset:
+                        dset.remove(lp)
+                        removed_def += 1
+                if removed_def:
+                    plane._deferred_page_pairs = max(0, plane._deferred_page_pairs - removed_def)
+                    plane._bump_mapping_version()
+
+            actually_rel: list[int] = []
+            unmap_failed = False
+            commit_err: BaseException | None = None
+            pool_freed = 0
+            try:
+                for plane, k_vpages, k_entries, v_vpages, v_entries, empty_def_ops in staged:
+                    if empty_def_ops:
+                        removed_def = 0
+                        for sid, lp in empty_def_ops:
+                            dset = plane._slot_deferred_pages[sid]
+                            if lp in dset:
+                                dset.remove(lp)
+                                removed_def += 1
+                        if removed_def:
+                            plane._deferred_page_pairs = max(
+                                0, plane._deferred_page_pairs - removed_def
+                            )
+                            plane._bump_mapping_version()
+                    if k_vpages:
+                        pool.unmap_pages(plane._k_buf_id, k_vpages, deferred_fence=True)
+                        _commit_unmap_side_locked(
+                            pool,
+                            plane,
+                            is_value=False,
+                            entries=k_entries,
+                            actually_rel=actually_rel,
+                        )
+                    if v_vpages:
+                        pool.unmap_pages(plane._v_buf_id, v_vpages, deferred_fence=True)
+                        _commit_unmap_side_locked(
+                            pool,
+                            plane,
+                            is_value=True,
+                            entries=v_entries,
+                            actually_rel=actually_rel,
+                        )
+            except BaseException:
+                unmap_failed = True
+                raise
+            finally:
+                try:
+                    if not deferred_fence and not pool.closed and pool.has_uncommitted_fence:
+                        try:
+                            pool.commit_map_fence()
+                        except BaseException as exc:
+                            if not unmap_failed:
+                                commit_err = exc
+                finally:
+                    if actually_rel and not pool.closed:
+                        try:
+                            pool_freed = pool.release_pages(actually_rel)
+                        except Exception:
+                            if not unmap_failed and commit_err is None:
+                                raise
+            if commit_err is not None:
+                raise commit_err
+            total_freed += pool_freed
+    return total_freed
 
 
 class SparseKvPagePool:
@@ -2450,6 +3870,7 @@ class SparseKvPagePool:
         slab_pages: int = DEFAULT_SLAB_PAGES,
         keep_warm_slabs: int = 0,
         deferred_unmap_low_watermark: int | None = None,
+        close_unmap_chunk_pages: int = DEFAULT_CLOSE_UNMAP_CHUNK_PAGES,
         page_size_bytes: int = SPARSE_PAGE_SIZE_BYTES,
         backend: _SparseNativeBackend | None = None,
     ) -> None:
@@ -2477,11 +3898,15 @@ class SparseKvPagePool:
             ext, err = _load_or_build_native_ext()
             if ext is None:
                 raise RuntimeError(f"Placement sparse native backend unavailable: {err}")
+            if not callable(getattr(ext, "zero_pages", None)):
+                raise RuntimeError("Placement sparse native backend missing required `zero_pages` primitive")
             self._backend: _SparseNativeBackend = ext
+            self._is_native_backend: bool = True
             self.page_size_bytes: int = caps.page_size_bytes
             self._enforce_thread_affinity: bool = True
         else:
             self._backend = backend
+            self._is_native_backend = False
             self.page_size_bytes = int(page_size_bytes)
             self._enforce_thread_affinity = True
 
@@ -2492,6 +3917,18 @@ class SparseKvPagePool:
         self._deferred_unmap_low_watermark: int | None = self._validate_low_watermark(
             deferred_unmap_low_watermark
         )
+        eff_close_chunk = _as_strict_int(close_unmap_chunk_pages, "close_unmap_chunk_pages")
+        if eff_close_chunk <= 0:
+            raise ValueError(
+                f"close_unmap_chunk_pages must be positive, got {eff_close_chunk}"
+            )
+        self._close_unmap_chunk_pages: int = eff_close_chunk
+        self._unsynced_close_unmap_pages: int = 0
+        self.close_drain_ok: bool | None = None
+        self.close_drain_error: str | None = None
+        self.close_pending_reclaims_remaining: int = 0
+        self.close_sync_calls: int = 0
+        self.close_sync_max_ms: float = 0.0
 
         self._ctx: int = int(self._backend.create_ctx(self.max_phys_pages, self.slab_pages))
         if not self._backend.supports_placement_sparse(self._ctx):
@@ -2507,6 +3944,9 @@ class SparseKvPagePool:
         self._closed: bool = False
         self._gpu_thread_id: int | None = None
         self._has_uncommitted_fence: bool = False
+        self._has_unmap_fence: bool = False
+        self._defer_pending_zero_flush_depth: int = 0
+        self._pending_zero_pages: list[tuple[SparseKvSlotBuffer, list[int]]] = []
         self._retired_cross_thread: list[tuple[int, int, list[int], list[int], list[int]]] = []
         # Monotonic counter bumped whenever any physical page transitions refcount 1 -> 2
         # via an unattributed retain (e.g. direct `retain_pages` / `map_aliased_pages`) or on
@@ -2542,6 +3982,8 @@ class SparseKvPagePool:
         self.slabs_reclaimed_total: int = 0
         self.deferred_unmap_skips_total: int = 0
         self.deferred_unmap_reclaims_total: int = 0
+        self.zero_pages_calls: int = 0
+        self.pages_zeroed_total: int = 0
 
     @property
     def closed(self) -> bool:
@@ -2587,7 +4029,12 @@ class SparseKvPagePool:
     @property
     def has_uncommitted_fence(self) -> bool:
         with self._lock:
-            return self._has_uncommitted_fence
+            return self._has_uncommitted_fence or bool(self._pending_zero_pages)
+
+    @property
+    def has_unmap_fence(self) -> bool:
+        with self._lock:
+            return self._has_unmap_fence
 
     @property
     def pending_cross_thread_retirements(self) -> int:
@@ -2599,6 +4046,46 @@ class SparseKvPagePool:
         """Physical pages currently kept mapped on reset slots pending reuse or reclamation."""
         with self._lock:
             return self._deferred_pages
+
+    @property
+    def close_unmap_chunk_pages(self) -> int:
+        """Maximum virtual pages unmapped per synchronized GPU batch during teardown."""
+        return self._close_unmap_chunk_pages
+
+    def _sync_gpu_for_close(self) -> None:
+        """Flush and wait for queued GPU sparse-unmap work between bounded teardown batches."""
+        sync_fn = getattr(self._backend, "synchronize_gpu", None)
+        if callable(sync_fn):
+            sync_fn()
+            return
+        if not self._is_native_backend:
+            return
+        import mlx.core as mx  # noqa: PLC0415
+
+        # A failed wait must reach the close diagnostics, even if the native
+        # reclamation queue happens to be empty.
+        mx.synchronize(mx.default_stream(mx.gpu))
+
+    def _sync_and_sweep_for_close_locked(self, ctx: int, *, flush_slabs: bool = True) -> int:
+        """Synchronize GPU unmap work, flush empty slabs, and synchronously sweep slab reclaims."""
+        t0 = time.perf_counter()
+        self._sync_gpu_for_close()
+        self._unsynced_close_unmap_pages = 0
+        if flush_slabs and self._pending_empty_slabs and not self._closed and self._ctx != 0:
+            self._flush_empty_slabs_locked(sync=False)
+        rem = 0
+        if ctx != 0:
+            rem = int(self._backend.sweep_reclaims(ctx, True))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.close_sync_calls += 1
+        if elapsed_ms > self.close_sync_max_ms:
+            self.close_sync_max_ms = elapsed_ms
+        self.close_pending_reclaims_remaining = rem
+        if rem != 0:
+            raise RuntimeError(
+                f"SparseKvPagePool teardown sweep left {rem} pending slab reclaims"
+            )
+        return rem
 
     @property
     def deferred_unmap_low_watermark(self) -> int | None:
@@ -2684,6 +4171,9 @@ class SparseKvPagePool:
         target_free_pages: int | None,
         deferred_fence: bool,
         flush_slabs: bool = True,
+        chunk_pages: int | None = None,
+        sync_chunks: bool = False,
+        track_close_sync: bool = False,
     ) -> int:
         """Unmap and release deferred-unmap K/V page pairs with one batched unmap fence."""
         if self._closed or self._ctx == 0 or self._deferred_pages <= 0:
@@ -2748,60 +4238,133 @@ class SparseKvPagePool:
             return 0
 
         self._check_gpu_thread("reclaim_deferred_pages")
-        need_gpu_unmap = any(kvp or vvp for _, _, kvp, vvp in plan)
-        if need_gpu_unmap:
-            self._backend.begin_unmap_fence(self._ctx)
-            self._has_uncommitted_fence = True
+        eff_chunk = max(
+            1, int(self._close_unmap_chunk_pages if chunk_pages is None else chunk_pages)
+        )
+        total_vpages = sum(len(kvp) + len(vvp) for _, _, kvp, vvp in plan)
+        if deferred_fence or (not track_close_sync and total_vpages <= eff_chunk):
+            need_gpu_unmap = total_vpages > 0
+            if need_gpu_unmap:
+                if self._pending_zero_pages:
+                    for sb, _, k_vpages, v_vpages in plan:
+                        if k_vpages:
+                            self._prune_pending_zero_pages_for_buf_locked(sb._k_buf_id, k_vpages)
+                        if v_vpages:
+                            self._prune_pending_zero_pages_for_buf_locked(sb._v_buf_id, v_vpages)
+                self._schedule_unscheduled_zeros_locked()
+                self._backend.begin_unmap_fence(self._ctx)
+                self._clear_unfenced_zeros_locked()
+                self._has_uncommitted_fence = True
+                self._has_unmap_fence = True
 
-        all_rel: list[int] = []
-        reclaimed_unmapped = 0
-        try:
-            for sb, sb_pairs, k_vpages, v_vpages in plan:
-                if k_vpages:
-                    self._backend.unmap_pages(self._ctx, sb._k_buf_id, k_vpages, 2)
-                    self._has_uncommitted_fence = True
-                    self.unmap_calls += 1
-                    self.pages_unmapped_total += len(k_vpages)
-                for sid, lp in sb_pairs:
-                    kp = sb._slot_k_pages[sid][lp]
-                    if kp is not None:
-                        sb._slot_k_pages[sid][lp] = None
-                        sb._mapped_k_count -= 1
-                        all_rel.append(kp)
-                        reclaimed_unmapped += 1
-                        if lp in sb._slot_deferred_pages[sid]:
-                            self._deferred_pages = max(0, self._deferred_pages - 1)
-                    sb._invalidate_slot_range(sid, lp, lp + 1)
-                if v_vpages:
-                    self._backend.unmap_pages(self._ctx, sb._v_buf_id, v_vpages, 2)
-                    self._has_uncommitted_fence = True
-                    self.unmap_calls += 1
-                    self.pages_unmapped_total += len(v_vpages)
-                for sid, lp in sb_pairs:
-                    vp = sb._slot_v_pages[sid][lp]
-                    if vp is not None:
-                        sb._slot_v_pages[sid][lp] = None
-                        sb._mapped_v_count -= 1
-                        all_rel.append(vp)
-                        reclaimed_unmapped += 1
-                        if lp in sb._slot_deferred_pages[sid]:
-                            self._deferred_pages = max(0, self._deferred_pages - 1)
-                    if sb._slot_k_pages[sid][lp] is None and sb._slot_v_pages[sid][lp] is None:
-                        dset = sb._slot_deferred_pages[sid]
-                        if lp in dset:
-                            dset.remove(lp)
-                            sb._deferred_page_pairs = max(0, sb._deferred_page_pairs - 1)
-        finally:
-            if reclaimed_unmapped:
-                self.deferred_unmap_reclaims_total += reclaimed_unmapped
-            if need_gpu_unmap and not deferred_fence and self._has_uncommitted_fence:
-                self._backend.commit_map_fence(self._ctx)
-                self._has_uncommitted_fence = False
-            if all_rel:
-                freed = self._release_pages_locked(all_rel, flush_slabs=flush_slabs)
-            else:
-                freed = 0
-        return freed
+            all_rel: list[int] = []
+            reclaimed_unmapped = 0
+            reclaim_failed = False
+            commit_err: BaseException | None = None
+            freed = 0
+            try:
+                for sb, sb_pairs, k_vpages, v_vpages in plan:
+                    if k_vpages:
+                        k_vpages_sorted = sorted(k_vpages)
+                        self._backend.unmap_pages(self._ctx, sb._k_buf_id, k_vpages_sorted, 2)
+                        self._has_uncommitted_fence = True
+                        self.unmap_calls += 1
+                        self.pages_unmapped_total += len(k_vpages_sorted)
+                    k_mutated = False
+                    for sid, lp in sb_pairs:
+                        kp = sb._slot_k_pages[sid][lp]
+                        if kp is not None:
+                            sb._slot_k_pages[sid][lp] = None
+                            sb._mapped_k_count -= 1
+                            all_rel.append(kp)
+                            reclaimed_unmapped += 1
+                            k_mutated = True
+                            if lp in sb._slot_deferred_pages[sid]:
+                                self._deferred_pages = max(0, self._deferred_pages - 1)
+                        sb._invalidate_slot_range(sid, lp, lp + 1)
+                    if k_mutated:
+                        sb._bump_mapping_version()
+                    if v_vpages:
+                        v_vpages_sorted = sorted(v_vpages)
+                        self._backend.unmap_pages(self._ctx, sb._v_buf_id, v_vpages_sorted, 2)
+                        self._has_uncommitted_fence = True
+                        self.unmap_calls += 1
+                        self.pages_unmapped_total += len(v_vpages_sorted)
+                    v_or_def_mutated = False
+                    for sid, lp in sb_pairs:
+                        vp = sb._slot_v_pages[sid][lp]
+                        if vp is not None:
+                            sb._slot_v_pages[sid][lp] = None
+                            sb._mapped_v_count -= 1
+                            all_rel.append(vp)
+                            reclaimed_unmapped += 1
+                            v_or_def_mutated = True
+                            if lp in sb._slot_deferred_pages[sid]:
+                                self._deferred_pages = max(0, self._deferred_pages - 1)
+                        if sb._slot_k_pages[sid][lp] is None and sb._slot_v_pages[sid][lp] is None:
+                            dset = sb._slot_deferred_pages[sid]
+                            if lp in dset:
+                                dset.remove(lp)
+                                sb._deferred_page_pairs = max(0, sb._deferred_page_pairs - 1)
+                                v_or_def_mutated = True
+                    if v_or_def_mutated or (sb_pairs and not k_mutated):
+                        sb._bump_mapping_version()
+            except BaseException:
+                reclaim_failed = True
+                raise
+            finally:
+                if reclaimed_unmapped:
+                    self.deferred_unmap_reclaims_total += reclaimed_unmapped
+                try:
+                    if (
+                        need_gpu_unmap
+                        and not deferred_fence
+                        and not self._closed
+                        and self._ctx != 0
+                        and self._has_uncommitted_fence
+                    ):
+                        try:
+                            self._backend.commit_map_fence(self._ctx)
+                            self._has_uncommitted_fence = False
+                            self._has_unmap_fence = False
+                        except BaseException as exc:
+                            if not reclaim_failed:
+                                commit_err = exc
+                finally:
+                    if all_rel and not self._closed:
+                        try:
+                            freed = self._release_pages_locked(all_rel, flush_slabs=flush_slabs)
+                        except Exception:
+                            if not reclaim_failed and commit_err is None:
+                                raise
+            if commit_err is not None:
+                raise commit_err
+            if (
+                need_gpu_unmap
+                and not deferred_fence
+                and not self._closed
+                and self._ctx != 0
+                and self._pending_zero_pages
+                and self._defer_pending_zero_flush_depth == 0
+            ):
+                self._flush_pending_zero_pages_locked()
+            return freed
+
+        def deferred_entries() -> Iterator[tuple[SparseKvSlotBuffer, int, int, bool, int]]:
+            for sb, pairs, _, _ in plan:
+                for is_v, rows in ((False, sb._slot_k_pages), (True, sb._slot_v_pages)):
+                    for sid, lp in pairs:
+                        phys = rows[sid][lp]
+                        if phys is not None:
+                            yield sb, sid, lp, is_v, phys
+
+        return self._unmap_batches_locked(
+            deferred_entries(),
+            chunk_pages=eff_chunk,
+            clear_slot_metadata=True,
+            sync_final=sync_chunks or not track_close_sync,
+            flush_slabs=flush_slabs,
+        )
 
     def reclaim_deferred_pages(
         self,
@@ -2845,7 +4408,9 @@ class SparseKvPagePool:
         self._reclaim_deferred_from_buffers_locked(
             [(sb, None) for sb in list(self._slot_buffers)],
             target_free_pages=min(target, self.max_phys_pages),
-            deferred_fence=self._has_uncommitted_fence,
+            deferred_fence=(
+                self._has_uncommitted_fence or self._defer_pending_zero_flush_depth > 0
+            ),
             flush_slabs=False,
         )
 
@@ -2859,6 +4424,9 @@ class SparseKvPagePool:
                 if self._has_uncommitted_fence:
                     self._backend.commit_map_fence(self._ctx)
                     self._has_uncommitted_fence = False
+                    self._has_unmap_fence = False
+                if self._pending_zero_pages:
+                    self._flush_pending_zero_pages_locked()
                 self._drain_retired_if_safe_locked()
                 if reclaim_deferred and self._deferred_pages > 0:
                     self._reclaim_deferred_from_buffers_locked(
@@ -3077,40 +4645,225 @@ class SparseKvPagePool:
                 (int(k_buf_id), int(v_buf_id), k_vpages, v_vpages, rel_pages)
             )
 
-    def _drain_retired_locked(self) -> int:
-        items = self._retired_cross_thread
-        if not items or self._closed or self._ctx == 0:
+    def _drain_retired_locked(self, *, sync_chunks: bool = False) -> int:
+        if not self._retired_cross_thread or self._closed or self._ctx == 0:
             return 0
-        self._retired_cross_thread = []
-        need_fence = any(kvp or vvp for _, _, kvp, vvp, _ in items)
-        if need_fence:
-            self._backend.begin_unmap_fence(self._ctx)
-            self._has_uncommitted_fence = True
-        try:
-            for k_bid, v_bid, kvp, vvp, _ in items:
-                if kvp:
-                    self._backend.unmap_pages(self._ctx, k_bid, kvp, 2)
-                    self._has_uncommitted_fence = True
-                    self.unmap_calls += 1
-                    self.pages_unmapped_total += len(kvp)
-                if vvp:
-                    self._backend.unmap_pages(self._ctx, v_bid, vvp, 2)
-                    self._has_uncommitted_fence = True
-                    self.unmap_calls += 1
-                    self.pages_unmapped_total += len(vvp)
-        finally:
-            if need_fence and self._has_uncommitted_fence:
-                self._backend.commit_map_fence(self._ctx)
-                self._has_uncommitted_fence = False
+        items = list(self._retired_cross_thread)
+        n_items = len(items)
+        total_vpages = sum(
+            (len(kvp) if k_bid >= 0 else 0) + (len(vvp) if v_bid >= 0 else 0)
+            for k_bid, v_bid, kvp, vvp, _ in items
+        )
+        need_fence = total_vpages > 0
+        if need_fence and self._unsynced_close_unmap_pages:
+            self._sync_and_sweep_for_close_locked(self._ctx)
+
+        unmapped_done: list[tuple[int, int, list[int], list[int], list[int]]] = []
+        remaining_items: list[tuple[int, int, list[int], list[int], list[int]]] = []
+        drain_err: BaseException | None = None
+        commit_err: BaseException | None = None
+        release_err: BaseException | None = None
         freed = 0
-        for k_bid, v_bid, _, _, rel in items:
-            if rel:
-                freed += self.release_pages(rel)
-            self.release_virtual_buffer(k_bid)
-            if v_bid >= 0:
-                self.release_virtual_buffer(v_bid)
+
+        use_chunked = need_fence and (sync_chunks or total_vpages > self._close_unmap_chunk_pages)
+        if use_chunked:
+            eff_chunk = self._close_unmap_chunk_pages
+            rem_k_by_idx: list[list[int]] = [
+                sorted(kvp) if (kvp and k_bid >= 0) else []
+                for k_bid, _, kvp, _, _ in items
+            ]
+            rem_v_by_idx: list[list[int]] = [
+                sorted(vvp) if (vvp and v_bid >= 0) else []
+                for _, v_bid, _, vvp, _ in items
+            ]
+            ops: list[tuple[int, bool, int, list[int]]] = []
+            for idx, (k_bid, v_bid, _, _, _) in enumerate(items):
+                if rem_k_by_idx[idx]:
+                    ops.append((idx, False, k_bid, rem_k_by_idx[idx]))
+                if rem_v_by_idx[idx]:
+                    ops.append((idx, True, v_bid, rem_v_by_idx[idx]))
+            batches: list[list[tuple[int, bool, int, list[int]]]] = []
+            cur_b: list[tuple[int, bool, int, list[int]]] = []
+            cur_c = 0
+            for item_idx, is_v, bid, vps in ops:
+                pos = 0
+                n_vp = len(vps)
+                while pos < n_vp:
+                    take = min(eff_chunk - cur_c, n_vp - pos)
+                    cur_b.append((item_idx, is_v, bid, vps[pos : pos + take]))
+                    cur_c += take
+                    pos += take
+                    if cur_c >= eff_chunk:
+                        batches.append(cur_b)
+                        cur_b = []
+                        cur_c = 0
+            if cur_b:
+                batches.append(cur_b)
+
+            k_done = [0] * n_items
+            v_done = [0] * n_items
+            entered_any_batch = False
+            try:
+                for batch in batches:
+                    if self._pending_zero_pages:
+                        for _, _, bid, vps in batch:
+                            self._prune_pending_zero_pages_for_buf_locked(bid, vps)
+                    self._schedule_unscheduled_zeros_locked()
+                    self._backend.begin_unmap_fence(self._ctx)
+                    self._clear_unfenced_zeros_locked()
+                    self._has_uncommitted_fence = True
+                    self._has_unmap_fence = True
+                    entered_any_batch = True
+                    batch_failed = False
+                    try:
+                        for item_idx, is_v, bid, vps in batch:
+                            self._backend.unmap_pages(self._ctx, bid, vps, 2)
+                            self._has_uncommitted_fence = True
+                            self.unmap_calls += 1
+                            self.pages_unmapped_total += len(vps)
+                            if is_v:
+                                v_done[item_idx] += len(vps)
+                            else:
+                                k_done[item_idx] += len(vps)
+                    except BaseException as exc:
+                        batch_failed = True
+                        drain_err = exc
+                        break
+                    finally:
+                        if self._has_uncommitted_fence and not self._closed and self._ctx != 0:
+                            try:
+                                self._backend.commit_map_fence(self._ctx)
+                                self._has_uncommitted_fence = False
+                                self._has_unmap_fence = False
+                            except BaseException as exc:
+                                if not batch_failed and drain_err is None:
+                                    commit_err = exc
+                    if commit_err is not None:
+                        break
+                    self._sync_and_sweep_for_close_locked(self._ctx, flush_slabs=False)
+            except BaseException as exc:
+                if drain_err is None:
+                    drain_err = exc
+            finally:
+                if not entered_any_batch:
+                    remaining_items = list(items)
+                else:
+                    for idx, (k_bid, v_bid, _, _, rel) in enumerate(items):
+                        rk = rem_k_by_idx[idx][k_done[idx] :]
+                        rv = rem_v_by_idx[idx][v_done[idx] :]
+                        if not rk and not rv:
+                            unmapped_done.append((k_bid, v_bid, [], [], rel))
+                        else:
+                            remaining_items.append((k_bid, v_bid, rk, rv, rel))
+                if not self._closed:
+                    self._retired_cross_thread = remaining_items + self._retired_cross_thread[n_items:]
+                if not self._closed and self._ctx != 0:
+                    for k_bid, v_bid, _, _, rel in unmapped_done:
+                        if rel:
+                            try:
+                                freed += self.release_pages(rel)
+                            except BaseException as exc:
+                                if drain_err is None and commit_err is None and release_err is None:
+                                    release_err = exc
+                        if k_bid >= 0:
+                            try:
+                                self.release_virtual_buffer(k_bid)
+                            except BaseException as exc:
+                                if drain_err is None and commit_err is None and release_err is None:
+                                    release_err = exc
+                        if v_bid >= 0:
+                            try:
+                                self.release_virtual_buffer(v_bid)
+                            except BaseException as exc:
+                                if drain_err is None and commit_err is None and release_err is None:
+                                    release_err = exc
+        else:
+            if need_fence:
+                if self._pending_zero_pages:
+                    for k_bid, v_bid, kvp, vvp, _ in items:
+                        if kvp and k_bid >= 0:
+                            self._prune_pending_zero_pages_for_buf_locked(k_bid, kvp)
+                        if vvp and v_bid >= 0:
+                            self._prune_pending_zero_pages_for_buf_locked(v_bid, vvp)
+                self._schedule_unscheduled_zeros_locked()
+                self._backend.begin_unmap_fence(self._ctx)
+                self._clear_unfenced_zeros_locked()
+                self._has_uncommitted_fence = True
+                self._has_unmap_fence = True
+
+            try:
+                for idx, (k_bid, v_bid, kvp, vvp, rel) in enumerate(items):
+                    rem_kvp = sorted(kvp) if (kvp and k_bid >= 0) else []
+                    rem_vvp = sorted(vvp) if (vvp and v_bid >= 0) else []
+                    try:
+                        if rem_kvp:
+                            self._backend.unmap_pages(self._ctx, k_bid, rem_kvp, 2)
+                            self._has_uncommitted_fence = True
+                            self.unmap_calls += 1
+                            self.pages_unmapped_total += len(rem_kvp)
+                            rem_kvp = []
+                        if rem_vvp:
+                            self._backend.unmap_pages(self._ctx, v_bid, rem_vvp, 2)
+                            self._has_uncommitted_fence = True
+                            self.unmap_calls += 1
+                            self.pages_unmapped_total += len(rem_vvp)
+                            rem_vvp = []
+                    except BaseException as exc:
+                        drain_err = exc
+                        remaining_items.append((k_bid, v_bid, rem_kvp, rem_vvp, rel))
+                        remaining_items.extend(items[idx + 1 :])
+                        break
+                    unmapped_done.append((k_bid, v_bid, [], [], rel))
+            finally:
+                if not self._closed:
+                    self._retired_cross_thread = remaining_items + self._retired_cross_thread[n_items:]
+                try:
+                    if need_fence and self._has_uncommitted_fence and not self._closed and self._ctx != 0:
+                        try:
+                            self._backend.commit_map_fence(self._ctx)
+                            self._has_uncommitted_fence = False
+                            self._has_unmap_fence = False
+                        except BaseException as exc:
+                            if drain_err is None:
+                                commit_err = exc
+                finally:
+                    if not self._closed and self._ctx != 0:
+                        for k_bid, v_bid, _, _, rel in unmapped_done:
+                            if rel:
+                                try:
+                                    freed += self.release_pages(rel)
+                                except BaseException as exc:
+                                    if drain_err is None and commit_err is None and release_err is None:
+                                        release_err = exc
+                            if k_bid >= 0:
+                                try:
+                                    self.release_virtual_buffer(k_bid)
+                                except BaseException as exc:
+                                    if drain_err is None and commit_err is None and release_err is None:
+                                        release_err = exc
+                            if v_bid >= 0:
+                                try:
+                                    self.release_virtual_buffer(v_bid)
+                                except BaseException as exc:
+                                    if drain_err is None and commit_err is None and release_err is None:
+                                        release_err = exc
+        if drain_err is not None:
+            raise drain_err
+        if commit_err is not None:
+            raise commit_err
+        if release_err is not None:
+            raise release_err
+        if need_fence and self._pending_zero_pages and self._defer_pending_zero_flush_depth == 0:
+            self._flush_pending_zero_pages_locked()
         if self._pending_empty_slabs and not self._has_uncommitted_fence:
             self._flush_empty_slabs_locked(sync=False)
+        if use_chunked:
+            rem = int(self._backend.sweep_reclaims(self._ctx, True))
+            self.close_pending_reclaims_remaining = rem
+            if rem > 0 and sync_chunks:
+                raise RuntimeError(
+                    f"SparseKvPagePool retired-buffer teardown sweep left {rem} pending slab reclaims"
+                )
         return freed
 
     def _drain_retired_if_safe_locked(self) -> int:
@@ -3119,6 +4872,7 @@ class SparseKvPagePool:
             or self._closed
             or self._ctx == 0
             or self._has_uncommitted_fence
+            or self._defer_pending_zero_flush_depth > 0
             or self._gpu_thread_id is None
             or threading.get_ident() != self._gpu_thread_id
         ):
@@ -3134,6 +4888,9 @@ class SparseKvPagePool:
             if self._has_uncommitted_fence:
                 self._backend.commit_map_fence(self._ctx)
                 self._has_uncommitted_fence = False
+                self._has_unmap_fence = False
+            if self._pending_zero_pages:
+                self._flush_pending_zero_pages_locked()
             return self._drain_retired_locked()
 
     def alloc_virtual_buffer(self, n_pages: int) -> tuple[int, int, int]:
@@ -3161,6 +4918,188 @@ class SparseKvPagePool:
                 self._ctx, int(buf_id), [int(d) for d in shape], str(dtype_name)
             )
 
+    def _queue_pending_zero_pages_locked(
+        self, sb: SparseKvSlotBuffer, virt_pages: Sequence[int]
+    ) -> None:
+        if not virt_pages or sb._closed:
+            return
+        if not callable(getattr(self._backend, "zero_pages", None)):
+            return
+        self._pending_zero_pages.append((sb, [int(v) for v in virt_pages]))
+
+    def _prune_pending_zero_pages_for_slot_locked(self, sb: SparseKvSlotBuffer) -> None:
+        if not self._pending_zero_pages:
+            return
+        self._pending_zero_pages = [
+            (entry_sb, vps) for entry_sb, vps in self._pending_zero_pages if entry_sb is not sb
+        ]
+
+    def _prune_pending_zero_pages_for_buf_locked(
+        self, buf_id: int, virt_pages: Sequence[int]
+    ) -> None:
+        if not self._pending_zero_pages or not virt_pages:
+            return
+        drop = {int(v) for v in virt_pages}
+        kept: list[tuple[SparseKvSlotBuffer, list[int]]] = []
+        for entry_sb, vps in self._pending_zero_pages:
+            if entry_sb._closed:
+                continue
+            if entry_sb._k_buf_id == buf_id or (
+                not entry_sb.single_buffer and entry_sb._v_buf_id == buf_id
+            ):
+                rem = [v for v in vps if v not in drop]
+                if rem:
+                    kept.append((entry_sb, rem))
+            else:
+                kept.append((entry_sb, vps))
+        self._pending_zero_pages = kept
+
+    def _schedule_unscheduled_zeros_locked(
+        self,
+        *,
+        buf_id: int | None = None,
+        virt_pages: Sequence[int] | None = None,
+    ) -> int:
+        """Encode any unscheduled lazy `SparseKvZeroPagesPrimitive` into MLX's stream before `q4` unmap/remap.
+
+        Prevents a lazy zero-fill on `sb.k_buf`/`sb.v_buf` from running AFTER `q4` unmaps or
+        remaps the virtual page to a live aliased physical page (`refcount > 1`). Imports
+        `mlx.core` lazily ONLY when an MLX array actually needs scheduling. When `virt_pages`
+        is given, skips buffers whose tracked `_unscheduled_zero_vpages` are disjoint from
+        `virt_pages` so normal fresh-page mapping never triggers unnecessary fences.
+        """
+        targets: list[SparseKvSlotBuffer] = []
+        vset: set[int] | None = None if virt_pages is None else {int(v) for v in virt_pages}
+        for sb in list(self._slot_buffers):
+            if sb._closed or not sb._has_unscheduled_zero:
+                continue
+            if buf_id is not None and sb._k_buf_id != buf_id and (
+                sb.single_buffer or sb._v_buf_id != buf_id
+            ):
+                continue
+            if (
+                vset is not None
+                and sb._unscheduled_zero_vpages
+                and sb._unscheduled_zero_vpages.isdisjoint(vset)
+            ):
+                continue
+            targets.append(sb)
+        if not targets:
+            return 0
+        mlx_arrays: list[Any] = []
+        for sb in targets:
+            kb = sb.k_buf
+            vb = None if sb.single_buffer else sb.v_buf
+            if kb is not None and type(kb).__module__.startswith("mlx."):
+                mlx_arrays.append(kb)
+            if vb is not None and type(vb).__module__.startswith("mlx."):
+                mlx_arrays.append(vb)
+        if mlx_arrays:
+            import mlx.core as mx  # noqa: PLC0415
+
+            mx.async_eval(*mlx_arrays)
+        for sb in targets:
+            sb._has_unscheduled_zero = False
+            if not sb._unscheduled_zero_vpages:
+                sb._unfenced_zero_vpages.clear()
+            elif not (sb._has_unfenced_zero and not sb._unfenced_zero_vpages):
+                sb._unfenced_zero_vpages.update(sb._unscheduled_zero_vpages)
+            sb._unscheduled_zero_vpages.clear()
+            sb._has_unfenced_zero = True
+        return len(targets)
+
+    def _clear_unfenced_zeros_locked(self) -> None:
+        """Clear scheduled-but-unfenced zero tracking across all buffers after `ev_use`/GPU sync."""
+        for sb in list(self._slot_buffers):
+            sb._has_unfenced_zero = False
+            sb._unfenced_zero_vpages.clear()
+
+    def _has_unfenced_zeros_locked(
+        self,
+        *,
+        buf_id: int | None = None,
+        virt_pages: Sequence[int] | None = None,
+    ) -> bool:
+        """Return True iff any open buffer has scheduled-but-unfenced GPU zero ops overlapping `(buf_id, virt_pages)`."""
+        vset: set[int] | None = None if virt_pages is None else {int(v) for v in virt_pages}
+        for sb in list(self._slot_buffers):
+            if sb._closed or not sb._has_unfenced_zero:
+                continue
+            if buf_id is not None and sb._k_buf_id != buf_id and (
+                sb.single_buffer or sb._v_buf_id != buf_id
+            ):
+                continue
+            if (
+                vset is not None
+                and sb._unfenced_zero_vpages
+                and sb._unfenced_zero_vpages.isdisjoint(vset)
+            ):
+                continue
+            return True
+        return False
+
+    def _zero_slot_buffer_pages_locked(
+        self, sb: SparseKvSlotBuffer, virt_pages: Sequence[int]
+    ) -> None:
+        if not virt_pages or sb._closed or sb.k_buf is None:
+            return
+        if not sb.single_buffer and sb.v_buf is None:
+            return
+        zero_fn = getattr(self._backend, "zero_pages", None)
+        if not callable(zero_fn):
+            return
+        v_list = list(dict.fromkeys(int(v) for v in virt_pages))
+        if not v_list:
+            return
+        self._check_gpu_thread("zero_pages")
+        k_out, v_out = zero_fn(
+            sb.k_buf,
+            None if sb.single_buffer else sb.v_buf,
+            v_list,
+            self.page_size_bytes,
+            single_buffer=sb.single_buffer,
+        )
+        sb.k_buf = k_out
+        if not sb.single_buffer:
+            sb.v_buf = v_out
+        if not (sb._has_unscheduled_zero and not sb._unscheduled_zero_vpages):
+            sb._unscheduled_zero_vpages.update(v_list)
+        sb._has_unscheduled_zero = True
+        self.zero_pages_calls += 1
+        self.pages_zeroed_total += len(v_list) * sb._buffer_count
+
+    def _flush_pending_zero_pages_locked(self) -> None:
+        if not self._pending_zero_pages or self._closed or self._ctx == 0:
+            self._pending_zero_pages.clear()
+            return
+        pending = self._pending_zero_pages
+        self._pending_zero_pages = []
+        by_sb_order: list[SparseKvSlotBuffer] = []
+        by_sb_pages: dict[int, list[int]] = {}
+        for sb, vps in pending:
+            if sb._closed or sb.k_buf is None:
+                continue
+            sbid = id(sb)
+            if sbid not in by_sb_pages:
+                by_sb_order.append(sb)
+                by_sb_pages[sbid] = list(vps)
+            else:
+                by_sb_pages[sbid].extend(vps)
+        for idx, sb in enumerate(by_sb_order):
+            try:
+                self._zero_slot_buffer_pages_locked(sb, by_sb_pages[id(sb)])
+            except BaseException:
+                # Preserve failed and remaining un-flushed entries so `sb_{idx..N}` never
+                # remain mapped & unzeroed with `has_uncommitted_fence == False`.
+                remaining = [
+                    (rem_sb, list(dict.fromkeys(by_sb_pages[id(rem_sb)])))
+                    for rem_sb in by_sb_order[idx:]
+                    if not rem_sb._closed
+                ]
+                if remaining:
+                    self._pending_zero_pages = remaining + self._pending_zero_pages
+                raise
+
     def map_pages(
         self,
         buf_id: int,
@@ -3174,19 +5113,37 @@ class SparseKvPagePool:
         with self._lock:
             self._require_open()
             self._check_gpu_thread("map_pages")
+            bid = int(buf_id)
+            v_list = [int(v) for v in virt_pages]
+            if self._pending_zero_pages:
+                self._prune_pending_zero_pages_for_buf_locked(bid, v_list)
+            scheduled = 0
+            if any((not sb._closed and sb._has_unscheduled_zero) for sb in list(self._slot_buffers)):
+                scheduled = self._schedule_unscheduled_zeros_locked(buf_id=bid, virt_pages=v_list)
+            if scheduled > 0 or self._has_unfenced_zeros_locked(buf_id=bid, virt_pages=v_list):
+                self._backend.begin_unmap_fence(self._ctx)
+                self._clear_unfenced_zeros_locked()
+                self._has_uncommitted_fence = True
+                self._has_unmap_fence = True
             sync_mode = 2 if deferred_fence else 0
             self._backend.map_pages(
                 self._ctx,
-                int(buf_id),
-                [int(v) for v in virt_pages],
+                bid,
+                v_list,
                 [int(p) for p in phys_pages],
                 sync_mode,
             )
             self.map_calls += 1
-            self.pages_mapped_total += len(virt_pages)
-            self._has_uncommitted_fence = bool(deferred_fence)
-            if not deferred_fence and self._pending_empty_slabs:
-                self._flush_empty_slabs_locked(sync=False)
+            self.pages_mapped_total += len(v_list)
+            if deferred_fence:
+                self._has_uncommitted_fence = True
+            else:
+                self._has_uncommitted_fence = False
+                self._has_unmap_fence = False
+                if self._pending_zero_pages and self._defer_pending_zero_flush_depth == 0:
+                    self._flush_pending_zero_pages_locked()
+                if self._pending_empty_slabs:
+                    self._flush_empty_slabs_locked(sync=False)
 
     def commit_map_fence(self) -> None:
         with self._lock:
@@ -3194,6 +5151,9 @@ class SparseKvPagePool:
             self._check_gpu_thread("commit_map_fence")
             self._backend.commit_map_fence(self._ctx)
             self._has_uncommitted_fence = False
+            self._has_unmap_fence = False
+            if self._pending_zero_pages and self._defer_pending_zero_flush_depth == 0:
+                self._flush_pending_zero_pages_locked()
             if self._pending_empty_slabs and not self._closed and self._ctx != 0:
                 self._flush_empty_slabs_locked(sync=False)
 
@@ -3202,8 +5162,12 @@ class SparseKvPagePool:
             self._require_open()
             self._check_gpu_thread("begin_unmap_fence")
             self._drain_retired_if_safe_locked()
+            if any((not sb._closed and sb._has_unscheduled_zero) for sb in list(self._slot_buffers)):
+                self._schedule_unscheduled_zeros_locked()
             self._backend.begin_unmap_fence(self._ctx)
+            self._clear_unfenced_zeros_locked()
             self._has_uncommitted_fence = True
+            self._has_unmap_fence = True
 
     def unmap_pages(
         self,
@@ -3218,13 +5182,33 @@ class SparseKvPagePool:
             self._require_open()
             self._check_gpu_thread("unmap_pages")
             bid, v_list = self._validate_vbuf_pages_locked("unmap_pages", buf_id, virt_pages)
+            if self._pending_zero_pages:
+                self._prune_pending_zero_pages_for_buf_locked(bid, v_list)
+            scheduled = 0
+            if any((not sb._closed and sb._has_unscheduled_zero) for sb in list(self._slot_buffers)):
+                scheduled = self._schedule_unscheduled_zeros_locked(buf_id=bid, virt_pages=v_list)
+            if deferred_fence and (
+                scheduled > 0 or self._has_unfenced_zeros_locked(buf_id=bid, virt_pages=v_list)
+            ):
+                self._backend.begin_unmap_fence(self._ctx)
+                self._clear_unfenced_zeros_locked()
+                self._has_uncommitted_fence = True
+                self._has_unmap_fence = True
             sync_mode = 2 if deferred_fence else 0
             self._backend.unmap_pages(self._ctx, bid, v_list, sync_mode)
+            if not deferred_fence:
+                self._clear_unfenced_zeros_locked()
             self.unmap_calls += 1
             self.pages_unmapped_total += len(v_list)
-            self._has_uncommitted_fence = bool(deferred_fence)
-            if not deferred_fence and self._pending_empty_slabs:
-                self._flush_empty_slabs_locked(sync=False)
+            if deferred_fence:
+                self._has_uncommitted_fence = True
+            else:
+                self._has_uncommitted_fence = False
+                self._has_unmap_fence = False
+                if self._pending_zero_pages and self._defer_pending_zero_flush_depth == 0:
+                    self._flush_pending_zero_pages_locked()
+                if self._pending_empty_slabs:
+                    self._flush_empty_slabs_locked(sync=False)
 
     def cow_copy_and_remap(
         self,
@@ -3234,6 +5218,7 @@ class SparseKvPagePool:
         dst_phys_pages: Sequence[int],
         *,
         old_phys_pages: Sequence[int] = (),
+        flush_pending_zeros: bool | None = None,
     ) -> None:
         """GPU-clone shared physical pages at `src_vpages` onto `dst_phys_pages` and remap."""
         if not src_vpages:
@@ -3241,19 +5226,31 @@ class SparseKvPagePool:
         with self._lock:
             self._require_open()
             self._check_gpu_thread("cow_copy_and_remap")
+            bid = int(buf_id)
+            self._schedule_unscheduled_zeros_locked(buf_id=bid)
             self._backend.cow_copy_and_remap(
                 self._ctx,
-                int(buf_id),
+                bid,
                 src_arr,
                 [int(v) for v in src_vpages],
                 [int(p) for p in dst_phys_pages],
                 [int(p) for p in old_phys_pages],
             )
+            self._clear_unfenced_zeros_locked()
             self._has_uncommitted_fence = False
+            self._has_unmap_fence = False
             self.cow_copies_total += len(src_vpages)
             self.alias_fences_total += 1
-            if self._pending_empty_slabs and not self._closed and self._ctx != 0:
-                self._flush_empty_slabs_locked(sync=False)
+            do_flush = (
+                (self._defer_pending_zero_flush_depth == 0)
+                if flush_pending_zeros is None
+                else bool(flush_pending_zeros)
+            )
+            if do_flush:
+                if self._pending_zero_pages:
+                    self._flush_pending_zero_pages_locked()
+                if self._pending_empty_slabs and not self._closed and self._ctx != 0:
+                    self._flush_empty_slabs_locked(sync=False)
 
     def scatter_prefill(
         self,
@@ -3323,7 +5320,7 @@ class SparseKvPagePool:
             self.alias_fences_total += 1
             self._backend.alias_fence_eager(self._ctx)
 
-    def stats(self) -> dict[str, int | float]:
+    def stats(self) -> dict[str, Any]:
         with self._lock:
             alloc_heap_b = int(self._backend.heap_size_bytes(self._ctx)) if (not self._closed and self._ctx) else 0
             alloc_slabs = int(self._backend.allocated_slab_count(self._ctx)) if (not self._closed and self._ctx) else 0
@@ -3357,28 +5354,323 @@ class SparseKvPagePool:
                 ),
                 "deferred_unmap_skips_total": self.deferred_unmap_skips_total,
                 "deferred_unmap_reclaims_total": self.deferred_unmap_reclaims_total,
+                "zero_pages_calls": self.zero_pages_calls,
+                "pages_zeroed_total": self.pages_zeroed_total,
+                "close_drain_ok": self.close_drain_ok,
+                "close_drain_error": self.close_drain_error,
+                "close_pending_reclaims_remaining": self.close_pending_reclaims_remaining,
+                "close_sync_calls": self.close_sync_calls,
+                "close_sync_max_ms": round(self.close_sync_max_ms, 3),
             }
 
+    def _drain_mapped_entries_for_close_locked(
+        self,
+        targets: Sequence[SparseKvSlotBuffer],
+        *,
+        clear_slot_metadata: bool,
+        chunk_pages: int | None = None,
+        sync_final: bool = True,
+    ) -> int:
+        """Drain mapped pages across `targets` in bounded fenced+synced batches (caller holds `_lock`)."""
+        if self._closed or self._ctx == 0 or not targets:
+            return 0
+        eff_chunk = max(
+            1, int(self._close_unmap_chunk_pages if chunk_pages is None else chunk_pages)
+        )
+        uniq: list[SparseKvSlotBuffer] = []
+        seen_ids: set[int] = set()
+        for sb in targets:
+            sbid = id(sb)
+            if sbid in seen_ids or sb._closed or sb.pool is not self:
+                continue
+            seen_ids.add(sbid)
+            uniq.append(sb)
+        if not uniq:
+            return 0
+
+        freed_total = 0
+        if clear_slot_metadata:
+            def_targets = [(sb, None) for sb in uniq if sb._deferred_page_pairs > 0]
+            if def_targets:
+                freed_total += self._reclaim_deferred_from_buffers_locked(
+                    def_targets,
+                    target_free_pages=None,
+                    deferred_fence=False,
+                    flush_slabs=True,
+                    chunk_pages=eff_chunk,
+                    sync_chunks=sync_final,
+                    track_close_sync=True,
+                )
+
+        def mapped_entries() -> Iterator[tuple[SparseKvSlotBuffer, int, int, bool, int]]:
+            for sb in uniq:
+                if not (sb._mapped_k_count or sb._mapped_v_count):
+                    continue
+                for sid in range(sb.b_slots):
+                    for is_v, rows in ((False, sb._slot_k_pages), (True, sb._slot_v_pages)):
+                        for lp, phys in enumerate(rows[sid]):
+                            if phys is not None:
+                                yield sb, sid, lp, is_v, phys
+
+        self._check_gpu_thread("drain_slot_buffers_for_close")
+        return freed_total + self._unmap_batches_locked(
+            mapped_entries(),
+            chunk_pages=eff_chunk,
+            clear_slot_metadata=clear_slot_metadata,
+            sync_final=sync_final,
+            flush_slabs=True,
+        )
+
+    def _unmap_batches_locked(
+        self,
+        entries: Iterator[tuple[SparseKvSlotBuffer, int, int, bool, int]],
+        *,
+        chunk_pages: int,
+        clear_slot_metadata: bool,
+        sync_final: bool,
+        flush_slabs: bool,
+    ) -> int:
+        """Bound both host scratch and GPU work, counting K and V as separate mappings.
+
+        A slot close can leave a partial batch for the next layer. Deferred and
+        active pages share that budget, including when the limit is one page.
+        """
+        freed = 0
+        while True:
+            room = chunk_pages - self._unsynced_close_unmap_pages
+            if room <= 0:
+                self._sync_and_sweep_for_close_locked(self._ctx, flush_slabs=flush_slabs)
+                room = chunk_pages
+            # Keep each buffer's metadata until its unmap succeeds. A failing V
+            # unmap must leave the V pages available for a later retry.
+            groups: dict[tuple[SparseKvSlotBuffer, bool], list[tuple[int, int, int]]] = {}
+            for sb, sid, lp, is_v, phys in islice(entries, room):
+                groups.setdefault((sb, is_v), []).append((sid, lp, phys))
+            if not groups:
+                break
+            batches = []
+            for (sb, is_v), items in groups.items():
+                bid = sb._v_buf_id if is_v else sb._k_buf_id
+                vpages = sorted(sb._virt_page(sid, lp) for sid, lp, _ in items)
+                if self._pending_zero_pages:
+                    self._prune_pending_zero_pages_for_buf_locked(bid, vpages)
+                batches.append((sb, is_v, bid, vpages, items))
+
+            self._schedule_unscheduled_zeros_locked()
+            self._backend.begin_unmap_fence(self._ctx)
+            self._clear_unfenced_zeros_locked()
+            self._has_uncommitted_fence = True
+            self._has_unmap_fence = True
+            released: list[int] = []
+            batch_failed = False
+            commit_err: BaseException | None = None
+            try:
+                for sb, is_v, bid, vpages, items in batches:
+                    self._backend.unmap_pages(self._ctx, bid, vpages, 2)
+                    self.unmap_calls += 1
+                    self.pages_unmapped_total += len(vpages)
+                    self._unsynced_close_unmap_pages += len(vpages)
+                    released.extend(phys for _, _, phys in items)
+                    if not clear_slot_metadata:
+                        continue
+                    if is_v:
+                        sb._mapped_v_count -= len(items)
+                        rows = sb._slot_v_pages
+                    else:
+                        sb._mapped_k_count -= len(items)
+                        rows = sb._slot_k_pages
+                    for sid, lp, _ in items:
+                        rows[sid][lp] = None
+                        sb._invalidate_slot_range(sid, lp, lp + 1)
+                        deferred = sb._slot_deferred_pages[sid]
+                        if lp in deferred:
+                            self._deferred_pages = max(0, self._deferred_pages - 1)
+                            self.deferred_unmap_reclaims_total += 1
+                            if sb._slot_k_pages[sid][lp] is None and sb._slot_v_pages[sid][lp] is None:
+                                deferred.remove(lp)
+                                sb._deferred_page_pairs = max(0, sb._deferred_page_pairs - 1)
+                    if items:
+                        sb._bump_mapping_version()
+            except BaseException:
+                batch_failed = True
+                raise
+            finally:
+                try:
+                    if not self._closed and self._ctx != 0 and self._has_uncommitted_fence:
+                        try:
+                            self._backend.commit_map_fence(self._ctx)
+                            self._has_uncommitted_fence = False
+                            self._has_unmap_fence = False
+                        except BaseException as exc:
+                            if not batch_failed:
+                                commit_err = exc
+                finally:
+                    if released and not self._closed:
+                        try:
+                            freed += self._release_pages_locked(released, flush_slabs=False)
+                        except Exception:
+                            if not batch_failed and commit_err is None:
+                                raise
+            if commit_err is not None:
+                raise commit_err
+
+            if self._unsynced_close_unmap_pages >= chunk_pages:
+                self._sync_and_sweep_for_close_locked(self._ctx, flush_slabs=flush_slabs)
+
+        if sync_final and self._unsynced_close_unmap_pages:
+            self._sync_and_sweep_for_close_locked(self._ctx, flush_slabs=flush_slabs)
+        elif flush_slabs and self._pending_empty_slabs:
+            self._flush_empty_slabs_locked(sync=False)
+        if (
+            clear_slot_metadata
+            and not self._closed
+            and self._ctx != 0
+            and self._pending_zero_pages
+            and self._defer_pending_zero_flush_depth == 0
+        ):
+            self._flush_pending_zero_pages_locked()
+        return freed
+
+    def drain_slot_buffers_for_close(
+        self,
+        slot_buffers: Sequence[SparseKvSlotBuffer],
+        *,
+        chunk_pages: int | None = None,
+        sync_final: bool = True,
+    ) -> int:
+        """Drain deferred and active mapped pages across `slot_buffers` in bounded synced chunks."""
+        if not slot_buffers:
+            return 0
+        with self._lock:
+            if self._closed or self._ctx == 0:
+                return 0
+            has_work = any(
+                (not sb._closed)
+                and sb.pool is self
+                and (
+                    sb._mapped_k_count > 0
+                    or sb._mapped_v_count > 0
+                    or sb._deferred_page_pairs > 0
+                )
+                for sb in slot_buffers
+            )
+            if not has_work:
+                return 0
+            self._check_gpu_thread("drain_slot_buffers_for_close")
+            if self._has_uncommitted_fence:
+                self._backend.commit_map_fence(self._ctx)
+                self._has_uncommitted_fence = False
+                self._has_unmap_fence = False
+                if self._pending_zero_pages and self._defer_pending_zero_flush_depth == 0:
+                    self._flush_pending_zero_pages_locked()
+            return self._drain_mapped_entries_for_close_locked(
+                slot_buffers,
+                clear_slot_metadata=True,
+                chunk_pages=chunk_pages,
+                sync_final=sync_final,
+            )
+
     def close(self) -> None:
+        drain_base_err: BaseException | None = None
         with self._lock:
             if self._closed:
                 return
+            ctx = self._ctx
+            same_thread = (
+                self._gpu_thread_id is None or threading.get_ident() == self._gpu_thread_id
+            )
+            drain_ok = self.close_drain_ok is not False
+            drain_err = self.close_drain_error
+            if ctx != 0 and same_thread and not sys.is_finalizing():
+                try:
+                    did_gpu_drain = False
+                    if self._has_uncommitted_fence:
+                        self._backend.commit_map_fence(ctx)
+                        self._has_uncommitted_fence = False
+                        self._has_unmap_fence = False
+                        did_gpu_drain = True
+                    self._pending_zero_pages.clear()
+                    if self._retired_cross_thread:
+                        self._drain_retired_locked(sync_chunks=True)
+                        did_gpu_drain = True
+                    if self._deferred_pages > 0:
+                        self._reclaim_deferred_from_buffers_locked(
+                            [(sb, None) for sb in list(self._slot_buffers)],
+                            target_free_pages=None,
+                            deferred_fence=False,
+                            flush_slabs=True,
+                            chunk_pages=self._close_unmap_chunk_pages,
+                            sync_chunks=True,
+                            track_close_sync=True,
+                        )
+                        did_gpu_drain = True
+                    open_sbs = [
+                        sb
+                        for sb in list(self._slot_buffers)
+                        if not sb._closed and (sb._mapped_k_count > 0 or sb._mapped_v_count > 0)
+                    ]
+                    if open_sbs:
+                        self._drain_mapped_entries_for_close_locked(
+                            open_sbs,
+                            clear_slot_metadata=False,
+                            chunk_pages=self._close_unmap_chunk_pages,
+                            sync_final=True,
+                        )
+                        did_gpu_drain = True
+                    for s in range(self.num_slabs):
+                        if self._slab_materialized[s] and self._slab_live_counts[s] == 0:
+                            self._pending_empty_slabs.add(s)
+                    if self._pending_empty_slabs:
+                        self._flush_empty_slabs_locked(sync=True)
+                        did_gpu_drain = True
+                    if did_gpu_drain or self._unsynced_close_unmap_pages > 0:
+                        if self._unsynced_close_unmap_pages > 0:
+                            self._sync_and_sweep_for_close_locked(ctx, flush_slabs=False)
+                        else:
+                            rem = int(self._backend.sweep_reclaims(ctx, True))
+                            self.close_pending_reclaims_remaining = rem
+                            if rem > 0:
+                                drain_ok = False
+                                if drain_err is None:
+                                    drain_err = f"pending slab reclaims remaining after close sweep: {rem}"
+                except BaseException as exc:
+                    drain_ok = False
+                    if drain_err is None:
+                        drain_err = f"{type(exc).__name__}: {exc}"
+                    if not isinstance(exc, Exception):
+                        drain_base_err = exc
+            # Cross-thread release skips the GPU drain and must not certify it.
+            if same_thread and not sys.is_finalizing():
+                self.close_drain_ok = drain_ok
+            self.close_drain_error = drain_err
             self._closed = True
+            for sb in list(self._slot_buffers):
+                sb._bump_mapping_version()
             self._retain_epoch += 1
+            self._has_uncommitted_fence = False
+            self._has_unmap_fence = False
+            self._clear_unfenced_zeros_locked()
+            self._pending_zero_pages.clear()
             self._retired_cross_thread.clear()
             self._vbuf_pages.clear()
             self._slot_buffers.clear()
             self._deferred_pages = 0
-            ctx = self._ctx
+            if self._allocated_pages > 0:
+                self._refcounts = [0] * self.max_phys_pages
+                self._slab_live_counts = [0] * self.num_slabs
+            self._allocated_pages = 0
+            self._aliased_pages = 0
+            self._unsynced_close_unmap_pages = 0
+            self._pending_empty_slabs.clear()
+            self._slab_materialized = [False] * self.num_slabs
             self._ctx = 0
-            same_thread = (
-                self._gpu_thread_id is None or threading.get_ident() == self._gpu_thread_id
-            )
         if ctx != 0:
-            if same_thread and not sys.is_finalizing():
+            if same_thread and not sys.is_finalizing() and drain_ok:
                 self._backend.destroy_ctx(ctx)
             else:
                 self._backend.destroy_ctx_nosync(ctx)
+        if drain_base_err is not None:
+            raise drain_base_err
 
     def __del__(self) -> None:
         try:
@@ -3499,6 +5791,7 @@ class SparseKvSlotBuffer:
         self.head_dim = int(head_dim)
         self.dtype_name: str = dtype_name
         self.dtype_bytes = SPARSE_KV_DTYPE_BYTES[dtype_name]
+        self._is_float_dtype: bool = dtype_name in _FLOAT_SPARSE_KV_DTYPES
         self.layout = layout
         self.single_buffer = single_buffer
         self._buffer_count = 1 if single_buffer else 2
@@ -3532,10 +5825,16 @@ class SparseKvSlotBuffer:
         self._slot_writable_page_lo: list[int] = [0] * n_win
         self._slot_mapped_page_hi: list[int] = [0] * n_win
         self._window_version: int = 0
+        self._mapping_version: int = 0
+        self._aliased_prefix_cache: tuple[int, tuple[int, ...], int] | None = None
         self._seen_retain_epoch: int = pool._retain_epoch
         self._mapped_k_count: int = 0
         self._mapped_v_count: int = 0
         self._needs_alias_fence: bool = False
+        self._has_unscheduled_zero: bool = False
+        self._unscheduled_zero_vpages: set[int] = set()
+        self._has_unfenced_zero: bool = False
+        self._unfenced_zero_vpages: set[int] = set()
 
         self._k_buf_id, self._k_virt_alloc_bytes, self._k_raw_ptr = pool.alloc_virtual_buffer(
             self.total_virt_pages
@@ -3549,12 +5848,23 @@ class SparseKvSlotBuffer:
             self.k_buf = pool.wrap_virtual_buffer(self._k_buf_id, shape, dtype_name=dtype_name)
             if not single_buffer:
                 self.v_buf = pool.wrap_virtual_buffer(self._v_buf_id, shape, dtype_name=dtype_name)
-        except Exception:
+        except BaseException:
             self.k_buf = self.v_buf = None
-            pool.release_virtual_buffer(self._k_buf_id)
-            if self._v_buf_id >= 0:
-                pool.release_virtual_buffer(self._v_buf_id)
+            k_id = self._k_buf_id
+            v_id = self._v_buf_id
             self._k_buf_id = self._v_buf_id = -1
+            try:
+                if k_id >= 0:
+                    try:
+                        pool.release_virtual_buffer(k_id)
+                    except Exception:
+                        pass
+            finally:
+                if v_id >= 0:
+                    try:
+                        pool.release_virtual_buffer(v_id)
+                    except Exception:
+                        pass
             raise
 
         self._slot_k_pages = [[None] * self.pages_per_slot for _ in range(self.b_slots)]
@@ -3563,6 +5873,139 @@ class SparseKvSlotBuffer:
         self._seen_retain_epoch = pool._retain_epoch
         self._closed = False
         pool._register_slot_buffer(self)
+
+    @property
+    def mapping_version(self) -> int:
+        """Monotonic counter bumped on every slot page-table mutation (CoW, alias, map, reset, reclaim, close)."""
+        return self._mapping_version
+
+    def _bump_mapping_version(self) -> None:
+        self._mapping_version += 1
+        self._aliased_prefix_cache = None
+
+    def common_aliased_prefix_tokens(self, active_slots: Sequence[int]) -> int:
+        """Return longest contiguous page-aligned prefix (in tokens) physically aliased across `active_slots`.
+
+        Uses an O(1) cache keyed by `(self._mapping_version, tuple(active_slots))`, revalidated
+        under `pool._lock` against `_closed`, `_needs_alias_fence`, and `pool.has_uncommitted_fence`
+        so any CoW clone, reset, alias, deferred reclaim, unfenced alias, or uncommitted remap
+        immediately invalidates stale leases.
+        """
+        if self._closed or self._needs_alias_fence or self.single_buffer or self.pool._closed:
+            return 0
+        if len(active_slots) < 2:
+            return 0
+        slots_list: list[int] = []
+        for s in active_slots:
+            if type(s) is int:
+                slots_list.append(s)
+            else:
+                if _is_bool_like(s):
+                    return 0
+                try:
+                    idx = operator.index(s)
+                except TypeError:
+                    return 0
+                slots_list.append(idx if type(idx) is int else int(idx))
+        slots_t = tuple(slots_list)
+
+        with self.pool._lock:
+            if (
+                self._closed
+                or self._needs_alias_fence
+                or self.pool._closed
+                or self.pool._has_uncommitted_fence
+                or self.pool._pending_zero_pages
+            ):
+                return 0
+            cached = self._aliased_prefix_cache
+            if cached is not None and cached[0] == self._mapping_version and cached[1] == slots_t:
+                return cached[2]
+            if len(set(slots_t)) != len(slots_t):
+                return 0
+            b_lim = self.b_slots
+            for sid in slots_t:
+                if sid < 0 or sid >= b_lim:
+                    return 0
+
+            ppg = self._pages_per_group
+            n_groups = self._groups_per_slot
+            if n_groups <= 0 or ppg <= 0:
+                return 0
+
+            refcounts = self.pool._refcounts
+            s0 = slots_t[0]
+            k_ref = self._slot_k_pages[s0]
+            v_ref = self._slot_v_pages[s0]
+
+            # Quick reject on page 0 before scanning.
+            k0 = k_ref[0]
+            v0 = v_ref[0]
+            if k0 is None or v0 is None or refcounts[k0] <= 1 or refcounts[v0] <= 1:
+                self._aliased_prefix_cache = (self._mapping_version, slots_t, 0)
+                return 0
+
+            # Cap at the earliest deferred page across all active slots (O(1) when no deferred pages).
+            hi_groups = n_groups
+            if self._deferred_page_pairs > 0:
+                for sid in slots_t:
+                    dset = self._slot_deferred_pages[sid]
+                    if dset:
+                        earliest_g = min(dset) // ppg
+                        if earliest_g < hi_groups:
+                            hi_groups = earliest_g
+                            if hi_groups == 0:
+                                self._aliased_prefix_cache = (self._mapping_version, slots_t, 0)
+                                return 0
+
+            # Find longest contiguous shared prefix on slot 0 (non-None & refcount > 1).
+            shared_g = 0
+            for g in range(hi_groups):
+                base = g * ppg
+                ok = True
+                for lp in range(base, base + ppg):
+                    kp = k_ref[lp]
+                    vp = v_ref[lp]
+                    if kp is None or vp is None or refcounts[kp] <= 1 or refcounts[vp] <= 1:
+                        ok = False
+                        break
+                if not ok:
+                    break
+                shared_g = g + 1
+
+            if shared_g == 0:
+                self._aliased_prefix_cache = (self._mapping_version, slots_t, 0)
+                return 0
+
+            # Use C-speed slice equality + binary search across remaining active slots.
+            k_tables = self._slot_k_pages
+            v_tables = self._slot_v_pages
+            others = slots_t[1:]
+
+            def _all_match(g_cnt: int) -> bool:
+                cnt = g_cnt * ppg
+                kr = k_ref[:cnt]
+                vr = v_ref[:cnt]
+                for sid in others:
+                    if k_tables[sid][:cnt] != kr or v_tables[sid][:cnt] != vr:
+                        return False
+                return True
+
+            if _all_match(shared_g):
+                best_g = shared_g
+            else:
+                lo, hi = 0, shared_g
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    if _all_match(mid):
+                        lo = mid
+                    else:
+                        hi = mid
+                best_g = lo
+
+            n_tokens = best_g * self.toks_per_page
+            self._aliased_prefix_cache = (self._mapping_version, slots_t, n_tokens)
+            return n_tokens
 
     @property
     def virtual_reserved_bytes(self) -> int:
@@ -3704,7 +6147,35 @@ class SparseKvSlotBuffer:
             local_page = head * self._groups_per_slot + group
         return slot_id * self.pages_per_slot + local_page
 
-    def _cow_clone_shared_pages(self, cow_entries: Sequence[tuple[int, int]]) -> int:
+    def _needs_zero_unmap_fence(self, virt_pages: Sequence[int] | None = None) -> bool:
+        """Return True iff unscheduled or scheduled-but-unfenced zero ops overlap `virt_pages` (or any if None)."""
+        if self._closed:
+            return False
+        if not self._has_unscheduled_zero and not self._has_unfenced_zero:
+            return False
+        if virt_pages is None:
+            return True
+        vset = {int(v) for v in virt_pages}
+        if not vset:
+            return False
+        if self._has_unscheduled_zero and (
+            not self._unscheduled_zero_vpages
+            or not self._unscheduled_zero_vpages.isdisjoint(vset)
+        ):
+            return True
+        if self._has_unfenced_zero and (
+            not self._unfenced_zero_vpages
+            or not self._unfenced_zero_vpages.isdisjoint(vset)
+        ):
+            return True
+        return False
+
+    def _cow_clone_shared_pages(
+        self,
+        cow_entries: Sequence[tuple[int, int]],
+        *,
+        deferred_fence: bool = False,
+    ) -> int:
         """Clone shared (`refcount > 1`) K/V pages onto fresh private pages via GPU CoW."""
         if not cow_entries:
             return 0
@@ -3751,21 +6222,53 @@ class SparseKvSlotBuffer:
                 self.pool.cow_copy_and_remap(
                     self._v_buf_id, self.v_buf, v_vpages, v_new, old_phys_pages=v_old
                 )
-        except Exception:
+        except BaseException:
+            self._bump_mapping_version()
             for sid, lp in cow_entries:
                 self._invalidate_slot_range(sid, lp, lp + 1)
-            if k_remapped and k_vpages:
+            k_restored = not (k_remapped and k_vpages)
+            try:
+                if k_remapped and k_vpages:
+                    try:
+                        if not self.pool._has_unmap_fence or self._needs_zero_unmap_fence(k_vpages):
+                            self.pool.begin_unmap_fence()
+                        self.pool.map_pages(
+                            self._k_buf_id, k_vpages, k_old, deferred_fence=True
+                        )
+                        self._needs_alias_fence = True
+                        k_restored = True
+                    except Exception:
+                        pass
+            finally:
                 try:
-                    self.pool.map_pages(self._k_buf_id, k_vpages, k_old, deferred_fence=False)
-                except Exception:
-                    pass
-            self.pool.release_pages(fresh)
+                    if (
+                        not deferred_fence
+                        and not self.pool.closed
+                        and self.pool.has_uncommitted_fence
+                    ):
+                        try:
+                            self.pool.commit_map_fence()
+                        except Exception:
+                            pass
+                finally:
+                    rel_on_fail: list[int] = list(v_new)
+                    if k_restored:
+                        rel_on_fail.extend(k_new)
+                    else:
+                        for (sid, lp), npg in zip(k_locs, k_new):
+                            self._slot_k_pages[sid][lp] = npg
+                        self._needs_alias_fence = True
+                        self._bump_mapping_version()
+                        rel_on_fail.extend(k_old)
+                    if rel_on_fail and not self.pool.closed:
+                        self.pool.release_pages(rel_on_fail)
             raise
 
         for (sid, lp), npg in zip(k_locs, k_new):
             self._slot_k_pages[sid][lp] = npg
         for (sid, lp), npg in zip(v_locs, v_new):
             self._slot_v_pages[sid][lp] = npg
+        self._bump_mapping_version()
 
         self.pool.release_pages(k_old + v_old)
         # Invariant #3: C++ `cow_copy_and_remap` already emitted a separate-CB `MTLSharedEvent`
@@ -3786,10 +6289,13 @@ class SparseKvSlotBuffer:
         Returns the number of newly mapped K/V page pairs (excluding CoW clones, which already
         committed their own remap fence).
         """
+        sid = require_strict_int(slot_id, "slot_id")
+        s0 = require_strict_int(start_tok, "start_tok")
+        s1 = require_strict_int(end_tok, "end_tok")
         return self.ensure_mapped_batch_for_write(
-            [slot_id],
-            [start_tok],
-            int(end_tok) - int(start_tok),
+            [sid],
+            [s0],
+            s1 - s0,
             deferred_fence=deferred_fence,
         )
 
@@ -3804,61 +6310,90 @@ class SparseKvSlotBuffer:
         """Batch-map missing pages and GPU-CoW any shared pages for per-slot write spans.
 
         Fast-path hits avoid `pool._lock` by checking each slot's verified `[lo, hi)` private
-        writable window and `pool._retain_epoch`; callers must not race unsynchronized concurrent
-        `retain_pages()` on a `refcount == 1` slot page or `close()` against an active GPU write.
+        writable window and `pool._retain_epoch` for both scalar `int` and sequence-span
+        (`list`/`tuple`/`range`) exact-`int` inputs; callers must not race unsynchronized
+        concurrent `retain_pages()` on a `refcount == 1` slot page or `close()` against an
+        active GPU write.
         """
         n_slots = len(slot_ids)
-        if n_slots == 0:
-            return 0
         # Lock-free O(1)-per-slot fast path (no list/set/dict allocations). Requires exact Python
         # `int` elements in standard `(list, tuple, range)` sequences before checking bounds or
         # adding `end_off`, so fixed-width `np.integer` (NEP 50 wrap), `bool`, and `float` fall
         # back to the slow path. Checked in C via `_IS_ALL_EXACT_INTS` + `min`/`max` (after
         # verifying all elements are exact `int`) to avoid per-element Python `type()` call overhead.
-        if type(s_len) is int and len(start_positions) == n_slots:
-            if s_len <= 0:
-                return 0
-            if (
-                self._seen_retain_epoch == self.pool._retain_epoch
-                and type(slot_ids) in _FAST_INT_SEQ_TYPES
-                and type(start_positions) in _FAST_INT_SEQ_TYPES
-                and _IS_ALL_EXACT_INTS(map(type, slot_ids))
-                and _IS_ALL_EXACT_INTS(map(type, start_positions))
-                and 0 <= min(slot_ids)
-                and max(slot_ids) < self.b_slots
+        if (
+            n_slots > 0
+            and not self._closed
+            and not self.pool._closed
+            and self._seen_retain_epoch == self.pool._retain_epoch
+            and len(start_positions) == n_slots
+            and type(slot_ids) in _FAST_INT_SEQ_TYPES
+            and type(start_positions) in _FAST_INT_SEQ_TYPES
+            and _IS_ALL_EXACT_INTS(map(type, slot_ids))
+            and _IS_ALL_EXACT_INTS(map(type, start_positions))
+            and 0 <= min(slot_ids)
+            and max(slot_ids) < self.b_slots
+        ):
+            if type(s_len) is int:
+                if s_len > 0:
+                    win_lo = self._slot_writable_page_lo
+                    win_hi = self._slot_mapped_page_hi
+                    tpp = self.toks_per_page
+                    if s_len == 1:
+                        for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                            if not (win_lo[raw_sid] <= (raw_pos // tpp) < win_hi[raw_sid]):
+                                break
+                        else:
+                            return 0
+                    else:
+                        end_off = s_len - 1
+                        for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                            if not (
+                                win_lo[raw_sid]
+                                <= (raw_pos // tpp)
+                                <= ((raw_pos + end_off) // tpp)
+                                < win_hi[raw_sid]
+                            ):
+                                break
+                        else:
+                            return 0
+            elif (
+                type(s_len) in _FAST_INT_SEQ_TYPES
+                and len(s_len) == n_slots
+                and _IS_ALL_EXACT_INTS(map(type, s_len))
             ):
                 win_lo = self._slot_writable_page_lo
                 win_hi = self._slot_mapped_page_hi
                 tpp = self.toks_per_page
-                if s_len == 1:
-                    for raw_sid, raw_pos in zip(slot_ids, start_positions):
-                        if not (win_lo[raw_sid] <= (raw_pos // tpp) < win_hi[raw_sid]):
-                            break
-                    else:
-                        return 0
+                for raw_sid, raw_pos, sl in zip(slot_ids, start_positions, s_len):
+                    if sl <= 0:
+                        continue
+                    if not (
+                        win_lo[raw_sid]
+                        <= (raw_pos // tpp)
+                        <= ((raw_pos + sl - 1) // tpp)
+                        < win_hi[raw_sid]
+                    ):
+                        break
                 else:
-                    end_off = s_len - 1
-                    for raw_sid, raw_pos in zip(slot_ids, start_positions):
-                        if not (
-                            win_lo[raw_sid]
-                            <= (raw_pos // tpp)
-                            <= ((raw_pos + end_off) // tpp)
-                            < win_hi[raw_sid]
-                        ):
-                            break
-                    else:
-                        return 0
+                    return 0
 
-        if len(start_positions) != n_slots:
-            raise ValueError("slot_ids and start_positions length mismatch")
-        if isinstance(s_len, int):
-            if s_len <= 0:
+        norm_slots, norm_starts, norm_spans = validate_and_normalize_sparse_args(
+            slot_ids, start_positions, s_len
+        )
+        if self._closed:
+            raise RuntimeError("SparseKvSlotBuffer is closed")
+        self.pool._require_open()
+        if n_slots == 0:
+            return 0
+        if type(norm_spans) is int:
+            if norm_spans <= 0:
                 return 0
-            per_slot_lens: Sequence[int] = [int(s_len)] * n_slots
+            per_slot_lens: Sequence[int] = [norm_spans] * n_slots
         else:
-            per_slot_lens = [int(x) for x in s_len]
-            if len(per_slot_lens) != n_slots:
-                raise ValueError("slot_ids and s_len length mismatch")
+            if not any(sl > 0 for sl in norm_spans):
+                return 0
+            per_slot_lens = norm_spans
 
         with self.pool._lock:
             if self._closed:
@@ -3879,11 +6414,11 @@ class SparseKvSlotBuffer:
             seen_reactivate: set[tuple[int, int]] = set()
             verified_spans: list[tuple[int, int, int]] = []
 
-            for raw_sid, raw_pos, sl in zip(slot_ids, start_positions, per_slot_lens):
+            for raw_sid, raw_pos, sl in zip(norm_slots, norm_starts, per_slot_lens):
                 if sl <= 0:
                     continue
                 sid = self._check_slot(raw_sid)
-                s0 = int(raw_pos)
+                s0 = raw_pos
                 s1 = s0 + sl
                 if s0 < 0 or s1 > self.cap_aligned:
                     raise ValueError(f"Token write range [{s0}, {s1}) out of bounds for cap={self.cap_aligned}")
@@ -3925,10 +6460,30 @@ class SparseKvSlotBuffer:
                 n_react = len(reactivate_entries)
                 self._deferred_page_pairs -= n_react
                 self.pool._deferred_pages = max(0, self.pool._deferred_pages - self._buffer_count * n_react)
+                self._bump_mapping_version()
+
+            # Pin pre-existing shared pages BEFORE CoW when fresh allocations also follow, so
+            # dual-slot `[0, 1]` CoW cannot drop shared refcounts `2 -> 0` before rollback on OOM.
+            cow_snapshot: list[tuple[int, int, int | None, int | None]] = []
+            cow_pins: list[int] = []
+            if cow_entries and need_entries:
+                for sid, lp in cow_entries:
+                    kp = self._slot_k_pages[sid][lp]
+                    vp = None if self.single_buffer else self._slot_v_pages[sid][lp]
+                    sk = kp if (kp is not None and refcounts[kp] > 1) else None
+                    sv = vp if (vp is not None and refcounts[vp] > 1) else None
+                    if sk is not None or sv is not None:
+                        cow_snapshot.append((sid, lp, sk, sv))
+                        if sk is not None:
+                            cow_pins.append(sk)
+                        if sv is not None:
+                            cow_pins.append(sv)
+                if cow_pins:
+                    self.pool._retain_pages_locked(cow_pins, bump_epoch=False)
 
             try:
                 if cow_entries:
-                    self._cow_clone_shared_pages(cow_entries)
+                    self._cow_clone_shared_pages(cow_entries, deferred_fence=deferred_fence)
 
                 n_new = len(need_entries)
                 if n_new > 0:
@@ -3939,6 +6494,7 @@ class SparseKvSlotBuffer:
                     v_pages = [self._virt_page(sid, lp) for sid, lp in need_entries]
 
                     k_mapped = False
+                    v_mapped = False
                     try:
                         self.pool.map_pages(
                             self._k_buf_id, v_pages, k_phys, deferred_fence=deferred_fence or not self.single_buffer
@@ -3946,13 +6502,83 @@ class SparseKvSlotBuffer:
                         k_mapped = True
                         if not self.single_buffer:
                             self.pool.map_pages(self._v_buf_id, v_pages, v_phys, deferred_fence=deferred_fence)
-                    except Exception:
-                        if k_mapped:
+                            v_mapped = True
+                        # Zero-fill strictly freshly allocated (`refcount == 1`) floating-point pages
+                        # ONCE to prevent recycled `MTLHeap` `NaN` bit patterns (`0x7FC0`/`0x7E00` or
+                        # recycled packed `uint32` words) from poisoning masked rectangular SDPA/dequant.
+                        # Integer (`uint32`/`int8`/`uint8`) and aliased (`refcount > 1`) pages stay untouched.
+                        if self._is_float_dtype:
+                            if deferred_fence:
+                                self.pool._queue_pending_zero_pages_locked(self, v_pages)
+                            else:
+                                self.pool._zero_slot_buffer_pages_locked(self, v_pages)
+                    except BaseException:
+                        k_unmapped = not k_mapped
+                        v_unmapped = not v_mapped
+                        try:
+                            if k_mapped or v_mapped:
+                                if self._is_float_dtype and deferred_fence:
+                                    if k_mapped:
+                                        self.pool._prune_pending_zero_pages_for_buf_locked(
+                                            self._k_buf_id, v_pages
+                                        )
+                                    if v_mapped and not self.single_buffer:
+                                        self.pool._prune_pending_zero_pages_for_buf_locked(
+                                            self._v_buf_id, v_pages
+                                        )
+                                try:
+                                    if not self.pool._has_unmap_fence or self._needs_zero_unmap_fence(v_pages):
+                                        self.pool.begin_unmap_fence()
+                                    if k_mapped:
+                                        try:
+                                            self.pool.unmap_pages(
+                                                self._k_buf_id, v_pages, deferred_fence=True
+                                            )
+                                            k_unmapped = True
+                                        except Exception:
+                                            pass
+                                    if v_mapped:
+                                        try:
+                                            self.pool.unmap_pages(
+                                                self._v_buf_id, v_pages, deferred_fence=True
+                                            )
+                                            v_unmapped = True
+                                        except Exception:
+                                            pass
+                                except Exception:
+                                    pass
+                        finally:
                             try:
-                                self.pool.unmap_pages(self._k_buf_id, v_pages, deferred_fence=False)
-                            except Exception:
-                                pass
-                        self.pool.release_pages(k_phys + v_phys)
+                                if (
+                                    not deferred_fence
+                                    and not self.pool.closed
+                                    and self.pool.has_uncommitted_fence
+                                ):
+                                    try:
+                                        self.pool.commit_map_fence()
+                                    except Exception:
+                                        pass
+                            finally:
+                                rel_on_fail: list[int] = []
+                                if k_mapped and not k_unmapped:
+                                    for i, (sid, lp) in enumerate(need_entries):
+                                        self._slot_k_pages[sid][lp] = k_phys[i]
+                                        self._invalidate_slot_range(sid, lp, lp + 1)
+                                    self._mapped_k_count += n_new
+                                    self._bump_mapping_version()
+                                else:
+                                    rel_on_fail.extend(k_phys)
+                                if not self.single_buffer:
+                                    if v_mapped and not v_unmapped:
+                                        for i, (sid, lp) in enumerate(need_entries):
+                                            self._slot_v_pages[sid][lp] = v_phys[i]
+                                            self._invalidate_slot_range(sid, lp, lp + 1)
+                                        self._mapped_v_count += len(v_phys)
+                                        self._bump_mapping_version()
+                                    else:
+                                        rel_on_fail.extend(v_phys)
+                                if rel_on_fail and not self.pool.closed:
+                                    self.pool.release_pages(rel_on_fail)
                         raise
 
                     for i, (sid, lp) in enumerate(need_entries):
@@ -3961,14 +6587,78 @@ class SparseKvSlotBuffer:
                             self._slot_v_pages[sid][lp] = v_phys[i]
                     self._mapped_k_count += n_new
                     self._mapped_v_count += len(v_phys)
-            except Exception:
-                if reactivate_entries:
-                    for sid, lp in reactivate_entries:
-                        self._slot_deferred_pages[sid].add(lp)
-                    n_react = len(reactivate_entries)
-                    self._deferred_page_pairs += n_react
-                    self.pool._deferred_pages += self._buffer_count * n_react
+                    self._bump_mapping_version()
+            except BaseException:
+                try:
+                    if cow_snapshot and not self._closed and not self.pool.closed:
+                        try:
+                            k_remap: list[tuple[int, int, int, int]] = []
+                            v_remap: list[tuple[int, int, int, int]] = []
+                            for sid, lp, old_kp, old_vp in cow_snapshot:
+                                k_row = self._slot_k_pages[sid]
+                                v_row = self._slot_v_pages[sid]
+                                vp_id = self._virt_page(sid, lp)
+                                if old_kp is not None and k_row[lp] != old_kp:
+                                    k_remap.append((sid, lp, vp_id, old_kp))
+                                if not self.single_buffer and old_vp is not None and v_row[lp] != old_vp:
+                                    v_remap.append((sid, lp, vp_id, old_vp))
+                            if k_remap or v_remap:
+                                all_vps = [vp for _, _, vp, _ in k_remap] + [
+                                    vp for _, _, vp, _ in v_remap
+                                ]
+                                actually_rel: list[int] = []
+                                try:
+                                    if not self.pool._has_unmap_fence or self._needs_zero_unmap_fence(
+                                        all_vps
+                                    ):
+                                        self.pool.begin_unmap_fence()
+                                    if k_remap:
+                                        _remap_side_locked(
+                                            self.pool,
+                                            self,
+                                            is_value=False,
+                                            entries=k_remap,
+                                            actually_rel=actually_rel,
+                                        )
+                                    if v_remap:
+                                        _remap_side_locked(
+                                            self.pool,
+                                            self,
+                                            is_value=True,
+                                            entries=v_remap,
+                                            actually_rel=actually_rel,
+                                        )
+                                finally:
+                                    try:
+                                        if (
+                                            not deferred_fence
+                                            and not self.pool.closed
+                                            and self.pool.has_uncommitted_fence
+                                        ):
+                                            try:
+                                                self.pool.commit_map_fence()
+                                            except Exception:
+                                                pass
+                                    finally:
+                                        if actually_rel and not self.pool.closed:
+                                            try:
+                                                self.pool.release_pages(actually_rel)
+                                            except Exception:
+                                                pass
+                        except Exception:
+                            pass
+                finally:
+                    if reactivate_entries:
+                        for sid, lp in reactivate_entries:
+                            self._slot_deferred_pages[sid].add(lp)
+                        n_react = len(reactivate_entries)
+                        self._deferred_page_pairs += n_react
+                        self.pool._deferred_pages += self._buffer_count * n_react
+                        self._bump_mapping_version()
                 raise
+            finally:
+                if cow_pins and not self.pool.closed:
+                    self.pool._release_pages_locked(cow_pins, flush_slabs=True)
 
             if self.pool._retain_epoch == pool_epoch and not self._closed:
                 for sid, p0, p1 in verified_spans:
@@ -4027,7 +6717,7 @@ class SparseKvSlotBuffer:
             self.pool._retain_pages_locked(k_list, bump_epoch=bump_epoch)
             try:
                 self.pool._retain_pages_locked(v_list, bump_epoch=bump_epoch)
-            except Exception:
+            except BaseException:
                 self.pool._release_pages_locked(k_list, flush_slabs=True)
                 if self.pool._retain_epoch != prev_epoch:
                     self._invalidate_all_windows()
@@ -4058,35 +6748,94 @@ class SparseKvSlotBuffer:
                     old_v_cnt += 1
 
             v_pages = [self._virt_page(sid, lp) for lp in range(p0, p1)]
-            if old_pages and not deferred_fence:
-                self.pool.begin_unmap_fence()
             k_mapped = False
             try:
+                if old_pages and (not deferred_fence or self._needs_zero_unmap_fence(v_pages)):
+                    self.pool.begin_unmap_fence()
                 self.pool.map_pages(
                     self._k_buf_id, v_pages, k_list, deferred_fence=deferred_fence or not self.single_buffer
                 )
                 k_mapped = True
                 if not self.single_buffer:
                     self.pool.map_pages(self._v_buf_id, v_pages, v_list, deferred_fence=deferred_fence)
-            except Exception:
-                if k_mapped:
+            except BaseException:
+                old_k_vp_set = {x for x, _ in old_k_pairs}
+                unmapped_k = [vp for vp in v_pages if vp not in old_k_vp_set]
+                k_old_restored = not old_k_pairs
+                k_unmapped_cleared = not unmapped_k
+                try:
+                    if k_mapped:
+                        try:
+                            if not self.pool._has_unmap_fence or self._needs_zero_unmap_fence(v_pages):
+                                self.pool.begin_unmap_fence()
+                            # Roll back K mappings cleanly (restore old pages where present, else unmap).
+                            if old_k_pairs:
+                                try:
+                                    self.pool.map_pages(
+                                        self._k_buf_id,
+                                        [vp for vp, _ in old_k_pairs],
+                                        [pp for _, pp in old_k_pairs],
+                                        deferred_fence=True,
+                                    )
+                                    k_old_restored = True
+                                    self._needs_alias_fence = True
+                                except Exception:
+                                    pass
+                            if unmapped_k:
+                                try:
+                                    self.pool.unmap_pages(self._k_buf_id, unmapped_k, deferred_fence=True)
+                                    k_unmapped_cleared = True
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+                finally:
                     try:
-                        # Roll back K mappings cleanly (restore old pages where present, else unmap).
-                        if old_k_pairs:
-                            self.pool.map_pages(
-                                self._k_buf_id,
-                                [vp for vp, _ in old_k_pairs],
-                                [pp for _, pp in old_k_pairs],
-                                deferred_fence=True,
-                            )
-                        unmapped_k = [vp for vp in v_pages if vp not in {x for x, _ in old_k_pairs}]
-                        if unmapped_k:
-                            self.pool.unmap_pages(self._k_buf_id, unmapped_k, deferred_fence=True)
-                        self.pool.commit_map_fence()
-                    except Exception:
-                        pass
-                self.pool.release_pages(k_list)
-                self.pool.release_pages(v_list)
+                        if not deferred_fence and not self.pool.closed and self.pool.has_uncommitted_fence:
+                            try:
+                                self.pool.commit_map_fence()
+                            except Exception:
+                                pass
+                    finally:
+                        rel_on_fail: list[int] = list(v_list)
+                        if not k_mapped:
+                            rel_on_fail.extend(k_list)
+                        else:
+                            dset = self._slot_deferred_pages[sid]
+                            cleared_def_pairs = 0
+                            cleared_def_pages = 0
+                            for offset, lp in enumerate(range(p0, p1)):
+                                old_kp = k_row[lp]
+                                if old_kp is not None:
+                                    if k_old_restored:
+                                        rel_on_fail.append(k_list[offset])
+                                    else:
+                                        if lp in dset:
+                                            cleared_def_pages += 1 + (1 if v_row[lp] is not None else 0)
+                                            dset.remove(lp)
+                                            cleared_def_pairs += 1
+                                        k_row[lp] = k_list[offset]
+                                        rel_on_fail.append(old_kp)
+                                        self._needs_alias_fence = True
+                                else:
+                                    if k_unmapped_cleared:
+                                        rel_on_fail.append(k_list[offset])
+                                    else:
+                                        if lp in dset:
+                                            if v_row[lp] is not None:
+                                                cleared_def_pages += 1
+                                            dset.remove(lp)
+                                            cleared_def_pairs += 1
+                                        k_row[lp] = k_list[offset]
+                                        self._mapped_k_count += 1
+                                        self._needs_alias_fence = True
+                            if cleared_def_pairs:
+                                self._deferred_page_pairs = max(0, self._deferred_page_pairs - cleared_def_pairs)
+                            if cleared_def_pages:
+                                self.pool._deferred_pages = max(0, self.pool._deferred_pages - cleared_def_pages)
+                            self._bump_mapping_version()
+                        if rel_on_fail and not self.pool.closed:
+                            self.pool.release_pages(rel_on_fail)
                 raise
 
             # Mutate metadata ONLY after both K & V mappings succeed.
@@ -4110,6 +6859,7 @@ class SparseKvSlotBuffer:
                 self.pool._deferred_pages = max(0, self.pool._deferred_pages - cleared_deferred_pages)
             self._mapped_k_count += n_pages - old_k_cnt
             self._mapped_v_count += len(v_list) - old_v_cnt
+            self._bump_mapping_version()
             if old_pages:
                 self.pool.release_pages(old_pages)
 
@@ -4154,26 +6904,52 @@ class SparseKvSlotBuffer:
                 raise RuntimeError("SparseKvSlotBuffer is closed")
             if any(self.slot_mapped_pages(dst)):
                 raise ValueError("Alias destination must be empty")
+            if src._has_unscheduled_zero and src._k_buf_id >= 0:
+                self.pool._schedule_unscheduled_zeros_locked(buf_id=src._k_buf_id)
             # Keep logical holes. Quantized decode may populate only a subset of each row.
+            # Pre-validate all disjoint spans before mutating `dst` so partial-group/unmapped
+            # errors never leave `dst` half-aliased.
             active = [
                 page is not None and i not in src._slot_deferred_pages[sid]
                 for i, page in enumerate(src._slot_k_pages[sid])
             ]
-            begin = None
+            spans: list[tuple[int, int]] = []
+            begin: int | None = None
             for i, mapped in enumerate(active + [False]):
                 if mapped and begin is None:
                     begin = i
                 if not mapped and begin is not None:
-                    start = (begin // group) * self.toks_per_page
-                    end = (i // group) * self.toks_per_page
                     if begin % group or i % group:
                         raise ValueError("Partial head group in alias source")
+                    if not self.single_buffer:
+                        v_row = src._slot_v_pages[sid]
+                        if any(v_row[lp] is None for lp in range(begin, i)):
+                            raise ValueError(
+                                f"slot={sid} range [{begin}, {i}) contains unmapped sparse V pages"
+                            )
+                    start = (begin // group) * self.toks_per_page
+                    end = (i // group) * self.toks_per_page
+                    spans.append((start, end))
+                    begin = None
+            if not spans:
+                return
+            mapped_any = False
+            try:
+                for start, end in spans:
                     kp, vp = src.export_prefix_pages(sid, start, end)
                     try:
+                        mapped_any = True
                         self.map_aliased_pages(dst, start, kp, vp)
                     finally:
-                        self.pool.release_pages(kp + vp)
-                    begin = None
+                        if not self.pool.closed:
+                            self.pool.release_pages(kp + vp)
+            except BaseException:
+                if mapped_any and not self._closed and not self.pool.closed:
+                    try:
+                        self.reset_slots([dst], deferred_fence=False, force_unmap=True)
+                    except Exception:
+                        pass
+                raise
 
     def alias_prefix_from_slot(
         self,
@@ -4250,11 +7026,13 @@ class SparseKvSlotBuffer:
                 raise ValueError(f"slot={sid} range [{s0}, {s1}) contains unmapped sparse pages")
             k_phys = tuple(int(p) for p in k_raw)  # type: ignore[arg-type]
             v_phys = tuple(int(p) for p in v_raw)  # type: ignore[arg-type]
+            if self._has_unscheduled_zero and self._k_buf_id >= 0:
+                self.pool._schedule_unscheduled_zeros_locked(buf_id=self._k_buf_id)
             self._invalidate_slot_range(sid, p0, p1)
             self.pool._retain_pages_locked(k_phys, bump_epoch=False)
             try:
                 self.pool._retain_pages_locked(v_phys, bump_epoch=False)
-            except Exception:
+            except BaseException:
                 self.pool._release_pages_locked(k_phys, flush_slabs=True)
                 raise
             return k_phys, v_phys
@@ -4391,8 +7169,10 @@ class SparseKvSlotBuffer:
         pages (excluded from writable windows, `export_prefix_pages`, and `alias_prefix_from_slot`),
         avoiding `begin_unmap_fence` command-buffer splits until reused by a future write or
         reclaimed on pressure, `reclaim_deferred_pages()`, `trim_empty_slabs()`, or `close()`.
-        Deferred pages are not zero-filled on reuse, matching the pool's existing unzeroed
-        `MTLHeap` page-reuse contract (readers must only consume `[0, valid_len)`).
+        Deferred pages are not re-zeroed on reuse: floating-point pages are zero-filled once
+        upon fresh pool allocation (`refcount == 1`), and while held deferred on the same float
+        slot buffer they are never recycled to integer planes and retain only previously written
+        finite float values (readers must still mask/bound to `[0, valid_len)`).
         """
         if not slot_ids or self._closed:
             return 0
@@ -4411,14 +7191,13 @@ class SparseKvSlotBuffer:
             )
             refcounts = self.pool._refcounts
             k_vpages: list[int] = []
+            k_unmap_entries: list[tuple[int, int]] = []
             v_vpages: list[int] = []
-            rel_pages: list[int] = []
-            newly_deferred = 0
-            removed_deferred = 0
-            removed_deferred_pages = 0
+            v_unmap_entries: list[tuple[int, int]] = []
+            defer_add_entries: list[tuple[int, int]] = []
+            empty_def_entries: list[tuple[int, int]] = []
 
             for sid in sids:
-                self._invalidate_slot_window(sid)
                 k_row = self._slot_k_pages[sid]
                 v_row = self._slot_v_pages[sid]
                 dset = self._slot_deferred_pages[sid]
@@ -4427,8 +7206,7 @@ class SparseKvSlotBuffer:
                     vp = v_row[lp]
                     if kp is None and vp is None:
                         if lp in dset:
-                            dset.remove(lp)
-                            removed_deferred += 1
+                            empty_def_entries.append((sid, lp))
                         continue
                     is_deferred = lp in dset
                     is_shared = (
@@ -4438,51 +7216,91 @@ class SparseKvSlotBuffer:
                     )
                     if defer_ok and not is_shared:
                         if not is_deferred:
-                            dset.add(lp)
-                            newly_deferred += 1
+                            defer_add_entries.append((sid, lp))
                     else:
-                        if is_deferred:
-                            if kp is not None:
-                                removed_deferred_pages += 1
-                            if vp is not None:
-                                removed_deferred_pages += 1
-                            dset.remove(lp)
-                            removed_deferred += 1
                         if kp is not None:
                             k_vpages.append(self._virt_page(sid, lp))
-                            rel_pages.append(kp)
-                            k_row[lp] = None
-                            self._mapped_k_count -= 1
+                            k_unmap_entries.append((sid, lp))
                         if vp is not None:
                             v_vpages.append(self._virt_page(sid, lp))
-                            rel_pages.append(vp)
-                            v_row[lp] = None
-                            self._mapped_v_count -= 1
+                            v_unmap_entries.append((sid, lp))
+
+            if (k_vpages or v_vpages) and not deferred_fence:
+                self.pool.begin_unmap_fence()
+
+            newly_deferred = 0
+            removed_deferred = 0
+            for sid in sids:
+                self._invalidate_slot_window(sid)
+            for sid, lp in empty_def_entries:
+                dset = self._slot_deferred_pages[sid]
+                if lp in dset:
+                    dset.remove(lp)
+                    removed_deferred += 1
+            for sid, lp in defer_add_entries:
+                dset = self._slot_deferred_pages[sid]
+                if lp not in dset:
+                    dset.add(lp)
+                    newly_deferred += 1
 
             delta_pairs = newly_deferred - removed_deferred
             if delta_pairs:
                 self._deferred_page_pairs = max(0, self._deferred_page_pairs + delta_pairs)
-            delta_pages = self._buffer_count * newly_deferred - removed_deferred_pages
-            if delta_pages:
-                self.pool._deferred_pages = max(0, self.pool._deferred_pages + delta_pages)
             if newly_deferred:
+                self.pool._deferred_pages = max(
+                    0, self.pool._deferred_pages + self._buffer_count * newly_deferred
+                )
                 self.pool.deferred_unmap_skips_total += self._buffer_count * newly_deferred
+            if newly_deferred or removed_deferred:
+                self._bump_mapping_version()
 
             if not k_vpages and not v_vpages:
                 return 0
 
-            if not deferred_fence:
-                self.pool.begin_unmap_fence()
+            actually_rel: list[int] = []
+            unmap_failed = False
+            commit_err: BaseException | None = None
+            freed = 0
             try:
                 if k_vpages:
                     self.pool.unmap_pages(self._k_buf_id, k_vpages, deferred_fence=True)
+                    _commit_unmap_side_locked(
+                        self.pool,
+                        self,
+                        is_value=False,
+                        entries=k_unmap_entries,
+                        actually_rel=actually_rel,
+                    )
                 if v_vpages:
                     self.pool.unmap_pages(self._v_buf_id, v_vpages, deferred_fence=True)
+                    _commit_unmap_side_locked(
+                        self.pool,
+                        self,
+                        is_value=True,
+                        entries=v_unmap_entries,
+                        actually_rel=actually_rel,
+                    )
+            except BaseException:
+                unmap_failed = True
+                raise
             finally:
-                if not deferred_fence:
-                    self.pool.commit_map_fence()
-
-            return self.pool.release_pages(rel_pages)
+                try:
+                    if not deferred_fence and not self.pool.closed and self.pool.has_uncommitted_fence:
+                        try:
+                            self.pool.commit_map_fence()
+                        except BaseException as exc:
+                            if not unmap_failed:
+                                commit_err = exc
+                finally:
+                    if actually_rel and not self.pool.closed:
+                        try:
+                            freed = self.pool.release_pages(actually_rel)
+                        except Exception:
+                            if not unmap_failed and commit_err is None:
+                                raise
+            if commit_err is not None:
+                raise commit_err
+            return freed
 
     def close(self) -> None:
         if self._closed:
@@ -4491,73 +7309,169 @@ class SparseKvSlotBuffer:
             if self._closed:
                 return
             self._closed = True
+            self._bump_mapping_version()
             self._invalidate_all_windows()
-            self.k_buf = None
-            self.v_buf = None
-            if not self.pool.closed:
-                same_thread = (
+            self.pool._prune_pending_zero_pages_for_slot_locked(self)
+            same_thread = (
+                not self.pool.closed
+                and not sys.is_finalizing()
+                and (
                     self.pool.gpu_thread_id is None
                     or threading.get_ident() == self.pool.gpu_thread_id
                 )
-                if same_thread and not sys.is_finalizing():
-                    # Re-enable temporarily so reset_slots can unmap active + deferred pages cleanly.
+            )
+            pre_err: BaseException | None = None
+            try:
+                if self._has_unscheduled_zero and same_thread and self._k_buf_id >= 0:
                     self._closed = False
                     try:
-                        self.reset_slots(
-                            list(range(self.b_slots)), deferred_fence=False, force_unmap=True
-                        )
+                        self.pool._schedule_unscheduled_zeros_locked(buf_id=self._k_buf_id)
                     finally:
                         self._closed = True
-                        self._invalidate_all_windows()
-                        if self._deferred_page_pairs:
+                else:
+                    self._has_unscheduled_zero = False
+                    self._unscheduled_zero_vpages.clear()
+            except BaseException as exc:
+                pre_err = exc
+                raise
+            finally:
+                self._has_unscheduled_zero = False
+                self._unscheduled_zero_vpages.clear()
+                self.k_buf = None
+                self.v_buf = None
+                if not self.pool.closed:
+                    if same_thread:
+                        # Re-enable temporarily so bounded teardown can unmap active + deferred pages cleanly.
+                        self._closed = False
+                        rem_k_rel: list[int] = []
+                        rem_v_rel: list[int] = []
+                        try:
+                            self.pool.drain_slot_buffers_for_close(
+                                (self,),
+                                sync_final=False,
+                            )
+                        except BaseException as exc:
+                            self.pool.close_drain_ok = False
+                            if self.pool.close_drain_error is None:
+                                self.pool.close_drain_error = f"{type(exc).__name__}: {exc}"
                             rem_def = self._count_deferred_phys_pages()
-                            self.pool._deferred_pages = max(0, self.pool._deferred_pages - rem_def)
+                            if rem_def:
+                                self.pool._deferred_pages = max(
+                                    0, self.pool._deferred_pages - rem_def
+                                )
                             self._deferred_page_pairs = 0
+                            for dset in self._slot_deferred_pages:
+                                dset.clear()
+                            for sid in range(self.b_slots):
+                                for lp in range(self.pages_per_slot):
+                                    kp = self._slot_k_pages[sid][lp]
+                                    vp = self._slot_v_pages[sid][lp]
+                                    if kp is not None:
+                                        rem_k_rel.append(kp)
+                                        self._slot_k_pages[sid][lp] = None
+                                    if vp is not None:
+                                        rem_v_rel.append(vp)
+                                        self._slot_v_pages[sid][lp] = None
+                            self._mapped_k_count = 0
+                            self._mapped_v_count = 0
+                            if pre_err is None:
+                                raise
+                        finally:
+                            self._closed = True
+                            self._has_unfenced_zero = False
+                            self._unfenced_zero_vpages.clear()
+                            self._invalidate_all_windows()
+                            if self._deferred_page_pairs:
+                                rem_def = self._count_deferred_phys_pages()
+                                self.pool._deferred_pages = max(0, self.pool._deferred_pages - rem_def)
+                                self._deferred_page_pairs = 0
+                            for dset in self._slot_deferred_pages:
+                                dset.clear()
+                            self.pool._unregister_slot_buffer(self)
+                            k_vbuf_released = self._k_buf_id < 0
+                            v_vbuf_released = self._v_buf_id < 0
+                            try:
+                                if self._k_buf_id >= 0:
+                                    k_bid = self._k_buf_id
+                                    self._k_buf_id = -1
+                                    try:
+                                        self.pool.release_virtual_buffer(k_bid)
+                                        k_vbuf_released = True
+                                    except Exception:
+                                        pass
+                            finally:
+                                try:
+                                    if self._v_buf_id >= 0:
+                                        v_bid = self._v_buf_id
+                                        self._v_buf_id = -1
+                                        try:
+                                            self.pool.release_virtual_buffer(v_bid)
+                                            v_vbuf_released = True
+                                        except Exception:
+                                            pass
+                                finally:
+                                    safe_rel: list[int] = []
+                                    if k_vbuf_released and rem_k_rel:
+                                        safe_rel.extend(rem_k_rel)
+                                    if v_vbuf_released and rem_v_rel:
+                                        safe_rel.extend(rem_v_rel)
+                                    if safe_rel and not self.pool.closed:
+                                        try:
+                                            self.pool.release_pages(safe_rel)
+                                        except Exception:
+                                            pass
+                    else:
+                        # Cross-thread or interpreter shutdown: never release pages or virtual buffers
+                        # without an unmap fence on the owning GPU thread; clear slot metadata and
+                        # enqueue retirement for fenced drainage on the owning GPU thread.
+                        self._has_unfenced_zero = False
+                        self._unfenced_zero_vpages.clear()
+                        rem_def = self._count_deferred_phys_pages()
+                        k_vpages: list[int] = []
+                        v_vpages: list[int] = []
+                        rel: list[int] = []
+                        for sid in range(self.b_slots):
+                            for lp in range(self.pages_per_slot):
+                                kp = self._slot_k_pages[sid][lp]
+                                vp = self._slot_v_pages[sid][lp]
+                                if kp is not None:
+                                    k_vpages.append(self._virt_page(sid, lp))
+                                    rel.append(kp)
+                                    self._slot_k_pages[sid][lp] = None
+                                if vp is not None:
+                                    v_vpages.append(self._virt_page(sid, lp))
+                                    rel.append(vp)
+                                    self._slot_v_pages[sid][lp] = None
+                        if rem_def:
+                            self.pool._deferred_pages = max(0, self.pool._deferred_pages - rem_def)
+                        self._deferred_page_pairs = 0
                         for dset in self._slot_deferred_pages:
                             dset.clear()
+                        self._mapped_k_count = 0
+                        self._mapped_v_count = 0
                         self.pool._unregister_slot_buffer(self)
-                    if self._k_buf_id >= 0:
-                        self.pool.release_virtual_buffer(self._k_buf_id)
-                    if self._v_buf_id >= 0:
-                        self.pool.release_virtual_buffer(self._v_buf_id)
+                        k_bid = self._k_buf_id
+                        v_bid = self._v_buf_id
+                        self._k_buf_id = -1
+                        self._v_buf_id = -1
+                        if not sys.is_finalizing() and (k_bid >= 0 or v_bid >= 0):
+                            self.pool.retire_slot_buffer_cross_thread(
+                                k_bid, v_bid, k_vpages, v_vpages, rel
+                            )
                 else:
-                    # Cross-thread or interpreter shutdown: never release pages or virtual buffers
-                    # without an unmap fence on the owning GPU thread; clear slot metadata and
-                    # enqueue retirement for fenced drainage on the owning GPU thread.
-                    rem_def = self._count_deferred_phys_pages()
-                    k_vpages: list[int] = []
-                    v_vpages: list[int] = []
-                    rel: list[int] = []
+                    self._has_unfenced_zero = False
+                    self._unfenced_zero_vpages.clear()
                     for sid in range(self.b_slots):
-                        for lp in range(self.pages_per_slot):
-                            kp = self._slot_k_pages[sid][lp]
-                            vp = self._slot_v_pages[sid][lp]
-                            if kp is not None:
-                                k_vpages.append(self._virt_page(sid, lp))
-                                rel.append(kp)
-                                self._slot_k_pages[sid][lp] = None
-                            if vp is not None:
-                                v_vpages.append(self._virt_page(sid, lp))
-                                rel.append(vp)
-                                self._slot_v_pages[sid][lp] = None
-                    if rem_def:
-                        self.pool._deferred_pages = max(0, self.pool._deferred_pages - rem_def)
+                        self._slot_k_pages[sid] = [None] * self.pages_per_slot
+                        self._slot_v_pages[sid] = [None] * self.pages_per_slot
                     self._deferred_page_pairs = 0
                     for dset in self._slot_deferred_pages:
                         dset.clear()
                     self._mapped_k_count = 0
                     self._mapped_v_count = 0
                     self.pool._unregister_slot_buffer(self)
-                    if not sys.is_finalizing() and (self._k_buf_id >= 0 or self._v_buf_id >= 0):
-                        self.pool.retire_slot_buffer_cross_thread(
-                            self._k_buf_id, self._v_buf_id, k_vpages, v_vpages, rel
-                        )
-            else:
-                self._deferred_page_pairs = 0
-                for dset in self._slot_deferred_pages:
-                    dset.clear()
-                self._mapped_k_count = 0
-                self._mapped_v_count = 0
+                    self._k_buf_id = -1
+                    self._v_buf_id = -1
 
     def __del__(self) -> None:
         try:
@@ -4665,23 +7579,21 @@ class SparseKvLayerGroup:
         *,
         deferred_fence: bool = False,
     ) -> int:
-        """Hoisted multi-layer `ensure_mapped_batch_for_write` with a single batched map fence.
+        """Hoisted multi-layer `ensure_mapped_batch_for_write` with atomic 0-leak OOM rollback.
 
         Fast-path hits avoid `pool._lock` by checking the intersected `[lo, hi)` window,
-        `pool._retain_epoch`, and each layer's `_window_version`; callers must not race
+        `pool._retain_epoch`, and each layer's `_window_version` for both scalar `int` and
+        sequence-span (`list`/`tuple`/`range`) exact-`int` inputs; callers must not race
         unsynchronized concurrent `retain_pages()` on a `refcount == 1` slot page or `close()`
         against an active GPU write.
         """
         layers = self.layers
         n_slots = len(slot_ids)
-        if not layers or n_slots == 0:
-            return 0
-        if type(s_len) is int and len(start_positions) == n_slots:
-            if s_len <= 0:
-                return 0
+        if layers and n_slots > 0 and len(start_positions) == n_slots:
             if (
                 self._hoistable
                 and self.pool is not None
+                and not self.pool._closed
                 and self._cached_retain_epoch == self.pool._retain_epoch
                 and type(slot_ids) in _FAST_INT_SEQ_TYPES
                 and type(start_positions) in _FAST_INT_SEQ_TYPES
@@ -4690,51 +7602,142 @@ class SparseKvLayerGroup:
                 and 0 <= min(slot_ids)
                 and max(slot_ids) < self.b_slots
             ):
-                for layer, ver in self._layer_ver_pairs:
-                    if layer._window_version != ver:
-                        break
-                else:
-                    win_lo = self._slot_writable_page_lo
-                    win_hi = self._slot_mapped_page_hi
-                    tpp = self.toks_per_page
-                    if s_len == 1:
-                        for raw_sid, raw_pos in zip(slot_ids, start_positions):
-                            if not (win_lo[raw_sid] <= (raw_pos // tpp) < win_hi[raw_sid]):
+                if type(s_len) is int:
+                    if s_len > 0:
+                        for layer, ver in self._layer_ver_pairs:
+                            if layer._closed or layer._window_version != ver:
                                 break
                         else:
-                            return 0
+                            win_lo = self._slot_writable_page_lo
+                            win_hi = self._slot_mapped_page_hi
+                            tpp = self.toks_per_page
+                            if s_len == 1:
+                                for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                                    if not (win_lo[raw_sid] <= (raw_pos // tpp) < win_hi[raw_sid]):
+                                        break
+                                else:
+                                    return 0
+                            else:
+                                end_off = s_len - 1
+                                for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                                    if not (
+                                        win_lo[raw_sid]
+                                        <= (raw_pos // tpp)
+                                        <= ((raw_pos + end_off) // tpp)
+                                        < win_hi[raw_sid]
+                                    ):
+                                        break
+                                else:
+                                    return 0
+                elif (
+                    type(s_len) in _FAST_INT_SEQ_TYPES
+                    and len(s_len) == n_slots
+                    and _IS_ALL_EXACT_INTS(map(type, s_len))
+                ):
+                    for layer, ver in self._layer_ver_pairs:
+                        if layer._closed or layer._window_version != ver:
+                            break
                     else:
-                        end_off = s_len - 1
-                        for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                        win_lo = self._slot_writable_page_lo
+                        win_hi = self._slot_mapped_page_hi
+                        tpp = self.toks_per_page
+                        for raw_sid, raw_pos, sl in zip(slot_ids, start_positions, s_len):
+                            if sl <= 0:
+                                continue
                             if not (
                                 win_lo[raw_sid]
                                 <= (raw_pos // tpp)
-                                <= ((raw_pos + end_off) // tpp)
+                                <= ((raw_pos + sl - 1) // tpp)
                                 < win_hi[raw_sid]
                             ):
                                 break
                         else:
                             return 0
+            elif not self._hoistable and planes_all_hit_writable_window(
+                layers, slot_ids, start_positions, s_len
+            ):
+                return 0
+
+        norm_slots, norm_starts, norm_spans = validate_and_normalize_sparse_args(
+            slot_ids, start_positions, s_len
+        )
+        if not layers:
+            return 0
+        unique_layers = self._unique_layers()
+        pools: list[SparseKvPagePool] = []
+        seen_pools: set[int] = set()
+        for layer in unique_layers:
+            if layer._closed:
+                self._invalidate_cache()
+                raise RuntimeError("SparseKvSlotBuffer is closed")
+            lp = layer.pool
+            pid = id(lp)
+            if pid not in seen_pools:
+                seen_pools.add(pid)
+                if lp.closed:
+                    self._invalidate_cache()
+                    lp._require_open()
+                pools.append(lp)
+
+        if n_slots == 0:
+            return 0
+        if type(norm_spans) is int:
+            if norm_spans <= 0:
+                return 0
+        elif not any(sl > 0 for sl in norm_spans):
+            return 0
 
         self._invalidate_cache()
-        pool = self.pool
+        pre_unmapped, pre_deferred, pre_shared = snapshot_sparse_targets(
+            unique_layers, norm_slots, norm_starts, norm_spans, pin_shared=True
+        )
         total_new = 0
-        if pool is not None:
-            try:
-                for layer in layers:
-                    total_new += layer.ensure_mapped_batch_for_write(
-                        slot_ids, start_positions, s_len, deferred_fence=True
+        pool_new: dict[int, int] = {id(p): 0 for p in pools}
+        failed = False
+        try:
+            with defer_pending_zero_flushes(pools):
+                for layer in unique_layers:
+                    added = layer.ensure_mapped_batch_for_write(
+                        norm_slots, norm_starts, norm_spans, deferred_fence=True
                     )
+                    total_new += added
+                    if added > 0:
+                        pool_new[id(layer.pool)] += added
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                if failed:
+                    prune_pending_zero_targets(pre_unmapped)
+                if failed or not deferred_fence:
+                    for p in pools:
+                        try:
+                            with p._lock:
+                                if not p.closed and (
+                                    pool_new[id(p)] > 0 or p.has_uncommitted_fence
+                                ):
+                                    p.commit_map_fence()
+                        except Exception:
+                            if not failed:
+                                failed = True
+                                raise
+                        except BaseException:
+                            failed = True
+                            raise
             finally:
-                if not deferred_fence and not pool.closed and (total_new > 0 or pool.has_uncommitted_fence):
-                    pool.commit_map_fence()
-            self._refresh_windows()
-            return total_new
-
-        for layer in layers:
-            total_new += layer.ensure_mapped_batch_for_write(
-                slot_ids, start_positions, s_len, deferred_fence=deferred_fence
-            )
+                try:
+                    if failed:
+                        try:
+                            rollback_sparse_targets(
+                                pre_unmapped, pre_deferred, pre_shared=pre_shared
+                            )
+                        except Exception:
+                            pass
+                        self._invalidate_cache()
+                finally:
+                    release_sparse_shared_pins(pre_shared)
+        self._refresh_windows()
         return total_new
 
     def _unique_layers(self) -> list[SparseKvSlotBuffer]:
@@ -4778,14 +7781,26 @@ class SparseKvLayerGroup:
                 if need_fence and not deferred_fence:
                     pool.begin_unmap_fence()
                 freed = 0
+                reset_failed = False
                 try:
                     for layer in unique_layers:
                         freed += layer.reset_slots(
                             sids, deferred_fence=True, force_unmap=force_unmap
                         )
+                except BaseException:
+                    reset_failed = True
+                    raise
                 finally:
-                    if not deferred_fence and (need_fence or (not had_fence and pool.has_uncommitted_fence)):
-                        pool.commit_map_fence()
+                    if (
+                        not deferred_fence
+                        and not pool.closed
+                        and (need_fence or (not had_fence and pool.has_uncommitted_fence))
+                    ):
+                        try:
+                            pool.commit_map_fence()
+                        except Exception:
+                            if not reset_failed:
+                                raise
                 return freed
         for layer in unique_layers:
             if not layer._closed:
@@ -4851,6 +7866,161 @@ def _host_decimal_bucket_gb(host_ram_bytes: int) -> int:
     return max(1, round(int(host_ram_bytes) / _GIB))
 
 
+def _wired_policy_bytes_for_host(host_ram_bytes: int) -> int:
+    """Pure-stdlib binary-GiB wired Metal ceiling matching Lean `wiredPolicyBytes` and `ple_two_cap_bytes`."""
+    host = int(host_ram_bytes)
+    if host <= 0:
+        return 0
+    ram_gib = float(host) / float(_GIB)
+    for bucket in _CANONICAL_WIRED_RAM_GB:
+        if abs(ram_gib - float(bucket)) <= 0.5:
+            gib_bytes = bucket << 30
+            if bucket <= 24:
+                return (gib_bytes * 72) // 100
+            if bucket >= 48:
+                return (gib_bytes * 75) // 100
+            return (gib_bytes * (552 + bucket)) // 800
+    if ram_gib <= 24.0:
+        curve = 0.72
+    elif ram_gib >= 48.0:
+        curve = 0.75
+    else:
+        curve = 0.72 + 0.03 * (ram_gib - 24.0) / 24.0
+    return int(host * curve)
+
+
+def sparse_kv_runtime_overhead_bytes(host_ram_bytes: int | None = None) -> int:
+    """Bucket-aware sparse-KV runtime overhead (`384 MiB` <= 10 GiB, `640 MiB` <= 20 GiB, `1 GiB` above)."""
+    if host_ram_bytes is None:
+        try:
+            from fast_shared.hw_check import host_phys_memory_bytes
+
+            eff_host = int(host_phys_memory_bytes())
+        except Exception:
+            eff_host = 0
+    else:
+        eff_host = _as_strict_int(host_ram_bytes, "host_ram_bytes")
+        if eff_host < 0:
+            raise ValueError(f"host_ram_bytes must be non-negative, got {eff_host}")
+    if eff_host <= 0:
+        return _SPARSE_KV_RT_OVERHEAD_DEFAULT_BYTES
+    if eff_host <= (10 << 30):
+        return _SPARSE_KV_RT_OVERHEAD_8GB_BYTES
+    if eff_host <= (20 << 30):
+        return _SPARSE_KV_RT_OVERHEAD_16GB_BYTES
+    return _SPARSE_KV_RT_OVERHEAD_DEFAULT_BYTES
+
+
+def _resolve_env_wired_limit_bytes() -> int | None:
+    """Parse positive `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES` from env without importing MLX/numpy."""
+    raw = os.environ.get("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES")
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        val = int(text, 10)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _resolve_sparse_kv_budget_bytes(
+    *,
+    full_virtual_bytes: int,
+    min_pages: int,
+    page_size_bytes: int,
+    host_ram_bytes: int | None,
+    uma_policy_fraction: float,
+    model_and_runtime_bytes: int | None,
+    wired_limit_bytes: int | None,
+) -> int:
+    """Compute a fail-closed sparse KV byte budget under Two-Cap (UMA bucket & Metal wired limit)."""
+    if (
+        _is_bool_like(uma_policy_fraction)
+        or not isinstance(uma_policy_fraction, (int, float))
+        or not (0.0 < float(uma_policy_fraction) <= 1.0)
+    ):
+        raise ValueError(
+            f"uma_policy_fraction must be in (0.0, 1.0], got {uma_policy_fraction!r}"
+        )
+    page_sz = _as_strict_int(page_size_bytes, "page_size_bytes")
+    if page_sz <= 0:
+        raise ValueError(f"page_size_bytes must be positive, got {page_sz}")
+    eff_min_pages = max(2, _as_strict_int(min_pages, "min_pages"))
+
+    explicit_host = host_ram_bytes is not None
+    if explicit_host:
+        eff_host = _as_strict_int(host_ram_bytes, "host_ram_bytes")
+        if eff_host < 0:
+            raise ValueError(f"host_ram_bytes must be non-negative, got {eff_host}")
+    else:
+        try:
+            from fast_shared.hw_check import host_phys_memory_bytes
+
+            eff_host = int(host_phys_memory_bytes())
+        except Exception:
+            eff_host = 0
+
+    env_wired = _resolve_env_wired_limit_bytes()
+    if wired_limit_bytes is not None:
+        eff_wired: int | None = _as_strict_int(wired_limit_bytes, "wired_limit_bytes")
+        if eff_wired <= 0:
+            raise ValueError(f"wired_limit_bytes must be positive, got {eff_wired}")
+        if not explicit_host and env_wired is not None:
+            eff_wired = min(eff_wired, env_wired)
+    else:
+        eff_wired = env_wired if not explicit_host else None
+        if eff_host > 0:
+            policy_wired = _wired_policy_bytes_for_host(eff_host)
+            eff_wired = policy_wired if eff_wired is None else min(eff_wired, policy_wired)
+
+    uma_cap: int | None = None
+    bucket_gb = 0
+    if eff_host > 0:
+        bucket_gb = _host_decimal_bucket_gb(eff_host)
+        uma_cap = _decimal_uma_cap_bytes(bucket_gb, float(uma_policy_fraction))
+
+    if uma_cap is not None and eff_wired is not None:
+        eff_cap = min(uma_cap, eff_wired)
+        cap_desc = (
+            f"Two-Cap min({uma_policy_fraction * 100:.0f}% decimal {bucket_gb} GB={uma_cap} B, "
+            f"wired_limit={eff_wired} B) = {eff_cap} B"
+        )
+    elif uma_cap is not None:
+        eff_cap = uma_cap
+        cap_desc = f"{uma_policy_fraction * 100:.0f}% decimal {bucket_gb} GB cap ({uma_cap} B)"
+    elif eff_wired is not None:
+        eff_cap = eff_wired
+        cap_desc = f"wired_limit cap ({eff_wired} B)"
+    else:
+        raise MemoryError(
+            "Insufficient UMA headroom: cannot determine safe sparse KV budget when both "
+            "host_ram_bytes and wired_limit_bytes are unknown"
+        )
+
+    if model_and_runtime_bytes is None:
+        # Fail closed when caller did not measure resident model + runtime bytes:
+        # reserve half of `eff_cap` rather than silently coercing unknown footprint to 0 B.
+        eff_model_rt = eff_cap - (eff_cap // 2)
+        rt_desc = f"unknown model+runtime fail-closed reserve ({eff_model_rt} B)"
+    else:
+        eff_model_rt = _as_strict_int(model_and_runtime_bytes, "model_and_runtime_bytes")
+        if eff_model_rt < 0:
+            raise ValueError(
+                f"model_and_runtime_bytes must be non-negative, got {eff_model_rt}"
+            )
+        rt_desc = f"model+runtime ({eff_model_rt} B)"
+
+    avail_for_kv = eff_cap - eff_model_rt
+    if avail_for_kv < eff_min_pages * page_sz:
+        raise MemoryError(f"Insufficient UMA headroom under {cap_desc} after {rt_desc}")
+    cap_budget = min(int(full_virtual_bytes), avail_for_kv)
+    pages = max(eff_min_pages, cap_budget // page_sz)
+    return pages * page_sz
+
+
 def recommended_sparse_kv_budget_bytes(
     *,
     n_full_layers: int,
@@ -4861,40 +8031,31 @@ def recommended_sparse_kv_budget_bytes(
     dtype_bytes: int = 2,
     host_ram_bytes: int | None = None,
     uma_policy_fraction: float = DEFAULT_UMA_POLICY_FRACTION,
-    model_and_runtime_bytes: int = 0,
+    model_and_runtime_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
 ) -> int:
-    """Compute a safe `SparseKvPagePool` physical heap ceiling bounded by exact decimal UMA headroom.
+    """Compute a safe `SparseKvPagePool` physical heap ceiling bounded by exact decimal UMA & wired headroom.
 
     Because `SparseKvPagePool` allocates `16 MiB` placement slabs lazily on demand (`0 B` at
     init), this value is a hard upper ceiling rather than an upfront allocation. Never overrides
-    tight UMA headroom with an artificial minimum floor.
+    tight UMA/wired headroom with an artificial minimum floor, and fails closed when
+    `model_and_runtime_bytes` is omitted (`None`, reserving 50% of the effective cap) or when
+    both `host_ram_bytes` and `wired_limit_bytes` are unknown.
     """
     _, _, _, pages_per_slot = compute_sparse_kv_geometry(
         cap, n_kv, head_dim, dtype_bytes=dtype_bytes
     )
     full_virtual_bytes = 2 * int(n_full_layers) * int(b_slots) * pages_per_slot * SPARSE_PAGE_SIZE_BYTES
-    if host_ram_bytes is None:
-        try:
-            from fast_shared.hw_check import host_phys_memory_bytes
-
-            host_ram_bytes = int(host_phys_memory_bytes())
-        except Exception:
-            host_ram_bytes = 0
-    if host_ram_bytes > 0:
-        bucket_gb = _host_decimal_bucket_gb(int(host_ram_bytes))
-        uma_cap = _decimal_uma_cap_bytes(bucket_gb, uma_policy_fraction)
-        avail_for_kv = uma_cap - int(model_and_runtime_bytes)
-        if avail_for_kv < 2 * max(1, int(n_full_layers)) * SPARSE_PAGE_SIZE_BYTES:
-            raise MemoryError(
-                f"Insufficient UMA headroom under {uma_policy_fraction * 100:.0f}% decimal {bucket_gb} GB cap "
-                f"({uma_cap} B) after model+runtime ({model_and_runtime_bytes} B)"
-            )
-        cap_budget = min(full_virtual_bytes, avail_for_kv)
-    else:
-        cap_budget = full_virtual_bytes
     min_pages = max(2 * int(n_full_layers), 2)
-    pages = max(min_pages, cap_budget // SPARSE_PAGE_SIZE_BYTES)
-    return pages * SPARSE_PAGE_SIZE_BYTES
+    return _resolve_sparse_kv_budget_bytes(
+        full_virtual_bytes=full_virtual_bytes,
+        min_pages=min_pages,
+        page_size_bytes=SPARSE_PAGE_SIZE_BYTES,
+        host_ram_bytes=host_ram_bytes,
+        uma_policy_fraction=uma_policy_fraction,
+        model_and_runtime_bytes=model_and_runtime_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+    )
 
 
 def estimate_sparse_kv_uma_bucket_fit(
@@ -4986,6 +8147,7 @@ __all__ = [
     "SPARSE_KV_DTYPE_BYTES",
     "VALID_SPARSE_KV_DTYPES",
     "VALID_SPARSE_KV_LAYOUTS",
+    "DEFAULT_CLOSE_UNMAP_CHUNK_PAGES",
     "DEFAULT_SLAB_PAGES",
     "DEFAULT_UMA_POLICY_FRACTION",
     "SPARSE_PAGE_SIZE_BYTES",
@@ -4996,12 +8158,25 @@ __all__ = [
     "SparseKvPagePool",
     "SparseKvSlotBuffer",
     "SparsePrefixPagesChunk",
+    "collapse_uniform_positive_span",
     "compute_sparse_kv_geometry",
+    "defer_pending_zero_flushes",
     "estimate_sparse_kv_uma_bucket_fit",
+    "groups_all_hit_hoisted_window",
     "is_sparse_kv_available",
     "live_sparse_array_count",
+    "planes_all_hit_writable_window",
     "probe_sparse_kv_capabilities",
+    "prune_pending_zero_targets",
     "recommended_sparse_kv_budget_bytes",
+    "sparse_kv_runtime_overhead_bytes",
+    "release_sparse_shared_pins",
+    "require_strict_int",
     "reset_sparse_kv_probe_cache",
+    "restore_sparse_slot_ranges_locked",
+    "rollback_sparse_targets",
+    "snapshot_sparse_targets",
+    "unmap_sparse_trailing_pages",
+    "validate_and_normalize_sparse_args",
     "validate_use_placement_sparse",
 ]

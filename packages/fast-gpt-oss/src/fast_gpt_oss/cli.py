@@ -7,14 +7,36 @@ import json
 import math
 from pathlib import Path
 import time
+from typing import TYPE_CHECKING, Any
 
 from fast_shared.hf import copy_tokenizer_files
 
-from .engine import FastGptOssEngine
 from .paths import DEFAULT_120B_HF_REPO, DEFAULT_HF_REPO, resolve_paths
-from .pipeline import extract_jsonl, extract_parquet
-from .server import FastGptOssServer
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, O200kVocabRemapper
+
+if TYPE_CHECKING:
+    from .engine import FastGptOssEngine
+    from .pipeline import extract_jsonl, extract_parquet
+    from .server import FastGptOssServer
+
+_LAZY_CLI_IMPORTS: dict[str, tuple[str, str]] = {
+    "FastGptOssEngine": (".engine", "FastGptOssEngine"),
+    "FastGptOssServer": (".server", "FastGptOssServer"),
+    "extract_jsonl": (".pipeline", "extract_jsonl"),
+    "extract_parquet": (".pipeline", "extract_parquet"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_CLI_IMPORTS.get(name)
+    if target is not None:
+        import importlib
+
+        mod = importlib.import_module(target[0], __package__)
+        val = getattr(mod, target[1])
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _min_int(low: int):
@@ -116,7 +138,7 @@ def _engine_kwargs(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | None]:
-    """Inspect the model size without downloading weights."""
+    """Inspect target `config.json` offline (never triggering HF downloads) to detect `120B` / `omx_xort_v1`."""
     mdir: Path | None = None
     raw_mdir = getattr(args, "model_dir", None)
     if raw_mdir is not None:
@@ -160,8 +182,9 @@ def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | Non
         return False, None
     n_layers = int(cfg.get("num_hidden_layers", 0) or 0)
     n_experts = int(cfg.get("num_local_experts", 0) or 0)
+    omx = cfg.get("omx_xort")
     is_120b_scale = bool(n_layers >= 32 or n_experts >= 64)
-    should_default_idle = is_120b_scale
+    should_default_idle = bool(is_120b_scale or (omx is not None))
     if not should_default_idle:
         return False, None
     dir_name = mdir.name
@@ -172,6 +195,8 @@ def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | Non
     )
     if not is_generic_or_hash:
         inferred: str | None = dir_name
+    elif isinstance(omx, dict) and omx.get("source_repo"):
+        inferred = str(omx["source_repo"])
     elif is_120b_scale:
         inferred = DEFAULT_120B_HF_REPO
     else:
@@ -179,8 +204,46 @@ def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | Non
     return True, inferred
 
 
+def _cmd_pack(args: argparse.Namespace) -> int:
+    from . import packager as _packager
+
+    cal = None
+    if args.calibration_json:
+        cal = json.loads(Path(args.calibration_json).read_text(encoding="utf-8"))
+    hessian_kw = _packager._prepare_cli_hessian_kwargs(args)
+    report = _packager.pack_gpt_oss_checkpoint(
+        args.source,
+        args.output,
+        preset=args.preset,
+        cold_codec=args.cold_codec,
+        xort_L=args.xort_L,
+        n_alpha=args.n_alpha,
+        eden_beta=args.eden_beta,
+        n_hot=args.n_hot,
+        hot_format=args.hot_format,
+        allow_lossy_hot_repack=args.allow_lossy_hot_repack,
+        embed_quant=args.embed_quant,
+        lm_head_quant=args.lm_head_quant,
+        attn_quant=args.attn_quant,
+        allow_quantized_router=args.allow_quantized_router,
+        stream_hf_shards=args.stream_hf_shards,
+        revision=args.revision,
+        resume=args.resume,
+        calibration=cal,
+        h_diag_npz=args.h_diag_npz,
+        expert_chunk=args.expert_chunk,
+        force_cpu=args.force_cpu,
+        **hessian_kw,
+    )
+    print(json.dumps(report.to_dict(), indent=2))
+    return 0
+
+
 def _make_engine(args: argparse.Namespace) -> FastGptOssEngine:
-    return FastGptOssEngine(**_engine_kwargs(args))  # type: ignore[arg-type]
+    cls = globals().get("FastGptOssEngine")
+    if cls is None:
+        from .engine import FastGptOssEngine as cls
+    return cls(**_engine_kwargs(args))  # type: ignore[arg-type]
 
 
 def _cmd_setup_weights(args: argparse.Namespace) -> int:
@@ -262,7 +325,10 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     try:
         sys_txt = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else args.system
         schema_str = Path(args.schema).read_text(encoding="utf-8") if args.schema else None
-        stats = extract_jsonl(
+        fn = globals().get("extract_jsonl")
+        if fn is None:
+            from .pipeline import extract_jsonl as fn
+        stats = fn(
             eng,
             args.input,
             args.output,
@@ -288,7 +354,10 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
     try:
         sys_txt = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else args.system
         schema_str = Path(args.schema).read_text(encoding="utf-8") if args.schema else None
-        summary = extract_parquet(
+        fn = globals().get("extract_parquet")
+        if fn is None:
+            from .pipeline import extract_parquet as fn
+        summary = fn(
             eng,
             args.input,
             args.output,
@@ -361,7 +430,10 @@ def _build_serve_server(
             port=args.port,
             **server_kw,  # type: ignore[arg-type]
         )
-    return FastGptOssServer(
+    srv_cls = globals().get("FastGptOssServer")
+    if srv_cls is None:
+        from .server import FastGptOssServer as srv_cls
+    return srv_cls(
         eng,  # type: ignore[arg-type]
         host=args.host,
         port=args.port,
@@ -574,19 +646,19 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
         "--kv-mode",
         choices=("auto", "fp16", "q4_quarot"),
         default="auto",
-        help="B=1 Full-Attention KV cache mode (default: auto -> fp16)",
+        help="B=1 Full-Attention KV cache mode (default: auto -> q4_quarot at >=32K on oMX-XORT, else fp16)",
     )
     p.add_argument(
         "--mmap-embed-tokens",
         choices=("auto", "on", "off"),
         default="auto",
-        help="Zero-RAM disk-backed MMapEmbeddingTable for embed_tokens (default: auto -> on for 120B)",
+        help="Zero-RAM disk-backed MMapEmbeddingTable for embed_tokens (default: auto -> on for oMX-XORT/120B)",
     )
     p.add_argument(
         "--suffix-speculative",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable B=1 greedy SessionSuffixTree (K<=3) speculative decode (default: auto -> on for 120B)",
+        help="Enable/disable B=1 greedy SessionSuffixTree (K<=3) speculative decode (default: auto -> on for 120B/oMX-XORT)",
     )
     _add_prefix_disk_args(p)
 
@@ -594,7 +666,7 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gpt-oss",
-        description="Hardware-limit Apple Silicon gpt-oss (20B & 120B) inference CLI (Metal 4 MPP + MXFP4 + Hydragen v2)",
+        description="Hardware-limit Apple Silicon gpt-oss (20B & 120B) inference CLI (Metal 4 MPP + MXFP4 / oMX-XORT + Hydragen v2)",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -602,6 +674,101 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_model_args(sw)
     sw.add_argument("--repo-id", default=DEFAULT_HF_REPO)
     sw.set_defaults(func=_cmd_setup_weights)
+
+    try:
+        from .packager import (
+            DEFAULT_120B_SOURCE_REPO,
+            DEFAULT_COLD_CODEC,
+            DEFAULT_EDEN_BETA,
+            DEFAULT_EXPERT_ENCODE_CHUNK,
+            DEFAULT_PRESET,
+            DEFAULT_XORT_N_ALPHA,
+            VALID_ATTN_QUANTS,
+            VALID_EMBED_HEAD_QUANTS,
+            VALID_PRESETS,
+        )
+        from fast_shared.moe_xort_mixed_metal import VALID_COLD_CODECS
+    except ImportError:
+        _has_packager = False
+    else:
+        _has_packager = True
+
+    if _has_packager:
+        pk = sub.add_parser(
+            "pack",
+            help="Pack gpt-oss (20B / 120B) checkpoints into uniform-xort or mixed oMX-XORT safetensors format",
+        )
+        pk.add_argument(
+            "--source",
+            default=DEFAULT_120B_SOURCE_REPO,
+            help=f"Local checkpoint directory or HF repo ID (default: {DEFAULT_120B_SOURCE_REPO})",
+        )
+        pk.add_argument("--output", required=True, help="Output directory for packed checkpoint.")
+        pk.add_argument("--preset", choices=VALID_PRESETS, default=DEFAULT_PRESET)
+        pk.add_argument(
+            "--cold-codec",
+            choices=VALID_COLD_CODECS,
+            default=DEFAULT_COLD_CODEC,
+            help=(
+                "Cold expert codec: xort_g128 (2.25 bpw default), "
+                "e8cw_1500_ufp8 (1.5625 bpw), or xort1_l8_ufp8 (1.125 bpw)."
+            ),
+        )
+        pk.add_argument(
+            "--xort-L",
+            type=int,
+            default=None,
+            help="Cold trellis depth (default: auto 12 for xort_g128, 0 for e8cw_1500_ufp8, 8 for xort1_l8_ufp8).",
+        )
+        pk.add_argument("--n-alpha", type=int, default=DEFAULT_XORT_N_ALPHA)
+        pk.add_argument(
+            "--eden-beta",
+            type=float,
+            default=DEFAULT_EDEN_BETA,
+            help="Capped-SwiGLU EDEN scale recalibration exponent (default: 1.0; 0.0 disables).",
+        )
+        pk.add_argument("--n-hot", type=int, default=0)
+        pk.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64", "xort3_g128"), default=None)
+        pk.add_argument(
+            "--allow-lossy-hot-repack",
+            action="store_true",
+            help="Explicitly allow lossy MXFP4 -> affine_q4_g64 hot-expert double-quantization.",
+        )
+        pk.add_argument("--embed-quant", choices=VALID_EMBED_HEAD_QUANTS, default="bf16")
+        pk.add_argument("--lm-head-quant", choices=VALID_EMBED_HEAD_QUANTS, default="bf16")
+        pk.add_argument("--attn-quant", choices=VALID_ATTN_QUANTS, default="bf16")
+        pk.add_argument("--stream-hf-shards", action="store_true")
+        pk.add_argument("--revision", default="main")
+        pk.add_argument("--resume", action="store_true")
+        pk.add_argument("--calibration-json", default=None)
+        pk.add_argument("--h-diag-npz", default=None)
+        pk.add_argument(
+            "--hessian-map",
+            default=None,
+            help="Optional .safetensors or .npz mapping projection stems to full (K, K) Hessians H for Block-LDLQ(128).",
+        )
+        pk.add_argument(
+            "--ldlq-direction",
+            choices=("bwd", "fwd", "auto"),
+            default=None,
+            help="Optional Block-LDLQ(128) sweep direction override (bwd, fwd, auto; default: codec default).",
+        )
+        pk.add_argument(
+            "--hessian-damp-frac",
+            type=float,
+            default=None,
+            help="Block-LDLQ(128) ridge damping fraction of mean(diag(H)) (default: 0.10).",
+        )
+        pk.add_argument(
+            "--hessian-min-tokens-mult",
+            type=float,
+            default=None,
+            help="Minimum calibration token multiple of K required before inverting H (default: 2.0).",
+        )
+        pk.add_argument("--expert-chunk", type=int, default=DEFAULT_EXPERT_ENCODE_CHUNK)
+        pk.add_argument("--allow-quantized-router", action="store_true")
+        pk.add_argument("--force-cpu", action="store_true")
+        pk.set_defaults(func=_cmd_pack)
 
     gn = sub.add_parser("generate", help="Run single prompt / conversation generation")
     _add_common_model_args(gn)

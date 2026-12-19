@@ -1,5 +1,8 @@
-"""Zero-latency structured Markdown synthesizer, HTML->GFM 2D-grid canonicalizer, validator, and JIT table grammar."""
+"""Zero-latency structured Markdown synthesizer, HTML->GFM 2D-grid canonicalizer, validator, and JIT table grammar.
 
+Shared across ``fast-ocr``, ``fast-qwen4``, and other multimodal/document packages (`fs-ahy3` Part A).
+Zero MLX and zero ``fast_ocr`` imports.
+"""
 
 from __future__ import annotations
 

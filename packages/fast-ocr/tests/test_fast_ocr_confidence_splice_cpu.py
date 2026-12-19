@@ -451,7 +451,7 @@ def test_region_router_multicolumn_guard_and_digital_pdf_hybrid_splice(tmp_path:
 def test_single_column_clean_guard_blocks_math_financial_table_and_vector_grids(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`single_column_clean` must never bypass formula_or_math, financial_table, or dense vector-grid pages."""
+    """`single_column_clean` must never bypass formula_or_math, financial_table, or dense vector-grid pages (fs-rzqv)."""
     from dataclasses import replace as dc_replace
 
     from fast_ocr import pipeline as pipeline_mod

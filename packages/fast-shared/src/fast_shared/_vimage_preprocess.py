@@ -1,5 +1,18 @@
-"""Shared native macOS Accelerate `vImage` / `CVPixelBuffer` preprocessing layer (zero MLX, clean PIL fallback)."""
+"""Shared native macOS Accelerate `vImage` / `CVPixelBuffer` preprocessing layer (zero MLX, clean PIL fallback).
 
+Provides a single lazily compiled Objective-C++ shared library on Darwin (`arm64`/`x86_64`) powering:
+- `fs-u5ae`: Keys-bicubic (`a = -0.5`) & HQ Lanczos RGB resize -> Planar-F32 CHW (fused affine norm),
+  RGB888 uint8 resize, and direct Qwen3-VL patchification.
+  Uses unified bottom-edge alignment (`srcOffsetToROI_Y = 0, yTranslate = (sh - th) * sy + 1/128`) valid for
+  both upscaling and downscaling (`56.0-70.6 dB` PSNR vs Pillow BICUBIC).
+- `fs-yc0j`: Exact Pillow-compatible Rec.601 `RGB -> Gray` (`0` LSB diff), strided NEON ink-bbox scan
+  (`0` px drift), full 3-channel dynamic-LUT faded archival equalization + gamma-1.12, `vImageRotate`
+  HQ deskew (`+rad` CCW matching `PIL.Image.rotate`), and IOSurface-backed 64-byte-aligned `32BGRA`
+  `CVPixelBuffer` (`sRGB` color space) recognition via `VNImageRequestHandler.initWithCVPixelBuffer:options:`.
+
+On non-Darwin platforms (Linux x86_64/ARM64) or when `FAST_SILICON_DISABLE_VIMAGE=1` is set, every entry
+point cleanly returns `None` / `False` so callers fall back to Pillow/NumPy with zero errors.
+"""
 
 from __future__ import annotations
 

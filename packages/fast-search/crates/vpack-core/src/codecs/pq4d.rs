@@ -326,11 +326,16 @@ pub fn score_pq4d_dense_exact(
     Ok(())
 }
 
+/// Maximum adaptive boundary-expansion iterations before polishing the full retained shortlist.
+const MAX_BAND_EXPANSION_ITERS: usize = 8;
+
 #[derive(Debug, Clone, Copy)]
 struct BandCand {
     score: f32,
     id: i32,
     half_w: f32,
+    in_band: bool,
+    polished: bool,
 }
 
 #[cfg_attr(
@@ -628,7 +633,8 @@ pub(super) fn topk_pq4d_f32_sb(
     }
 
     // The Python reference scores every retained candidate, even outside the band.
-    if full_polish || sz <= eff_k {
+    // Also fall back to full polish when LUT quantization scale is zero or non-finite.
+    if full_polish || sz <= eff_k || !lsc.is_finite() || lsc <= 0.0_f32 {
         for cand in &mut buf {
             cand.score = exact_score(cand.id);
         }
@@ -645,8 +651,9 @@ pub(super) fn topk_pq4d_f32_sb(
         return Ok((take, sz));
     }
 
-    // `fs-nund` Mode-3 `band_quic`: two-register O(nb) exact certification + fail-safe expansion.
-    let z = if z_mult > 0.0_f32 {
+    // `fs-nund` Mode-3 `band_quic`: two-register O(nb) exact certification + fail-safe expansion
+    // with post-rescore winner membership revalidation (`fs-rtmi` Part B / `9320515f`).
+    let z = if z_mult.is_finite() && z_mult > 0.0_f32 {
         z_mult
     } else {
         BAND_QUIC_DEFAULT_Z
@@ -663,141 +670,168 @@ pub(super) fn topk_pq4d_f32_sb(
         scale_bias_f32[d * 2].abs() * z_sigma_base
     };
 
-    // `buf` is already sorted best-first, so `buf[eff_k - 1]` is exact nth_element at `eff_k - 1`.
-    let tau0 = buf[eff_k - 1].score;
-    let hw_k = doc_half_w(buf[eff_k - 1].id);
-    let pad = 0.5_f32 * (hw_k / z);
+    // `buf` is already sorted best-first, so `cands[eff_k - 1]` is exact nth_element at `eff_k - 1`.
+    let mut cands: Vec<BandCand> = Vec::with_capacity(sz);
+    for item in buf {
+        cands.push(BandCand {
+            score: item.score,
+            id: item.id,
+            half_w: doc_half_w(item.id),
+            in_band: false,
+            polished: false,
+        });
+    }
 
-    let mut safe_top: Vec<ScoreId> = Vec::with_capacity(eff_k);
-    let mut safe_top_hw: Vec<f32> = Vec::with_capacity(eff_k);
-    let mut band: Vec<ScoreId> = Vec::with_capacity(sz);
-    let mut safe_bot: Vec<ScoreId> = Vec::with_capacity(sz - eff_k);
-    let mut safe_bot_hw: Vec<f32> = Vec::with_capacity(sz - eff_k);
+    let tau0 = cands[eff_k - 1].score;
+    let pad = 0.5_f32 * (cands[eff_k - 1].half_w / z);
+    let tau0_pad_finite = tau0.is_finite() && pad.is_finite();
 
-    let mut min_l_top = 1e30_f32;
-    let mut max_u_bot = -1e30_f32;
+    let mut band: Vec<BandCand> = Vec::with_capacity(sz);
+    let mut n_safe_top = 0usize;
+    let mut n_safe_bot = 0usize;
+    let mut n_polished = 0usize;
+    let mut min_l_top = f32::INFINITY;
+    let mut max_u_bot = f32::NEG_INFINITY;
 
-    for &item in &buf[..eff_k] {
-        let hw = doc_half_w(item.id);
-        if (item.score - tau0) <= hw + pad {
-            band.push(item);
-        } else {
-            let lo = item.score - hw;
+    for (i, x) in cands.iter_mut().enumerate() {
+        let top = i < eff_k;
+        let margin = if top { x.score - tau0 } else { tau0 - x.score };
+        if !tau0_pad_finite
+            || !x.score.is_finite()
+            || !x.half_w.is_finite()
+            || margin.partial_cmp(&(x.half_w + pad)) != Some(core::cmp::Ordering::Greater)
+        {
+            x.score = exact_score(x.id);
+            x.half_w = 0.0_f32;
+            x.in_band = true;
+            x.polished = true;
+            n_polished += 1;
+            band.push(*x);
+        } else if top {
+            n_safe_top += 1;
+            let lo = x.score - x.half_w;
             if lo < min_l_top {
                 min_l_top = lo;
             }
-            safe_top.push(item);
-            safe_top_hw.push(hw);
-        }
-    }
-    for &item in &buf[eff_k..sz] {
-        let hw = doc_half_w(item.id);
-        if (tau0 - item.score) <= hw + pad {
-            band.push(item);
         } else {
-            let hi = item.score + hw;
+            n_safe_bot += 1;
+            let hi = x.score + x.half_w;
             if hi > max_u_bot {
                 max_u_bot = hi;
             }
-            safe_bot.push(item);
-            safe_bot_hw.push(hw);
         }
     }
 
-    for item in &mut band {
-        item.score = exact_score(item.id);
-    }
-    let mut n_polished = band.len();
-
-    let need = eff_k - safe_top.len();
+    let need = eff_k - n_safe_top;
     if need > 0 && need <= band.len() {
-        band.select_nth_unstable_by(need - 1, cmp_score_id);
-        let tau_new = band[need - 1].score;
-        if (safe_top.is_empty() || min_l_top > tau_new)
-            && (safe_bot.is_empty() || max_u_bot < tau_new)
-        {
+        band.select_nth_unstable_by(need - 1, cmp_band_cand);
+        let cutoff = band[need - 1];
+        let tau_new = cutoff.score;
+        if (n_safe_top == 0 || min_l_top > tau_new) && (n_safe_bot == 0 || max_u_bot < tau_new) {
             // Fast path certified! When returning directly to caller (no Stage-2 rerank),
-            // polish certified `safe_top` so returned scores & ordering match exact FP32.
-            // When feeding Stage-2 rerank (`exact_top_scores == false`, `fs-nund` R128 Mode-3),
-            // skip `safe_top` polish entirely — set membership is already certified.
+            // polish certified `safe_top` AND revalidate that every polished candidate still
+            // strictly outranks `cutoff` (guarding against correlated LUT-rounding bias).
+            let mut certified_ok = true;
             if exact_top_scores {
-                for item in &mut safe_top {
-                    item.score = exact_score(item.id);
+                for x in &mut cands[..eff_k] {
+                    if x.in_band {
+                        continue;
+                    }
+                    if !x.polished {
+                        x.score = exact_score(x.id);
+                        x.half_w = 0.0_f32;
+                        x.polished = true;
+                        n_polished += 1;
+                    }
+                    if !is_better_hit(x.score, x.id, cutoff.score, cutoff.id) {
+                        certified_ok = false;
+                        break;
+                    }
                 }
-                n_polished += safe_top.len();
             }
-            safe_top.extend_from_slice(&band[..need]);
-            safe_top.sort_unstable_by(cmp_score_id);
-            for k in 0..eff_k {
-                out_ids[k] = safe_top[k].id;
-                out_scores[k] = scale_cone_score(safe_top[k].score, a_safe, cone_active);
+            if certified_ok {
+                let mut sel: Vec<ScoreId> = Vec::with_capacity(eff_k);
+                for x in &cands[..eff_k] {
+                    if !x.in_band {
+                        sel.push(ScoreId {
+                            score: x.score,
+                            id: x.id,
+                        });
+                    }
+                }
+                for x in &band[..need] {
+                    sel.push(ScoreId {
+                        score: x.score,
+                        id: x.id,
+                    });
+                }
+                sel.sort_unstable_by(cmp_score_id);
+                for k in 0..eff_k {
+                    out_ids[k] = sel[k].id;
+                    out_scores[k] = scale_cone_score(sel[k].score, a_safe, cone_active);
+                }
+                for k in eff_k..top_k {
+                    out_ids[k] = UNFILLED_SENTINEL_ID;
+                    out_scores[k] = UNFILLED_SENTINEL_SCORE;
+                }
+                return Ok((eff_k, n_polished));
             }
-            for k in eff_k..top_k {
-                out_ids[k] = UNFILLED_SENTINEL_ID;
-                out_scores[k] = UNFILLED_SENTINEL_SCORE;
-            }
-            return Ok((eff_k, n_polished));
         }
     }
 
-    // Fail-safe expansion (<1% of queries): expand boundary until exact certificate holds.
-    let mut cands: Vec<BandCand> = Vec::with_capacity(sz);
-    for (item, hw) in safe_top.into_iter().zip(safe_top_hw) {
-        cands.push(BandCand {
-            score: item.score,
-            id: item.id,
-            half_w: hw,
-        });
-    }
-    for item in band {
-        cands.push(BandCand {
-            score: item.score,
-            id: item.id,
-            half_w: 0.0_f32,
-        });
-    }
-    for (item, hw) in safe_bot.into_iter().zip(safe_bot_hw) {
-        cands.push(BandCand {
-            score: item.score,
-            id: item.id,
-            half_w: hw,
-        });
-    }
-
-    let mut pidx: Vec<usize> = Vec::with_capacity(sz);
-    for _iter in 0..8 {
+    // Fail-safe expansion: rescore every candidate whose interval still crosses the threshold,
+    // and (with `exact_top_scores`) revalidate membership whenever polishing a top candidate
+    // lowers it to or below the current k-th cutoff.
+    let mut settled = false;
+    for _iter in 0..MAX_BAND_EXPANSION_ITERS {
         cands.select_nth_unstable_by(eff_k - 1, cmp_band_cand);
-        let tau = cands[eff_k - 1].score;
-        pidx.clear();
-        for (i, c) in cands[..eff_k].iter().enumerate() {
-            if c.half_w > 0.0_f32 && (c.score - c.half_w) <= tau {
-                pidx.push(i);
+        let cutoff = cands[eff_k - 1];
+        let tau = cutoff.score;
+        settled = true;
+        for (i, x) in cands.iter_mut().enumerate() {
+            let crosses = if i < eff_k {
+                (x.score - x.half_w).partial_cmp(&tau) != Some(core::cmp::Ordering::Greater)
+            } else {
+                (x.score + x.half_w).partial_cmp(&tau) != Some(core::cmp::Ordering::Less)
+            };
+            if !x.polished && crosses {
+                x.score = exact_score(x.id);
+                x.half_w = 0.0_f32;
+                x.polished = true;
+                n_polished += 1;
+                settled = false;
             }
         }
-        for (off, c) in cands[eff_k..].iter().enumerate() {
-            if c.half_w > 0.0_f32 && (c.score + c.half_w) >= tau {
-                pidx.push(eff_k + off);
+        if settled && exact_top_scores {
+            for x in &mut cands[..eff_k] {
+                if !x.polished {
+                    x.score = exact_score(x.id);
+                    x.half_w = 0.0_f32;
+                    x.polished = true;
+                    n_polished += 1;
+                    if !is_better_hit(x.score, x.id, cutoff.score, cutoff.id) {
+                        settled = false;
+                        break;
+                    }
+                }
             }
         }
-        if pidx.is_empty() {
+        if settled {
             break;
         }
-        for &idx in &pidx {
-            cands[idx].score = exact_score(cands[idx].id);
-            cands[idx].half_w = 0.0_f32;
-        }
-        n_polished += pidx.len();
     }
-
-    if exact_top_scores {
-        for c in &mut cands[..eff_k] {
-            if c.half_w > 0.0_f32 {
-                c.score = exact_score(c.id);
-                c.half_w = 0.0_f32;
+    if !settled {
+        for x in &mut cands {
+            if !x.polished {
+                x.score = exact_score(x.id);
+                x.half_w = 0.0_f32;
+                x.polished = true;
                 n_polished += 1;
             }
         }
+        cands.select_nth_unstable_by(eff_k - 1, cmp_band_cand);
     }
+
     cands[..eff_k].sort_unstable_by(cmp_band_cand);
     for k in 0..eff_k {
         out_ids[k] = cands[k].id;
@@ -808,4 +842,321 @@ pub(super) fn topk_pq4d_f32_sb(
         out_scores[k] = UNFILLED_SENTINEL_SCORE;
     }
     Ok((eff_k, n_polished))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_nibbles_to_u32(nibbles: &[u8], n: usize, g: usize) -> Vec<u32> {
+        let n_words = g / 8;
+        let mut out = vec![0u32; n * n_words];
+        for doc in 0..n {
+            for wi in 0..n_words {
+                let mut w = 0u32;
+                for j in 0..8 {
+                    let nib = u32::from(nibbles[doc * g + wi * 8 + j] & 0x0F);
+                    w |= nib << (j * 4);
+                }
+                out[doc * n_words + wi] = w;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn band_quic_revalidates_membership_11doc_k10_counterexample() {
+        // Adversarial 11-doc K=10 counterexample (64 groups, 6-bit LUT, z=3.5, unit scale, zero bias):
+        // Docs 0..7 score 64 (approx and exact); remaining three have approx [48, 32, 31] and
+        // exact [30, 32, 31] (48 copies of 0.625 round to u8=1 -> approx 48, exact 30).
+        // Without post-rescore membership revalidation, safe-top doc 8 drops to 30 and erroneously
+        // stays in top-10 while already-polished doc 10 (exact 31) is dropped.
+        let n = 11usize;
+        let g = 64usize;
+        let dim = g * 4;
+        let k = 10usize;
+        let mut book = vec![0.0_f32; 16 * 4];
+        book[0] = 0.0_f32;
+        book[4] = 0.625_f32; // rounds to u8=1 (+0.375 error/group)
+        book[2 * 4] = 1.0_f32;
+        book[3 * 4] = 63.0_f32; // sets max_span=63 so 6-bit lut_scale=1.0 exactly
+
+        let mut nibbles = vec![0u8; n * g];
+        for doc in 0..8 {
+            nibbles[doc * g..(doc + 1) * g].fill(2); // 64 * 1.0 -> approx=64, exact=64
+        }
+        nibbles[8 * g..8 * g + 48].fill(1); // 48 * 0.625 -> approx=48, exact=30
+        nibbles[9 * g..9 * g + 32].fill(2); // 32 * 1.0 -> approx=32, exact=32
+        nibbles[10 * g..10 * g + 31].fill(2); // 31 * 1.0 -> approx=31, exact=31
+
+        let codes = pack_nibbles_to_u32(&nibbles, n, g);
+        let packed = pack_pq4d_fastscan_blocks(&codes, n, dim);
+        let mut sb_f32 = vec![0.0_f32; n * 2];
+        for i in 0..n {
+            sb_f32[i * 2] = 1.0_f32;
+            sb_f32[i * 2 + 1] = 0.0_f32;
+        }
+        let mut q = vec![0.0_f32; dim];
+        for gi in 0..g {
+            q[gi * 4] = 1.0_f32;
+        }
+
+        // Verify approximate FastScan scores reproduce [48, 32, 31] on docs [8, 9, 10].
+        let mut approx_ids = vec![-1i32; n];
+        let mut approx_sc = vec![0.0_f32; n];
+        topk_pq4d_band_quic_f32_sb(
+            &q,
+            0.0,
+            1.0,
+            false,
+            &book,
+            &packed,
+            &sb_f32,
+            n,
+            n,
+            0,
+            BAND_QUIC_DEFAULT_Z,
+            true,
+            None,
+            &mut approx_ids,
+            &mut approx_sc,
+        )
+        .unwrap();
+        let score_of = |target: i32| -> f32 {
+            let pos = approx_ids.iter().position(|&id| id == target).unwrap();
+            approx_sc[pos]
+        };
+        assert_eq!(
+            [score_of(8).to_bits(), score_of(9).to_bits(), score_of(10).to_bits()],
+            [48.0_f32.to_bits(), 32.0_f32.to_bits(), 31.0_f32.to_bits()]
+        );
+
+        // Band exact-top MUST drop doc 8 (exact 30) and retain doc 10 (exact 31), matching full polish.
+        let mut band_ids = vec![-1i32; k];
+        let mut band_sc = vec![0.0_f32; k];
+        let (written, _polished) = topk_pq4d_band_quic_f32_sb(
+            &q,
+            0.0,
+            1.0,
+            false,
+            &book,
+            &packed,
+            &sb_f32,
+            n,
+            k,
+            1,
+            BAND_QUIC_DEFAULT_Z,
+            true,
+            None,
+            &mut band_ids,
+            &mut band_sc,
+        )
+        .unwrap();
+        assert_eq!(written, k);
+        assert_eq!(band_ids, vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 10]);
+        assert_eq!(
+            band_sc,
+            vec![
+                64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 32.0, 31.0
+            ]
+        );
+    }
+
+    #[test]
+    fn band_quic_revalidation_wakes_crossing_safe_bot_and_tiny_z_stays_exact() {
+        // Extended 12-doc control: two deceptive safe-top docs drop below tau on exact polish,
+        // lowering tau enough to wake up previously safe-bot doc 11 (approx 22, exact 31.625).
+        let n = 12usize;
+        let g = 64usize;
+        let dim = g * 4;
+        let k = 10usize;
+        let mut book = vec![0.0_f32; 16 * 4];
+        book[0] = 0.0_f32;
+        book[4] = 0.625_f32;
+        book[2 * 4] = 1.0_f32;
+        book[3 * 4] = 63.0_f32;
+        book[4 * 4] = 1.4375_f32; // rounds to u8=1, exact 1.4375
+
+        let mut nibbles = vec![0u8; n * g];
+        for doc in 0..7 {
+            nibbles[doc * g..(doc + 1) * g].fill(2); // 64
+        }
+        nibbles[7 * g..7 * g + 48].fill(1); // approx=48, exact=30
+        nibbles[8 * g..8 * g + 47].fill(1); // approx=47, exact=29.375
+        nibbles[9 * g..9 * g + 32].fill(2); // approx=32, exact=32
+        nibbles[10 * g..10 * g + 31].fill(2); // approx=31, exact=31
+        nibbles[11 * g..11 * g + 22].fill(4); // approx=22, exact=31.625
+
+        let codes = pack_nibbles_to_u32(&nibbles, n, g);
+        let packed = pack_pq4d_fastscan_blocks(&codes, n, dim);
+        let mut sb_f32 = vec![0.0_f32; n * 2];
+        for i in 0..n {
+            sb_f32[i * 2] = 1.0_f32;
+            sb_f32[i * 2 + 1] = 0.0_f32;
+        }
+        let mut q = vec![0.0_f32; dim];
+        for gi in 0..g {
+            q[gi * 4] = 1.0_f32;
+        }
+
+        let mut ids = vec![-1i32; k];
+        let mut sc = vec![0.0_f32; k];
+        let (written, _) = topk_pq4d_band_quic_f32_sb(
+            &q,
+            0.0,
+            1.0,
+            false,
+            &book,
+            &packed,
+            &sb_f32,
+            n,
+            k,
+            2,
+            BAND_QUIC_DEFAULT_Z,
+            true,
+            None,
+            &mut ids,
+            &mut sc,
+        )
+        .unwrap();
+        assert_eq!(written, k);
+        assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 9, 11, 10]);
+        assert_eq!(
+            sc,
+            vec![
+                64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 32.0, 31.625, 31.0
+            ]
+        );
+
+        // Tiny z that underflows half_w to 0 must still polish all returned exact-top rows
+        // (using `polished: bool`, never `half_w > 0`) and revalidate dropped top candidates.
+        let mut tiny_ids = vec![-1i32; k];
+        let mut tiny_sc = vec![0.0_f32; k];
+        let (w_tiny, pol_tiny) = topk_pq4d_band_quic_f32_sb(
+            &q,
+            0.0,
+            1.0,
+            false,
+            &book,
+            &packed,
+            &sb_f32,
+            n,
+            k,
+            2,
+            1e-44_f32,
+            true,
+            None,
+            &mut tiny_ids,
+            &mut tiny_sc,
+        )
+        .unwrap();
+        assert_eq!(w_tiny, k);
+        assert!(pol_tiny >= k);
+        // Doc 8 (approx 47 -> exact 29.375) must be dropped in favor of doc 10 (exact 31),
+        // and doc 7 (approx 48 -> exact 30) must report exact FP32 score 30.0, never 48.0.
+        assert_eq!(tiny_ids, vec![0, 1, 2, 3, 4, 5, 6, 9, 10, 7]);
+        assert_eq!(
+            tiny_sc,
+            vec![
+                64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 32.0, 31.0, 30.0
+            ]
+        );
+    }
+
+    #[test]
+    fn band_quic_polishes_inf_sign_flip_without_false_cert() {
+        let (n, g, k) = (20usize, 8usize, 5usize);
+        let dim = g * 4;
+        let mut book = vec![0.0_f32; 16 * 4];
+        // Bin 32 = -0.18, bin 33 = +0.07 -> -0.02 rounds to bin 33 (approx +0.56 > 0) while exact is -0.16 < 0.
+        book[0] = -8.18_f32;
+        book[4] = 7.57_f32;
+        book[2 * 4] = -0.02_f32;
+        book[3 * 4] = 5.0_f32;
+
+        let mut nibbles = vec![0u8; n * g];
+        for doc in 0..5 {
+            nibbles[doc * g..(doc + 1) * g].fill(3);
+        }
+        nibbles[5 * g..6 * g].fill(2);
+        let codes = pack_nibbles_to_u32(&nibbles, n, g);
+        let packed = pack_pq4d_fastscan_blocks(&codes, n, dim);
+        let mut sb_f32 = vec![0.0_f32; n * 2];
+        for i in 0..n {
+            sb_f32[i * 2] = 1.0_f32;
+        }
+        // Docs 0..4 and 5 get FastScan +inf (tau0 = +inf -> margin = inf - inf = NaN); doc 5 flips to -inf on exact!
+        for doc in [0usize, 1, 2, 3, 5] {
+            sb_f32[doc * 2] = f32::INFINITY;
+        }
+        let mut q = vec![0.0_f32; dim];
+        for gi in 0..g {
+            q[gi * 4] = 1.0_f32;
+        }
+
+        let (mut ref_ids, mut ref_sc) = (vec![-1i32; k], vec![0.0_f32; k]);
+        topk_pq4d_f32_sb(
+            &q, 0.0, 1.0, false, &book, &packed, &sb_f32, n, k, 15,
+            BAND_QUIC_DEFAULT_Z, true, None, &mut ref_ids, &mut ref_sc, true,
+        )
+        .unwrap();
+        assert_eq!(ref_ids, vec![0, 1, 2, 3, 4]);
+
+        for exact_top in [false, true] {
+            let (mut band_ids, mut band_sc) = (vec![-1i32; k], vec![0.0_f32; k]);
+            topk_pq4d_band_quic_f32_sb(
+                &q, 0.0, 1.0, false, &book, &packed, &sb_f32, n, k, 15,
+                BAND_QUIC_DEFAULT_Z, exact_top, None, &mut band_ids, &mut band_sc,
+            )
+            .unwrap();
+            assert_eq!(band_ids, ref_ids);
+            assert_eq!(band_sc, ref_sc);
+        }
+    }
+
+    #[test]
+    fn band_quic_polishes_overflow_z_and_large_scores() {
+        let (n, g, k) = (20usize, 8usize, 5usize);
+        let dim = g * 4;
+        let mut book = vec![0.0_f32; 16 * 4];
+        book[0] = -8.18_f32;
+        book[4] = 7.57_f32;
+        book[2 * 4] = -0.02_f32;
+        book[3 * 4] = 5.0_f32;
+
+        let mut nibbles = vec![0u8; n * g];
+        for doc in 0..5 {
+            nibbles[doc * g..(doc + 1) * g].fill(3);
+        }
+        nibbles[5 * g..6 * g].fill(2);
+        let codes = pack_nibbles_to_u32(&nibbles, n, g);
+        let packed = pack_pq4d_fastscan_blocks(&codes, n, dim);
+        let mut sb_zero = vec![0.0_f32; n * 2];
+        for i in 0..n {
+            sb_zero[i * 2] = 1.0_f32;
+        }
+        sb_zero[5 * 2] = 0.0_f32;
+        let mut q = vec![0.0_f32; dim];
+        for gi in 0..g {
+            q[gi * 4] = 1.0_f32;
+        }
+        let q_big: Vec<f32> = q.iter().map(|&v| v * 1e30_f32).collect();
+
+        for (query, z_mult) in [(&q, 1e38_f32), (&q_big, BAND_QUIC_DEFAULT_Z)] {
+            let (mut ref_ids, mut ref_sc) = (vec![-1i32; k], vec![0.0_f32; k]);
+            let (mut band_ids, mut band_sc) = (vec![-1i32; k], vec![0.0_f32; k]);
+            topk_pq4d_f32_sb(
+                query, 0.0, 1.0, false, &book, &packed, &sb_zero, n, k, 15,
+                BAND_QUIC_DEFAULT_Z, true, None, &mut ref_ids, &mut ref_sc, true,
+            )
+            .unwrap();
+            topk_pq4d_band_quic_f32_sb(
+                query, 0.0, 1.0, false, &book, &packed, &sb_zero, n, k, 15,
+                z_mult, true, None, &mut band_ids, &mut band_sc,
+            )
+            .unwrap();
+            assert_eq!(band_ids, ref_ids);
+            assert_eq!(band_sc, ref_sc);
+        }
+    }
 }

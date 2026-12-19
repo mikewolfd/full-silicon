@@ -1,5 +1,15 @@
-"""Pure-CPU memory & parity regression tests for PROUD subspace adapters."""
+"""Pure-CPU memory & parity regression tests for PROUD subspace adapters (`fs-46ai`, `fs-n30l`).
 
+Covers:
+  - `fs-46ai`: Zero eager FP32 `B @ P^T` materialization in `load_proud_adapter_npz`
+    (96-target Qwen3.5-4B-shaped `.npz` RSS delta < 150 MiB vs 8,640 MiB prior; 0.0 ULP
+    parity across lazy, eager `materialize_deltas=True`, NumPy merge, MLX bypass, and
+    legacy `delta__*` / `P_fixed`+`B` formats).
+  - `fs-n30l`: Chunked FP32 basis projection + native BF16 low-rank expansion in
+    `ProudClampedBypassModule` and `StationaryProudClampedAdapter` (`rel_l2 <= 1e-3`
+    across `B in {1, 2, 4, 8, 16, 32}`, `>= 2.5x` transient memory reduction at `B=16/32`,
+    FP16 runaway safety, autograd parity, and `mx.compile` compatibility).
+"""
 
 from __future__ import annotations
 
@@ -63,7 +73,7 @@ def _legacy_3x_fp32_bypass(
     norm_clamp_ratio: float | None = DEFAULT_RESIDUAL_CLAMP_RATIO,
     eps: float = 1e-6,
 ) -> tuple[mx.array, mx.array]:
-
+    """Exact pre-`fs-n30l` 3x FP32 `[B, T, D]` reference implementation."""
     x_f32 = x.astype(mx.float32)  # guard: allow-fp32 (test reference)
     z = mx.matmul(x_f32, mx.stop_gradient(p_mx))
     delta = mx.matmul(z, b_mx.T)
@@ -79,7 +89,7 @@ def _legacy_3x_fp32_bypass(
 
 
 # ---------------------------------------------------------------------------
-
+# fs-46ai: Lazy PROUD adapter loader (zero eager dense FP32 B @ P^T bloat)
 # ---------------------------------------------------------------------------
 
 
@@ -352,7 +362,7 @@ def test_load_proud_adapter_npz_zero_ulp_parity_lazy_eager_numpy_mlx_and_legacy_
 
 
 # ---------------------------------------------------------------------------
-
+# fs-n30l: Chunked FP32 projection -> native BF16 delta_raw (no 3x FP32 bloat)
 # ---------------------------------------------------------------------------
 
 
@@ -511,7 +521,7 @@ def test_b1_decode_fast_path_and_stationary_fp16_autograd_compile_edge_cases_cpu
     x_with_inf[0, 0] = mx.array(float("inf"), dtype=mx.bfloat16)
     d_inf, _ = ad_unclamped(x_with_inf, mx.ones((300, d), dtype=mx.bfloat16))
     mx.eval(d_inf)
-
+    # Rows 1..299 remain 100% finite (row 0 inf must not poison healthy rows)
     assert bool(mx.all(mx.isfinite(d_inf[1:])).item())
 
 

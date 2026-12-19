@@ -1,4 +1,7 @@
-'Pure-CPU tests for Step 4 wiring'
+"""Pure-CPU tests for Step 4 wiring (`fs-i2l5`):
+- constraints.py wired into RewardModelScorer.score_best_of_k & GenRMScorer.score_best_of_k
+- CLI subcommands for check-constraints, review-queue, route-fewshot, detect-packets, triage-tail, route-labels
+"""
 
 from __future__ import annotations
 

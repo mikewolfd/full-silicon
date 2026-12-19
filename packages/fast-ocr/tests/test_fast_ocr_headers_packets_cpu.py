@@ -450,7 +450,7 @@ def test_cli_detect_packets_and_no_strip_headers_footers_wiring(
             },
         ],
     )
-    rc = cli_main(["run", str(pdf_p), "--backend", "apple-vision", "--detect-packets", "--no-strip-headers-footers", "--json"])
+    rc = cli_main(["run", str(pdf_p), "--detect-packets", "--no-strip-headers-footers", "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["page_count"] == 3

@@ -1,4 +1,4 @@
-
+"""Pure-CPU tests for `fs-1pnn` Parts A, B, and C (grammar cache, WhitespaceGuard, MTP unification, Gemma-4 FF-splice)."""
 
 from __future__ import annotations
 
@@ -202,7 +202,7 @@ def test_qwen4_grammar_helper_cache_100doc_speedup_cap_and_threads() -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# Part A2: fast-qwen3 WhitespaceGuard wiring & Row-24 fixed-mode zero-diff
 # ---------------------------------------------------------------------------
 
 
@@ -245,7 +245,7 @@ def test_qwen3_whitespace_guard_caps_64_spaces_on_flex_and_zero_diff_on_fixed() 
             break
     assert 0 < accepted_spaces <= 32, f"Expected WhitespaceGuard cap <= 32 spaces, got {accepted_spaces}"
 
-
+    # Row-24 invariant: whitespace_flexible=False MUST keep max_whitespace_run == 0 (unwrapped matcher)
     gh_fixed = eng._get_grammar_helper(schema, whitespace_flexible=False)
     assert gh_fixed.max_whitespace_run == 0
     m_fixed = gh_fixed.new_matcher()
@@ -373,7 +373,7 @@ def test_nested_sync_whitespace_guard_256_entry_rollback_fuzz() -> None:
     gh = GrammarHelper(tok, schema, whitespace_flexible=True, max_whitespace_run=8)
     raw_m = gh.new_matcher()
     assert isinstance(raw_m, WhitespaceGuardedMatcher)
-
+    # Double-nested SyncMatcher(WhitespaceGuardedMatcher(LLMatcher), ...) — the exact nesting bug fixed in fs-1pnn!
     nested = SyncMatcher(raw_m, gh.new_matcher())
     guards = find_whitespace_guards(nested)
     assert len(guards) == 2 and all(isinstance(g, WhitespaceGuard) for g in guards)
@@ -430,7 +430,7 @@ def test_qwen4_mtp_tracker_rebased_and_rolling_suffix_handoff_wired() -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# Part C: Gemma-4 GaaD FF-splice greedy parity + Row 216 suffix-route invariant
 # ---------------------------------------------------------------------------
 
 
@@ -720,7 +720,7 @@ def test_gemma4_mtp_and_cascade_ff_splice_exact_greedy_parity() -> None:
     assert res_c_on["gen_toks"] == res_c_off["gen_toks"] == res_off["gen_toks"]
     assert res_c_on["verify_steps"] <= res_c_off["verify_steps"]
 
-
+    # Row 192/64 policy check: temperature > 0 unconditionally disables ff_splice even if explicitly requested
     assert resolve_mtp_ff_splice(None, temperature=0.6, default_greedy=True) is False
     assert resolve_mtp_ff_splice(True, temperature=0.6, default_greedy=True) is False
     assert resolve_mtp_ff_splice(None, temperature=0.0, default_greedy=False) is False
@@ -728,7 +728,7 @@ def test_gemma4_mtp_and_cascade_ff_splice_exact_greedy_parity() -> None:
 
 
 def test_grammar_helper_cache_preserves_subclass_defaults_separators_row190_and_extra_kwargs() -> None:
-
+    """Regression for BLOCKER-2: GrammarHelperCache preserves per-subclass Row-24 defaults, separators, Row-190 fence, and extra_kwargs."""
     from fast_gemma4.grammar import GrammarHelper as GemmaGrammarHelper
     from fast_gpt_oss.grammar import GrammarHelper as GptOssGrammarHelper
     from fast_qwen4.grammar import Qwen4GrammarHelper
@@ -764,7 +764,7 @@ def test_grammar_helper_cache_preserves_subclass_defaults_separators_row190_and_
         assert sep_cached.separators == (", ", ": ")
         assert sep_cached.canon_bpe_tier_a is False
 
-
+    # 3. Row 190 fail-closed: canon_bpe_tier_a=True on non-Gemma-4 subclasses MUST raise ValueError!
     with pytest.raises(ValueError):
         cache.get_or_compile(tok, schema, new_to_old, helper_cls=GptOssGrammarHelper, canon_bpe_tier_a=True)
     with pytest.raises(ValueError):

@@ -1,5 +1,7 @@
-"""Bonferroni ratio-linearization power planner & leave-one-out sign-reversal audit."""
+"""Bonferroni ratio-linearization power planner & leave-one-out sign-reversal audit (`fs-n6wy`).
 
+Pure Python stdlib + NumPy implementation (zero MLX, zero ``pyarrow`` imports).
+"""
 
 from __future__ import annotations
 

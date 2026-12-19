@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests for (single-pass batched thinking B>1 & `gdn_state_mode` plumbing)."""
+"""Pure-CPU regression tests for `fs-ydl1` (single-pass batched thinking B>1 & `gdn_state_mode` plumbing)."""
 
 from __future__ import annotations
 
@@ -239,7 +239,7 @@ def test_ydl1_generate_batch_unblocks_single_pass_batched_thinking_cpu(
         assert rec1["make_cache_calls"][-1]["batch_size"] == 4
 
         # 2. Free-text B=4 with explicit thinking_budget_tokens=0 (even with auto_answer_reserve=True) -> static B>1!
-        eng2, rec2 = _make_stub_qwen3_engine(gdn_state_mode="int8_blk32")
+        eng2, rec2 = _make_stub_qwen3_engine(gdn_state_mode="int8_ef4")
         res2 = eng2.generate_batch(
             prompts,
             enable_thinking=True,
@@ -253,7 +253,7 @@ def test_ydl1_generate_batch_unblocks_single_pass_batched_thinking_cpu(
         assert all(c["enable_thinking"] is True for c in rec2["encode_chat_calls"])
 
         # 3. Rolling B=4 unbudgeted single-pass thinking -> rolling decode_path (NOT sequential)!
-        eng3, rec3 = _make_stub_qwen3_engine(gdn_state_mode="int8_blk32")
+        eng3, rec3 = _make_stub_qwen3_engine(gdn_state_mode="int8_ef4")
 
         def _fake_rolling(model, tok, encoded, grams, schs, fin_fn, sel_fn, **kw: Any):
             rec3["rolling_calls"].append(kw)
@@ -282,7 +282,7 @@ def test_ydl1_generate_batch_unblocks_single_pass_batched_thinking_cpu(
         assert res3.stats["decode_path"] == "rolling"
         assert all(c["enable_thinking"] is True for c in rec3["encode_chat_calls"])
         assert len(rec3["rolling_calls"]) == 1
-        assert rec3["rolling_calls"][0]["gdn_state_mode"] == "int8_blk32"
+        assert rec3["rolling_calls"][0]["gdn_state_mode"] == "int8_ef4"
 
         # 4. Preserves ValueError on 1 <= thinking_budget_tokens < 384
         with pytest.raises(ValueError, match="truncated-thinking valley"):
@@ -350,6 +350,7 @@ def test_ydl1_engine_gdn_state_mode_validation_and_forwarding_cpu(
         assert _validate_engine_gdn_state_mode(None) == "auto"
         assert _validate_engine_gdn_state_mode("FP32") == "fp32"
         assert _validate_engine_gdn_state_mode("int8_blk32") == "int8_blk32"
+        assert _validate_engine_gdn_state_mode("int8_ef4") == "int8_ef4"
         assert _validate_engine_gdn_state_mode("bf16") == "bf16"
         with pytest.raises(ValueError, match="Unsupported"):
             _validate_engine_gdn_state_mode("fp8_e4m3")
@@ -369,7 +370,7 @@ def test_ydl1_engine_gdn_state_mode_validation_and_forwarding_cpu(
                 gdn_state_mode="fp8_bad",
             )
 
-        for mode in ("auto", "fp32", "int8_blk32"):
+        for mode in ("auto", "fp32", "int8_blk32", "int8_ef4"):
             eng, rec = _make_stub_qwen3_engine(gdn_state_mode=mode)
             assert eng.gdn_state_mode == mode
 

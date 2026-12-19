@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for zero-extra-RAM permuted tied lm_head slicing and CJK fallback."""
+"""Pure-CPU unit tests for zero-extra-RAM permuted tied lm_head slicing and CJK fallback (fs-wrl7)."""
 
 from __future__ import annotations
 

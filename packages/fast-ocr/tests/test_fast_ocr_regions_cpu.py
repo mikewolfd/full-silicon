@@ -124,7 +124,7 @@ def test_ordered_pld_corpus_and_adaptive_max_pixels() -> None:
     assert large_mp < 1_600_000
     assert estimate_visual_tokens((1700, 2200), max_pixels=large_mp) < estimate_visual_tokens((1700, 2200)) * 0.45
 
-
+    # Tiny-font escalations cap at 8.39M (`fs-1qor`) to avoid 12–48 MP ViT blow-up; normal pages cap at 3.15M!
     assert compute_adaptive_max_pixels(_mk_analysis(med_h=0.008), (1700, 2200)) == 3_145_728
     assert compute_adaptive_max_pixels(
         _mk_analysis(med_h=0.008, reasons=("tiny_font_scan",)),

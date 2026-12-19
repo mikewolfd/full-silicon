@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import errno
 import json
+import os
 from pathlib import Path
 import re
-from typing import Mapping
+import stat
+from typing import Any, Mapping, Sequence
 
-from .models import AuditPolicy, DagSpec, LaneSpec, NodeSpec, RoleConfig
+from .evidence import ROLLBACK_GUIDANCE_FILENAME
+from .lineage import redact_leaks
+from .models import AuditPolicy, DagSpec, DagValidationError, LaneSpec, NodeSpec, RoleConfig
 
 TOKEN_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
@@ -68,9 +73,10 @@ Inspect `{{NODE_DIR}}/verdict.json`, `receipt.json` (if present), `prereg.json` 
 2. **Hard invariants & verify_cmd:** Confirm `hard_invariants_ok`, deterministic `verify_cmd` status, memory/safety limits, and parity checks were actually executed (not skipped or mocked away).
 3. **Harness & vacuity bugs:** Check for missing negative controls, vacuous checks, broken string matching, label leakage, or silent no-ops.
 4. **Arithmetic & verdict honesty:** Verify `verdict.json["tag"]` (`PROCEED` vs `KILL` vs `ERROR`) matches the underlying data without post-hoc threshold moving.
+5. **Simplicity & dominance:** Check whether every new abstraction, state, or artifact earns its keep against the task contract or introduces avoidable burden compared to a simpler baseline.
 
 ## Required Output Format
-Write a concise error-finding report classifying each real issue as `CRITICAL_ERROR` (invalidates verdict -> `NEEDS_FIX`), `MAJOR_GAP` (serious fixable omission -> `NEEDS_FIX`), or `MINOR_GAP` (`PASS_WITH_NOTES`).
+Write a concise error-finding report classifying each real issue as `CRITICAL_ERROR` / `P0` (non-waivable contract/soundness/invariant blocker -> `NEEDS_FIX`), `MAJOR_GAP` / `P1` (substantive fixable gap -> `NEEDS_FIX`), or `MINOR_GAP` (`PASS_WITH_NOTES`). Every `PASS` or `PASS_WITH_NOTES` MUST include concrete `inspection_anchors` (exact `file:line` or artifact checks you actually verified — zero-anchor LGTMs are rejected).
 Then end with **EXACTLY ONE** fenced JSON block (no triple backticks inside JSON strings):
 ```json
 {
@@ -82,10 +88,14 @@ Then end with **EXACTLY ONE** fenced JSON block (no triple backticks inside JSON
   "critical_errors": [],
   "major_gaps": [],
   "minor_gaps": [],
+  "p0_blockers": [],
+  "p1_findings": [],
+  "inspection_anchors": [],
+  "refutation_verdicts": [],
   "rerun_required": false
 }
 ```
-Use `NEEDS_FIX` ONLY for concrete, fixable harness/integrity/math/code defects inside `{{NODE_DIR}}` — NEVER mark `NEEDS_FIX` solely because an experiment honestly concluded `KILL`.
+Use `NEEDS_FIX` ONLY for concrete, fixable harness/integrity/math/code defects inside `{{NODE_DIR}}` — NEVER mark `NEEDS_FIX` solely because an experiment honestly concluded `KILL`. On recheck rounds after a `REFUTED` fix, inspect the cited anchors and record each verdict in `refutation_verdicts`.
 """
 
 DEFAULT_FIXER_TEMPLATE = """# Hindsight-Safe Fixer — {{NODE_ID}} (Lane {{LANE_ID}}, Fix Round {{FIX_ROUND}})
@@ -94,7 +104,7 @@ Tickets: {{TICKETS}}
 {{SKILL_BLOCK}}
 
 An independent blind review marked `{{NODE_ID}}` as `NEEDS_FIX`.
-Per the Hindsight Anchoring Law, you are NOT shown the original executor's reasoning transcript. Repair ONLY the concrete `critical_errors` and `major_gaps` listed in the review.
+Per the Hindsight Anchoring Law, you are NOT shown the original executor's reasoning transcript. Repair ONLY the concrete `critical_errors`, `major_gaps`, `p0_blockers`, and `p1_findings` listed in the review.
 
 ## Inputs
 - Plan / Spec: `{{PLAN_PATH}}`
@@ -107,13 +117,15 @@ Per the Hindsight Anchoring Law, you are NOT shown the original executor's reaso
 2. Respect repository boundaries: do NOT mutate tracked repo files outside allowed paths.
 3. Patch the broken script, schema, or reporting logic inside `{{NODE_DIR}}`. Never move preregistered thresholds post-hoc to rescue a failed hypothesis.
 4. If `rerun_required` is true (or measurement/eval code changed), rerun ONLY the affected experiment/slice and update `receipt.json`, `items.ndjson`, `summary.md`, and `{{VERDICT_JSON}}`.
-5. Write `{{FIX_JSON}}`:
+5. Write `{{FIX_JSON}}` (use `"status": "REFUTED"` ONLY if a finding is factually false and you provide exact artifact `anchor` evidence without mutating the artifact; never waive `p0_blockers`):
 ```json
 {
   "node_id": "{{NODE_ID}}",
-  "status": "FIXED | PARTIAL | FAILED",
-  "summary": "One concise sentence (<= 160 chars) describing the fix",
+  "status": "FIXED | REFUTED | PARTIAL | FAILED",
+  "summary": "One concise sentence (<= 160 chars) describing the fix or refutation",
   "addressed_errors": [],
+  "refutations": [],
+  "accepted_p1_tradeoffs": [],
   "rerun_executed": false,
   "new_verdict_tag": "PROCEED | KILL | ERROR"
 }
@@ -182,17 +194,56 @@ An independent blind reviewer audited the artifacts you produced for `{{NODE_ID}
 - Structured review: `{{REVIEW_JSON}}`
 
 ## Instructions
-1. Read `{{REVIEW_MD}}` and `{{REVIEW_JSON}}`. Repair ONLY the concrete `critical_errors` and `major_gaps`; do not expand scope.
+1. Read `{{REVIEW_MD}}` and `{{REVIEW_JSON}}`. Repair ONLY the concrete `critical_errors`, `major_gaps`, `p0_blockers`, and `p1_findings`; do not expand scope.
 2. Do not defend the original approach: if the reviewer is right, fix it; if a finding is wrong, say why in `fix.json` with evidence.
 3. Respect repository boundaries: do NOT mutate tracked repo files outside allowed paths. Never move preregistered thresholds post-hoc to rescue a failed hypothesis.
 4. If `rerun_required` is true (or measurement/eval code changed), rerun ONLY the affected experiment/slice and update `receipt.json`, `items.ndjson`, `summary.md`, and `{{VERDICT_JSON}}`.
-5. Write `{{FIX_JSON}}`:
+5. Write `{{FIX_JSON}}` (use `"status": "REFUTED"` ONLY if a finding is factually false and you provide exact artifact `anchor` evidence without mutating the artifact; never waive `p0_blockers`):
 ```json
 {
   "node_id": "{{NODE_ID}}",
-  "status": "FIXED | PARTIAL | FAILED",
-  "summary": "One concise sentence (<= 160 chars) describing the fix",
+  "status": "FIXED | REFUTED | PARTIAL | FAILED",
+  "summary": "One concise sentence (<= 160 chars) describing the fix or refutation",
   "addressed_errors": [],
+  "refutations": [],
+  "accepted_p1_tradeoffs": [],
+  "rerun_executed": false,
+  "new_verdict_tag": "PROCEED | KILL | ERROR"
+}
+```
+"""
+
+
+DEFAULT_CLEAN_SLATE_FIX_TEMPLATE = """# Clean-Slate Hindsight-Reset Fixer — {{NODE_ID}} (Lane {{LANE_ID}}, Fix Round {{FIX_ROUND}}, Reset Cadence K={{FIX_RESET_EVERY}})
+Tickets: {{TICKETS}} | Trigger: `{{FIX_KIND}}`
+
+{{SKILL_BLOCK}}
+
+An audit marked `{{NODE_ID}}` as `NEEDS_FIX` across repeated attempts.
+Per the **Hindsight-Anchoring Clean-Slate Reset Law (`{{FIX_RESET_KEY}}={{FIX_RESET_EVERY}}`)**, this session starts **100% COLD** with **zero prior executor or failed-fix chat history**. Do NOT echo or defend prior patch attempts. Synthesize the root cause fresh from primary artifacts and failing checks.
+
+## Primary Inputs (Fresh-Eyes Grounding)
+- Plan / Spec: `{{PLAN_PATH}}`
+- Original Node Brief:{{NODE_BRIEF_REF}}
+- Host Deterministic Pre-Audit: `{{PRE_AUDIT_JSON}}`
+- Node Directory: `{{NODE_DIR}}`
+- Distilled Failing Review Report: `{{REVIEW_MD}}`
+- Structured Failing Review JSON: `{{REVIEW_JSON}}`
+
+## Instructions
+1. Read `{{REVIEW_MD}}`, `{{REVIEW_JSON}}`, `{{PRE_AUDIT_JSON}}`, and the original node brief, then inspect the frozen artifacts in `{{NODE_DIR}}` with fresh eyes.
+2. Respect repository boundaries: do NOT mutate tracked repo files outside allowed paths.
+3. Diagnose and patch the underlying root cause in `{{NODE_DIR}}` cleanly from first principles. Never move preregistered thresholds post-hoc to rescue a failed hypothesis.
+4. If `rerun_required` is true (or measurement/eval code changed), rerun ONLY the affected experiment/slice and update `receipt.json`, `items.ndjson`, `summary.md`, and `{{VERDICT_JSON}}`.
+5. Write `{{FIX_JSON}}` (use `"status": "REFUTED"` ONLY if a finding is factually false and you provide exact artifact `anchor` evidence without mutating any non-`fix.json` artifact; never waive `p0_blockers`):
+```json
+{
+  "node_id": "{{NODE_ID}}",
+  "status": "FIXED | REFUTED | PARTIAL | FAILED",
+  "summary": "One concise sentence (<= 160 chars) describing the clean-slate fix or refutation",
+  "addressed_errors": [],
+  "refutations": [],
+  "accepted_p1_tradeoffs": [],
   "rerun_executed": false,
   "new_verdict_tag": "PROCEED | KILL | ERROR"
 }
@@ -323,6 +374,86 @@ def build_survey_prompt(spec: DagSpec) -> str:
     )
 
 
+def _hw_priority_guidance(fw_prio: int, node_prio: int) -> str:
+    return (
+        f"When setting priority on `fast-worker`/`hw-submit`/`hw-run`, pass `-p {fw_prio}` "
+        f"(or `--dag-priority {node_prio}`); `fast-worker` uses lower-is-more-urgent `-p` "
+        "(`<0` urgent, `0` normal, `>0` lower urgency), so never pass higher-is-more-urgent "
+        f"DAG `node.priority` (`{node_prio}`) directly to `-p`."
+    )
+
+
+def _hw_routing_guidance() -> str:
+    return (
+        "Cluster routing & sizing: for package-scoped/bundle-safe pure-CPU tests (`--profile cpu --pausable`), "
+        "pass `--sync bundle` (`--sync-bundle`) and omit chip/GPU pins so jobs spill onto idle M5 instead of queuing "
+        "behind M4 Pro GPU load (keep repo-wide `research/`-reading targets local); "
+        "for `< 18 GiB` strict/ABBA timing benchmarks, prefer quiet M5 (`--sync bundle --prefer chip=M5`, "
+        "or `--sync bundle --require gpu_family=Apple10` for M5-specific checks; on `hw-submit`/`hw-run`, use "
+        "`--sync-bundle` and pass `--prefer` via `--extra-fw-arg`) and reserve shared-desktop M4 Pro "
+        "(`--require chip='M4 Pro'` / `gpu_family=Apple9`) for `> 18 GiB` models, Apple9-specific verification, or untimed parity; "
+        "always run `lake build` / `lean` verification via `fast-worker run --profile mem-heavy` (never bare local shells); "
+        "declare realistic `--mem-gb` (via `--extra-fw-arg` on `hw-submit`/`hw-run`) for large models "
+        "(`26B` >= `20-24`, `31B` >= `32-36`, never `5-6 GiB` defaults), "
+        "omit wild hardcoded `--est-sec` guesses so `est_sec_auto` calibrates from history, "
+        "and set `--timeout-sec >= 180` on `--profile ane` / Core ML jobs for first-run Core ML compilation."
+    )
+
+
+def load_rollback_guidance(
+    node_dir: Path,
+    *,
+    repo_dir: Path | None = None,
+    run_dir: Path | None = None,
+    max_chars: int = 6000,
+) -> str:
+    """Safely read and leak-redact `<node_dir>/rollback_guidance.md` (strictly regular file, no symlinks)."""
+    guidance_path = node_dir / ROLLBACK_GUIDANCE_FILENAME
+    if guidance_path.is_symlink():
+        raise DagValidationError(f"Rollback guidance must be a regular file, not a symlink: {guidance_path.name}")
+    try:
+        fd = os.open(guidance_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise DagValidationError(
+                f"Rollback guidance must be a regular file, not a symlink: {guidance_path.name}"
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DagValidationError(f"Rollback guidance must be a regular file: {guidance_path.name}")
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            raw = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    cleaned = redact_leaks(raw, repo_dir=repo_dir, run_dir=run_dir).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        cut = cleaned.rfind("\n", 0, max_chars)
+        cleaned = cleaned[: cut if cut > max_chars // 2 else max_chars].rstrip()
+        cleaned += "\n\n... (truncated)"
+    return cleaned
+
+
+def build_rollback_guidance_block(spec: DagSpec, node_dir: Path) -> str:
+    """Render the clearly demarcated `## Rollback Repair Guidance` prompt section when present."""
+    guidance = load_rollback_guidance(node_dir, repo_dir=spec.repo_dir, run_dir=spec.run_dir)
+    if not guidance:
+        return ""
+    return (
+        "\n## Rollback Repair Guidance\n"
+        "This node was explicitly rolled back for a fresh rerun. "
+        "Address the operator repair guidance below before writing `verdict.json`:\n\n"
+        f"{guidance}\n"
+    )
+
+
 def build_exec_prompt(
     spec: DagSpec,
     lane: LaneSpec,
@@ -341,6 +472,7 @@ def build_exec_prompt(
         raw_body = f"# Node {node.id} — {node.title}\n"
 
     node_dir = spec.run_dir / node.id
+    fw_prio = spec.fast_worker_priority_for(node)
     values = {
         "NODE_ID": node.id,
         "LANE_ID": lane.id,
@@ -351,6 +483,7 @@ def build_exec_prompt(
         "REPO_DIR": str(spec.repo_dir),
         "PLAN_PATH": str(spec.plan_path) if spec.plan_path else "(none)",
         "PRIO": str(node.priority),
+        "FW_PRIO": str(fw_prio),
         "TICKETS": ", ".join(node.tickets) if node.tickets else "(none)",
         "DEP_TAGS_JSON": json.dumps(dict(dep_tags), sort_keys=True),
         "VERDICT_JSON": str(node_dir / "verdict.json"),
@@ -363,22 +496,63 @@ def build_exec_prompt(
             "Check the current files and follow this task's instructions and output paths.\n"
             + skill_block
         )
+    rollback_block = build_rollback_guidance_block(spec, node_dir)
     mini_plan_path = node_dir / "mini_plan.md"
     mini_plan_block = ""
     if plan_ready and mini_plan_path.is_file():
         mini_plan_text = mini_plan_path.read_text(encoding="utf-8", errors="replace").strip()
         if mini_plan_text:
+            if len(mini_plan_text) > 6000:
+                cut = mini_plan_text.rfind("\n", 0, 6000)
+                snippet = mini_plan_text[: cut if cut > 3000 else 6000].rstrip()
+                snippet += f"\n\n... (truncated; read full mini-plan at `{mini_plan_path}`)"
+            else:
+                snippet = mini_plan_text
             mini_plan_block = (
                 f"\n## Pre-Computed `/deep-plan` Mini-Plan (`{mini_plan_path}`)\n"
                 f"Prepared concurrently ahead of this step — follow its verified seams, upstream receipts, and negative controls:\n\n"
-                f"{mini_plan_text[:6000]}\n"
+                f"{snippet}\n"
             )
     verdict = (
         f"Write a JSON object to `{node_dir}/verdict.json` with node_id={node.id!r}, tag "
         "(PROCEED, KILL or ERROR) and summary. For PROCEED, report hard_invariants_ok and "
         "negative_controls_passed as JSON booleans. Both checks must pass."
     )
-    return f"{skill_block}{mini_plan_block}\n{body.strip()}\n\n{verdict}\n"
+    if spec.tickets.enabled and node.tickets and "ticket_note" not in body:
+        tlist = ", ".join(node.tickets)
+        if spec.tickets.sync_notes and not spec.tickets.allow_agent_edits:
+            verdict += (
+                f" Linked tk ticket(s): {tlist}. Include an optional concise, leak-free \"ticket_note\" "
+                "string in verdict.json; the host runner updates tk status/notes automatically after review."
+            )
+        elif spec.tickets.allow_agent_edits:
+            verdict += (
+                f" Linked tk ticket(s): {tlist}. Keep any tk notes concise and free of personal home paths; "
+                "do not run `tk close` before blind review passes."
+            )
+    hw_park_note = ""
+    if not node.command:
+        prio_line = _hw_priority_guidance(fw_prio, node.priority)
+        routing_line = _hw_routing_guidance()
+        if spec.hw_park.enabled:
+            profiles_csv = ", ".join(spec.hw_park.park_profiles)
+            scope_desc = f"`{profiles_csv}` or " if profiles_csv else ""
+            hw_park_note = (
+                "\n## Hardware Auto-Park (Default)\n"
+                f"For {scope_desc}`est_sec > {int(spec.hw_park.sync_threshold_s)}s` `fast-worker` jobs, "
+                "do **not** block waiting in the hardware queue: submit via `fast-agent hw-submit` (or `fast-agent hw-run`, "
+                "which auto-parks when `FAST_AGENT_HW_PARK=1`, or `fast-worker submit` + `fast-agent hw-wait <job_id>`). "
+                "Submit parallel jobs (e.g., M4 + M5) in the same turn, then end your turn without writing `verdict.json`; "
+                "`fast-agent` will park this turn in `WAITING_HW` and automatically resume your warm session with receipts "
+                "and log tails as soon as the jobs finish. Keep short `--profile express` / `<= 60s` CPU probes synchronous. "
+                "Route heavy multi-file `pytest` suites, `lake`/`lean` builds, and multi-core CPU sweeps through `fast-worker` "
+                "instead of bare host shells, and never poll `fast-worker status --all` "
+                "(use `fast-worker job-states` or `fast-worker status --owner \"$FAST_WORKER_OWNER\"`). "
+                f"{routing_line} {prio_line}\n"
+            )
+        else:
+            hw_park_note = f"\n## Hardware Priority\n{prio_line} {routing_line}\n"
+    return f"{skill_block}{rollback_block}{mini_plan_block}{hw_park_note}\n{body.strip()}\n\n{verdict}\n"
 
 
 def build_planner_prompt(
@@ -405,12 +579,18 @@ def build_planner_prompt(
         "RUN_DIR": str(spec.run_dir),
         "BEACONS_DIR": str(spec.run_dir / "beacons"),
         "REPO_DIR": str(spec.repo_dir),
+        "PRIO": str(node.priority),
+        "FW_PRIO": str(spec.fast_worker_priority_for(node)),
         "TICKETS": ", ".join(node.tickets) if node.tickets else "(none)",
         "PLAN_PATH": str(spec.plan_path) if spec.plan_path else "(none)",
         "NODE_PROMPT_PATH": str(node.prompt_file) if node.prompt_file else (node.prompt_text or str(node.command)),
         "UPSTREAM_TAGS_JSON": json.dumps(dict(upstream_tags), sort_keys=True),
     }
-    return render_template(tmpl, values)
+    rendered = render_template(tmpl, values)
+    rollback_block = build_rollback_guidance_block(spec, node_dir)
+    if rollback_block:
+        rendered = f"{rendered.rstrip()}\n{rollback_block}"
+    return rendered
 
 
 def build_review_prompt(
@@ -445,6 +625,51 @@ def build_review_prompt(
     return render_template(tmpl, values)
 
 
+def build_fresh_confirm_prompt(
+    spec: DagSpec,
+    lane: LaneSpec,
+    node: NodeSpec,
+    *,
+    exec_tag: str,
+    pre_audit: dict[str, object],
+) -> str:
+    """Unanchored single-pass confirmation prompt (T5): never reads prior review/fix/recheck history."""
+    node_dir = spec.run_dir / node.id
+    skill_block = build_skill_block(lane, spec.run_dir, is_warm=False)
+    pre_json = json.dumps(pre_audit, indent=2)
+    return (
+        f"# Unanchored Confirmation Pass (Fresh Critic T5) — {node.id} (Lane {lane.id})\n"
+        f"Exec tag: `{exec_tag}` | Tickets: {', '.join(node.tickets) if node.tickets else '(none)'}\n\n"
+        f"{skill_block}\n"
+        "You are a **brand-new single-pass unanchored critic** confirming an unchanged final snapshot. "
+        "Do NOT read `review.md`, `review.json`, `fix.json`, `recheck.md`, `recheck.json`, provider logs, or transcripts. "
+        "Audit ONLY the primary node outputs (`verdict.json`, `receipt.json`, `prereg.json`, generated scripts/data), "
+        "the host `pre_audit.json` below, and the plan/spec from scratch.\n\n"
+        f"## Files to Inspect\n- Plan / Spec: `{spec.plan_path or '(none)'}`\n- Node directory: `{node_dir}`\n"
+        f"- Host deterministic pre-audit:\n```json\n{pre_json}\n```\n\n"
+        "## Required Output\n"
+        "Check hard invariants, boundary cleanliness, negative controls, arithmetic/verdict honesty, and simplicity/dominance. "
+        "Every `PASS` or `PASS_WITH_NOTES` MUST include concrete `inspection_anchors` (`path:line` or artifact checks you verified). "
+        "End with **EXACTLY ONE** fenced JSON block:\n"
+        "```json\n"
+        "{\n"
+        f'  "node_id": "{node.id}",\n'
+        '  "round": "confirm",\n'
+        '  "verdict": "PASS | PASS_WITH_NOTES | NEEDS_FIX",\n'
+        '  "summary": "One concise sentence (<= 160 chars)",\n'
+        '  "recommended_beacon_tag": "PROCEED | KILL | ERROR",\n'
+        '  "critical_errors": [],\n'
+        '  "major_gaps": [],\n'
+        '  "minor_gaps": [],\n'
+        '  "p0_blockers": [],\n'
+        '  "p1_findings": [],\n'
+        '  "inspection_anchors": [],\n'
+        '  "rerun_required": false\n'
+        "}\n"
+        "```\n"
+    )
+
+
 def build_fixer_prompt(
     spec: DagSpec,
     lane: LaneSpec,
@@ -453,31 +678,105 @@ def build_fixer_prompt(
     fix_round: int,
     is_warm: bool,
     same_agent: bool = False,
+    clean_slate_reset: bool = False,
+    fix_reset_every: int = 0,
+    fix_kind: str = "semantic",
 ) -> str:
-    """Fix prompt: the executor fixing its own work in its session (`same_agent`), or an independent fixer."""
-    if spec.fixer_template_file is not None:
-        tmpl = spec.fixer_template_file.read_text(encoding="utf-8")
-    else:
-        tmpl = DEFAULT_SELF_FIX_TEMPLATE if same_agent else DEFAULT_FIXER_TEMPLATE
+    """Fix prompt: warm self-fix, independent fixer, or Hindsight-Anchoring clean-slate reset fixer."""
     node_dir = spec.run_dir / node.id
     review = "recheck" if fix_round > 1 else "review"
-    values = {
-        "SKILL_BLOCK": build_skill_block(lane, spec.run_dir, is_warm=is_warm),
-        "NODE_ID": node.id,
-        "LANE_ID": lane.id,
-        "NODE_DIR": str(node_dir),
-        "RUN_DIR": str(spec.run_dir),
-        "ROOT_DIR": str(spec.run_dir),
-        "REPO_DIR": str(spec.repo_dir),
-        "TICKETS": ", ".join(node.tickets) if node.tickets else "(none)",
-        "PLAN_PATH": str(spec.plan_path) if spec.plan_path else "(none)",
-        "REVIEW_MD": str(node_dir / f"{review}.md"),
-        "REVIEW_JSON": str(node_dir / f"{review}.json"),
-        "FIX_JSON": str(node_dir / "fix.json"),
-        "VERDICT_JSON": str(node_dir / "verdict.json"),
-        "FIX_ROUND": str(fix_round),
-    }
-    return render_template(tmpl, values)
+    fw_prio = spec.fast_worker_priority_for(node)
+    if clean_slate_reset:
+        if node.prompt_file is not None:
+            brief_ref = f" `{node.prompt_file}`"
+        elif node.prompt_text is not None:
+            snippet = node.prompt_text.strip()
+            if len(snippet) > 500:
+                snippet = snippet[:497].rstrip() + "..."
+            if "\n" in snippet:
+                brief_ref = "\n" + "\n".join(f"  > {ln}" for ln in snippet.splitlines())
+            else:
+                brief_ref = f" {snippet}"
+        else:
+            brief_ref = f" `command: {' '.join(node.command)}`"
+        cadence_label = str(fix_reset_every) if fix_reset_every >= 1 else "manual"
+        cadence_key = (
+            "det_fix_reset_every"
+            if (fix_kind == "det" and spec.concurrency.fix_reset_scope != "all")
+            else "fix_reset_every"
+        )
+        if spec.fixer_template_file is not None:
+            tmpl = (
+                f"## Clean-Slate Hindsight-Reset (Fix Round {fix_round}, {cadence_key}={cadence_label}, Trigger={fix_kind})\n"
+                "Fresh cold session with zero prior executor/fix chat history. "
+                "Re-read primary artifacts and diagnose from scratch.\n\n"
+                + spec.fixer_template_file.read_text(encoding="utf-8")
+            )
+        else:
+            tmpl = DEFAULT_CLEAN_SLATE_FIX_TEMPLATE
+        values = {
+            "SKILL_BLOCK": build_skill_block(lane, spec.run_dir, is_warm=False),
+            "NODE_ID": node.id,
+            "LANE_ID": lane.id,
+            "NODE_DIR": str(node_dir),
+            "RUN_DIR": str(spec.run_dir),
+            "ROOT_DIR": str(spec.run_dir),
+            "REPO_DIR": str(spec.repo_dir),
+            "PRIO": str(node.priority),
+            "FW_PRIO": str(fw_prio),
+            "TICKETS": ", ".join(node.tickets) if node.tickets else "(none)",
+            "PLAN_PATH": str(spec.plan_path) if spec.plan_path else "(none)",
+            "NODE_BRIEF_REF": brief_ref,
+            "PRE_AUDIT_JSON": str(node_dir / "pre_audit.json"),
+            "REVIEW_MD": str(node_dir / f"{review}.md"),
+            "REVIEW_JSON": str(node_dir / f"{review}.json"),
+            "FIX_JSON": str(node_dir / "fix.json"),
+            "VERDICT_JSON": str(node_dir / "verdict.json"),
+            "FIX_ROUND": str(fix_round),
+            "FIX_RESET_KEY": cadence_key,
+            "FIX_RESET_EVERY": cadence_label,
+            "FIX_KIND": fix_kind,
+        }
+    else:
+        if spec.fixer_template_file is not None:
+            tmpl = spec.fixer_template_file.read_text(encoding="utf-8")
+        else:
+            tmpl = DEFAULT_SELF_FIX_TEMPLATE if same_agent else DEFAULT_FIXER_TEMPLATE
+        values = {
+            "SKILL_BLOCK": build_skill_block(lane, spec.run_dir, is_warm=is_warm),
+            "NODE_ID": node.id,
+            "LANE_ID": lane.id,
+            "NODE_DIR": str(node_dir),
+            "RUN_DIR": str(spec.run_dir),
+            "ROOT_DIR": str(spec.run_dir),
+            "REPO_DIR": str(spec.repo_dir),
+            "PRIO": str(node.priority),
+            "FW_PRIO": str(fw_prio),
+            "TICKETS": ", ".join(node.tickets) if node.tickets else "(none)",
+            "PLAN_PATH": str(spec.plan_path) if spec.plan_path else "(none)",
+            "REVIEW_MD": str(node_dir / f"{review}.md"),
+            "REVIEW_JSON": str(node_dir / f"{review}.json"),
+            "FIX_JSON": str(node_dir / "fix.json"),
+            "VERDICT_JSON": str(node_dir / "verdict.json"),
+            "FIX_ROUND": str(fix_round),
+        }
+    rendered = render_template(tmpl, values)
+    prio_line = _hw_priority_guidance(fw_prio, node.priority)
+    routing_line = _hw_routing_guidance()
+    if spec.hw_park.enabled:
+        profiles_csv = ", ".join(spec.hw_park.park_profiles)
+        scope_desc = f"`{profiles_csv}` or " if profiles_csv else ""
+        rendered += (
+            "\n## Hardware Auto-Park (Default)\n"
+            f"If your fix requires a {scope_desc}`>{int(spec.hw_park.sync_threshold_s)}s` `fast-worker` rerun, "
+            "submit non-blocking (`fast-agent hw-submit` / auto-parked `fast-agent hw-run` / `fast-worker submit` + `fast-agent hw-wait`) "
+            "and end your turn without writing `fix.json`; `fast-agent` will park in `WAITING_HW` and resume this session "
+            "automatically with receipts and log tails once the rerun completes. Route heavy `pytest`/`lake`/CPU builds through `fast-worker` "
+            f"and never poll `fast-worker status --all`. {routing_line} {prio_line}\n"
+        )
+    else:
+        rendered += f"\n## Hardware Priority\n{prio_line} {routing_line}\n"
+    return rendered
 
 
 def build_steal_prompt(
@@ -498,6 +797,7 @@ def build_steal_prompt(
     )
     node_dir = spec.run_dir / node.id
     steal_dir = node_dir / "steal"
+    fw_prio = spec.fast_worker_priority_for(node)
     values = {
         "SKILL_BLOCK": build_skill_block(lane, spec.run_dir, is_warm=is_warm),
         "NODE_ID": node.id,
@@ -508,6 +808,8 @@ def build_steal_prompt(
         "RUN_DIR": str(spec.run_dir),
         "BEACONS_DIR": str(spec.run_dir / "beacons"),
         "REPO_DIR": str(spec.repo_dir),
+        "PRIO": str(node.priority),
+        "FW_PRIO": str(fw_prio),
         "TICKETS": ", ".join(node.tickets) if node.tickets else "(none)",
         "PLAN_PATH": str(spec.plan_path) if spec.plan_path else "(none)",
         "EXEC_TAG": exec_tag,
@@ -515,7 +817,20 @@ def build_steal_prompt(
         "FIX_TAG": fix_tag,
         "TICKET_RULE": TICKET_RULE_CREATE if spec.steal.create_tickets else TICKET_RULE_PROPOSE,
     }
-    return render_template(tmpl, values)
+    rendered = render_template(tmpl, values)
+    prio_line = _hw_priority_guidance(fw_prio, node.priority)
+    cpu_spill_hint = "Use `--profile cpu --pausable --sync bundle` without chip/GPU pins for pure-CPU worker jobs."
+    if spec.hw_park.enabled:
+        rendered += (
+            "\n## Hardware Auto-Park (Default)\n"
+            f"Keep `/steal` micro-probes `<= {int(spec.hw_park.sync_threshold_s)}s` pure-CPU inline; if you must submit "
+            "a longer `fast-worker` job, submit non-blocking (`fast-agent hw-submit` / `fast-worker submit` + `fast-agent hw-wait`) "
+            "and end your turn without writing `steal.json` so `fast-agent` parks in `WAITING_HW` and resumes this session once done. "
+            f"{cpu_spill_hint} {prio_line}\n"
+        )
+    else:
+        rendered += f"\n## Hardware Priority\n{prio_line} {cpu_spill_hint}\n"
+    return rendered
 
 
 def build_continuation_prompt(
@@ -547,6 +862,194 @@ def build_continuation_prompt(
         f"them instead of submitting duplicates.\n"
         f"3. Continue from where you left off and finish {target}.\n"
     )
+
+
+def build_hw_resume_prompt(
+    spec: DagSpec,
+    lane: LaneSpec,
+    node: NodeSpec,
+    *,
+    role: str,
+    jobs_summary: list[dict[str, object]],
+    park_cycle: int = 1,
+    interrupted_blocking: bool = False,
+    timed_out: bool = False,
+) -> str:
+    """Compact resume prompt delivered automatically when parked fast-worker jobs reach terminal states."""
+    node_dir = spec.run_dir / node.id
+    if role == "exec":
+        target = f"`{node_dir}/verdict.json` (and `receipt.json` / `items.ndjson` as specified)"
+    elif role == "steal":
+        target = f"`{node_dir}/steal/steal.json`, `steal.md`, and the fenced JSON block for `{node.id}`"
+    else:
+        target = f"`{node_dir}/fix.json` and updated `{node_dir}/verdict.json`"
+
+    header_note = (
+        "Your previous turn timed out waiting for hardware jobs to finish (`max_wait_s` exceeded); remaining jobs were cancelled."
+        if timed_out
+        else (
+            "Your previous turn was automatically parked while waiting on blocking `fast-worker` job(s), and those job(s) have now finished."
+            if interrupted_blocking
+            else "The `fast-worker` hardware job(s) you submitted before parking have now finished."
+        )
+    )
+    lines = [
+        f"## Hardware Jobs Completed — Auto-Resuming (Lane `{lane.id}`, Node `{node.id}`, Role `{role}`, Park Cycle {park_cycle})",
+        header_note,
+        "Your warm conversation context and on-disk scripts/logs were preserved — **do NOT resubmit completed jobs**.",
+        "",
+        "### Job Receipts & Log Tails",
+    ]
+    for job in jobs_summary:
+        jid = str(job.get("job_id") or "?")
+        label = str(job.get("label") or jid)
+        state = str(job.get("state") or "unknown")
+        rc = job.get("exit_code")
+        node_name = job.get("node_id") or "-"
+        elapsed = job.get("elapsed_s")
+        peak = job.get("peak_phys_gb")
+        swap = job.get("swap_delta_mib")
+        meta = [f"state=`{state}`", f"exit_code=`{rc}`", f"node=`{node_name}`"]
+        if elapsed is not None:
+            meta.append(f"elapsed=`{elapsed}s`")
+        if peak is not None:
+            meta.append(f"peak_phys_gb=`{peak}`")
+        if swap is not None:
+            meta.append(f"swap_delta_mib=`{swap}`")
+        lines.append(f"- **`{jid}`** (`{label}`): " + ", ".join(meta))
+        if job.get("error"):
+            lines.append(f"  - Error: `{job['error']}`")
+        tail = str(job.get("log_tail") or "").strip()
+        if tail:
+            lines.append("  ```text")
+            lines.append(tail)
+            lines.append("  ```")
+    lines.extend(
+        [
+            "",
+            "### Next Step",
+            f"1. Inspect `{node_dir}` and full `fast-worker logs <job_id>` / `fast-worker receipt --json <job_id>` if you need more detail.",
+            "2. If another hardware stage is required, submit it non-blocking and end your turn to park again.",
+            f"3. Otherwise grade/analyze the results and finalize {target}.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _safe_markdown_fence(text: str) -> str:
+    """Choose a backtick fence strictly longer than any contiguous backtick run in `text`."""
+    longest = 0
+    for m in re.finditer(r"`+", text):
+        if len(m.group(0)) > longest:
+            longest = len(m.group(0))
+    return "`" * max(3, longest + 1)
+
+
+def build_timeout_wip_block(
+    *,
+    node: NodeSpec,
+    lane: LaneSpec,
+    role: str,
+    attempt: int,
+    elapsed_s: float,
+    timeout_s: int,
+    session_mode: str,
+    worktree_dir: Path | None,
+    git_wip: Mapping[str, Any] | None,
+    node_dir: Path,
+    node_files: Sequence[Mapping[str, Any]] = (),
+    lane_files: Sequence[Mapping[str, Any]] = (),
+    log_tail: str = "",
+    handoff_path: Path | None = None,
+) -> str:
+    """Format a bounded WIP-aware continuation header injected after a turn timeout."""
+    lines = [
+        f"## Timeout WIP Continuation Context (Lane `{lane.id}`, Node `{node.id}`, Role `{role}`, Attempt {attempt + 1})",
+        f"- **Previous attempt timed out** after `{elapsed_s:.1f}s` (turn cap `{timeout_s}s`; continuation mode: `{session_mode}`).",
+    ]
+    if handoff_path is not None:
+        lines.append(f"- **WIP snapshot packet:** `{handoff_path}`")
+    lines.extend(
+        [
+            "",
+            "### Mandatory WIP-Preservation Instructions (Do NOT Start Blind From Scratch)",
+            "1. **Inspect existing uncommitted WIP first** (see git status/diff and file lists below). Do NOT rewrite working code, proofs, or scripts from scratch.",
+            "2. **Continue from the last error or verification step** shown in the log tail below; fix remaining localized issues and finish verification.",
+            f"3. Partial outputs in `{node_dir}` from the timed-out attempt are archived under `{node_dir.parent / 'history' / node.id}` before this retry starts so stale unverified verdicts cannot leak — re-run final verification and write fresh required deliverables (`verdict.json`, etc.).",
+        ]
+    )
+    if worktree_dir is not None:
+        branch = str((git_wip or {}).get("branch") or "")
+        head = str((git_wip or {}).get("head") or "")
+        head_info = f" (branch `{branch}`, HEAD `{head}`)" if (branch or head) else ""
+        lines.extend(["", f"### Worktree State: `{worktree_dir}`{head_info}"])
+        status_lines = list((git_wip or {}).get("status_short") or ())
+        if status_lines:
+            blob = "\n".join(str(x) for x in status_lines)
+            fence = _safe_markdown_fence(blob)
+            lines.append("**Uncommitted / Untracked Files (`git status --short`):**")
+            lines.append(f"{fence}text")
+            lines.extend(str(x) for x in status_lines)
+            lines.append(fence)
+        else:
+            lines.append("- Worktree git status is clean (or not a git repository).")
+        diff_stat = str((git_wip or {}).get("diff_stat") or "").strip()
+        if diff_stat:
+            fence = _safe_markdown_fence(diff_stat)
+            lines.append("**Tracked Diff Summary (`git diff --stat`):**")
+            lines.append(f"{fence}text")
+            lines.append(diff_stat)
+            lines.append(fence)
+        diff_excerpt = str((git_wip or {}).get("diff_excerpt") or "").strip()
+        if diff_excerpt:
+            fence = _safe_markdown_fence(diff_excerpt)
+            lines.append("**Bounded Tracked Diff Excerpt (`git diff --unified=2`):**")
+            lines.append(f"{fence}diff")
+            lines.append(diff_excerpt)
+            lines.append(fence)
+    if node_files:
+        lines.extend(["", f"### Prior Attempt Files in `{node_dir}` (Archived Under `history/{node.id}/`)"])
+        for entry in list(node_files)[:30]:
+            lines.append(f"- `{entry.get('path')}` ({entry.get('bytes', '?')} B)")
+    if lane_files:
+        lines.extend(["", f"### Shared Lane Files (`lanes/{lane.id}`)"])
+        for entry in list(lane_files)[:20]:
+            lines.append(f"- `{entry.get('path')}` ({entry.get('bytes', '?')} B)")
+    clean_tail = log_tail.strip()
+    if clean_tail:
+        fence = _safe_markdown_fence(clean_tail)
+        lines.extend(["", "### Prior Attempt Tail (Output / Error Context)"])
+        lines.append(f"{fence}text")
+        lines.append(clean_tail)
+        lines.append(fence)
+    return "\n".join(lines) + "\n"
+
+
+def build_dirty_worktree_handoff_block(
+    *,
+    node: NodeSpec,
+    worktree_dir: Path,
+    upstream_failures: Sequence[tuple[str, str, str | None]],
+    status_lines: Sequence[str],
+) -> str:
+    """Warn a downstream node when a shared worktree still holds dirty WIP from a failed upstream node."""
+    ups = ", ".join(
+        f"`{nid}` ({tag}" + (f", WIP packet `{pkt}`" if pkt else "") + ")"
+        for nid, tag, pkt in upstream_failures
+    )
+    blob = "\n".join(str(x) for x in status_lines)
+    fence = _safe_markdown_fence(blob)
+    lines = [
+        f"## Dirty Worktree Quarantine Notice (Node `{node.id}`)",
+        f"- Shared worktree `{worktree_dir}` contains uncommitted WIP left after non-PROCEED upstream node(s): {ups}.",
+        "- Upstream review/fix has already settled. Before editing or resetting the worktree, inspect or quarantine these dirty files (e.g., into `lanes/<lane>/wip_backup/` or a git stash) so you neither lose salvageable WIP nor accidentally commit unrelated files into this node's diff.",
+        "",
+        "**Current `git status --short`:**",
+        f"{fence}text",
+        *(str(x) for x in status_lines),
+        fence,
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def audit_policy_summary(policy: AuditPolicy) -> dict[str, object]:

@@ -1,3 +1,12 @@
+"""Pure-CPU unit & gradient-parity tests for `fs-vomi`:
+1. `shared_sys_kv` active-suffix checkpoint gating (eliminating 66.7%-70.8% false over-triggers).
+2. Exact 3-action `H-Treeverse` (`{KEEP, CKPT, DROP}`) Bellman DP matching Lean 4 `W3-3A`.
+3. Gemma-4 `E2B` / `26B-A4B` / `31B` topology schedules across `8, 16, 24, 36, 48 GB` @ `78%` UMA,
+   including `26B-A4B T=16K` OOM unblock via `DROP` on `24 GB`.
+4. `playbook_compiler` automatic `ALL_KEEP` selection within `78%` headroom and selective/drop fallback.
+5. End-to-end MLX VJP gradient parity across `ALL_KEEP`, `ALL_CKPT`, `H_TREEVERSE_SELECTIVE`,
+   and nested `H_TREEVERSE_DROP` on both `lora_accel` and `playbook_compiler`.
+"""
 
 from __future__ import annotations
 
@@ -316,7 +325,7 @@ def test_playbook_compiler_defaults_auto_and_selects_all_keep_in_78pct_headroom_
     assert cfg.uma_policy_frac == pytest.approx(0.78)
 
     e2b_shape = _SyntheticE2BShapeModel()
-
+    # Across 8-48 GB @ 78%, T=1024..2048 MUST select ALL_KEEP (0% recompute -> 1.333x faster!)
     for bkt in (8.0, 16.0, 24.0, 36.0, 48.0):
         for seq_len in (1024, 2048):
             sched = pc.plan_playbook_htreeverse_schedule(

@@ -310,7 +310,7 @@ def test_generate_self_consistent_empty_prompts_stats_cpu() -> None:
 def test_select_tokens_from_hidden_mixed_grammar_slices_host_copy_b32_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify: mixed grammar + unconstrained `B=32` batch copies ONLY constrained rows to host, preserving bit-exact outputs."""
+    """Verify `fs-1tuc`: mixed grammar + unconstrained `B=32` batch copies ONLY constrained rows to host, preserving bit-exact outputs."""
     import fast_qwen3.engine as fq_eng
 
     prev_dev = mx.default_device()
@@ -399,6 +399,8 @@ def test_select_tokens_from_hidden_mixed_grammar_slices_host_copy_b32_cpu(
 
         monkeypatch.setattr(fq_eng.np, "asarray", _spy_asarray)
 
+        # 1a. Temperature > 0.0, top_p=0.95 mixed batch: fs-yoiv Part C certifies the exact
+        #     grammar-masked nucleus from top-128 with ZERO full-vocab host copies!
         picked, tel, fb = eng._select_tokens_from_hidden(
             h,
             list(range(b_sz)),
@@ -542,3 +544,4 @@ def test_select_tokens_from_hidden_mixed_grammar_slices_host_copy_b32_cpu(
             assert picked_s[r] == _naive_ref_row(mat_s[r], eng_s._new_to_old, 0.6, 0.95, 200 + r)
     finally:
         mx.set_default_device(prev_dev)
+

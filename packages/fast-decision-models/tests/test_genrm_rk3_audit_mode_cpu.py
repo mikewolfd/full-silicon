@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for (opt-in GenRMScorer audit_mode='rk3_deep_faithfulness')."""
+"""Pure-CPU unit tests for fs-qybv (opt-in GenRMScorer audit_mode='rk3_deep_faithfulness')."""
 
 from __future__ import annotations
 

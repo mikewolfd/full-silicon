@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import math
+import operator
 from typing import Any
 
 from fast_shared.server import (
     ManagedHTTPServer,
     OpenAIChatAdapter,
+    extract_omx_xort_health,
     extract_request_param,
+    extract_unordered_object_keys,
     make_chat_handler,
 )
 
@@ -51,6 +55,115 @@ def _validate_response_format(req: dict[str, Any], kw: dict[str, Any]) -> None:
         elif not isinstance(schema, dict):
             raise ValueError("`json_schema` must be a JSON Schema object")
 
+    unordered_keys = extract_unordered_object_keys(req)
+    if "unordered_object_keys" in kw and kw["unordered_object_keys"] is not None:
+        if not isinstance(kw["unordered_object_keys"], bool):
+            raise ValueError("`unordered_object_keys` must be a boolean")
+        if unordered_keys is not None and unordered_keys is not kw["unordered_object_keys"]:
+            raise ValueError("Conflicting unordered_object_keys values")
+    elif unordered_keys is not None:
+        kw["unordered_object_keys"] = unordered_keys
+
+
+def _is_bool_like(val: Any) -> bool:
+    if isinstance(val, bool):
+        return True
+    cls = type(val)
+    return cls.__name__ in ("bool", "bool_") and cls.__module__.startswith("numpy")
+
+
+def _cold_expert_offload_health(eng: Any) -> dict[str, Any] | None:
+    model = getattr(eng, "model", None)
+    pool = getattr(model, "_expert_offload_pool", None)
+    if pool is None:
+        return None
+    payload: dict[str, Any] = {}
+    stats_fn = getattr(pool, "stats", None)
+    if callable(stats_fn):
+        raw = stats_fn()
+        if isinstance(raw, dict):
+            payload.update(raw)
+    ratio = getattr(model, "_cold_expert_offload_ratio", None)
+    if ratio is None:
+        ratio = getattr(eng, "cold_expert_offload_ratio", None)
+    if ratio is not None and not _is_bool_like(ratio):
+        try:
+            rf = float(ratio)
+            if math.isfinite(rf):
+                payload.setdefault("ratio", rf)
+        except (TypeError, ValueError):
+            pass
+    cache_slots = getattr(model, "_cold_expert_cache_slots", None)
+    if cache_slots is None:
+        cache_slots = getattr(eng, "cold_expert_cache_slots", None)
+    if cache_slots is not None and not _is_bool_like(cache_slots):
+        try:
+            payload.setdefault("cache_slots", operator.index(cache_slots))
+        except TypeError:
+            pass
+    if "eviction_policy" not in payload:
+        ev_pol = (
+            getattr(pool, "eviction_policy", None)
+            or getattr(model, "_cold_expert_eviction_policy", None)
+            or getattr(eng, "cold_expert_eviction_policy", None)
+        )
+        if ev_pol is not None:
+            payload["eviction_policy"] = str(ev_pol)
+    return payload
+
+
+def _omx_xort_health(eng: Any) -> dict[str, Any] | None:
+    return extract_omx_xort_health(eng)
+
+
+def _is_engine_deterministic(eng: Any) -> bool:
+    if bool(getattr(eng, "deterministic", False)):
+        return True
+    for attr in ("factory_kwargs", "_factory_kwargs"):
+        fk = getattr(eng, attr, None)
+        if isinstance(fk, Mapping) and bool(fk.get("deterministic", False)):
+            return True
+    return False
+
+
+def _qwen4_extra_health(eng: Any) -> dict[str, Any]:
+    health: dict[str, Any] = {
+        "deterministic": _is_engine_deterministic(eng),
+        "gdn_state_mode": getattr(eng, "gdn_state_mode", "fp32"),
+        "kv_mode": getattr(eng, "kv_mode", "auto"),
+        "indexer_mode": getattr(eng, "indexer_mode", "auto"),
+        "resolved_indexer_mode_b1_8k": (
+            eng.resolve_indexer_mode(8192, b_slots=1)
+            if callable(getattr(eng, "resolve_indexer_mode", None))
+            else resolve_qsa_indexer_mode(
+                getattr(eng, "indexer_mode", "auto"), capacity=8192, b_slots=1
+            )
+        ),
+        "resolved_indexer_mode_b1_16k": (
+            eng.resolve_indexer_mode(16384, b_slots=1)
+            if callable(getattr(eng, "resolve_indexer_mode", None))
+            else resolve_qsa_indexer_mode(
+                getattr(eng, "indexer_mode", "auto"), capacity=16384, b_slots=1
+            )
+        ),
+        "resolved_indexer_mode_b1_32k": (
+            eng.resolve_indexer_mode(32768, b_slots=1)
+            if callable(getattr(eng, "resolve_indexer_mode", None))
+            else resolve_qsa_indexer_mode(
+                getattr(eng, "indexer_mode", "auto"), capacity=32768, b_slots=1
+            )
+        ),
+        "has_mtp": getattr(getattr(eng, "model", None), "mtp", None) is not None,
+        "vocab_out": len(getattr(eng, "new_to_old", ())),
+    }
+    offload_health = _cold_expert_offload_health(eng)
+    if offload_health is not None:
+        health["cold_expert_offload"] = offload_health
+    omx_health = _omx_xort_health(eng)
+    if omx_health is not None:
+        health["omx_xort"] = omx_health
+    return health
+
 
 class FastQwen4OpenAIAdapter(OpenAIChatAdapter):
     """OpenAI `/v1/chat/completions` adapter for `FastQwen4Engine`."""
@@ -63,42 +176,16 @@ class FastQwen4OpenAIAdapter(OpenAIChatAdapter):
         coalesce_ms: float = 0.0,
         max_batch_size: int = 8,
     ) -> None:
+        det = _is_engine_deterministic(engine)
         super().__init__(
             engine,
             model_name=model_name or getattr(engine, "model_name", "fast-qwen4"),
             owned_by="qwen",
             extra_key="fast_qwen4",
-            coalesce_ms=coalesce_ms,
-            max_batch_size=max_batch_size,
+            coalesce_ms=(0.0 if det else coalesce_ms),
+            max_batch_size=(1 if det else max_batch_size),
             default_whitespace_flexible=None,
-            extra_health=lambda eng: {
-                "gdn_state_mode": getattr(eng, "gdn_state_mode", "fp32"),
-                "kv_mode": getattr(eng, "kv_mode", "auto"),
-                "indexer_mode": getattr(eng, "indexer_mode", "auto"),
-                "resolved_indexer_mode_b1_8k": (
-                    eng.resolve_indexer_mode(8192, b_slots=1)
-                    if callable(getattr(eng, "resolve_indexer_mode", None))
-                    else resolve_qsa_indexer_mode(
-                        getattr(eng, "indexer_mode", "auto"), capacity=8192, b_slots=1
-                    )
-                ),
-                "resolved_indexer_mode_b1_16k": (
-                    eng.resolve_indexer_mode(16384, b_slots=1)
-                    if callable(getattr(eng, "resolve_indexer_mode", None))
-                    else resolve_qsa_indexer_mode(
-                        getattr(eng, "indexer_mode", "auto"), capacity=16384, b_slots=1
-                    )
-                ),
-                "resolved_indexer_mode_b1_32k": (
-                    eng.resolve_indexer_mode(32768, b_slots=1)
-                    if callable(getattr(eng, "resolve_indexer_mode", None))
-                    else resolve_qsa_indexer_mode(
-                        getattr(eng, "indexer_mode", "auto"), capacity=32768, b_slots=1
-                    )
-                ),
-                "has_mtp": getattr(getattr(eng, "model", None), "mtp", None) is not None,
-                "vocab_out": len(getattr(eng, "new_to_old", ())),
-            },
+            extra_health=_qwen4_extra_health,
         )
 
     def prepare_chat_kwargs(

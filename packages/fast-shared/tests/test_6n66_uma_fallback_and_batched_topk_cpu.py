@@ -1,4 +1,4 @@
-
+"""Pure-CPU tests for `fs-6n66` Part B (O(K) UMA grammar fallback, Qwen4 batched rolling top-K, Qwen3 candidate UMA)."""
 
 from __future__ import annotations
 

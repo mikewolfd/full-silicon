@@ -1,4 +1,4 @@
-
+"""Pure-CPU unit tests for `fs-ahy3` Part A: markdown_struct lift, SHA-256 manifests, zero fast_ocr import in fast_qwen4, and subprocess-isolated VLM escalation."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Bitwise checks for the placement-sparse KV formats and layouts."""
+"""Bitwise checks for the placement-sparse KV formats and layouts (fs-9ugg)."""
 
 import mlx.core as mx
 import numpy as np

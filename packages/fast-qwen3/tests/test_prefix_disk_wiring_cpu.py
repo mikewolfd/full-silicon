@@ -1,4 +1,4 @@
-"""CPU unit tests for opt-in `prefix_disk_dir` wiring in `FastQwen3Engine`."""
+"""CPU unit tests for opt-in `prefix_disk_dir` wiring in `FastQwen3Engine` (`fs-maqx`)."""
 
 from __future__ import annotations
 
@@ -155,6 +155,9 @@ def test_fast_qwen3_histate_disk_snapshot_stride2_branch_and_zero_ulp_cpu(tmp_pa
         branch_1536 = trunk[:1536] + [41, 42, 43, 44, 45, 46]
         branch_2048 = trunk[:2048] + [51, 52, 53, 54, 55, 56]
 
+        # Cold uncached reference logits at both branch offsets:
+        # 1) Exact 256-tok non-deferred reference matching PrefixTree chunk-publish boundaries (0.0 ULP SSD check)
+        # 2) Default adaptive + defer-seal cold path (`fs-3u0l`) verified for greedy argmax & bounded Q4 tolerance
         eng_cold = FastQwen3Engine(
             model=model,
             tokenizer=tok,

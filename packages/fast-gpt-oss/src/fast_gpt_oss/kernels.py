@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fast_shared.metal_mpp import HEADER_MPP
+from fast_shared.rope_q064 import ROPE_Q064_MSL_HEADER
 
 _E2M1_HELPERS = r"""
 constant half kE2M1_LUT[16] = {
@@ -72,8 +73,20 @@ class KernelSpec:
     swiglu_limit: float = 7.0
     swiglu_alpha: float = 1.702
     moe_hot_threshold: int = 4
+    uniform_xort_l12: bool = False
+    uniform_xort3_l12: bool = False
+    mixed_xort32_l12: bool = False
 
     def validate(self) -> None:
+        if (
+            int(bool(self.uniform_xort_l12))
+            + int(bool(self.uniform_xort3_l12))
+            + int(bool(self.mixed_xort32_l12))
+            > 1
+        ):
+            raise ValueError(
+                "uniform_xort_l12, uniform_xort3_l12, and mixed_xort32_l12 are mutually exclusive"
+            )
         if self.hidden_size % 64 != 0 or self.hidden_size <= 0:
             raise ValueError(f"hidden_size must be a positive multiple of 64, got {self.hidden_size}")
         if self.intermediate_size % 32 != 0 or self.intermediate_size <= 0:
@@ -373,9 +386,14 @@ def render_kernel_sources(
                 f"float gs = simd_sum(ag_{c}_{r});\n"
                 f"float us = simd_sum(au_{c}_{r});\n"
                 f"if (lane == 0u) {{\n"
-                f"  float gv = min(gs + bgv, {LIMIT});\n"
-                f"  float uv = clamp(us + buv, -{LIMIT}, {LIMIT});\n"
-                f"  MidOut[(size_t)(m_start + {r}u) * {D_FF}u + col] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));\n"
+                f"  float g_raw = gs + bgv;\n"
+                f"  float u_raw = us + buv;\n"
+                f"  bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;\n"
+                f"  bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;\n"
+                f"  float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;\n"
+                f"  float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);\n"
+                f"  float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));\n"
+                f"  MidOut[(size_t)(m_start + {r}u) * {D_FF}u + col] = half((uc + 1.0f) * silu_g);\n"
                 f"}}"
             ),
             "        ",
@@ -550,9 +568,14 @@ def render_kernel_sources(
           float buv = float(Bgu[(size_t)e * {D_FF_2}u + {D_FF}u + col]);
           float gs = cold_acc[c * {2 * HOT_THRESH}u + lane * 2u + 0u];
           float us = cold_acc[c * {2 * HOT_THRESH}u + lane * 2u + 1u];
-          float gv = min(gs + bgv, {LIMIT});
-          float uv = clamp(us + buv, -{LIMIT}, {LIMIT});
-          MidOut[(size_t)(m_start + lane) * {D_FF}u + col] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+          float g_raw = gs + bgv;
+          float u_raw = us + buv;
+          bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+          bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+          float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+          float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+          float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+          MidOut[(size_t)(m_start + lane) * {D_FF}u + col] = half((uc + 1.0f) * silu_g);
         }}
       }}
     }}
@@ -748,18 +771,18 @@ for (uint i = tid; i < {H}u; i += 128u) {{
 """,
         },
         "yarn_rope_split_b": {
-            "input_names": ["QKV", "Pos", "Freqs", "MScale"],
+            "input_names": ["QKV", "Pos", "W_u32", "MScale"],
             "output_names": ["Q", "K", "V"],
-            "header": hdr,
+            "header": hdr + "\n" + ROPE_Q064_MSL_HEADER,
             "source": f"""
 const uint h = threadgroup_position_in_grid.x;
 const uint b = threadgroup_position_in_grid.y;
 const uint d = thread_index_in_simdgroup;
 
 const float mscale = MScale[0];
-const float theta = float(Pos[b]) / Freqs[d];
-float s, c;
-s = sincos(theta, c);
+uint2 step_lh = rope_q064_load_step2(W_u32, d);
+float c, s;
+rope_q064_sincos_i32(int(Pos[b]), step_lh, c, s);
 
 auto base_qkv = QKV + (size_t)b * {QKV_DIM}u;
 if (h < {N_Q}u) {{
@@ -1588,48 +1611,88 @@ if (ty < nh) {{
   if (r0 < m_cnt) {{
     size_t ob = (size_t)(m_start + r0) * {D_FF}u + col0;
     {{
-      float gv = min(cg00.thread_elements()[0] + bg0a, {LIMIT});
-      float uv = clamp(cu00.thread_elements()[0] + bu0a, -{LIMIT}, {LIMIT});
-      MidOut[ob + c0a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg00.thread_elements()[0] + bg0a;
+      float u_raw = cu00.thread_elements()[0] + bu0a;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c0a] = half((uc + 1.0f) * silu_g);
     }}
     {{
-      float gv = min(cg00.thread_elements()[1] + bg0b, {LIMIT});
-      float uv = clamp(cu00.thread_elements()[1] + bu0b, -{LIMIT}, {LIMIT});
-      MidOut[ob + c0b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg00.thread_elements()[1] + bg0b;
+      float u_raw = cu00.thread_elements()[1] + bu0b;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c0b] = half((uc + 1.0f) * silu_g);
     }}
     {{
-      float gv = min(cg01.thread_elements()[0] + bg1a, {LIMIT});
-      float uv = clamp(cu01.thread_elements()[0] + bu1a, -{LIMIT}, {LIMIT});
-      MidOut[ob + c1a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg01.thread_elements()[0] + bg1a;
+      float u_raw = cu01.thread_elements()[0] + bu1a;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c1a] = half((uc + 1.0f) * silu_g);
     }}
     {{
-      float gv = min(cg01.thread_elements()[1] + bg1b, {LIMIT});
-      float uv = clamp(cu01.thread_elements()[1] + bu1b, -{LIMIT}, {LIMIT});
-      MidOut[ob + c1b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg01.thread_elements()[1] + bg1b;
+      float u_raw = cu01.thread_elements()[1] + bu1b;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c1b] = half((uc + 1.0f) * silu_g);
     }}
   }}
   uint r1 = sg_r + 8u + my_row;
   if (r1 < m_cnt) {{
     size_t ob = (size_t)(m_start + r1) * {D_FF}u + col0;
     {{
-      float gv = min(cg10.thread_elements()[0] + bg0a, {LIMIT});
-      float uv = clamp(cu10.thread_elements()[0] + bu0a, -{LIMIT}, {LIMIT});
-      MidOut[ob + c0a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg10.thread_elements()[0] + bg0a;
+      float u_raw = cu10.thread_elements()[0] + bu0a;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c0a] = half((uc + 1.0f) * silu_g);
     }}
     {{
-      float gv = min(cg10.thread_elements()[1] + bg0b, {LIMIT});
-      float uv = clamp(cu10.thread_elements()[1] + bu0b, -{LIMIT}, {LIMIT});
-      MidOut[ob + c0b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg10.thread_elements()[1] + bg0b;
+      float u_raw = cu10.thread_elements()[1] + bu0b;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c0b] = half((uc + 1.0f) * silu_g);
     }}
     {{
-      float gv = min(cg11.thread_elements()[0] + bg1a, {LIMIT});
-      float uv = clamp(cu11.thread_elements()[0] + bu1a, -{LIMIT}, {LIMIT});
-      MidOut[ob + c1a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg11.thread_elements()[0] + bg1a;
+      float u_raw = cu11.thread_elements()[0] + bu1a;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c1a] = half((uc + 1.0f) * silu_g);
     }}
     {{
-      float gv = min(cg11.thread_elements()[1] + bg1b, {LIMIT});
-      float uv = clamp(cu11.thread_elements()[1] + bu1b, -{LIMIT}, {LIMIT});
-      MidOut[ob + c1b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+      float g_raw = cg11.thread_elements()[1] + bg1b;
+      float u_raw = cu11.thread_elements()[1] + bu1b;
+      bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;
+      bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;
+      float gc = (g_ord && (g_raw > {LIMIT})) ? {LIMIT} : g_raw;
+      float uc = (u_ord && (u_raw > {LIMIT})) ? {LIMIT} : ((u_ord && (u_raw < -{LIMIT})) ? -{LIMIT} : u_raw);
+      float silu_g = (g_ord && (gc * {ALPHA} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {ALPHA})));
+      MidOut[ob + c1b] = half((uc + 1.0f) * silu_g);
     }}
   }}
 }} else {{
@@ -2226,8 +2289,160 @@ def _render_moe_build_nax_tiles_source(num_experts: int) -> str:
 """
 
 
-def _nax_weight_stage(projection: str) -> str:
+_XORT2_U64_L12_HELPER: str = """
+inline void xort_u64_l12(uint w_lo, uint w_hi, thread uint& P, thread uint& Bp) {
+    ulong S = ulong(w_lo) | (ulong(w_hi) << 32u);
+    uint s2  = uint(S >>  2u);
+    uint s3  = uint(S >>  3u);
+    uint s5  = uint(S >>  5u);
+    uint s7  = uint(S >>  7u);
+    uint s8  = uint(S >>  8u);
+    uint s10 = uint(S >> 10u);
+    uint s2_10 = s2 ^ s10;
+    P  = s2_10 ^ s3 ^ s7;
+    Bp = w_lo ^ s2_10 ^ s5 ^ s8;
+}
+"""
+
+
+def _build_mixed_xort32_decode_header() -> str:
+    """Compose `xort3_metal` helpers (stripped of duplicate headers) with `xort_u64_l12`."""
+    from fast_shared.xort3_metal import _get_xort3_decode_header
+
+    x3_lines = [
+        ln
+        for ln in _get_xort3_decode_header().splitlines()
+        if ln.strip() not in ("#include <metal_stdlib>", "using namespace metal;")
+    ]
+    return "\n" + "\n".join(x3_lines) + "\n" + _XORT2_U64_L12_HELPER
+
+
+def _nax_pal_tg_prologue(spec: KernelSpec, threads: int, ws_bytes: int, bm: int = 0) -> str:
+    """Budget the weights, optional token indices and one shared pair palette."""
+    if ws_bytes > 9216:
+        raise ValueError(f"Ws bytes {ws_bytes} exceeds 9.0 KiB (9216 B)")
+    if spec.mixed_xort32_l12:
+        total = ws_bytes + 4 * (bm + 1024)
+        if total > 13600:
+            raise ValueError(f"Total TG-SRAM bytes {total} exceeds 13600 B")
+        # Separate prologue barrier before tg_toks/Ws preserves Apple10 occupancy & avoids bm64 GU cliff.
+        return f"""
+    const uint n_hot = Nhot[0];
+    const bool is_hot = (exp_id < n_hot);
+    threadgroup half2 pal_u[1024];
+    if (is_hot) {{
+        for (uint pi = tid; pi < 1024u; pi += {threads}u) {{
+            pal_u[pi] = x3_load_h2(Pal3, pi);
+        }}
+    }} else {{
+        for (uint pi = tid; pi < 256u; pi += {threads}u) {{
+            pal_u[pi] = x3_load_h2(Pal2, pi);
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+    if spec.uniform_xort3_l12:
+        size, table, load = 1024, "pal3_tg", "x3_load_h2(Pal3, pi)"
+    elif spec.uniform_xort_l12:
+        size, table, load = 256, "pal_tg", "PAL256_H2[pi]"
+    else:
+        size, table, load = 0, "", ""
+    total = ws_bytes + 4 * (bm + size)
+    limit = 13600 if spec.uniform_xort3_l12 else 10600
+    if total > limit:
+        raise ValueError(f"Total TG-SRAM bytes {total} exceeds {limit} B")
+    if not size:
+        return ""
+    # Separate prologue barrier before tg_toks/Ws avoids a ~2% bm64 GU regression.
+    return f"""
+    threadgroup half2 {table}[{size}];
+    for (uint pi = tid; pi < {size}u; pi += {threads}u) {{
+        {table}[pi] = {load};
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+
+
+def _nax_weight_stage(spec: KernelSpec, projection: str) -> str:
     """Decode one 32-weight block straight into the threadgroup matrix tile."""
+    if spec.mixed_xort32_l12:
+        from fast_shared.xort3_metal import XORT3_G128_PACKED_WORDS
+
+        # Disjoint hot/cold scopes keep AGX register allocation at 0 B spill while aliasing pal_u[1024].
+        return f"""
+            const size_t group = w_row_base + (gk >> 1);
+            const uint first_word = ((gk & 1u) << 2) + (half_idx << 1);
+            if (is_hot) {{
+                const uint meta = S{projection}Hot[group];
+                const float scale = float(as_type<half>(ushort(meta >> 16)));
+                auto codes = W{projection}Hot + group * {XORT3_G128_PACKED_WORDS}u;
+                const uint b2_word = codes[8u + (first_word >> 1)];
+                for (uint i = 0; i < 2; ++i) {{
+                    const uint word = first_word + i;
+                    const uint next = word < 7u ? codes[word + 1u] : (meta & 0x3ffu);
+                    uint p, b;
+                    xort3_u64_l12(codes[word], next, p, b);
+                    const uint B2p = (i == 0u) ? (b2_word & 0xFFFFu) : (b2_word >> 16u);
+                    const uint even = (p & 0x0f0f0f0fu) | ((b & 0x0f0f0f0fu) << 4);
+                    const uint odd = ((p >> 4) & 0x0f0f0f0fu) | (b & 0xf0f0f0f0u);
+                    for (uint j = 0; j < 4; ++j) {{
+                        half2 a = pal_u[((even >> (j * 8u)) & 255u) | (((B2p >> (j * 4u)) & 3u) << 8u)];
+                        half2 z = pal_u[((odd >> (j * 8u)) & 255u) | (((B2p >> (j * 4u + 2u)) & 3u) << 8u)];
+                        auto dst = reinterpret_cast<threadgroup half4*>(dst_w);
+                        dst[4u * i + j] = half4(float4(float2(a), float2(z)) * scale);
+                    }}
+                }}
+            }} else {{
+                const uint meta = S{projection}Cold[group];
+                const float scale = float(as_type<half>(ushort(meta >> 16)));
+                auto codes = W{projection}Cold + group * 8u;
+                for (uint i = 0; i < 2; ++i) {{
+                    const uint word = first_word + i;
+                    const uint next = word < 7u ? codes[word + 1u] : (meta & 0x3ffu);
+                    uint p, b;
+                    xort_u64_l12(codes[word], next, p, b);
+                    const uint even = (p & 0x0f0f0f0fu) | ((b & 0x0f0f0f0fu) << 4);
+                    const uint odd = ((p >> 4) & 0x0f0f0f0fu) | (b & 0xf0f0f0f0u);
+                    for (uint j = 0; j < 4; ++j) {{
+                        half2 a = pal_u[(even >> (j * 8u)) & 255u];
+                        half2 z = pal_u[(odd >> (j * 8u)) & 255u];
+                        auto dst = reinterpret_cast<threadgroup half4*>(dst_w);
+                        dst[4u * i + j] = half4(float4(float2(a), float2(z)) * scale);
+                    }}
+                }}
+            }}"""
+    if spec.uniform_xort_l12 or spec.uniform_xort3_l12:
+        # Both layouts use eight trellis words. XORT3 appends four uncoded
+        # bitplane words, one per 32 weights. Even a half group reads word 4.
+        words, decode = 8, "xort_u64_l12"
+        load_plane = extract_plane = ""
+        lookup = """half2 a = pal_tg[(even >> (j * 8u)) & 255u];
+                    half2 z = pal_tg[(odd >> (j * 8u)) & 255u];"""
+        if spec.uniform_xort3_l12:
+            from fast_shared.xort3_metal import XORT3_G128_PACKED_WORDS
+
+            words, decode = XORT3_G128_PACKED_WORDS, "xort3_u64_l12"
+            load_plane = "\n            const uint b2_word = codes[8u + (first_word >> 1)];"
+            extract_plane = "\n                const uint B2p = (i == 0u) ? (b2_word & 0xFFFFu) : (b2_word >> 16u);"
+            lookup = """half2 a = pal3_tg[((even >> (j * 8u)) & 255u) | (((B2p >> (j * 4u)) & 3u) << 8u)];
+                    half2 z = pal3_tg[((odd >> (j * 8u)) & 255u) | (((B2p >> (j * 4u + 2u)) & 3u) << 8u)];"""
+        return f"""
+            const size_t group = w_row_base + (gk >> 1);
+            const uint first_word = ((gk & 1u) << 2) + (half_idx << 1);
+            const uint meta = S{projection}[group];
+            const float scale = float(as_type<half>(ushort(meta >> 16)));
+            auto codes = W{projection} + group * {words}u;{load_plane}
+            for (uint i = 0; i < 2; ++i) {{
+                const uint word = first_word + i;
+                const uint next = word < 7u ? codes[word + 1u] : (meta & 0x3ffu);
+                uint p, b;
+                {decode}(codes[word], next, p, b);{extract_plane}
+                const uint even = (p & 0x0f0f0f0fu) | ((b & 0x0f0f0f0fu) << 4);
+                const uint odd = ((p >> 4) & 0x0f0f0f0fu) | (b & 0xf0f0f0f0u);
+                for (uint j = 0; j < 4; ++j) {{
+                    {lookup}
+                    auto dst = reinterpret_cast<threadgroup half4*>(dst_w);
+                    dst[4u * i + j] = half4(float4(float2(a), float2(z)) * scale);
+                }}
+            }}"""
     return f"""
             const size_t gidx = w_row_base + (gk << 1) + half_idx;
             const uint4 w4 = mx_nax_load_mxfp4_block(W{projection}, gidx);
@@ -2247,22 +2462,18 @@ def _render_moe_gu_swiglu_naxtile_source(
     d_ff = spec.intermediate_size
     ws_rows = 2 * bn_eff
     ws_bytes = ws_rows * NAX_BK_PAD * 2
-    if ws_bytes > 9216:
-        raise ValueError(f"Ws bytes {ws_bytes} exceeds 9.0 KiB (9216 B)")
-    tg_total_bytes = ws_bytes + bm * 4
-    if tg_total_bytes > 10600:
-        raise ValueError(f"Total TG-SRAM bytes {tg_total_bytes} exceeds 10600 B (3 TGs/core budget)")
+    xort = spec.uniform_xort_l12 or spec.uniform_xort3_l12 or spec.mixed_xort32_l12
     threads = wm * 32
     if threads != ws_rows * 2:
         raise ValueError(f"Expected 2 threads/row (threads={threads}, ws_rows={ws_rows})")
-    pal_tg_block = ""
+    pal_tg_block = _nax_pal_tg_prologue(spec, threads, ws_bytes, bm)
 
     sm = bm // wm
     tm = sm // 16
     tn_half = bn_eff // 16
-    scalar = "bfloat"
-    stage_weights = _nax_weight_stage("gu")
-    ng_h = h_dim // 32
+    scalar = "half" if xort else "bfloat"
+    stage_weights = _nax_weight_stage(spec, "gu")
+    ng_h = (h_dim + 127) // 128 if xort else h_dim // 32
     nk64 = h_dim // 64
     d_ff_2 = 2 * d_ff
     rel_str = "true" if relaxed else "false"
@@ -2270,7 +2481,7 @@ def _render_moe_gu_swiglu_naxtile_source(
     alp_s = f"{float(spec.swiglu_alpha):.6f}f"
 
     def biased(value: str, bias: str) -> str:
-        return f"{value} + {bias}"
+        return f"float(half({value}) + half({bias}))" if xort else f"{value} + {bias}"
 
     d_decls_lines: list[str] = []
     for mm in range(tm):
@@ -2348,9 +2559,14 @@ def _render_moe_gu_swiglu_naxtile_source(
             epi_lines.append("                    MX_NAX_UNROLL")
             epi_lines.append("                    for (uint j = 0u; j < 4u; ++j) {")
             epi_lines.append(f"                        if (c0 + j < {d_ff}u) {{")
-            epi_lines.append(f"                            float gv = min({biased(f'g_{mm}_{nn}[j]', 'bg_v[j]')}, {lim_s});")
-            epi_lines.append(f"                            float uv = clamp({biased(f'u_{mm}_{nn}[j]', 'bu_v[j]')}, -{lim_s}, {lim_s});")
-            epi_lines.append(f"                            op0[j] = {scalar}((uv + 1.0f) * (gv / (1.0f + metal::exp(-gv * {alp_s}))));")
+            epi_lines.append(f"                            float g_raw = {biased(f'g_{mm}_{nn}[j]', 'bg_v[j]')};")
+            epi_lines.append(f"                            float u_raw = {biased(f'u_{mm}_{nn}[j]', 'bu_v[j]')};")
+            epi_lines.append("                            bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;")
+            epi_lines.append("                            bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;")
+            epi_lines.append(f"                            float gc = (g_ord && (g_raw > {lim_s})) ? {lim_s} : g_raw;")
+            epi_lines.append(f"                            float uc = (u_ord && (u_raw > {lim_s})) ? {lim_s} : ((u_ord && (u_raw < -{lim_s})) ? -{lim_s} : u_raw);")
+            epi_lines.append(f"                            float silu_g = (g_ord && (gc * {alp_s} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {alp_s})));")
+            epi_lines.append(f"                            op0[j] = {scalar}((uc + 1.0f) * silu_g);")
             epi_lines.append("                        }")
             epi_lines.append("                    }")
             epi_lines.append("                }")
@@ -2359,9 +2575,14 @@ def _render_moe_gu_swiglu_naxtile_source(
             epi_lines.append("                    MX_NAX_UNROLL")
             epi_lines.append("                    for (uint j = 0u; j < 4u; ++j) {")
             epi_lines.append(f"                        if (c0 + j < {d_ff}u) {{")
-            epi_lines.append(f"                            float gv = min({biased(f'g_{mm}_{nn}[4u + j]', 'bg_v[j]')}, {lim_s});")
-            epi_lines.append(f"                            float uv = clamp({biased(f'u_{mm}_{nn}[4u + j]', 'bu_v[j]')}, -{lim_s}, {lim_s});")
-            epi_lines.append(f"                            op1[j] = {scalar}((uv + 1.0f) * (gv / (1.0f + metal::exp(-gv * {alp_s}))));")
+            epi_lines.append(f"                            float g_raw = {biased(f'g_{mm}_{nn}[4u + j]', 'bg_v[j]')};")
+            epi_lines.append(f"                            float u_raw = {biased(f'u_{mm}_{nn}[4u + j]', 'bu_v[j]')};")
+            epi_lines.append("                            bool g_ord = (as_type<uint>(g_raw) & 0x7fffffffu) <= 0x7f800000u;")
+            epi_lines.append("                            bool u_ord = (as_type<uint>(u_raw) & 0x7fffffffu) <= 0x7f800000u;")
+            epi_lines.append(f"                            float gc = (g_ord && (g_raw > {lim_s})) ? {lim_s} : g_raw;")
+            epi_lines.append(f"                            float uc = (u_ord && (u_raw > {lim_s})) ? {lim_s} : ((u_ord && (u_raw < -{lim_s})) ? -{lim_s} : u_raw);")
+            epi_lines.append(f"                            float silu_g = (g_ord && (gc * {alp_s} < -80.0f)) ? 0.0f : (gc / (1.0f + metal::precise::exp(-gc * {alp_s})));")
+            epi_lines.append(f"                            op1[j] = {scalar}((uc + 1.0f) * silu_g);")
             epi_lines.append("                        }")
             epi_lines.append("                    }")
             epi_lines.append("                }")
@@ -2405,8 +2626,8 @@ def _render_moe_gu_swiglu_naxtile_source(
     const uint col_loc = is_up ? (wr - {bn_eff}u) : wr;
     const uint col_g = col0 + col_loc;
     const bool col_valid = (col_g < {d_ff}u);
-    const uint row_gu = (is_up ? {d_ff}u : 0u) + (col_valid ? col_g : 0u);
-    const size_t w_row_base = ((size_t)exp_id * {d_ff_2}u + row_gu) * {ng_h}u;
+    const uint row_gu = (is_up ? {d_ff}u : 0u) + (col_valid ? col_g : 0u);{"" if not spec.mixed_xort32_l12 else chr(10) + "    const uint local_exp = is_hot ? exp_id : (exp_id - n_hot);"}
+    const size_t w_row_base = ((size_t){"local_exp" if spec.mixed_xort32_l12 else "exp_id"} * {d_ff_2}u + row_gu) * {ng_h}u;
     threadgroup {scalar}* dst_w = Ws + wr * {NAX_BK_PAD}u + half_idx * 32u;
 
     MX_NAX_NO_UNROLL
@@ -2445,22 +2666,18 @@ def _render_moe_dn_naxtile_source(
     h_dim = spec.hidden_size
     d_ff = spec.intermediate_size
     ws_bytes = bn * NAX_BK_PAD * 2
-    if ws_bytes > 9216:
-        raise ValueError(f"Ws bytes {ws_bytes} exceeds 9.0 KiB (9216 B)")
-    tg_total_bytes = ws_bytes
-    if tg_total_bytes > 10600:
-        raise ValueError(f"Total TG-SRAM bytes {tg_total_bytes} exceeds 10600 B (3 TGs/core budget)")
+    xort = spec.uniform_xort_l12 or spec.uniform_xort3_l12 or spec.mixed_xort32_l12
     threads = wm * wn * 32
     if threads != bn * 2:
         raise ValueError(f"Expected 2 threads/row (threads={threads}, bn={bn})")
-    pal_tg_block = ""
+    pal_tg_block = _nax_pal_tg_prologue(spec, threads, ws_bytes)
     sm = bm // wm
     sn = bn // wn
     tm = sm // 16
     tn = sn // 16
-    scalar = "bfloat"
-    stage_weights = _nax_weight_stage("dn")
-    ng_d = d_ff // 32
+    scalar = "half" if xort else "bfloat"
+    stage_weights = _nax_weight_stage(spec, "dn")
+    ng_d = (d_ff + 127) // 128 if xort else d_ff // 32
     nk64 = d_ff // 64
     rel_str = "true" if relaxed else "false"
 
@@ -2548,7 +2765,7 @@ def _render_moe_dn_naxtile_source(
     mma_tail = _emit_mma(aligned_x=False)
 
     def projection(value: str) -> str:
-        return value
+        return f"float(half({value}))" if xort else value
 
     epi_lines: list[str] = []
     for nn in range(tn):
@@ -2621,8 +2838,8 @@ def _render_moe_dn_naxtile_source(
     const uint wr = tid >> 1;
     const uint half_idx = tid & 1u;
     const uint col_g = col0 + wr;
-    const bool col_valid = (col_g < {h_dim}u);
-    const size_t w_row_base = ((size_t)exp_id * {h_dim}u + (col_valid ? col_g : 0u)) * {ng_d}u;
+    const bool col_valid = (col_g < {h_dim}u);{"" if not spec.mixed_xort32_l12 else chr(10) + "    const uint local_exp = is_hot ? exp_id : (exp_id - n_hot);"}
+    const size_t w_row_base = ((size_t){"local_exp" if spec.mixed_xort32_l12 else "exp_id"} * {h_dim}u + (col_valid ? col_g : 0u)) * {ng_d}u;
     threadgroup {scalar}* dst_w = Ws + wr * {NAX_BK_PAD}u + half_idx * 32u;
 
     const bool tgp_aligned = (m_cnt == (uint)BM) && (col0 + (uint)BN <= {h_dim}u);
@@ -2965,29 +3182,55 @@ def render_apple10_nax_kernel_sources(spec: KernelSpec) -> dict[str, dict[str, A
             "ensure_row_contiguous": True,
         }
         projection_header = nax_hdr
-        out["moe_gu_swiglu_nax_bm32_bn16"] = {
-            "input_names": ["X", "TokIdx", "Wgu", "Sgu", "Bgu", "TileMeta", "TileCount"],
+        suffix = ""
+        gu_inputs = ["X", "TokIdx", "Wgu", "Sgu", "Bgu", "TileMeta", "TileCount"]
+        dn_inputs = ["MidOut", "SlotIdx", "RWeights", "Wdn", "Sdn", "Bdn", "TileMeta", "TileCount"]
+        if spec.mixed_xort32_l12:
+            projection_header += _build_mixed_xort32_decode_header()
+            suffix = "_mixed_xort32_l12"
+            gu_inputs = [
+                "X", "TokIdx", "WguHot", "SguHot", "WguCold", "SguCold",
+                "Bgu", "TileMeta", "TileCount", "Nhot", "Pal3", "Pal2",
+            ]
+            dn_inputs = [
+                "MidOut", "SlotIdx", "RWeights", "WdnHot", "SdnHot", "WdnCold", "SdnCold",
+                "Bdn", "TileMeta", "TileCount", "Nhot", "Pal3", "Pal2",
+            ]
+        elif spec.uniform_xort3_l12:
+            from fast_shared.xort3_metal import _get_xort3_decode_header
+
+            projection_header += _get_xort3_decode_header()
+            suffix = "_xort3_l12"
+            gu_inputs.append("Pal3")
+            dn_inputs.append("Pal3")
+        elif spec.uniform_xort_l12:
+            from fast_shared.xor_trellis_metal import _get_decode_header
+
+            projection_header += _get_decode_header()
+            suffix = "_xort_l12"
+        out["moe_gu_swiglu_nax_bm32_bn16" + suffix] = {
+            "input_names": list(gu_inputs),
             "output_names": ["MidOut"],
             "header": projection_header,
             "source": _render_moe_gu_swiglu_naxtile_source(spec, bm=32, bn_eff=16, wm=2, relaxed=True),
             "ensure_row_contiguous": True,
         }
-        out["moe_dn_nax_bm32"] = {
-            "input_names": ["MidOut", "SlotIdx", "RWeights", "Wdn", "Sdn", "Bdn", "TileMeta", "TileCount"],
+        out["moe_dn_nax_bm32" + suffix] = {
+            "input_names": list(dn_inputs),
             "output_names": ["YSlots"],
             "header": projection_header,
             "source": _render_moe_dn_naxtile_source(spec, bm=32, bn=64, wm=2, wn=2, relaxed=True),
             "ensure_row_contiguous": True,
         }
-        out["moe_gu_swiglu_nax_bm64_bn32"] = {
-            "input_names": ["X", "TokIdx", "Wgu", "Sgu", "Bgu", "TileMeta", "TileCount"],
+        out["moe_gu_swiglu_nax_bm64_bn32" + suffix] = {
+            "input_names": list(gu_inputs),
             "output_names": ["MidOut"],
             "header": projection_header,
             "source": _render_moe_gu_swiglu_naxtile_source(spec, bm=64, bn_eff=32, wm=4, relaxed=True),
             "ensure_row_contiguous": True,
         }
-        out["moe_dn_nax_bm64"] = {
-            "input_names": ["MidOut", "SlotIdx", "RWeights", "Wdn", "Sdn", "Bdn", "TileMeta", "TileCount"],
+        out["moe_dn_nax_bm64" + suffix] = {
+            "input_names": list(dn_inputs),
             "output_names": ["YSlots"],
             "header": projection_header,
             "source": _render_moe_dn_naxtile_source(spec, bm=64, bn=64, wm=2, wn=2, relaxed=True),

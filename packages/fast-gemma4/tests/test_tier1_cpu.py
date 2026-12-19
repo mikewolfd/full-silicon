@@ -319,7 +319,14 @@ def test_mlp_dispatch_16_to_64_and_64x64_prefill_cpu() -> None:
     mpp_lin_calls: list[tuple[int, int, int]] = []
     fused_split_calls: list[int] = []
 
-    def _fake_make_geglu_kern(tm: int, tn: int):
+    def _fake_make_geglu_kern(
+        tm: int,
+        tn: int,
+        *,
+        relaxed: bool = False,
+        swap_2d: bool = False,
+        sgs: int = 4,
+    ):
         def _run(*, inputs: list[_FakeArray], output_shapes: list[tuple[int, int]], grid: Any, threadgroup: Any, output_dtypes: Any):
             a2, wg, wu = inputs
             geglu_calls.append((tm, tn, int(a2.shape[0]), int(wg.shape[0])))
@@ -383,7 +390,8 @@ def test_mlp_dispatch_16_to_64_and_64x64_prefill_cpu() -> None:
                 ref = _cpu_geglu(x.data @ w_g.data.T, x.data @ w_u.data.T)
                 assert np.allclose(got.data, ref, atol=1e-5)
 
-        # Apple10 (NAX) default min_m=64: M=32 uses fused_geglu_split, M=64 enters 32x32 MPP
+        # Apple10 (NAX) default min_m=64: M=32 uses fused_geglu_split, M=64 routes to 64x64 when H%64==0
+        # and falls back to 32x32 when H%64==32 (`fs-aa4t`).
         with patch.object(fs_mpp_bf16, "_is_apple10_nax", return_value=True):
             for M_nax, use_mpp in ((32, False), (64, True)):
                 geglu_calls.clear()
@@ -393,9 +401,19 @@ def test_mlp_dispatch_16_to_64_and_64x64_prefill_cpu() -> None:
                 ref_nax = _cpu_geglu(x_nax.data @ w_g.data.T, x_nax.data @ w_u.data.T)
                 assert np.allclose(got_nax.data, ref_nax, atol=1e-5)
                 if use_mpp:
-                    assert geglu_calls == [(32, 32, 64, H)] and not fused_split_calls
+                    assert geglu_calls == [(64, 64, 64, H)] and not fused_split_calls
                 else:
                     assert not geglu_calls and fused_split_calls == [32]
+
+            geglu_calls.clear()
+            fused_split_calls.clear()
+            w_g_96 = _FakeArray(rng.standard_normal((96, K)).astype(np.float32) * 0.1, dtype=fake_mx.bfloat16)
+            w_u_96 = _FakeArray(rng.standard_normal((96, K)).astype(np.float32) * 0.1, dtype=fake_mx.bfloat16)
+            w_gu_96 = _FakeArray(np.concatenate([w_g_96.data, w_u_96.data], axis=0), dtype=fake_mx.bfloat16)
+            x64_nax = _FakeArray(rng.standard_normal((64, K)).astype(np.float32) * 0.2, dtype=fake_mx.bfloat16)
+            got_nax_96 = fg4_kernels.mpp_fused_geglu_bf16_v4(x64_nax, w_g_96, w_u_96, w_gu_96, m32_cutoff=96)
+            assert np.allclose(got_nax_96.data, _cpu_geglu(x64_nax.data @ w_g_96.data.T, x64_nax.data @ w_u_96.data.T), atol=1e-5)
+            assert geglu_calls == [(32, 32, 64, 96)] and not fused_split_calls
 
         # Divisibility guard: H not divisible by 32 falls back to MLX
         geglu_calls.clear()
@@ -446,6 +464,8 @@ def test_mlp_dispatch_16_to_64_and_64x64_prefill_cpu() -> None:
     with (
         patch.object(fg4_model, "_supports_mpp_bf16", return_value=True),
         patch.object(fg4_model, "_detect_gpu_family", return_value="apple9"),
+        patch.object(fg4_model, "_is_mpp_cpu_only", return_value=False),
+        patch.object(fg4_model, "_is_mpp_gpu_device", return_value=True),
         patch.object(fg4_model, "mpp_fused_geglu_bf16", side_effect=_model_v4),
         patch.object(fg4_model, "mpp_linear_bf16", side_effect=_model_mpp_lin),
         patch.object(fg4_model, "fused_geglu_split", side_effect=_fake_fused_geglu_split),
@@ -1638,6 +1658,8 @@ def test_mixed_8bit_g64_non_mlp_bf16_mlp_vocab150786_loader_cpu(tmp_path: Path) 
         patch.object(fg4_model, "mx", fake_mx),
         patch.object(fg4_model, "nn", _FakeNN),
         patch.object(fg4_model, "tree_flatten", side_effect=lambda x: []),
+        patch.object(fg4_model, "_is_mpp_cpu_only", return_value=False),
+        patch.object(fg4_model, "_is_mpp_gpu_device", return_value=True),
     ):
         loaded = FastGemma4Model(
             paths=paths_obj,

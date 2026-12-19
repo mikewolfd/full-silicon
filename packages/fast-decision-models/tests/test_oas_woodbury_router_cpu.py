@@ -1,4 +1,4 @@
-"""Pure-CPU FP64/NumPy unit & regression tests for parameter-free OAS + O(n^2 D) Woodbury routing."""
+"""Pure-CPU FP64/NumPy unit & regression tests for parameter-free OAS + O(n^2 D) Woodbury routing (`fs-ciex`)."""
 
 from __future__ import annotations
 
@@ -194,7 +194,7 @@ def test_oas_woodbury_speed_and_ram_at_d1024_n150_cpu() -> None:
     scale = max(1.0, float(np.max(np.abs(dn_ref.to_dense_precision()))))
     assert float(np.max(np.abs(wb_ref.to_dense_precision() - dn_ref.to_dense_precision()))) / scale <= 1e-12
 
-
+    # Paired ABBA timing
     t_dense_ms: list[float] = []
     t_wb_ms: list[float] = []
     for arm in ("A", "B", "B", "A"):

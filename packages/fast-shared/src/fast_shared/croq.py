@@ -962,6 +962,45 @@ class _FastWeightedScoreWindow:
         return win
 
 
+_MAX_ONLINE_ALPHA_EFF: float = 1.0 - 1e-6
+
+
+def _is_bool_like(value: Any) -> bool:
+    return isinstance(value, (bool, np.bool_))
+
+
+def _validate_online_ratio(
+    value: Any,
+    name: str,
+    *,
+    lo: float = 0.0,
+    hi: float = 0.99,
+    allow_none: bool = False,
+) -> float | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} must be a finite float in ({lo}, {hi}], got None.")
+    if _is_bool_like(value) or isinstance(value, (str, bytes, bytearray, complex, np.ndarray)):
+        raise ValueError(f"{name} must be a finite float in ({lo}, {hi}], got {value!r}.")
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite float in ({lo}, {hi}], got {value!r}.") from exc
+    if not math.isfinite(fv) or not (lo < fv <= hi):
+        raise ValueError(f"{name} must lie in ({lo}, {hi}], got {value!r}.")
+    return fv
+
+
+def _validate_nonneg_int_counter(value: Any, name: str) -> int:
+    if _is_bool_like(value) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}.")
+    iv = int(value)
+    if iv < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}.")
+    return iv
+
+
 @dataclass(frozen=True)
 class OnlineConformalConfig:
     """Configuration for pure-NumPy/stdlib Online Conformal PID / DtACI / ACI + FS-CRC control."""
@@ -978,6 +1017,11 @@ class OnlineConformalConfig:
     k_d: float = 0.35
     ewma_fast: float = 0.85
     ewma_slow: float = 0.97
+    # Part A (default-on): one-sided lower anti-windup envelope (< 0.99 so lower tan never hits -inf)
+    lower_windup_ratio: float = 0.45
+    # Part B (opt-in): upper burst anti-windup ratio + online adaptive EWMA score span
+    max_upper_windup_ratio: float | None = None
+    adaptive_score_span: bool = False
     # Vanilla ACI step size
     aci_gamma: float = 0.05
     # DtACI multi-step-size Fixed-Share hedge
@@ -986,37 +1030,56 @@ class OnlineConformalConfig:
     dtaci_use_recency: bool = True
 
     def __post_init__(self) -> None:
-        if isinstance(self.alpha, bool) or not math.isfinite(float(self.alpha)) or not (0.0 < float(self.alpha) < 1.0):
+        if _is_bool_like(self.alpha) or not math.isfinite(float(self.alpha)) or not (0.0 < float(self.alpha) < 1.0):
             raise ValueError(f"alpha must lie strictly in (0, 1), got {self.alpha!r}.")
         if self.mode not in VALID_ONLINE_CONTROL_MODES:
             raise ValueError(f"Unsupported online mode={self.mode!r}; choose from {VALID_ONLINE_CONTROL_MODES}.")
-        if isinstance(self.rho, bool) or not math.isfinite(float(self.rho)) or not (0.0 < float(self.rho) <= 1.0):
+        if _is_bool_like(self.rho) or not math.isfinite(float(self.rho)) or not (0.0 < float(self.rho) <= 1.0):
             raise ValueError(f"rho must lie in (0, 1], got {self.rho!r}.")
         if (
-            isinstance(self.loss_bound_b, bool)
+            _is_bool_like(self.loss_bound_b)
             or not math.isfinite(float(self.loss_bound_b))
             or float(self.loss_bound_b) <= 0.0
         ):
             raise ValueError(f"loss_bound_b must be finite and > 0, got {self.loss_bound_b!r}.")
-        if isinstance(self.window_size, bool) or int(self.window_size) < 1:
+        if _is_bool_like(self.window_size) or int(self.window_size) < 1:
             raise ValueError(f"window_size must be >= 1, got {self.window_size!r}.")
-        if not math.isfinite(float(self.k_i)) or float(self.k_i) < 0.0:
+        if _is_bool_like(self.k_i) or not math.isfinite(float(self.k_i)) or float(self.k_i) < 0.0:
             raise ValueError(f"k_i must be finite and >= 0, got {self.k_i!r}.")
-        if not math.isfinite(float(self.c_sat)) or float(self.c_sat) <= 0.0:
+        if _is_bool_like(self.c_sat) or not math.isfinite(float(self.c_sat)) or float(self.c_sat) <= 0.0:
             raise ValueError(f"c_sat must be finite and > 0, got {self.c_sat!r}.")
-        if not math.isfinite(float(self.t0)) or float(self.t0) < 0.0:
+        if _is_bool_like(self.t0) or not math.isfinite(float(self.t0)) or float(self.t0) < 0.0:
             raise ValueError(f"t0 must be finite and >= 0, got {self.t0!r}.")
-        if not math.isfinite(float(self.k_d)) or float(self.k_d) < 0.0:
+        if _is_bool_like(self.k_d) or not math.isfinite(float(self.k_d)) or float(self.k_d) < 0.0:
             raise ValueError(f"k_d must be finite and >= 0, got {self.k_d!r}.")
-        if not (0.0 < float(self.ewma_fast) < 1.0) or not (0.0 < float(self.ewma_slow) < 1.0):
+        if (
+            _is_bool_like(self.ewma_fast)
+            or _is_bool_like(self.ewma_slow)
+            or not (0.0 < float(self.ewma_fast) < 1.0)
+            or not (0.0 < float(self.ewma_slow) < 1.0)
+        ):
             raise ValueError("ewma_fast and ewma_slow must lie strictly in (0, 1).")
-        if not math.isfinite(float(self.aci_gamma)) or float(self.aci_gamma) <= 0.0:
+        lo_ratio = _validate_online_ratio(self.lower_windup_ratio, "lower_windup_ratio", lo=0.0, hi=0.90)
+        hi_ratio = _validate_online_ratio(
+            self.max_upper_windup_ratio,
+            "max_upper_windup_ratio",
+            lo=0.0,
+            hi=0.99,
+            allow_none=True,
+        )
+        if not _is_bool_like(self.adaptive_score_span):
+            raise ValueError(f"adaptive_score_span must be bool, got {self.adaptive_score_span!r}.")
+        assert lo_ratio is not None
+        object.__setattr__(self, "lower_windup_ratio", float(lo_ratio))
+        object.__setattr__(self, "max_upper_windup_ratio", None if hi_ratio is None else float(hi_ratio))
+        object.__setattr__(self, "adaptive_score_span", bool(self.adaptive_score_span))
+        if _is_bool_like(self.aci_gamma) or not math.isfinite(float(self.aci_gamma)) or float(self.aci_gamma) <= 0.0:
             raise ValueError(f"aci_gamma must be finite and > 0, got {self.aci_gamma!r}.")
         if not self.dtaci_gammas or any(
-            isinstance(g, bool) or not math.isfinite(float(g)) or float(g) <= 0.0 for g in self.dtaci_gammas
+            _is_bool_like(g) or not math.isfinite(float(g)) or float(g) <= 0.0 for g in self.dtaci_gammas
         ):
             raise ValueError("dtaci_gammas must be a non-empty tuple of finite positive floats.")
-        if isinstance(self.dtaci_horizon, bool) or int(self.dtaci_horizon) < 10:
+        if _is_bool_like(self.dtaci_horizon) or int(self.dtaci_horizon) < 10:
             raise ValueError(f"dtaci_horizon must be >= 10, got {self.dtaci_horizon!r}.")
 
     def to_dict(self) -> dict[str, Any]:
@@ -1032,6 +1095,11 @@ class OnlineConformalConfig:
             "k_d": float(self.k_d),
             "ewma_fast": float(self.ewma_fast),
             "ewma_slow": float(self.ewma_slow),
+            "lower_windup_ratio": float(self.lower_windup_ratio),
+            "max_upper_windup_ratio": (
+                None if self.max_upper_windup_ratio is None else float(self.max_upper_windup_ratio)
+            ),
+            "adaptive_score_span": bool(self.adaptive_score_span),
             "aci_gamma": float(self.aci_gamma),
             "dtaci_gammas": [float(g) for g in self.dtaci_gammas],
             "dtaci_horizon": int(self.dtaci_horizon),
@@ -1052,6 +1120,9 @@ class OnlineConformalConfig:
             k_d=float(payload.get("k_d", 0.35)),
             ewma_fast=float(payload.get("ewma_fast", 0.85)),
             ewma_slow=float(payload.get("ewma_slow", 0.97)),
+            lower_windup_ratio=payload.get("lower_windup_ratio", 0.45),  # type: ignore[arg-type]
+            max_upper_windup_ratio=payload.get("max_upper_windup_ratio", None),  # type: ignore[arg-type]
+            adaptive_score_span=payload.get("adaptive_score_span", False),  # type: ignore[arg-type]
             aci_gamma=float(payload.get("aci_gamma", 0.05)),
             dtaci_gammas=tuple(float(g) for g in payload.get("dtaci_gammas", (0.002, 0.008, 0.032, 0.128, 0.32))),
             dtaci_horizon=int(payload.get("dtaci_horizon", 100)),
@@ -1086,7 +1157,7 @@ class OnlineConformalController:
         init_q_hat: float | None = None,
     ) -> None:
         self.config: OnlineConformalConfig = config if config is not None else OnlineConformalConfig()
-        if init_q_hat is not None and (isinstance(init_q_hat, bool) or math.isnan(float(init_q_hat))):
+        if init_q_hat is not None and (_is_bool_like(init_q_hat) or math.isnan(float(init_q_hat))):
             raise ValueError(f"init_q_hat must be a non-NaN float or None, got {init_q_hat!r}.")
         self._init_q_hat: float | None = float(init_q_hat) if init_q_hat is not None else None
 
@@ -1122,6 +1193,9 @@ class OnlineConformalController:
         self._dtaci_weights: list[float] = [1.0 / float(n_exp)] * n_exp
         self._q_current: float = self._init_q_hat if self._init_q_hat is not None else float("inf")
         self._alpha_eff_current: float = cfg.alpha
+        self._windup_clamps_lower: int = 0
+        self._windup_clamps_upper: int = 0
+        self._upper_sat_steps: int = 0
         self.last_receipt_: OnlineStepReceipt | None = None
 
     @property
@@ -1137,11 +1211,30 @@ class OnlineConformalController:
         return float(self._alpha_eff_current)
 
     @property
+    def windup_clamps_lower(self) -> int:
+        """Number of online updates that clamped lower anti-windup (or vanilla ACI upper alpha)."""
+        return int(self._windup_clamps_lower)
+
+    @property
+    def windup_clamps_upper(self) -> int:
+        """Number of online updates that clamped opt-in upper burst anti-windup."""
+        return int(self._windup_clamps_upper)
+
+    @property
+    def upper_sat_steps(self) -> int:
+        """Number of online updates whose post-update threshold saturated at `q_hat = +inf`."""
+        return int(self._upper_sat_steps)
+
+    @property
     def pid_t0(self) -> float:
         """Effective Conformal PID saturation horizon `t0`, guarded by `max(40, 2*B)` for `B > 1`."""
         if self._max_batch_size > 1:
             return max(float(self.config.t0), float(max(40, 2 * self._max_batch_size)))
         return float(self.config.t0)
+
+    def _pid_h_t(self) -> float:
+        t_eff = float(self._step) + self.pid_t0
+        return max((t_eff * self.config.c_sat) / math.log(t_eff + 1.0), 1e-9)
 
     def predict_threshold(self) -> float:
         """Return causal prediction threshold `q_t` for the next item."""
@@ -1154,7 +1247,7 @@ class OnlineConformalController:
     def reset(self, init_q_hat: float | None = None) -> None:
         """Reset online controller state and clear score window."""
         if init_q_hat is not None:
-            if isinstance(init_q_hat, bool) or math.isnan(float(init_q_hat)):
+            if _is_bool_like(init_q_hat) or math.isnan(float(init_q_hat)):
                 raise ValueError(f"init_q_hat must be a non-NaN float or None, got {init_q_hat!r}.")
             self._init_q_hat = float(init_q_hat)
         cfg = self.config
@@ -1172,6 +1265,9 @@ class OnlineConformalController:
         self._dtaci_weights = [1.0 / float(n_exp)] * n_exp
         self._q_current = self._init_q_hat if self._init_q_hat is not None else float("inf")
         self._alpha_eff_current = cfg.alpha
+        self._windup_clamps_lower = 0
+        self._windup_clamps_upper = 0
+        self._upper_sat_steps = 0
         self.last_receipt_ = None
 
     def fit_initial(self, cal_scores: Sequence[float] | Any) -> "OnlineConformalController":
@@ -1197,11 +1293,14 @@ class OnlineConformalController:
         self._score_span = max(0.15, float(q95 - q05))
         self._dtaci_alphas = [cfg.alpha] * n_exp
         self._dtaci_weights = [1.0 / float(n_exp)] * n_exp
+        self._windup_clamps_lower = 0
+        self._windup_clamps_upper = 0
+        self._upper_sat_steps = 0
         self.last_receipt_ = None
         self._compute_current_threshold()
         return self
 
-    def _compute_current_threshold(self) -> None:
+    def _compute_current_threshold(self, *, precomputed_h_t: float | None = None) -> None:
         cfg = self.config
         mode = cfg.mode
         if self._window.total_weight() <= 0.0:
@@ -1209,8 +1308,10 @@ class OnlineConformalController:
             self._q_current = self._init_q_hat if self._init_q_hat is not None else float("inf")
             return
 
+        max_alpha = max(cfg.alpha, _MAX_ONLINE_ALPHA_EFF)
+
         if mode == "vanilla_aci":
-            a_t = self._aci_alpha_t
+            a_t = min(max_alpha, self._aci_alpha_t)
             self._alpha_eff_current = a_t
             self._q_current = self._window.quantile(a_t, bound=cfg.loss_bound_b)
             return
@@ -1224,23 +1325,30 @@ class OnlineConformalController:
             if self._step == 0 or cfg.k_i == 0.0:
                 u_i = 0.0
             else:
-                t_eff = float(self._step) + self.pid_t0
-                h_t = (t_eff * cfg.c_sat) / math.log(t_eff + 1.0)
-                ratio = self._pid_err_sum / max(h_t, 1e-9)
+                h_t = precomputed_h_t if precomputed_h_t is not None else self._pid_h_t()
+                ratio = max(-cfg.lower_windup_ratio, self._pid_err_sum / h_t)
+                if cfg.max_upper_windup_ratio is not None:
+                    ratio = min(cfg.max_upper_windup_ratio, ratio)
                 if ratio >= 0.99:
+                    # Keep upper q_hat=+inf lock uniform across Part A and opt-in Part B so
+                    # negative u_d cannot be exploited by dip-then-strike adversaries; Part B
+                    # burst recovery comes strictly from capping `_pid_err_sum <= hi_cap`.
                     u_i = float("inf")
-                elif ratio <= -0.99:
-                    u_i = float("-inf")
                 else:
                     u_i = cfg.k_i * cfg.alpha * math.tan(0.5 * math.pi * ratio)
+                    # Bound negative outer integral strictly inside (0, max_alpha - alpha) so
+                    # derivative channel u_d is never blinded by lower windup saturation.
+                    max_neg_ui = min(0.50 * (max_alpha - cfg.alpha), 3.0 * cfg.alpha)
+                    if u_i < -max_neg_ui:
+                        u_i = -max_neg_ui
 
-            drift_norm = max(-1.0, min(1.0, (self._pid_fast - self._pid_slow) / self._score_span))
+            drift_norm = max(-1.0, min(1.0, (self._pid_fast - self._pid_slow) / max(self._score_span, 1e-6)))
             u_d = cfg.k_d * cfg.alpha * drift_norm
 
             if math.isinf(u_i):
-                a_eff = 0.0 if u_i > 0.0 else 1.0
+                a_eff = 0.0
             else:
-                a_eff = cfg.alpha - u_i - u_d
+                a_eff = min(max_alpha, cfg.alpha - u_i - u_d)
             self._alpha_eff_current = a_eff
             self._q_current = self._window.quantile(a_eff, bound=cfg.loss_bound_b)
             return
@@ -1264,7 +1372,7 @@ class OnlineConformalController:
         loss: float | None = None,
     ) -> OnlineStepReceipt:
         """Observe causal score `s_t` (and optional bounded loss in `[0, B]`), update state, return receipt."""
-        if isinstance(nonconformity_score, bool) or not math.isfinite(float(nonconformity_score)):
+        if _is_bool_like(nonconformity_score) or not math.isfinite(float(nonconformity_score)):
             raise ValueError(f"nonconformity_score must be finite, got {nonconformity_score!r}.")
         s_t = float(nonconformity_score)
         cfg = self.config
@@ -1272,7 +1380,7 @@ class OnlineConformalController:
         if loss is None:
             err_val = 1.0 if (s_t > q_t + 1e-12) else 0.0
         else:
-            if isinstance(loss, bool) or not math.isfinite(float(loss)):
+            if _is_bool_like(loss) or not math.isfinite(float(loss)):
                 raise ValueError(f"loss must be finite when provided, got {loss!r}.")
             err_val = float(loss)
             if not (0.0 <= err_val <= cfg.loss_bound_b + 1e-12):
@@ -1282,13 +1390,29 @@ class OnlineConformalController:
         self._step += 1
 
         mode = cfg.mode
+        h_t: float | None = None
         if mode == "vanilla_aci":
             self._aci_alpha_t += cfg.aci_gamma * (cfg.alpha - err_val)
+            max_alpha = max(cfg.alpha, _MAX_ONLINE_ALPHA_EFF)
+            if self._aci_alpha_t > max_alpha:
+                self._aci_alpha_t = max_alpha
+                self._windup_clamps_lower += 1
             self._window.push(s_t)
         elif mode == "weighted_crc":
             self._window.push(s_t)
         elif mode == "conformal_pid":
             self._pid_err_sum += err_val - cfg.alpha
+            if cfg.k_i > 0.0:
+                h_t = self._pid_h_t()
+                lo_cap = -cfg.lower_windup_ratio * h_t
+                if self._pid_err_sum < lo_cap:
+                    self._pid_err_sum = lo_cap
+                    self._windup_clamps_lower += 1
+                if cfg.max_upper_windup_ratio is not None:
+                    hi_cap = cfg.max_upper_windup_ratio * h_t
+                    if self._pid_err_sum > hi_cap:
+                        self._pid_err_sum = hi_cap
+                        self._windup_clamps_upper += 1
             if not self._has_ewma_init:
                 self._pid_fast = s_t
                 self._pid_slow = s_t
@@ -1296,6 +1420,9 @@ class OnlineConformalController:
             else:
                 self._pid_fast = cfg.ewma_fast * self._pid_fast + (1.0 - cfg.ewma_fast) * s_t
                 self._pid_slow = cfg.ewma_slow * self._pid_slow + (1.0 - cfg.ewma_slow) * s_t
+                if cfg.adaptive_score_span:
+                    dev = abs(s_t - self._pid_slow)
+                    self._score_span = max(0.15, cfg.ewma_slow * self._score_span + (1.0 - cfg.ewma_slow) * (3.0 * dev))
             self._window.push(s_t)
         elif mode == "dtaci":
             beta_t = self._window.upper_tail_mass(s_t, bound=cfg.loss_bound_b)
@@ -1322,7 +1449,9 @@ class OnlineConformalController:
                 self._dtaci_alphas[k] = -1.0 if a_new < -1.0 else (1.0 if a_new > 1.0 else a_new)
             self._window.push(s_t)
 
-        self._compute_current_threshold()
+        self._compute_current_threshold(precomputed_h_t=h_t)
+        if math.isinf(self._q_current) and self._q_current > 0.0:
+            self._upper_sat_steps += 1
         receipt = OnlineStepReceipt(step=self._step, q_t=q_t, score=s_t, err_t=err_val, alpha_eff=a_eff)
         self.last_receipt_ = receipt
         return receipt
@@ -1360,7 +1489,7 @@ class OnlineConformalController:
         cfg = self.config
         scores: list[float] = []
         for s_raw in scores_raw:
-            if isinstance(s_raw, bool) or not math.isfinite(float(s_raw)):
+            if _is_bool_like(s_raw) or not math.isfinite(float(s_raw)):
                 raise ValueError(f"nonconformity_score must be finite, got {s_raw!r}.")
             scores.append(float(s_raw))
 
@@ -1371,7 +1500,7 @@ class OnlineConformalController:
         else:
             errs = []
             for l_raw in losses:
-                if isinstance(l_raw, bool) or not math.isfinite(float(l_raw)):
+                if _is_bool_like(l_raw) or not math.isfinite(float(l_raw)):
                     raise ValueError(f"loss must be finite when provided, got {l_raw!r}.")
                 ev = float(l_raw)
                 if not (0.0 <= ev <= cfg.loss_bound_b + 1e-12):
@@ -1392,23 +1521,42 @@ class OnlineConformalController:
         if b_sz > self._max_batch_size:
             self._max_batch_size = b_sz
 
+        h_t: float | None = None
         if mode == "vanilla_aci":
             self._aci_alpha_t += cfg.aci_gamma * sum(cfg.alpha - e for e in errs)
+            max_alpha = max(cfg.alpha, _MAX_ONLINE_ALPHA_EFF)
+            if self._aci_alpha_t > max_alpha:
+                self._aci_alpha_t = max_alpha
+                self._windup_clamps_lower += 1
             self._window.push_batch(scores)
         elif mode == "weighted_crc":
             self._window.push_batch(scores)
         elif mode == "conformal_pid":
             self._pid_err_sum += sum(e - cfg.alpha for e in errs)
+            if cfg.k_i > 0.0:
+                h_t = self._pid_h_t()
+                lo_cap = -cfg.lower_windup_ratio * h_t
+                if self._pid_err_sum < lo_cap:
+                    self._pid_err_sum = lo_cap
+                    self._windup_clamps_lower += 1
+                if cfg.max_upper_windup_ratio is not None:
+                    hi_cap = cfg.max_upper_windup_ratio * h_t
+                    if self._pid_err_sum > hi_cap:
+                        self._pid_err_sum = hi_cap
+                        self._windup_clamps_upper += 1
             s_mean = sum(scores) / float(b_sz)
+            es = cfg.ewma_slow ** b_sz
             if not self._has_ewma_init:
                 self._pid_fast = s_mean
                 self._pid_slow = s_mean
                 self._has_ewma_init = True
             else:
                 ef = cfg.ewma_fast ** b_sz
-                es = cfg.ewma_slow ** b_sz
                 self._pid_fast = ef * self._pid_fast + (1.0 - ef) * s_mean
                 self._pid_slow = es * self._pid_slow + (1.0 - es) * s_mean
+            if cfg.adaptive_score_span:
+                dev = sum(abs(s - self._pid_slow) for s in scores) / float(b_sz)
+                self._score_span = max(0.15, es * self._score_span + (1.0 - es) * (3.0 * dev))
             self._window.push_batch(scores)
         elif mode == "dtaci":
             assert pre_betas is not None
@@ -1439,7 +1587,9 @@ class OnlineConformalController:
                 self._dtaci_alphas[k] = -1.0 if a_new < -1.0 else (1.0 if a_new > 1.0 else a_new)
             self._window.push_batch(scores)
 
-        self._compute_current_threshold()
+        self._compute_current_threshold(precomputed_h_t=h_t)
+        if math.isinf(self._q_current) and self._q_current > 0.0:
+            self._upper_sat_steps += 1
         self.last_receipt_ = receipts[-1]
         return receipts
 
@@ -1460,15 +1610,17 @@ class OnlineConformalController:
         losses: float | Sequence[float] | None = None,
     ) -> float:
         """Observe causal feedback (scalar or simultaneous batch `B`) evaluated against pre-batch `q_0`."""
-        if isinstance(nonconformity_scores, (int, float, np.floating, np.integer)) and not isinstance(
-            nonconformity_scores, bool
+        if isinstance(nonconformity_scores, (int, float, np.floating, np.integer)) and not _is_bool_like(
+            nonconformity_scores
         ):
-            if losses is not None and not isinstance(losses, (int, float, np.floating, np.integer)):
+            if losses is not None and (
+                _is_bool_like(losses) or not isinstance(losses, (int, float, np.floating, np.integer))
+            ):
                 raise ValueError("Scalar nonconformity_score requires scalar or None loss.")
             return self.update(float(nonconformity_scores), loss=None if losses is None else float(losses))
-        if isinstance(nonconformity_scores, bool):
+        if _is_bool_like(nonconformity_scores):
             raise ValueError(f"nonconformity_score must be finite, got {nonconformity_scores!r}.")
-        if losses is not None and isinstance(losses, (int, float, bool, np.floating, np.integer)):
+        if losses is not None and isinstance(losses, (int, float, bool, np.bool_, np.floating, np.integer)):
             raise ValueError("Batch nonconformity_scores requires a sequence of losses or None.")
         return self.update_batch(nonconformity_scores, losses=losses)
 
@@ -1489,6 +1641,9 @@ class OnlineConformalController:
             "dtaci_weights": list(self._dtaci_weights),
             "q_current": self._q_current,
             "alpha_eff_current": self._alpha_eff_current,
+            "windup_clamps_lower": self._windup_clamps_lower,
+            "windup_clamps_upper": self._windup_clamps_upper,
+            "upper_sat_steps": self._upper_sat_steps,
             "window": self._window.to_dict(),
         }
 
@@ -1515,6 +1670,13 @@ class OnlineConformalController:
         ctrl._window = _FastWeightedScoreWindow.from_dict(payload["window"])
         ctrl._q_current = float(payload.get("q_current", ctrl._q_current))
         ctrl._alpha_eff_current = float(payload.get("alpha_eff_current", cfg.alpha))
+        ctrl._windup_clamps_lower = _validate_nonneg_int_counter(
+            payload.get("windup_clamps_lower", 0), "windup_clamps_lower"
+        )
+        ctrl._windup_clamps_upper = _validate_nonneg_int_counter(
+            payload.get("windup_clamps_upper", 0), "windup_clamps_upper"
+        )
+        ctrl._upper_sat_steps = _validate_nonneg_int_counter(payload.get("upper_sat_steps", 0), "upper_sat_steps")
         return ctrl
 
 

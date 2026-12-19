@@ -1,7 +1,7 @@
 //! Zero-copy `.vpack v3` (`RFVP0001`) container parser and writer.
 //!
 //! Supports all legacy `.vpack v3` codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`,
-//! `e8q_c4`) plus Wave-0 frozen additions: `osq_2b`, `osq_4b`,
+//! `l5_r4`, `e8q_c4`) plus Wave-0 frozen additions: `osq_2b`, `osq_4b`,
 //! canonical `rotMode`, `quantMode`, optional `pcaProjection`, and `dim % 32 == 0`
 //! validation for structured rotations and projected spaces.
 
@@ -35,6 +35,9 @@ pub const OSQ_2B_DEFAULT_CLIP_SIGMA: f64 = 1.493;
 /// Default clip sigma for `osq_4b` matching `fast_search.codecs.osq.OSQ_4B_DEFAULT_CLIP_SIGMA`.
 pub const OSQ_4B_DEFAULT_CLIP_SIGMA: f64 = 2.514;
 
+/// Number of `u32` words per 128D block for `l5_r4` (`11` words = `2.75 bpw`).
+const L5_R4_WORDS_PER_128D: usize = 11;
+
 /// Maximum header offset fixpoint iterations matching Python `write_vpack_v3`.
 const HEADER_FIXPOINT_MAX_ITERS: usize = 8;
 
@@ -48,6 +51,8 @@ pub enum VpackCodec {
     Pq4dC16,
     /// Conway-Sloane E8 2.0-bit lattice (`codes_u32 [N, D/16]`, `scale_bias_f16 [N, 2]`).
     E8_2b,
+    /// 32D L5-R4 lattice (`codes_u32 [N, 11*(D/128)]`, `scale_bias_f16 [N, 2]`).
+    L5R4,
     /// Dense-only E8Q-C4 (`codes_u32 [N, D/64]`, `scale_bias_f16 [N, 2]`).
     E8qC4,
     /// Wave-0 frozen 2-bit odd scalar quantization (`codes [n_blocks, D/4, 32]`).
@@ -66,6 +71,7 @@ impl VpackCodec {
             "gw1b_fwht" => Ok(Self::Gw1bFwht),
             "pq4d_c16" => Ok(Self::Pq4dC16),
             "e8_2b" => Ok(Self::E8_2b),
+            "l5_r4" => Ok(Self::L5R4),
             "e8q_c4" => Ok(Self::E8qC4),
             "osq_2b" => Ok(Self::Osq2b),
             "osq_4b" => Ok(Self::Osq4b),
@@ -82,6 +88,7 @@ impl VpackCodec {
             Self::Gw1bFwht => "gw1b_fwht",
             Self::Pq4dC16 => "pq4d_c16",
             Self::E8_2b => "e8_2b",
+            Self::L5R4 => "l5_r4",
             Self::E8qC4 => "e8q_c4",
             Self::Osq2b => "osq_2b",
             Self::Osq4b => "osq_4b",
@@ -201,6 +208,45 @@ impl RidLayout {
     }
 }
 
+/// Optional `l5_r4` companding mode declared by `l5CompandMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum L5CompandMode {
+    /// Uncompanded L5-R4.
+    #[default]
+    None,
+    /// `dg_55_75` piecewise companding LUT.
+    Dg55_75,
+    /// `dg_65_75` piecewise companding LUT.
+    Dg65_75,
+}
+
+impl L5CompandMode {
+    /// Parses a `l5CompandMode` string matching Python `VALID_L5_R4_COMPAND_MODES`.
+    ///
+    /// # Errors
+    /// Returns an invalid-format `VpackError` for unrecognized values.
+    pub fn from_str_name(name: &str) -> Result<Self, VpackError> {
+        match name {
+            "none" => Ok(Self::None),
+            "dg_55_75" => Ok(Self::Dg55_75),
+            "dg_65_75" => Ok(Self::Dg65_75),
+            other => Err(VpackError::invalid_format(format!(
+                "unsupported l5CompandMode '{other}'"
+            ))),
+        }
+    }
+
+    /// Returns the wire string name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Dg55_75 => "dg_55_75",
+            Self::Dg65_75 => "dg_65_75",
+        }
+    }
+}
+
 /// Packed Stage-2 refinement precision (`packed10` or `grouped9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackedRerankPrecision {
@@ -289,7 +335,7 @@ pub struct SectionSpan {
 /// Parsed and validated `.vpack v3` header metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VpackV3Header {
-    /// Codec identifier (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `e8q_c4`, `osq_2b`, `osq_4b`).
+    /// Codec identifier (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`, `e8q_c4`, `osq_2b`, `osq_4b`).
     pub codec: VpackCodec,
     /// Encoded vector dimension (`dimensions`).
     pub dim: usize,
@@ -311,6 +357,8 @@ pub struct VpackV3Header {
     pub rid_layout: RidLayout,
     /// Whether this container stores multi-vector documents (`doc_offsets_i32`).
     pub multi_vector: bool,
+    /// Optional `l5_r4` companding mode.
+    pub l5_compand_mode: L5CompandMode,
     /// Optional `vectorSpace` tag.
     pub vector_space: Option<String>,
     /// Optional `clipSigma` parameter for OSQ codecs.
@@ -531,6 +579,22 @@ impl<'a> VpackV3View<'a> {
                     ));
                 }
                 Some(s.to_string())
+            }
+        };
+
+        let l5_compand_mode = match obj.get("l5CompandMode") {
+            None => L5CompandMode::None,
+            Some(v) => {
+                let raw = v.as_str().ok_or_else(|| {
+                    VpackError::invalid_format("vpack v3 l5CompandMode must be a string")
+                })?;
+                let parsed = L5CompandMode::from_str_name(raw)?;
+                if codec != VpackCodec::L5R4 && parsed != L5CompandMode::None {
+                    return Err(VpackError::invalid_format(
+                        "non-none l5CompandMode is only valid for l5_r4 codec",
+                    ));
+                }
+                parsed
             }
         };
 
@@ -755,6 +819,37 @@ impl<'a> VpackV3View<'a> {
                         "scale_bias_f16",
                     )?);
                 }
+            }
+            VpackCodec::L5R4 => {
+                if dim % 128 != 0 {
+                    return Err(VpackError::dim_mismatch(format!(
+                        "l5_r4 requires dim % 128 == 0, got {dim}"
+                    )));
+                }
+                let words = (dim / 128) * L5_R4_WORDS_PER_128D;
+                let total_words = checked_mul(n_vecs, words, "codes_u32")?;
+                let sp =
+                    require_section("codes_u32", checked_mul(total_words, 4, "codes_u32")?, 4)?;
+                codes_u32 = Some(cast_aligned_slice::<u32>(
+                    bytes,
+                    sp.offset,
+                    total_words,
+                    4,
+                    "codes_u32",
+                )?);
+                let sb_elems = checked_mul(n_vecs, 2, "scale_bias_f16")?;
+                let sb_span = require_section(
+                    "scale_bias_f16",
+                    checked_mul(sb_elems, 2, "scale_bias_f16")?,
+                    2,
+                )?;
+                scale_bias_f16_bits = Some(cast_aligned_slice::<u16>(
+                    bytes,
+                    sb_span.offset,
+                    sb_elems,
+                    2,
+                    "scale_bias_f16",
+                )?);
             }
             VpackCodec::E8_2b | VpackCodec::E8qC4 => {
                 let word_divisor = if codec == VpackCodec::E8qC4 { 64 } else { 16 };
@@ -1066,6 +1161,7 @@ impl<'a> VpackV3View<'a> {
             quant_mode,
             rid_layout,
             multi_vector: has_spans,
+            l5_compand_mode,
             vector_space,
             clip_sigma,
             unbiased,
@@ -1226,6 +1322,8 @@ pub struct VpackV3WriteSpec<'a> {
     pub quant_mode: QuantMode,
     /// RID storage layout (`explicit` or `identity`).
     pub rid_layout: RidLayout,
+    /// Optional `l5_r4` companding mode.
+    pub l5_compand_mode: L5CompandMode,
     /// Optional `vectorSpace` tag.
     pub vector_space: Option<&'a str>,
     /// Optional OSQ `clipSigma` override.
@@ -1419,7 +1517,7 @@ pub fn write_vpack_v3(spec: &VpackV3WriteSpec<'_>) -> Result<AlignedBytes, Vpack
                 push_section("scale_bias_f16".to_string(), slice_to_le_bytes_u16(sb))?;
             }
         }
-        VpackCodec::E8_2b | VpackCodec::E8qC4 => {
+        VpackCodec::L5R4 | VpackCodec::E8_2b | VpackCodec::E8qC4 => {
             let codes = spec
                 .codes_u32
                 .ok_or_else(|| VpackError::invalid_argument("codec requires codes_u32"))?;
@@ -1427,6 +1525,12 @@ pub fn write_vpack_v3(spec: &VpackV3WriteSpec<'_>) -> Result<AlignedBytes, Vpack
                 .scale_bias_f16_bits
                 .ok_or_else(|| VpackError::invalid_argument("codec requires scale_bias_f16"))?;
             let words_per_vec = match spec.codec {
+                VpackCodec::L5R4 => {
+                    if spec.dim % 128 != 0 {
+                        return Err(VpackError::dim_mismatch("l5_r4 requires dim % 128 == 0"));
+                    }
+                    checked_mul(spec.dim / 128, L5_R4_WORDS_PER_128D, "l5_r4 words")?
+                }
                 VpackCodec::E8_2b => {
                     if spec.dim % 16 != 0 {
                         return Err(VpackError::dim_mismatch("e8_2b requires dim % 16 == 0"));
@@ -1690,6 +1794,12 @@ pub fn write_vpack_v3(spec: &VpackV3WriteSpec<'_>) -> Result<AlignedBytes, Vpack
     }
     if let Some(vs) = spec.vector_space {
         base.insert("vectorSpace".to_string(), JsonValue::String(vs.to_string()));
+    }
+    if spec.codec == VpackCodec::L5R4 && spec.l5_compand_mode != L5CompandMode::None {
+        base.insert(
+            "l5CompandMode".to_string(),
+            JsonValue::String(spec.l5_compand_mode.as_str().to_string()),
+        );
     }
     if let Some((_, sc)) = spec.sigma_u8 {
         base.insert("sigmaScale".to_string(), JsonValue::Float(sc));
@@ -2090,8 +2200,8 @@ mod tests {
     use alloc::vec;
 
     use super::{
-        OsqCodeLayout, PcaProjectionHeader, QuantMode, RidLayout, VpackCodec, VpackV3View,
-        VpackV3WriteSpec, write_vpack_v3,
+        L5CompandMode, OsqCodeLayout, PcaProjectionHeader, QuantMode, RidLayout, VpackCodec,
+        VpackV3View, VpackV3WriteSpec, write_vpack_v3,
     };
     use crate::fwht::{DEFAULT_FWHT_SEED, RotMode};
 
@@ -2123,6 +2233,7 @@ mod tests {
             rot_mode: RotMode::FusedPcaRot,
             quant_mode: QuantMode::Ecsq4b,
             rid_layout: RidLayout::Identity,
+            l5_compand_mode: L5CompandMode::None,
             vector_space: Some("bge_small_192_pca"),
             clip_sigma: Some(2.514),
             unbiased: true,
@@ -2177,6 +2288,7 @@ mod tests {
             rot_mode: RotMode::H12PaleyFwht,
             quant_mode: QuantMode::OsqUniform,
             rid_layout: RidLayout::Explicit,
+            l5_compand_mode: L5CompandMode::None,
             vector_space: None,
             clip_sigma: None,
             unbiased: true,

@@ -1,4 +1,27 @@
-"""Pure-CPU verification suite for Part A (`fast-qwen3` Suffix -> Lazy-Catchup Neural MTP Cascade)."""
+"""Pure-CPU verification suite for `fs-e6uu` Part A (`fast-qwen3` Suffix -> Lazy-Catchup Neural MTP Cascade).
+
+Verifies all correctness, parity, memory, rollback, VLM sanitization, and UX invariants strictly on `mx.cpu`:
+  1. 0.0 ULP lazy vs eager MTP KV & hidden state equivalence across `>= 128`-token (`140`-tok) verbatim ->
+     cold-prose transition (`max_pending=64` auto-flush, `cache_resets == 0`, batched catch-up).
+  2. Real dense hybrid (GDN + FullAttention, BF16 & 4-bit) `FastQwen3Model` + `Qwen3MtpDrafter` 100% SHA-256
+     bit-exact parity across unconstrained and zero-clone `llguidance` JSON (`deep_copy_calls == 0`), plus
+     zero regressions when `suffix_cascade=False` or MTP is absent.
+  3. 140-token verbatim streak -> cold-prose transition (`0` MTP forward calls during suffix hits, automatic
+     64-tok flushes, single tail catch-up pass on first `K=0` miss, `<= 4 MiB` suffix ring).
+  4. Dense `k_suffix <= 7` (`W=8`) vs MoE (`num_experts > 1`) Dinkelbach `k_suffix <= 3` (`L_q <= 4`) cap
+     using `MOE_C_TGT`, plus `min_match_len >= 3` guard so weak 1-2 tok matches never steal from native MTP.
+  5. `exact_gdn_order=True` (`exact_order=True`) on BOTH `K=0` (hysteresis / post-breaker) and `K>0` verify steps.
+  6. Full atomic rollback on `BaseException` across `verify_draft_sequence_b1`, `Qwen3MtpCatchupController`
+     (`enqueue_pairs`, `begin_round`), grammar matcher, target KV/GDN cache, and `_iter_decode_single`.
+  7. Early `GeneratorExit` on `generate_stream` (`yield` outside per-round `try ... except BaseException`)
+     never rolls back committed state, plus `_active_stream` re-entrancy guards and ephemeral reset in `finally`.
+  8. Explicit `breaker_handoff` guard so EOS / `stop_ids` / `loop` / `invalid_logits` never resurrect tokens
+     after termination, plus `max_tokens in (0, 1, 2)` and mid-draft `stop_ids` parity.
+  9. VLM vision/pad token sanitization into `-1` sentinels (no vision drafting, no ring flooding, no cross-span
+     bridging across redacted spans).
+ 10. Thread-safe bounded session LRU cache, `suffix_cascade=False` engine precedence, and fail-closed rejection
+     of `bool` / `np.bool_` and invalid cascade modes.
+"""
 
 from __future__ import annotations
 
@@ -925,6 +948,11 @@ def test_moe_dinkelbach_k_le_3_cap_and_weak_2gram_isolation(tmp_path: Path) -> N
         assert res_w.items[0].token_ids == sched_weak[:-1]
         assert res_w.stats["suffix_rounds"] == 0
         assert res_w.stats["mtp_rounds"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# 5. `exact_gdn_order=True` on BOTH `K=0` and `K>0` Steps (`fs-28m1`)
+# ---------------------------------------------------------------------------
 
 
 def test_exact_gdn_order_true_on_both_k0_and_k_gt_0_in_cascade(

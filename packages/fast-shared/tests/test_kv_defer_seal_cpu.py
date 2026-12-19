@@ -1,4 +1,4 @@
-
+"""Pure-CPU tests for `fs-3u0l` UMA-headroom-gated deferred-seal BF16 prefill in `QuantizedKVCache`."""
 
 from __future__ import annotations
 
@@ -688,3 +688,6 @@ def test_non_deferred_batch_chunked_prefill_uses_qtiled_sdpa_cpu(
         ref_b2 = mx.fast.scaled_dot_product_attention(q, k_dq, v_dq, scale=scale, mask="causal")
         mx.eval(ref_b2)
         assert float(mx.max(mx.abs(out_b2.astype(mx.float32) - ref_b2.astype(mx.float32))).item()) == 0.0
+
+
+

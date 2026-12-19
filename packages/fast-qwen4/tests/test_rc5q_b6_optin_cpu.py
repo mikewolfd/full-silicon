@@ -1,4 +1,4 @@
-"""Pure-CPU boundary tests for (24 GB Mac opt-in B=6 when resident weights <= 15.0 GiB)."""
+"""Pure-CPU boundary tests for `fs-rc5q` (24 GB Mac opt-in B=6 when resident weights <= 15.0 GiB)."""
 
 from __future__ import annotations
 
@@ -145,7 +145,7 @@ def test_rolling_and_engine_generate_batch_opt_in_b6_gate_cpu(
     prompts = [[2, 3, 4, 5, 6] for _ in range(8)]
 
     with FastQwen4Engine(
-        model=model, tokenizer=tok, prefill_chunk_size=128, gdn_state_mode="int8_blk32"
+        model=model, tokenizer=tok, prefill_chunk_size=128, gdn_state_mode="int8_ef4"
     ) as eng:
         # 1. Default batch_size=None stays at _default_b_slots(24.0) == 2 even when <= 15.0 GiB!
         r_def = eng.generate_batch(
@@ -165,6 +165,7 @@ def test_rolling_and_engine_generate_batch_opt_in_b6_gate_cpu(
             )
             assert r6.stats["effective_b_slots"] == 6
 
+            # Never allows B > 6 on 24 GB (respects fs-ackf B=8 kill)
             r8 = eng.generate_batch(
                 prompts,
                 max_tokens=2,
@@ -236,7 +237,7 @@ def test_legacy_1arg_max_b_slots_monkeypatch_compat_cpu(
         monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda g=host_gib: g)
         monkeypatch.setattr(engine_mod, "host_phys_memory_gib", lambda g=host_gib: g)
         with FastQwen4Engine(
-            model=model, tokenizer=tok, prefill_chunk_size=128, gdn_state_mode="int8_blk32"
+            model=model, tokenizer=tok, prefill_chunk_size=128, gdn_state_mode="int8_ef4"
         ) as eng:
             sched = FastQwen4RollingEngine(
                 eng, b_slots=10, prefix_budget_bytes=0, ple_cache_bytes=0

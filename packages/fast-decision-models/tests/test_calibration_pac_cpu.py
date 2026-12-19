@@ -1,4 +1,4 @@
-"""Pure-CPU verification of PAC-valid multiple-testing control in `fit_conformal_margin` (Part B)."""
+"""Pure-CPU verification of PAC-valid multiple-testing control in `fit_conformal_margin` (fs-z69h Part B)."""
 
 from __future__ import annotations
 
@@ -314,3 +314,4 @@ def test_blind_review_p1_p2_extreme_and_edge_regressions_cpu() -> None:
     assert info_ulp["error_ucb"] <= 0.13
     assert info_ulp["n_answered"] == 400
     assert m_ulp + 2.0**-53 >= 2.0
+

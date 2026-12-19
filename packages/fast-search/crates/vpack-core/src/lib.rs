@@ -76,10 +76,10 @@ pub use format::ivf_mmap::{
 pub use format::view::{ALIGN_64, AlignedBytes};
 #[doc(inline)]
 pub use format::vpack_v3::{
-    MISSING_VIDX, OSQ_2B_DEFAULT_CLIP_SIGMA, OSQ_4B_DEFAULT_CLIP_SIGMA, OsqCodeLayout,
-    PackedRerankPrecision, PcaProjectionHeader, QuantMode, RidLayout, SectionSpan, VPACK_V3_MAGIC,
-    VPACK_V3_SCHEMA_VERSION, VpackCodec, VpackV3Header, VpackV3View, VpackV3WriteSpec,
-    write_vpack_v3,
+    L5CompandMode, MISSING_VIDX, OSQ_2B_DEFAULT_CLIP_SIGMA, OSQ_4B_DEFAULT_CLIP_SIGMA,
+    OsqCodeLayout, PackedRerankPrecision, PcaProjectionHeader, QuantMode, RidLayout, SectionSpan,
+    VPACK_V3_MAGIC, VPACK_V3_SCHEMA_VERSION, VpackCodec, VpackV3Header, VpackV3View,
+    VpackV3WriteSpec, write_vpack_v3,
 };
 #[doc(inline)]
 pub use fwht::{

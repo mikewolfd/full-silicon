@@ -1,4 +1,4 @@
-"""Pure-CPU tests for FastBgeSmall truthful ANE fallback, unified inspect_ane_plans, and thread-local last_stats."""
+"""Pure-CPU tests for FastBgeSmall truthful ANE fallback, unified inspect_ane_plans, and thread-local last_stats (`fs-x9ar`)."""
 
 from __future__ import annotations
 
@@ -162,3 +162,157 @@ def test_bge_thread_local_last_stats_and_unified_inspect_ane_plans_cpu(
         assert plans == {64: {"ane_ops": 64, "gpu_ops": 0, "cpu_ops": 0}}
         eng.ane = None
         eng.ane_available = False
+
+
+def test_bge_fp16_multifunction_singleton_routing_and_staleness_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fs-2gaz: verify bge_ane_fp16 multifunction discovery, B=1 singleton routing on S=256, and MIL staleness guard."""
+    import fast_bge_small.engine as bge_eng
+    from fast_bge_small.engine import FastBgeSmall, _MULTIFUNCTION_CANDIDATES
+
+    assert "bge_ane_fp16.mlmodelc" in _MULTIFUNCTION_CANDIDATES
+    _stub_bge_gpu(monkeypatch)
+
+    fresh_mil = """program(1.3)
+{
+    func bge_b8_s256<ios18>(tensor<fp16, [8, 384, 1, 256]> emb_sum) {
+        tensor<fp16, [8, 256, 1, 256]> qk = einsum(equation = eq1, values = (k, q))[name = string("qk")];
+        tensor<fp16, [8, 256, 1, 256]> sm = softmax(axis = ax, x = qk)[name = string("sm")];
+        tensor<fp16, [8, 32, 1, 256]> av = einsum(equation = eq2, values = (v, sm))[name = string("av")];
+    } -> (av);
+    func bge_b1_s256<ios18>(tensor<fp16, [1, 384, 1, 256]> emb_sum) {
+        tensor<fp16, [1, 256, 1, 256]> qk = einsum(equation = eq1, values = (k, q))[name = string("qk")];
+        tensor<fp16, [1, 256, 1, 256]> sm = softmax(axis = ax, x = qk)[name = string("sm")];
+        tensor<fp16, [1, 32, 1, 256]> av = einsum(equation = eq2, values = (v, sm))[name = string("av")];
+    } -> (av);
+    func bge_b1_s512<ios18>(tensor<fp16, [1, 384, 1, 512]> emb_sum) {
+        tensor<fp16, [1, 512, 1, 512]> qk = einsum(equation = eq1, values = (k, q))[name = string("qk")];
+        tensor<fp16, [1, 512, 1, 512]> sm = softmax(axis = ax, x = qk)[name = string("sm")];
+        tensor<fp16, [1, 32, 1, 512]> av = einsum(equation = eq2, values = (v, sm))[name = string("av")];
+    } -> (av);
+}
+"""
+    stale_mil = """program(1.3)
+{
+    func main<ios18>(tensor<fp16, [1, 384, 1, 512]> emb_sum) {
+        tensor<fp16, [1, 12, 512, 512]> qk = matmul(x = q, y = k)[name = string("qk")];
+        tensor<fp16, [1, 12, 512, 512]> sm = softmax(axis = ax, x = qk)[name = string("sm")];
+        tensor<fp16, [1, 12, 512, 32]> av = matmul(x = sm, y = v)[name = string("av")];
+    } -> (av);
+}
+"""
+
+    # Case 1: Fresh FP16 multifunction bundle (bge_ane_fp16.mlmodelc) with b8_s256, b1_s256, b1_s512
+    fresh_home = _build_minimal_bge_home(tmp_path / "bge_fresh", with_ane_dir=True, with_dylib=True)
+    mf_dir = fresh_home / "artifacts" / "ane_models" / "bge_ane_fp16.mlmodelc"
+    mf_dir.mkdir()
+    (mf_dir / "model.mil").write_text(fresh_mil, encoding="utf-8")
+
+    encode_calls: list[tuple[int, int]] = []
+    loaded_meta: dict[int, tuple[str, int, int, int]] = {}
+
+    class _FakeMfLib:
+        def __init__(self, allowed_fns: set[str]) -> None:
+            self._allowed = allowed_fns
+            self._next_bid = 10
+
+        def bge_ane_init_tables_borrowed(self, *_a: object) -> int:
+            return 0
+
+        def bge_ane_clear_borrowed_tables(self, *_a: object) -> None:
+            return None
+
+        def bge_ane_free_bucket(self, _bid: int) -> None:
+            return None
+
+        def bge_ane_load_bucket_fn(
+            self, _path: bytes, fn_b: bytes, bs: int, cap: int, slots: int, _mode: int
+        ) -> int:
+            fn = fn_b.decode()
+            if fn not in self._allowed:
+                return -1
+            bid = self._next_bid
+            self._next_bid += 1
+            loaded_meta[bid] = (fn, bs, cap, slots)
+            return bid
+
+        def bge_ane_load_bucket(self, _path: bytes, bs: int, cap: int, slots: int, _mode: int) -> int:
+            bid = self._next_bid
+            self._next_bid += 1
+            loaded_meta[bid] = (f"sep_b{bs}_s{cap}", bs, cap, slots)
+            return bid
+
+        def bge_ane_get_plan_counts(self, _p: bytes, _m: int, a_p: object, g_p: object, c_p: object) -> int:
+            ctypes.cast(a_p, ctypes.POINTER(ctypes.c_int))[0] = 893
+            ctypes.cast(g_p, ctypes.POINTER(ctypes.c_int))[0] = 0
+            ctypes.cast(c_p, ctypes.POINTER(ctypes.c_int))[0] = 0
+            return 0
+
+        def bge_ane_get_plan_counts_fn(
+            self, _p: bytes, _fn: bytes, _m: int, a_p: object, g_p: object, c_p: object
+        ) -> int:
+            return self.bge_ane_get_plan_counts(_p, _m, a_p, g_p, c_p)
+
+        def bge_ane_encode_bucket(
+            self, bid: int, n_docs: int, _flat: int, _off: int, _idx: int, _out: int, _pd: int
+        ) -> float:
+            encode_calls.append((bid, n_docs))
+            return 0.001
+
+    monkeypatch.setattr(bge_eng, "_load_ane_lib", lambda _p: _FakeMfLib({"bge_b8_s256", "bge_b1_s256", "bge_b1_s512"}))
+    with warnings.catch_warnings(record=True) as caught_fresh:
+        warnings.simplefilter("always")
+        with FastBgeSmall(home=fresh_home, default_mode="ane", warmup=False, verify_ane_plan=True) as eng:
+            assert eng.ane_available is True
+            assert 256 in eng.buckets and 256 in eng.query_buckets
+            assert eng.buckets[256] != eng.query_buckets[256]
+            assert loaded_meta[eng.buckets[256]] == ("bge_b8_s256", 8, 256, 4)
+            assert loaded_meta[eng.query_buckets[256]] == ("bge_b1_s256", 1, 256, 1)
+            assert loaded_meta[eng.buckets[512]] == ("bge_b1_s512", 1, 512, 4)
+            assert eng.ane_plan_stats[512]["mil_einsum_ops"] == 2
+            assert eng.ane_plan_stats[512]["mil_matmul_ops"] == 0
+
+            # Singleton corpus call at S=256 routes to B=1 query bucket (avoiding B=8 padding)
+            _ = eng.encode_corpus([[101] + [200] * 220 + [102]], mode="ane")
+            assert encode_calls[-1] == (eng.query_buckets[256], 1)
+
+            # Batched corpus call at S=256 routes to B=8 bucket
+            _ = eng.encode_corpus([[101] + [200] * 220 + [102]] * 2, mode="ane")
+            assert encode_calls[-1] == (eng.buckets[256], 2)
+    assert not [w for w in caught_fresh if issubclass(w.category, RuntimeWarning)]
+
+    # Case 2: Legacy separate bundle with stale matmul MIL -> warns stale pre-fs-zxw2 + falls back to B=1 on S=256
+    loaded_meta.clear()
+    legacy_home = _build_minimal_bge_home(tmp_path / "bge_legacy", with_ane_dir=True, with_dylib=True)
+    legacy_b1_256 = legacy_home / "artifacts" / "ane_models" / "bge_b1_s256_fp16.mlmodelc"
+    legacy_b1_512 = legacy_home / "artifacts" / "ane_models" / "bge_b1_s512_fp16.mlmodelc"
+    legacy_b1_256.mkdir()
+    legacy_b1_512.mkdir()
+    (legacy_b1_256 / "model.mil").write_text(stale_mil, encoding="utf-8")
+    (legacy_b1_512 / "model.mil").write_text(stale_mil, encoding="utf-8")
+
+    monkeypatch.setattr(bge_eng, "_load_ane_lib", lambda _p: _FakeMfLib(set()))
+    with warnings.catch_warnings(record=True) as caught_stale:
+        warnings.simplefilter("always")
+        with FastBgeSmall(home=legacy_home, default_mode="ane", warmup=False, verify_ane_plan=True) as eng_old:
+            assert eng_old.ane_available is True
+            assert eng_old.buckets[256] == eng_old.query_buckets[256]
+            assert loaded_meta[eng_old.buckets[256]] == ("sep_b1_s256", 1, 256, 4)
+            assert eng_old.ane_plan_stats[512]["mil_einsum_ops"] == 0
+            assert eng_old.ane_plan_stats[512]["mil_matmul_ops"] == 2
+    stale_warns = [str(w.message) for w in caught_stale if issubclass(w.category, RuntimeWarning)]
+    assert len(stale_warns) == 2
+    assert any("stale pre-fs-zxw2" in w and "bge_b1_s512_fp16.mlmodelc" in w for w in stale_warns)
+
+    # Defensive check: _run_ane_subdocs works even on __new__-constructed instances lacking query_buckets
+    encode_calls.clear()
+    bare = FastBgeSmall.__new__(FastBgeSmall)
+    bare.ane_available = True
+    bare.ane = _FakeMfLib(set())  # type: ignore[assignment]
+    bare.buckets = {256: 77}
+    bare._wt0_f16 = None
+    bare._pos_f16 = None
+    out_bare = np.empty((1, 384), dtype=np.float32)
+    bare._run_ane_subdocs([[101] + [200] * 220 + [102]], [0], out_bare)
+    assert encode_calls == [(77, 1)]

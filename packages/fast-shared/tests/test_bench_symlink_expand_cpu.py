@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for canonical HF Hub symlink expansion in `fast_shared.bench`"""
+"""Pure-CPU unit tests for canonical HF Hub symlink expansion in `fast_shared.bench` (fs-e4w5 Part A)."""
 
 from __future__ import annotations
 

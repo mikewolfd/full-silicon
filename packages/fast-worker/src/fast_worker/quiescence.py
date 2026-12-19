@@ -634,41 +634,70 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     return None
 
 
+_MAX_ANCESTOR_HOPS: int = 32
+
+
 def _is_descendant_of_managed(
     pid: int,
     ppid_by_pid: dict[int, int],
     pgid_by_pid: dict[int, int],
     managed_pids: set[int],
     managed_pgids: set[int],
+    *,
+    stop_pid: int | None = None,
+    max_hops: int = _MAX_ANCESTOR_HOPS,
 ) -> bool:
-    """Return True if ``pid`` or any ancestor belongs to a managed PID or PGID."""
+    """Return True if ``pid`` or any bounded ancestor belongs to a managed PID or PGID.
+
+    Resolves parent-child ancestry strictly in memory from the single host process
+    snapshot (zero extra subprocesses), stopping at PID ``<= 1``, cycles, ``stop_pid``
+    (preventing the worker daemon itself from acting as a catch-all ancestor), or
+    after ``max_hops`` parent hops (default 32).
+    """
+    if pid <= 1 or (stop_pid is not None and pid == stop_pid):
+        return False
     cur = pid
-    visited: set[int] = set()
-    while cur > 1 and cur not in visited:
-        visited.add(cur)
+    visited: set[int] = {cur}
+    hops_left = max(0, int(max_hops))
+    while True:
         if cur in managed_pids:
             return True
         pg = pgid_by_pid.get(cur, 0)
-        if pg > 0 and pg in managed_pgids:
+        if pg > 1 and pg in managed_pgids:
             return True
+        if hops_left <= 0:
+            return False
         nxt = ppid_by_pid.get(cur, 0)
-        if nxt <= 1 or nxt == cur:
-            break
+        if (
+            nxt <= 1
+            or nxt == cur
+            or (stop_pid is not None and nxt == stop_pid)
+            or nxt in visited
+        ):
+            return False
+        visited.add(nxt)
         cur = nxt
-    return False
+        hops_left -= 1
 
 
-def _collect_self_ancestors(self_pid: int, ppid_by_pid: dict[int, int]) -> set[int]:
-    """Return ``self_pid`` and its direct upward ancestor chain (never siblings)."""
+def _collect_self_ancestors(
+    self_pid: int,
+    ppid_by_pid: dict[int, int],
+    *,
+    max_hops: int = _MAX_ANCESTOR_HOPS,
+) -> set[int]:
+    """Return ``self_pid`` and its bounded direct upward ancestor chain (never siblings)."""
+    if self_pid <= 1:
+        return set()
     ancestors: set[int] = {self_pid}
     cur = self_pid
-    visited: set[int] = set()
-    while cur > 1 and cur not in visited:
-        visited.add(cur)
+    visited: set[int] = {cur}
+    for _ in range(max(0, int(max_hops))):
         parent = ppid_by_pid.get(cur, 0)
-        if parent <= 1 or parent == cur:
+        if parent <= 1 or parent == cur or parent in visited:
             break
         ancestors.add(parent)
+        visited.add(parent)
         cur = parent
     return ancestors
 
@@ -679,6 +708,7 @@ def scan_quiescence(
     probe: TelemetryProbe | None = None,
     managed_pgids: Collection[int] = (),
     managed_pids: Collection[int] = (),
+    managed_ids_refresh: Callable[[], tuple[Collection[int], Collection[int]]] | None = None,
     ignore_pids: Collection[int] = (),
     exclude_self: bool = True,
     self_pid: int | None = None,
@@ -744,33 +774,82 @@ def scan_quiescence(
         else:
             proc_list = processes
 
-        m_pids = {int(p) for p in managed_pids if int(p) > 0}
-        m_pgids = {int(g) for g in managed_pgids if int(g) > 0}
-        direct_ignore = {int(p) for p in ignore_pids if int(p) > 0}
-
         ppid_by_pid: dict[int, int] = {}
         pgid_by_pid: dict[int, int] = {}
         for proc in proc_list:
             ppid_by_pid[proc.pid] = proc.ppid
             pgid_by_pid[proc.pid] = proc.pgid
 
-        if exclude_self:
-            spid = os.getpid() if self_pid is None else int(self_pid)
-            direct_ignore.update(_collect_self_ancestors(spid, ppid_by_pid))
+        spid: int | None = None
+        if self_pid is not None and not isinstance(self_pid, bool) and int(self_pid) > 1:
+            spid = int(self_pid)
+        elif exclude_self:
+            spid = os.getpid()
+
+        s_pgid = pgid_by_pid.get(spid, 0) if spid is not None else 0
+        if s_pgid <= 1 and spid is not None and self_pid is None:
+            try:
+                s_pgid = os.getpgrp()
+            except OSError:
+                s_pgid = 0
+
+        m_pids = {
+            int(p)
+            for p in managed_pids
+            if not isinstance(p, bool) and int(p) > 1
+        }
+        m_pgids = {
+            int(g)
+            for g in managed_pgids
+            if not isinstance(g, bool) and int(g) > 1 and (s_pgid <= 1 or int(g) != s_pgid)
+        }
+        if managed_ids_refresh is not None:
+            try:
+                ref_pids, ref_pgids = managed_ids_refresh()
+            except Exception:
+                ref_pids, ref_pgids = (), ()
+            for p in ref_pids:
+                if not isinstance(p, bool) and int(p) > 1 and (spid is None or int(p) != spid):
+                    m_pids.add(int(p))
+            for g in ref_pgids:
+                if not isinstance(g, bool) and int(g) > 1 and (s_pgid <= 1 or int(g) != s_pgid):
+                    m_pgids.add(int(g))
+
+        direct_ignore = {
+            int(p)
+            for p in ignore_pids
+            if not isinstance(p, bool) and int(p) > 1
+        }
+
+        if exclude_self and spid is not None:
+            self_ancestors = _collect_self_ancestors(spid, ppid_by_pid)
+            direct_ignore.update(self_ancestors)
             if self_pid is None:
                 ppid = os.getppid()
                 if ppid > 1:
                     direct_ignore.add(ppid)
+                    self_ancestors.add(ppid)
+            # Strict ancestors of self_pid (e.g. parent shell) can never be managed
+            # child jobs; stripping them from m_pids prevents hiding unrelated siblings.
+            m_pids.difference_update(self_ancestors - {spid})
+
+        descendant_stop_pid = spid if (spid is not None and spid not in m_pids) else None
 
         contenders: list[ContenderProcess] = []
         advisory_contenders: list[ContenderProcess] = []
         for proc in proc_list:
             if proc.pid in direct_ignore:
                 continue
-            if proc.pid in m_pids or (proc.pgid > 0 and proc.pgid in m_pgids):
+            if proc.pid in m_pids or (proc.pgid > 1 and proc.pgid in m_pgids):
                 continue
             if (m_pids or m_pgids) and _is_descendant_of_managed(
-                proc.pid, ppid_by_pid, pgid_by_pid, m_pids, m_pgids
+                proc.pid,
+                ppid_by_pid,
+                pgid_by_pid,
+                m_pids,
+                m_pgids,
+                stop_pid=descendant_stop_pid,
+                max_hops=_MAX_ANCESTOR_HOPS,
             ):
                 continue
             category = classify_contender_process(proc)
@@ -790,7 +869,7 @@ def scan_quiescence(
                 # browser helpers (< browser_block_cpu_pct), idle Electron/IDE UI helpers
                 # (<= ide_helper_block_cpu_pct) while AGX GPU util stays < 5%, and macOS
                 # MTLCompilerService XPC shader compilers triggered by an active managed GPU
-
+                # job (active_gpu_jobs > 0, ppid=1 outside job PGID; fs-65t4) are recorded as
                 # advisory rather than falsely blocking or invalidating strict GPU benchmarks.
                 # When active_gpu_jobs == 0, MTLCompilerService remains a blocking contender.
                 if (

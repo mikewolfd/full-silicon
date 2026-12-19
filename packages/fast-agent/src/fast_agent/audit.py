@@ -11,7 +11,7 @@ import py_compile
 import re
 import subprocess
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .beacons import atomic_write_text, utc_now_iso, write_node_report
 from .evidence import archive_outputs, digest, evidence_files, file_hash
@@ -178,6 +178,44 @@ def capture_git_baseline(repo_dir: Path) -> GitBaseline:
     return GitBaseline(root=root, head=_git_head(root), entries={rel: _fingerprint(root, rel, xy) for rel, xy in status.items()})
 
 
+def git_baseline_matches_path(baseline: GitBaseline, path: Path) -> bool:
+    """Return True if `path` currently matches its saved GitBaseline fingerprint (untampered)."""
+    if baseline.root is None or baseline.error:
+        return False
+    status = _git_status(baseline.root)
+    if isinstance(status, str):
+        return False
+    try:
+        rel = path.resolve().relative_to(baseline.root).as_posix()
+    except ValueError:
+        return False
+    xy = status.get(rel)
+    if xy is None:
+        return rel not in baseline.entries
+    return baseline.entries.get(rel) == _fingerprint(baseline.root, rel, xy)
+
+
+def update_git_baseline_paths(baseline: GitBaseline, paths: list[Path] | tuple[Path, ...]) -> GitBaseline:
+    """Refresh only the specified repo paths in a GitBaseline (e.g. after host-side TicketSync writes)."""
+    if baseline.root is None or baseline.error or not paths:
+        return baseline
+    status = _git_status(baseline.root)
+    if isinstance(status, str):
+        return baseline
+    entries = dict(baseline.entries)
+    for raw_p in paths:
+        try:
+            rel = raw_p.resolve().relative_to(baseline.root).as_posix()
+        except ValueError:
+            continue
+        xy = status.get(rel)
+        if xy is None:
+            entries.pop(rel, None)
+        else:
+            entries[rel] = _fingerprint(baseline.root, rel, xy)
+    return GitBaseline(root=baseline.root, head=baseline.head, entries=entries, error=baseline.error)
+
+
 def _git_unexpected_changes(
     repo_dir: Path,
     allow_globs: tuple[str, ...],
@@ -228,11 +266,14 @@ def run_deterministic_pre_audit(
     node: NodeSpec,
     policy: AuditPolicy,
     git_baseline: GitBaseline | None = None,
+    git_baseline_getter: Callable[[], GitBaseline | None] | None = None,
+    git_lock: Any = None,
     exclude_dirs: tuple[Path, ...] = (),
     tracker: ProcessTracker | None = None,
     should_pause: Callable[[], bool] | None = None,
     worker_owner: str = "",
     previous_verifier_outputs: dict[str, str] | None = None,
+    scrub_env_keys: Iterable[str] = (),
 ) -> PreAuditResult:
     """Execute deterministic artifact, git cleanliness, syntax, and verify_cmd checks.
 
@@ -262,6 +303,9 @@ def run_deterministic_pre_audit(
             with tempfile.TemporaryDirectory() as tmp:
                 out, err = Path(tmp) / "out", Path(tmp) / "err"
                 env = os.environ.copy()
+                for secret_key in scrub_env_keys:
+                    if secret_key:
+                        env.pop(secret_key, None)
                 if worker_owner:
                     env["FAST_WORKER_OWNER"] = worker_owner
                 verify_rc, _, timed_out, interrupted = _run_subprocess_in_group(
@@ -297,10 +341,16 @@ def run_deterministic_pre_audit(
                     py_compile.compile(str(node_dir / rel), doraise=True)
                 except py_compile.PyCompileError as exc:
                     py_errors.append(f"{rel}: {exc.msg}")
-    unexpected = (
-        _git_unexpected_changes(repo_dir, policy.allow_git_paths, git_baseline, exclude_dirs)
-        if policy.forbid_repo_edits else []
-    )
+    if policy.forbid_repo_edits:
+        if git_lock is not None:
+            with git_lock:
+                eff_base = git_baseline_getter() if git_baseline_getter is not None else git_baseline
+                unexpected = _git_unexpected_changes(repo_dir, policy.allow_git_paths, eff_base, exclude_dirs)
+        else:
+            eff_base = git_baseline_getter() if git_baseline_getter is not None else git_baseline
+            unexpected = _git_unexpected_changes(repo_dir, policy.allow_git_paths, eff_base, exclude_dirs)
+    else:
+        unexpected = []
     if any(outputs.get(k) != v for k, v in before.items()):
         verify_rc = 1
         verify_tail = "An input changed during verification"
@@ -407,6 +457,15 @@ def parse_exec_verdict(
             forfeit = forfeit or f"HOST_HARD_INVARIANT_FAIL: {reason_str}"
 
     metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+    node_mismatch = bool(data and data.get("node_id") != node_id)
+    raw_tnote = None if (provider_rc != 0 or node_mismatch) else data.get("ticket_note")
+    ticket_note = str(raw_tnote).strip() if isinstance(raw_tnote, str) and raw_tnote.strip() else None
+    raw_tupd = None if (provider_rc != 0 or node_mismatch) else data.get("ticket_updates_suggested")
+    ticket_updates = (
+        tuple(str(x).strip() for x in raw_tupd if isinstance(x, str) and x.strip())
+        if isinstance(raw_tupd, list)
+        else ()
+    )
     return Verdict(
         node_id=node_id,
         tag=tag,
@@ -416,6 +475,8 @@ def parse_exec_verdict(
         metrics=metrics,
         kill_reason=kill_reason,
         forfeit_diagnosis=forfeit,
+        ticket_note=ticket_note,
+        ticket_updates_suggested=ticket_updates,
         raw=data,
     )
 
@@ -442,24 +503,55 @@ def parse_plan_verdict(node_id: str, plan_json_path: Path | None, final_text: st
 
 
 def parse_review_verdict(
-    node_id: str, review_json_path: Path | None, final_text: str, provider_rc: int,
-    *, exec_tag: ExecTag | None = None,
+    node_id: str,
+    review_json_path: Path | None,
+    final_text: str,
+    provider_rc: int,
+    *,
+    exec_tag: ExecTag | None = None,
+    require_anchors: bool = False,
 ) -> ReviewVerdict:
     data = extract_json_object(review_json_path, final_text)
     raw_v = data.get("verdict")
     rec_raw = data.get("recommended_beacon_tag")
-    if (provider_rc or data.get("node_id") != node_id or raw_v not in ("PASS", "PASS_WITH_NOTES", "NEEDS_FIX")
-            or rec_raw not in (None, "PROCEED", "KILL", "ERROR")
-            or not isinstance(data.get("rerun_required", False), bool)
-            or any(not isinstance(data.get(k, []), list) for k in ("critical_errors", "major_gaps", "minor_gaps"))):
+    list_keys = (
+        "critical_errors",
+        "major_gaps",
+        "minor_gaps",
+        "p0_blockers",
+        "p1_findings",
+        "inspection_anchors",
+        "refutation_verdicts",
+    )
+    if (
+        provider_rc
+        or data.get("node_id") != node_id
+        or raw_v not in ("PASS", "PASS_WITH_NOTES", "NEEDS_FIX")
+        or rec_raw not in (None, "PROCEED", "KILL", "ERROR")
+        or not isinstance(data.get("rerun_required", False), bool)
+        or any(not isinstance(data.get(k, []), list) for k in list_keys)
+    ):
         return ReviewVerdict(node_id, ReviewTag.ERROR, f"Failed or invalid review for {node_id} (rc={provider_rc})")
     tag = ReviewTag(raw_v)
     rec_tag = ExecTag(rec_raw) if rec_raw else None
+    raw_anchors = data.get("inspection_anchors", ())
+    if any(not isinstance(x, str) for x in raw_anchors):
+        return ReviewVerdict(node_id, ReviewTag.ERROR, "Invalid inspection_anchors: every entry must be a string")
+    anchors = tuple(x.strip() for x in raw_anchors if x.strip())
+    p0 = tuple(str(x) for x in data.get("p0_blockers", ()))
+    p1 = tuple(str(x) for x in data.get("p1_findings", ()))
+    ref_v = tuple(x for x in data.get("refutation_verdicts", ()) if isinstance(x, dict))
+    # P0 blockers are never waivable; any non-empty critical/major/p0/rerun forbids PASS.
     if tag != ReviewTag.NEEDS_FIX and (
-        data.get("critical_errors") or data.get("major_gaps") or data.get("rerun_required")
+        data.get("critical_errors")
+        or data.get("major_gaps")
+        or p0
+        or data.get("rerun_required")
         or (rec_tag is not None and exec_tag is not None and rec_tag != exec_tag)
     ):
         return ReviewVerdict(node_id, ReviewTag.ERROR, "Review contradicts its findings or the execution verdict")
+    if require_anchors and tag in {ReviewTag.PASS, ReviewTag.PASS_WITH_NOTES} and not anchors:
+        return ReviewVerdict(node_id, ReviewTag.ERROR, "Zero-anchor LGTM rejected: PASS requires concrete inspection_anchors")
     summary = str(data.get("summary") or f"review rc={provider_rc}").strip()[:240]
     return ReviewVerdict(
         node_id=node_id,
@@ -469,6 +561,10 @@ def parse_review_verdict(
         critical_errors=tuple(str(x) for x in data.get("critical_errors", ())),
         major_gaps=tuple(str(x) for x in data.get("major_gaps", ())),
         minor_gaps=tuple(str(x) for x in data.get("minor_gaps", ())),
+        p0_blockers=p0,
+        p1_findings=p1,
+        inspection_anchors=anchors,
+        refutation_verdicts=ref_v,
         rerun_required=bool(data.get("rerun_required", False)),
         raw=data,
     )
@@ -478,11 +574,24 @@ def parse_fix_verdict(node_id: str, fix_json_path: Path, final_text: str, provid
     data = extract_json_object(fix_json_path)
     raw_s = data.get("status")
     new_raw = data.get("new_verdict_tag")
-    if (provider_rc or data.get("node_id") != node_id or raw_s not in ("FIXED", "PARTIAL", "FAILED")
-            or new_raw not in (None, "PROCEED", "KILL", "ERROR")
-            or not isinstance(data.get("addressed_errors", []), list)
-            or not isinstance(data.get("rerun_executed", False), bool)):
+    if (
+        provider_rc
+        or data.get("node_id") != node_id
+        or raw_s not in ("FIXED", "REFUTED", "PARTIAL", "FAILED")
+        or new_raw not in (None, "PROCEED", "KILL", "ERROR")
+        or not isinstance(data.get("addressed_errors", []), list)
+        or not isinstance(data.get("refutations", []), list)
+        or not isinstance(data.get("accepted_p1_tradeoffs", []), list)
+        or not isinstance(data.get("rerun_executed", False), bool)
+    ):
         return FixVerdict(node_id, FixTag.FAILED, f"Failed or invalid fix for {node_id} (rc={provider_rc})")
+    refutations = tuple(
+        x
+        for x in data.get("refutations", ())
+        if isinstance(x, dict) and isinstance(x.get("anchor"), str) and x["anchor"].strip()
+    )
+    if raw_s == "REFUTED" and not refutations:
+        return FixVerdict(node_id, FixTag.FAILED, "REFUTED status requires artifact-anchored refutations")
     status = FixTag(raw_s)
     new_tag = ExecTag(new_raw) if new_raw else None
     summary = str(data.get("summary") or f"fix rc={provider_rc}").strip()[:240]
@@ -491,6 +600,8 @@ def parse_fix_verdict(node_id: str, fix_json_path: Path, final_text: str, provid
         status=status,
         summary=summary,
         addressed_errors=tuple(str(x) for x in data.get("addressed_errors", ())),
+        refutations=refutations,
+        accepted_p1_tradeoffs=tuple(str(x) for x in data.get("accepted_p1_tradeoffs", ())),
         rerun_executed=bool(data.get("rerun_executed", False)),
         new_verdict_tag=new_tag,
         raw=data,

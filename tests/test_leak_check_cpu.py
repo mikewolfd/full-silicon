@@ -64,6 +64,16 @@ def test_leak_check_passes_clean_tree_and_fails_on_planted_leak_or_git_error_cpu
     (repo / "docs" / "new.md").write_text(f"{home_path}\n")
     res = _scan(repo, tmp_path)
     assert res.returncode == 1 and "docs/new.md:1:" in res.stdout
+    (repo / "docs" / "new.md").unlink()
+
+    # configs/ is covered by both leak-check scans; $HOME/... passes while tilde paths fail.
+    (repo / "configs").mkdir()
+    (repo / "configs" / "sample.json").write_text('{"cache": "$HOME/.cache/x"}\n')
+    assert _scan(repo, tmp_path).returncode == 0
+    (repo / "configs" / "sample.json").write_text('{"cache": "' + "~" + '/.cache/x"}\n')
+    res = _scan(repo, tmp_path)
+    assert res.returncode == 1 and "configs/sample.json:1:" in res.stdout
+    (repo / "configs" / "sample.json").write_text('{"cache": "$HOME/.cache/x"}\n')
 
     # A tool error fails instead of passing: outside any repository, and with an unknown revision.
     plain = tmp_path / "plain"

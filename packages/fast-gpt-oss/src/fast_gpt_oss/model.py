@@ -16,6 +16,7 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import glob
 import json
@@ -43,6 +44,21 @@ from .kernels import (
     max_total_moe_tiles,
 )
 from .tokenizer import FULL_VOCAB_SIZE, O200kVocabRemapper
+
+
+_DEFER_SEAL_CLEAR_CACHE_MIN_BYTES: int = 64 * 1024 * 1024
+
+
+def _unmap_sparse_trailing_pages(
+    planes: Sequence[Any],
+    keep_tokens: int,
+    *,
+    deferred_fence: bool = False,
+) -> int:
+    """Unmap and release any sparse pages at token offsets strictly beyond `keep_tokens` across all slots."""
+    from fast_shared.sparse_kv import unmap_sparse_trailing_pages
+
+    return unmap_sparse_trailing_pages(planes, keep_tokens, deferred_fence=deferred_fence)
 
 
 def _parse_ver_tuple(ver_str: str) -> tuple[int, ...]:
@@ -112,6 +128,25 @@ def _scan_shard_headers(
     return key_to_shard, key_meta
 
 
+def validate_omx_xort_metadata(
+    raw_config: dict[str, Any],
+    *,
+    num_layers: int,
+    num_experts: int,
+) -> dict[str, Any] | None:
+    """Fail-closed validation for ``config.json['omx_xort']`` (``omx_xort_v1`` ABI)."""
+    from fast_shared.moe_xort_mixed_metal import (
+        validate_omx_xort_metadata as _shared_validate_omx_xort_metadata,
+    )
+
+    return _shared_validate_omx_xort_metadata(
+        raw_config,
+        num_layers=num_layers,
+        num_experts=num_experts,
+        default_act="clamped_swiglu",
+    )
+
+
 def _peek_all_checkpoint_keys(model_dir: Path, shards: Sequence[str]) -> set[str] | None:
     """Inspect expected tensor keys from `model.safetensors.index.json` or binary headers (0 tensor bytes read)."""
     idx_file = model_dir / "model.safetensors.index.json"
@@ -154,26 +189,40 @@ def make_yarn_rope_np(
     beta_slow: float = 1.0,
 ) -> tuple[np.ndarray, float]:
     """Compute YaRN inverse frequencies (`float32[dims//2]`) and attention mscale on CPU."""
-    if factor <= 1.0:
-        freqs = (base ** (np.arange(0, dims, 2, dtype=np.float64) / float(dims))).astype(np.float32)
-        return freqs, 1.0
+    from fast_shared.rope_q064 import build_yarn_freqs_f64
 
-    def _find_corr(num_rot: float) -> float:
-        return (dims * math.log(orig_ctx / (num_rot * 2.0 * math.pi))) / (2.0 * math.log(base))
+    freqs_f64, _, mscale = build_yarn_freqs_f64(
+        dims=dims,
+        base=base,
+        factor=factor,
+        orig_ctx=orig_ctx,
+        beta_fast=beta_fast,
+        beta_slow=beta_slow,
+    )
+    return freqs_f64.astype(np.float32), float(mscale)
 
-    low = max(math.floor(_find_corr(beta_fast)), 0)
-    high = min(math.ceil(_find_corr(beta_slow)), dims - 1)
-    mscale = 0.1 * 1.0 * math.log(factor) + 1.0
 
-    half = dims // 2
-    denom = float(high - low) if high != low else 0.001
-    lin = (np.arange(half, dtype=np.float64) - float(low)) / denom
-    ramp = np.clip(lin, 0.0, 1.0)
-    freq_mask = 1.0 - ramp
-    freq_extra = base ** (np.arange(0, dims, 2, dtype=np.float64) / float(dims))
-    freq_inter = factor * freq_extra
-    freqs = (freq_inter * freq_extra) / (freq_inter * freq_mask + freq_extra * (1.0 - freq_mask))
-    return freqs.astype(np.float32), float(mscale)
+def make_yarn_rope_q064_np(
+    dims: int = 64,
+    base: float = 150000.0,
+    factor: float = 32.0,
+    orig_ctx: int = 4096,
+    beta_fast: float = 32.0,
+    beta_slow: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute YaRN `(freqs_f32[dims//2], w_u32[dims], mscale)` with exact Decimal Q0.64 steps."""
+    from fast_shared.rope_q064 import build_yarn_rope_q064_table
+
+    freqs_f64, _, w_u32, mscale = build_yarn_rope_q064_table(
+        dims=dims,
+        base=base,
+        factor=factor,
+        orig_ctx=orig_ctx,
+        beta_fast=beta_fast,
+        beta_slow=beta_slow,
+        exact_decimal=True,
+    )
+    return freqs_f64.astype(np.float32), w_u32, float(mscale)
 
 
 def make_yarn_rope(
@@ -196,6 +245,28 @@ def make_yarn_rope(
         beta_slow=beta_slow,
     )
     return mx.array(freqs_np, dtype=mx.float32), mscale
+
+
+def make_yarn_rope_q064(
+    dims: int = 64,
+    base: float = 150000.0,
+    factor: float = 32.0,
+    orig_ctx: int = 4096,
+    beta_fast: float = 32.0,
+    beta_slow: float = 1.0,
+) -> tuple[Any, Any, float]:
+    """Return `(freqs_f32_mx, w_u32_mx, mscale)` YaRN RoPE schedule with Q0.64 phase steps."""
+    import mlx.core as mx
+
+    freqs_np, w_u32_np, mscale = make_yarn_rope_q064_np(
+        dims=dims,
+        base=base,
+        factor=factor,
+        orig_ctx=orig_ctx,
+        beta_fast=beta_fast,
+        beta_slow=beta_slow,
+    )
+    return mx.array(freqs_np, dtype=mx.float32), mx.array(w_u32_np, dtype=mx.uint32), mscale
 
 
 @dataclass(frozen=True)
@@ -264,7 +335,14 @@ class GptOssConfig:
             layer_types=tuple(raw.get("layer_types") or default_types),
         )
 
-    def to_kernel_spec(self, *, moe_hot_threshold: int = 4) -> KernelSpec:
+    def to_kernel_spec(
+        self,
+        *,
+        moe_hot_threshold: int = 4,
+        uniform_xort_l12: bool = False,
+        uniform_xort3_l12: bool = False,
+        mixed_xort32_l12: bool = False,
+    ) -> KernelSpec:
         return KernelSpec(
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size,
@@ -276,6 +354,9 @@ class GptOssConfig:
             swiglu_limit=self.swiglu_limit,
             swiglu_alpha=self.swiglu_alpha,
             moe_hot_threshold=int(moe_hot_threshold),
+            uniform_xort_l12=uniform_xort_l12,
+            uniform_xort3_l12=uniform_xort3_l12,
+            mixed_xort32_l12=mixed_xort32_l12,
         )
 
 
@@ -334,11 +415,13 @@ def _check_quantized_router_guard(
     allow_quantized_router: bool = True,
     stacklevel: int = 3,
 ) -> None:
+    """Emit explicit warning or fail fast when quantized `mlp.router` weights are loaded (`dead-ends-registry.md:L39`)."""
     env_allow = os.environ.get("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "0") == "1"
     env_strict = os.environ.get("FAST_SILICON_STRICT_ROUTER_DTYPE", "0") == "1"
     msg = (
         f"Quantized MoE router detected at '{router_name}' ({bits}-bit); "
-        "use BF16, FP16 or FP32 weights for the router, "
+        "quantized routers degrade KL up to 1.31x via the 3 dB/bit router tie-cliff "
+        "(dead-ends-registry.md:L39). Keep mlp.router weights in >= BF16/FP16/FP32, "
         "or pass allow_quantized_router=True / set FAST_SILICON_ALLOW_QUANTIZED_ROUTER=1."
     )
     if not allow_quantized_router:
@@ -360,6 +443,7 @@ def pack_gpt_oss_layer_tensors(
     f32_dtype: Any = np.float32,
     bf16_dtype: Any | None = None,
     allow_quantized_router: bool = True,
+    omx_xort_meta: dict[str, Any] | None = None,
     num_local_experts: int | None = None,
     intermediate_size: int | None = None,
     swiglu_limit: float = 7.0,
@@ -367,6 +451,8 @@ def pack_gpt_oss_layer_tensors(
 ) -> dict[str, Any]:
     """Pack QKV projections and Expert Gate+Up projections for a single layer.
 
+    Supports both legacy MXFP4 checkpoints and unified ``omx_xort_v1`` (``uniform-xort`` /
+    ``omx-xort``) checkpoints produced by ``fast_gpt_oss.packager``.
     Works identically on both NumPy arrays (for zero-GPU CPU tests) and MLX arrays.
     """
     p = f"model.layers.{layer_idx}."
@@ -437,31 +523,155 @@ def pack_gpt_oss_layer_tensors(
         )
 
     exp = p + "mlp.experts."
-    gu_w = _concat_arrays(
-        [
-            weights[exp + "gate_proj.weight"],
-            weights[exp + "up_proj.weight"],
-        ],
-        axis=1,
+    has_omx_keys = any(
+        k in weights
+        for k in (
+            exp + "gate_up_proj.xort_packed",
+            exp + "gate_up_proj.hot_weight",
+            exp + "down_proj.xort_packed",
+            exp + "down_proj.hot_weight",
+        )
     )
-    gu_s = _concat_arrays(
-        [
-            weights[exp + "gate_proj.scales"],
-            weights[exp + "up_proj.scales"],
-        ],
-        axis=1,
-    )
-    gu_bias = _concat_arrays(
-        [
-            weights[exp + "gate_proj.bias"],
-            weights[exp + "up_proj.bias"],
-        ],
-        axis=1,
-        dtype=f16_dtype,
-    )
-    dn_w = weights[exp + "down_proj.weight"]
-    dn_s = weights[exp + "down_proj.scales"]
-    dn_bias = _as_dtype(weights[exp + "down_proj.bias"], f16_dtype)
+    is_omx_layer = (omx_xort_meta is not None) or has_omx_keys
+
+    omx_moe: Any | None = None
+    gu_w: Any | None = None
+    gu_s: Any | None = None
+    gu_bias: Any | None = None
+    dn_w: Any | None = None
+    dn_s: Any | None = None
+    dn_bias: Any | None = None
+
+    if is_omx_layer:
+        if omx_xort_meta is None:
+            raise ValueError(
+                f"Layer {layer_idx} contains oMX-XORT expert tensors without config.json['omx_xort'] metadata"
+            )
+        from fast_shared.moe_xort_mixed_metal import OmxXortMoEWeights
+
+        n_hot = int(omx_xort_meta["n_hot_per_layer"][layer_idx])
+        hot_format = str(omx_xort_meta["hot_format"])
+        cold_codec = str(omx_xort_meta.get("cold_codec", "xort_g128"))
+        use_fwht = bool(omx_xort_meta.get("use_fwht", cold_codec != "xort_g128"))
+        xort_l = int(omx_xort_meta["xort_L"])
+        gu_layout = str(omx_xort_meta["gu_layout"])
+        act = str(omx_xort_meta["act"])
+
+        gu_w_hot = weights.get(exp + "gate_up_proj.hot_weight")
+        gu_s_hot = weights.get(exp + "gate_up_proj.hot_scales")
+        gu_b_hot = weights.get(exp + "gate_up_proj.hot_biases")
+        dn_w_hot = weights.get(exp + "down_proj.hot_weight")
+        dn_s_hot = weights.get(exp + "down_proj.hot_scales")
+        dn_b_hot = weights.get(exp + "down_proj.hot_biases")
+
+        gu_xp = weights.get(exp + "gate_up_proj.xort_packed")
+        gu_xm = weights.get(exp + "gate_up_proj.xort_meta")
+        dn_xp = weights.get(exp + "down_proj.xort_packed")
+        dn_xm = weights.get(exp + "down_proj.xort_meta")
+
+        eff_n_experts = (
+            int(num_local_experts)
+            if num_local_experts is not None
+            else int(r_w.shape[0])
+        )
+        e_cold = eff_n_experts - n_hot
+        if n_hot > 0:
+            if gu_w_hot is None or gu_s_hot is None or dn_w_hot is None or dn_s_hot is None:
+                raise ValueError(
+                    f"Layer {layer_idx} expects n_hot={n_hot} ({hot_format}) hot expert tensors"
+                )
+            if hot_format == "affine_q4_g64" and (gu_b_hot is None or dn_b_hot is None):
+                raise ValueError(
+                    f"Layer {layer_idx} hot_format='affine_q4_g64' requires hot_biases tensors"
+                )
+            if int(gu_w_hot.shape[0]) != n_hot or int(dn_w_hot.shape[0]) != n_hot:
+                raise ValueError(
+                    f"Layer {layer_idx} hot expert count mismatch: expected n_hot={n_hot}, "
+                    f"got gu={gu_w_hot.shape[0]}, dn={dn_w_hot.shape[0]}"
+                )
+        if e_cold > 0:
+            if gu_xp is None or gu_xm is None or dn_xp is None or dn_xm is None:
+                raise ValueError(
+                    f"Layer {layer_idx} expects e_cold={e_cold} xort_packed/xort_meta tensors"
+                )
+            if int(gu_xp.shape[0]) != e_cold or int(dn_xp.shape[0]) != e_cold:
+                raise ValueError(
+                    f"Layer {layer_idx} cold XORT expert count mismatch: expected e_cold={e_cold}, "
+                    f"got gu={gu_xp.shape[0]}, dn={dn_xp.shape[0]}"
+                )
+
+        if gu_xp is not None:
+            gu_n_dim = int(gu_xp.shape[1])
+        elif gu_w_hot is not None:
+            gu_n_dim = int(gu_w_hot.shape[1])
+        else:
+            raise ValueError(f"Layer {layer_idx} has neither hot nor cold gate_up expert weights")
+        if gu_n_dim <= 0 or gu_n_dim % 2 != 0:
+            raise ValueError(f"Layer {layer_idx} invalid gate_up out_dim={gu_n_dim}")
+        eff_interm = gu_n_dim // 2
+        if intermediate_size is not None and int(intermediate_size) != eff_interm:
+            raise ValueError(
+                f"Layer {layer_idx} intermediate_size mismatch: config={intermediate_size}, tensor={eff_interm}"
+            )
+
+        gu_bias_raw = weights.get(exp + "gate_up_proj.bias")
+        dn_bias_raw = weights.get(exp + "down_proj.bias")
+        bias_dt = bf16_dtype if bf16_dtype is not None else f16_dtype
+        gu_bias = _as_dtype(gu_bias_raw, bias_dt) if gu_bias_raw is not None else None
+        dn_bias = _as_dtype(dn_bias_raw, bias_dt) if dn_bias_raw is not None else None
+
+        omx_moe = OmxXortMoEWeights(
+            k_dim=int(hidden_size),
+            interm_dim=int(eff_interm),
+            num_experts=int(eff_n_experts),
+            n_hot=int(n_hot),
+            hot_format=hot_format,
+            L=int(xort_l),
+            act=act,
+            gu_layout=gu_layout,
+            swiglu_limit=float(swiglu_limit),
+            swiglu_alpha=float(swiglu_alpha),
+            gu_w_hot=gu_w_hot,
+            gu_s_hot=gu_s_hot,
+            gu_b_hot=gu_b_hot,
+            gu_xort_packed=gu_xp,
+            gu_xort_meta=gu_xm,
+            dn_w_hot=dn_w_hot,
+            dn_s_hot=dn_s_hot,
+            dn_b_hot=dn_b_hot,
+            dn_xort_packed=dn_xp,
+            dn_xort_meta=dn_xm,
+            gu_bias=gu_bias,
+            dn_bias=dn_bias,
+            cold_codec=cold_codec,
+            use_fwht=use_fwht,
+        )
+    else:
+        gu_w = _concat_arrays(
+            [
+                weights[exp + "gate_proj.weight"],
+                weights[exp + "up_proj.weight"],
+            ],
+            axis=1,
+        )
+        gu_s = _concat_arrays(
+            [
+                weights[exp + "gate_proj.scales"],
+                weights[exp + "up_proj.scales"],
+            ],
+            axis=1,
+        )
+        gu_bias = _concat_arrays(
+            [
+                weights[exp + "gate_proj.bias"],
+                weights[exp + "up_proj.bias"],
+            ],
+            axis=1,
+            dtype=f16_dtype,
+        )
+        dn_w = weights[exp + "down_proj.weight"]
+        dn_s = weights[exp + "down_proj.scales"]
+        dn_bias = _as_dtype(weights[exp + "down_proj.bias"], f16_dtype)
 
     in_ln_w = weights[p + "input_layernorm.weight"]
     pa_ln_w = weights[p + "post_attention_layernorm.weight"]
@@ -507,6 +717,7 @@ def pack_gpt_oss_layer_tensors(
         "r_bits": r_bits,
         "r_gs": r_gs,
         "_r_quant_checked": bool(r_quant),
+        "omx_moe": omx_moe,
         "gu_w": gu_w,
         "gu_s": gu_s,
         "gu_bias": gu_bias,
@@ -767,20 +978,24 @@ def rewind_b1_cache(
 
 
 def _read_mmap_tensor_mx(mm: Any, key: str) -> Any:
-    """Read a single tensor from `SafeTensorMMap` into an MLX array (0 `mx.load` spike)."""
+    """Read a single tensor from `SafeTensorMMap` directly into an MLX array (0 `mx.load`/NumPy spike)."""
+    t = mm.tensor(key)
+    read_to_mx = getattr(t, "read_all_to_mx", None)
+    if callable(read_to_mx):
+        return read_to_mx()
     import mlx.core as mx
     from fast_shared.cold_head import SAFETENSORS_DTYPES
 
-    t = mm.tensor(key)
     dt = np.dtype(SAFETENSORS_DTYPES[t.kind])
     dst = np.empty(t.shape, dtype=dt)
     t.read_all_into(dst)
     arr = mx.array(dst)
+    del dst
     return arr.view(mx.bfloat16) if t.kind == "BF16" else arr
 
 
 class FastGptOssModel:
-    """Bare-metal MLX + Metal 4 MPP / Apple10 NAX model implementation for `gpt-oss` (`20B` & `120B`)."""
+    """Bare-metal MLX + Metal 4 MPP / Apple10 NAX / oMX-XORT model implementation for `gpt-oss` (`20B` & `120B`)."""
 
     _supports_chunked_prefill: bool = True
 
@@ -793,6 +1008,9 @@ class FastGptOssModel:
         tokenizer_json_path: str | Path | None = None,
         compile_kernels: bool = True,
         use_cold_lm_head: bool = True,
+        cold_head_hi4_path: str | Path | None = None,
+        cold_head_lo4_path: str | Path | None = None,
+        cold_head_hi4_resident: bool | None = None,
         allow_quantized_router: bool | None = None,
         mmap_embed_tokens: bool | str = "auto",
     ) -> None:
@@ -801,8 +1019,6 @@ class FastGptOssModel:
         self.model_dir = str(Path(model_dir).expanduser().resolve())
         with open(Path(self.model_dir) / "config.json", encoding="utf-8") as f:
             self.raw_config = json.load(f)
-        if any(key in self.raw_config for key in ("omx_xort", "bitwoven_lm_head")):
-            raise ValueError("Unsupported checkpoint format. Use a standard MXFP4 checkpoint.")
         self.config = GptOssConfig.from_dict(self.raw_config)
 
         self.num_layers = self.config.num_hidden_layers
@@ -824,16 +1040,23 @@ class FastGptOssModel:
         self.scale_u32 = _f32_to_u32(self.scale)
         self.eps_arr = mx.array([self.eps], dtype=mx.float32)
 
+        self.omx_xort_meta = validate_omx_xort_metadata(
+            self.raw_config,
+            num_layers=self.num_layers,
+            num_experts=self.num_local_experts,
+        )
+        self.is_omx_xort = self.omx_xort_meta is not None
+
         if isinstance(mmap_embed_tokens, bool):
             self._use_mmap_embed = mmap_embed_tokens
         elif str(mmap_embed_tokens).strip().lower() == "auto":
-            self._use_mmap_embed = bool(self.num_layers >= 32)
+            self._use_mmap_embed = bool(self.is_omx_xort or self.num_layers >= 32)
         else:
             raise ValueError(
                 f"Unsupported mmap_embed_tokens={mmap_embed_tokens!r}; expected bool or 'auto'"
             )
 
-        self.rope_freqs, self.rope_mscale = make_yarn_rope(
+        self.rope_freqs, self.rope_w_u32, self.rope_mscale = make_yarn_rope_q064(
             dims=self.hd,
             base=self.config.rope_theta,
             factor=self.config.rope_factor,
@@ -843,23 +1066,59 @@ class FastGptOssModel:
         )
         self.mscale_arr = mx.array([self.rope_mscale], dtype=mx.float32)
 
+        if (cold_head_hi4_path is None) != (cold_head_lo4_path is None):
+            raise ValueError(
+                "cold_head_hi4_path and cold_head_lo4_path must be supplied together"
+            )
+        if cold_head_hi4_resident is not None and not isinstance(cold_head_hi4_resident, bool):
+            raise ValueError(
+                "cold_head_hi4_resident must be bool or None, "
+                f"got {type(cold_head_hi4_resident).__name__}"
+            )
+        if cold_head_hi4_path is None and cold_head_hi4_resident is not None:
+            raise ValueError(
+                "cold_head_hi4_resident requires cold_head_hi4_path and cold_head_lo4_path"
+            )
+        if cold_head_hi4_path is not None:
+            if not use_cold_lm_head:
+                raise ValueError(
+                    "cold_head_hi4_path and cold_head_lo4_path require use_cold_lm_head=True"
+                )
+            if bool(self.raw_config.get("tie_word_embeddings", False)) and cold_head_hi4_resident is True:
+                raise ValueError(
+                    "Resident Q8 bit-weaving is prohibited on tied-embedding models (Wave-3 guardrail); "
+                    "use cold_head_hi4_resident=False (Pure-SSD) or an untied lm_head."
+                )
 
         self._cold_lm_head: dict[str, Any] | None = None
         self._mmap_embed: Any | None = None
         self._last_hf_2d: Any | None = None
-        self.allow_quantized_router = allow_quantized_router is None or bool(allow_quantized_router)
+        # Fail-closed router precision guard on packed oMX-XORT checkpoints by default.
+        self.allow_quantized_router = (
+            (not self.is_omx_xort)
+            if allow_quantized_router is None
+            else bool(allow_quantized_router)
+        )
         try:
             self._load(
                 vocab_out=vocab_out,
                 vocab_remap_npz=vocab_remap_npz,
                 tokenizer_json_path=tokenizer_json_path,
                 use_cold_lm_head=bool(use_cold_lm_head),
+                cold_head_hi4_path=cold_head_hi4_path,
+                cold_head_lo4_path=cold_head_lo4_path,
+                cold_head_hi4_resident=cold_head_hi4_resident,
                 allow_quantized_router=self.allow_quantized_router,
             )
 
+            # Infer actual MoE intermediate_size from packed down_proj / oMX-XORT if config omitted it.
             dn_s0 = self.layers[0].get("dn_s")
+            omx0 = self.layers[0].get("omx_moe")
             if dn_s0 is not None and int(dn_s0.shape[-1]) * 32 != self.d_ff:
                 self.d_ff = int(dn_s0.shape[-1]) * 32
+                self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
+            elif omx0 is not None and int(omx0.interm_dim) != self.d_ff:
+                self.d_ff = int(omx0.interm_dim)
                 self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
 
             self._lidx4 = mx.arange(4, dtype=mx.uint32)
@@ -873,17 +1132,37 @@ class FastGptOssModel:
             self._b1_moe_combine_c = _get_compiled_b1_moe_combine()
             self._nax_moe_combine_c = _get_compiled_nax_moe_combine()
             self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
+            # Select Apple10 NAXTile for verified E in {32, 128} uniform or mixed oMX-XORT32 layouts.
+            # Keep Apple9 windowed prefill gated strictly to E == 32 uniform xort_l12.
+            layout = self._uniform_xort_layout()
+            self._use_xort_nax = self._is_m5_nax_moe and layout == "xort_l12"
+            self._use_xort3_nax = self._is_m5_nax_moe and layout == "xort3_l12"
+            self._use_mixed_xort32_nax = self._is_m5_nax_moe and layout == "mixed_xort32_l12"
+            self._use_xort_windowed_prefill = False
+            if (
+                layout == "xort_l12"
+                and self.num_local_experts == 32
+                and self.H == self.d_ff == 2880
+                and not self._use_xort_nax
+            ):
+                from fast_shared.moe_xort_mixed_metal import supports_windowed_xort_prefill
+
+                self._use_xort_windowed_prefill = supports_windowed_xort_prefill(mx)
             self._moe_hot_threshold = 4
             self._moe_tile_chunk_tokens = 2048
-            self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
-            self._moe_nax_bm64_min_tokens = MOE_NAX_BM64_MIN_TOKENS
+            self._moe_nax_min_tokens = self._default_moe_nax_min_tokens()
+            self._moe_nax_bm64_min_tokens = max(MOE_NAX_BM64_MIN_TOKENS, 6 * int(self.num_local_experts))
             self._nax_params_cache: dict[tuple[int, int], Any] = {}
+            self._nax_nhot_cache: dict[int, Any] = {}
+            self._nax_dummy_u32_arr: Any | None = None
             self._fast_all_quant = bool(
-                (self._mmap_embed is None)
+                (not self.is_omx_xort)
+                and (self._mmap_embed is None)
                 and self.emb_quant
                 and self.lm_quant
                 and all(
-                    ld["qkv_quant"]
+                    (ld.get("omx_moe") is None)
+                    and ld["qkv_quant"]
                     and ld["o_quant"]
                     and ld["r_quant"]
                     for ld in self.layers
@@ -979,6 +1258,39 @@ class FastGptOssModel:
                 kept_ids = None
         return kept_ids
 
+    def _open_bitwoven_cold_head(
+        self,
+        hi4_path: str | Path,
+        lo4_path: str | Path,
+        hi4_resident: bool | None,
+    ) -> Any:
+        from fast_shared.cold_head import BitWovenQ8ColdLMHead
+
+        tied = bool(self.raw_config.get("tie_word_embeddings", False))
+        eff_hi4_res = (not tied) if hi4_resident is None else hi4_resident
+        bw_head = BitWovenQ8ColdLMHead(
+            hi4_path,
+            lo4_path,
+            self.full_vocab_size,
+            hi4_resident=eff_hi4_res,
+            lo4_resident=False,
+            tied_embeddings=tied,
+            nocache=True,
+        )
+        if bw_head.full_vocab_size != int(self.full_vocab_size):
+            got_v = bw_head.full_vocab_size
+            bw_head.close()
+            raise ValueError(
+                f"Bit-woven cold head full_vocab_size={got_v} != model full_vocab_size={self.full_vocab_size}"
+            )
+        if bw_head.hidden_size != int(self.H):
+            got_h = bw_head.hidden_size
+            bw_head.close()
+            raise ValueError(
+                f"Bit-woven cold head hidden_size={got_h} != model hidden_size={self.H}"
+            )
+        return bw_head
+
     def _load(
         self,
         *,
@@ -986,11 +1298,14 @@ class FastGptOssModel:
         vocab_remap_npz: str | Path | None,
         tokenizer_json_path: str | Path | None,
         use_cold_lm_head: bool = True,
+        cold_head_hi4_path: str | Path | None = None,
+        cold_head_lo4_path: str | Path | None = None,
+        cold_head_hi4_resident: bool | None = None,
         allow_quantized_router: bool = True,
     ) -> None:
         """Stream safetensors shards one file at a time, releasing raw tensors + `mx.clear_cache()` per shard.
 
-        When ``_use_mmap_embed`` is enabled (auto on ``num_layers >= 32``),
+        When ``_use_mmap_embed`` is enabled (auto on ``omx_xort`` or ``num_layers >= 32``),
         inspects shard headers first and skips ``mx.load()`` on the shard owning
         ``model.embed_tokens.weight``: attaches disk-backed ``MMapEmbeddingTable(nocache=True)``,
         reads ``model.norm.weight`` via ``SafeTensorMMap(nocache=True)``, and loads only
@@ -999,6 +1314,7 @@ class FastGptOssModel:
         import mlx.core as mx
 
         mdir = Path(self.model_dir)
+        has_bitwoven_sidecars = cold_head_hi4_path is not None and cold_head_lo4_path is not None
         shards = sorted(glob.glob(str(mdir / "*.safetensors")))
         if not shards:
             raise FileNotFoundError(f"No .safetensors files found in {self.model_dir}")
@@ -1137,12 +1453,25 @@ class FastGptOssModel:
                             (self.old_to_new[:effective_full] < 0)
                         ).astype(np.int32)
                         if use_cold_lm_head:
-                            self._cold_lm_head = {
-                                "cold_head": loader_head,
-                                "ids": cold_ids,
-                                "wired_bytes": loader_head.wired_bytes,
-                            }
-                            loader_head = None  # ownership transferred
+                            if has_bitwoven_sidecars:
+                                assert cold_head_hi4_path is not None and cold_head_lo4_path is not None
+                                bw_head = self._open_bitwoven_cold_head(
+                                    cold_head_hi4_path,
+                                    cold_head_lo4_path,
+                                    cold_head_hi4_resident,
+                                )
+                                self._cold_lm_head = {
+                                    "cold_head": bw_head,
+                                    "ids": cold_ids,
+                                    "wired_bytes": bw_head.wired_bytes,
+                                }
+                            else:
+                                self._cold_lm_head = {
+                                    "cold_head": loader_head,
+                                    "ids": cold_ids,
+                                    "wired_bytes": loader_head.wired_bytes,
+                                }
+                                loader_head = None  # ownership transferred
                         else:
                             c_sub = loader_head.rows(cold_ids)
                             cw = c_sub.weight if self.lm_quant else c_sub.weight.astype(mx.float16)
@@ -1163,6 +1492,13 @@ class FastGptOssModel:
                             if cb is not None:
                                 lm_eval.append(cb)
                     else:
+                        if has_bitwoven_sidecars:
+                            warnings.warn(
+                                "cold_head_hi4_path/cold_head_lo4_path ignored because the full "
+                                f"vocabulary ({self.vocab_n}/{effective_full}) is already resident.",
+                                UserWarning,
+                                stacklevel=2,
+                            )
                         self._cold_lm_head = None
 
                     mx.eval(*lm_eval)  # guard: allow-eval
@@ -1290,24 +1626,32 @@ class FastGptOssModel:
                         cold_ids = np.flatnonzero(
                             (self.old_to_new[:effective_full] < 0)
                         ).astype(np.int32)
-                        if use_cold_lm_head and ("weight" in lm_head_sources):
-                            from fast_shared.cold_head import ColdLMHead
+                        if use_cold_lm_head and (has_bitwoven_sidecars or "weight" in lm_head_sources):
+                            if has_bitwoven_sidecars:
+                                assert cold_head_hi4_path is not None and cold_head_lo4_path is not None
+                                cold_head = self._open_bitwoven_cold_head(
+                                    cold_head_hi4_path,
+                                    cold_head_lo4_path,
+                                    cold_head_hi4_resident,
+                                )
+                            else:
+                                from fast_shared.cold_head import ColdLMHead
 
-                            cold_spec = (
-                                {
-                                    "group_size": int(self.lm_gs),
-                                    "bits": int(self.lm_bits),
-                                    "mode": "affine",
-                                }
-                                if self.lm_quant
-                                else None
-                            )
-                            cold_head = ColdLMHead(
-                                lm_head_sources,
-                                self.full_vocab_size,
-                                spec=cold_spec,
-                                nocache=True,
-                            )
+                                cold_spec = (
+                                    {
+                                        "group_size": int(self.lm_gs),
+                                        "bits": int(self.lm_bits),
+                                        "mode": "affine",
+                                    }
+                                    if self.lm_quant
+                                    else None
+                                )
+                                cold_head = ColdLMHead(
+                                    lm_head_sources,
+                                    self.full_vocab_size,
+                                    spec=cold_spec,
+                                    nocache=True,
+                                )
                             self._cold_lm_head = {
                                 "cold_head": cold_head,
                                 "ids": cold_ids,
@@ -1326,6 +1670,13 @@ class FastGptOssModel:
                             if cb is not None:
                                 shard_eval.append(cb)
                     else:
+                        if has_bitwoven_sidecars:
+                            warnings.warn(
+                                "cold_head_hi4_path/cold_head_lo4_path ignored because the full "
+                                f"vocabulary ({self.vocab_n}/{effective_full}) is already resident.",
+                                UserWarning,
+                                stacklevel=2,
+                            )
                         self._cold_lm_head = None
 
                     del lm_w, lm_s, lm_b
@@ -1356,6 +1707,7 @@ class FastGptOssModel:
                     f32_dtype=mx.float32,
                     bf16_dtype=mx.bfloat16,
                     allow_quantized_router=allow_quantized_router,
+                    omx_xort_meta=self.omx_xort_meta,
                     num_local_experts=self.num_local_experts,
                     intermediate_size=self.raw_config.get("intermediate_size"),
                     swiglu_limit=self.config.swiglu_limit,
@@ -1365,6 +1717,25 @@ class FastGptOssModel:
                     del pending[k_drop]
                 layers_by_idx[li] = ld
                 shard_eval.extend(v for v in ld.values() if isinstance(v, mx.array))
+                omx_moe = ld.get("omx_moe")
+                if omx_moe is not None:
+                    for attr in (
+                        "gu_w_hot",
+                        "gu_s_hot",
+                        "gu_b_hot",
+                        "gu_xort_packed",
+                        "gu_xort_meta",
+                        "dn_w_hot",
+                        "dn_s_hot",
+                        "dn_b_hot",
+                        "dn_xort_packed",
+                        "dn_xort_meta",
+                        "gu_bias",
+                        "dn_bias",
+                    ):
+                        val = getattr(omx_moe, attr, None)
+                        if isinstance(val, mx.array):
+                            shard_eval.append(val)
 
             if shard_eval:
                 mx.eval(*shard_eval)  # guard: allow-eval
@@ -1374,13 +1745,111 @@ class FastGptOssModel:
 
         pending.clear()
         self.layers = [layers_by_idx[i] for i in range(self.num_layers)]
-        mx.eval(self.rope_freqs, self.eps_arr, self.mscale_arr)
+        mx.eval(self.rope_freqs, self.rope_w_u32, self.eps_arr, self.mscale_arr)
+
+    def _uniform_xort_layout(self) -> str | None:
+        """Select a packed XORT NAX layout (`xort_l12`, `xort3_l12`, or `mixed_xort32_l12`) when every layer qualifies."""
+        num_e = int(self.num_local_experts)
+        if (
+            num_e not in (32, 128)
+            or int(self.num_experts_per_tok) != 4
+            or self.H % 64
+            or self.d_ff % 64
+            or not self.layers
+        ):
+            return None
+        cfg = getattr(self, "config", None)
+        expected_limit = float(cfg.swiglu_limit) if cfg is not None else 7.0
+        expected_alpha = float(cfg.swiglu_alpha) if cfg is not None else 1.702
+        experts = [layer.get("omx_moe") for layer in self.layers]
+        if not all(
+            moe is not None
+            and int(moe.num_experts) == num_e
+            and int(moe.k_dim) == self.H
+            and int(moe.interm_dim) == self.d_ff
+            and moe.L == 12
+            and moe.gu_layout == "split"
+            and moe.act == "clamped_swiglu"
+            and moe.gu_bias is not None
+            and moe.dn_bias is not None
+            and getattr(moe.gu_bias, "shape", None) == (num_e, 2 * self.d_ff)
+            and getattr(moe.dn_bias, "shape", None) == (num_e, self.H)
+            and math.isfinite(float(moe.swiglu_limit))
+            and math.isfinite(float(moe.swiglu_alpha))
+            and math.isclose(float(moe.swiglu_limit), expected_limit, rel_tol=0.0, abs_tol=1e-6)
+            and math.isclose(float(moe.swiglu_alpha), expected_alpha, rel_tol=0.0, abs_tol=1e-6)
+            and moe.gu_b_hot is None
+            and moe.dn_b_hot is None
+            for moe in experts
+        ):
+            return None
+
+        # The fused NAX path bypasses the general dispatcher's tensor validation.
+        from fast_shared.xor_trellis_metal import validate_xort_g128_tensors
+        from fast_shared.xort3_metal import validate_xort3_g128_tensors
+
+        all_cold = True
+        all_hot = True
+        for moe in experts:
+            if isinstance(moe.n_hot, bool):
+                return None
+            n_hot = int(moe.n_hot)
+            if not (0 <= n_hot <= num_e):
+                return None
+            e_cold = num_e - n_hot
+            if n_hot > 0:
+                all_cold = False
+                if moe.hot_format != "xort3_g128":
+                    return None
+                try:
+                    gu_e, gu_n, _, gu_2d = validate_xort3_g128_tensors(moe.gu_w_hot, moe.gu_s_hot, K=self.H)
+                    dn_e, dn_n, _, dn_2d = validate_xort3_g128_tensors(moe.dn_w_hot, moe.dn_s_hot, K=self.d_ff)
+                except (TypeError, ValueError):
+                    return None
+                if gu_2d or dn_2d or (gu_e, gu_n) != (n_hot, 2 * self.d_ff) or (dn_e, dn_n) != (n_hot, self.H):
+                    return None
+            else:
+                if str(moe.hot_format).strip().lower() not in ("none", "", "xort3_g128"):
+                    return None
+                if any(t is not None for t in (moe.gu_w_hot, moe.gu_s_hot, moe.dn_w_hot, moe.dn_s_hot)):
+                    return None
+
+            if e_cold > 0:
+                all_hot = False
+                if getattr(moe, "cold_codec", "xort_g128") != "xort_g128":
+                    return None
+                try:
+                    gu_e, gu_n, _, gu_2d = validate_xort_g128_tensors(
+                        moe.gu_xort_packed, moe.gu_xort_meta, K=self.H, L=12
+                    )
+                    dn_e, dn_n, _, dn_2d = validate_xort_g128_tensors(
+                        moe.dn_xort_packed, moe.dn_xort_meta, K=self.d_ff, L=12
+                    )
+                except (TypeError, ValueError):
+                    return None
+                if gu_2d or dn_2d or (gu_e, gu_n) != (e_cold, 2 * self.d_ff) or (dn_e, dn_n) != (e_cold, self.H):
+                    return None
+            else:
+                if any(
+                    t is not None
+                    for t in (moe.gu_xort_packed, moe.gu_xort_meta, moe.dn_xort_packed, moe.dn_xort_meta)
+                ):
+                    return None
+
+        if all_cold:
+            return "xort_l12"
+        if all_hot:
+            return "xort3_l12"
+        return "mixed_xort32_l12"
 
     def _ensure_kernels(self) -> dict[str, Any]:
         if self._kernels is None:
             self._kernels = build_kernels(
                 self.config.to_kernel_spec(
                     moe_hot_threshold=self._moe_hot_threshold,
+                    uniform_xort_l12=getattr(self, "_use_xort_nax", False),
+                    uniform_xort3_l12=getattr(self, "_use_xort3_nax", False),
+                    mixed_xort32_l12=getattr(self, "_use_mixed_xort32_nax", False),
                 ),
                 include_apple10_nax=bool(self._is_m5_nax_moe),
             )
@@ -1416,17 +1885,42 @@ class FastGptOssModel:
         return out
 
     def close(self) -> None:
-        """Release any disk-backed mmap handles held by `_cold_lm_head` and `_mmap_embed`."""
+        """Release disk-backed mmap, cold LM head, offload, and MPP handles (BaseException-safe)."""
         cold = getattr(self, "_cold_lm_head", None)
-        if isinstance(cold, dict):
-            cold_head = cold.get("cold_head")
-            if cold_head is not None and callable(getattr(cold_head, "close", None)):
-                cold_head.close()
         self._cold_lm_head = None
         mmap_emb = getattr(self, "_mmap_embed", None)
-        if mmap_emb is not None and callable(getattr(mmap_emb, "close", None)):
-            mmap_emb.close()
         self._mmap_embed = None
+        pool = getattr(self, "_expert_offload_pool", None)
+        self._expert_offload_pool = None
+        self._last_hf_2d = None
+
+        with contextlib.ExitStack() as stack:
+            nax_cache = getattr(self, "_nax_params_cache", None)
+            if isinstance(nax_cache, dict):
+                stack.callback(nax_cache.clear)
+            pool_close = getattr(pool, "close", None)
+            if callable(pool_close):
+                stack.callback(pool_close)
+            emb_close = getattr(mmap_emb, "close", None)
+            if callable(emb_close):
+                stack.callback(emb_close)
+            if isinstance(cold, dict):
+                cold_head = cold.get("cold_head")
+                close_fn = getattr(cold_head, "close", None)
+                if callable(close_fn):
+                    stack.callback(close_fn)
+            elif cold is not None:
+                close_fn = getattr(cold, "close", None)
+                if callable(close_fn):
+                    stack.callback(close_fn)
+            clear_mpp = getattr(self, "clear_mpp_packed_weights", None)
+            if callable(clear_mpp):
+                stack.callback(clear_mpp)
+            else:
+                mpp_state = getattr(self, "_mpp_state", None)
+                clear_state = getattr(mpp_state, "clear", None)
+                if callable(clear_state):
+                    stack.callback(clear_state)
 
     def __del__(self) -> None:
         try:
@@ -1907,6 +2401,8 @@ class FastGptOssModel:
 
     def _can_use_nax_moe(self, n_tok: int) -> bool:
         """Return True when Apple10 exact-`bfloat` `BK=64` `NAXTile` MoE kernels are compiled and profitable."""
+        if getattr(self, "is_omx_xort", False):
+            return False
         if not getattr(self, "_is_m5_nax_moe", False):
             return False
         kernels = self._kernels
@@ -1922,7 +2418,8 @@ class FastGptOssModel:
             or int(getattr(self, "num_experts_per_tok", 4)) != 4
         ):
             return False
-        bm64_min = int(getattr(self, "_moe_nax_bm64_min_tokens", MOE_NAX_BM64_MIN_TOKENS))
+        default_bm64_min = max(MOE_NAX_BM64_MIN_TOKENS, 6 * int(getattr(self, "num_local_experts", 32)))
+        bm64_min = int(getattr(self, "_moe_nax_bm64_min_tokens", default_bm64_min))
         gu_key = "moe_gu_swiglu_nax_bm64_bn32" if int(n_tok) >= bm64_min else "moe_gu_swiglu_nax_bm32_bn16"
         dn_key = "moe_dn_nax_bm64" if int(n_tok) >= bm64_min else "moe_dn_nax_bm32"
         return (
@@ -1932,6 +2429,43 @@ class FastGptOssModel:
             and "moe_reduce4_resid_bf16" in kernels
         )
 
+    def _default_moe_nax_min_tokens(self) -> int:
+        # Base M5 paired ABBA crossover: E=32 wins at B>=24 (1.15x-1.21x), while E=128 stays faster on
+        # grouped QMV through B=32 (0.78x-0.97x) and crosses over cleanly to NAXTile at B>=48 (0.97x-1.18x).
+        is_xort = (
+            getattr(self, "_use_xort_nax", False)
+            or getattr(self, "_use_xort3_nax", False)
+            or getattr(self, "_use_mixed_xort32_nax", False)
+        )
+        if is_xort and int(getattr(self, "num_local_experts", 32)) >= 128:
+            return max(MOE_NAX_MIN_TOKENS, 48)
+        return MOE_NAX_MIN_TOKENS
+
+    def _nax_nhot_u32(self, n_hot: int) -> Any:
+        import mlx.core as mx
+
+        cache = getattr(self, "_nax_nhot_cache", None)
+        if cache is None:
+            cache = {}
+            self._nax_nhot_cache = cache
+        key = int(n_hot)
+        arr = cache.get(key)
+        if arr is None:
+            if len(cache) >= 256:
+                cache.clear()
+            arr = mx.array([key], dtype=mx.uint32)
+            cache[key] = arr
+        return arr
+
+    def _nax_dummy_u32(self) -> Any:
+        import mlx.core as mx
+
+        arr = getattr(self, "_nax_dummy_u32_arr", None)
+        if arr is None:
+            arr = mx.zeros((1,), dtype=mx.uint32)
+            self._nax_dummy_u32_arr = arr
+        return arr
+
     def _moe_nax_tile(
         self,
         pn_2d: Any,
@@ -1940,19 +2474,87 @@ class FastGptOssModel:
         scores_2d: Any,
         ld: dict[str, Any],
     ) -> Any:
-        """Apply four routed experts using Apple10 matrix tiles for MXFP4 or uniform L12 weights."""
+        """Apply four routed experts using Apple10 matrix tiles for MXFP4, uniform L12, or mixed oMX-XORT32 weights."""
         import mlx.core as mx
 
         n_tok = int(pn_2d.shape[0])
         n_assign = n_tok * 4
-        bm64_min = int(getattr(self, "_moe_nax_bm64_min_tokens", MOE_NAX_BM64_MIN_TOKENS))
+        default_bm64_min = max(MOE_NAX_BM64_MIN_TOKENS, 6 * int(getattr(self, "num_local_experts", 32)))
+        bm64_min = int(getattr(self, "_moe_nax_bm64_min_tokens", default_bm64_min))
         use_bm64 = n_tok >= bm64_min
         bm = 64 if use_bm64 else 32
         gu_key = "moe_gu_swiglu_nax_bm64_bn32" if use_bm64 else "moe_gu_swiglu_nax_bm32_bn16"
         dn_key = "moe_dn_nax_bm64" if use_bm64 else "moe_dn_nax_bm32"
-        gu_w, gu_s = ld["gu_w"], ld["gu_s"]
-        dn_w, dn_s = ld["dn_w"], ld["dn_s"]
-        dtype = mx.bfloat16
+        moe = ld.get("omx_moe")
+        is_mixed = False
+        palette = ()
+        if moe is None:
+            gu_w, gu_s = ld["gu_w"], ld["gu_s"]
+            dn_w, dn_s = ld["dn_w"], ld["dn_s"]
+            gu_bias, dn_bias = ld["gu_bias"], ld["dn_bias"]
+            dtype = mx.bfloat16
+        else:
+            if moe.gu_bias is None or moe.dn_bias is None:
+                raise ValueError("XORT NAXTile requires non-None moe.gu_bias and moe.dn_bias")
+            cfg = getattr(self, "config", None)
+            expected_limit = float(cfg.swiglu_limit) if cfg is not None else 7.0
+            expected_alpha = float(cfg.swiglu_alpha) if cfg is not None else 1.702
+            if not (
+                math.isfinite(float(moe.swiglu_limit))
+                and math.isfinite(float(moe.swiglu_alpha))
+                and math.isclose(float(moe.swiglu_limit), expected_limit, rel_tol=0.0, abs_tol=1e-6)
+                and math.isclose(float(moe.swiglu_alpha), expected_alpha, rel_tol=0.0, abs_tol=1e-6)
+            ):
+                raise ValueError(
+                    f"XORT NAXTile swiglu_limit/alpha mismatch: "
+                    f"moe=({moe.swiglu_limit}, {moe.swiglu_alpha}) vs expected=({expected_limit}, {expected_alpha})"
+                )
+            gu_bias, dn_bias = moe.gu_bias, moe.dn_bias
+            if getattr(self, "_use_mixed_xort32_nax", False):
+                from fast_shared.xor_trellis_metal import _get_pal256_f16_dev
+                from fast_shared.xort3_metal import _get_pal1024_f16_dev
+
+                if isinstance(moe.n_hot, bool) or not (0 <= int(moe.n_hot) <= int(self.num_local_experts)):
+                    raise ValueError(f"Mixed XORT32 NAXTile invalid n_hot={moe.n_hot!r} for E={self.num_local_experts}")
+                n_hot = int(moe.n_hot)
+                e_cold = int(self.num_local_experts) - n_hot
+                if n_hot > 0 and any(t is None for t in (moe.gu_w_hot, moe.gu_s_hot, moe.dn_w_hot, moe.dn_s_hot)):
+                    raise ValueError(f"Mixed XORT32 NAXTile missing hot tensors for n_hot={n_hot}")
+                if e_cold > 0 and any(
+                    t is None for t in (moe.gu_xort_packed, moe.gu_xort_meta, moe.dn_xort_packed, moe.dn_xort_meta)
+                ):
+                    raise ValueError(f"Mixed XORT32 NAXTile missing cold tensors for e_cold={e_cold}")
+                is_mixed = True
+                gu_key += "_mixed_xort32_l12"
+                dn_key += "_mixed_xort32_l12"
+                dummy = self._nax_dummy_u32()
+                nh_arr = self._nax_nhot_u32(n_hot)
+                pal3 = _get_pal1024_f16_dev(mx)
+                pal2 = _get_pal256_f16_dev(mx)
+                wh_gu = moe.gu_w_hot if moe.gu_w_hot is not None else dummy
+                sh_gu = moe.gu_s_hot if moe.gu_s_hot is not None else dummy
+                wc_gu = moe.gu_xort_packed if moe.gu_xort_packed is not None else dummy
+                sc_gu = moe.gu_xort_meta if moe.gu_xort_meta is not None else dummy
+                wh_dn = moe.dn_w_hot if moe.dn_w_hot is not None else dummy
+                sh_dn = moe.dn_s_hot if moe.dn_s_hot is not None else dummy
+                wc_dn = moe.dn_xort_packed if moe.dn_xort_packed is not None else dummy
+                sc_dn = moe.dn_xort_meta if moe.dn_xort_meta is not None else dummy
+                dtype = mx.float16
+            elif getattr(self, "_use_xort3_nax", False):
+                from fast_shared.xort3_metal import _get_pal1024_f16_dev
+
+                gu_key += "_xort3_l12"
+                dn_key += "_xort3_l12"
+                gu_w, gu_s = moe.gu_w_hot, moe.gu_s_hot
+                dn_w, dn_s = moe.dn_w_hot, moe.dn_s_hot
+                palette = (_get_pal1024_f16_dev(mx),)
+                dtype = mx.float16
+            else:
+                gu_key += "_xort_l12"
+                dn_key += "_xort_l12"
+                gu_w, gu_s = moe.gu_xort_packed, moe.gu_xort_meta
+                dn_w, dn_s = moe.dn_xort_packed, moe.dn_xort_meta
+                dtype = mx.float16
         gu_bn_eff = 32 if use_bm64 else 16
         gu_threads = 128 if use_bm64 else 64
         max_t = max_nax_tiles(n_assign, self.num_local_experts, bm)
@@ -1971,15 +2573,23 @@ class FastGptOssModel:
             output_shapes=[(n_assign,), (n_assign,), (n_assign,), (max_t * 3,), (1,)],
             output_dtypes=[mx.uint32, mx.uint32, mx.float32, mx.uint32, mx.uint32],
         )
+        if is_mixed:
+            gu_in = [x, tok_idx, wh_gu, sh_gu, wc_gu, sc_gu, gu_bias, tile_meta, tile_cnt, nh_arr, pal3, pal2]
+        else:
+            gu_in = [x, tok_idx, gu_w, gu_s, gu_bias, tile_meta, tile_cnt, *palette]
         mid = kernels[gu_key](
-            inputs=[x, tok_idx, gu_w, gu_s, ld["gu_bias"], tile_meta, tile_cnt],
+            inputs=gu_in,
             grid=(((self.d_ff + gu_bn_eff - 1) // gu_bn_eff) * gu_threads, max_t, 1),
             threadgroup=(gu_threads, 1, 1),
             output_shapes=[(n_assign, self.d_ff)],
             output_dtypes=[dtype],
         )[0]
+        if is_mixed:
+            dn_in = [mid, slot_idx, rweights, wh_dn, sh_dn, wc_dn, sc_dn, dn_bias, tile_meta, tile_cnt, nh_arr, pal3, pal2]
+        else:
+            dn_in = [mid, slot_idx, rweights, dn_w, dn_s, dn_bias, tile_meta, tile_cnt, *palette]
         y_slots = kernels[dn_key](  # guard: allow-fp32
-            inputs=[mid, slot_idx, rweights, dn_w, dn_s, ld["dn_bias"], tile_meta, tile_cnt],
+            inputs=dn_in,
             grid=(((self.H + 63) // 64) * 128, max_t, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(n_tok, 4, self.H)],
@@ -2006,6 +2616,64 @@ class FastGptOssModel:
         import mlx.core as mx
 
         n_tok = int(pn_2d.shape[0])
+        omx_moe = ld.get("omx_moe")
+        if omx_moe is not None:
+            use_nax = (
+                getattr(self, "_use_xort_nax", False)
+                or getattr(self, "_use_xort3_nax", False)
+                or getattr(self, "_use_mixed_xort32_nax", False)
+            )
+            min_nax_tok = int(getattr(self, "_moe_nax_min_tokens", self._default_moe_nax_min_tokens()))
+            if use_nax and self._kernels is not None and n_tok >= min_nax_tok:
+                # Limit routed intermediates on very long prompts.
+                outputs = [
+                    self._moe_nax_tile(pn_2d[i:i + 1024], h_2d[i:i + 1024],
+                                       inds_2d[i:i + 1024], scores_2d[i:i + 1024], ld)
+                    for i in range(0, n_tok, 1024)
+                ]
+                return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
+            window_chunk = 128
+            if n_tok > window_chunk and getattr(self, "_use_xort_windowed_prefill", False):
+                from fast_shared.moe_xort_mixed_metal import resolve_prefill_dequant_min_m
+
+                # Very short trailing windows use the decode kernels in the reference.
+                eff_min_m = resolve_prefill_dequant_min_m(
+                    None,
+                    e_cold=self.num_local_experts,
+                    top_k=self.num_experts_per_tok,
+                    n_hot=0,
+                )
+                tail = n_tok % window_chunk
+                wide_end = n_tok - tail if 0 < tail < eff_min_m else n_tok
+                outputs = []
+                for start in range(0, wide_end, 1024):
+                    span = slice(start, min(start + 1024, wide_end))
+                    outputs.append(omx_moe(pn_2d[span], inds_2d[span], scores_2d[span],
+                                           residual=h_2d[span], prefill_routing_window=window_chunk,
+                                           prefill_dequant_min_m=eff_min_m))
+                if wide_end < n_tok:
+                    outputs.append(omx_moe(pn_2d[wide_end:], inds_2d[wide_end:],
+                                           scores_2d[wide_end:], residual=h_2d[wide_end:],
+                                           prefill_dequant_min_m=eff_min_m))
+                return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
+            omx_chunk = 1024
+            if n_tok <= omx_chunk:
+                top_k = int(getattr(self, "num_experts_per_tok", 4))
+                if 2 <= n_tok and n_tok * top_k <= 256:
+                    return omx_moe(pn_2d, inds_2d, scores_2d, residual=h_2d, group_decode_tasks=True)
+                return omx_moe(pn_2d, inds_2d, scores_2d, residual=h_2d)
+            outs_omx: list[Any] = []
+            for s0 in range(0, n_tok, omx_chunk):
+                s1 = min(n_tok, s0 + omx_chunk)
+                outs_omx.append(
+                    omx_moe(
+                        pn_2d[s0:s1],
+                        inds_2d[s0:s1],
+                        scores_2d[s0:s1],
+                        residual=h_2d[s0:s1],
+                    )
+                )
+            return mx.concatenate(outs_omx, axis=0)
 
         if self._kernels is None:
             return self._moe_gather_qmm_nax(pn_2d, h_2d, inds_2d, scores_2d, ld)
@@ -2031,6 +2699,40 @@ class FastGptOssModel:
             )
         return mx.concatenate(outs, axis=0)
 
+    def _get_rope_w_u32(self) -> Any:
+        w = getattr(self, "rope_w_u32", None)
+        if w is None:
+            cfg = getattr(self, "config", None)
+            if cfg is not None and all(
+                hasattr(cfg, attr)
+                for attr in (
+                    "head_dim",
+                    "rope_theta",
+                    "rope_factor",
+                    "rope_orig_ctx",
+                    "rope_beta_fast",
+                    "rope_beta_slow",
+                )
+            ):
+                _, w, _ = make_yarn_rope_q064(
+                    dims=int(getattr(self, "hd", cfg.head_dim)),
+                    base=float(cfg.rope_theta),
+                    factor=float(cfg.rope_factor),
+                    orig_ctx=int(cfg.rope_orig_ctx),
+                    beta_fast=float(cfg.rope_beta_fast),
+                    beta_slow=float(cfg.rope_beta_slow),
+                )
+            else:
+                import mlx.core as mx
+                from fast_shared.rope_q064 import build_rope_q064_table
+
+                freqs_f64 = np.asarray(self.rope_freqs, dtype=np.float64)
+                inv_f64 = np.where(freqs_f64 != 0.0, 1.0 / freqs_f64, 0.0)
+                _, w_u32_np = build_rope_q064_table(inv_f64, exact_decimal=True)
+                w = mx.array(w_u32_np, dtype=mx.uint32)
+            self.rope_w_u32 = w
+        return w
+
     def _apply_rope(self, q: Any, k: Any, offset: int) -> tuple[Any, Any]:
         import mlx.core as mx
 
@@ -2048,7 +2750,7 @@ class FastGptOssModel:
     def _resolve_b1_kv_mode(self, max_full_len: int, kv_mode: str = "auto") -> str:
         mode = str(kv_mode).strip().lower()
         if mode == "auto":
-            return "fp16"
+            return "q4_quarot" if (self.is_omx_xort and int(max_full_len) >= 32768) else "fp16"
         if mode in ("fp16", "bf16", "none", "off", "false", "0"):
             return "fp16"
         if mode in ("q4_quarot", "q4", "quarot", "kv_q4", "kv_q4_quarot"):
@@ -2343,11 +3045,20 @@ class FastGptOssModel:
                     h = self._add_resid_bf16_c(h, o_out)
 
                     pn, inds, scores = self._route_f32(h, ld)
-                    exp_ids = inds[0].astype(mx.uint32)
-                    gu = gmm(pn.reshape(1, 1, 1, self.H), ld["gu_w"], ld["gu_s"], None, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
-                    act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(4, 1, 1, self.d_ff)
-                    dn = gmm(act, ld["dn_w"], ld["dn_s"], None, lhs_indices=self._lidx4, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
-                    h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
+                    omx_moe = ld.get("omx_moe")
+                    if omx_moe is not None:
+                        h = omx_moe(
+                            pn.reshape(1, self.H),
+                            inds.reshape(1, self.num_experts_per_tok),
+                            scores.reshape(1, self.num_experts_per_tok),
+                            residual=h.reshape(1, self.H),
+                        ).reshape(1, 1, self.H)
+                    else:
+                        exp_ids = inds[0].astype(mx.uint32)
+                        gu = gmm(pn.reshape(1, 1, 1, self.H), ld["gu_w"], ld["gu_s"], None, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
+                        act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(4, 1, 1, self.d_ff)
+                        dn = gmm(act, ld["dn_w"], ld["dn_s"], None, lhs_indices=self._lidx4, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
+                        h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
 
                 hf = self.rms_f16(h, self.final_norm)
                 self._last_hf_2d = hf.reshape(-1, self.H)
@@ -2414,34 +3125,43 @@ class FastGptOssModel:
                 h = self._add_resid_bf16_c(h, o_out)
 
                 pn, inds, scores = self._route_f32(h, ld)
-                exp_ids = inds[0].astype(mx.uint32)
-                gu = mx.gather_qmm(  # guard: allow-lhs-indices guard: allow-unsorted-qmm
-                    pn.reshape(1, 1, 1, self.H),
-                    ld["gu_w"],
-                    ld["gu_s"],
-                    None,
-                    rhs_indices=exp_ids,
-                    transpose=True,
-                    group_size=32,
-                    bits=4,
-                    mode="mxfp4",
-                )
-                act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(
-                    4, 1, 1, self.d_ff
-                )
-                dn = mx.gather_qmm(  # guard: allow-unsorted-qmm
-                    act,
-                    ld["dn_w"],
-                    ld["dn_s"],
-                    None,
-                    lhs_indices=self._lidx4,
-                    rhs_indices=exp_ids,
-                    transpose=True,
-                    group_size=32,
-                    bits=4,
-                    mode="mxfp4",
-                )
-                h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
+                omx_moe = ld.get("omx_moe")
+                if omx_moe is not None:
+                    h = omx_moe(
+                        pn.reshape(1, self.H),
+                        inds.reshape(1, self.num_experts_per_tok),
+                        scores.reshape(1, self.num_experts_per_tok),
+                        residual=h.reshape(1, self.H),
+                    ).reshape(1, 1, self.H)
+                else:
+                    exp_ids = inds[0].astype(mx.uint32)
+                    gu = mx.gather_qmm(  # guard: allow-lhs-indices guard: allow-unsorted-qmm
+                        pn.reshape(1, 1, 1, self.H),
+                        ld["gu_w"],
+                        ld["gu_s"],
+                        None,
+                        rhs_indices=exp_ids,
+                        transpose=True,
+                        group_size=32,
+                        bits=4,
+                        mode="mxfp4",
+                    )
+                    act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(
+                        4, 1, 1, self.d_ff
+                    )
+                    dn = mx.gather_qmm(  # guard: allow-unsorted-qmm
+                        act,
+                        ld["dn_w"],
+                        ld["dn_s"],
+                        None,
+                        lhs_indices=self._lidx4,
+                        rhs_indices=exp_ids,
+                        transpose=True,
+                        group_size=32,
+                        bits=4,
+                        mode="mxfp4",
+                    )
+                    h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
 
             hf = self.rms_f16(h, self.final_norm)
             self._last_hf_2d = hf.reshape(-1, self.H)
@@ -2466,22 +3186,105 @@ class FastGptOssModel:
 
         # Multi-chunk prefill (`l_seq > eff_chunk`): keeps SWA-128 mask <= [1024, 1152] (<= 4.5 MiB)
         # and UMA-gates deferred BF16 sealing on Q4 QuantizedKVCache full-attention layers.
-        qcache_layers = [lc["qcache"] for lc in cache if lc.get("qcache") is not None]
-        started_defer: list[Any] = []
-        if qcache_layers:
-            from fast_shared.kv_quant import should_defer_seal_bf16_kv
+        qcache_entries = [(lc, lc["qcache"]) for lc in cache if lc.get("qcache") is not None]
+        started_defer: list[tuple[dict[str, Any], Any]] = []
+        bf16_kv_bytes = 0
+        base_pos_by_layer = [int(lc["pos"]) for lc in cache]
+        base_q_off_by_id = {id(qc): int(qc.offset) for _, qc in qcache_entries}
+        had_sparse_by_id = {id(qc): (getattr(qc, "_sparse", None) is not None) for _, qc in qcache_entries}
+        swa_backup: dict[int, dict[str, Any]] | None = None
 
-            cur_pos = int(cache[0]["pos"]) if cache else 0
-            exp_total = cur_pos + l_seq
-            bf16_kv_bytes = len(qcache_layers) * 2 * self.n_kv * exp_total * self.hd * 2
-            if should_defer_seal_bf16_kv(bf16_kv_bytes):
-                for qc in qcache_layers:
-                    if not qc.defer_seal_active and qc.begin_deferred_prefill(expected_total_tokens=exp_total):
-                        started_defer.append(qc)
+        def _maybe_clear_defer_cache() -> None:
+            if (
+                bf16_kv_bytes >= _DEFER_SEAL_CLEAR_CACHE_MIN_BYTES
+                and callable(getattr(mx, "clear_cache", None))
+            ):
+                mx.clear_cache()
+
+        def _restore_non_defer_qcaches() -> None:
+            started_ids = {id(qc) for _, qc in started_defer}
+            for lc, qc in qcache_entries:
+                if id(qc) in started_ids:
+                    continue
+                base_off = base_q_off_by_id[id(qc)]
+                try:
+                    if int(qc.offset) > base_off:
+                        qc.rewind_to(base_off)
+                        if getattr(qc, "is_placement_sparse", False) and getattr(qc, "_sparse", None) is not None:
+                            try:
+                                keep_toks = (
+                                    int(qc.n_sealed)
+                                    if getattr(qc, "has_bf16_window", True)
+                                    else max(0, int(qc.offset) - int(getattr(qc, "shared_prefix_len", 0)))
+                                )
+                                if not had_sparse_by_id.get(id(qc), False) and keep_toks == 0:
+                                    qc._sparse.close()
+                                    qc._sparse = None
+                                    set_packed = getattr(qc, "_set_packed", None)
+                                    if callable(set_packed):
+                                        set_packed((None,) * 6)
+                                else:
+                                    _unmap_sparse_trailing_pages(qc._sparse.planes, keep_toks)
+                                    set_packed = getattr(qc, "_set_packed", None)
+                                    arrays_fn = getattr(qc._sparse, "arrays", None)
+                                    if callable(set_packed) and callable(arrays_fn):
+                                        set_packed(arrays_fn())
+                            except Exception:
+                                pass
+                        elif (
+                            base_off == int(getattr(qc, "shared_prefix_len", 0))
+                            and int(getattr(qc, "sink_len", 0)) == 0
+                            and int(getattr(qc, "n_sealed", 0)) == 0
+                            and int(getattr(qc, "hot_len", 0)) == 0
+                        ):
+                            if hasattr(qc, "k_sink"):
+                                qc.k_sink = qc.v_sink = qc.k_hot = qc.v_hot = None
+                            set_packed = getattr(qc, "_set_packed", None)
+                            if callable(set_packed):
+                                set_packed((None,) * 6)
+                finally:
+                    lc["pos"] = int(qc.offset)
+
+        def _restore_non_qcache_layers() -> None:
+            swa_eval: list[Any] = []
+            for li, lc in enumerate(cache):
+                if lc.get("qcache") is not None:
+                    continue
+                if lc.get("is_full", False):
+                    lc["pos"] = base_pos_by_layer[li]
+                    continue
+                if swa_backup is None:
+                    continue
+                bk = swa_backup.get(li)
+                if bk is None:
+                    continue
+                bk_pos = int(bk["pos"])
+                v_len = int(bk["valid"])
+                if v_len > 0 and bk["k_chrono"] is not None and bk["v_chrono"] is not None:
+                    lc["k"][:, :, :v_len, :] = bk["k_chrono"]
+                    lc["v"][:, :, :v_len, :] = bk["v_chrono"]
+                    swa_eval.extend((lc["k"], lc["v"]))
+                lc["pos"] = bk_pos
+                lc["idx"] = v_len
+            if swa_eval:
+                mx.eval(*swa_eval)  # guard: allow-eval
 
         all_logits: list[Any] = []
         final_logits: Any = None
+        out_logits: Any = None
         try:
+            if qcache_entries:
+                from fast_shared.kv_quant import should_defer_seal_bf16_kv
+
+                cur_pos = int(cache[0]["pos"]) if cache else 0
+                exp_total = cur_pos + l_seq
+                bf16_kv_bytes = len(qcache_entries) * 2 * self.n_kv * exp_total * self.hd * 2
+                if should_defer_seal_bf16_kv(bf16_kv_bytes):
+                    for lc, qc in qcache_entries:
+                        if not qc.defer_seal_active and qc.begin_deferred_prefill(expected_total_tokens=exp_total):
+                            started_defer.append((lc, qc))
+            swa_backup = snapshot_b1_swa_slots(cache)
+
             for s0 in range(0, l_seq, eff_chunk):
                 s1 = min(l_seq, s0 + eff_chunk)
                 is_last_chunk = s1 == l_seq
@@ -2525,13 +3328,178 @@ class FastGptOssModel:
                     all_logits.append(lg)
                 elif is_last_chunk:
                     final_logits = lg
-        finally:
-            for qc in started_defer:
-                qc.seal_deferred_prefill()
 
-        if not last_only:
-            return mx.concatenate(all_logits, axis=1)
-        return final_logits
+            out_logits = mx.concatenate(all_logits, axis=1) if not last_only else final_logits
+            if started_defer and out_logits is not None and isinstance(out_logits, mx.array):
+                mx.eval(out_logits)  # guard: allow-eval
+        except BaseException:
+            try:
+                for lc, qc in started_defer:
+                    try:
+                        qc.discard_deferred_prefill()
+                    except Exception:
+                        pass
+                    finally:
+                        lc["pos"] = int(qc.offset)
+            finally:
+                try:
+                    try:
+                        _restore_non_defer_qcaches()
+                    finally:
+                        _restore_non_qcache_layers()
+                finally:
+                    if started_defer:
+                        _maybe_clear_defer_cache()
+            raise
+
+        if started_defer:
+            pre_seal_states: list[
+                tuple[
+                    dict[str, Any],
+                    Any,
+                    int,
+                    int,
+                    int,
+                    int,
+                    Any,
+                    bool,
+                    tuple[Any, Any] | None,
+                    tuple[Any, Any] | None,
+                ]
+            ] = []
+            try:
+                for lc, qc in started_defer:
+                    prev_off = int(qc._defer_base_offset) if qc.defer_seal_active else int(qc.offset)
+                    prev_sink = int(qc.sink_len)
+                    prev_sealed = int(qc.n_sealed)
+                    prev_hot = int(qc.hot_len)
+                    hot_bk: tuple[Any, Any] | None = None
+                    if qc.has_bf16_window and prev_hot > 0 and qc.k_hot is not None and qc.v_hot is not None:
+                        hot_bk = (
+                            mx.contiguous(qc.k_hot[:, :, :prev_hot, :]),
+                            mx.contiguous(qc.v_hot[:, :, :prev_hot, :]),
+                        )
+                    sink_bk: tuple[Any, Any] | None = None
+                    if (
+                        qc.has_bf16_window
+                        and 0 < prev_sink < qc._effective_local_n_sinks()
+                        and qc.k_sink is not None
+                        and qc.v_sink is not None
+                    ):
+                        sink_bk = (
+                            mx.contiguous(qc.k_sink[:, :, :prev_sink, :]),
+                            mx.contiguous(qc.v_sink[:, :, :prev_sink, :]),
+                        )
+                    pre_seal_states.append(
+                        (
+                            lc,
+                            qc,
+                            prev_off,
+                            prev_sink,
+                            prev_sealed,
+                            prev_hot,
+                            qc._last_seal_backup,
+                            qc._sparse is not None,
+                            hot_bk,
+                            sink_bk,
+                        )
+                    )
+                for _, qc in started_defer:
+                    qc.seal_deferred_prefill()
+            except BaseException:
+                try:
+                    try:
+                        for lc, qc in started_defer:
+                            try:
+                                qc.discard_deferred_prefill()
+                            except Exception:
+                                pass
+                            finally:
+                                lc["pos"] = int(qc.offset)
+                    finally:
+                        for (
+                            lc,
+                            qc,
+                            prev_off,
+                            prev_sink,
+                            prev_sealed,
+                            prev_hot,
+                            prev_backup,
+                            had_sparse,
+                            hot_bk,
+                            sink_bk,
+                        ) in pre_seal_states:
+                            if getattr(qc, "is_placement_sparse", False) and getattr(qc, "_sparse", None) is not None:
+                                try:
+                                    keep_toks = (
+                                        prev_sealed
+                                        if getattr(qc, "has_bf16_window", True)
+                                        else max(0, prev_off - int(getattr(qc, "shared_prefix_len", 0)))
+                                    )
+                                    if not had_sparse and keep_toks == 0:
+                                        qc._sparse.close()
+                                        qc._sparse = None
+                                        qc._set_packed((None,) * 6)
+                                    else:
+                                        _unmap_sparse_trailing_pages(qc._sparse.planes, keep_toks)
+                                        set_packed = getattr(qc, "_set_packed", None)
+                                        arrays_fn = getattr(qc._sparse, "arrays", None)
+                                        if callable(set_packed) and callable(arrays_fn):
+                                            set_packed(arrays_fn())
+                                except Exception:
+                                    pass
+                            qc.sink_len = prev_sink
+                            qc.n_sealed = prev_sealed
+                            qc.hot_len = prev_hot
+                            qc.offset = prev_off
+                            qc._last_seal_backup = prev_backup
+                            lc["pos"] = prev_off
+                            if prev_sink == 0 and prev_sealed == 0 and prev_hot == 0:
+                                qc.k_sink = qc.v_sink = qc.k_hot = qc.v_hot = None
+                                if (
+                                    prev_off == int(getattr(qc, "shared_prefix_len", 0))
+                                    and not getattr(qc, "is_placement_sparse", False)
+                                ):
+                                    set_packed = getattr(qc, "_set_packed", None)
+                                    if callable(set_packed):
+                                        set_packed((None,) * 6)
+                            else:
+                                if prev_hot == 0:
+                                    qc.k_hot = qc.v_hot = None
+                                elif hot_bk is not None:
+                                    if (
+                                        qc.k_hot is not None
+                                        and qc.v_hot is not None
+                                        and int(qc.k_hot.shape[2]) >= prev_hot
+                                    ):
+                                        qc.k_hot[:, :, :prev_hot, :] = hot_bk[0]
+                                        qc.v_hot[:, :, :prev_hot, :] = hot_bk[1]
+                                    else:
+                                        qc.k_hot, qc.v_hot = hot_bk
+                                if prev_sink == 0:
+                                    qc.k_sink = qc.v_sink = None
+                                elif sink_bk is not None:
+                                    if (
+                                        qc.k_sink is not None
+                                        and qc.v_sink is not None
+                                        and int(qc.k_sink.shape[2]) >= prev_sink
+                                    ):
+                                        qc.k_sink[:, :, :prev_sink, :] = sink_bk[0]
+                                        qc.v_sink[:, :, :prev_sink, :] = sink_bk[1]
+                                    else:
+                                        qc.k_sink, qc.v_sink = sink_bk
+                finally:
+                    try:
+                        try:
+                            _restore_non_defer_qcaches()
+                        finally:
+                            _restore_non_qcache_layers()
+                    finally:
+                        _maybe_clear_defer_cache()
+                raise
+            _maybe_clear_defer_cache()
+
+        return out_logits
 
     # ------------------------------------------------------------------
     # Shared Prefix + Hydragen v2 + Zero-Sync Hybrid Metal 4 MoE Batch
@@ -3337,6 +4305,28 @@ class FastGptOssModel:
         n_heads_tot = self.n_q + self.n_kv
         last_layer_idx = self.num_layers - 1
 
+        use_xort_nax = (
+            getattr(self, "_use_xort_nax", False)
+            or getattr(self, "_use_xort3_nax", False)
+            or getattr(self, "_use_mixed_xort32_nax", False)
+        )
+        min_nax_tok = int(getattr(self, "_moe_nax_min_tokens", self._default_moe_nax_min_tokens()))
+        nax_active_batch = bool(use_xort_nax and self._kernels is not None and b_sz >= min_nax_tok)
+        m_tasks = b_sz * int(getattr(self, "num_experts_per_tok", 4))
+        group_decode_tasks = (
+            bool(getattr(self, "is_omx_xort", False))
+            and bool(self.layers)
+            and (not nax_active_batch)
+            and 2 <= b_sz
+            and m_tasks <= 256
+            and all(
+                (moe := layer.get("omx_moe")) is not None
+                and moe.L == 12
+                and getattr(moe, "cold_codec", "xort_g128") == "xort_g128"
+                and moe.gu_layout == "split"
+                for layer in self.layers
+            )
+        )
         for li, ld in enumerate(self.layers):
             bc_l = batch_cache["layers"][li]
             xn = self.rms_f16(h, ld["in_ln"])
@@ -3352,7 +4342,7 @@ class FastGptOssModel:
             )
 
             q, k, v = self.kernels["yarn_rope_split_b"](
-                inputs=[qkv, rope_pos_arr, self.rope_freqs, self.mscale_arr],
+                inputs=[qkv, rope_pos_arr, self._get_rope_w_u32(), self.mscale_arr],
                 grid=(n_heads_tot * 32, b_sz, 1),
                 threadgroup=(32, 1, 1),
                 output_shapes=[(b_sz, self.n_q, self.hd), (b_sz, self.n_kv, 1, self.hd), (b_sz, self.n_kv, 1, self.hd)],
@@ -3419,7 +4409,17 @@ class FastGptOssModel:
             h = self._add_resid_bf16_c(h, o_out)
 
             pn, inds, scores = self._route_f32(h, ld)
-            h = self._moe_forward(pn, h, inds, scores, ld)
+            if group_decode_tasks:
+                h = ld["omx_moe"](
+                    pn,
+                    inds,
+                    scores,
+                    residual=h,
+                    group_decode_tasks=True,
+                    fused_gu_max_m=max(64, m_tasks),
+                )
+            else:
+                h = self._moe_forward(pn, h, inds, scores, ld)
 
         batch_cache["dec_cnt"] = dec_cnt + 1
         batch_cache["swa_write"] = swa_write + 1
@@ -3531,8 +4531,11 @@ __all__ = [
     "infer_affine_quant_spec",
     "make_yarn_rope",
     "make_yarn_rope_np",
+    "make_yarn_rope_q064",
+    "make_yarn_rope_q064_np",
     "pack_gpt_oss_layer_tensors",
     "prune_lm_head_tensors",
     "rewind_b1_cache",
     "snapshot_b1_swa_slots",
+    "validate_omx_xort_metadata",
 ]

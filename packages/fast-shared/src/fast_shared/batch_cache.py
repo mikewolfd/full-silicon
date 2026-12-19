@@ -25,7 +25,7 @@ from typing import Any
 from .batch_identity import digest
 from .gpu_queue import acquire_exclusive_fd
 from .batch_journal import JournalError, _private_fd, _sync_dir
-from .batch_resident import GEMMA as GEMMA, _runtime_files
+from .batch_resident import GEMMA, _runtime_files
 from .batch_templates import DEFAULT_TEMPLATE, WorkerTemplate, resolve_template, template_for_factory
 
 _ROOT = ".batch-prefix"

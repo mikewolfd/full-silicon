@@ -1,4 +1,4 @@
-"""CPU regression tests for O(K) candidate fallback wiring in fast-gemma4 speculative."""
+"""CPU regression tests for O(K) candidate fallback wiring in fast-gemma4 speculative (`fs-9pxn`)."""
 
 from __future__ import annotations
 

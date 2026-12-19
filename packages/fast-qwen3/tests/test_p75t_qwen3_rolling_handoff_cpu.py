@@ -1,4 +1,4 @@
-"""Pure-CPU verification suite for Part A (`fast-qwen3` `B=1` straggler handoff & `tail_ff_drain`)."""
+"""Pure-CPU verification suite for `fs-p75t` Part A (`fast-qwen3` `B=1` straggler handoff & `tail_ff_drain`)."""
 
 from __future__ import annotations
 
@@ -62,10 +62,10 @@ def _build_tiny_engine(tmp_path: Path, *, seed: int = 11) -> tuple[FastQwen3Engi
 
 
 def test_extract_b1_cache_detaches_gdn_and_kv_zero_ulp(tmp_path: Path) -> None:
-    """Verify `RollingHybridCache.extract_b1_cache` extracts detached 0.0-ULP GDN (`fp32` & `int8_blk32`) + BF16 KV (with & without shared prefix)."""
+    """Verify `RollingHybridCache.extract_b1_cache` extracts detached 0.0-ULP GDN (`fp32` & `int8_ef4`) + BF16 KV (with & without shared prefix)."""
     eng, model, _ = _build_tiny_engine(tmp_path, seed=13)
     try:
-        for mode in ("fp32", "int8_blk32"):
+        for mode in ("fp32", "int8_ef4"):
             rc = RollingHybridCache(model, b_slots=3, cap=64, gdn_state_mode=mode)
             prompts = [[10, 11, 12, 13], [20, 21, 22, 23, 24, 25], [30, 31, 32]]
             rc.prefill_slots([0, 1, 2], prompts, prefill_chunk_size=16)
@@ -166,8 +166,12 @@ def test_forward_hidden_rolling_multitoken_rope_and_exact_order(tmp_path: Path) 
         )
         assert h_ref is not None
         mx.eval(h_ref, h_chk)
-        diff = float(mx.max(mx.abs(h_chk[0, -1].astype(mx.float32) - h_ref[0, 0].astype(mx.float32))).item())
-        assert diff < 2e-2, f"multi-token rolling drain drifted from T=1 by {diff}"
+        abs_diff = mx.abs(h_chk[0, -1].astype(mx.float32) - h_ref[0, 0].astype(mx.float32))
+        diff = float(mx.max(abs_diff).item())
+        mean_diff = float(mx.mean(abs_diff).item())
+        # Output is BF16 with |h| ~ 3.1 (1 BF16 ULP = 0.015625); allow <= 2 BF16 ULPs across Apple9/Apple10 SME2.
+        assert diff <= 0.03125, f"multi-token rolling drain drifted from T=1 by {diff}"
+        assert mean_diff < 1e-2, f"multi-token rolling drain mean drift {mean_diff}"
     finally:
         eng.close()
 
@@ -216,8 +220,26 @@ def test_tail_ff_drain_reduces_steps_with_exact_parity(tmp_path: Path) -> None:
             gdn_state_mode="fp32",
             tail_ff_max_b=0,
             b1_mtp_handoff=False,
+            ff_coalesce_max_tokens=1,
         )
         drain_items, drain_stats = run_qwen3_decode_rolling(
+            model,
+            tok,
+            encoded,
+            grams,
+            schs,
+            eng._finalize_item,
+            eng._select_tokens_from_hidden,
+            B_slots=2,
+            Cap=384,
+            max_tokens=160,
+            temperature=0.0,
+            gdn_state_mode="fp32",
+            tail_ff_max_b=2,
+            b1_mtp_handoff=False,
+            ff_coalesce_max_tokens=1,
+        )
+        coal_items, coal_stats = run_qwen3_decode_rolling(
             model,
             tok,
             encoded,
@@ -237,11 +259,18 @@ def test_tail_ff_drain_reduces_steps_with_exact_parity(tmp_path: Path) -> None:
         assert drain_stats["tail_drains"] >= 1
         assert drain_stats["tail_drained_tokens"] >= 2
         assert drain_stats["llm_steps"] < base_stats["llm_steps"]
-        for i, (b_it, d_it) in enumerate(zip(base_items, drain_items)):
+        assert coal_stats["ff_coalesced_steps"] >= 1
+        assert coal_stats["tail_drains"] == 0
+        assert coal_stats["llm_steps"] < drain_stats["llm_steps"]
+        for i, (b_it, d_it, c_it) in enumerate(zip(base_items, drain_items, coal_items)):
             assert _sha_tokens(d_it.token_ids) == _sha_tokens(b_it.token_ids), (
                 f"doc {i} parity mismatch: base={b_it.token_ids} vs drain={d_it.token_ids}"
             )
+            assert _sha_tokens(c_it.token_ids) == _sha_tokens(b_it.token_ids), (
+                f"doc {i} coalesced parity mismatch: base={b_it.token_ids} vs coal={c_it.token_ids}"
+            )
             assert d_it.valid_schema is True
+            assert c_it.valid_schema is True
     finally:
         eng.close()
 
@@ -636,6 +665,83 @@ def test_engine_rolling_handoff_and_tree_uma_tightening(tmp_path: Path) -> None:
         assert res_base.stats.get("b1_handoffs") == 0
         for i in range(4):
             assert _sha_tokens(res_roll.items[i].token_ids) == _sha_tokens(res_base.items[i].token_ids)
+    finally:
+        eng.close()
+
+
+def test_b1_handoff_int8_ef4_shared_prefix_parity(tmp_path: Path) -> None:
+    """Verify `int8_ef4` + `shared_prefix_cache` sole-slot B=1 handoff matches rolling baseline `100%` SHA-256."""
+    tok = _make_tiny_byte_tokenizer(tmp_path)
+    cfg = _small_dense_cfg(vocab_size=tok.vocab_size, tie=True)
+    w = _make_synthetic_qwen3_weights(cfg, seed=41)
+    model = FastQwen3Model(cfg, w, enable_fusion=True)
+    eng = FastQwen3Engine(model=model, tokenizer=tok, warmup=False, prefix_cache_mb=0, max_prefix_cache_entries=0)
+    try:
+        sys_p = "Shared system instructions for deterministic structured analysis."
+        short_schema = {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": False,
+        }
+        g_short = eng._get_grammar_helper(short_schema, None)
+        prompts = [
+            "Short A",
+            "Short B",
+            "Long straggler alpha beta gamma alpha beta gamma alpha beta gamma " * 2,
+        ]
+        encoded = [tok.encode_chat(p, system_prompt=sys_p) for p in prompts]
+        # Compute shared prefix length & prefill shared_prefix_cache
+        lcp = min(len(e) for e in encoded)
+        while lcp > 0 and any(e[:lcp] != encoded[0][:lcp] for e in encoded[1:]):
+            lcp -= 1
+        assert lcp >= 8
+        c_pfx = model.make_cache(kv_step=max(64, lcp), gdn_state_mode="int8_ef4")
+        model.forward_hidden(mx.array([encoded[0][:lcp]], dtype=mx.int32), c_pfx)
+
+        def _restore_pfx(pids: Sequence[int], rc: RollingHybridCache, sid: int) -> int:
+            return rc.restore_slot_from_hybrid_cache(sid, c_pfx)
+
+        ref_items, ref_stats = run_qwen3_decode_rolling(
+            model,
+            tok,
+            encoded,
+            [g_short, g_short, None],
+            [g_short.schema_obj, g_short.schema_obj, None],
+            eng._finalize_item,
+            eng._select_tokens_from_hidden,
+            B_slots=3,
+            Cap=320,
+            max_tokens=48,
+            temperature=0.0,
+            gdn_state_mode="int8_ef4",
+            prefix_restore_fn=_restore_pfx,
+            shared_prefix_cache=c_pfx,
+            b1_mtp_handoff=False,
+        )
+        ho_items, ho_stats = run_qwen3_decode_rolling(
+            model,
+            tok,
+            encoded,
+            [g_short, g_short, None],
+            [g_short.schema_obj, g_short.schema_obj, None],
+            eng._finalize_item,
+            eng._select_tokens_from_hidden,
+            B_slots=3,
+            Cap=320,
+            max_tokens=48,
+            temperature=0.0,
+            gdn_state_mode="int8_ef4",
+            prefix_restore_fn=_restore_pfx,
+            shared_prefix_cache=c_pfx,
+            suffix_drafter=SessionSuffixTree(adaptive_gate=True),
+            b1_mtp_handoff=True,
+        )
+        assert ref_stats["b1_handoffs"] == 0
+        assert ho_stats["b1_handoffs"] == 1
+        assert ho_stats["b1_suffix_handoffs"] == 1
+        for i in range(3):
+            assert _sha_tokens(ho_items[i].token_ids) == _sha_tokens(ref_items[i].token_ids)
     finally:
         eng.close()
 

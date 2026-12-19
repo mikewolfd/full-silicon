@@ -1,4 +1,4 @@
-"""Pure-CPU tests for hoisted cascade primitives and MoE Dinkelbach length selector."""
+"""Pure-CPU tests for hoisted cascade primitives and MoE Dinkelbach length selector (`fs-e6uu`)."""
 
 from __future__ import annotations
 

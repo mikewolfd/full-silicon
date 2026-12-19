@@ -213,6 +213,9 @@ def test_run_gdn_recurrence_exact_order_t1_to_t16_bit_exact_and_fp32_g_preserved
         )
         assert calls == []
 
+    # After context exits (fs-viwu), default auto-routes T<=16 FP32 dk==128 on Metal GPU to exact_order=True
+    # (T>=1 on Apple10/MLX>=0.32.5; T>=2 on earlier Apple9/MLX<0.32.5 to keep 1.00x T=1 native decode),
+    # while explicit exact_gdn_order(False) and T>16 prefill fall back to native mx.fast.gated_delta_update.
     calls.clear()
     y_def4, rec_def4 = _run_gdn_recurrence(q4, k4, v4, g4, beta4, prev4, state_mode="fp32")
     assert isinstance(rec_def4, mx.array)

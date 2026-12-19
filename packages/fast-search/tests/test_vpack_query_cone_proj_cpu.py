@@ -3,7 +3,7 @@
 Covers:
   1. Exact algebraic identity & `1/a^2` cancellation safety at `a = 0.15`..`2.0`.
   2. All dense codecs (`OsqIndex`: `osq_2b` exact & FastScan, `osq_4b`;
-     `CompressedVPackIndex`: `gw1b_fwht` 4bQ & 1bQ, `e8_2b`, `pq4d_c16`, `e8q_c4`).
+     `CompressedVPackIndex`: `gw1b_fwht` 4bQ & 1bQ, `e8_2b`, `l5_r4`, `pq4d_c16`, `e8q_c4`).
   3. Edge-case contracts: `zero_m` zero docs (`0.0`), zero queries (bit-exact bypass),
      `NaN`/`Inf` queries in mixed batches (`NaN` on allowed, `-1e30` untouched on disallowed),
      `allow_ids`/`allow_mask`/`allow_bitset` (`-1e30` never scaled, zero leaks),
@@ -300,6 +300,7 @@ def test_osq_edge_cases_and_sentinel_guard(codec: osq.OsqCodec) -> None:
         ("gw1b_fwht", 4),
         ("gw1b_fwht", 1),
         ("e8_2b", 4),
+        ("l5_r4", 4),
         ("pq4d_c16", 4),
         ("e8q_c4", 4),
     ],
@@ -308,6 +309,8 @@ def test_vpack_compressed_all_codecs_edge_cases_and_filters(
     codec: str, query_bits: int, tmp_path: Path
 ) -> None:
     """Verify all `.vpack v3` dense codecs on CPU: zero docs, zero/NaN/Inf queries, filters, rerank, mmap."""
+    if codec == "l5_r4" and not vp._HAS_L5_CODEC:
+        pytest.skip("l5_r4 codec not included in this build")
     docs, qs = _make_asymmetric_cone(96, 6, 128, doc_dc=0.72, query_dc=0.16, seed=67)
     docs[0] = 0.0
     docs[33] = 0.0
@@ -537,6 +540,7 @@ def test_apply_query_cone_scale_sentinel_boundary() -> None:
         ("gw1b_fwht", 4),
         ("gw1b_fwht", 1),
         ("e8_2b", 4),
+        ("l5_r4", 4),
         ("pq4d_c16", 4),
         ("e8q_c4", 4),
     ],
@@ -547,7 +551,9 @@ def test_metal_cpu_parity_all_dense_codecs_and_edge_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify Metal vs CPU score parity across all dense codecs, B in {1,2,4,8,16,32}, and edge cases."""
-    n_docs = 256
+    if codec == "l5_r4" and not vp._HAS_L5_CODEC:
+        pytest.skip("l5_r4 codec not included in this build")
+    n_docs = 640 if codec == "l5_r4" else 256
     docs, qs = _make_asymmetric_cone(n_docs, 32, 256, doc_dc=0.72, query_dc=0.16, seed=303)
     docs[0] = 0.0
     docs[33] = 0.0
@@ -555,6 +561,7 @@ def test_metal_cpu_parity_all_dense_codecs_and_edge_cases(
         docs,
         codec=codec,
         include_rerank_fp16=True,
+        l5_compand_mode="none" if codec == "l5_r4" else None,
         use_metal=True,
     )
 
@@ -579,7 +586,7 @@ def test_metal_cpu_parity_all_dense_codecs_and_edge_cases(
             qb_in, k=8, use_rerank=False, use_metal=True, query_bits=query_bits, query_cone_proj="auto"
         )
         assert float(np.max(np.abs(sc_g - sc_gpu[np.arange(b)[:, None], id_g]))) <= tol
-        assert float(np.max(np.abs(sc_g - sc_c))) <= (5e-3 if codec == "pq4d_c16" else tol)
+        assert float(np.max(np.abs(sc_g - sc_c))) <= (5e-3 if codec in ("pq4d_c16", "l5_r4") else tol)
         assert id_g.shape == id_c.shape
 
         # Stage-2 FP16 rerank (use_rerank=True) uses original unscaled q_norm
@@ -639,3 +646,13 @@ def test_metal_cpu_parity_all_dense_codecs_and_edge_cases(
         ref_sc = idx.score_dense(qs[:8], use_metal=True, query_cone_proj="auto")
         for qi in range(8):
             assert float(np.max(np.abs(m_s[qi] - ref_sc[qi, m_i[qi]]))) <= 2e-3
+
+    if codec == "l5_r4":
+        # Exercise l5_split_r512=True single-query Metal path
+        s_i, s_s = idx.search_dense(
+            qs[0], k=8, use_rerank=False, use_metal=True, l5_split_r512=True, query_cone_proj="auto"
+        )
+        ref_sc = idx.score_dense(qs[0], use_metal=True, query_cone_proj="auto")
+        assert s_i.shape == (8,) and s_s.shape == (8,)
+        assert float(np.max(np.abs(s_s - ref_sc[s_i]))) <= 1e-4
+

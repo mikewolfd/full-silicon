@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import ctypes
 import threading
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 import warnings
 
 import numpy as np
@@ -20,8 +21,19 @@ from fast_search.backends.cpu import CpuBackendMode
 from fast_shared.embeddings import set_mlx_cache_limit, truncate_and_normalize
 from fast_search.index import (
     CompactRetrievalIndex,
+    CompressedCodec,
     IndexMode,
+    L5EncoderMode,
     WindowAgg,
+    _attach_compressed_metadata,
+    _map_indices_to_doc_ids,
+    _normalize_and_validate_doc_metadata,
+    _resolve_compressed_target_dim,
+    _unwrap_compressed_index,
+    as_ivf_query_batch,
+    build_compressed_index as _build_compressed_index,
+    build_ivf_index as _build_ivf_index,
+    search_engine_compressed_vectors,
 )
 
 from .paths import ensure_prebuilt_artifacts, load_or_mmap_host_tables, require_runtime_paths, resolve_paths
@@ -56,6 +68,7 @@ def _get_pack_sequences() -> Any:
 
 _MULTIFUNCTION_CANDIDATES: tuple[str, ...] = (
     "bge_ane_w8a16.mlmodelc",
+    "bge_ane_fp16.mlmodelc",
     "bge_ane_multifunction.mlmodelc",
 )
 
@@ -71,7 +84,7 @@ _ANE_BUCKETS: tuple[tuple[int, str, int, int], ...] = (
     (512, "bge_b1_s512_fp16.mlmodelc", 1, 4),
 )
 
-# Single-query B=1 S=256 bucket (included by default in W8A16 multifunction builds; optional on legacy FP16).
+# Single-query B=1 S=256 bucket (included by default in multifunction builds; optional on legacy separate buckets).
 _OPTIONAL_QUERY_BUCKETS: tuple[tuple[int, str, int, int], ...] = (
     (256, "bge_b1_s256_fp16.mlmodelc", 1, 1),
 )
@@ -182,6 +195,142 @@ def _ane_err_detail(lib: ctypes.CDLL | None) -> str:
         if raw:
             return raw.decode("utf-8", errors="replace")
     return ""
+
+
+# --- Multi-subquery search helpers (fs-c31k) ---
+# Keep this block identical in the BGE, EmbeddingGemma-2 and PPLX engines until it moves into
+# `fast_search.index`; packages/fast-pplx/tests/test_cluster_engines.py fails if the copies drift.
+
+
+def _encode_query_groups(
+    encode: Callable[[Any], np.ndarray], texts: Any, *, allow_empty_groups: bool = False
+) -> tuple[np.ndarray | list[np.ndarray], bool]:
+    """Encode `str | Sequence[str] | Sequence[Sequence[str]]` with one `encode` call.
+
+    Returns `(vectors, nested)`. Nested groups become `[G, L, D]` when every group holds `L`
+    strings and a ragged list of `[L_i, D]` arrays otherwise.
+    """
+    if isinstance(texts, str):
+        return encode(texts), False
+    seq = list(texts)
+    if not seq:
+        return encode(seq), False
+    if isinstance(seq[0], str):
+        if not all(isinstance(item, str) for item in seq):
+            raise TypeError("Pass flat query strings or nested Sequence[Sequence[str]] groups, not a mix")
+        return encode(seq), False
+    if any(isinstance(group, str) for group in seq):
+        raise TypeError("Pass flat query strings or nested Sequence[Sequence[str]] groups, not a mix")
+    groups = [list(group) for group in seq]
+    lens = [len(group) for group in groups]
+    if not allow_empty_groups and min(lens) == 0:
+        raise ValueError("Each multi-subquery group must contain at least one query string")
+    flat_texts = [text for group in groups for text in group]
+    if not all(isinstance(text, str) for text in flat_texts):
+        raise TypeError("Nested multi-subquery groups must contain only query strings")
+    flat = np.asarray(encode(flat_texts), dtype=np.float32)
+    if len(set(lens)) == 1:
+        return flat.reshape(len(groups), lens[0], flat.shape[-1]), True
+    return np.split(flat, np.cumsum(lens)[:-1]), True
+
+
+def _search_each_query(
+    search_one: Callable[[np.ndarray, Any], tuple[np.ndarray, np.ndarray]],
+    queries: np.ndarray | list[np.ndarray],
+    q_neg: np.ndarray | list[np.ndarray] | None = None,
+    *,
+    multivector_query: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Call `search_one(query, negatives)` per query, where a query is `[D]` or `[L, D]` subqueries.
+
+    `q_neg` is either per query (a ragged list, `[N, L_neg, D]`, or `[N, D]`) or shared by every
+    query (`[D]`, empty `[0, D]`, or `[L_neg, D]` clauses for a single query).
+    """
+    if isinstance(queries, np.ndarray) and queries.ndim not in (1, 2, 3):
+        raise ValueError(f"Query array must be 1D, 2D, or 3D, got shape {queries.shape}")
+    single = isinstance(queries, np.ndarray) and (
+        queries.ndim == 1 or (queries.ndim == 2 and multivector_query)
+    )
+    rows = [queries] if single else list(queries)
+    n = len(rows)
+    if isinstance(q_neg, np.ndarray) and q_neg.ndim not in (1, 2, 3):
+        raise ValueError(f"q_neg must be 1D, 2D, or 3D, got shape {q_neg.shape}")
+    if q_neg is None or (
+        isinstance(q_neg, np.ndarray)
+        and (q_neg.ndim == 1 or (q_neg.ndim == 2 and (n == 1 or int(q_neg.shape[0]) == 0)))
+    ):
+        negatives: list[Any] = [q_neg] * n
+    else:
+        negatives = list(q_neg)
+        if len(negatives) != n:
+            raise ValueError(f"q_neg batch size ({len(negatives)}) != queries len ({n})")
+    hits = [search_one(q, neg) for q, neg in zip(rows, negatives)]
+    ids = np.stack([hit[0] for hit in hits])
+    scores = np.stack([hit[1] for hit in hits])
+    return (ids[0], scores[0]) if single else (ids, scores)
+
+
+def _search_compressed_queries(
+    index: Any,
+    queries: np.ndarray | list[np.ndarray],
+    *,
+    nested: bool,
+    q_neg: np.ndarray | list[np.ndarray] | None,
+    multivector_query: bool,
+    return_doc_ids: bool,
+    **search_kw: Any,
+) -> tuple[Any, np.ndarray]:
+    """Search a `.vpack v3` index, running one search per query when queries or `q_neg` are ragged."""
+    cidx = _unwrap_compressed_index(index)
+    if nested and not (cidx.is_multi_vector or search_kw.get("doc_offsets") is not None):
+        raise ValueError(
+            "Nested multi-subquery strings Sequence[Sequence[str]] require a multi-vector index or `doc_offsets`"
+        )
+    if not isinstance(queries, list) and not isinstance(q_neg, list):
+        return search_engine_compressed_vectors(
+            index,
+            queries,
+            q_neg=q_neg,
+            multivector_query=multivector_query,
+            return_doc_ids=return_doc_ids,
+            **search_kw,
+        )
+
+    def search_one(query: np.ndarray, negatives: Any) -> tuple[np.ndarray, np.ndarray]:
+        return search_engine_compressed_vectors(
+            index, query, q_neg=negatives, multivector_query=query.ndim == 2, **search_kw
+        )
+
+    ids, scores = _search_each_query(search_one, queries, q_neg, multivector_query=multivector_query)
+    if return_doc_ids:
+        return _map_indices_to_doc_ids(ids, getattr(cidx, "doc_ids", None)), scores
+    return ids, scores
+
+
+def _search_ivf_queries(
+    index: Any, queries: np.ndarray | list[np.ndarray], *, encoded: bool, **search_kw: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    """Search an IVF index as `(ids, scores)`; encoded text gets the IVF query axis, ragged groups run one by one."""
+    if not isinstance(queries, list):
+        scores, ids = index.search(as_ivf_query_batch(index, queries) if encoded else queries, **search_kw)
+        return ids, scores
+
+    allow_ids = search_kw.get("allow_ids")
+    if (
+        allow_ids is not None
+        and isinstance(allow_ids, Iterable)
+        and not isinstance(allow_ids, (np.ndarray, Sequence, set, frozenset, str, bytes, bytearray))
+    ):
+        search_kw = {**search_kw, "allow_ids": list(allow_ids)}
+
+    def search_group(group: np.ndarray, _negatives: Any) -> tuple[np.ndarray, np.ndarray]:
+        scores, ids = index.search(as_ivf_query_batch(index, group[None]) if encoded else group[None], **search_kw)
+        return ids[0], scores[0]
+
+    return _search_each_query(search_group, queries)
+
+
+# --- End multi-subquery search helpers ---
 
 
 class FastBgeSmall:
@@ -340,7 +489,7 @@ class FastBgeSmall:
 
     @property
     def effective_encode_mode(self) -> str:
-        """Truthful encode mode label for telemetry (flags silent hetero->GPU fallback)."""
+        """Truthful encode mode label for telemetry/receipts (flags silent hetero->GPU fallback)."""
         req = getattr(self, "_requested_default_mode", getattr(self, "default_mode", "hetero"))
         cur = str(getattr(self, "default_mode", "gpu"))
         if req in ("hetero", "hetero2") and cur == "gpu" and not getattr(self, "ane_available", False):
@@ -557,6 +706,9 @@ class FastBgeSmall:
         query_loaded: dict[int, int] = {}
         bucket_paths: dict[int, Path] = {}
         bucket_fns: dict[int, str | None] = {}
+        opt_query_by_cap: dict[int, tuple[str, int, int]] = {
+            cap: (filename, batch_size, slots) for cap, filename, batch_size, slots in _OPTIONAL_QUERY_BUCKETS
+        }
         for cap, filename, batch_size, slots in _ANE_BUCKETS:
             bid, model_path, fn_name = _try_load_bucket(batch_size, cap, filename, slots)
             if bid >= 0 and model_path is not None:
@@ -565,8 +717,21 @@ class FastBgeSmall:
                 bucket_fns[cap] = fn_name
                 if batch_size == 1:
                     query_loaded[cap] = bid
+            elif batch_size > 1 and cap in opt_query_by_cap:
+                # Backward compatibility with bundles lacking a B>1 bucket (e.g. only bge_b1_s256):
+                # fall back to the B=1 bucket with full pipeline depth so corpus S=cap docs still run on ANE.
+                fb_filename, fb_batch, _fb_slots = opt_query_by_cap[cap]
+                fb_bid, fb_path, fb_fn = _try_load_bucket(fb_batch, cap, fb_filename, slots)
+                if fb_bid >= 0 and fb_path is not None:
+                    loaded[cap] = fb_bid
+                    bucket_paths[cap] = fb_path
+                    bucket_fns[cap] = fb_fn
+                    if fb_batch == 1:
+                        query_loaded[cap] = fb_bid
 
         for cap, filename, batch_size, slots in _OPTIONAL_QUERY_BUCKETS:
+            if cap in query_loaded:
+                continue
             bid, _, _ = _try_load_bucket(batch_size, cap, filename, slots)
             if bid >= 0:
                 query_loaded[cap] = bid
@@ -590,8 +755,13 @@ class FastBgeSmall:
             if hasattr(ane, "bge_ane_clear_borrowed_tables") and self._wt0_f16 is not None:
                 ane.bge_ane_clear_borrowed_tables(self._wt0_f16.ctypes.data)
 
-    def inspect_ane_plans(self, *, warn_on_cpu_fallback: bool = True) -> dict[int, dict[str, int]]:
-        """Inspect MLComputePlan placement for loaded ANE buckets; warn if cpu_ops > 0 or ane_ops == 0."""
+    def inspect_ane_plans(
+        self,
+        *,
+        warn_on_cpu_fallback: bool = True,
+        warn_on_stale_matmul: bool | None = None,
+    ) -> dict[int, dict[str, int]]:
+        """Inspect MLComputePlan placement & MIL attention ops for loaded ANE buckets."""
         if not self.ane_available or self.ane is None:
             return {}
         plans = _shared_inspect_ane_plans(
@@ -603,6 +773,7 @@ class FastBgeSmall:
             bucket_fn_names=self._bucket_fn_names,
             compute_mode=1,
             warn_on_cpu_fallback=warn_on_cpu_fallback,
+            warn_on_stale_matmul=warn_on_stale_matmul,
             stacklevel=3,
         )
         self.ane_plan_stats = plans
@@ -765,8 +936,11 @@ class FastBgeSmall:
                 if sl > 0:
                     flat[off[k] : off[k + 1]] = doc_lists[i][:sl]
             idx_arr = np.asarray(idxs, dtype=np.int32)
+            # Route singleton corpus slices to the dedicated B=1 query bucket when present so B=1 never pays B>1 padding.
+            q_buckets = getattr(self, "query_buckets", None)
+            bucket_id = q_buckets[cap] if (len(idxs) == 1 and q_buckets and cap in q_buckets) else self.buckets[cap]
             rc = self.ane.bge_ane_encode_bucket(
-                self.buckets[cap],
+                bucket_id,
                 len(idxs),
                 flat.ctypes.data,
                 off.ctypes.data,
@@ -1043,3 +1217,246 @@ class FastBgeSmall:
             cpu_backend=cpu_backend,
             max_threads=max_threads,
         )
+
+    def build_compressed_index(
+        self,
+        corpus: Sequence[str] | Sequence[Sequence[int]] | np.ndarray,
+        *,
+        codec: CompressedCodec = "l5_r4",
+        sub_chunk_chars: int | None = None,
+        doc_ids: Sequence[str] | None = None,
+        doc_titles: Sequence[str | None] | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        mrl_dim: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        pq_iters: int = 12,
+        l5_encoder: L5EncoderMode = "B2_4x2",
+        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
+        fallback_to_e8: bool = False,
+        use_metal: bool | None = None,
+        encode_mode: str | None = None,
+    ) -> Any:
+        """Build a `.vpack v3` `CompressedVPackIndex` (defaults to full `384d` + `l5_r4` `dg_55_75`; `fs-pr2h`, `fs-mlla`)."""
+        from fast_search.vpack import (  # noqa: PLC0415
+            _resolve_l5_compand_mode_for_codec,
+            validate_v3_codec,
+        )
+
+        raw_codec = validate_v3_codec(codec)
+        eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
+        base_dim = int(getattr(self, "dim", 384))
+        if isinstance(corpus, np.ndarray):
+            if corpus.ndim != 2:
+                raise ValueError(f"corpus ndarray must be 2D [N, D], got shape {corpus.shape}")
+            exp_docs = (len(doc_offsets) - 1) if doc_offsets is not None else int(corpus.shape[0])
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+            target_dim = _resolve_compressed_target_dim(
+                int(corpus.shape[1]), is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+            )
+            vecs = (
+                truncate_and_normalize(corpus.astype(np.float32, copy=False), target_dim)
+                if target_dim < corpus.shape[1]
+                else np.ascontiguousarray(corpus, dtype=np.float32)
+            )
+            eff_offsets = doc_offsets
+        else:
+            exp_docs = (
+                len(corpus)
+                if sub_chunk_chars is not None
+                else ((len(doc_offsets) - 1) if doc_offsets is not None else len(corpus))
+            )
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+            target_dim = _resolve_compressed_target_dim(
+                base_dim, is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+            )
+            if sub_chunk_chars is not None and corpus:
+                if not isinstance(corpus[0], str):
+                    raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+                from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+
+                vecs, eff_offsets = encode_contextual_subchunks(
+                    self,
+                    corpus,  # type: ignore[arg-type]
+                    doc_ids=doc_ids,
+                    doc_titles=doc_titles,
+                    sub_chunk_chars=int(sub_chunk_chars),
+                    dimensions=target_dim,
+                    encode_mode=encode_mode,
+                )
+            elif not corpus:
+                vecs = np.empty((0, target_dim), dtype=np.float32)
+                eff_offsets = (
+                    np.zeros((1,), dtype=np.int32)
+                    if (sub_chunk_chars is not None and doc_offsets is None)
+                    else doc_offsets
+                )
+            elif isinstance(corpus[0], str):
+                raw = self.encode_documents(corpus, mode=encode_mode)  # type: ignore[arg-type]
+                vecs = truncate_and_normalize(raw, target_dim) if target_dim < raw.shape[1] else raw
+                eff_offsets = doc_offsets
+            else:
+                raw = self.encode_corpus(corpus, mode=encode_mode)  # type: ignore[arg-type]
+                vecs = truncate_and_normalize(raw, target_dim) if target_dim < raw.shape[1] else raw
+                eff_offsets = doc_offsets
+
+        n_docs = (len(eff_offsets) - 1) if eff_offsets is not None else int(vecs.shape[0])
+        _normalize_and_validate_doc_metadata(n_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+        build_offsets = (
+            list(eff_offsets)
+            if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
+            else eff_offsets
+        )
+        idx = _build_compressed_index(
+            vecs,
+            codec=codec,
+            doc_offsets=build_offsets,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            l5_compand_mode=eff_l5_cm,
+            fallback_to_e8=fallback_to_e8,
+            use_metal=use_metal,
+        )
+        return _attach_compressed_metadata(idx, doc_ids=doc_ids, doc_titles=doc_titles)
+
+    def search_compressed(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray,
+        k: int = 10,
+        *,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        rerank_top_r: int | None = None,
+        rerank_fp16: np.ndarray | None = None,
+        use_metal: bool | None = None,
+        query_bits: int | None = None,
+        add_query_prefix: bool = True,
+        encode_mode: str | None = None,
+        multivector_query: bool = False,
+        return_doc_ids: bool = False,
+        small_corpus_bypass: bool = True,
+        q_neg: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
+    ) -> tuple[Any, np.ndarray]:
+        """Search a `.vpack v3` index preserving `BGE_QUERY_PREFIX`; nested `Sequence[Sequence[str]]` runs multi-subquery MaxSim (`fs-pr2h`, `fs-4yz3`, `fs-c31k`)."""
+
+        def encode(texts: Any) -> np.ndarray:
+            return self.encode_texts(texts, is_query=True, add_query_prefix=add_query_prefix, mode=encode_mode)
+
+        nested = False
+        q_vecs: Any = queries
+        if not isinstance(queries, np.ndarray):
+            q_vecs, nested = _encode_query_groups(encode, queries)
+        q_neg_vecs: Any = q_neg
+        if q_neg is not None and not isinstance(q_neg, np.ndarray):
+            q_neg_vecs, _ = _encode_query_groups(encode, q_neg, allow_empty_groups=True)
+        return _search_compressed_queries(
+            index,
+            q_vecs,
+            nested=nested,
+            q_neg=q_neg_vecs,
+            multivector_query=multivector_query,
+            return_doc_ids=return_doc_ids,
+            k=k,
+            is_mrl_trained=bool(self.is_mrl_trained),
+            doc_offsets=doc_offsets,
+            rerank_top_r=rerank_top_r,
+            rerank_fp16=rerank_fp16,
+            use_metal=use_metal,
+            query_bits=query_bits,
+            small_corpus_bypass=small_corpus_bypass,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
+        )
+
+    def build_ivf_index(
+        self,
+        corpus: Sequence[str] | Sequence[Sequence[int]] | np.ndarray,
+        *,
+        sub_chunk_chars: int | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        nlist: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        encode_mode: str | None = None,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+    ) -> Any:
+        """Build a pure-CPU sublinear `IVFPQ4DIndex` (or `IVFMaxSimIndex`) for BGE-Small."""
+        eff_offsets = doc_offsets
+        if isinstance(corpus, np.ndarray):
+            vecs = np.ascontiguousarray(corpus, dtype=np.float32)
+        elif sub_chunk_chars is not None:
+            if corpus and not isinstance(corpus[0], str):
+                raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+            from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+
+            vecs, chunk_offsets = encode_contextual_subchunks(
+                self,
+                corpus,  # type: ignore[arg-type]
+                sub_chunk_chars=int(sub_chunk_chars),
+                dimensions=int(getattr(self, "dim", 384)),
+                encode_mode=encode_mode,
+            )
+            if corpus or doc_offsets is None:
+                eff_offsets = chunk_offsets
+        elif not corpus:
+            vecs = np.empty((0, int(getattr(self, "dim", 384))), dtype=np.float32)
+        elif isinstance(corpus[0], str):
+            vecs = self.encode_documents(corpus, mode=encode_mode)  # type: ignore[arg-type]
+        else:
+            vecs = self.encode_corpus(corpus, mode=encode_mode)  # type: ignore[arg-type]
+        return _build_ivf_index(
+            vecs,
+            doc_offsets=eff_offsets,
+            nlist=nlist,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+
+    def search_ivf(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray,
+        k: int = 10,
+        *,
+        nprobe: int = 8,
+        rerank_k: int | None = None,
+        add_query_prefix: bool = True,
+        encode_mode: str | None = None,
+        allow_ids: Any | None = None,
+        allow_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Search a pure-CPU `IVFPQ4DIndex` / `IVFMaxSimIndex` for BGE-Small; nested groups run multi-subquery MaxSim."""
+        was_single = isinstance(queries, str)
+        encoded = not isinstance(queries, np.ndarray)
+        q_vecs: Any = queries
+        if encoded:
+            q_vecs, _ = _encode_query_groups(
+                lambda texts: self.encode_texts(
+                    texts, is_query=True, add_query_prefix=add_query_prefix, mode=encode_mode
+                ),
+                [queries] if was_single else queries,
+            )
+        top_i, top_s = _search_ivf_queries(
+            index,
+            q_vecs,
+            encoded=encoded,
+            top_k=k,
+            nprobe=nprobe,
+            rerank_k=rerank_k,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+        )
+        if was_single and top_i.ndim == 2:
+            return top_i[0], top_s[0]
+        return top_i, top_s

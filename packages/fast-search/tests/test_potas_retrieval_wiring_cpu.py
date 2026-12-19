@@ -33,6 +33,7 @@ from fast_search.potas import (
     potas_align_and_merge,
     potas_align_and_merge_multi,
 )
+import fast_search.potas as potas_mod
 from fast_search.index import (
     EMB2_Q512_QR_VECTOR_SPACE,
     CompactRetrievalIndex,
@@ -116,7 +117,7 @@ def test_imports_zero_mlx_zero_scipy_and_schema_preserved() -> None:
     # CI installs a wheel outside the checkout. Check its contents in either layout.
     source = Path(__file__).resolve().parents[1] / "src" / "fast_search"
     installed = Path(ri_mod.__file__).resolve().parent
-    for module, filename in ((ri_mod, "index.py"), (hr_mod, "hybrid.py")):
+    for module, filename in ((ri_mod, "index.py"), (hr_mod, "hybrid.py"), (potas_mod, "potas.py")):
         path = Path(module.__file__).resolve()
         assert path == installed / filename
         assert path.read_bytes() == (source / filename).read_bytes(), f"Stale module: {path}"
@@ -827,7 +828,7 @@ def test_hybrid_pipeline_mixed_partitions_all_modes_filters_and_rerank() -> None
 
     # 7. from_corpus factory with shared MRL-style query vectors (single ndarray broadcast across partitions)
     v_mrl_full = _unit_vecs(rng, n_docs, 64)
-    p_mrl_old = CompactRetrievalIndex(v_mrl_full[:70], mode="mrl_int8", mrl_dim=32, is_mrl_trained=True, cpu_backend="numpy")
+    p_mrl_old = CompactRetrievalIndex(v_mrl_full[:70], mode="mrl_int8", mrl_dim=32, cpu_backend="numpy")
     p_mrl_new = CompactRetrievalIndex(v_mrl_full[70:], mode="int8", cpu_backend="numpy")
     pipe_mrl = HybridRetrievalPipeline.from_corpus(
         doc_texts,
@@ -871,7 +872,7 @@ def test_hybrid_pipeline_mixed_partitions_all_modes_filters_and_rerank() -> None
     assert cal_pipe.queries_seen == cal_before
 
     # Identity dense_partition_doc_ids=None when all partitions have num_docs == bm25_index.num_docs
-    p_full0 = CompactRetrievalIndex(v_mrl_full, mode="mrl_int8", mrl_dim=32, is_mrl_trained=True, cpu_backend="numpy")
+    p_full0 = CompactRetrievalIndex(v_mrl_full, mode="mrl_int8", mrl_dim=32, cpu_backend="numpy")
     p_full1 = CompactRetrievalIndex(v_mrl_full, mode="int8", cpu_backend="numpy")
     pipe_ident = HybridRetrievalPipeline(dense_partitions=[p_full0, p_full1], bm25_index=bm25)
     assert pipe_ident.dense_partition_doc_ids == (None, None)
@@ -1020,6 +1021,7 @@ def test_strict_validation_and_degenerate_partitions_preserve_calibrator_state()
 
 
 def _report_merge_latency(label: str, lat_us: list[float]) -> None:
+    assert lat_us, f"{label} recorded no latency samples"
     median_us = float(np.median(lat_us))
     assert math.isfinite(median_us) and median_us >= 0
     print(f"{label} median merge latency {median_us:.2f} us/query")

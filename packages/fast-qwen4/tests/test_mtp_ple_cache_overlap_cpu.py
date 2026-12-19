@@ -1,4 +1,4 @@
-"""Pure-CPU spy, overlap, cache-lifecycle, and 0.0-ULP parity tests for (9a90086 PLE cache + overlap in MTP)."""
+"""Pure-CPU spy, overlap, cache-lifecycle, and 0.0-ULP parity tests for fs-nsdh (9a90086 PLE cache + overlap in MTP)."""
 
 from __future__ import annotations
 
@@ -945,7 +945,7 @@ def test_mtp_generate_reuses_shared_ple_packed_cache_without_legacy_row_cache_fa
     tbl = _make_q4_ple_table(tmp_path, cfg, subdir="ple_e2e_mtp", seed=77)
     model.ple_embeddings[1] = tbl
 
-    # Force Apple9 hardware probe so speculative=True selects K=4 on CPU test hosts.
+    # Force Apple9 hardware probe so speculative=True selects K=3 on CPU test hosts.
     monkeypatch.setattr(
         mtp_mod,
         "probe_host_hardware",

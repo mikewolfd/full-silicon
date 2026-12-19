@@ -181,6 +181,12 @@ def check_text_hygiene(
 
     Strips invisible bidi/zero-width marks and PDFium word-internal `0x02` soft hyphens via
     `strip_invisible` before counting control characters so clean PDFium extracts are not rejected.
+
+    Effective ``control_ratio`` contract: isolated Word/PDFium Symbol/Wingdings PUA formatting
+    glyphs (``0xF020..0xF0FF``, max contiguous run ``< 3``) are excluded from the reported
+    ``control_ratio`` when ``n_hard_ctrl == 0``, prose is readable, and
+    ``n_sym_pua / nonspace_chars <= 2.5 * max_control_ratio``; dense or multi-character Symbol PUA
+    runs, any non-Symbol PUA, and all C0/DEL bytes remain counted and fail closed.
     """
     if text is None or not isinstance(text, str):
         return _unusable_hygiene("empty_or_none")
@@ -194,30 +200,65 @@ def check_text_hygiene(
     if n_ns == 0:
         return _unusable_hygiene("empty_text", total_chars=total_chars)
 
+    # Normalize NaN thresholds fail-closed so invalid float thresholds never silently disable guards.
+    max_repl_eff = -1.0 if math.isnan(max_replacement_ratio) else float(max_replacement_ratio)
+    ctrl_nan = math.isnan(max_control_ratio)
+    max_ctrl_eff = -1.0 if ctrl_nan else float(max_control_ratio)
+    moj_nan = math.isnan(max_mojibake_ratio)
+    max_moj_eff = -1.0 if moj_nan else float(max_mojibake_ratio)
+    max_punct_eff = -1.0 if math.isnan(max_punctuation_ratio) else float(max_punctuation_ratio)
+    min_alpha_eff = float("inf") if math.isnan(min_alpha_ratio) else float(min_alpha_ratio)
+    max_single_eff = -1.0 if math.isnan(max_single_alpha_tok_ratio) else float(max_single_alpha_tok_ratio)
+    min_tok_eff = float("inf") if math.isnan(min_mean_token_len) else float(min_mean_token_len)
+
     n_repl = cleaned.count("\ufffd")
     repl_ratio = float(n_repl) / float(n_ns)
 
-    n_ctrl = 0
+    n_hard_ctrl = 0
     n_c1 = 0
+    n_sym_pua = 0
+    cur_sym_pua_run = 0
+    max_sym_pua_run = 0
     alpha_chars = 0
     for ch in cleaned:
         code = ord(ch)
-        if (code < 32 and ch not in ("\n", "\r", "\t")) or (0x7F <= code <= 0x9F) or (0xE000 <= code <= 0xF8FF):
-            n_ctrl += 1
-            if 0x80 <= code <= 0x9F:
-                n_c1 += 1
+        if 0xF020 <= code <= 0xF0FF:
+            n_sym_pua += 1
+            cur_sym_pua_run += 1
+            if cur_sym_pua_run > max_sym_pua_run:
+                max_sym_pua_run = cur_sym_pua_run
+            continue
+        cur_sym_pua_run = 0
+        if (
+            (code < 32 and ch not in ("\n", "\r", "\t"))
+            or code == 0x7F
+            or (0xE000 <= code <= 0xF01F)
+            or (0xF100 <= code <= 0xF8FF)
+        ):
+            n_hard_ctrl += 1
+        elif 0x80 <= code <= 0x9F:
+            n_c1 += 1
         elif ch.isalpha():
             alpha_chars += 1
-    ctrl_ratio = float(n_ctrl) / float(max(1, total_chars))
 
-    moj_hits = len(_MOJIBAKE_RE.findall(cleaned))
-    moj_ratio = float(moj_hits * 2 + n_c1) / float(n_ns)
+    moj_matches = list(_MOJIBAKE_RE.finditer(cleaned))
+    moj_hits = len(moj_matches)
+    moj_chars = sum(len(m.group(0)) for m in moj_matches)
+    moj_ratio = float(moj_chars + n_c1) / float(n_ns)
 
     collapsed = _COLLAPSE_FILL_RE.sub(r"\1\1", cleaned)
     col_ns = [c for c in collapsed if not c.isspace()]
     n_col_ns = max(1, len(col_ns))
     punct_ratio = float(sum(1 for c in col_ns if unicodedata.category(c)[0] in ("P", "S"))) / float(n_col_ns)
-    alpha_ratio = float(sum(1 for c in col_ns if c.isalpha())) / float(n_col_ns)
+    # Exclude Mn/Mc combining vowel/diacritic marks from alpha_ratio denominator when real letters
+    # are present so Indic/abugida prose matches Latin/CJK/Arabic alpha_ratio semantics.
+    col_base_ns = (
+        [c for c in col_ns if unicodedata.category(c) not in ("Mn", "Mc")]
+        if alpha_chars > 0
+        else col_ns
+    )
+    n_col_base_ns = max(1, len(col_base_ns)) if col_base_ns else n_col_ns
+    alpha_ratio = float(sum(1 for c in col_ns if c.isalpha())) / float(n_col_base_ns)
     digit_ratio = float(sum(1 for c in col_ns if c.isdigit())) / float(n_col_ns)
 
     toks = cleaned.split()
@@ -225,22 +266,64 @@ def check_text_hygiene(
     mean_tok_len = float(sum(len(w) for w in toks)) / float(max(1, n_toks))
     single_alpha_ratio = float(sum(1 for w in toks if len(w) == 1 and w.isalpha())) / float(max(1, n_toks))
 
+    # Word/PDFium Symbol/Wingdings fonts emit isolated PUA 0xF020..0xF0FF for bullets/checkboxes
+    # (e.g. U+F0B7, U+F0A7, U+F0FC). Treat isolated symbol PUA (max contiguous run < 3) inside
+    # readable prose with zero hard control corruption as benign formatting, measured against
+    # nonspace_chars (immune to whitespace dilution), while keeping CID-broken runs strict.
+    readable_prose = (
+        alpha_chars >= int(min_alpha_chars)
+        and alpha_ratio >= 0.50
+        and mean_tok_len >= 3.0
+    )
+    long_readable_prose = (
+        n_ns >= 1500
+        and alpha_chars >= int(min_alpha_chars)
+        and alpha_ratio >= 0.70
+        and mean_tok_len >= 3.5
+    )
+    sym_pua_ratio = float(n_sym_pua) / float(n_ns)
+    sym_pua_benign = (
+        n_sym_pua > 0
+        and n_hard_ctrl == 0
+        and max_sym_pua_run < 3
+        and readable_prose
+        and not ctrl_nan
+        and sym_pua_ratio <= 2.5 * max(0.0, max_ctrl_eff)
+    )
+    n_non_c1_ctrl = n_hard_ctrl + (0 if sym_pua_benign else n_sym_pua)
+    n_ctrl = n_non_c1_ctrl + n_c1
+    ctrl_ratio = float(n_ctrl) / float(max(1, total_chars))
+
     reasons: list[str] = []
-    if (n_repl >= 2 and repl_ratio > max_replacement_ratio) or n_repl >= 16 or (n_repl == 1 and n_ns < 40 and repl_ratio > 0.025):
+    if (n_repl >= 2 and repl_ratio > max_repl_eff) or n_repl >= 16 or (n_repl == 1 and n_ns < 40 and repl_ratio > 0.025):
         reasons.append("replacement_char_spike")
-    if (n_ctrl >= 2 and ctrl_ratio > max_control_ratio) or (n_ctrl >= 1 and n_ns < 40 and ctrl_ratio > 0.05) or n_ctrl >= 24:
+    # Hard C0/DEL/non-Symbol-PUA and any non-benign Symbol PUA keep a flat count cap (24) at all
+    # lengths and block benign relaxation whenever n_non_c1_ctrl > 0. Legacy C1 smart quotes
+    # (0x80..0x9F) and sparse mojibake in long readable prose are governed by ratio caps (unless
+    # threshold is NaN) so multi-page clean documents are not linearly penalized by length.
+    flat_ctrl_cap = (
+        (n_non_c1_ctrl > 0 and n_ctrl >= 24)
+        or ((not long_readable_prose or ctrl_nan) and n_ctrl >= 24)
+    )
+    if (
+        (n_ctrl >= 2 and ctrl_ratio > max_ctrl_eff)
+        or (n_sym_pua >= 2 and not sym_pua_benign and sym_pua_ratio > max_ctrl_eff)
+        or (n_ctrl >= 1 and n_ns < 40 and ctrl_ratio > 0.05)
+        or flat_ctrl_cap
+    ):
         reasons.append("control_or_nonprintable")
-    if (moj_hits >= 2 and moj_ratio > max_mojibake_ratio) or (moj_hits >= 1 and n_ns < 60) or moj_hits >= 12 or (n_c1 >= 2 and float(n_c1) / float(n_ns) > max_mojibake_ratio):
+    flat_moj_cap = (not long_readable_prose or moj_nan) and (moj_hits >= 12)
+    if (moj_hits >= 2 and moj_ratio > max_moj_eff) or (moj_hits >= 1 and n_ns < 60) or flat_moj_cap or (n_c1 >= 2 and float(n_c1) / float(n_ns) > max_moj_eff):
         reasons.append("mojibake_spike")
     if alpha_chars < int(min_alpha_chars):
         reasons.append("too_few_alpha_chars")
     if len(col_ns) >= max(20, int(min_alpha_chars)):
-        if punct_ratio > max_punctuation_ratio:
+        if punct_ratio > max_punct_eff:
             reasons.append("excessive_punctuation")
-        elif alpha_ratio < min_alpha_ratio and digit_ratio < 0.50:
+        elif alpha_ratio < min_alpha_eff and digit_ratio < 0.50:
             reasons.append("low_alpha_ratio")
     if n_toks >= int(min_tokens_for_garble_check):
-        if mean_tok_len < min_mean_token_len or single_alpha_ratio > max_single_alpha_tok_ratio:
+        if mean_tok_len < min_tok_eff or single_alpha_ratio > max_single_eff:
             reasons.append("garbled_ocr")
 
     reason_tuple = tuple(reasons)

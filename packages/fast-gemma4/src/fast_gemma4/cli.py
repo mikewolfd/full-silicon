@@ -63,6 +63,8 @@ def _apply_prefix_disk_kwargs(args: argparse.Namespace, kw: dict[str, Any]) -> N
         kw["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
         kw["prefix_disk_admission_min_hits"] = int(getattr(args, "prefix_disk_admission_min_hits", 2))
         kw["prefix_disk_pin_sessions"] = bool(getattr(args, "prefix_disk_pin_sessions", False))
+    if getattr(args, "prompt_cache_tail", True) is False:
+        kw["prompt_cache_tail"] = False
 
 
 def _format_prefix_disk_status(args: argparse.Namespace) -> str:
@@ -105,13 +107,20 @@ def _engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "lm_head_mode": getattr(args, "lm_head_mode", "q4"),
         "mlp_dtype": getattr(args, "mlp_dtype", "auto"),
         "kv_i8": _resolve_cli_kv_i8(args),
+        "kv_sketch_k": (int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        "kv_sketch_min_seq_len": getattr(args, "kv_sketch_min_len", None),
         "playbook_adapter": getattr(args, "playbook_adapter", None),
         "playbook_id": getattr(args, "playbook_id", None),
         "proud_basis": getattr(args, "proud_basis", None),
+        "l5_dir": getattr(args, "l5_dir", None),
+        "l5_backend": str(getattr(args, "l5_backend", "auto")),
+        "xort_dir": getattr(args, "xort_dir", None),
         "mtp_drafter": mtp_ref,
         "warmup": not getattr(args, "no_warmup", False),
         "warmup_ane": bool(getattr(args, "mode", "auto") == "hetero"),
     }
+    if bool(getattr(args, "deterministic", False)):
+        kw["deterministic"] = True
     if getattr(args, "allow_english_vocab_prune", False):
         kw["allow_english_vocab_prune"] = True
     spec_mode = getattr(args, "speculative_mode", None)
@@ -128,17 +137,60 @@ def _make_engine(args: argparse.Namespace) -> FastGemma4Engine:
     return FastGemma4Engine(**_engine_kwargs(args))
 
 
+def _resolve_script(paths: Any, name: str) -> Path:
+    script = paths.home / "scripts" / name
+    if script.exists():
+        return script
+    return Path(__file__).resolve().parents[2] / "scripts" / name
+
+
 def _cmd_setup_weights(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.home)
     model_dir = resolve_hf_model_dir(args.model_dir, DEFAULT_HF_REPO, local_files_only=args.local_files_only)
     copy_tokenizer_files(model_dir, paths.tokenizer_dir)
 
-    ensure_prebuilt_early14_artifacts(args.home, local_files_only=args.local_files_only, include_ane=not args.skip_early14)
+    from_source = bool(getattr(args, "from_source", False))
+    if not from_source and not args.model_dir:
+        ensure_prebuilt_early14_artifacts(
+            args.home,
+            local_files_only=args.local_files_only,
+            include_ane=not args.skip_early14,
+        )
+        return 0
+
+    script_vocab = _resolve_script(paths, "build_vocab_remap.py")
+    if script_vocab.exists():
+        rc = subprocess.call([sys.executable, str(script_vocab), "--home", str(paths.home)])
+        if rc != 0:
+            return rc
+
+    if not args.skip_early14:
+        script_exp = _resolve_script(paths, "export_early14_f16.py")
+        if script_exp.exists():
+            cmd = [sys.executable, str(script_exp), "--home", str(paths.home), "--model-dir", str(model_dir)]
+            return subprocess.call(cmd)
     return 0
 
+
 def _cmd_setup_ane(args: argparse.Namespace) -> int:
-    ensure_prebuilt_early14_artifacts(args.home, local_files_only=args.local_files_only, include_ane=True)
-    return 0
+    paths = resolve_paths(args.home)
+    from_source = bool(getattr(args, "from_source", False))
+    if not from_source and not getattr(args, "model_dir", None):
+        ensure_prebuilt_early14_artifacts(
+            args.home,
+            local_files_only=bool(getattr(args, "local_files_only", False)),
+            include_ane=True,
+        )
+        return 0
+
+    script = _resolve_script(paths, "build_ane_models.py")
+    if not script.exists():
+        raise FileNotFoundError(f"Missing {script}")
+    cmd = [sys.executable, str(script), "--home", str(paths.home), "--variant", args.variant]
+    if getattr(args, "model_dir", None):
+        cmd.extend(["--model-dir", str(args.model_dir)])
+    return subprocess.call(cmd)
+
 
 def _cmd_generate(args: argparse.Namespace) -> int:
     from fast_shared.workload_scenarios import scenario_settings
@@ -309,6 +361,20 @@ def _build_serve_server(
     *,
     is_subprocess_idle: bool = False,
 ) -> Any:
+    det = bool(
+        getattr(args, "deterministic", False)
+        or getattr(eng, "deterministic", False)
+        or any(
+            isinstance(fk, Mapping) and fk.get("deterministic", False)
+            for fk in (
+                getattr(eng, "factory_kwargs", None),
+                getattr(eng, "_factory_kwargs", None),
+            )
+        )
+    )
+    eff_coalesce = 0.0 if det else float(getattr(args, "coalesce_ms", 0.0))
+    eff_max_batch = 1 if det else int(args.max_batch)
+    eff_max_streams = 1 if det else getattr(args, "max_concurrent_streams", None)
     eff_max_soft_tokens = getattr(args, "max_soft_tokens", 280)
     allow_local_imgs = bool(getattr(args, "allow_local_image_files", False))
     allowed_roots = getattr(args, "allowed_image_root", None)
@@ -322,8 +388,9 @@ def _build_serve_server(
             model_name=args.model_name or getattr(eng, "model_name", "google/gemma-4-E2B-it"),
             owned_by="google",
             extra_key="fast_gemma4",
-            coalesce_ms=args.coalesce_ms,
-            max_batch_size=args.max_batch,
+            coalesce_ms=eff_coalesce,
+            max_batch_size=eff_max_batch,
+            max_concurrent_streams=eff_max_streams,
             default_whitespace_flexible=None,
         )
         adapter.default_max_soft_tokens = int(eff_max_soft_tokens) if eff_max_soft_tokens is not None else 280
@@ -353,8 +420,8 @@ def _build_serve_server(
         host=args.host,
         port=args.port,
         model_name=args.model_name,
-        coalesce_ms=args.coalesce_ms,
-        max_batch_size=args.max_batch,
+        coalesce_ms=eff_coalesce,
+        max_batch_size=eff_max_batch,
         **srv_kw,
     )
 
@@ -362,6 +429,7 @@ def _build_serve_server(
 def _cmd_serve(args: argparse.Namespace) -> int:
     idle_sec = getattr(args, "idle_unload_sec", None)
     use_subproc_idle = idle_sec is not None and float(idle_sec) > 0.0
+    det = bool(getattr(args, "deterministic", False))
     if use_subproc_idle:
         from fast_shared.idle_evict import SubprocessIdleEngineManager
 
@@ -370,6 +438,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             "idle_unload_sec": float(idle_sec),
             "model_name": args.model_name,
         }
+        if det:
+            idle_kw["max_concurrent_streams"] = 1
+        elif getattr(args, "max_concurrent_streams", None) is not None:
+            idle_kw["max_concurrent_streams"] = int(args.max_concurrent_streams)
         if getattr(args, "prefix_disk_dir", None):
             idle_kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
             idle_kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
@@ -452,6 +524,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "lm_head_mode": getattr(args, "lm_head_mode", "q4"),
         "mlp_dtype": getattr(args, "mlp_dtype", "auto"),
         "kv_i8": _resolve_cli_kv_i8(args),
+        "kv_sketch_k": (int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        "kv_sketch_min_seq_len": getattr(args, "kv_sketch_min_len", None),
         "playbook_adapter": getattr(args, "playbook_adapter", None),
         "playbook_id": getattr(args, "playbook_id", None),
         "proud_basis": getattr(args, "proud_basis", None),
@@ -529,6 +603,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         "lm_head_mode": getattr(args, "lm_head_mode", "q4"),
         "mlp_dtype": getattr(args, "mlp_dtype", "auto"),
         "kv_i8": _resolve_cli_kv_i8(args),
+        "kv_sketch_k": (int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        "kv_sketch_min_seq_len": getattr(args, "kv_sketch_min_len", None),
         "playbook_adapter": getattr(args, "playbook_adapter", None),
         "playbook_id": getattr(args, "playbook_id", None),
         "proud_basis": getattr(args, "proud_basis", None),
@@ -675,6 +751,12 @@ def _add_prefix_disk_args(subparser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Pin session prefixes for 1st-turn L2 SSD persistence",
     )
+    subparser.add_argument(
+        "--prompt-cache-tail",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save 1 chunk-aligned near-tail disk prefix boundary (default: on; --no-prompt-cache-tail to disable)",
+    )
 
 
 def _add_model_args(subparser: argparse.ArgumentParser) -> None:
@@ -689,6 +771,18 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     kv_grp.add_argument("--kv-i8", dest="kv_i8", action="store_true", help="Force INT8 rolling KV cache compression")
     kv_grp.add_argument("--no-kv-i8", dest="no_kv_i8", action="store_true", help="Disable INT8 rolling KV cache compression")
     subparser.set_defaults(kv_i8="auto")
+    subparser.add_argument(
+        "--kv-sketch-k",
+        type=int,
+        default=0,
+        help="Opt-in Gemma-4 D=512 SketchKVCacheD512 global-layer shortlist budget (>=512; 0=off)",
+    )
+    subparser.add_argument(
+        "--kv-sketch-min-len",
+        type=int,
+        default=None,
+        help="Optional minimum sequence length before SketchKVCacheD512 shortlisting activates",
+    )
     subparser.add_argument("--lm-head-mode", choices=("q4", "bf16_mpp"), default="q4")
     subparser.add_argument("--mlp-dtype", choices=("auto", "bfloat16", "quantized"), default="auto")
     mtp_grp = subparser.add_mutually_exclusive_group()
@@ -711,7 +805,7 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
         "--speculative-mode",
         choices=("auto", "cascade", "mtp", "suffix"),
         default="auto",
-        help="B=1 dense speculative strategy: auto (composes SessionSuffixTree->MTP cascade on sessions), cascade, mtp, or suffix",
+        help="B=1 dense speculative strategy: auto (composes SessionSuffixTree->MTP cascade on sessions), cascade, mtp, or suffix (fs-306e)",
     )
     subparser.add_argument(
         "--cascade-hysteresis-k0",
@@ -722,7 +816,7 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--playbook-adapter",
         default=None,
-        help="Opt-in compiled scoped playbook adapter (.safetensors) with reversible batch merge",
+        help="Opt-in compiled scoped playbook adapter (.safetensors) with reversible batch merge (fs-6d0m, fs-bdfx)",
     )
     subparser.add_argument(
         "--playbook-id",
@@ -732,7 +826,29 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--proud-basis",
         default=None,
-        help="Opt-in proud_basis.npz anti-forgetting subspace adapter with reversible batch merge",
+        help="Opt-in proud_basis.npz anti-forgetting subspace adapter with reversible batch merge (fs-c3tf, fs-bdfx)",
+    )
+    subparser.add_argument(
+        "--l5-dir",
+        default=None,
+        help="Opt-in L5 fused-g64 quantized weights directory (fs-4egx)",
+    )
+    subparser.add_argument(
+        "--deterministic",
+        action="store_true",
+        default=False,
+        help="Pin single-slot deterministic replay (disable adaptive breakers/governor/suffix cascade, default seed=0, serve coalesce=0 & max_slots=1)",
+    )
+    subparser.add_argument(
+        "--l5-backend",
+        choices=("auto", "nax", "simdgroup"),
+        default="auto",
+        help="L5 Metal kernel backend (default: auto)",
+    )
+    subparser.add_argument(
+        "--xort-dir",
+        default=None,
+        help="Opt-in 2.25 bpw XOR-Trellis quantized weights directory (fs-9srx)",
     )
     _add_prefix_disk_args(subparser)
 
@@ -765,6 +881,163 @@ def _cmd_multi_question(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
+    finally:
+        eng.close()
+    return 0
+
+
+def _cmd_pack_lattice(args: argparse.Namespace) -> int:
+    import numpy as np
+    from fast_shared.hessian_calibrator import (
+        DEFAULT_HESSIAN_DAMP_FRAC,
+        DEFAULT_HESSIAN_MIN_TOKENS_MULT,
+        filter_dense_hessian_map_for_pack_lattice,
+        load_hessian_map_file,
+    )
+
+    xort_codec = str(getattr(args, "xort_codec", "xort_g128"))
+    hessian_path = getattr(args, "hessian_map", None)
+    ldlq_direction = getattr(args, "ldlq_direction", None)
+    hessian_damp_frac = getattr(args, "hessian_damp_frac", None)
+    hessian_min_tokens_mult = getattr(args, "hessian_min_tokens_mult", None)
+    if hessian_damp_frac is not None:
+        if not math.isfinite(float(hessian_damp_frac)) or float(hessian_damp_frac) < 0.0:
+            raise ValueError(
+                f"--hessian-damp-frac must be finite and >= 0, got {hessian_damp_frac!r}"
+            )
+    if hessian_min_tokens_mult is not None:
+        if (
+            not math.isfinite(float(hessian_min_tokens_mult))
+            or float(hessian_min_tokens_mult) <= 0.0
+        ):
+            raise ValueError(
+                f"--hessian-min-tokens-mult must be finite and > 0, got {hessian_min_tokens_mult!r}"
+            )
+    has_hessian_opts = (
+        hessian_path is not None
+        or ldlq_direction is not None
+        or hessian_damp_frac is not None
+        or hessian_min_tokens_mult is not None
+    )
+    if args.format == "e8" and has_hessian_opts:
+        raise ValueError(
+            "--hessian-map, --ldlq-direction, --hessian-damp-frac, and --hessian-min-tokens-mult "
+            "are not supported with --format e8"
+        )
+    if args.format == "xort" and xort_codec == "xort_g128" and has_hessian_opts:
+        raise ValueError(
+            f"--hessian-map, --ldlq-direction, --hessian-damp-frac, and --hessian-min-tokens-mult "
+            f"require --xort-codec xort3_g128, e8cw_1500_ufp8, or xort1_l8_ufp8 (got {xort_codec!r})"
+        )
+    if args.format == "xort" and xort_codec in ("e8cw_1500_ufp8", "xort1_l8_ufp8") and getattr(args, "h_diag_npz", None):
+        raise ValueError(
+            f"--h-diag-npz is not supported for sub-2b --xort-codec {xort_codec!r}; "
+            "use --xort-codec xort_g128 or xort3_g128 for diagonal Hessian weighting"
+        )
+    if args.format == "l5" and str(args.l5_codec) == "l5_box_g64" and has_hessian_opts:
+        raise ValueError(
+            "--hessian-map, --ldlq-direction, --hessian-damp-frac, and --hessian-min-tokens-mult "
+            "require --l5-codec l5_d8_g128_4bpw or l5_d8_g128_3bpw"
+        )
+    if hessian_path is not None:
+        raw_hp = Path(hessian_path).expanduser()
+        if raw_hp.suffix.lower() not in (".safetensors", ".npz"):
+            raise ValueError(
+                f"Unsupported --hessian-map extension {raw_hp.suffix!r}; expected '.safetensors' or '.npz'"
+            )
+        hp_chk = raw_hp.resolve()
+        if not hp_chk.is_file():
+            raise FileNotFoundError(f"Hessian map file not found: {hp_chk}")
+    eff_damp_frac = (
+        DEFAULT_HESSIAN_DAMP_FRAC if hessian_damp_frac is None else float(hessian_damp_frac)
+    )
+    eff_min_tokens_mult = (
+        DEFAULT_HESSIAN_MIN_TOKENS_MULT
+        if hessian_min_tokens_mult is None
+        else float(hessian_min_tokens_mult)
+    )
+    eng = _make_engine(args)
+    try:
+        h_diag_map = None
+        if getattr(args, "h_diag_npz", None):
+            z = np.load(str(args.h_diag_npz), allow_pickle=False)
+            h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+        hessian_map = None
+        if hessian_path is not None:
+            raw_hmap = load_hessian_map_file(hessian_path, allow_aux_keys=True)
+            hessian_map = filter_dense_hessian_map_for_pack_lattice(
+                raw_hmap, min_tokens_mult=eff_min_tokens_mult
+            )
+        out_dir = Path(args.output).expanduser().resolve()
+        if args.format == "e8":
+            from fast_shared.e8_lattice import save_e8_model_dir
+
+            man = save_e8_model_dir(
+                eng.model,
+                out_dir,
+                bits=int(args.e8_bits),
+                compand_mode=str(args.compand_mode),
+                h_diag_map=h_diag_map,
+                use_esg=bool(args.use_esg),
+            )
+            print(json.dumps({"format": "e8", "root": str(man.root), "bits": man.bits, "compand_mode": man.compand_mode, "layers": len(man.layer_files)}, indent=2))
+        elif args.format == "xort":
+            from fast_shared.xort_io import save_xort_model_dir
+
+            man = save_xort_model_dir(
+                eng.model,
+                out_dir,
+                codec=xort_codec,
+                h_diag_map=h_diag_map,
+                hessian_map=hessian_map,
+                damp_frac=eff_damp_frac,
+                ldlq_direction=ldlq_direction,
+            )
+            payload: dict[str, Any] = {
+                "format": "xort",
+                "codec": getattr(man, "codec", xort_codec),
+                "root": str(man.root),
+                "layers": len(man.layer_files),
+            }
+            if ldlq_direction is not None:
+                payload["ldlq_direction"] = ldlq_direction
+            if hessian_path is not None or hessian_damp_frac is not None:
+                payload["hessian_damp_frac"] = eff_damp_frac
+            if hessian_path is not None or hessian_min_tokens_mult is not None:
+                payload["hessian_min_tokens_mult"] = eff_min_tokens_mult
+            print(json.dumps(payload, indent=2))
+        else:
+            from fast_shared.l5_io import save_l5_model_dir
+
+            man = save_l5_model_dir(
+                eng.model,
+                out_dir,
+                codec=str(args.l5_codec),
+                box_bits=int(args.box_bits),
+                input_transform=str(args.input_transform),
+                dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
+                h_diag_map=h_diag_map,
+                adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
+                use_esg=bool(args.use_esg),
+                hessian_map=hessian_map,
+                damp_frac=eff_damp_frac,
+                ldlq_direction=ldlq_direction,
+            )
+            payload = {
+                "format": "l5",
+                "codec": getattr(man, "codec", str(args.l5_codec)),
+                "root": str(man.root),
+                "box_bits": man.box_bits,
+                "dual_grid": man.dual_grid,
+                "layers": len(man.layer_files),
+            }
+            if ldlq_direction is not None:
+                payload["ldlq_direction"] = ldlq_direction
+            if hessian_path is not None or hessian_damp_frac is not None:
+                payload["hessian_damp_frac"] = eff_damp_frac
+            if hessian_path is not None or hessian_min_tokens_mult is not None:
+                payload["hessian_min_tokens_mult"] = eff_min_tokens_mult
+            print(json.dumps(payload, indent=2))
     finally:
         eng.close()
     return 0
@@ -1049,14 +1322,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--home", default=None, help="Override FAST_GEMMA4_HOME directory")
     sub = p.add_subparsers(dest="cmd", required=True, parser_class=ScenarioArgumentParser)
 
-    sw = sub.add_parser("setup-weights", help="Stage tokenizer and prebuilt assets")
+    sw = sub.add_parser("setup-weights", help="Stage tokenizer + prebuilt vocab remap/Early14 ANE (or build from source with --from-source)")
     sw.add_argument("--model-dir", default=None)
     sw.add_argument("--local-files-only", action="store_true")
     sw.add_argument("--skip-early14", action="store_true")
+    sw.add_argument("--from-source", action="store_true", help="Build vocab remap + export Early14 weights locally instead of pulling prebuilt HF artifacts")
     sw.set_defaults(func=_cmd_setup_weights)
 
-    sa = sub.add_parser("setup-ane", help="Download prebuilt Core ML bundles")
+    sa = sub.add_parser("setup-ane", help="Download prebuilt CoreML ANE Early14 prefix bundles (or compile with --from-source)")
+    sa.add_argument("--model-dir", default=None)
+    sa.add_argument("--variant", choices=("both", "fp16", "w8"), default="both")
     sa.add_argument("--local-files-only", action="store_true")
+    sa.add_argument("--from-source", action="store_true", help="Compile Core ML ANE bundles locally via build_ane_models.py")
     sa.set_defaults(func=_cmd_setup_ane)
 
     gn = sub.add_parser(
@@ -1070,7 +1347,7 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--system-file", default=None)
     gn.add_argument("--messages-json", default=None)
     gn.add_argument("--image", action="append", default=None, help="Attach image file path (repeatable)")
-    gn.add_argument("--transcript", default=None, help="Optional OCR transcript text or file path for joint image+transcript KIE")
+    gn.add_argument("--transcript", default=None, help="Optional OCR transcript text or file path for joint image+transcript KIE (fs-nglf)")
     gn.add_argument("--max-soft-tokens", type=_positive_int, default=280, help="Soft vision token budget per image (default: 280 per Row 125/129)")
     gn.add_argument("--schema", default=None, help="Path to JSON Schema file")
     gn.add_argument("--max-tokens", type=int, default=512)
@@ -1097,11 +1374,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gn.add_argument("--no-warmup", action="store_true")
     gn.add_argument("--json", action="store_true")
-    gn.add_argument("--self-consistency-samples", type=int, default=1, help="Test-time self-consistency majority-vote sample count (>1 enables voting)")
+    gn.add_argument("--self-consistency-samples", type=int, default=1, help="Test-time self-consistency majority-vote sample count (>1 enables voting, fs-3mre)")
     gn.add_argument("--self-consistency-adaptive", action="store_true", help="Enable adaptive 2->k escalation in self-consistency voting")
     gn.set_defaults(func=_cmd_generate)
 
-    mq = sub.add_parser("multi-question", help="Single-pass block-isolated multi-question scoring over one shared document")
+    mq = sub.add_parser("multi-question", help="Single-pass block-isolated multi-question scoring over one shared document (fs-lscu)")
     _add_model_args(mq)
     mq.add_argument("--document", default="", help="Document text to score questions against")
     mq.add_argument("--document-file", default=None, help="Path to document text file")
@@ -1246,9 +1523,66 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--skip-ane", action="store_true")
     bn.set_defaults(func=_cmd_bench)
 
+    pl = sub.add_parser("pack-lattice", help="Pack Gemma-4 layers into L5-R4/R5, E8-2b/3b, or XOR-Trellis safetensors")
+    _add_model_args(pl)
+    pl.add_argument("--format", choices=("l5", "e8", "xort"), default="l5")
+    pl.add_argument(
+        "--l5-codec",
+        choices=("l5_box_g64", "l5_d8_g128_4bpw", "l5_d8_g128_3bpw"),
+        default="l5_box_g64",
+        help="L5 lattice codec (l5_box_g64 default, l5_d8_g128_4bpw 4.0bpw D_8, l5_d8_g128_3bpw 3.0bpw D_8)",
+    )
+    pl.add_argument(
+        "--xort-codec",
+        choices=("xort_g128", "xort3_g128", "e8cw_1500_ufp8", "xort1_l8_ufp8"),
+        default="xort_g128",
+        help=(
+            "XOR-Trellis / sub-2b codec when --format xort "
+            "(xort_g128 2.25bpw default, xort3_g128 3.25bpw, e8cw_1500_ufp8 1.5625bpw, xort1_l8_ufp8 1.125bpw)"
+        ),
+    )
+    pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
+    pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4)
+    pl.add_argument("--e8-bits", type=int, choices=(2, 3), default=2)
+    pl.add_argument("--compand-mode", choices=("auto", "wc1_c", "none"), default="auto")
+    pl.add_argument("--input-transform", choices=("fwht64", "fwht128", "rht4096", "none"), default="fwht64")
+    pl.add_argument(
+        "--dual-grid",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable L5 dual-grid companding (default: enabled for R4/R5, disabled for R3; pass --no-dual-grid to disable)",
+    )
+    pl.add_argument("--h-diag-npz", default=None)
+    pl.add_argument(
+        "--hessian-map",
+        default=None,
+        help="Optional .safetensors or .npz mapping projection stems to full (K, K) Hessians H for Block-LDLQ(128)",
+    )
+    pl.add_argument(
+        "--ldlq-direction",
+        choices=("bwd", "fwd", "auto"),
+        default=None,
+        help="Optional Block-LDLQ(128) sweep direction override (bwd, fwd, auto; default: codec default)",
+    )
+    pl.add_argument(
+        "--hessian-damp-frac",
+        type=float,
+        default=None,
+        help="Block-LDLQ(128) ridge damping fraction of mean(diag(H)) (default: 0.10)",
+    )
+    pl.add_argument(
+        "--hessian-min-tokens-mult",
+        type=float,
+        default=None,
+        help="Minimum calibration token multiple of K required before inverting H (default: 2.0 -> N >= 2*K)",
+    )
+    pl.add_argument("--adaptive-fwht-gate", action="store_true")
+    pl.add_argument("--use-esg", action="store_true")
+    pl.set_defaults(func=_cmd_pack_lattice)
+
     cp = sub.add_parser(
         "compile-playbook",
-        help="Compile a domain playbook JSONL into a scoped KV-shared nullspace-projected LoRA adapter",
+        help="Compile a domain playbook JSONL into a scoped KV-shared nullspace-projected LoRA adapter (fs-6d0m)",
     )
     cp.add_argument(
         "--playbook-file",

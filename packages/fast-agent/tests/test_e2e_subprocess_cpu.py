@@ -394,6 +394,10 @@ def test_e2e_sigint_detach_pauses_and_killpg(tmp_path: Path) -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
 
     # First Ctrl-C = immediate detach-pause: resumable, exits with distinct paused code 2 (not 0=complete).
     assert rc == 2
@@ -538,6 +542,10 @@ def test_e2e_immediate_mid_turn_pause_and_live_resume_preserves_session(tmp_path
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
 
     store = BeaconStore(run_dir)
     assert store.read_exec_tag("E0") == ExecTag.PROCEED
@@ -606,6 +614,10 @@ def test_e2e_detach_pause_and_cross_process_resume_preserves_session(tmp_path: P
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
 
     store = BeaconStore(run_dir)
     assert store.live_runner_pid() is None

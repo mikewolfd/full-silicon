@@ -215,6 +215,8 @@ def _slot_raw_state(cache, slot_id: int) -> dict:
             else:
                 entry["codes"] = _raw_bytes(lc.rec_codes[slot_id])
                 entry["scales"] = _raw_bytes(lc.rec_scales[slot_id])
+                if lc.rec_ef is not None:
+                    entry["ef"] = _raw_bytes(lc.rec_ef[slot_id])
             out["layers"][i] = entry
         elif isinstance(lc, BatchQSAKVCache):
             k_raw = (
@@ -266,7 +268,7 @@ class _ScriptedRollingModel(Qwen4LanguageModel):
         self._slot_history: dict[int, list[int]] = {}
         self.hyper_connection_mixer = lambda h: h
 
-    def make_rolling_cache(self, capacity, b_slots, *, gdn_state_mode="int8_blk32", kv_mode="bf16"):
+    def make_rolling_cache(self, capacity, b_slots, *, gdn_state_mode="int8_ef4", kv_mode="bf16"):
         self._slot_history = {s: [] for s in range(b_slots)}
         cache = super().make_rolling_cache(
             capacity, b_slots, gdn_state_mode=gdn_state_mode, kv_mode=kv_mode
@@ -327,7 +329,7 @@ class _ScriptedRollingModel(Qwen4LanguageModel):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("gdn_mode", ["int8_blk32", "fp32"])
+@pytest.mark.parametrize("gdn_mode", ["int8_ef4", "fp32"])
 def test_rolling_b1_b4_token_parity_and_refill(tmp_path, toy_dir, gdn_mode):  # noqa: F811
     tok = Qwen4Tokenizer(toy_dir)
     model = _build_toy_model(
@@ -446,7 +448,7 @@ def test_rolling_b1_b4_token_parity_and_refill(tmp_path, toy_dir, gdn_mode):  # 
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("gdn_mode", ["fp32", "int8_blk32"])
+@pytest.mark.parametrize("gdn_mode", ["fp32", "int8_blk32", "int8_ef4"])
 @pytest.mark.parametrize(
     "layer_types",
     [
@@ -461,6 +463,7 @@ def test_frozen_slots_and_ragged_qsa(tmp_path, toy_dir, gdn_mode, layer_types): 
     )
     try:
         cache = model.make_rolling_cache(32, b_slots=4, gdn_state_mode=gdn_mode)
+        # Verify layers 0 and 1 stay FP32 (`fs-bt2u`) while layer 2 (when linear) honors gdn_mode.
         assert cache.layers[0].state_mode == "fp32"
         if layer_types[1] == "linear_attention":
             assert cache.layers[1].state_mode == "fp32"
@@ -827,7 +830,7 @@ def test_ple_packed_cache_is_bitwise_exact(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("gdn_mode", ["int8_blk32", "fp32"])
+@pytest.mark.parametrize("gdn_mode", ["int8_ef4", "int8_blk32", "fp32"])
 @pytest.mark.parametrize(
     "layer_types",
     [
@@ -1241,7 +1244,8 @@ def test_exact_false_tail_drain(tmp_path, toy_dir):  # noqa: F811
     schemas = [schema_long_ff, schema_mid_ff, None]
 
     with FastQwen4Engine(model=model, tokenizer=tok) as engine:
-        # 1) Enabled tail drain (tail_ff_max_b=3, max_ff_drain=8) with 2 unequal FF queues + 1 sampling peer.
+        # 1) Enabled legacy tail drain (tail_ff_max_b=3, max_ff_drain=8, ff_coalesce_max_tokens=1)
+        #    with 2 unequal FF queues + 1 sampling peer.
         r_drain = FastQwen4RollingEngine(
             engine,
             b_slots=3,
@@ -1250,6 +1254,7 @@ def test_exact_false_tail_drain(tmp_path, toy_dir):  # noqa: F811
             ple_cache_bytes=0,
             max_ff_drain=8,
             tail_ff_max_b=3,
+            ff_coalesce_max_tokens=1,
         )
         res_drain = r_drain.generate_batch(
             prompts, json_schemas=schemas, max_tokens=48, loop_abort=False
@@ -1281,6 +1286,7 @@ def test_exact_false_tail_drain(tmp_path, toy_dir):  # noqa: F811
             ple_cache_bytes=0,
             max_ff_drain=1,
             tail_ff_max_b=3,
+            ff_coalesce_max_tokens=1,
         )
         res_no_drain = r_no_drain.generate_batch(
             prompts, json_schemas=schemas, max_tokens=48, loop_abort=False
@@ -1303,6 +1309,7 @@ def test_exact_false_tail_drain(tmp_path, toy_dir):  # noqa: F811
             ple_cache_bytes=0,
             max_ff_drain=8,
             tail_ff_max_b=2,
+            ff_coalesce_max_tokens=1,
         )
         res_wide = r_wide.generate_batch(
             prompts, json_schemas=schemas, max_tokens=16, loop_abort=False
@@ -1323,6 +1330,7 @@ def test_exact_false_tail_drain(tmp_path, toy_dir):  # noqa: F811
             ple_cache_bytes=0,
             max_ff_drain=8,
             tail_ff_max_b=2,
+            ff_coalesce_max_tokens=1,
         )
         drain_while_pending = []
         orig_spy = model.forward_streams
@@ -1518,15 +1526,23 @@ def test_bounded_thinking_and_b1_handoff(tmp_path, toy_dir, monkeypatch):  # noq
         schemas_3 = [short_schema, None, short_schema]
 
         ref_roll = FastQwen4RollingEngine(
-            engine, b_slots=3, gdn_state_mode="int8_blk32", prefix_budget_bytes=0, ple_cache_bytes=0
+            engine, b_slots=3, gdn_state_mode="int8_ef4", prefix_budget_bytes=0, ple_cache_bytes=0
         )
         ref_out = ref_roll.generate_batch(
             prompts_3, json_schemas=schemas_3, max_tokens=16, loop_abort=False
         )
 
         # Now run with extraction rejection checks + clean handoff on nonzero slot 1!
+        # Pin `ff_coalesce_max_tokens=1` here so `short_schema` takes 2 waves and
+        # `_after_wave_hook` observes `len(live) > 1` on wave 1 while still checking
+        # exact parity against default coalesced `ref_roll`!
         handoff_roll = FastQwen4RollingEngine(
-            engine, b_slots=3, gdn_state_mode="int8_blk32", prefix_budget_bytes=0, ple_cache_bytes=0
+            engine,
+            b_slots=3,
+            gdn_state_mode="int8_ef4",
+            prefix_budget_bytes=0,
+            ple_cache_bytes=0,
+            ff_coalesce_max_tokens=1,
         )
         rejection_checks: list[str] = []
         extracted_states: list[Qwen4B1State] = []
@@ -1738,3 +1754,4 @@ def test_qwen4_rolling_eff_prefix_lens_guard_collect_arrays_and_multimodal_kv_au
                 sh_cache,
                 stats_inelig,
             )
+

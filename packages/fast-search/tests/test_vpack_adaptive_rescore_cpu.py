@@ -906,3 +906,4 @@ def test_post_review_regressions_coalescing_stats_sidecar_and_mmap_guard(tmp_pat
             h_sc.index.ensure_sigma_u8()
         su, sc_val = h_sc.index.ensure_sigma_u8(allow_large_mmap_scan=True)
         assert su.shape == (len(docs),) and sc_val > 0.0
+

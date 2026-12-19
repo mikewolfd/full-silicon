@@ -758,3 +758,4 @@ def test_engine_explicit_mtp_declined_wave_stays_rolling_not_prompt_lookup_cpu(
     assert prompt_lookup_calls == []
     assert len(roll_calls) == 3
     assert all(c["n"] == 4 and c["kv_i8"] is True for c in roll_calls)
+

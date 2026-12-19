@@ -1,4 +1,4 @@
-"""Thin re-export shim delegating structured Markdown synthesis/canonicalization/validation to ``fast_shared.markdown_struct`` (Part A)."""
+"""Thin re-export shim delegating structured Markdown synthesis/canonicalization/validation to ``fast_shared.markdown_struct`` (`fs-ahy3` Part A)."""
 
 from __future__ import annotations
 

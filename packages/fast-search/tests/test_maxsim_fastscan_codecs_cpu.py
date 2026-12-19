@@ -3,17 +3,17 @@
 Covers:
   1. `[J0-1]` (`fs-o1qs`) Sabin-Gray zero-norm doc `+0.50` phantom-score fix across
      `build()`, `append()`, `write_vpack_v3`/`open_vpack_v3`, `reconstruct_vector`,
-     `prepare_queries_cpu`, and all three codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`).
+     `prepare_queries_cpu`, and all 4 codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`).
   2. `[J0-1]` `score_dense`/`score_maxsim` `fastscan=True` defaults (`pq4d_c16` `int21`
      FastScan) and `rerank_maxsim_fp16_metal` wiring via pure-CPU mock (zero GPU).
   3. `fs-mu36` Part A: `gw1b_1bq` Multi-ISA Dense + Fused MaxSim (`scores`/`topk`) with
      `allow_bitset`, `doc_ids`, `agg in {sum, mean, max}`, empty docs, `Q_toks={0,1,4,16,80}`,
      NaN propagation, and `query_bits=4` isolation on `gw1b_4bq`.
-  4. `fs-mu36` Part B: `e8_2b` Zero-Mat Fused `int18` MaxSim (`scores`/`topk`)
-     across `symmetric in {True, False}`,
+  4. `fs-mu36` Part B: `e8_2b` & `l5_r4` Zero-Mat Fused `int18` MaxSim (`scores`/`topk`)
+     across `compand_mode in {none, dg_55_75, dg_65_75}`, `symmetric in {True, False}`,
      tile-straddling doc boundaries (16-vec & 32-vec tiles), multi-`Q_CHUNK` (`Q_toks=80`),
      `allow_bitset`, `doc_ids`, empty docs, and cross-backend (`neon`/`portable_cpp`/`numpy`).
-  5. End-to-end `DC-MaxSim` (`score_dc_maxsim`, `search_dc_maxsim`) across all three codecs,
+  5. End-to-end `DC-MaxSim` (`score_dc_maxsim`, `search_dc_maxsim`) across all 4 codecs,
      `neg_agg in {sum, mean, max}`, sparse `allow_ids`, and dense `allow_bitset`.
   6. Rosetta 2 `arch -x86_64` live execution parity for `sse42`, `avx2`
      (`ROSETTA_ADVERTISE_AVX=1`), and `portable_cpp` compiled with `-Wall -Wextra -Werror`.
@@ -98,16 +98,21 @@ def _ref_topk_from_scores(scores: np.ndarray, k: int, allow_mask: np.ndarray | N
 
 
 @pytest.mark.parametrize(
-    "codec,variant",
+    "codec,l5_cm",
     [
         ("gw1b_fwht", "none"),
         ("pq4d_c16", "none"),
         ("e8_2b", "none"),
+        ("l5_r4", "none"),
+        ("l5_r4", "dg_55_75"),
+        ("l5_r4", "dg_65_75"),
     ],
 )
 def test_fs_o1qs_zero_norm_docs_score_exact_zero_and_preserve_mu(
-    tmp_path: Path, codec: str, variant: str
+    tmp_path: Path, codec: str, l5_cm: str
 ) -> None:
+    if codec == "l5_r4" and not vc._HAS_L5_CODEC:
+        pytest.skip("l5_r4 codec not included in this build")
     rng = np.random.default_rng(42)
     dim = 128
     # Biased corpus so ||mu_f32|| is large (triggers worst-case +0.50 phantom bias if unfixed!)
@@ -128,10 +133,10 @@ def test_fs_o1qs_zero_norm_docs_score_exact_zero_and_preserve_mu(
     q_zero = np.zeros((2, dim), dtype=np.float32)
 
     idx_clean = vc.CompressedVPackIndex.build(
-        nz_vecs, codec=codec, include_rerank_fp16=True, pq_iters=6, use_metal=False
+        nz_vecs, codec=codec, include_rerank_fp16=True, pq_iters=6, l5_compand_mode=l5_cm, use_metal=False
     )
     idx_mix = vc.CompressedVPackIndex.build(
-        mixed, codec=codec, include_rerank_fp16=True, pq_iters=6, use_metal=False
+        mixed, codec=codec, include_rerank_fp16=True, pq_iters=6, l5_compand_mode=l5_cm, use_metal=False
     )
 
     # Zero-norm docs must be excluded from mu_f32 so corpus mean is bit-exact identical
@@ -181,7 +186,7 @@ def test_fs_o1qs_zero_norm_docs_score_exact_zero_and_preserve_mu(
     for zp in zero_positions:
         assert np.array_equal(idx_mix.reconstruct_vector(zp), np.zeros((dim,), dtype=np.float32))
     idx_no_rr = vc.CompressedVPackIndex.build(
-        mixed, codec=codec, include_rerank_fp16=False, pq_iters=6, use_metal=False
+        mixed, codec=codec, include_rerank_fp16=False, pq_iters=6, l5_compand_mode=l5_cm, use_metal=False
     )
     for zp in zero_positions:
         assert np.array_equal(idx_no_rr.reconstruct_vector(zp), np.zeros((dim,), dtype=np.float32))
@@ -190,7 +195,7 @@ def test_fs_o1qs_zero_norm_docs_score_exact_zero_and_preserve_mu(
     ms_vecs = np.vstack([np.zeros((1, dim), dtype=np.float32), nz_vecs[:2], np.zeros((2, dim), dtype=np.float32), nz_vecs[2:6]])
     ms_offs = np.array([0, 1, 3, 5, 9], dtype=np.int32)
     idx_ms = vc.CompressedVPackIndex.build(
-        ms_vecs, codec=codec, doc_offsets=ms_offs, include_rerank_fp16=False, pq_iters=6, use_metal=False
+        ms_vecs, codec=codec, doc_offsets=ms_offs, include_rerank_fp16=False, pq_iters=6, l5_compand_mode=l5_cm, use_metal=False
     )
     ms_sc = idx_ms.score_maxsim(q_unit[:3], use_metal=False)
     assert ms_sc[0] == np.float32(0.0)
@@ -203,7 +208,7 @@ def test_fs_o1qs_zero_norm_docs_score_exact_zero_and_preserve_mu(
     assert np.all(sc_app[:, n_before : n_before + 2] == np.float32(0.0))
 
     # .vpack v3 write / mmap open round-trip preserves exact 0.0 zero-norm sentinel
-    vp = tmp_path / f"zero_norm_{codec}_{variant}.vpack"
+    vp = tmp_path / f"zero_norm_{codec}_{l5_cm}.vpack"
     vc.write_vpack_v3(
         vp,
         mixed,
@@ -211,6 +216,7 @@ def test_fs_o1qs_zero_norm_docs_score_exact_zero_and_preserve_mu(
         codec=codec,
         include_rerank_fp16=False,
         pq_iters=6,
+        l5_compand_mode=l5_cm,
         use_metal=False,
     )
     with vc.open_vpack_v3(vp) as handle:
@@ -220,8 +226,10 @@ def test_fs_o1qs_zero_norm_docs_score_exact_zero_and_preserve_mu(
             assert np.array_equal(handle.index.reconstruct_vector(zp), np.zeros((dim,), dtype=np.float32))
 
 
-@pytest.mark.parametrize("codec", ["gw1b_fwht", "pq4d_c16", "e8_2b"])
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"])
 def test_fs_o1qs_all_zero_corpus_no_nans(codec: str) -> None:
+    if codec == "l5_r4" and not vc._HAS_L5_CODEC:
+        pytest.skip("l5_r4 codec not included in this build")
     rng = np.random.default_rng(99)
     dim = 128
     zeros = np.zeros((8, dim), dtype=np.float32)
@@ -522,13 +530,20 @@ def test_p2_1_fastscan_false_honored_and_p2_3_pq4d_all_zero_append_refit(
     vecs = _unit_vecs(rng, int(offs[-1]), dim)
     q = _unit_vecs(rng, 3, dim)
 
-    for codec, variant, fast_sym in (
+    # P2-1: Explicit fastscan=False must bypass C++ FastScan kernels on gw1b_fwht, e8_2b, l5_r4
+    fastscan_cases = [
         ("gw1b_fwht", "none", "gw1b_1bq_score_maxsim_fast"),
         ("e8_2b", "none", "e8_2b_score_maxsim_fastscan"),
-    ):
+    ]
+    if vc._HAS_L5_CODEC:
+        fastscan_cases.extend([
+            ("l5_r4", "none", "l5_r4_score_maxsim_fastscan"),
+            ("l5_r4", "dg_55_75", "l5_r4_score_maxsim_fastscan"),
+        ])
+    for codec, l5_cm, fast_sym in fastscan_cases:
         idx = vc.CompressedVPackIndex.build(
             vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=False,
-            use_metal=False,
+            l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
         )
         sc_fs_t = idx.score_maxsim(q, use_metal=False, fastscan=True)
         d_fs_t = idx.score_dense(q, use_metal=False, fastscan=True)
@@ -704,6 +719,7 @@ def test_gw1b_1bq_nan_safety_and_4bq_isolation() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 4. fs-mu36 Part B: e8_2b & l5_r4 Zero-Mat Fused int18 MaxSim + allow_bitset
 # ---------------------------------------------------------------------------
 
 
@@ -776,17 +792,98 @@ def test_e8_2b_maxsim_fastscan_straddling_tiles_and_filters(
             assert np.allclose(tk_s, rs, atol=1e-4 if q_toks >= 80 else 5e-5)
 
 
-def test_e8_d1024_high_dim_maxsim_parity() -> None:
+@pytest.mark.skipif(not vc._HAS_L5_CODEC, reason="l5_r4 codec not included in this build")
+@pytest.mark.parametrize(
+    "compand_mode,symmetric",
+    [
+        ("none", True),
+        ("none", False),
+        ("dg_55_75", True),
+        ("dg_65_75", True),
+    ],
+)
+@pytest.mark.parametrize("agg", ["sum", "mean", "max"])
+@pytest.mark.parametrize("q_toks", [0, 1, 4, 16, 80])
+def test_l5_r4_maxsim_fastscan_compand_straddling_and_filters(
+    compand_mode: str, symmetric: bool, agg: str, q_toks: int
+) -> None:
+    rng = np.random.default_rng(5000 + hash((compand_mode, symmetric)) % 997 + q_toks)
+    dim = 128
+    lengths = [0, 1, 2, 3, 5, 13, 16, 17, 31, 32, 33, 0, 41, 0, 9]
+    offs = _straddling_doc_offsets(lengths)
+    n_docs = len(lengths)
+    n_toks = int(offs[-1])
+
+    vecs = _unit_vecs(rng, n_toks, dim)
+    vecs[0] = 0.0
+    mu = np.mean(vecs[1:], axis=0, dtype=np.float64).astype(np.float32)
+    r1, r2 = vc._cached_fwht_signs(dim, vc.DEFAULT_FWHT_SEED)
+    d_rot = vc.fwht128x2(vecs - mu[None, :], r1, r2)
+    codes_u32, sb_f16 = vc.encode_l5_r4(
+        d_rot, symmetric=symmetric, encoder="B2_1x1", compand_mode=compand_mode, use_metal=False
+    )
+    codes_u32[0] = np.uint32(0)
+    sb_f16[0, 0] = np.float16(0.0)
+    sb_f16[0, 1] = np.float16(1.0)
+
+    if q_toks > 0:
+        q = _unit_vecs(rng, q_toks, dim)
+        q_rot, _, _, q_const = vc.prepare_queries_cpu(q, mu, r1, r2)
+        d_hat, bias = vc.dequantize_l5_r4(codes_u32, sb_f16, symmetric=symmetric, compand_mode=compand_mode)
+        tok_ref = (q_rot @ d_hat.T) + q_const[:, None] + bias[None, :]
+        tok_ref[:, 0] = np.float32(0.0)
+    else:
+        q_rot = np.empty((0, dim), dtype=np.float32)
+        q_const = np.empty((0,), dtype=np.float32)
+        tok_ref = np.empty((0, n_toks), dtype=np.float32)
+
+    masks_cases = [
+        ("unfiltered", None, None, np.ones((n_docs,), dtype=np.bool_)),
+        ("bs_0%", ck.pack_allow_bitset(np.zeros((0,), dtype=np.int32), n_docs), None, np.zeros((n_docs,), dtype=np.bool_)),
+        ("bs_50%", ck.pack_allow_bitset((np.arange(n_docs) % 2) == 1, n_docs), None, (np.arange(n_docs) % 2) == 1),
+        ("doc_ids_dup", None, np.array([12, 1, 12, 7, -5, 99, 0], dtype=np.int32), np.isin(np.arange(n_docs), [0, 1, 7, 12])),
+    ]
+
+    backends = ["auto", "portable_cpp", "numpy"] if (q_toks in (16, 80) and agg == "sum") else ["auto"]
+    for backend in backends:
+        for label, bs, dids, mask in masks_cases:
+            ref = _ref_maxsim_agg(tok_ref, offs, agg=agg, allow_mask=mask)
+            got = ck.l5_r4_score_maxsim_fastscan(
+                q_rot, q_const, codes_u32, sb_f16, offs,
+                symmetric=symmetric, compand_mode=compand_mode, agg=agg,
+                allow_bitset=bs, doc_ids=dids, cpu_backend=backend,
+            )
+            valid = mask & (np.diff(offs) > 0)
+            if np.any(valid):
+                tol = 1e-4 if q_toks >= 80 else 5e-5
+                assert float(np.max(np.abs(got[valid] - ref[valid]))) <= tol, f"{backend} {compand_mode} {label}"
+            if np.any(~valid):
+                assert np.all(got[~valid] == np.float32(-1e30)), f"{backend} {compand_mode} {label}"
+
+            tk_i, tk_s = ck.l5_r4_maxsim_search_topk_fastscan(
+                q_rot, q_const, codes_u32, sb_f16, offs,
+                k=6, symmetric=symmetric, compand_mode=compand_mode, agg=agg,
+                allow_bitset=bs, doc_ids=dids, cpu_backend=backend,
+            )
+            ri, rs = _ref_topk_from_scores(ref, 6, allow_mask=mask)
+            if np.any(tk_i >= 0):
+                assert np.all(mask[tk_i[tk_i >= 0]])
+            assert np.array_equal(tk_i, ri), f"{backend} {compand_mode} {label} got={tk_i} ref={ri}"
+            assert np.allclose(tk_s, rs, atol=1e-4 if q_toks >= 80 else 5e-5)
+
+
+def test_e8_and_l5_d1024_high_dim_maxsim_parity() -> None:
     rng = np.random.default_rng(6123)
     dim = 1024
     offs = _straddling_doc_offsets([16, 17, 0, 33, 5])
     vecs = _unit_vecs(rng, int(offs[-1]), dim)
     q = _unit_vecs(rng, 8, dim)
 
-    for codec in ("e8_2b",):
+    d1024_cases = (("e8_2b", "none"), ("l5_r4", "none"), ("l5_r4", "dg_55_75")) if vc._HAS_L5_CODEC else (("e8_2b", "none"),)
+    for codec, l5_cm in d1024_cases:
         idx = vc.CompressedVPackIndex.build(
             vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=False,
-            use_metal=False,
+            l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
         )
         got = idx.score_maxsim(q, use_metal=False)
         dense = idx.score_dense(q, use_metal=False, query_cone_proj="off")
@@ -801,19 +898,23 @@ def test_e8_d1024_high_dim_maxsim_parity() -> None:
 
 
 @pytest.mark.parametrize(
-    "codec,variant,qbits",
+    "codec,l5_cm,qbits",
     [
         ("gw1b_fwht", "none", 1),
         ("gw1b_fwht", "none", 4),
         ("e8_2b", "none", None),
+        ("l5_r4", "none", None),
+        ("l5_r4", "dg_55_75", None),
         ("pq4d_c16", "none", None),
     ],
 )
 @pytest.mark.parametrize("neg_agg", ["sum", "mean", "max"])
 def test_dc_maxsim_end_to_end_fused_wiring_and_filters(
-    codec: str, variant: str, qbits: int | None, neg_agg: str
+    codec: str, l5_cm: str, qbits: int | None, neg_agg: str
 ) -> None:
-    rng = np.random.default_rng(7000 + hash((codec, variant, qbits, neg_agg)) % 997)
+    if codec == "l5_r4" and not vc._HAS_L5_CODEC:
+        pytest.skip("l5_r4 codec not included in this build")
+    rng = np.random.default_rng(7000 + hash((codec, l5_cm, qbits, neg_agg)) % 997)
     dim = 128
     lengths = [0, 3, 16, 19, 5, 1, 8, 17, 0, 11, 6, 4, 9, 12, 7, 15]
     offs = _straddling_doc_offsets(lengths)
@@ -824,7 +925,7 @@ def test_dc_maxsim_end_to_end_fused_wiring_and_filters(
 
     idx = vc.CompressedVPackIndex.build(
         vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=True,
-        pq_iters=6, use_metal=False,
+        pq_iters=6, l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
     )
 
     # Dense reference via score_dense (fastscan=False, stock alpha=1 baseline)
@@ -868,6 +969,7 @@ def test_dc_maxsim_end_to_end_fused_wiring_and_filters(
             scale_bias_f16=idx.scale_bias_f16,
             doc_offsets_i32=idx.doc_offsets_i32,
             rerank_fp16=None,
+            l5_compand_mode=idx.l5_compand_mode,
         )
         ti, ts = idx_s1.search_dc_maxsim(
             q_pos, q_neg, k=4, neg_weight=0.7, neg_agg=neg_agg, use_metal=False, query_bits=qbits, **kw
@@ -886,10 +988,10 @@ def test_dc_maxsim_end_to_end_fused_wiring_and_filters(
             assert np.all(mask[ti_rr[ti_rr >= 0]])
 
 
-def test_fs_4yz3_mac_mx_active_dispatches_e8_and_filtered_gw1b_to_fastscan(
+def test_fs_4yz3_mac_mx_active_dispatches_e8_l5_and_filtered_gw1b_to_fastscan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Apple Silicon Macs (`mx is not None`) dispatch `e8_2b` and filtered `gw1b_1bq`/`pq4d_c16`
+    """Verify Apple Silicon Macs (`mx is not None`) dispatch `e8_2b`/`l5_r4` and filtered `gw1b_1bq`/`pq4d_c16`
     to `fs-mu36` zero-mat SIMD FastScan without calling `score_dense`, while preserving Metal MaxSim for
     unfiltered / explicit-Metal `gw1b_fwht` & `pq4d_c16` and honoring `fastscan=False` opt-out."""
     rng = np.random.default_rng(4021)
@@ -918,13 +1020,20 @@ def test_fs_4yz3_mac_mx_active_dispatches_e8_and_filtered_gw1b_to_fastscan(
         eval=lambda *args: None,
     )
 
+    # 1) e8_2b & l5_r4 (both compand modes): NO Metal MaxSim kernel exists -> MUST dispatch to SIMD FastScan
     #    even when `mx is not None` (`use_metal="auto"` AND `use_metal=True`) and NEVER call `score_dense`!
-    for codec, variant, fs_score_sym, fs_topk_sym in (
+    mac_fs_cases = [
         ("e8_2b", "none", "e8_2b_score_maxsim_fastscan", "e8_2b_maxsim_search_topk_fastscan"),
-    ):
+    ]
+    if vc._HAS_L5_CODEC:
+        mac_fs_cases.extend([
+            ("l5_r4", "none", "l5_r4_score_maxsim_fastscan", "l5_r4_maxsim_search_topk_fastscan"),
+            ("l5_r4", "dg_55_75", "l5_r4_score_maxsim_fastscan", "l5_r4_maxsim_search_topk_fastscan"),
+        ])
+    for codec, l5_cm, fs_score_sym, fs_topk_sym in mac_fs_cases:
         idx_rr = vc.CompressedVPackIndex.build(
             vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=True,
-            use_metal=False,
+            l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
         )
         idx_s1 = vc.CompressedVPackIndex(
             codec=idx_rr.codec,
@@ -937,6 +1046,7 @@ def test_fs_4yz3_mac_mx_active_dispatches_e8_and_filtered_gw1b_to_fastscan(
             scale_bias_f16=idx_rr.scale_bias_f16,
             doc_offsets_i32=idx_rr.doc_offsets_i32,
             rerank_fp16=None,
+            l5_compand_mode=idx_rr.l5_compand_mode,
         )
 
         # Compute pure-CPU reference before mocking Metal
@@ -1126,9 +1236,11 @@ def test_fs_4yz3_mac_mx_active_dispatches_e8_and_filtered_gw1b_to_fastscan(
             assert counts["metal"] == 5 and counts["fs_topk"] == 1
 
 
-@pytest.mark.parametrize("codec", ["gw1b_fwht", "e8_2b"])
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "e8_2b", "l5_r4"])
 def test_fs_4yz3_dc_maxsim_zero_temp_ram_explosion(codec: str) -> None:
     """Verify default `score_dc_maxsim` (`fastscan=True`) avoids `[Q, N_toks]` temp-RAM explosion & holds `<= 2e-5` parity."""
+    if codec == "l5_r4" and not vc._HAS_L5_CODEC:
+        pytest.skip("l5_r4 codec not included in this build")
     rng = np.random.default_rng(4099)
     dim = 256
     n_docs = 512
@@ -1140,7 +1252,7 @@ def test_fs_4yz3_dc_maxsim_zero_temp_ram_explosion(codec: str) -> None:
     q_neg = _unit_vecs(rng, 4, dim)
 
     idx = vc.CompressedVPackIndex.build(
-        vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=False, use_metal=False
+        vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=False, l5_encoder="B2_1x1", use_metal=False
     )
 
     # Warm up library handle before tracing allocations
@@ -1194,6 +1306,8 @@ void fast_cpu_gw1b_1bq_maxsim_scores_filtered(const uint8_t*, const float*, cons
 void fast_cpu_gw1b_1bq_maxsim_topk_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*);
 void fast_cpu_e8_2b_maxsim_scores_filtered(const float*, const float*, const uint32_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*);
 void fast_cpu_e8_2b_maxsim_topk_filtered(const float*, const float*, const uint32_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*);
+void fast_cpu_l5_r4_maxsim_scores_filtered(const float*, const float*, const uint32_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*);
+void fast_cpu_l5_r4_maxsim_topk_filtered(const float*, const float*, const uint32_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*);
 void fast_cpu_pq4d_c16_pack_blocks(const uint8_t*, int, int, int, uint8_t*);
 void fast_cpu_pq4d_c16_scores(const float*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, float*);
 }
@@ -1228,6 +1342,8 @@ struct SuiteOut {
     std::vector<int32_t> gw_ti, gw_ms_ti;
     std::vector<float> e8_ms, e8_ms_ts;
     std::vector<int32_t> e8_ms_ti;
+    std::vector<float> l5_ms, l5_ms_ts;
+    std::vector<int32_t> l5_ms_ti;
     std::vector<float> pq21;
 };
 
@@ -1266,7 +1382,9 @@ static void run_suite(SuiteOut& out, int threads) {
     sb[1] = f32_to_f16(1.0f);
 
     std::vector<uint32_t> e8_codes(static_cast<size_t>(N_toks) * (D / 16));
+    std::vector<uint32_t> l5_codes(static_cast<size_t>(N_toks) * ((D / 128) * 11));
     for (auto& w : e8_codes) w = lcg(seed);
+    for (auto& w : l5_codes) w = lcg(seed);
 
     uint64_t bs_docs = 0ULL;
     for (int d = 0; d < N_docs; d += 2) bs_docs |= (1ULL << d);
@@ -1304,6 +1422,22 @@ static void run_suite(SuiteOut& out, int threads) {
         }
     }
 
+    out.l5_ms.clear(); out.l5_ms_ti.clear(); out.l5_ms_ts.clear();
+    for (int cm = 0; cm <= 2; ++cm) {
+        int sym_min = (cm == 0) ? 0 : 1;
+        for (int sym = sym_min; sym <= 1; ++sym) {
+            for (int agg = 0; agg <= 2; ++agg) {
+                std::vector<float> a(N_docs);
+                fast_cpu_l5_r4_maxsim_scores_filtered(q_rot.data(), q_const.data(), l5_codes.data(), sb.data(), offs.data(), Q, N_docs, D, sym, cm, agg, threads, nullptr, 0, nullptr, 0, a.data());
+                out.l5_ms.insert(out.l5_ms.end(), a.begin(), a.end());
+                std::vector<int32_t> ia(5); std::vector<float> sa(5);
+                fast_cpu_l5_r4_maxsim_topk_filtered(q_rot.data(), q_const.data(), l5_codes.data(), sb.data(), offs.data(), Q, N_docs, D, sym, cm, 5, agg, threads, nullptr, 0, dids, 5, ia.data(), sa.data());
+                out.l5_ms_ti.insert(out.l5_ms_ti.end(), ia.begin(), ia.end());
+                out.l5_ms_ts.insert(out.l5_ms_ts.end(), sa.begin(), sa.end());
+            }
+        }
+    }
+
     const int n_code_bytes = D / 8;
     std::vector<float> cb(16 * 4);
     for (auto& v : cb) v = (static_cast<float>(lcg(seed) & 0xFFFFu) / 32768.0f) - 1.0f;
@@ -1332,15 +1466,18 @@ int main(int argc, char** argv) {
     float d_gw_d = max_abs_diff(act.gw_d, ref.gw_d);
     float d_gw_ms = max_abs_diff(act.gw_ms, ref.gw_ms);
     float d_e8_ms = max_abs_diff(act.e8_ms, ref.e8_ms);
+    float d_l5_ms = max_abs_diff(act.l5_ms, ref.l5_ms);
     float d_pq21 = max_abs_diff(act.pq21, ref.pq21);
 
-    std::printf("DIFFS gw_d=%.2e gw_ms=%.2e e8_ms=%.2e pq21=%.2e\n", d_gw_d, d_gw_ms, d_e8_ms, d_pq21);
+    std::printf("DIFFS gw_d=%.2e gw_ms=%.2e e8_ms=%.2e l5_ms=%.2e pq21=%.2e\n", d_gw_d, d_gw_ms, d_e8_ms, d_l5_ms, d_pq21);
 
     if (d_gw_d > 1e-5f || act.gw_d[0] != 0.0f) return 10;
     if (act.gw_ti != ref.gw_ti || max_abs_diff(act.gw_ts, ref.gw_ts) > 1e-5f) return 11;
     if (d_gw_ms > 2e-5f || act.gw_ms_ti != ref.gw_ms_ti || max_abs_diff(act.gw_ms_ts, ref.gw_ms_ts) > 2e-5f) return 12;
     if (d_e8_ms > 5e-5f || act.e8_ms[0] != -1e30f || act.e8_ms[1] != 0.0f) return 20;
     if (act.e8_ms_ti != ref.e8_ms_ti || max_abs_diff(act.e8_ms_ts, ref.e8_ms_ts) > 5e-5f) return 21;
+    if (d_l5_ms > 5e-5f || act.l5_ms[0] != -1e30f || act.l5_ms[1] != 0.0f) return 30;
+    if (act.l5_ms_ti != ref.l5_ms_ti || max_abs_diff(act.l5_ms_ts, ref.l5_ms_ts) > 5e-5f) return 31;
     if (d_pq21 > 1e-5f || act.pq21[0] != 0.0f) return 40;
     return 0;
 }
@@ -1409,3 +1546,163 @@ def test_rosetta_x86_64_avx2_and_sse42_maxsim_parity(tmp_path: Path) -> None:
     env_port["FAST_SILICON_CPU_BACKEND"] = "portable_cpp"
     p_port = subprocess.run(["arch", "-x86_64", str(runner_bin), "portable_cpp"], env=env_port, capture_output=True, text=True, check=False)
     assert p_port.returncode == 0, f"Rosetta portable_cpp failed ({p_port.returncode}):\n{p_port.stdout}\n{p_port.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 6. fs-gtcd: gw1b_4bq D=128 4x16 vqtbl1q_u8 FastScan & 4-Query Doc-Block Reuse
+# ---------------------------------------------------------------------------
+
+
+def _assert_gw1b_4bq_scores_match(
+    a: np.ndarray, b: np.ndarray, label: str, *, tol: float = 1e-6, rtol: float = 0.0
+) -> None:
+    assert a.shape == b.shape, f"{label}: shape mismatch {a.shape} != {b.shape}"
+    na, nb = np.isnan(a), np.isnan(b)
+    assert np.array_equal(na, nb), f"{label}: NaN mismatch"
+    fin = ~na
+    if np.any(fin):
+        ia, ib = np.isinf(a[fin]), np.isinf(b[fin])
+        assert np.array_equal(ia, ib), f"{label}: Inf mismatch"
+        if np.any(ia):
+            assert np.array_equal(np.sign(a[fin][ia]), np.sign(b[fin][ia])), f"{label}: Inf sign mismatch"
+        reg = ~ia
+        if np.any(reg):
+            af, bf = a[fin][reg], b[fin][reg]
+            abs_diff = np.abs(af - bf)
+            lim = tol + rtol * np.maximum(np.abs(af), np.abs(bf))
+            assert bool(np.all(abs_diff <= lim)), f"{label}: max_abs={float(np.max(abs_diff)):.3e} > tol={tol:.1e} rtol={rtol:.1e}"
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("agg", ["sum", "mean", "max"])
+def test_fs_gtcd_gw1b_4bq_fastscan_3way_parity_single_and_batch(dim: int, agg: str) -> None:
+    """Verify 3-way (auto / portable_cpp / numpy) parity across Q_toks, ragged docs, batch sizes, and 4T."""
+    rng = np.random.default_rng(7901 + dim * 13 + (0 if agg == "sum" else 1 if agg == "mean" else 2))
+    lengths = [0, 1, 2, 3, 4, 5, 15, 16, 17, 19, 31, 32, 33, 64, 128]
+    offs = _straddling_doc_offsets(lengths)
+    n_toks = int(offs[-1])
+    nb = dim // 8
+
+    db = rng.integers(0, 256, size=(n_toks, nb), dtype=np.uint8)
+    dn = rng.uniform(0.3, 1.1, size=(n_toks,)).astype(np.float16)
+    # Mix ||d|| == 0 sentinel (full doc + partial token inside L=128 doc) and +/-0.0 norms
+    dn[offs[3] : offs[4]] = np.float16(-1.0)
+    dn[offs[14] + 70] = np.float16(-1.0)
+    dn[offs[5] + 1] = np.float16(0.0)
+    dn[offs[5] + 2] = np.float16(-0.0)
+
+    q_list = (1, 2, 3, 4, 5, 7, 16, 32, 65, 70) if dim == 128 else (1, 4, 16)
+    for qt in q_list:
+        qp = rng.integers(0, 256, size=(qt, 4, nb), dtype=np.uint8)
+        # Keep realistic unit-norm query scale so max_abs <= 1e-6 across all 3 backends including Q_toks=70
+        qd = rng.uniform(0.002, 0.01, size=(qt,)).astype(np.float32)
+        qc = rng.uniform(-0.15, 0.15, size=(qt,)).astype(np.float32)
+
+        sa = ck.gw1b_4bq_score_maxsim_fast(qp, qd, qc, db, dn, offs, dim, agg=agg, cpu_backend="auto", max_threads=4)
+        sp = ck.gw1b_4bq_score_maxsim_fast(qp, qd, qc, db, dn, offs, dim, agg=agg, cpu_backend="portable_cpp", max_threads=4)
+        sn = ck.gw1b_4bq_score_maxsim_fast(qp, qd, qc, db, dn, offs, dim, agg=agg, cpu_backend="numpy", max_threads=1)
+        _assert_gw1b_4bq_scores_match(sa, sp, f"1q D={dim} qt={qt} agg={agg} auto vs port", tol=1e-6)
+        _assert_gw1b_4bq_scores_match(sa, sn, f"1q D={dim} qt={qt} agg={agg} auto vs numpy", tol=1e-6, rtol=1e-6)
+        assert sa[0] == np.float32(-1e30)
+        assert sa[3] == np.float32(0.0)
+
+        ia, ta = ck.gw1b_4bq_maxsim_search_topk_fast(qp, qd, qc, db, dn, offs, dim, k=7, agg=agg, cpu_backend="auto", max_threads=4)
+        ip, tp = ck.gw1b_4bq_maxsim_search_topk_fast(qp, qd, qc, db, dn, offs, dim, k=7, agg=agg, cpu_backend="portable_cpp", max_threads=4)
+        assert np.array_equal(ia, ip), f"topk idx mismatch D={dim} qt={qt} agg={agg}: {ia} vs {ip}"
+        _assert_gw1b_4bq_scores_match(ta, tp, f"topk D={dim} qt={qt} agg={agg}", tol=1e-6)
+
+    if dim == 128:
+        # Exercise both single-Q_TILE (B*Qt <= 64) and multi-slab multi-Q_TILE (B*Qt > 64) batch paths!
+        lens_big = (lengths * 4)[:52]
+        offs_big = _straddling_doc_offsets(lens_big)
+        db_big = rng.integers(0, 256, size=(int(offs_big[-1]), nb), dtype=np.uint8)
+        dn_big = rng.uniform(0.3, 1.1, size=(int(offs_big[-1]),)).astype(np.float16)
+        dn_big[offs_big[3] : offs_big[4]] = np.float16(-1.0)
+        dn_big[offs_big[35] : offs_big[36]] = np.float16(-1.0)
+        for batch_sz, qt in ((1, 3), (1, 16), (2, 32), (5, 16), (4, 65), (16, 5)):
+            qp_b = rng.integers(0, 256, size=(batch_sz, qt, 4, nb), dtype=np.uint8)
+            qd_b = rng.uniform(0.002, 0.01, size=(batch_sz, qt)).astype(np.float32)
+            qc_b = rng.uniform(-0.15, 0.15, size=(batch_sz, qt)).astype(np.float32)
+            sa = ck.gw1b_4bq_score_maxsim_fast(qp_b, qd_b, qc_b, db_big, dn_big, offs_big, dim, agg=agg, cpu_backend="auto", max_threads=4)
+            sp = ck.gw1b_4bq_score_maxsim_fast(qp_b, qd_b, qc_b, db_big, dn_big, offs_big, dim, agg=agg, cpu_backend="portable_cpp", max_threads=4)
+            _assert_gw1b_4bq_scores_match(sa, sp, f"batch B={batch_sz} qt={qt} agg={agg}", tol=1e-6)
+
+
+def test_fs_gtcd_gw1b_4bq_fastscan_uint8_accumulator_no_overflow() -> None:
+    """All-0xFF / all-0x00 bit vectors prove 4*60 = 240 <= 255 uint8 accumulator never wraps."""
+    offs = _straddling_doc_offsets([0, 1, 15, 16, 17, 32, 64])
+    n_toks = int(offs[-1])
+    for q_fill in (0x00, 0xFF, 0xAA, 0x55):
+        for d_fill in (0x00, 0xFF, 0xAA, 0x55):
+            qp = np.full((6, 16, 4, 16), q_fill, dtype=np.uint8)
+            qd = np.full((6, 16), 0.005, dtype=np.float32)
+            qc = np.full((6, 16), 0.1, dtype=np.float32)
+            db = np.full((n_toks, 16), d_fill, dtype=np.uint8)
+            dn = np.full((n_toks,), 1.0, dtype=np.float16)
+
+            sa1 = ck.gw1b_4bq_score_maxsim_fast(qp[0], qd[0], qc[0], db, dn, offs, 128, agg="sum", cpu_backend="auto")
+            sp1 = ck.gw1b_4bq_score_maxsim_fast(qp[0], qd[0], qc[0], db, dn, offs, 128, agg="sum", cpu_backend="portable_cpp")
+            sn1 = ck.gw1b_4bq_score_maxsim_fast(qp[0], qd[0], qc[0], db, dn, offs, 128, agg="sum", cpu_backend="numpy")
+            _assert_gw1b_4bq_scores_match(sa1, sp1, f"1q fill q={q_fill:#x} d={d_fill:#x} vs port", tol=1e-6)
+            _assert_gw1b_4bq_scores_match(sa1, sn1, f"1q fill q={q_fill:#x} d={d_fill:#x} vs np", tol=1e-6)
+
+            sab = ck.gw1b_4bq_score_maxsim_fast(qp, qd, qc, db, dn, offs, 128, agg="sum", cpu_backend="auto", max_threads=4)
+            spb = ck.gw1b_4bq_score_maxsim_fast(qp, qd, qc, db, dn, offs, 128, agg="sum", cpu_backend="portable_cpp", max_threads=4)
+            _assert_gw1b_4bq_scores_match(sab, spb, f"batch fill q={q_fill:#x} d={d_fill:#x} vs port", tol=1e-6)
+
+
+@pytest.mark.parametrize("agg", ["sum", "mean", "max"])
+def test_fs_gtcd_gw1b_4bq_fastscan_nan_inf_zero_norm_and_filters(agg: str) -> None:
+    """Verify NaN/Inf fail-closed, all-zero ||d||==0 corpus, allow_bitset, and doc_ids across single & batch."""
+    rng = np.random.default_rng(7909)
+    lengths = [0, 2, 16, 17, 33, 64, 19, 1, 32]
+    offs = _straddling_doc_offsets(lengths)
+    n_docs = len(lengths)
+    n_toks = int(offs[-1])
+    db = rng.integers(0, 256, size=(n_toks, 16), dtype=np.uint8)
+
+    # All-zero ||d|| == 0 corpus sentinel
+    dn_zero = np.full((n_toks,), -1.0, dtype=np.float16)
+    qp_z = rng.integers(0, 256, size=(5, 16, 4, 16), dtype=np.uint8)
+    qd_z = rng.uniform(0.002, 0.01, size=(5, 16)).astype(np.float32)
+    qc_z = rng.uniform(-0.1, 0.1, size=(5, 16)).astype(np.float32)
+    sz_a = ck.gw1b_4bq_score_maxsim_fast(qp_z, qd_z, qc_z, db, dn_zero, offs, 128, agg=agg, cpu_backend="auto", max_threads=4)
+    sz_p = ck.gw1b_4bq_score_maxsim_fast(qp_z, qd_z, qc_z, db, dn_zero, offs, 128, agg=agg, cpu_backend="portable_cpp", max_threads=4)
+    _assert_gw1b_4bq_scores_match(sz_a, sz_p, f"all-zero agg={agg}", tol=1e-6)
+    assert np.all(sz_a[:, 0] == np.float32(-1e30))
+    assert np.all(sz_a[:, 1:] == np.float32(0.0))
+
+    # Mixed NaN/Inf across query delta/const & doc norms + allow_bitset / doc_ids filters
+    qp = rng.integers(0, 256, size=(6, 16, 4, 16), dtype=np.uint8)
+    qd = rng.uniform(0.002, 0.01, size=(6, 16)).astype(np.float32)
+    qc = rng.uniform(-0.1, 0.1, size=(6, 16)).astype(np.float32)
+    qd[1, 3] = np.nan
+    qc[2, 7] = np.inf
+    qd[3, 0] = -np.inf
+    qc[4, 15] = np.nan
+    dn = rng.uniform(0.3, 1.1, size=(n_toks,)).astype(np.float16)
+    dn[offs[1] : offs[2]] = np.float16(-1.0)
+    dn[offs[4] + 5] = np.float16(np.nan)
+    dn[offs[5] + 17] = np.float16(np.inf)
+    dn[offs[6] + 3] = np.float16(-np.inf)
+
+    bs = ck.pack_allow_bitset([0, 1, 2, 4, 5, 6, 8], n_docs)
+    dids = np.array([8, 1, 4, 0, 8, -2, 999, 5], dtype=np.int32)
+    for label, kw in (
+        ("unfiltered", {}),
+        ("bitset", {"allow_bitset": bs}),
+        ("doc_ids", {"doc_ids": dids}),
+        ("combined", {"allow_bitset": bs, "doc_ids": dids}),
+    ):
+        sa = ck.gw1b_4bq_score_maxsim_fast(qp, qd, qc, db, dn, offs, 128, agg=agg, cpu_backend="auto", max_threads=4, **kw)
+        sp = ck.gw1b_4bq_score_maxsim_fast(qp, qd, qc, db, dn, offs, 128, agg=agg, cpu_backend="portable_cpp", max_threads=4, **kw)
+        _assert_gw1b_4bq_scores_match(sa, sp, f"special batch agg={agg} {label}", tol=1e-6)
+        for bi in range(6):
+            sa1 = ck.gw1b_4bq_score_maxsim_fast(qp[bi], qd[bi], qc[bi], db, dn, offs, 128, agg=agg, cpu_backend="auto", max_threads=4, **kw)
+            sp1 = ck.gw1b_4bq_score_maxsim_fast(qp[bi], qd[bi], qc[bi], db, dn, offs, 128, agg=agg, cpu_backend="portable_cpp", max_threads=4, **kw)
+            _assert_gw1b_4bq_scores_match(sa1, sp1, f"special 1q b={bi} agg={agg} {label}", tol=1e-6)
+            ia, ta = ck.gw1b_4bq_maxsim_search_topk_fast(qp[bi], qd[bi], qc[bi], db, dn, offs, 128, k=5, agg=agg, cpu_backend="auto", max_threads=4, **kw)
+            ip, tp = ck.gw1b_4bq_maxsim_search_topk_fast(qp[bi], qd[bi], qc[bi], db, dn, offs, 128, k=5, agg=agg, cpu_backend="portable_cpp", max_threads=4, **kw)
+            assert np.array_equal(ia, ip), f"special topk b={bi} agg={agg} {label}: {ia} vs {ip}"
+            _assert_gw1b_4bq_scores_match(ta, tp, f"special topk b={bi} agg={agg} {label}", tol=1e-6)
+

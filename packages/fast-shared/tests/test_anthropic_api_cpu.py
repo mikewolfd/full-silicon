@@ -1,5 +1,6 @@
-
-
+"""Exhaustive zero-GPU pytest suite for Ticket `fs-swhw` (`[S1]` Anthropic `/v1/messages`,
+Canonical Tool-Schema Serializer, `cache_control` Pinning, and Wait-Saved Telemetry).
+"""
 
 from __future__ import annotations
 
@@ -1276,7 +1277,7 @@ def test_chunked_encoding_concurrent_requests_multi_tool_and_midstream_error() -
 
 
 # ---------------------------------------------------------------------------
-
+# 5. End-to-End Automatic `cache_control` Breakpoint Pinning (`fs-swhw` Part B)
 # ---------------------------------------------------------------------------
 
 
@@ -1592,6 +1593,9 @@ def test_anthropic_streaming_auto_pins_and_syncs_disk_store_plus_graceful_fallba
     )
     assert res_broken.status == 200
     assert res_broken.payload is not None and res_broken.payload["content"] == [{"type": "text", "text": "Still 200 OK"}]
+
+
+
 
 
 def test_canonical_keys_match_for_dict_and_mapping() -> None:

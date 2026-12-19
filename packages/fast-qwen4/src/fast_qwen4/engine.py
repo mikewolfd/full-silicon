@@ -3,7 +3,7 @@
 import codecs
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import math
@@ -11,12 +11,13 @@ import operator
 import os
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 import warnings
 
 import mlx.core as mx
 import numpy as np
 
+from fast_shared._codec_trace import CodecTrace, current_trace, engine_trace, request_digest
 from fast_shared.cold_head import (
     HeadRows,
     UmaCandidateHeadView,
@@ -31,7 +32,10 @@ from fast_shared.grammar import (
     compute_loop_breaker_penalties,
     consume_tokens_non_poisoning,
     gather_topk_stats_mlx,
+    grammar_is_accepting,
+    grammar_is_clean_stop,
     is_repeat_loop_abort,
+    resolve_grammar_termination,
     safe_argmax_1d,
     sample_unconstrained,
     take_ff_prefix,
@@ -48,6 +52,7 @@ from fast_shared.runtime_lessons import (
     resolve_safe_wired_limit_bytes,
 )
 from fast_shared.serving_options import UnsupportedGenerationOption
+from fast_shared.sparse_kv import validate_use_placement_sparse
 from fast_shared.suffix_drafter import MOE_SUFFIX_MIN_MATCH_LEN, SessionSuffixTree
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
@@ -62,7 +67,7 @@ from .chat import (
     validate_tools_spec,
 )
 from .grammar import Qwen4GrammarHelper
-from .model import load_qwen4_model
+from .model import ColdLMHeadWrapper, _is_device_ple, load_qwen4_model
 from .paths import (
     _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB as _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB,
     _DEFAULT_PREFIX_DISK_BUDGET_MB as _DEFAULT_PREFIX_DISK_BUDGET_MB,
@@ -76,13 +81,117 @@ from .ple import (
     recommended_ple_cache_bytes,
 )
 from .tokenizer import Qwen4Tokenizer
-from .vocab import Qwen4VocabRemapper
+from .vocab import Qwen4VocabRemapper, normalize_vocab_profile
 
+_ORIG_HOST_PHYS_MEMORY_GIB = host_phys_memory_gib
 _CACHE_LIMIT = 256 << 20
 _LOW_RAM_16GB_BYTES = 16 << 30
 _LOW_MEM_CACHE_LIMIT_MB = 64
 _DEFAULT_PREFILL_CHUNK_SIZE = 512
 _LOW_MEM_PREFILL_CHUNK_SIZE = 256
+_COLD_LOOP_BREAKER_MAX_TOPK: int = 64
+_COLD_CANDIDATE_MAX_K_UNPERMUTED: int = 512
+_COLD_CANDIDATE_MAX_K_PERMUTED_OR_RESIDENT: int = 2048
+
+
+def _resolve_cold_active_candidate_cap(head_obj: ColdLMHeadWrapper) -> int:
+    """Return APFS 16 KiB page-amplification cap for `O(|C|)` candidate slicing on `ColdLMHeadWrapper`."""
+    cold = getattr(head_obj, "cold_head", None)
+    if cold is None:
+        return 0
+    if bool(getattr(cold, "lo4_resident", False)) or getattr(cold, "_inv_perm", None) is not None:
+        return _COLD_CANDIDATE_MAX_K_PERMUTED_OR_RESIDENT
+    return _COLD_CANDIDATE_MAX_K_UNPERMUTED
+
+
+def _try_cold_loop_breaker_argmax_1d(
+    head_obj: Any,
+    row: mx.array,
+    penalties: Mapping[int, float],
+    old_to_new: np.ndarray | None,
+    *,
+    max_top_k: int = _COLD_LOOP_BREAKER_MAX_TOPK,
+) -> int | None:
+    """Exact pigeonhole `Top-(P+1)` penalty-argmax reduction for `ColdLMHeadWrapper` (`fs-vrew`).
+
+    For `P` strictly positive finite penalties `p_i > 0` (`1 <= P`, `P + 1 <= max_top_k`, `P + 1 < V`),
+    at least one unpenalized token lies inside raw exact `Top-(P+1)` set `T`, so
+    `argmax_{i in [V]}(z_i - p_i)` equals `argmax_{i in T}(z_i - p_i)` bit-for-bit under deterministic
+    lowest-ID tie-breaking without scanning the full LM head from SSD. Returns `None` to fall back
+    cleanly whenever any guard is not met.
+    """
+    if not penalties or not isinstance(head_obj, ColdLMHeadWrapper):
+        return None
+    if getattr(head_obj, "_sample_indices", None) is not None:
+        return None
+    cold = getattr(head_obj, "cold_head", None)
+    topk_fn = getattr(cold, "topk_exact", None) if cold is not None else None
+    if not callable(topk_fn):
+        return None
+    v_size = int(head_obj.size)
+    if v_size <= 1:
+        return None
+
+    n_o2n = int(len(old_to_new)) if old_to_new is not None else -1
+    active_pens: dict[int, float] = {}
+    for orig_id, raw_pen in penalties.items():
+        pen_f = float(raw_pen)
+        if not math.isfinite(pen_f) or pen_f <= 0.0:
+            return None
+        oid = int(orig_id)
+        idx = int(old_to_new[oid]) if (old_to_new is not None and 0 <= oid < n_o2n) else oid
+        if 0 <= idx < v_size:
+            if idx in active_pens:
+                return None
+            active_pens[idx] = pen_f
+
+    p_count = len(active_pens)
+    if p_count <= 0:
+        return None
+    k_need = p_count + 1
+    if k_need > int(max_top_k) or k_need >= v_size:
+        return None
+
+    row_1d = row.reshape(-1)
+    all_fin = mx.all(mx.isfinite(row_1d))
+    mx.eval(all_fin)  # guard: allow-eval (finite input guard before Top-(P+1) cold-head query)
+    if not bool(all_fin.item()):
+        return None
+
+    top_ids_mx, top_vals_mx = topk_fn(row_1d.reshape(1, -1), top_k=k_need)
+    mx.eval(top_ids_mx, top_vals_mx)  # guard: allow-eval (Top-(P+1) exact pigeonhole candidates)
+    top_ids = np.asarray(top_ids_mx[0], dtype=np.int64).reshape(-1)
+    top_vals = np.asarray(top_vals_mx[0], dtype=np.float32).reshape(-1)
+    if top_ids.size != k_need or top_vals.size != k_need:
+        return None
+    if not bool(np.all(np.isfinite(top_vals))):
+        return None
+
+    seen_tids: set[int] = set()
+    best_idx = -1
+    best_val = -math.inf
+    found_unpenalized = False
+    for i in range(k_need):
+        tid = int(top_ids[i])
+        if tid < 0 or tid >= v_size or tid in seen_tids:
+            return None
+        seen_tids.add(tid)
+        val = float(top_vals[i])
+        pen = active_pens.get(tid)
+        if pen is not None:
+            adj_val = float(np.float32(val - pen))
+        else:
+            adj_val = val
+            found_unpenalized = True
+        if not math.isfinite(adj_val):
+            return None
+        if best_idx < 0 or adj_val > best_val or (adj_val == best_val and tid < best_idx):
+            best_idx = tid
+            best_val = adj_val
+
+    if not found_unpenalized or best_idx < 0:
+        return None
+    return best_idx
 _LIMIT_LOCK = RLock()
 _LIMIT_USERS = 0
 _WIRED_LIMIT: int | None = None
@@ -109,7 +218,87 @@ def _has_non_resident_cold_head(
     if cfg is not None:
         if getattr(cfg, "cold_head_resident", None) is False:
             return True
+        if (
+            bool(getattr(cfg, "bitwoven_lm_head", None))
+            and getattr(model, "_cold_lm_head", None) is not None
+        ):
+            return True
     return False
+
+
+def _is_modeb_omx_xort(model: Any) -> bool:
+    """Return True for `modeb` mixed `omx_xort` checkpoints (`xort3_g128` hot with cold experts)."""
+    cfg = getattr(model, "config", None) if model is not None else None
+    omx = getattr(cfg, "omx_xort", None) if cfg is not None else None
+    if not isinstance(omx, Mapping):
+        return False
+    raw_hot = omx.get("hot_format")
+    if raw_hot is None:
+        return False
+    try:
+        from fast_shared.moe_xort_mixed_metal import normalize_hot_format
+
+        norm_hot = normalize_hot_format(str(raw_hot))
+    except (ImportError, ValueError):
+        return False
+    if norm_hot != "xort3_g128":
+        return False
+    n_hot = omx.get("n_hot_per_layer")
+    raw_num_experts = getattr(cfg, "num_experts", 0) or 0
+    num_experts = (
+        int(raw_num_experts)
+        if isinstance(raw_num_experts, (int, np.integer))
+        and not isinstance(raw_num_experts, (bool, np.bool_))
+        else 0
+    )
+    if (
+        isinstance(n_hot, Sequence)
+        and not isinstance(n_hot, (str, bytes, bytearray))
+        and len(n_hot) > 0
+        and num_experts > 0
+    ):
+        try:
+            if not any(int(v) < num_experts for v in n_hot):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _is_offloaded_omx_xort(model: Any) -> bool:
+    """Return True for any `omx_xort` model with active cold-expert offloading."""
+    if model is None:
+        return False
+    cfg = getattr(model, "config", None)
+    omx = getattr(cfg, "omx_xort", None) if cfg is not None else None
+    has_omx = isinstance(omx, Mapping) and bool(omx)
+    offload_active = False
+    raw_ratio = getattr(model, "_cold_expert_offload_ratio", 0.0)
+    if (
+        isinstance(raw_ratio, (int, float, np.number))
+        and not isinstance(raw_ratio, (bool, np.bool_))
+        and math.isfinite(float(raw_ratio))
+        and float(raw_ratio) > 0.0
+    ):
+        offload_active = True
+    pool = getattr(model, "_expert_offload_pool", None)
+    if pool is not None:
+        offload_active = True
+        if type(pool).__name__ == "OmxXortOffloadPool":
+            has_omx = True
+    layers = getattr(model, "layers", None)
+    if isinstance(layers, Sequence) and not isinstance(layers, (str, bytes, bytearray)):
+        for ly in layers:
+            mlp = getattr(ly, "mlp", None)
+            sw = getattr(mlp, "switch_mlp", None) if mlp is not None else None
+            if sw is not None:
+                if bool(getattr(sw, "is_omx_xort", False)) or (
+                    type(sw).__name__ == "OmxXortSwitchGLUAdapter"
+                ):
+                    has_omx = True
+                    if getattr(sw, "_offload", None) is not None:
+                        offload_active = True
+    return has_omx and offload_active
 
 
 def _is_low_mem_qwen4_profile(
@@ -118,14 +307,33 @@ def _is_low_mem_qwen4_profile(
     host_bytes: int = 0,
     resident_lm_head: bool | None = None,
 ) -> bool:
-    """Return True when Qwen4 should pick tight 16 GB / `modeb` residency defaults."""
+    """Return True when Qwen4 should pick tight 16 GB / `modeb` / offloaded-oMX residency defaults."""
     if 0 < int(host_bytes) <= _LOW_RAM_16GB_BYTES:
         return True
     if resident_lm_head is False:
         return True
-    return _has_non_resident_cold_head(
-        model, resident_lm_head=resident_lm_head
+    return (
+        _has_non_resident_cold_head(model, resident_lm_head=resident_lm_head)
+        or _is_modeb_omx_xort(model)
+        or _is_offloaded_omx_xort(model)
     )
+
+
+def _should_cap_low_mem_mlx_cache(
+    model: Any = None,
+    *,
+    host_bytes: int = 0,
+    resident_lm_head: bool | None = None,
+) -> bool:
+    """Return True when Qwen4 should enforce the 64 MiB MLX cache cap (`fs-v78z`).
+
+    Strictly gated on ``0 < host_bytes <= 16 GiB`` (covers both binary ``16 << 30`` and
+    decimal ``16_000_000_000`` 8/16 GB Macs) so 24/36/48 GB hosts running a ``modeb`` or
+    cold-head pack retain the 256 MiB cache ceiling instead of incurring ``+15-29%`` Metal
+    buffer-churn slowdown.
+    """
+    _ = model, resident_lm_head
+    return 0 < int(host_bytes) <= _LOW_RAM_16GB_BYTES
 
 
 def _normalize_prefill_chunk_policy(prefill_chunk_size: int | str) -> int | None:
@@ -155,12 +363,17 @@ def _resolve_qwen4_prefill_chunk_size(
     is_low_mem: bool,
     hidden_size: int = 2048,
     total_tokens: int = 0,
+    deterministic: bool = False,
 ) -> int:
-    """Resolve Qwen4's prefill chunk width, extensible for/."""
+    """Resolve Qwen4's prefill chunk width (`fs-tvon`), preserving static `16 GB` `modeb` caps under `deterministic`."""
     if explicit_chunk_size is not None:
         return int(explicit_chunk_size)
     if is_low_mem:
         return _LOW_MEM_PREFILL_CHUNK_SIZE
+    if deterministic:
+        return _DEFAULT_PREFILL_CHUNK_SIZE
+    # Keep 512 as the safe default on 24 GB+ / oQ4e via the shared helper until
+    # `fs-pcfv` validates 1024/2048 prefill chunks on Qwen4.
     return resolve_prefill_chunk_size(
         total_tokens=total_tokens,
         is_low_ram=False,
@@ -473,7 +686,7 @@ _ORIGINAL_QWEN4_TOKEN_BYTES = Qwen4Tokenizer.token_bytes
 
 
 class _Utf8DeltaState:
-    """Amortized `O(T)` incremental UTF-8 decoder state for `_flush_utf8_delta`."""
+    """Amortized `O(T)` incremental UTF-8 decoder state for `_flush_utf8_delta` (`fs-ww6l`)."""
 
     __slots__ = ("token_cursor", "emitted_chars", "pending_repl", "decoder", "tokens_decoded")
 
@@ -626,6 +839,10 @@ def _json_brackets_open(data):
     return quoted or depth > 0
 
 
+# Promoted from 32768 -> 8192 (`fs-4v6l`): live M4 Pro transient-BF16 prefill + post-prefill release
+# with per-layer Haar seeds and `jensen_beta=0.0` passed 32/32 (100.0%) exact score parity vs BF16
+# across MQAR & NoLiMa 8K-16K (`0 B` residual pooled keys, 8.00x smaller active indexer RAM,
+# 0.996x @ 16K / 1.038x @ 32K live decode); `< 8192` and `b_slots >= 2` stay exact `bf16`.
 QSA_INDEXER_AUTO_MIN_CAPACITY: int = 8192
 QSA_KV_AUTO_MIN_CAPACITY: int = 16384
 QSA_KV_AUTO_MIN_CAPACITY_24GB: int = 8192
@@ -633,7 +850,7 @@ QSA_KV_AUTO_MIN_CAPACITY_20GB: int = 4096
 QSA_KV_AUTO_TOTAL_TOKENS: int = 65536
 _QSA_KV_LOW_RAM_20GIB_BYTES: int = 20 << 30
 _QSA_KV_LOW_RAM_24GIB_BYTES: int = 24 << 30
-_VALID_INDEXER_MODES = ("auto", "bf16")
+_VALID_INDEXER_MODES = ("auto", "bf16", "rb2_112_32b", "composed_jensen_32b")
 _VALID_KV_MODES = ("bf16", "q8", "q4_quarot", "auto")
 
 
@@ -644,13 +861,53 @@ def resolve_qsa_indexer_mode(
     b_slots: int = 1,
     index_head_dim: int = 128,
     mrope: bool = False,
+    allow_batched_rb2: bool | None = None,
 ) -> str:
-    """Select the full-precision attention index. Warn before increasing capacity."""
-    if indexer_mode not in _VALID_INDEXER_MODES:
-        raise ValueError(f"Unsupported indexer mode: {indexer_mode!r}")
-    if indexer_mode == "auto" and capacity >= 8192 and b_slots == 1 and index_head_dim == 128:
-        import warnings
-        warnings.warn("Long context uses the BF16 index. Check available memory or reduce capacity.", RuntimeWarning, stacklevel=2)
+    """Resolve QSA Lightning Indexer cache mode (`fs-xmi1`, `fs-4v6l`, `fs-ww6l`).
+
+    `'auto'` activates `'rb2_112_32b'` (8x smaller active indexer RAM, `0 B` residual
+    pooled keys via default transient-BF16 prefill + post-prefill release and
+    `jensen_beta=0.0`, verified 32/32 exact score parity vs BF16 across 8K-16K
+    MQAR/NoLiMa, `0.996x` @ 16K / `1.038x` @ 32K live decode) when `b_slots == 1`,
+    `capacity >= 8192` (`QSA_INDEXER_AUTO_MIN_CAPACITY`), and `index_head_dim == 128`.
+
+    Under `'auto'`, `b_slots >= 2` remains `'bf16'` by default so `rolling.py`'s
+    `shared_qsa_snaps` (which requires `eff_idx_mode == 'bf16'` and saves `7x-15x`
+    the entire shared-prefix KV cache at `B >= 8`) stays active and until the live
+    `B=4/8` 16K MQAR/NoLiMa parity gate (`KL <= +0.005 nat`) passes (since
+    `b_slots >= 2` runs without transient BF16 prefill). Pass `allow_batched_rb2=True`
+    or set `FAST_SILICON_QWEN4_BATCHED_RB2=1` to opt into `'rb2_112_32b'` for
+    `b_slots >= 2` at `capacity >= 8192`. `'composed_jensen_32b'` stays strictly
+    blocked on `mrope=True` and `b_slots != 1`.
+    """
+    mode = str(indexer_mode)
+    if mode not in _VALID_INDEXER_MODES:
+        raise ValueError(
+            f"indexer_mode must be 'auto', 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
+        )
+    if allow_batched_rb2 is not None and not isinstance(allow_batched_rb2, (bool, np.bool_)):
+        raise ValueError(f"allow_batched_rb2 must be None or a bool; got {allow_batched_rb2!r}")
+    if mode == "auto":
+        eff_batched_rb2 = (
+            bool(allow_batched_rb2)
+            if allow_batched_rb2 is not None
+            else (os.environ.get("FAST_SILICON_QWEN4_BATCHED_RB2", "0") == "1")
+        )
+        slots_i = int(b_slots)
+        slots_ok = slots_i >= 1 if eff_batched_rb2 else slots_i == 1
+        if (
+            slots_ok
+            and int(capacity) >= QSA_INDEXER_AUTO_MIN_CAPACITY
+            and int(index_head_dim) == 128
+        ):
+            return "rb2_112_32b"
+        return "bf16"
+    if mode == "composed_jensen_32b":
+        if mrope or int(b_slots) != 1 or int(index_head_dim) != 128:
+            return "bf16"
+        return "composed_jensen_32b"
+    if mode == "rb2_112_32b":
+        return "rb2_112_32b" if int(index_head_dim) == 128 else "bf16"
     return "bf16"
 
 
@@ -662,7 +919,12 @@ def resolve_qsa_kv_mode(
     head_dim: int = 256,
     host_bytes: int | None = None,
 ) -> str:
-    """Resolve QSA KV precision, with bucket-aware auto thresholds."""
+    """Resolve QSA KV precision (`fs-xmi1`, `fs-ww6l`) with bucket-aware auto thresholds.
+
+    Under `'auto'`, promotes `'bf16'` -> `'q4_quarot'` at `capacity >= min_cap` or
+    `b_slots * capacity >= 65536`, where `min_cap` scales with host RAM (`<= 20 GiB`
+    -> `4096`, `<= 24 GiB` -> `8192`, `> 24 GiB` or unknown `0` -> `16384`).
+    """
     mode = str(kv_mode)
     if mode not in _VALID_KV_MODES:
         raise ValueError(
@@ -701,7 +963,11 @@ def resolve_qsa_kv_mode(
 class FastQwen4Engine:
     """Load a local checkpoint or preset and reuse it across generation requests."""
 
+    # Per-token telemetry disables B=1 MTP, grammar FF-splice, pipelined decode, rolling
+    # tail handoff, and ColdLMHeadWrapper.argmax_batch (`fs-j0nr`), so pipeline callers use
+    # structural ExtractConf by default unless telemetry or a calibrator is explicitly requested.
     auto_collect_extractconf_telemetry: bool = False
+    deterministic: bool = False
 
     def __init__(
         self,
@@ -716,10 +982,18 @@ class FastQwen4Engine:
         gdn_state_mode="fp32",
         kv_mode="auto",
         indexer_mode="auto",
+        indexer_jensen_beta: float | None = None,
+        indexer_seed: int | None = None,
         indexer_transient_bf16_prefill: bool | str = "auto",
         load_mtp="auto",
         load_vision: bool = False,
         vision_model=None,
+        e8_dir: str | Path | None = None,
+        e8_backend: str = "auto",
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        l5_fused_swiglu_min_rows: int = 128,
+        xort_dir: str | Path | None = None,
         proud_basis: str | Path | None = None,
         prefix_cache_mb: int | str | None = "auto",
         prefix_disk_dir: str | Path | None = None,
@@ -729,13 +1003,30 @@ class FastQwen4Engine:
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_codec: str = "auto",
+        prompt_cache_tail: bool = True,
         suffix_cascade: bool | str | None = "auto",
         session_drafter_max_bytes: int = _MAX_SESSION_DRAFTER_BYTES,
         max_drafter_sessions: int = 8,
         mlx_cache_limit_mb: int | None = None,
+        use_placement_sparse: bool | Literal["auto"] = False,
+        sparse_kv_budget_bytes: int | None = None,
+        deterministic: bool = False,
         **load_options,
     ):
+        self.deterministic: bool = bool(deterministic)
         prefill_chunk_req = _normalize_prefill_chunk_policy(prefill_chunk_size)
+        if self.deterministic:
+            if e8_backend == "auto" or l5_backend == "auto":
+                try:
+                    from fast_shared.hw_check import supports_apple10_nax
+
+                    _det_backend = "nax" if bool(supports_apple10_nax()) else "simdgroup"
+                except Exception:
+                    _det_backend = "simdgroup"
+                if e8_backend == "auto":
+                    e8_backend = _det_backend
+                if l5_backend == "auto":
+                    l5_backend = _det_backend
         idx_transient_req = _normalize_indexer_transient_bf16_policy(
             indexer_transient_bf16_prefill
         )
@@ -752,16 +1043,58 @@ class FastQwen4Engine:
             explicit_cache_mb: int | None = int(mlx_cache_limit_mb)
         else:
             explicit_cache_mb = None
+        eff_placement_sparse = validate_use_placement_sparse(use_placement_sparse)
+        if sparse_kv_budget_bytes is not None:
+            if (
+                isinstance(sparse_kv_budget_bytes, (bool, np.bool_))
+                or not isinstance(sparse_kv_budget_bytes, (int, np.integer))
+                or int(sparse_kv_budget_bytes) <= 0
+            ):
+                raise ValueError(
+                    "sparse_kv_budget_bytes must be None or a positive integer; "
+                    f"got {sparse_kv_budget_bytes!r}"
+                )
+            eff_sparse_budget_bytes: int | None = int(sparse_kv_budget_bytes)
+        else:
+            eff_sparse_budget_bytes = None
         if kv_mode not in _VALID_KV_MODES:
             raise ValueError(
                 f"kv_mode must be 'bf16', 'q8', 'q4_quarot', or 'auto'; got {kv_mode!r}"
             )
         if indexer_mode not in _VALID_INDEXER_MODES:
             raise ValueError(
-                f"Unsupported indexer mode: {indexer_mode!r}"
+                f"indexer_mode must be 'auto', 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
             )
+        if indexer_jensen_beta is not None and (
+            not np.isfinite(float(indexer_jensen_beta))
+            or float(indexer_jensen_beta) < 0.0
+        ):
+            raise ValueError(
+                f"indexer_jensen_beta must be finite and >= 0; got {indexer_jensen_beta!r}"
+            )
+        if indexer_seed is not None and (
+            isinstance(indexer_seed, bool)
+            or not isinstance(indexer_seed, int)
+            or indexer_seed < 0
+        ):
+            raise ValueError(
+                f"indexer_seed must be None or a non-negative integer; got {indexer_seed!r}"
+            )
+        if load_mtp not in ("auto", False, True):
             raise ValueError(
                 f"load_mtp must be 'auto', False, or True; got {load_mtp!r}"
+            )
+        if e8_backend not in ("auto", "nax", "simdgroup"):
+            raise ValueError(
+                f"e8_backend must be 'auto', 'nax', or 'simdgroup'; got {e8_backend!r}"
+            )
+        if l5_backend not in ("auto", "nax", "simdgroup"):
+            raise ValueError(
+                f"l5_backend must be 'auto', 'nax', or 'simdgroup'; got {l5_backend!r}"
+            )
+        if l5_fused_swiglu_min_rows < 0:
+            raise ValueError(
+                f"l5_fused_swiglu_min_rows must be >= 0; got {l5_fused_swiglu_min_rows!r}"
             )
         prefix_disk_budget_req = _normalize_prefix_disk_budget_policy(
             prefix_disk_budget_mb
@@ -817,6 +1150,7 @@ class FastQwen4Engine:
         snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
         resolve_snapshot_codec(snap_codec_norm)
         self.prefix_disk_snapshot_codec: str = snap_codec_norm
+        self.prompt_cache_tail: bool = bool(prompt_cache_tail)
         self.prefix_disk_store: Any | None = None
         if prefix_disk_dir is not None and resolved_prefix_budget_bytes != 0:
             from fast_shared.prefix_disk import PrefixDiskStore
@@ -853,15 +1187,21 @@ class FastQwen4Engine:
             host_bytes=host_bytes,
             resident_lm_head=resident_head_opt,
         )
+        init_low_mem_cache = _should_cap_low_mem_mlx_cache(
+            model,
+            host_bytes=host_bytes,
+            resident_lm_head=resident_head_opt,
+        )
         if explicit_cache_mb is not None:
             resolved_cache_mb = explicit_cache_mb
-        elif init_low_mem:
+        elif init_low_mem_cache:
             resolved_cache_mb = _LOW_MEM_CACHE_LIMIT_MB
         else:
             resolved_cache_mb = _CACHE_LIMIT >> 20
         resolved_cache_bytes = resolved_cache_mb << 20
         self._explicit_mlx_cache_limit_mb: int | None = explicit_cache_mb
         self._mlx_cache_limit_mb: int = resolved_cache_mb
+        self._static_baseline_bytes: int | None = None
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits(cache_limit_bytes=resolved_cache_bytes)
         self._memory_lifecycle: EngineMemoryLifecycle | None = None
@@ -883,15 +1223,26 @@ class FastQwen4Engine:
             prefill_chunk_req,
             is_low_mem=init_low_mem,
             hidden_size=init_hidden_size,
+            deterministic=self.deterministic,
         )
         self.gdn_state_mode = gdn_state_mode
         self.kv_mode = str(kv_mode)
         self.indexer_mode = str(indexer_mode)
+        self.use_placement_sparse: bool | Literal["auto"] = eff_placement_sparse
+        self.sparse_kv_budget_bytes: int | None = eff_sparse_budget_bytes
+        self.indexer_jensen_beta = (
+            None if indexer_jensen_beta is None else float(indexer_jensen_beta)
+        )
+        self.indexer_seed: int | None = (
+            None if indexer_seed is None else int(indexer_seed)
+        )
         self.indexer_transient_bf16_prefill: bool = (
             (not init_low_mem) if idx_transient_req is None else idx_transient_req
         )
         self._load_mtp_policy = load_mtp
-        self._suffix_cascade_policy: bool | None = norm_suffix_cascade
+        self._suffix_cascade_policy: bool | None = (
+            False if self.deterministic else norm_suffix_cascade
+        )
         self._session_drafter_max_bytes: int = int(session_drafter_max_bytes)
         self._max_drafter_sessions: int = int(max_drafter_sessions)
         self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
@@ -900,7 +1251,7 @@ class FastQwen4Engine:
         self._mtp_unavailable = False
         self._model_dir = None
         self.last_mtp_stats = None
-        self._rolling_cache: dict[tuple[int, str], Any] = {}
+        self._rolling_cache: dict[tuple[Any, ...], Any] = {}
         self._ple_packed_caches: dict[int, ZipfianPackedPLECache] | None = None
         self.model_name = "fast-qwen4"
         self._limits.__enter__()
@@ -926,6 +1277,7 @@ class FastQwen4Engine:
             self._memory_governor = self._memory_lifecycle.governor
             self._wave_reclaimer = self._memory_lifecycle.reclaimer
             self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
+            norm_vocab_out = normalize_vocab_profile(vocab_out)
             if model is None:
                 paths = resolve_paths(home)
                 directory = paths.resolve_model_dir(
@@ -933,33 +1285,93 @@ class FastQwen4Engine:
                 )
                 self._model_dir = directory
                 tokenizer = tokenizer or Qwen4Tokenizer(directory)
-                if vocab_out not in (None, "full", "off"):
+                if norm_vocab_out != "full":
                     load_options["vocab_remapper"] = Qwen4VocabRemapper(
                         tokenizer,
-                        profile=vocab_out,
+                        profile=norm_vocab_out,
                         cache_dir=paths.vocab_dir,
                     )
                 # Exclude checkpoint padding rows from text and grammar sampling.
                 load_options.setdefault(
                     "active_vocab_size", tokenizer.mapped_vocab_size
                 )
-                # Defer MTP tensor loading until the first eligible B=1 request.
+                # Defer MTP tensor loading until the first eligible B=1 request, while
+                # reserving MTP headroom in Two-Cap PLE & oMX auto-offload budgets unless
+                # MTP is explicitly disabled (`load_mtp=False`).
                 load_options["load_mtp"] = False
+                load_options.setdefault(
+                    "reserve_mtp_budget", self._load_mtp_policy is not False
+                )
+                if e8_dir is not None:
+                    load_options["e8_dir"] = e8_dir
+                    load_options["e8_backend"] = e8_backend
+                if l5_dir is not None:
+                    load_options["l5_dir"] = l5_dir
+                    load_options["l5_backend"] = l5_backend
+                    load_options["l5_fused_swiglu_min_rows"] = l5_fused_swiglu_min_rows
+                if xort_dir is not None:
+                    load_options["xort_dir"] = xort_dir
+                if self.deterministic:
+                    load_options["fp32_router"] = True
                 model = load_qwen4_model(directory, **load_options)
+                xort_loaded_direct = xort_dir is not None
             else:
                 self._model_dir = getattr(model, "_model_dir", None)
+                xort_loaded_direct = False
             self.model = model
+            if self.deterministic:
+                set_det_fn = getattr(self.model, "set_deterministic_dispatch", None)
+                if callable(set_det_fn):
+                    set_det_fn(True)
+            raw_off_r = getattr(model, "_cold_expert_offload_ratio", 0.0)
+            self.cold_expert_offload_ratio: float = (
+                float(raw_off_r)
+                if isinstance(raw_off_r, (int, float, np.number))
+                and not isinstance(raw_off_r, (bool, np.bool_))
+                and math.isfinite(float(raw_off_r))
+                else 0.0
+            )
+            self.cold_expert_cache_slots: int | None = getattr(
+                model, "_cold_expert_cache_slots", load_options.get("cold_expert_cache_slots")
+            )
+            self.cold_expert_eviction_policy: str = str(
+                getattr(model, "_cold_expert_eviction_policy", None)
+                or load_options.get("cold_expert_eviction_policy")
+                or "decaying_lfu"
+            )
             self.proud_runtime: Any | None = None
             if proud_basis is not None:
                 from fast_shared.subspace_adapter import ProudAdapterRuntime, load_proud_adapter_npz
 
                 self.proud_runtime = ProudAdapterRuntime(self.model, load_proud_adapter_npz(proud_basis))
+            self._e8_dir = getattr(model, "_e8_dir", None)
+            self._e8_backend = getattr(model, "_e8_backend", None)
+            self._l5_dir = getattr(model, "_l5_dir", None)
+            self._l5_backend = getattr(model, "_l5_backend", None)
+            self._xort_installed_layers: tuple[int, ...] = tuple(
+                getattr(model, "_xort_installed_layers", ())
+            )
+            self._xort_dir: Path | None = getattr(model, "_xort_dir", None)
+            if xort_dir is not None and not xort_loaded_direct:
+                req_xort = Path(xort_dir).expanduser().resolve()
+                if not (
+                    self._xort_dir is not None
+                    and Path(self._xort_dir).expanduser().resolve() == req_xort
+                ):
+                    from fast_shared.xort_io import install_xort_adapters_from_dir
+
+                    self._xort_installed_layers = tuple(install_xort_adapters_from_dir(self.model, xort_dir))
+                    self._xort_dir = req_xort
             self.model_name = _infer_model_name(model_dir, self._model_dir, self.model)
             if tokenizer is None:
                 raise ValueError(
                     "A tokenizer is required when passing a prebuilt Qwen4 model"
                 )
             self.tokenizer = tokenizer
+            self.vocab_profile: str = (
+                str(getattr(model, "_vocab_profile", "") or "")
+                or norm_vocab_out
+            )
             self.new_to_old = (
                 np.arange(model.active_vocab_size, dtype=np.int32)
                 if model.sample_indices is None
@@ -1017,10 +1429,15 @@ class FastQwen4Engine:
                 None,
                 is_low_mem=is_low_mem,
                 hidden_size=hidden_size,
+                deterministic=self.deterministic,
             )
         if self._explicit_indexer_transient_bf16 is None:
             self.indexer_transient_bf16_prefill = not is_low_mem
-        if self._explicit_mlx_cache_limit_mb is None and is_low_mem:
+        if self._explicit_mlx_cache_limit_mb is None and _should_cap_low_mem_mlx_cache(
+            self.model,
+            host_bytes=host_bytes,
+            resident_lm_head=resident_lm_head,
+        ):
             lifecycle = self._memory_lifecycle
             if lifecycle is not None:
                 eff_b = lifecycle.tighten_cache_limit(_LOW_MEM_CACHE_LIMIT_MB << 20)
@@ -1030,6 +1447,14 @@ class FastQwen4Engine:
                     self._mlx_cache_limit_mb = min(
                         self._mlx_cache_limit_mb, _LOW_MEM_CACHE_LIMIT_MB
                     )
+        governor = self._memory_governor
+        if governor is not None:
+            try:
+                self._static_baseline_bytes = governor.record_static_baseline(
+                    host_bytes=host_bytes or None
+                )
+            except Exception:
+                self._static_baseline_bytes = None
 
     @contextmanager
     def _proud_batch_scope(
@@ -1038,7 +1463,7 @@ class FastQwen4Engine:
         enable_thinking: bool = False,
         use_proud_adapter: bool = True,
     ) -> Iterator[int]:
-        """Activate reversible batch-scoped PROUD bypass strictly when non-thinking."""
+        """Activate reversible batch-scoped PROUD bypass strictly when non-thinking (`fs-bdfx`)."""
         pr_rt = getattr(self, "proud_runtime", None)
         if pr_rt is None or not bool(use_proud_adapter) or bool(enable_thinking):
             yield 0
@@ -1124,6 +1549,7 @@ class FastQwen4Engine:
                     kv_mode=kv_mode,
                     indexer_mode=idx_mode,
                     indexer_transient_bf16_prefill=transient_bf16,
+                    metal_32b_available=_metal_active(),
                 )
             except ValueError:
                 return 0
@@ -1135,7 +1561,9 @@ class FastQwen4Engine:
             dv = int(getattr(cfg, "linear_value_head_dim", 0) or 0)
             elems = n_gdn * nv * dk * dv
             gdn_mode = str(self.gdn_state_mode or "fp32").strip().lower()
-            if gdn_mode == "int8_blk32":
+            if gdn_mode == "int8_ef4":
+                total += elems + (elems // 32) * 2 + (elems // 4) * 2
+            elif gdn_mode == "int8_blk32":
                 total += elems + (elems // 32) * 2
             else:
                 total += elems * 4
@@ -1352,7 +1780,13 @@ class FastQwen4Engine:
     @contextmanager
     def _no_active_stream_scope(self, op_name: str) -> Iterator[None]:
         self._check_no_active_stream(op_name)
-        yield
+        if getattr(self, "deterministic", False):
+            from ._qsa_indexer_metal import qsa_indexer_deterministic_scope
+
+            with qsa_indexer_deterministic_scope(True):
+                yield
+        else:
+            yield
 
     def clear_session_drafters(self, session_id: str | None = None) -> int:
         """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
@@ -1379,7 +1813,13 @@ class FastQwen4Engine:
             )
         self._active_stream = True
         try:
-            yield
+            if getattr(self, "deterministic", False):
+                from ._qsa_indexer_metal import qsa_indexer_deterministic_scope
+
+                with qsa_indexer_deterministic_scope(True):
+                    yield
+            else:
+                yield
         finally:
             self._active_stream = False
 
@@ -1390,6 +1830,8 @@ class FastQwen4Engine:
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
     ) -> tuple[SessionSuffixTree | None, bool]:
+        if getattr(self, "deterministic", False):
+            return None, False
         req_policy = _normalize_suffix_cascade(suffix_cascade)
         if req_policy is False:
             return None, False
@@ -1451,7 +1893,19 @@ class FastQwen4Engine:
         *,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = DEFAULT_MAX_WHITESPACE_RUN,
+        unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
     ) -> Qwen4GrammarHelper:
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        model_obj = getattr(self, "model", None)
+        has_full_vocab_fb = bool(
+            getattr(model_obj, "_cold_lm_head", None) is not None
+            or getattr(model_obj, "has_full_vocab_fallback", False)
+        )
+        if isinstance(max_tokens, (bool, np.bool_)):
+            raise ValueError(f"max_tokens must be an integer or None, got {max_tokens!r}")
         return self._get_grammar_cache().get_or_compile(
             self.tokenizer,
             schema,
@@ -1459,10 +1913,14 @@ class FastQwen4Engine:
             helper_cls=Qwen4GrammarHelper,
             whitespace_flexible=whitespace_flexible,
             max_whitespace_run=max_whitespace_run,
+            unordered_object_keys=unordered_object_keys,
+            max_tokens=max_tokens,
+            finite_set_trie=finite_set_trie,
+            budget_full_vocab=has_full_vocab_fb,
         )  # type: ignore[return-value]
 
     def _iter_mpp_states(self) -> list[Any]:
-        """Collect unique `MppPackState`-like caches on `self`, `self.model`, and packed groups."""
+        """Collect unique `MppPackState`-like caches on `self`, `self.model`, and packed groups (`fs-6gdc`)."""
         seen: set[int] = set()
         states: list[Any] = []
 
@@ -1553,7 +2011,7 @@ class FastQwen4Engine:
         return states
 
     def _clear_mpp_states(self, *, skip_active_shared: bool = False) -> int:
-        """Safely clear discovered `MppPackState` caches, deduplicated by object id."""
+        """Safely clear discovered `MppPackState` caches, deduplicated by object id (`fs-6gdc`)."""
         cleared = 0
         for st in self._iter_mpp_states():
             try:
@@ -1566,7 +2024,7 @@ class FastQwen4Engine:
         return cleared
 
     def _on_memory_shed(self, *_args: Any) -> None:
-        """Drop transient caches under Mach VM memory pressure,."""
+        """Drop transient caches under Mach VM memory pressure (`fs-ae3e`, `fs-6gdc`, `fs-0bs3`)."""
         with self._lock:
             g_cache = getattr(self, "_grammar_cache", None)
             if g_cache is not None and callable(getattr(g_cache, "clear", None)):
@@ -1576,7 +2034,116 @@ class FastQwen4Engine:
                 if sessions is not None:
                     sessions.clear()
                 self._ephemeral_suffix_drafter = None
+                ple_caches = getattr(self, "_ple_packed_caches", None)
+                rolling_objs = list(getattr(self, "_rolling_cache", {}).values())
+                active_rolling = [
+                    r for r in rolling_objs if getattr(r, "_active_pass", None) is not None
+                ]
+                idle_rolling = [
+                    r for r in rolling_objs if getattr(r, "_active_pass", None) is None
+                ]
+                active_ple_ids: set[int] = set()
+                shared_pinned_by_active = False
+                for r_act in active_rolling:
+                    r_ple_act = getattr(r_act, "ple_packed_caches", None)
+                    if isinstance(r_ple_act, dict) and r_ple_act:
+                        for pc in r_ple_act.values():
+                            active_ple_ids.add(id(pc))
+                        if bool(getattr(r_act, "_uses_shared_ple_caches", False)):
+                            shared_pinned_by_active = True
+                if isinstance(ple_caches, dict) and ple_caches and active_ple_ids:
+                    if any(id(pc) in active_ple_ids for pc in ple_caches.values()):
+                        shared_pinned_by_active = True
+                if ple_caches is not None and not shared_pinned_by_active:
+                    for pc in list(ple_caches.values()):
+                        if id(pc) in active_ple_ids:
+                            continue
+                        clear_pc = getattr(pc, "clear", None)
+                        if callable(clear_pc):
+                            try:
+                                clear_pc()
+                            except Exception:
+                                pass
+                    ple_caches.clear()
+                    self._ple_packed_caches = None
+                for rolling_obj in idle_rolling:
+                    r_ple = getattr(rolling_obj, "ple_packed_caches", None)
+                    if active_ple_ids and isinstance(r_ple, dict):
+                        for pc in list(r_ple.values()):
+                            if id(pc) in active_ple_ids:
+                                continue
+                            clear_pc = getattr(pc, "clear", None)
+                            if callable(clear_pc):
+                                try:
+                                    clear_pc()
+                                except Exception:
+                                    pass
+                        r_ple.clear()
+                        continue
+                    clear_r_ple = getattr(rolling_obj, "clear_ple_packed_caches", None)
+                    if callable(clear_r_ple):
+                        try:
+                            clear_r_ple()
+                        except Exception:
+                            pass
+                    elif isinstance(r_ple, dict):
+                        for pc in list(r_ple.values()):
+                            clear_pc = getattr(pc, "clear", None)
+                            if callable(clear_pc):
+                                try:
+                                    clear_pc()
+                                except Exception:
+                                    pass
+                        r_ple.clear()
+                model = getattr(self, "model", None)
+                preseeded = (
+                    getattr(model, "_preseeded_ple_caches", None)
+                    if model is not None
+                    else None
+                )
+                if isinstance(preseeded, dict) and preseeded:
+                    for pre_k, pc in list(preseeded.items()):
+                        if id(pc) in active_ple_ids:
+                            continue
+                        clear_pc = getattr(pc, "clear", None)
+                        if callable(clear_pc):
+                            try:
+                                clear_pc()
+                            except Exception:
+                                pass
+                        preseeded.pop(pre_k, None)
+                ple_tables = (
+                    getattr(model, "ple_embeddings", None)
+                    if model is not None
+                    else None
+                )
+                if isinstance(ple_tables, Mapping):
+                    for tbl in ple_tables.values():
+                        row_cache = getattr(tbl, "_row_cache", None)
+                        if row_cache is None or not callable(
+                            getattr(row_cache, "clear", None)
+                        ):
+                            continue
+                        row_lock = getattr(tbl, "_row_cache_lock", None)
+                        try:
+                            with (row_lock if row_lock is not None else nullcontext()):
+                                row_cache.clear()
+                        except Exception:
+                            pass
                 self._clear_mpp_states(skip_active_shared=True)
+                pool = (
+                    getattr(model, "_expert_offload_pool", None)
+                    if model is not None
+                    else None
+                )
+                evict_all = (
+                    getattr(pool, "evict_all", None) if pool is not None else None
+                )
+                if callable(evict_all):
+                    try:
+                        evict_all()
+                    except Exception:
+                        pass
             for ptree in self._iter_prefix_trees():
                 if callable(getattr(ptree, "clear", None)):
                     try:
@@ -1590,7 +2157,9 @@ class FastQwen4Engine:
             if self._closed:
                 return
             self._closed = True
-            # Register required teardown before consulting any optional cache or wrapper.
+            # Register teardown in reverse (LIFO) order so an error in any step
+            # (e.g. `lifecycle.close()`) still flushes prefix trees, clears caches,
+            # releases MPP states, closes store/model, and restores limits.
             with ExitStack() as cleanup:
                 cleanup.callback(self._limits.__exit__, None, None, None)
                 if self.model is not None:
@@ -1598,28 +2167,65 @@ class FastQwen4Engine:
                 close_store = getattr(self.prefix_disk_store, "close", None)
                 if close_store is not None:
                     cleanup.callback(close_store)
-                try:
-                    lifecycle = getattr(self, "_memory_lifecycle", None)
-                    if lifecycle is not None:
-                        if getattr(self, "_owns_memory_lifecycle", True):
-                            lifecycle.close()
+
+                def _drop_refs() -> None:
+                    for rolling_obj in list(getattr(self, "_rolling_cache", {}).values()):
+                        clear_r_ple = getattr(rolling_obj, "clear_ple_packed_caches", None)
+                        if callable(clear_r_ple):
+                            try:
+                                clear_r_ple()
+                            except Exception:
+                                pass
                         else:
-                            lifecycle.unregister_shed_callback(self._on_memory_shed)
-                    self._flush_prefix_trees(best_effort=True)
-                    for ptree in self._iter_prefix_trees():
-                        try:
-                            ptree.clear()
-                        except Exception:
-                            pass
-                    self._clear_mpp_states()
-                finally:
+                            r_ple = getattr(rolling_obj, "ple_packed_caches", None)
+                            if isinstance(r_ple, dict):
+                                for pc in list(r_ple.values()):
+                                    clear_pc = getattr(pc, "clear", None)
+                                    if callable(clear_pc):
+                                        try:
+                                            clear_pc()
+                                        except Exception:
+                                            pass
+                                r_ple.clear()
                     self._rolling_cache.clear()
                     sessions = getattr(self, "_session_drafters", None)
                     if sessions is not None:
                         sessions.clear()
                     self._ephemeral_suffix_drafter = None
+                    ple_caches = getattr(self, "_ple_packed_caches", None)
+                    if ple_caches is not None:
+                        for pc in ple_caches.values():
+                            clear_pc = getattr(pc, "clear", None)
+                            if callable(clear_pc):
+                                try:
+                                    clear_pc()
+                                except Exception:
+                                    pass
+                        ple_caches.clear()
+                        self._ple_packed_caches = None
                     self.vision_model = None
                     self.model = None
+
+                def _clear_prefix_trees() -> None:
+                    for ptree in self._iter_prefix_trees():
+                        try:
+                            ptree.clear()
+                        except Exception:
+                            pass
+
+                cleanup.callback(_drop_refs)
+                cleanup.callback(self._clear_mpp_states)
+                cleanup.callback(_clear_prefix_trees)
+                cleanup.callback(self._flush_prefix_trees, best_effort=True)
+
+                lifecycle = getattr(self, "_memory_lifecycle", None)
+                if lifecycle is not None:
+                    if getattr(self, "_owns_memory_lifecycle", True):
+                        cleanup.callback(lifecycle.close)
+                    else:
+                        cleanup.callback(
+                            lifecycle.unregister_shed_callback, self._on_memory_shed
+                        )
 
     def ensure_mtp_loaded(self, *, required: bool | None = None) -> bool:
         """Lazily load `mtp.*` tensors on the first eligible `B == 1` request."""
@@ -1646,14 +2252,44 @@ class FastQwen4Engine:
                 load_qwen4_mtp(
                     self.model,
                     self._model_dir,
-                    fp32_router=bool(getattr(self.model, "_fp32_router", False)),
+                    fp32_router=bool(
+                        getattr(self.model, "_fp32_router", False)
+                        or getattr(self, "deterministic", False)
+                    ),
                 )
             except MTPWeightsMissingError:
                 self._mtp_unavailable = True
                 if need:
                     raise
                 return False
+            if getattr(self, "deterministic", False):
+                set_det_fn = getattr(self.model, "set_deterministic_dispatch", None)
+                if callable(set_det_fn):
+                    set_det_fn(True)
             return True
+
+    @contextmanager
+    def capture_execution(self):
+        """Collect text generation evidence in the calling context, separate from token telemetry.
+
+        Dispatch counts describe Python kernel submissions, not hardware completion.
+        Consume the JSON-ready dictionary after leaving the context.
+        """
+        with self._lock:
+            if self._closed or self.model is None:
+                raise RuntimeError("Qwen4 engine is closed")
+            if current_trace.get() is not None:
+                raise RuntimeError("Nested execution capture is unsupported")
+            trace = CodecTrace(self, _WIRED_LIMIT if self._limits._active else None)
+            token = current_trace.set(trace)
+            try:
+                yield trace.result
+            except BaseException as exc:
+                trace.error(type(exc).__name__)
+                raise
+            finally:
+                current_trace.reset(token)
+                trace.finish()
 
     def resolve_indexer_mode(
         self,
@@ -1661,6 +2297,7 @@ class FastQwen4Engine:
         *,
         b_slots: int = 1,
         mrope: bool = False,
+        allow_batched_rb2: bool | None = None,
     ) -> str:
         """Resolve effective QSA indexer mode for `(capacity, b_slots, mrope)`."""
         cfg = getattr(self.model, "config", None)
@@ -1671,6 +2308,7 @@ class FastQwen4Engine:
             b_slots=b_slots,
             index_head_dim=idx_hd,
             mrope=mrope,
+            allow_batched_rb2=allow_batched_rb2,
         )
 
     def resolve_kv_mode(
@@ -1692,7 +2330,7 @@ class FastQwen4Engine:
         )
 
     def _make_b1_cache(self, capacity: int, *, mrope: bool = False, kv_mode: str | None = None):
-        """Allocate a `B=1` Qwen4 cache, forwarding resolved QSA KV, BF16 indexer, and `mrope` settings."""
+        """Allocate a `B=1` Qwen4 cache, forwarding resolved QSA KV, 32 B/block indexer, and `mrope` settings."""
         assert self.model is not None
         eff_indexer = self.resolve_indexer_mode(capacity, b_slots=1, mrope=mrope)
         eff_kv = self.resolve_kv_mode(capacity, b_slots=1) if kv_mode is None else kv_mode
@@ -1700,6 +2338,8 @@ class FastQwen4Engine:
         if eff_indexer != "bf16":
             cache_opts.update(
                 indexer_mode=eff_indexer,
+                indexer_jensen_beta=self.indexer_jensen_beta,
+                indexer_seed=self.indexer_seed,
                 indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
             )
         if mrope:
@@ -1707,10 +2347,15 @@ class FastQwen4Engine:
         cache = self.model.make_cache(
             capacity, gdn_state_mode=self.gdn_state_mode, kv_mode=eff_kv, **cache_opts
         )
+        if (trace := engine_trace(self)) is not None:
+            trace.admit(
+                cache, requested=1, configured=1, admitted=1, capacity=capacity,
+                gdn=self.gdn_state_mode, stage="single",
+            )
         return cache
 
     def ensure_vision_loaded(self):
-        """Lazily load the cached Qwen4 27L vision tower when requested."""
+        """Lazily load the cached Qwen4 27L vision tower when requested (`fs-ygtw`)."""
         with self._lock:
             if self._closed or self.model is None:
                 raise RuntimeError("Qwen4 engine is closed")
@@ -1871,6 +2516,7 @@ class FastQwen4Engine:
                         chunk_size=self.prefill_chunk_size,
                         mtp_tracker=mtp_tracker,
                         return_streams=True,
+                        rope_offset_delta=int(rope_delta),
                     )
                     mtp_tracker.release_prefill_pooled_bf16()
                     b1_state = Qwen4B1State(
@@ -1884,7 +2530,9 @@ class FastQwen4Engine:
                         remaining_tokens=max_tokens,
                         grammar=None,
                         matcher=None,
-                        rng=np.random.default_rng(seed),
+                        rng=np.random.default_rng(
+                            0 if (self.deterministic and seed is None) else seed
+                        ),
                         temperature=0.0,
                         top_p=float(top_p),
                         stop_ids=self.stop_ids,
@@ -1901,7 +2549,7 @@ class FastQwen4Engine:
                         b1_state,
                         draft_k=draft_k,
                         mtp_tracker=mtp_tracker,
-                        adaptive_circuit_breaker=(speculative is None),
+                        adaptive_circuit_breaker=(False if self.deterministic else (speculative is None)),
                         suffix_drafter=eff_suffix_drafter,
                         preserve_session=preserve_sess,
                         suffix_excluded_ids=frozenset(
@@ -1931,7 +2579,9 @@ class FastQwen4Engine:
                 rope_offset_delta=int(rope_delta),
             )
             hidden = last_mixed[:, -1, :]
-            rng = np.random.default_rng(seed)
+            rng = np.random.default_rng(
+                0 if (self.deterministic and seed is None) else seed
+            )
             output: list[int] = []
             reason = "length"
             for step in range(max_tokens):
@@ -2018,7 +2668,12 @@ class FastQwen4Engine:
         batch_size: int = 4,
         prompt_first: bool = True,
     ) -> list[GenerationItem]:
-        """Batch OCR across multiple flagged pages sharing one `QWEN4_OCR_PROMPT`."""
+        """Batch OCR across multiple flagged pages sharing one `QWEN4_OCR_PROMPT` (`fs-xzgh`).
+
+        Processes pages in RAM-bounded waves of `batch_size`, computing the shared prompt prefix
+        once per wave when `prompt_first=True` (zero duplicate prompt tokenization/prefill on wave
+        pages) while preserving exact M-RoPE per-page visual embeddings and 24 GB M5 RAM safety.
+        """
         imgs = list(images)
         if not imgs:
             return []
@@ -2052,8 +2707,7 @@ class FastQwen4Engine:
         eff_batch = max(1, int(batch_size))
         results: list[GenerationItem] = []
 
-        with self._lock:
-            self._check_no_active_stream("ocr_images_batch")
+        with self._lock, self._no_active_stream_scope("ocr_images_batch"):
             if self._closed or self.model is None:
                 raise RuntimeError("Qwen4 engine is closed")
             vis = self.ensure_vision_loaded()
@@ -2211,7 +2865,7 @@ class FastQwen4Engine:
                         )[:, -1, :]
                     output: list[int] = []
                     reason = "length"
-                    rng = np.random.default_rng(None)
+                    rng = np.random.default_rng(0 if self.deterministic else None)
                     while len(output) < max_tokens:
                         picked, _ = self._choose(
                             hidden,
@@ -2291,28 +2945,74 @@ class FastQwen4Engine:
         return chip_k
 
     def _get_ple_packed_caches(self) -> dict[int, ZipfianPackedPLECache]:
-        """Lazily create a shared bounded packed PLE cache for mapped Q4 tables."""
-        if self._ple_packed_caches is not None:
-            return self._ple_packed_caches
-        caches: dict[int, ZipfianPackedPLECache] = {}
-        tables = getattr(self.model, "ple_embeddings", None) or {}
-        eligible = [
-            (layer_idx, tbl)
-            for layer_idx, tbl in tables.items()
-            if getattr(tbl, "use_mmap", True)
-            and getattr(tbl, "_all_q4", False)
-            and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
-        ]
-        if eligible:
-            budget = recommended_ple_cache_bytes()
-            per_table = budget // len(eligible)
-            if per_table > 0:
+        """Lazily adopt pre-seeded PLE caches or create a shared bounded packed PLE cache."""
+        lock = getattr(self, "_lock", None)
+        ctx = lock if lock is not None else nullcontext()
+        with ctx:
+            if self._ple_packed_caches is not None:
+                return self._ple_packed_caches
+            caches: dict[int, ZipfianPackedPLECache] = {}
+            model = self.model
+            tables = getattr(model, "ple_embeddings", None) or {}
+            eligible = [
+                (layer_idx, tbl)
+                for layer_idx, tbl in tables.items()
+                if getattr(tbl, "use_mmap", True)
+                and not _is_device_ple(tbl)
+                and getattr(tbl, "_all_q4", False)
+                and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
+            ]
+            raw_preseeded = getattr(model, "_preseeded_ple_caches", None)
+            preseeded = raw_preseeded if isinstance(raw_preseeded, dict) else None
+            model_budget = getattr(model, "_ple_cache_bytes", None)
+            if (
+                isinstance(model_budget, (int, np.integer))
+                and not isinstance(model_budget, (bool, np.bool_))
+                and int(model_budget) >= 0
+            ):
+                budget = int(model_budget)
+            else:
+                budget = recommended_ple_cache_bytes()
+            if eligible and budget > 0:
+                per_table = budget // len(eligible)
                 for layer_idx, tbl in eligible:
-                    built = ZipfianPackedPLECache.for_table(tbl, budget_bytes=per_table)
-                    if built is not None:
-                        caches[layer_idx] = built
-        self._ple_packed_caches = caches
-        return caches
+                    adopted: ZipfianPackedPLECache | None = None
+                    if preseeded is not None and layer_idx in preseeded:
+                        cand = preseeded.pop(layer_idx)
+                        if (
+                            isinstance(cand, ZipfianPackedPLECache)
+                            and cand.table_fingerprint == tbl.fingerprint
+                            and cand.row_stride == tbl.row_stride
+                            and cand.sets > 0
+                            and cand.budget_bytes <= per_table
+                        ):
+                            adopted = cand
+                        else:
+                            clear_fn = getattr(cand, "clear", None)
+                            if callable(clear_fn):
+                                try:
+                                    clear_fn()
+                                except Exception:
+                                    pass
+                    if adopted is not None:
+                        caches[layer_idx] = adopted
+                    elif per_table > 0:
+                        built = ZipfianPackedPLECache.for_table(
+                            tbl, budget_bytes=per_table
+                        )
+                        if built is not None:
+                            caches[layer_idx] = built
+            if preseeded:
+                for stale in list(preseeded.values()):
+                    clear_fn = getattr(stale, "clear", None)
+                    if callable(clear_fn):
+                        try:
+                            clear_fn()
+                        except Exception:
+                            pass
+                preseeded.clear()
+            self._ple_packed_caches = caches
+            return caches
 
     def _forward(self, tokens, cache, precomputed=None):
         inputs = mx.array(tokens, dtype=mx.int32)
@@ -2340,6 +3040,8 @@ class FastQwen4Engine:
         return freed
 
     def _prefill(self, ids, cache):
+        if (trace := engine_trace(self)) is not None:
+            trace.phase = "prefill"
         tokens = np.asarray([ids], dtype=np.int32)
         size = self.prefill_chunk_size
         packed_caches = self._get_ple_packed_caches()
@@ -2357,6 +3059,7 @@ class FastQwen4Engine:
                     )
                 )
                 for i, table in self.model.ple_embeddings.items()
+                if not _is_device_ple(table)
             }
             pending = None
             for start in range(0, len(ids), size):
@@ -2364,15 +3067,19 @@ class FastQwen4Engine:
                 embeds = {}
                 for i, plan in plans.items():
                     _, embeds[i], cache.ple_states[i].prev_tokens = next(plan)
-                hidden = self._forward(tokens[:, sl], cache, embeds)
+                hidden = self._forward(tokens[:, sl], cache, embeds or None)
                 if pending is not None:
                     mx.eval(pending)  # guard: allow-eval (bound _prefill async_eval depth to 1)
                 pending = hidden
             self._release_prefill_pooled_bf16(cache)
+            if trace is not None:
+                trace.phase = "decode"
             return hidden
 
     def _prefill_with_streams(self, ids, cache, mtp_tracker):
         """Prefill target cache chunkwise while warming MTP with shifted `(tok[i+1], stream[i])` pairs."""
+        if (trace := engine_trace(self)) is not None:
+            trace.phase = "prefill"
         tokens = np.asarray([ids], dtype=np.int32)
         size = self.prefill_chunk_size
         prev_stream = None
@@ -2392,6 +3099,7 @@ class FastQwen4Engine:
                     )
                 )
                 for i, table in self.model.ple_embeddings.items()
+                if not _is_device_ple(table)
             }
             for start in range(0, len(ids), size):
                 stop = min(start + size, len(ids))
@@ -2404,7 +3112,7 @@ class FastQwen4Engine:
                     mx.array(chunk_np, dtype=mx.int32),
                     cache,
                     host_token_ids=chunk_np,
-                    ple_embeds_override=embeds,
+                    ple_embeds_override=embeds or None,
                     return_streams=True,
                 )
                 chunk_ids = ids[start:stop]
@@ -2430,6 +3138,8 @@ class FastQwen4Engine:
                     mx.eval(prev_stream)  # guard: allow-eval (bound _prefill_with_streams async_eval depth to 1)
                 prev_stream = next_stream
             self._release_prefill_pooled_bf16(cache)
+            if trace is not None:
+                trace.phase = "decode"
             return prev_stream
 
     def _decode(self, token_id, cache):
@@ -2481,6 +3191,7 @@ class FastQwen4Engine:
         scored_argmax=None,
         scored_stats=None,
         scored_topk=None,
+        scored_argmax_penalized=False,
     ):
         row = hidden.reshape(-1)
         logits = None if scored_logits is None else scored_logits.reshape(-1)
@@ -2561,12 +3272,36 @@ class FastQwen4Engine:
                 logits = self.model.lm_head(row)
             return np.asarray(logits.astype(mx.float32))
 
-        if penalties and (
-            temperature > 0 or argmax < 0 or int(self.new_to_old[argmax]) in penalties
-        ):
-            work, argmax = apply_loop_breaker_penalties_1d(
-                active_logits(), penalties, self.old_to_new
+        skip_pen_argmax = bool(
+            scored_argmax_penalized and temperature <= 0 and logits is None
+        )
+        if (
+            not skip_pen_argmax
+            and penalties
+            and (
+                temperature > 0 or argmax < 0 or int(self.new_to_old[argmax]) in penalties
             )
+        ):
+            fast_pen_idx: int | None = None
+            if (
+                temperature <= 0
+                and logits is None
+                and argmax >= 0
+                and self.model.sample_indices is None
+            ):
+                fast_pen_idx = _try_cold_loop_breaker_argmax_1d(
+                    getattr(self.model, "lm_head", None),
+                    row,
+                    penalties,
+                    self.old_to_new,
+                )
+            if fast_pen_idx is not None:
+                work = None
+                argmax = fast_pen_idx
+            else:
+                work, argmax = apply_loop_breaker_penalties_1d(
+                    active_logits(), penalties, self.old_to_new
+                )
         else:
             work = None
         was_masked = False
@@ -2631,18 +3366,62 @@ class FastQwen4Engine:
                 return out
 
             head_obj = getattr(self.model, "lm_head", None)
+            is_cold_wrapper = isinstance(head_obj, ColdLMHeadWrapper)
             uma_view = (
                 self._get_active_uma_head_view()
-                if (logits is None and work is None and head_obj is not None)
+                if (logits is None and work is None and head_obj is not None and not is_cold_wrapper)
                 else None
             )
             can_active_cand = bool(
                 logits is None
                 and work is None
                 and head_obj is not None
-                and (type(head_obj) is HeadRows or (uma_view is not None and uma_view.supported))
+                and (
+                    type(head_obj) is HeadRows
+                    or is_cold_wrapper
+                    or (uma_view is not None and uma_view.supported)
+                )
             )
-            if can_active_cand:
+            if can_active_cand and is_cold_wrapper:
+                assert isinstance(head_obj, ColdLMHeadWrapper)
+                max_cold_cand_k = _resolve_cold_active_candidate_cap(head_obj)
+
+                def active_candidate_logits_cold(
+                    allowed_active_indices: np.ndarray,
+                ) -> np.ndarray | None:
+                    cids = np.asarray(allowed_active_indices, dtype=np.int64).reshape(-1)
+                    if cids.size == 0:
+                        return np.empty(0, dtype=np.float32)
+                    head_size = min(int(head_obj.size), int(len(self.new_to_old)))
+                    in_bounds = (cids >= 0) & (cids < head_size)
+                    if not bool(np.any(in_bounds)):
+                        return np.full(cids.size, -np.inf, dtype=np.float32)
+                    ids_in = cids if bool(np.all(in_bounds)) else cids[in_bounds]
+                    uniq_ids, inv = np.unique(ids_in, return_inverse=True)
+                    if max_cold_cand_k <= 0 or int(uniq_ids.size) > max_cold_cand_k:
+                        return None
+                    raw = head_obj.select(uniq_ids).exact_row(row)
+                    mx.eval(raw)  # guard: allow-eval (O(|C|) cold-head grammar candidate slice)
+                    scored = np.asarray(raw.reshape(-1).astype(mx.float32))
+                    if not np.array_equal(uniq_ids, ids_in):
+                        scored = scored[inv]
+                    if penalties:
+                        scored = np.array(scored, copy=True)
+                        cand_orig = self.new_to_old[ids_in]
+                        for idx_c, old_tid in enumerate(cand_orig):
+                            pen_v = penalties.get(int(old_tid))
+                            if pen_v is not None:
+                                scored[idx_c] = np.float32(
+                                    float(scored[idx_c]) - float(pen_v)
+                                )
+                    if bool(np.all(in_bounds)):
+                        return scored
+                    cand = np.full(cids.size, -np.inf, dtype=np.float32)
+                    cand[in_bounds] = scored
+                    return cand
+
+                active_cand_cb: Any = active_candidate_logits_cold
+            elif can_active_cand:
                 row_is_bf16 = getattr(row, "dtype", None) == mx.bfloat16
                 if type(head_obj) is HeadRows:
                     if head_obj.spec is not None:
@@ -2819,6 +3598,8 @@ class FastQwen4Engine:
         seed=None,
         json_schema=None,
         whitespace_flexible=None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         collect_telemetry=False,
         loop_abort=True,
         speculative=None,
@@ -2830,6 +3611,13 @@ class FastQwen4Engine:
         ignore_eos: bool = False,
     ):
         """Generate from raw text or original token IDs. Chat applies the chat template."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        max_tokens = int(max_tokens)
         if (
             max_tokens < 0
             or not np.isfinite(temperature)
@@ -2856,9 +3644,12 @@ class FastQwen4Engine:
             helper = matcher = None
             output = []
             if json_schema is not None:
+                gen_gram_kw: dict[str, Any] = {"max_tokens": int(max_tokens)} if budget_closure else {}
                 helper = self._get_grammar_helper(
                     json_schema,
                     whitespace_flexible=whitespace_flexible,
+                    unordered_object_keys=unordered_object_keys,
+                    **gen_gram_kw,
                 )
                 matcher = helper.new_matcher()
                 output = list(helper.upfront_ff[:max_tokens])
@@ -2932,7 +3723,9 @@ class FastQwen4Engine:
                             remaining_tokens=max_tokens - len(output),
                             grammar=helper,
                             matcher=matcher,
-                            rng=np.random.default_rng(seed),
+                            rng=np.random.default_rng(
+                                0 if (self.deterministic and seed is None) else seed
+                            ),
                             temperature=0.0,
                             top_p=float(top_p),
                             stop_ids=(
@@ -2959,7 +3752,9 @@ class FastQwen4Engine:
                             b1_state,
                             draft_k=draft_k,
                             mtp_tracker=mtp_tracker,
-                            adaptive_circuit_breaker=(speculative is None),
+                            adaptive_circuit_breaker=(
+                                False if self.deterministic else (speculative is None)
+                            ),
                             suffix_drafter=eff_suffix_drafter,
                             preserve_session=preserve_sess,
                         )
@@ -2971,7 +3766,9 @@ class FastQwen4Engine:
                         )
                 cache = self._make_b1_cache(cap)
                 hidden = self._prefill(tokens + output, cache)
-                rng = np.random.default_rng(seed)
+                rng = np.random.default_rng(
+                    0 if (self.deterministic and seed is None) else seed
+                )
                 eff_ignore_eos_ar = bool(ignore_eos and matcher is None)
                 ar_stop_ids = (
                     frozenset()
@@ -3020,7 +3817,12 @@ class FastQwen4Engine:
                 while len(output) < max_tokens:
                     next_layer = None
                     if matcher is not None and matcher.is_stopped():
-                        reason = "stop"
+                        reason = resolve_grammar_termination(
+                            matcher,
+                            emitted_len=len(output),
+                            max_tokens=max_tokens,
+                            hit_eos=False,
+                        )
                         break
                     if pipelined:
                         # The token stays on the GPU for layer 0. The host reads
@@ -3057,7 +3859,12 @@ class FastQwen4Engine:
                         reason = "no_valid_token"
                         break
                     if picked in ar_stop_ids:
-                        reason = "stop"
+                        reason = resolve_grammar_termination(
+                            matcher,
+                            emitted_len=len(output),
+                            max_tokens=max_tokens,
+                            hit_eos=True,
+                        )
                         break
                     if matcher is not None and not consume_tokens_non_poisoning(
                         matcher, [picked], allow_guard_fail_open=True, vocab_size=model_vocab_sz
@@ -3071,7 +3878,12 @@ class FastQwen4Engine:
                         reason = "loop"
                         break
                     if matcher is not None and matcher.is_stopped():
-                        reason = "stop"
+                        reason = resolve_grammar_termination(
+                            matcher,
+                            emitted_len=len(output),
+                            max_tokens=max_tokens,
+                            hit_eos=False,
+                        )
                         break
                     step_feed = [picked]
                     if eff_ff_splice and len(output) < max_tokens:
@@ -3098,11 +3910,16 @@ class FastQwen4Engine:
                                 reason = "loop"
                                 break
                             if matcher.is_stopped():
-                                reason = "stop"
+                                reason = resolve_grammar_termination(
+                                    matcher,
+                                    emitted_len=len(output),
+                                    max_tokens=max_tokens,
+                                    hit_eos=False,
+                                )
                                 break
                             if len(output) >= max_tokens:
                                 break
-                        if reason in ("loop", "stop") or len(output) >= max_tokens:
+                        if reason in ("loop", "stop") or matcher.is_stopped() or len(output) >= max_tokens:
                             break
                     if next_layer is not None:
                         packed_caches = self._get_ple_packed_caches()
@@ -3117,8 +3934,7 @@ class FastQwen4Engine:
                             hidden = self._decode(feed_tok, cache)
             if (
                 reason == "length"
-                and matcher is not None
-                and matcher.is_accepting()
+                and grammar_is_clean_stop(matcher)
                 and len(output) >= len(helper.upfront_ff)
             ):
                 reason = "stop"
@@ -3148,6 +3964,8 @@ class FastQwen4Engine:
         json_schema: str | dict | None,
         whitespace_flexible: bool | None,
         max_whitespace_run: int = DEFAULT_MAX_WHITESPACE_RUN,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         collect_telemetry: bool,
         loop_abort: bool,
         tools: Sequence[dict] | None,
@@ -3155,6 +3973,13 @@ class FastQwen4Engine:
         ignore_eos: bool = False,
     ) -> GenerationItem:
         """Run bounded two-pass thinking + answer on one live B=1 cache."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(answer_max, (bool, np.bool_)) or not isinstance(answer_max, (int, np.integer)):
+            raise ValueError(f"answer_max must be an integer, got {answer_max!r}")
+        answer_max = int(answer_max)
         think_close_ids = list(self.tokenizer.encode(THINK_C, allow_special=True))
         if len(think_close_ids) != 1:
             raise ValueError("Tokenizer must encode </think> as a single control ID")
@@ -3167,7 +3992,10 @@ class FastQwen4Engine:
         self.last_mtp_stats = None
         cache = self._make_b1_cache(cap)
         hidden = self._prefill(prompt_ids, cache)
-        rng_think = np.random.default_rng(None if seed is None else int(seed) ^ 0x51A7)
+        eff_think_seed = 0 if (self.deterministic and seed is None) else seed
+        rng_think = np.random.default_rng(
+            None if eff_think_seed is None else int(eff_think_seed) ^ 0x51A7
+        )
         eff_ignore_eos = bool(ignore_eos and json_schema is None)
         eff_loop_abort = bool(loop_abort and not eff_ignore_eos)
         think_stops = (
@@ -3245,10 +4073,13 @@ class FastQwen4Engine:
         helper = matcher = None
         output: list[int] = []
         if json_schema is not None:
+            tp_gram_kw: dict[str, Any] = {"max_tokens": int(answer_max)} if budget_closure else {}
             helper = self._get_grammar_helper(
                 json_schema,
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
+                unordered_object_keys=unordered_object_keys,
+                **tp_gram_kw,
             )
             matcher = helper.new_matcher()
             output = list(helper.upfront_ff[:answer_max])
@@ -3262,7 +4093,7 @@ class FastQwen4Engine:
             bridge.extend(think_close_ids)
             bridge.extend(output)
             hidden = self._forward(np.asarray([bridge], dtype=np.int32), cache)
-            rng_ans = np.random.default_rng(seed)
+            rng_ans = np.random.default_rng(eff_think_seed)
             ans_stops = (
                 frozenset()
                 if eff_ignore_eos
@@ -3270,7 +4101,12 @@ class FastQwen4Engine:
             )
             while len(output) < answer_max:
                 if matcher is not None and matcher.is_stopped():
-                    reason = "stop"
+                    reason = resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(output),
+                        max_tokens=answer_max,
+                        hit_eos=False,
+                    )
                     break
                 picked, step = self._choose(
                     hidden,
@@ -3293,7 +4129,12 @@ class FastQwen4Engine:
                     reason = "no_valid_token"
                     break
                 if picked in ans_stops:
-                    reason = "stop"
+                    reason = resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(output),
+                        max_tokens=answer_max,
+                        hit_eos=True,
+                    )
                     break
                 if matcher is not None and not consume_tokens_non_poisoning(
                     matcher, [picked], allow_guard_fail_open=True, vocab_size=vsz_ans
@@ -3307,14 +4148,18 @@ class FastQwen4Engine:
                     reason = "loop"
                     break
                 if matcher is not None and matcher.is_stopped():
-                    reason = "stop"
+                    reason = resolve_grammar_termination(
+                        matcher,
+                        emitted_len=len(output),
+                        max_tokens=answer_max,
+                        hit_eos=False,
+                    )
                     break
                 if len(output) < answer_max:
                     hidden = self._decode(picked, cache)
         if (
             reason == "length"
-            and matcher is not None
-            and matcher.is_accepting()
+            and grammar_is_clean_stop(matcher)
             and len(output) >= len(helper.upfront_ff)
         ):
             reason = "stop"
@@ -3368,6 +4213,8 @@ class FastQwen4Engine:
         seed=None,
         json_schema=None,
         whitespace_flexible=None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         collect_telemetry=False,
         loop_abort=True,
         speculative=None,
@@ -3377,6 +4224,16 @@ class FastQwen4Engine:
         use_proud_adapter=True,
         ignore_eos: bool = False,
     ):
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        if answer_max_tokens is not None and (
+            isinstance(answer_max_tokens, (bool, np.bool_)) or not isinstance(answer_max_tokens, (int, np.integer))
+        ):
+            raise ValueError(f"answer_max_tokens must be an integer or None, got {answer_max_tokens!r}")
         eff_enable, effort, eff_think_budget, eff_ans_max = resolve_thinking_controls(
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
@@ -3423,6 +4280,8 @@ class FastQwen4Engine:
                     seed=seed,
                     json_schema=json_schema,
                     whitespace_flexible=whitespace_flexible,
+                    unordered_object_keys=unordered_object_keys,
+                    budget_closure=budget_closure,
                     collect_telemetry=bool(collect_telemetry),
                     loop_abort=bool(loop_abort),
                     tools=tools,
@@ -3438,6 +4297,8 @@ class FastQwen4Engine:
             seed=seed,
             json_schema=json_schema,
             whitespace_flexible=whitespace_flexible,
+            unordered_object_keys=unordered_object_keys,
+            budget_closure=budget_closure,
             collect_telemetry=collect_telemetry,
             loop_abort=loop_abort,
             speculative=speculative,
@@ -3542,6 +4403,8 @@ class FastQwen4Engine:
         batch_size: int | None = None,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         use_chat_template: bool = True,
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
@@ -3557,13 +4420,34 @@ class FastQwen4Engine:
         use_proud_adapter: bool = True,
         resident_weight_gib: float | None = None,
         ignore_eos: bool = False,
+        use_placement_sparse: bool | Literal["auto"] | None = None,
+        sparse_kv_budget_bytes: int | None = None,
+        session_id: str | None = None,
     ):
         """Generate a batch of text prompts or chat message lists via the rolling scheduler."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        if answer_max_tokens is not None and (
+            isinstance(answer_max_tokens, (bool, np.bool_)) or not isinstance(answer_max_tokens, (int, np.integer))
+        ):
+            raise ValueError(f"answer_max_tokens must be an integer or None, got {answer_max_tokens!r}")
+        if budget_closure:
+            raise ValueError(
+                "FastQwen4Engine.generate_batch does not support budget_closure yet "
+                "(fast_qwen4/rolling.py is fenced); use generate, chat, or generate_chat_stream"
+            )
         from .rolling import (
             FastQwen4RollingEngine,
             GenerationBatchResult,
+            _clamp_b_slots_to_two_cap,
             _default_b_slots,
             _estimate_resident_weight_gib,
+            _is_cold_expert_offloaded,
+            _resolve_engine_wired_limit_bytes,
             _resolve_max_b_slots,
         )
 
@@ -3581,6 +4465,24 @@ class FastQwen4Engine:
             or not (0.0 < float(top_p) <= 1.0)
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
+        eff_sparse = validate_use_placement_sparse(
+            getattr(self, "use_placement_sparse", False)
+            if use_placement_sparse is None
+            else use_placement_sparse
+        )
+        if sparse_kv_budget_bytes is not None:
+            if (
+                isinstance(sparse_kv_budget_bytes, (bool, np.bool_))
+                or not isinstance(sparse_kv_budget_bytes, (int, np.integer))
+                or int(sparse_kv_budget_bytes) <= 0
+            ):
+                raise ValueError(
+                    "sparse_kv_budget_bytes must be None or a positive integer; "
+                    f"got {sparse_kv_budget_bytes!r}"
+                )
+            eff_sparse_budget: int | None = int(sparse_kv_budget_bytes)
+        else:
+            eff_sparse_budget = getattr(self, "sparse_kv_budget_bytes", None)
         speculative = _normalize_speculative(speculative, engine=self)
         eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
             resolve_thinking_controls(
@@ -3654,29 +4556,65 @@ class FastQwen4Engine:
                 if resident_weight_gib is None
                 else resident_weight_gib
             )
-            max_slots = _resolve_max_b_slots(
-                host_gib, resident_weight_gib=eff_weight_gib
+            max_prompt_tokens = max((len(p) for p in encoded_prompts), default=0)
+            batch_capacity = max(
+                1,
+                max_prompt_tokens
+                + (eff_think_budget or 0)
+                + (1 if eff_enable else 0)
+                + eff_ans_max,
             )
+            include_env_wl = host_phys_memory_gib is _ORIG_HOST_PHYS_MEMORY_GIB
+            eff_wired = _resolve_engine_wired_limit_bytes(
+                self, self.model, include_env=include_env_wl
+            )
+            eff_host_bytes = int(round(float(host_gib) * float(1 << 30)))
+            slot_budget_kw = dict(
+                resident_weight_gib=eff_weight_gib,
+                offloaded=_is_cold_expert_offloaded(self.model),
+                wired_limit_bytes=eff_wired,
+                model=self.model,
+                capacity=batch_capacity,
+                kv_mode=self.kv_mode,
+                gdn_state_mode=self.gdn_state_mode,
+                indexer_mode=self.indexer_mode,
+                host_bytes=eff_host_bytes,
+            )
+            max_slots = _resolve_max_b_slots(host_gib, **slot_budget_kw)
             req_slots = _default_b_slots(host_gib) if batch_size is None else int(batch_size)
             eff_b_slots = max(1, min(req_slots, max_slots, n_docs))
+            if eff_b_slots > 1:
+                eff_b_slots = _clamp_b_slots_to_two_cap(
+                    eff_b_slots, host_gib, **slot_budget_kw
+                )
             if self.prefix_disk_store is not None and self.prefix_disk_budget_mb > 0:
-                max_prompt_tokens = max((len(p) for p in encoded_prompts), default=0)
                 self._warn_if_prefix_snapshot_exceeds_budget(
                     max_prompt_tokens,
                     b_slots=eff_b_slots,
-                    mode_capacity=(
-                        max_prompt_tokens
-                        + (eff_think_budget or 0)
-                        + (1 if eff_enable else 0)
-                        + eff_ans_max
-                    ),
+                    mode_capacity=batch_capacity,
                 )
-            cache_key = (eff_b_slots, self.gdn_state_mode)
+            if (trace := engine_trace(self)) is not None:
+                trace.requested_slots = req_slots
+                trace.result["slot_ceiling"] = max_slots
+                trace.result["request_digest"] = request_digest(
+                    encoded_prompts, resolved_schemas, max_tokens=eff_ans_max, temperature=temperature,
+                    thinking=eff_enable, whitespace_flexible=eff_ws,
+                    unordered_object_keys=unordered_object_keys,
+                )
+            cache_key: tuple[Any, ...] = (
+                (eff_b_slots, self.gdn_state_mode)
+                if (eff_sparse is False and eff_sparse_budget is None)
+                else (eff_b_slots, self.gdn_state_mode, eff_sparse, eff_sparse_budget)
+            )
             rolling = self._rolling_cache.get(cache_key)
-            if rolling is None:
+            rolling_cap = batch_capacity if eff_b_slots > 8 else None
+            if rolling is None or (
+                rolling.capacity is not None and rolling.capacity < batch_capacity
+            ):
                 rolling = FastQwen4RollingEngine(
                     self,
                     b_slots=eff_b_slots,
+                    capacity=rolling_cap,
                     gdn_state_mode=self.gdn_state_mode,
                     prefix_budget_bytes=self._prefix_budget_bytes,
                     prefix_disk_dir=self.prefix_disk_dir,
@@ -3688,12 +4626,16 @@ class FastQwen4Engine:
                     prefix_disk_snapshot_codec=self.prefix_disk_snapshot_codec,
                     prefix_disk_store=self.prefix_disk_store,
                     prefix_tree=self.prefix_tree,
+                    prompt_cache_tail=self.prompt_cache_tail,
                     speculative=speculative,
                     resident_weight_gib=eff_weight_gib,
+                    use_placement_sparse=eff_sparse,
+                    sparse_kv_budget_bytes=eff_sparse_budget,
                 )
                 self._rolling_cache[cache_key] = rolling
             else:
                 rolling.speculative = speculative
+                rolling._resident_weight_gib = eff_weight_gib
 
             res = rolling.generate_batch(
                 encoded_prompts,
@@ -3701,9 +4643,10 @@ class FastQwen4Engine:
                 json_schemas=resolved_schemas,
                 whitespace_flexible=eff_ws,
                 max_whitespace_run=max_whitespace_run,
+                unordered_object_keys=unordered_object_keys,
                 temperature=float(temperature),
                 top_p=float(top_p),
-                seed=seed,
+                seed=(0 if (self.deterministic and seed is None) else seed),
                 use_chat_template=False,
                 enable_thinking=eff_enable,
                 thinking_budget_tokens=eff_think_budget,
@@ -3713,6 +4656,7 @@ class FastQwen4Engine:
                 collect_telemetry=bool(collect_telemetry),
                 loop_abort=bool(loop_abort),
                 ignore_eos=bool(ignore_eos),
+                session_id=session_id,
             )
 
             for idx, (item, spec) in enumerate(zip(res.items, resolved_schemas)):
@@ -3754,6 +4698,8 @@ class FastQwen4Engine:
         seed: int | None = None,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        unordered_object_keys: bool = False,
+        budget_closure: bool = False,
         use_chat_template: bool = True,
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
@@ -3771,6 +4717,16 @@ class FastQwen4Engine:
         use_proud_adapter: bool = True,
     ) -> Iterator[dict[str, Any]]:
         """Stream incremental reasoning, content, and buffered tool-call deltas."""
+        if not isinstance(unordered_object_keys, bool):
+            raise ValueError(f"unordered_object_keys must be a bool, got {unordered_object_keys!r}")
+        if not isinstance(budget_closure, bool):
+            raise ValueError(f"budget_closure must be a bool, got {budget_closure!r}")
+        if isinstance(max_tokens, (bool, np.bool_)) or not isinstance(max_tokens, (int, np.integer)):
+            raise ValueError(f"max_tokens must be an integer, got {max_tokens!r}")
+        if answer_max_tokens is not None and (
+            isinstance(answer_max_tokens, (bool, np.bool_)) or not isinstance(answer_max_tokens, (int, np.integer))
+        ):
+            raise ValueError(f"answer_max_tokens must be an integer or None, got {answer_max_tokens!r}")
         if mode is not None and str(mode).strip().lower() not in ("auto", "gpu"):
             raise ValueError(f"Unsupported mode={mode!r}; expected None, 'auto', or 'gpu'")
         if (
@@ -3859,10 +4815,13 @@ class FastQwen4Engine:
             helper = matcher = None
             upfront: list[int] = []
             if json_schema is not None:
+                stream_gram_kw: dict[str, Any] = {"max_tokens": int(eff_ans_max)} if budget_closure else {}
                 helper = self._get_grammar_helper(
                     json_schema,
                     whitespace_flexible=eff_ws,
                     max_whitespace_run=eff_max_ws,
+                    unordered_object_keys=unordered_object_keys,
+                    **stream_gram_kw,
                 )
                 matcher = helper.new_matcher()
                 upfront = list(helper.upfront_ff[:eff_ans_max])
@@ -3879,8 +4838,9 @@ class FastQwen4Engine:
                 assert eff_think_budget is not None and think_close_id is not None
                 cache = self._make_b1_cache(max(cap, 1))
                 hidden = self._prefill(prompt_ids, cache)
+                eff_stream_seed = 0 if (self.deterministic and seed is None) else seed
                 rng_think = np.random.default_rng(
-                    None if seed is None else int(seed) ^ 0x51A7
+                    None if eff_stream_seed is None else int(eff_stream_seed) ^ 0x51A7
                 )
                 think_stops = self.stop_ids | frozenset((think_close_id,))
                 think_reason = "length"
@@ -4031,7 +4991,9 @@ class FastQwen4Engine:
             emitted_tool_calls = 0
             incomplete_tool_markup = False
             reason = "length"
-            rng_ans = np.random.default_rng(seed)
+            rng_ans = np.random.default_rng(
+                0 if (self.deterministic and seed is None) else seed
+            )
             ans_stops = (
                 self.stop_ids if matcher is None else frozenset((helper.eos_token_id,))
             )
@@ -4127,7 +5089,9 @@ class FastQwen4Engine:
                     b1_state,
                     draft_k=stream_mtp_draft_k,
                     mtp_tracker=stream_mtp_tracker,
-                    adaptive_circuit_breaker=(speculative is None),
+                    adaptive_circuit_breaker=(
+                        False if self.deterministic else (speculative is None)
+                    ),
                     suffix_drafter=eff_suffix_drafter,
                     preserve_session=preserve_sess,
                 ):
@@ -4141,7 +5105,12 @@ class FastQwen4Engine:
             elif hidden is not None:
                 while len(output) < eff_ans_max:
                     if matcher is not None and matcher.is_stopped():
-                        reason = "stop"
+                        reason = resolve_grammar_termination(
+                            matcher,
+                            emitted_len=len(output),
+                            max_tokens=eff_ans_max,
+                            hit_eos=False,
+                        )
                         break
                     picked, _ = self._choose(
                         hidden,
@@ -4164,7 +5133,12 @@ class FastQwen4Engine:
                         reason = "no_valid_token"
                         break
                     if picked in ans_stops:
-                        reason = "stop"
+                        reason = resolve_grammar_termination(
+                            matcher,
+                            emitted_len=len(output),
+                            max_tokens=eff_ans_max,
+                            hit_eos=True,
+                        )
                         break
                     if matcher is not None and not consume_tokens_non_poisoning(
                         matcher, [picked], allow_guard_fail_open=True, vocab_size=vsz_st
@@ -4181,15 +5155,19 @@ class FastQwen4Engine:
                         reason = "loop"
                         break
                     if matcher is not None and matcher.is_stopped():
-                        reason = "stop"
+                        reason = resolve_grammar_termination(
+                            matcher,
+                            emitted_len=len(output),
+                            max_tokens=eff_ans_max,
+                            hit_eos=False,
+                        )
                         break
                     if len(output) < eff_ans_max:
                         hidden = self._decode(picked, cache)
 
             if (
                 reason == "length"
-                and matcher is not None
-                and matcher.is_accepting()
+                and grammar_is_clean_stop(matcher)
                 and len(output) >= len(helper.upfront_ff)
             ):
                 reason = "stop"
@@ -4320,7 +5298,7 @@ def _is_repeat_abort(ids, matcher, tokenizer):
         decode_fn=lambda seq: tokenizer.decode(list(seq)),
     ):
         return False
-    if matcher is not None and not matcher.is_accepting():
+    if matcher is not None and not grammar_is_accepting(matcher):
         return False
     body = tokenizer.decode_bytes(ids)
     is_json = matcher is not None or body.lstrip().startswith((b"{", b"["))

@@ -8,12 +8,14 @@ bounded transient SQLITE_BUSY retry.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import sqlite3
 import threading
 import time
@@ -25,8 +27,10 @@ from .models import (
     ACTIVE_JOB_STATES,
     CPU_WORKLOAD_CLASSES,
     FAILED_JOB_STATES,
+    GPU_WORKLOAD_CLASSES,
     TERMINAL_JOB_STATES,
     VALID_NODE_STATUSES,
+    BurdenState,
     CoreTier,
     JobReceipt,
     JobRecord,
@@ -40,6 +44,7 @@ from .models import (
     QueueConfig,
     QuiesceMode,
     WorkloadClass,
+    effective_wall_timeout_sec,
     evaluate_midrun_contention,
     sanitize_log_line,
     sanitize_owner,
@@ -52,8 +57,15 @@ from .protocol import (
     FencingAbortError,
     NotFoundError,
     ValidationError,
+    owner_prefix_upper_bound,
+    validate_owner_prefix,
 )
-from .scheduler import BoPFAgedSJFPolicy, SchedulingPolicy, estimate_queue_etas
+from .scheduler import (
+    STRICT_MAX_AGX_UTIL_PCT,
+    BoPFAgedSJFPolicy,
+    SchedulingPolicy,
+    estimate_queue_etas,
+)
 
 _TUNABLE_JOB_FIELDS: frozenset[str] = frozenset(
     {
@@ -84,6 +96,10 @@ _UPDATABLE_NODE_FIELDS: frozenset[str] = frozenset(
         "browser_block_cpu_pct",
         "ide_helper_block_cpu_pct",
         "max_strict_wait_sec",
+        "max_headroom_agx_wait_sec",
+        "strict_reserve_max_idle_sec",
+        "strict_reserve_yield_sec",
+        "strict_reserve_yield_max_est_sec",
         "external_lock_warn_sec",
         "legacy_gpu_lock_path",
         "evict_server_urls",
@@ -133,7 +149,11 @@ CREATE TABLE IF NOT EXISTS nodes (
     registered_at REAL NOT NULL,
     last_heartbeat_at REAL NOT NULL,
     reserved_strict_job_id TEXT,
-    reserved_strict_since REAL
+    reserved_strict_since REAL,
+    strict_yield_until REAL,
+    strict_yield_job_id TEXT,
+    strict_settling_since REAL,
+    strict_settling_job_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS queues (
@@ -201,7 +221,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     preempted_by TEXT,
     pause_requested INTEGER NOT NULL DEFAULT 0,
     paused INTEGER NOT NULL DEFAULT 0,
-    paused_gpu_uma_mib REAL NOT NULL DEFAULT 0.0
+    paused_gpu_uma_mib REAL NOT NULL DEFAULT 0.0,
+    compacted_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS job_deps (
@@ -217,6 +238,29 @@ CREATE TABLE IF NOT EXISTS bundles (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS stats_node_rollups (
+    bucket_ts INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    sample_sec REAL NOT NULL DEFAULT 0.0,
+    samples INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket_ts, node_id, state, reason)
+);
+
+CREATE TABLE IF NOT EXISTS stats_block_rollups (
+    bucket_ts INTEGER NOT NULL,
+    queue TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    blocker TEXT NOT NULL DEFAULT '',
+    wait_job_sec REAL NOT NULL DEFAULT 0.0,
+    samples INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket_ts, queue, node_id, reason, blocker)
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_history
+    ON jobs(created_at DESC, job_id DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_state_queue
     ON jobs(state, queue, priority, enqueued_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_node_state
@@ -225,14 +269,54 @@ CREATE INDEX IF NOT EXISTS idx_jobs_lease
     ON jobs(state, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_finished
     ON jobs(finished_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_queue_finished
+    ON jobs(queue, finished_at DESC, job_id DESC);
 CREATE INDEX IF NOT EXISTS idx_job_deps_dep
     ON job_deps(dep_job_id);
 """
 
+_TRANSIENT_SQLITE_CODES: frozenset[int] = frozenset(
+    {
+        getattr(sqlite3, "SQLITE_BUSY", 5),
+        getattr(sqlite3, "SQLITE_LOCKED", 6),
+        getattr(sqlite3, "SQLITE_PROTOCOL", 15),
+    }
+)
+_SQLITE_RETRY_BUDGET_SEC: float = 12.0
+_SQLITE_WAL_AUTOCHECKPOINT_PAGES: int = 1000
+_SQLITE_JOURNAL_SIZE_LIMIT_BYTES: int = 8 * 1024 * 1024
+MAX_TERMINAL_LIST_LIMIT: int = 500
+MAX_ACTIVE_LIST_LIMIT: int = 10000
+DEFAULT_MAX_TERMINAL_JOBS: int = 3000
+DEFAULT_COMPACT_TERMINAL_AFTER_SEC: float = 86400.0
+DEFAULT_COMPACT_BATCH_LIMIT: int = 200
+_COMPACT_CMD_MAX_BYTES: int = 8 * 1024
+_COMPACT_ENV_MAX_BYTES: int = 8 * 1024
+_COMPACT_PREFLIGHT_MAX_BYTES: int = 8 * 1024
+_COMPACT_ARG_MAX_BYTES: int = 512
+_COMPACT_ENV_VAL_MAX_BYTES: int = 256
+_COMPACT_ENV_TARGET_BYTES: int = 4 * 1024
+_TERMINAL_CAP_GRACE_SEC: float = 300.0
+
 
 def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+    errcode = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(errcode, int) and (errcode & 0xFF) in _TRANSIENT_SQLITE_CODES:
+        return True
     msg = str(exc).lower()
-    return "locked" in msg or "busy" in msg
+    return "locked" in msg or "busy" in msg or "locking protocol" in msg
+
+
+def _is_json_extract_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True only when ``json_extract`` failed due to JSON1 absence or malformed JSON."""
+    if _is_busy_error(exc):
+        return False
+    msg = str(exc).lower()
+    return "json" in msg or "no such function" in msg
+
+
+def _is_safe_ascii_instr_literal(value: str) -> bool:
+    return bool(value) and all(32 <= ord(ch) < 127 and ch not in ('"', "\\") for ch in value)
 
 
 def _close_quietly(conn: sqlite3.Connection) -> None:
@@ -279,6 +363,38 @@ def _validate_optional_finite_float(value: Any, field_name: str) -> float | None
     return res
 
 
+_MEM_CALIBRATION_WINDOW_SEC: float = 14.0 * 86400.0
+_MEM_CALIBRATION_SAMPLE_LIMIT: int = 20
+_MEM_CALIBRATION_SAFETY_FACTOR: float = 1.10
+_MEM_UNDER_DECLARED_RATIO: float = 1.5
+_MEM_UNDER_DECLARED_MIN_GB: float = 4.0
+_MEM_SINGLE_SAMPLE_HIGH_PEAK_GB: float = 12.0
+_MEM_FAST_FAIL_MAX_SEC: float = 5.0
+_MEM_FAST_FAIL_MAX_PEAK_GB: float = 1.0
+_EST_OVERRUN_CALIBRATION_RATIO: float = 5.0
+_EST_OVERRUN_MIN_SEC: float = 60.0
+_EST_OVERRUN_SINGLE_SAMPLE_MIN_SEC: float = 300.0
+_MEM_CALIBRATION_STATES: tuple[str, ...] = tuple(
+    str(s) for s in sorted(TERMINAL_JOB_STATES, key=str) if s != JobState.CANCELLED
+)
+
+
+def _parse_calibrated_peak_gb(calibrated_from: str | None) -> float | None:
+    """Parse ``:peak=<X>g`` historical peak GiB from ``spec.mem_gb_calibrated_from``."""
+    if not isinstance(calibrated_from, str) or ":peak=" not in calibrated_from:
+        return None
+    tail = calibrated_from.rsplit(":peak=", 1)[1].strip()
+    if not tail.endswith("g"):
+        return None
+    try:
+        val = float(tail[:-1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
 def _median_float(values: list[float]) -> float:
     ordered = sorted(values)
     n = len(ordered)
@@ -286,6 +402,378 @@ def _median_float(values: list[float]) -> float:
     if n % 2 == 1:
         return ordered[mid]
     return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def _p75_float(values: list[float]) -> float:
+    """Return the linear-interpolated 75th percentile of a non-empty list of finite floats."""
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 1:
+        return ordered[0]
+    pos = 0.75 * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return ordered[lo]
+    frac = pos - lo
+    return ordered[lo] + frac * (ordered[hi] - ordered[lo])
+
+
+def _round_up_tenth_gb(value_gb: float) -> float:
+    """Round a positive GiB estimate up cleanly to the nearest 0.1 GiB."""
+    return round(math.ceil(float(value_gb) * 10.0 - 1e-9) / 10.0, 1)
+
+
+def _extract_receipt_peak_phys_gb(receipt_raw: Any) -> float | None:
+    """Parse finite positive ``peak_phys_footprint_mib`` from receipt JSON/dict and convert to GiB."""
+    if not receipt_raw:
+        return None
+    rec_d: Any
+    if isinstance(receipt_raw, str):
+        try:
+            rec_d = json.loads(receipt_raw)
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(receipt_raw, Mapping):
+        rec_d = receipt_raw
+    else:
+        return None
+    if not isinstance(rec_d, Mapping):
+        return None
+    raw_mib = rec_d.get("peak_phys_footprint_mib")
+    if isinstance(raw_mib, bool) or raw_mib is None:
+        return None
+    try:
+        mib = float(raw_mib)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(mib) or mib <= 0.0:
+        return None
+    return mib / 1024.0
+
+
+_PY_BINS: frozenset[str] = frozenset({"python", "python3", "python3.12", "python3.13", "python3.14"})
+_SHELL_BINS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "fish"})
+_PY_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_PY_BOOL_SHORT_FLAGS: frozenset[str] = frozenset("bBdEiIOPqsSuvx")
+_PYTEST_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-k", "-m", "-n", "-o", "-c", "-p", "--maxfail", "--rootdir", "--basetemp", "--junitxml", "-W"}
+)
+_PYTEST_BOOL_SHORT_FLAGS: frozenset[str] = frozenset("qvsxl")
+_UV_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--extra",
+        "--no-extra",
+        "--group",
+        "--only-group",
+        "--no-group",
+        "--python",
+        "-p",
+        "--directory",
+        "-C",
+        "--project",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--package",
+        "--env-file",
+        "--cache-dir",
+        "--config-file",
+        "--index",
+        "--default-index",
+        "--index-url",
+        "-i",
+        "--extra-index-url",
+        "--index-strategy",
+        "--find-links",
+        "-f",
+        "--color",
+        "--python-preference",
+        "--python-fetch",
+        "--link-mode",
+        "--resolution",
+        "--prerelease",
+        "--exclude-newer",
+    }
+)
+
+
+def _normalize_target_path(raw: str) -> str:
+    """Reduce a filesystem path or repo-relative test target to a leak-free slug."""
+    cleaned = str(raw).strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if "::" in cleaned:
+        cleaned = cleaned.split("::", 1)[0]
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        return ""
+    while cleaned.startswith("//"):
+        cleaned = cleaned[1:]
+    has_win_drive = len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":"
+    if has_win_drive:
+        drive_rest = cleaned[2:]
+        if not drive_rest.startswith("/"):
+            drive_rest = "/" + drive_rest
+        norm_rest = posixpath.normpath(drive_rest)
+        parts = [p for p in norm_rest.split("/") if p and p not in (".", "..")]
+        if len(parts) >= 2 and parts[0].lower() == "users":
+            parts = parts[2:]
+    elif cleaned.startswith("/"):
+        norm_abs = posixpath.normpath(cleaned)
+        parts = [p for p in norm_abs.split("/") if p and p not in (".", "..")]
+        if (
+            len(parts) >= 3
+            and parts[0].lower() == "system"
+            and parts[1].lower() == "volumes"
+            and parts[2].lower() == "data"
+        ):
+            parts = parts[3:]
+        if len(parts) >= 2 and parts[0].lower() in ("users", "home"):
+            parts = parts[2:]
+    else:
+        if cleaned.startswith("~"):
+            tilde_parts = cleaned.split("/", 1)
+            if len(tilde_parts) == 1:
+                return ""
+            cleaned = tilde_parts[1]
+        norm_rel = posixpath.normpath(cleaned)
+        parts = [p for p in norm_rel.split("/") if p and p not in (".", "..")]
+    if not parts:
+        return ""
+    if "packages" in parts:
+        idx = parts.index("packages")
+        rel = parts[idx + 1 :]
+        if rel:
+            return "/".join(rel[:3])
+    if len(parts) >= 2 and parts[-1] == "tests":
+        return f"{parts[-2]}/tests"
+    return parts[-1]
+
+
+def _pytest_calibration_sig(args: Sequence[str]) -> str:
+    filtered = False
+    targets: list[str] = []
+    after_dd = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if not after_dd:
+            if a == "--":
+                after_dd = True
+                i += 1
+                continue
+            if a in ("-k", "-m"):
+                filtered = True
+                i += 2
+                continue
+            if len(a) > 2 and a[0] == "-" and a[1] in ("k", "m"):
+                filtered = True
+                i += 1
+                continue
+            if a in _PYTEST_VALUE_FLAGS:
+                i += 2
+                continue
+            if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+                pos = 1
+                while pos < len(a) and a[pos] in _PYTEST_BOOL_SHORT_FLAGS:
+                    pos += 1
+                if pos < len(a) and a[pos] in ("k", "m"):
+                    filtered = True
+                    i += 2 if pos == len(a) - 1 else 1
+                    continue
+                if pos == len(a) - 1 and f"-{a[pos]}" in _PYTEST_VALUE_FLAGS:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+        norm = _normalize_target_path(a)
+        if norm:
+            targets.append(norm)
+        i += 1
+    suffix = ":filtered" if filtered else ""
+    if not targets:
+        return f"pytest{suffix}"
+    if len(targets) == 1:
+        return f"pytest:{targets[0][:64]}{suffix}"
+    ordered = sorted(targets)
+    digest = hashlib.sha256("\x00".join(ordered).encode("utf-8")).hexdigest()[:6]
+    return f"pytest:{ordered[0][:56]}+{len(targets) - 1}:{digest}{suffix}"
+
+
+def command_calibration_signature(cmd: Sequence[str], queue: str = "") -> str | None:
+    """Return a bounded, leak-free command signature for unlabeled ``est_sec_auto`` calibration.
+
+    Returns ``None`` for ad-hoc inline shell/Python snippets (``sh -c``, ``python -c``)
+    whose runtimes vary unpredictably without an explicit ``--label``.
+    """
+    if not cmd:
+        return None
+    tokens = [str(t) for t in cmd if str(t).strip()]
+    idx = 0
+    while idx < len(tokens):
+        base = os.path.basename(tokens[idx].replace("\\", "/")).lower()
+        if base == "env":
+            idx += 1
+            while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
+                idx += 1
+            continue
+        if base == "uv":
+            j = idx + 1
+            while j < len(tokens) and tokens[j].startswith("-"):
+                if tokens[j] in _UV_VALUE_FLAGS:
+                    j += 2
+                else:
+                    j += 1
+            if j < len(tokens) and tokens[j] == "run":
+                j += 1
+                while j < len(tokens):
+                    tok = tokens[j]
+                    if tok == "--":
+                        j += 1
+                        break
+                    if tok in ("-m", "--module") and j + 1 < len(tokens):
+                        tokens = [*tokens[:j], "python", "-m", *tokens[j + 1 :]]
+                        break
+                    if tok.startswith("--module="):
+                        mod_val = tok.split("=", 1)[1]
+                        tokens = [*tokens[:j], "python", "-m", mod_val, *tokens[j + 1 :]]
+                        break
+                    if tok.startswith("-m") and len(tok) > 2:
+                        tokens = [*tokens[:j], "python", tok, *tokens[j + 1 :]]
+                        break
+                    if tok in _UV_VALUE_FLAGS:
+                        j += 2
+                        continue
+                    if tok.startswith("-"):
+                        j += 1
+                        continue
+                    break
+                idx = j
+                continue
+            break
+        if "=" in tokens[idx] and not tokens[idx].startswith("-") and "/" not in tokens[idx].split("=", 1)[0]:
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return None
+
+    exe = os.path.basename(tokens[idx].replace("\\", "/")).lower()
+    args = tokens[idx + 1 :]
+    if not exe or exe in _SHELL_BINS:
+        return None
+
+    sig: str | None = None
+    if exe in _PY_BINS or exe.startswith("python3."):
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                i += 1
+                if i < len(args):
+                    target = _normalize_target_path(args[i])
+                    sig = f"py:{target}" if target else None
+                break
+            if a.startswith("-c"):
+                return None
+            if a == "-m":
+                if i + 1 < len(args):
+                    mod = args[i + 1].strip()
+                    rest = args[i + 2 :]
+                    if mod == "pytest":
+                        sig = _pytest_calibration_sig(rest)
+                    elif mod:
+                        sig = f"py:-m:{mod[:48]}"
+                break
+            if a.startswith("-m"):
+                mod = a[2:].strip()
+                rest = args[i + 1 :]
+                if mod == "pytest":
+                    sig = _pytest_calibration_sig(rest)
+                elif mod:
+                    sig = f"py:-m:{mod[:48]}"
+                break
+            if a in _PY_VALUE_FLAGS:
+                i += 2
+                continue
+            if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+                pos = 1
+                while pos < len(a) and a[pos] in _PY_BOOL_SHORT_FLAGS:
+                    pos += 1
+                if pos < len(a) and a[pos] == "c":
+                    return None
+                if pos < len(a) and a[pos] == "m":
+                    tail = a[pos + 1 :].strip()
+                    if tail:
+                        mod = tail
+                        rest = args[i + 1 :]
+                    elif i + 1 < len(args):
+                        mod = args[i + 1].strip()
+                        rest = args[i + 2 :]
+                    else:
+                        mod = ""
+                        rest = []
+                    if mod == "pytest":
+                        sig = _pytest_calibration_sig(rest)
+                    elif mod:
+                        sig = f"py:-m:{mod[:48]}"
+                    break
+                if pos == len(a) - 1 and a[pos] in ("W", "X"):
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            target = _normalize_target_path(a)
+            sig = f"py:{target}" if target else None
+            break
+    elif exe == "pytest":
+        sig = _pytest_calibration_sig(args)
+    elif exe == "make":
+        target = ""
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-j", "--jobs"):
+                if i + 1 < len(args) and args[i + 1].isdigit():
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if a in ("-C", "-f", "--directory", "--file"):
+                i += 2
+                continue
+            if a.startswith("-") or "=" in a:
+                i += 1
+                continue
+            target = (
+                _normalize_target_path(a)
+                if ("/" in a or "\\" in a or a.startswith("~"))
+                else a
+            )
+            break
+        sig = f"make:{target}" if target else "make"
+    else:
+        sub = ""
+        for a in args:
+            if a.startswith("-") or "=" in a or "/" in a or "\\" in a or a.startswith("~"):
+                continue
+            sub = a
+            break
+        sig = f"{exe}:{sub}" if sub else exe
+
+    if not sig:
+        return None
+    q_prefix = f"{queue.strip().lower()}:" if isinstance(queue, str) and queue.strip() else ""
+    out = f"{q_prefix}{sig}"
+    safe = "".join(ch for ch in out if ch.isalnum() or ch in ("_", "-", ".", ":", "/", "+"))
+    return safe[:96] if safe else None
 
 
 def _is_safe_path_segment(segment: str) -> bool:
@@ -306,6 +794,338 @@ def _is_safe_within(path: Path, root_resolved: Path) -> bool:
     return resolved != root_resolved and resolved.is_relative_to(root_resolved)
 
 
+def _auto_vacuum_mode_name(code: int) -> str:
+    if code == 1:
+        return "full"
+    if code == 2:
+        return "incremental"
+    return "none"
+
+
+def _normalize_contender_tag(raw: Any) -> str:
+    """Normalize a contender string to a deduplicated ``category:basename`` tag."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    return cleaned.split("(", 1)[0].strip()
+
+
+def _safe_cmd_label_preview(cmd: Sequence[str]) -> str:
+    """Delegate to ``stats.safe_cmd_label`` so compaction guarantees exact stats parity."""
+    from .stats import safe_cmd_label
+
+    return safe_cmd_label(cmd)
+
+
+def _compact_arg_head(arg: str, max_chars: int = 64) -> str:
+    """Return a short prefix preserving leading CLI flags or ``KEY=`` syntax."""
+    snippet = arg[:max_chars]
+    if snippet.startswith("-") and "=" in snippet:
+        flag_prefix = snippet.split("=", 1)[0] + "="
+        cleaned = sanitize_log_line(flag_prefix, max_len=max_chars) or flag_prefix[:max_chars]
+    elif "=" in snippet and not snippet.startswith(("/", "\\", "~")):
+        key_prefix = snippet.split("=", 1)[0] + "="
+        cleaned = sanitize_log_line(key_prefix, max_len=max_chars) or key_prefix[:max_chars]
+    else:
+        cleaned = sanitize_log_line(snippet, max_len=min(32, max_chars)) or ""
+    return cleaned.replace("/", "_").replace("\\", "_")
+
+
+def _compact_single_cmd_arg(
+    arg: str,
+    *,
+    preserve_label_behavior: bool,
+) -> str:
+    arg_bytes = len(arg.encode("utf-8"))
+    if arg_bytes <= _COMPACT_ARG_MAX_BYTES:
+        return arg
+
+    if preserve_label_behavior:
+        clean_full = sanitize_log_line(arg, max_len=len(arg)) or ""
+        if any(ch.isspace() for ch in clean_full):
+            from .stats import _scrub_label_text
+
+            scrubbed = _scrub_label_text(clean_full)
+            if len(scrubbed) >= 64:
+                return f"{scrubbed[:128]} ...[compacted {arg_bytes}B]"
+            return scrubbed
+        if "/" in clean_full or "\\" in clean_full:
+            norm_slash = clean_full.replace("\\", "/").rstrip("/")
+            orig_base = os.path.basename(norm_slash)
+            if not orig_base:
+                return "/"
+            head = _compact_arg_head(clean_full)
+            tail = sanitize_log_line(orig_base, max_len=128) or ""
+            if tail:
+                return f"{head}...[compacted_{arg_bytes}B]/{tail}"
+            # orig_base was non-empty whitespace/control chars; trailing space after '/'
+            # preserves non-empty basename while sanitizing identically to empty text.
+            return f"{head}...[compacted_{arg_bytes}B]/ "
+        if clean_full.startswith("~"):
+            clean_prefix = sanitize_log_line(clean_full, max_len=128) or "~"
+            if len(clean_prefix) >= 64:
+                return f"{clean_prefix}...[compacted_{arg_bytes}B]"
+            return clean_prefix
+        clean_prefix = sanitize_log_line(clean_full, max_len=128) or ""
+        if len(clean_prefix) >= 64:
+            return f"{clean_prefix}...[compacted_{arg_bytes}B]"
+        return clean_prefix
+
+    head = _compact_arg_head(arg, max_chars=128)
+    if head:
+        return f"{head}...[compacted {arg_bytes}B]"
+    return f"[compacted {arg_bytes}B]"
+
+
+def _compact_cmd_list(
+    cmd: list[Any],
+    *,
+    label: str,
+    queue: str,
+) -> tuple[list[Any], bool]:
+    """Strip oversized inline command blobs while preserving calibration & stats parity."""
+    if not cmd or not all(isinstance(tok, str) for tok in cmd):
+        return cmd, False
+    orig_bytes = len(json.dumps(cmd, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    if orig_bytes <= _COMPACT_CMD_MAX_BYTES:
+        return cmd, False
+
+    orig_sig = command_calibration_signature(cmd, queue=queue)
+    has_explicit_label = bool(isinstance(label, str) and label.strip())
+    orig_label_preview = None if has_explicit_label else _safe_cmd_label_preview(cmd)
+
+    def _preserves_invariants(candidate: list[str]) -> bool:
+        if not candidate or not candidate[0].strip():
+            return False
+        if command_calibration_signature(candidate, queue=queue) != orig_sig:
+            return False
+        if not has_explicit_label and _safe_cmd_label_preview(candidate) != orig_label_preview:
+            return False
+        return True
+
+    # Pass 1: compact individual oversized arguments.
+    compacted: list[str] = []
+    for idx, tok in enumerate(cmd):
+        if idx == 0 and len(tok.encode("utf-8")) <= 1024:
+            compacted.append(tok)
+        else:
+            compacted.append(
+                _compact_single_cmd_arg(
+                    tok,
+                    preserve_label_behavior=(idx < 4 and not has_explicit_label),
+                )
+            )
+
+    if not _preserves_invariants(compacted):
+        # Conservative per-arg fallback: compact only individual arguments that preserve
+        # both command_calibration_signature and stats _safe_job_label exactly.
+        safe_cmd = list(cmd)
+        for idx in range(len(safe_cmd)):
+            if idx == 0 and len(safe_cmd[idx].encode("utf-8")) <= 1024:
+                continue
+            cand_arg = _compact_single_cmd_arg(
+                safe_cmd[idx],
+                preserve_label_behavior=(idx < 4 and not has_explicit_label),
+            )
+            if cand_arg == safe_cmd[idx]:
+                continue
+            trial = list(safe_cmd)
+            trial[idx] = cand_arg
+            if _preserves_invariants(trial):
+                safe_cmd = trial
+        compacted = safe_cmd
+
+    # Pass 2: if thousands of short trailing args still exceed the 8 KB cap, trim tail args
+    # while keeping at least cmd[:4] and verifying calibration & label invariants.
+    cur_bytes = len(
+        json.dumps(compacted, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+    if cur_bytes > _COMPACT_CMD_MAX_BYTES and len(compacted) > 5:
+        kept: list[str] = []
+        running_bytes = 2
+        for idx, tok in enumerate(compacted):
+            tok_bytes = len(json.dumps(tok, ensure_ascii=False).encode("utf-8")) + 1
+            if idx < 4 or (running_bytes + tok_bytes <= 4096):
+                kept.append(tok)
+                running_bytes += tok_bytes
+            else:
+                break
+        dropped = len(compacted) - len(kept)
+        if dropped > 1:
+            trimmed = [*kept, f"...[compacted {dropped} args]"]
+            if _preserves_invariants(trimmed):
+                compacted = trimmed
+
+    new_bytes = len(
+        json.dumps(compacted, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+    if compacted != cmd and new_bytes < orig_bytes:
+        return compacted, True
+    return cmd, False
+
+
+def _compact_env_dict(env: Mapping[str, Any]) -> tuple[dict[str, str], bool]:
+    """Strip oversized ``env`` blobs (> 8 KB) while keeping a valid ``dict[str, str]``."""
+    if not env:
+        return {}, False
+    raw_bytes = len(json.dumps(env, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    if raw_bytes <= _COMPACT_ENV_MAX_BYTES:
+        return {str(k): str(v) for k, v in env.items()}, False
+
+    # Pass 1: truncate bulky individual env values.
+    shrunk: dict[str, str] = {}
+    for k, v in sorted(env.items(), key=lambda kv: str(kv[0])):
+        ks = str(k)
+        vs = str(v)
+        v_bytes = len(vs.encode("utf-8"))
+        if v_bytes > _COMPACT_ENV_VAL_MAX_BYTES:
+            shrunk[ks] = f"{vs[:96]}...[compacted {v_bytes}B]"
+        else:
+            shrunk[ks] = vs
+
+    cur_bytes = len(
+        json.dumps(shrunk, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+    if cur_bytes <= _COMPACT_ENV_MAX_BYTES:
+        return shrunk, True
+
+    # Pass 2: if hundreds of env keys still exceed 8 KB, keep a bounded prefix + marker.
+    bounded: dict[str, str] = {}
+    running = 2
+    dropped = 0
+    for ks, vs in shrunk.items():
+        entry_bytes = len(json.dumps({ks: vs}, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        if running + entry_bytes <= _COMPACT_ENV_TARGET_BYTES:
+            bounded[ks] = vs
+            running += entry_bytes
+        else:
+            dropped += 1
+    if dropped > 0:
+        bounded["_fast_worker_env_compacted"] = f"dropped {dropped} keys (was {raw_bytes}B)"
+    return bounded, True
+
+
+def _compact_spec_dict(
+    spec_d: Mapping[str, Any],
+    *,
+    queue: str,
+) -> tuple[dict[str, Any], bool]:
+    """Compact oversized ``cmd``, ``env``, and ``preflight_cmd`` fields in a terminal JobSpec dict."""
+    out = dict(spec_d)
+    changed = False
+    eff_queue = str(out.get("queue") or queue or "")
+    label = str(out.get("label") or "")
+
+    raw_cmd = out.get("cmd")
+    if isinstance(raw_cmd, list):
+        new_cmd, cmd_changed = _compact_cmd_list(raw_cmd, label=label, queue=eff_queue)
+        if cmd_changed:
+            out["cmd"] = new_cmd
+            changed = True
+
+    raw_env = out.get("env")
+    if isinstance(raw_env, Mapping):
+        new_env, env_changed = _compact_env_dict(raw_env)
+        if env_changed:
+            out["env"] = new_env
+            changed = True
+
+    raw_preflight = out.get("preflight_cmd")
+    if isinstance(raw_preflight, str):
+        pf_bytes = len(raw_preflight.encode("utf-8"))
+        if pf_bytes > _COMPACT_PREFLIGHT_MAX_BYTES:
+            head = (sanitize_log_line(raw_preflight[:256], max_len=256) or "preflight").replace("\x00", "")
+            out["preflight_cmd"] = f"{head}...[compacted {pf_bytes}B]"
+            changed = True
+
+    if changed:
+        # Guarantee deserialization parity before accepting compacted payload.
+        JobSpec.from_dict(out)
+    return out, changed
+
+
+def _compact_receipt_dict(
+    receipt_d: Mapping[str, Any],
+    *,
+    _allow_prior: bool = True,
+) -> tuple[dict[str, Any], bool]:
+    """Strip bulky ``contender_samples`` and redundant copies while preserving all stats/receipt fields.
+
+    Preserves compact diagnostic metadata in ``extra`` including ``termination_trigger``,
+    ``timing_grade``, ``contenders_seen``, and ``launch_assessment``.
+    """
+    out = dict(receipt_d)
+    changed = False
+
+    if "contender_samples" in out:
+        out.pop("contender_samples", None)
+        changed = True
+
+    raw_extra = out.get("extra")
+    if isinstance(raw_extra, Mapping):
+        extra = dict(raw_extra)
+        preserved_trigger = extra.get("termination_trigger")
+        if "contender_samples" in extra:
+            extra.pop("contender_samples", None)
+            changed = True
+
+        # Merge and deduplicate contenders_seen across extra and legacy launch_assessment copies.
+        raw_la = extra.get("launch_assessment")
+        la_seen: Any = None
+        if isinstance(raw_la, Mapping):
+            la = dict(raw_la)
+            if "contenders_seen" in la:
+                la_seen = la.pop("contenders_seen")
+                changed = True
+            if "contender_samples" in la:
+                la.pop("contender_samples")
+                changed = True
+            extra["launch_assessment"] = la
+
+        had_seen = "contenders_seen" in extra or la_seen is not None
+        if had_seen:
+            seen_tags: set[str] = set()
+            for src in (extra.get("contenders_seen"), la_seen):
+                if isinstance(src, (list, tuple, set)):
+                    for raw_c in src:
+                        tag = _normalize_contender_tag(raw_c)
+                        if tag:
+                            seen_tags.add(tag)
+            deduped = sorted(seen_tags)
+            if extra.get("contenders_seen") != deduped:
+                extra["contenders_seen"] = deduped
+                changed = True
+
+        # Compact nested prior_receipts if present in extra.
+        if "prior_receipts" in extra:
+            if not _allow_prior:
+                extra.pop("prior_receipts", None)
+                changed = True
+            elif isinstance(extra["prior_receipts"], list):
+                new_priors: list[Any] = []
+                priors_changed = False
+                for item in extra["prior_receipts"]:
+                    if isinstance(item, Mapping):
+                        c_item, item_chg = _compact_receipt_dict(item, _allow_prior=False)
+                        new_priors.append(c_item)
+                        priors_changed = priors_changed or item_chg
+                    else:
+                        new_priors.append(item)
+                if priors_changed:
+                    extra["prior_receipts"] = new_priors
+                    changed = True
+
+        if isinstance(preserved_trigger, str) and preserved_trigger:
+            extra["termination_trigger"] = preserved_trigger
+        out["extra"] = extra
+
+    if changed:
+        JobReceipt.from_dict(out)
+    return out, changed
+
+
 def _canonical_db_path(db_path: str | Path) -> str:
     raw = str(db_path)
     if raw == ":memory:":
@@ -314,6 +1134,47 @@ def _canonical_db_path(db_path: str | Path) -> str:
     parent_real = Path(os.path.realpath(str(p.parent)))
     parent_real.mkdir(parents=True, exist_ok=True)
     return os.path.realpath(str(parent_real / p.name))
+
+
+_AGENT_BOOT_NODE_CONFIG_FIELDS: frozenset[str] = frozenset(
+    {
+        "max_uma_fraction",
+        "legacy_gpu_lock_path",
+        "evict_server_urls",
+        "max_log_mib",
+        "tags",
+    }
+)
+
+
+def _merge_reregister_node_config(
+    existing: NodeConfig,
+    incoming: NodeConfig,
+) -> NodeConfig:
+    """Preserve coordinator-only operator-tuned NodeConfig fields across agent re-registration.
+
+    Agent-boot fields (``max_uma_fraction``, ``legacy_gpu_lock_path``,
+    ``evict_server_urls``, ``max_log_mib``, ``tags``) always take ``incoming`` so
+    restarting an agent with ``--no-legacy-lock``, removed ``--tag`` /
+    ``--evict-server``, or default ``--max-uma-fraction`` applies cleanly.
+    Coordinator-only ``PATCH`` tuning fields retain the persisted ``existing``
+    value when ``incoming`` supplies the ``NodeConfig`` class default (so agent
+    restarts do not clobber ``max_headroom_agx_wait_sec``, ``max_strict_wait_sec``,
+    ``drain``, etc.).
+    """
+    defaults = NodeConfig().to_dict()
+    existing_dict = existing.to_dict()
+    incoming_dict = incoming.to_dict()
+    merged: dict[str, Any] = {}
+    for key, def_val in defaults.items():
+        inc_val = incoming_dict.get(key, def_val)
+        if key in _AGENT_BOOT_NODE_CONFIG_FIELDS or inc_val != def_val:
+            merged[key] = inc_val
+        else:
+            merged[key] = existing_dict.get(key, def_val)
+    result = NodeConfig.from_dict(merged)
+    result.validate()
+    return result
 
 
 class StateStore:
@@ -326,6 +1187,8 @@ class StateStore:
         self._local = threading.local()
         self._connections: weakref.WeakSet[_ThreadConn] = weakref.WeakSet()
         self._shared_mem_conn: _ThreadConn | None = None
+        self._job_change = threading.Condition(threading.Lock())
+        self._job_generation = 0
         self._tx_depth: int = 0
         self._closed: bool = False
         self._bundle_touch_gen: dict[str, int] = {}
@@ -338,6 +1201,11 @@ class StateStore:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
+    def wake_job_waiters(self) -> None:
+        """Wake all threads currently waiting in ``job_states(..., wait_ms>0)``."""
+        with self._job_change:
+            self._job_change.notify_all()
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -349,18 +1217,58 @@ class StateStore:
                 self._shared_mem_conn = None
             if hasattr(self._local, "holder"):
                 delattr(self._local, "holder")
+        with self._job_change:
+            self._job_change.notify_all()
+
+    def close_thread_connection(self) -> None:
+        """Deterministically close and detach the current thread's SQLite connection."""
+        if self._is_memory:
+            return
+        holder: _ThreadConn | None = getattr(self._local, "holder", None)
+        if holder is None:
+            return
+        try:
+            delattr(self._local, "holder")
+        except AttributeError:
+            pass
+        try:
+            holder.close()
+        finally:
+            with self._lock:
+                self._connections.discard(holder)
 
     def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
             self.db_path,
-            timeout=30.0,
+            timeout=5.0,
             isolation_level=None,
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            max_attempts = 8
+            deadline = time.monotonic() + _SQLITE_RETRY_BUDGET_SEC
+            for attempt in range(max_attempts):
+                try:
+                    conn.execute("PRAGMA busy_timeout=5000;")
+                    conn.execute("PRAGMA synchronous=NORMAL;")
+                    conn.execute("PRAGMA foreign_keys=ON;")
+                    if not self._is_memory:
+                        conn.execute(f"PRAGMA wal_autocheckpoint={_SQLITE_WAL_AUTOCHECKPOINT_PAGES};")
+                        conn.execute(f"PRAGMA journal_size_limit={_SQLITE_JOURNAL_SIZE_LIMIT_BYTES};")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if (
+                        _is_busy_error(exc)
+                        and attempt + 1 < max_attempts
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(min(0.05, 0.004 * (attempt + 1)))
+                        continue
+                    raise
+        except BaseException:
+            _close_quietly(conn)
+            raise
         return conn
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -394,6 +1302,9 @@ class StateStore:
             for attempt in range(12):
                 try:
                     if not self._is_memory:
+                        pc_row = conn.execute("PRAGMA page_count;").fetchone()
+                        if pc_row is not None and int(pc_row[0]) == 0:
+                            conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
                         conn.execute("PRAGMA journal_mode=WAL;")
                     conn.executescript(_SCHEMA_SQL)
                     break
@@ -465,6 +1376,7 @@ class StateStore:
                     ("pause_requested", "INTEGER NOT NULL DEFAULT 0"),
                     ("paused", "INTEGER NOT NULL DEFAULT 0"),
                     ("paused_gpu_uma_mib", "REAL NOT NULL DEFAULT 0.0"),
+                    ("compacted_at", "REAL"),
                 ):
                     if col_name not in existing_cols:
                         try:
@@ -478,6 +1390,10 @@ class StateStore:
                 }
                 for col_name, col_ddl in (
                     ("reserved_strict_since", "REAL"),
+                    ("strict_yield_until", "REAL"),
+                    ("strict_yield_job_id", "TEXT"),
+                    ("strict_settling_since", "REAL"),
+                    ("strict_settling_job_id", "TEXT"),
                 ):
                     if col_name not in existing_node_cols:
                         try:
@@ -501,6 +1417,17 @@ class StateStore:
                                 raise
                 tx.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe_key ON jobs(dedupe_key);"
+                )
+                tx.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_owner_state ON jobs(owner, state);"
+                )
+                tx.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_uncompacted_terminal "
+                    "ON jobs(finished_at) WHERE compacted_at IS NULL AND finished_at IS NOT NULL;"
+                )
+                tx.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_queue_finished "
+                    "ON jobs(queue, finished_at DESC, job_id DESC);"
                 )
                 for q in defaults:
                     tx.execute(
@@ -531,21 +1458,31 @@ class StateStore:
                     )
 
     @contextmanager
-    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+    def _write_tx(self, *, job_changes: bool = False) -> Iterator[sqlite3.Connection]:
+        pre_conn = None if self._is_memory else self._get_conn()
+        notify_job_change = False
         with self._lock:
-            conn = self._get_conn()
+            conn = self._get_conn() if pre_conn is None else pre_conn
             outermost = self._tx_depth == 0
             if outermost:
+                self._track_jobs = False
+                before = conn.total_changes
                 max_attempts = 12
+                begin_deadline = time.monotonic() + _SQLITE_RETRY_BUDGET_SEC
                 for attempt in range(max_attempts):
                     try:
                         conn.execute("BEGIN IMMEDIATE;")
                         break
                     except sqlite3.OperationalError as exc:
-                        if _is_busy_error(exc) and attempt + 1 < max_attempts:
+                        if (
+                            _is_busy_error(exc)
+                            and attempt + 1 < max_attempts
+                            and time.monotonic() < begin_deadline
+                        ):
                             time.sleep(min(0.05, 0.004 * (attempt + 1)))
                             continue
                         raise
+            self._track_jobs |= job_changes
             self._tx_depth += 1
             try:
                 yield conn
@@ -561,12 +1498,22 @@ class StateStore:
                 self._tx_depth -= 1
                 if outermost:
                     max_commit_attempts = 12
+                    commit_deadline = min(
+                        begin_deadline + 5.0,
+                        time.monotonic() + _SQLITE_RETRY_BUDGET_SEC,
+                    )
                     for attempt in range(max_commit_attempts):
                         try:
                             conn.execute("COMMIT;")
+                            if self._track_jobs and conn.total_changes != before:
+                                notify_job_change = True
                             break
                         except sqlite3.OperationalError as exc:
-                            if _is_busy_error(exc) and attempt + 1 < max_commit_attempts:
+                            if (
+                                _is_busy_error(exc)
+                                and attempt + 1 < max_commit_attempts
+                                and time.monotonic() < commit_deadline
+                            ):
                                 time.sleep(min(0.05, 0.004 * (attempt + 1)))
                                 continue
                             try:
@@ -580,6 +1527,10 @@ class StateStore:
                             except sqlite3.Error:
                                 pass
                             raise
+        if notify_job_change:
+            with self._job_change:
+                self._job_generation += 1
+                self._job_change.notify_all()
 
     def _read_execute(
         self,
@@ -587,14 +1538,27 @@ class StateStore:
         params: tuple[Any, ...] = (),
     ) -> list[sqlite3.Row]:
         max_attempts = 8
+        deadline = time.monotonic() + _SQLITE_RETRY_BUDGET_SEC
         for attempt in range(max_attempts):
             try:
                 if self._is_memory:
                     with self._lock:
-                        return self._get_conn().execute(sql, params).fetchall()
-                return self._get_conn().execute(sql, params).fetchall()
+                        cur = self._get_conn().execute(sql, params)
+                        try:
+                            return cur.fetchall()
+                        finally:
+                            cur.close()
+                cur = self._get_conn().execute(sql, params)
+                try:
+                    return cur.fetchall()
+                finally:
+                    cur.close()
             except sqlite3.OperationalError as exc:
-                if _is_busy_error(exc) and attempt + 1 < max_attempts:
+                if (
+                    _is_busy_error(exc)
+                    and attempt + 1 < max_attempts
+                    and time.monotonic() < deadline
+                ):
                     time.sleep(min(0.04, 0.003 * (attempt + 1)))
                     continue
                 raise
@@ -608,6 +1572,14 @@ class StateStore:
     def _row_to_node(row: sqlite3.Row) -> NodeRecord:
         row_keys = set(row.keys())
         raw_since = row["reserved_strict_since"] if "reserved_strict_since" in row_keys else None
+        raw_yield_until = row["strict_yield_until"] if "strict_yield_until" in row_keys else None
+        raw_yield_job = row["strict_yield_job_id"] if "strict_yield_job_id" in row_keys else None
+        raw_settling_since = (
+            row["strict_settling_since"] if "strict_settling_since" in row_keys else None
+        )
+        raw_settling_job = (
+            row["strict_settling_job_id"] if "strict_settling_job_id" in row_keys else None
+        )
         return NodeRecord(
             node_id=str(row["node_id"]),
             caps=NodeCapabilities.from_dict(json.loads(row["caps_json"])),
@@ -618,6 +1590,14 @@ class StateStore:
             last_heartbeat_at=float(row["last_heartbeat_at"]),
             reserved_strict_job_id=row["reserved_strict_job_id"],
             reserved_strict_since=(float(raw_since) if raw_since is not None else None),
+            strict_yield_until=(
+                float(raw_yield_until) if raw_yield_until is not None else None
+            ),
+            strict_yield_job_id=raw_yield_job,
+            strict_settling_since=(
+                float(raw_settling_since) if raw_settling_since is not None else None
+            ),
+            strict_settling_job_id=raw_settling_job,
         )
 
     @staticmethod
@@ -779,11 +1759,21 @@ class StateStore:
             ).fetchone()
             if existing_row is not None:
                 existing = self._row_to_node(existing_row)
-                final_cfg = config if config is not None else existing.config
+                final_cfg = (
+                    _merge_reregister_node_config(existing.config, config)
+                    if config is not None
+                    else existing.config
+                )
                 final_tel = telemetry if telemetry is not None else existing.telemetry
                 registered_at = existing.registered_at
                 reserved_id = existing.reserved_strict_job_id
                 reserved_since = existing.reserved_strict_since
+                yield_until = existing.strict_yield_until
+                yield_job_id = existing.strict_yield_job_id
+                # Reset settling timestamp on (re-)registration so a restarted agent
+                # never inherits stale pre-restart settling state (fs-7ylq P1-2).
+                settling_since = None
+                settling_job_id = None
             else:
                 final_cfg = config if config is not None else NodeConfig()
                 final_cfg.validate()
@@ -791,14 +1781,19 @@ class StateStore:
                 registered_at = ts
                 reserved_id = None
                 reserved_since = None
+                yield_until = None
+                yield_job_id = None
+                settling_since = None
+                settling_job_id = None
 
             tx.execute(
                 """
                 INSERT INTO nodes (
                     node_id, status, caps_json, telemetry_json, config_json,
                     registered_at, last_heartbeat_at, reserved_strict_job_id,
-                    reserved_strict_since
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reserved_strict_since, strict_yield_until, strict_yield_job_id,
+                    strict_settling_since, strict_settling_job_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(node_id) DO UPDATE SET
                     status = excluded.status,
                     caps_json = excluded.caps_json,
@@ -806,7 +1801,11 @@ class StateStore:
                     config_json = excluded.config_json,
                     last_heartbeat_at = excluded.last_heartbeat_at,
                     reserved_strict_job_id = excluded.reserved_strict_job_id,
-                    reserved_strict_since = excluded.reserved_strict_since
+                    reserved_strict_since = excluded.reserved_strict_since,
+                    strict_yield_until = excluded.strict_yield_until,
+                    strict_yield_job_id = excluded.strict_yield_job_id,
+                    strict_settling_since = excluded.strict_settling_since,
+                    strict_settling_job_id = excluded.strict_settling_job_id
                 """,
                 (
                     node_id,
@@ -818,6 +1817,10 @@ class StateStore:
                     ts,
                     reserved_id,
                     reserved_since,
+                    yield_until,
+                    yield_job_id,
+                    settling_since,
+                    settling_job_id,
                 ),
             )
             row = tx.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
@@ -838,13 +1841,62 @@ class StateStore:
             ).fetchone()
             if existing is None:
                 raise NotFoundError(f"node {node_id!r} not found")
+            node_before = self._row_to_node(existing)
+            new_res_id = node_before.reserved_strict_job_id
+            new_res_since = node_before.reserved_strict_since
+            new_settling_since = node_before.strict_settling_since
+            new_settling_job = node_before.strict_settling_job_id
+            new_yield_until = node_before.strict_yield_until
+            new_yield_job = node_before.strict_yield_job_id
+            if new_res_id is not None:
+                if new_settling_job is not None and new_settling_job != new_res_id:
+                    new_settling_since = None
+                    new_settling_job = None
+                active_cnt = int(telemetry.active_jobs) if telemetry.active_jobs is not None else 0
+                if active_cnt == 0 and new_settling_since is None:
+                    new_settling_since = ts
+                    new_settling_job = new_res_id
+                max_idle = float(node_before.config.strict_reserve_max_idle_sec)
+                yield_sec = float(node_before.config.strict_reserve_yield_sec)
+                if (
+                    telemetry.burden_state == BurdenState.CONTENDED_EXTERNAL
+                    and new_settling_since is not None
+                    and max_idle > 0.0
+                    and (ts - float(new_settling_since)) >= max_idle - 1e-6
+                ):
+                    cleared_jid = new_res_id
+                    new_res_id = None
+                    new_res_since = None
+                    new_settling_since = None
+                    new_settling_job = None
+                    if yield_sec > 0.0:
+                        new_yield_until = ts + yield_sec
+                        new_yield_job = cleared_jid
             tx.execute(
                 """
                 UPDATE nodes
-                SET telemetry_json = ?, last_heartbeat_at = ?, status = 'online'
+                SET telemetry_json = ?,
+                    last_heartbeat_at = ?,
+                    status = 'online',
+                    reserved_strict_job_id = ?,
+                    reserved_strict_since = ?,
+                    strict_settling_since = ?,
+                    strict_settling_job_id = ?,
+                    strict_yield_until = ?,
+                    strict_yield_job_id = ?
                 WHERE node_id = ?
                 """,
-                (json.dumps(telemetry.to_dict(), sort_keys=True), ts, node_id),
+                (
+                    json.dumps(telemetry.to_dict(), sort_keys=True),
+                    ts,
+                    new_res_id,
+                    new_res_since,
+                    new_settling_since,
+                    new_settling_job,
+                    new_yield_until,
+                    new_yield_job,
+                    node_id,
+                ),
             )
             row = tx.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
             assert row is not None
@@ -1003,7 +2055,7 @@ class StateStore:
         return self._row_to_queue(rows[0])
 
     # ------------------------------------------------------------------
-
+    # Owner Priority & Fair-Share Operations (fs-yard)
     # ------------------------------------------------------------------
 
     def upsert_owner(
@@ -1069,7 +2121,26 @@ class StateStore:
         return self._row_to_owner(rows[0])
 
     @staticmethod
+    def _aggregate_owner_usage(
+        rows: Sequence[sqlite3.Row],
+        now: float,
+        cutoff: float,
+    ) -> dict[str, float]:
+        usage: dict[str, float] = {}
+        for r in rows:
+            ow = str(r["owner"] or "").strip()
+            if not ow:
+                continue
+            start_ts = float(r["started_at"])
+            end_ts = float(r["finished_at"]) if r["finished_at"] is not None else float(now)
+            eff_start = max(start_ts, cutoff)
+            dur = max(0.0, end_ts - eff_start)
+            usage[ow] = usage.get(ow, 0.0) + dur
+        return usage
+
+    @classmethod
     def _compute_owner_usage_locked(
+        cls,
         conn: sqlite3.Connection,
         now: float,
         window_sec: float = 3600.0,
@@ -1086,17 +2157,26 @@ class StateStore:
             """,
             (str(JobState.RUNNING), cutoff),
         ).fetchall()
-        usage: dict[str, float] = {}
-        for r in rows:
-            ow = str(r["owner"] or "").strip()
-            if not ow:
-                continue
-            start_ts = float(r["started_at"])
-            end_ts = float(r["finished_at"]) if r["finished_at"] is not None else float(now)
-            eff_start = max(start_ts, cutoff)
-            dur = max(0.0, end_ts - eff_start)
-            usage[ow] = usage.get(ow, 0.0) + dur
-        return usage
+        return cls._aggregate_owner_usage(rows, float(now), cutoff)
+
+    def _compute_owner_usage_readonly(
+        self,
+        now: float,
+        window_sec: float = 3600.0,
+    ) -> dict[str, float]:
+        """Read-only owner usage rollup using pooled/retried ``_read_execute``."""
+        cutoff = float(now) - max(60.0, float(window_sec))
+        rows = self._read_execute(
+            """
+            SELECT owner, state, started_at, finished_at
+            FROM jobs
+            WHERE owner != ''
+              AND started_at IS NOT NULL
+              AND (state = ? OR (finished_at IS NOT NULL AND finished_at >= ?))
+            """,
+            (str(JobState.RUNNING), cutoff),
+        )
+        return self._aggregate_owner_usage(rows, float(now), cutoff)
 
     # ------------------------------------------------------------------
     # Job Lifecycle, Leasing, Fencing, BoPF Jumps, DAG Propagation
@@ -1124,15 +2204,367 @@ class StateStore:
         )
 
     @staticmethod
-    def _estimate_duration_from_rows(
+    def _estimate_mem_gb_from_rows(
+        rows: list[sqlite3.Row],
+        label: str | None,
+        *,
+        cmd_signature: str | None = None,
+        queue: str = "",
+        limit: int = _MEM_CALIBRATION_SAMPLE_LIMIT,
+        safety_factor: float = _MEM_CALIBRATION_SAFETY_FACTOR,
+    ) -> tuple[float, float, int] | None:
+        """Return ``(calibrated_mem_gb, raw_peak_gb, sample_count)`` from historical receipt rows."""
+        use_label = isinstance(label, str) and bool(label.strip())
+        target_label = label.strip() if use_label else ""
+        target_sig = (
+            cmd_signature.strip()
+            if (not use_label and isinstance(cmd_signature, str) and cmd_signature.strip())
+            else ""
+        )
+        if not use_label and not target_sig:
+            return None
+
+        sample_limit = max(1, int(limit))
+        samples_gb: list[float] = []
+        for row in rows:
+            row_keys = set(row.keys())
+            row_state = str(row["state"]) if "state" in row_keys and row["state"] is not None else ""
+            if row_state == str(JobState.CANCELLED):
+                continue
+            try:
+                spec_d = json.loads(row["spec_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(spec_d, dict):
+                continue
+            if use_label:
+                raw_label = spec_d.get("label")
+                if not isinstance(raw_label, str) or raw_label.strip() != target_label:
+                    continue
+            else:
+                raw_label = spec_d.get("label")
+                if isinstance(raw_label, str) and raw_label.strip():
+                    continue
+                row_cmd = spec_d.get("cmd")
+                if not isinstance(row_cmd, list):
+                    continue
+                if command_calibration_signature(row_cmd, queue=queue) != target_sig:
+                    continue
+            peak_gb = _extract_receipt_peak_phys_gb(row["receipt_json"])
+            if peak_gb is None:
+                continue
+            # Protect p75 against early-abort dilution: skip fast-fail rows (<5s and <1 GiB)
+            # such as immediate CLI/import errors before weights load.
+            if row_state == str(JobState.FAILED) and peak_gb < _MEM_FAST_FAIL_MAX_PEAK_GB:
+                runtime_sec: float | None = None
+                if (
+                    "started_at" in row_keys
+                    and "finished_at" in row_keys
+                    and row["started_at"] is not None
+                    and row["finished_at"] is not None
+                ):
+                    try:
+                        wall = float(row["finished_at"]) - float(row["started_at"])
+                        paused_val = (
+                            float(row["paused_sec"])
+                            if ("paused_sec" in row_keys and row["paused_sec"] not in (None, ""))
+                            else 0.0
+                        )
+                        if math.isfinite(wall) and wall >= 0.0 and math.isfinite(paused_val) and paused_val >= 0.0:
+                            runtime_sec = max(0.0, wall - paused_val)
+                    except (TypeError, ValueError):
+                        runtime_sec = None
+                if runtime_sec is None:
+                    try:
+                        rec_d = json.loads(row["receipt_json"]) if isinstance(row["receipt_json"], str) else row["receipt_json"]
+                        if isinstance(rec_d, Mapping):
+                            raw_dur = rec_d.get("exec_duration_sec")
+                            if raw_dur is None:
+                                raw_dur = rec_d.get("duration_sec")
+                            if raw_dur is not None and not isinstance(raw_dur, bool):
+                                d_val = float(raw_dur)
+                                if math.isfinite(d_val) and d_val >= 0.0:
+                                    runtime_sec = d_val
+                    except (TypeError, ValueError):
+                        runtime_sec = None
+                if runtime_sec is not None and runtime_sec < _MEM_FAST_FAIL_MAX_SEC:
+                    continue
+            samples_gb.append(peak_gb)
+            if len(samples_gb) >= sample_limit:
+                break
+
+        if not samples_gb:
+            return None
+        # Use p75 over recent valid peaks (robust to one-off noise, equals max for n=1 and
+        # stays close to upper tail for n>=2), scaled by safety_factor and rounded to 0.1 GiB.
+        raw_peak_gb = round(_p75_float(samples_gb), 3)
+        calibrated_gb = _round_up_tenth_gb(raw_peak_gb * max(1.0, float(safety_factor)))
+        return calibrated_gb, raw_peak_gb, len(samples_gb)
+
+    def estimate_mem_gb_from_history(
+        self,
+        label: str | None,
+        *,
+        cmd: Sequence[str] | None = None,
+        queue: str | None = None,
+        limit: int = _MEM_CALIBRATION_SAMPLE_LIMIT,
+        window_sec: float = _MEM_CALIBRATION_WINDOW_SEC,
+        now: float | None = None,
+    ) -> tuple[float, float, int, str] | None:
+        """Estimate peak memory floor (GiB) from recent terminal ``peak_phys_footprint_mib`` receipts.
+
+        Matches by ``(label, queue)`` first when labeled, falling back to
+        ``command_calibration_signature(cmd, queue=queue)`` when unlabeled.
+        Excludes ``cancelled`` runs and fast-fail (<5s, <1 GiB) ``failed`` runs to avoid
+        early-abort p75 dilution.
+        Returns ``(calibrated_mem_gb, raw_peak_gb, sample_count, source_tag)`` or ``None``.
+        """
+        ts = float(now if now is not None else time.time())
+        cutoff = ts - max(0.0, float(window_sec))
+        q_str = queue.strip() if isinstance(queue, str) and queue.strip() else ""
+        term_ph = ",".join("?" for _ in _MEM_CALIBRATION_STATES)
+        term_vals = _MEM_CALIBRATION_STATES
+
+        if isinstance(label, str) and label.strip():
+            target_label = label.strip()
+            if q_str:
+                rows = self._read_execute(
+                    f"""
+                    SELECT state, spec_json, receipt_json, started_at, finished_at, paused_sec
+                    FROM jobs
+                    WHERE queue = ?
+                      AND finished_at IS NOT NULL
+                      AND finished_at >= ?
+                      AND state IN ({term_ph})
+                      AND receipt_json IS NOT NULL
+                      AND TRIM(COALESCE(json_extract(spec_json, '$.label'), '')) = ?
+                    ORDER BY finished_at DESC, job_id DESC
+                    LIMIT 200
+                    """,
+                    (q_str, cutoff, *term_vals, target_label),
+                )
+            else:
+                rows = self._read_execute(
+                    f"""
+                    SELECT state, spec_json, receipt_json, started_at, finished_at, paused_sec
+                    FROM jobs
+                    WHERE finished_at IS NOT NULL
+                      AND finished_at >= ?
+                      AND state IN ({term_ph})
+                      AND receipt_json IS NOT NULL
+                      AND TRIM(COALESCE(json_extract(spec_json, '$.label'), '')) = ?
+                    ORDER BY finished_at DESC, job_id DESC
+                    LIMIT 200
+                    """,
+                    (cutoff, *term_vals, target_label),
+                )
+            est = self._estimate_mem_gb_from_rows(
+                rows,
+                target_label,
+                queue=q_str,
+                limit=limit,
+            )
+            if est is None:
+                return None
+            cal_gb, raw_peak_gb, count = est
+            return cal_gb, raw_peak_gb, count, f"label:{target_label[:64]}"
+
+        if cmd:
+            sig = command_calibration_signature(cmd, queue=q_str)
+            if sig is None:
+                return None
+            if q_str:
+                rows = self._read_execute(
+                    f"""
+                    SELECT state, spec_json, receipt_json, started_at, finished_at, paused_sec
+                    FROM jobs
+                    WHERE queue = ?
+                      AND finished_at IS NOT NULL
+                      AND finished_at >= ?
+                      AND state IN ({term_ph})
+                      AND receipt_json IS NOT NULL
+                      AND TRIM(COALESCE(json_extract(spec_json, '$.label'), '')) = ''
+                    ORDER BY finished_at DESC, job_id DESC
+                    LIMIT 200
+                    """,
+                    (q_str, cutoff, *term_vals),
+                )
+            else:
+                rows = self._read_execute(
+                    f"""
+                    SELECT state, spec_json, receipt_json, started_at, finished_at, paused_sec
+                    FROM jobs
+                    WHERE finished_at IS NOT NULL
+                      AND finished_at >= ?
+                      AND state IN ({term_ph})
+                      AND receipt_json IS NOT NULL
+                      AND TRIM(COALESCE(json_extract(spec_json, '$.label'), '')) = ''
+                    ORDER BY finished_at DESC, job_id DESC
+                    LIMIT 200
+                    """,
+                    (cutoff, *term_vals),
+                )
+            est = self._estimate_mem_gb_from_rows(
+                rows,
+                None,
+                cmd_signature=sig,
+                queue=q_str,
+                limit=limit,
+            )
+            if est is None:
+                return None
+            cal_gb, raw_peak_gb, count = est
+            return cal_gb, raw_peak_gb, count, f"cmd:{sig[:96]}"
+
+        return None
+
+    def _calibrate_mem_gb_readonly(
+        self,
+        spec: JobSpec,
+        *,
+        now: float,
+    ) -> tuple[float, float, int, str] | None:
+        """Read-only history lookup for effective ``mem_gb`` floor run outside ``_write_tx``."""
+        return self.estimate_mem_gb_from_history(
+            spec.label if spec.label.strip() else None,
+            cmd=spec.cmd,
+            queue=spec.queue,
+            now=now,
+        )
+
+    @staticmethod
+    def _max_eligible_node_uma_cap(
+        nodes: Sequence[NodeRecord],
+        spec: JobSpec,
+        declared_mem_gb: float,
+        *,
+        hist_peak_gb: float | None = None,
+        policy: SchedulingPolicy | None = None,
+    ) -> float | None:
+        """Return max registered eligible node UMA cap (GiB) that physically fits ``hist_peak_gb``.
+
+        Inspects ALL registered nodes matching ``spec``'s capabilities (not only currently online
+        nodes) so a temporarily offline larger node (e.g. 48 GiB M4 Pro) never causes a workload
+        to be capped down onto a smaller sibling node (e.g. 24 GiB M5). Also enforces the
+        physical-RAM fit guard ``hist_peak_gb <= node.caps.mem_gb`` so a workload that historically
+        peaked above a node's physical RAM is never capped onto that node.
+        """
+        if hist_peak_gb is None or not math.isfinite(float(hist_peak_gb)) or float(hist_peak_gb) <= 0.0:
+            return None
+        peak_gb = float(hist_peak_gb)
+        sched: SchedulingPolicy = policy if policy is not None else BoPFAgedSJFPolicy()
+        probe_spec = JobSpec.from_dict(spec.to_dict())
+        probe_spec.mem_gb = float(declared_mem_gb)
+        probe_job = JobRecord(job_id="__mem_cap_probe__", spec=probe_spec)
+
+        eligible_caps: list[float] = []
+        for node in nodes:
+            node_mem = float(node.caps.mem_gb)
+            uma_frac = float(node.config.max_uma_fraction)
+            if not (math.isfinite(node_mem) and node_mem > 0.0 and math.isfinite(uma_frac) and uma_frac > 0.0):
+                continue
+            if peak_gb > node_mem + 1e-9:
+                continue
+            cap_gb = node_mem * uma_frac
+            ok, _ = sched.matches_capabilities(node, probe_job)
+            if ok:
+                eligible_caps.append(cap_gb)
+        if not eligible_caps:
+            return None
+        return round(math.floor(max(eligible_caps) * 10.0 + 1e-9) / 10.0, 1)
+
+    def _max_eligible_node_uma_cap_locked(
+        self,
+        tx: sqlite3.Connection,
+        spec: JobSpec,
+        declared_mem_gb: float,
+        *,
+        hist_peak_gb: float | None = None,
+        policy: SchedulingPolicy | None = None,
+    ) -> float | None:
+        node_rows = tx.execute("SELECT * FROM nodes").fetchall()
+        if not node_rows:
+            return None
+        all_nodes = [self._row_to_node(r) for r in node_rows]
+        return self._max_eligible_node_uma_cap(
+            all_nodes,
+            spec,
+            declared_mem_gb,
+            hist_peak_gb=hist_peak_gb,
+            policy=policy,
+        )
+
+    @classmethod
+    def _apply_calibrated_mem_caps(
+        cls,
+        jobs: Sequence[JobRecord],
+        nodes: Sequence[NodeRecord],
+        policy: SchedulingPolicy,
+    ) -> list[JobRecord]:
+        """Apply in-memory anti-deadlock UMA cap on auto-calibrated ``mem_gb`` floors.
+
+        Handles jobs calibrated before nodes registered (without mutating persisted
+        ``spec_json``): caps an auto-calibrated floor at the largest registered eligible
+        node's UMA cap iff ``hist_peak_gb <= node.caps.mem_gb`` and
+        ``mem_gb_declared <= max_cap``. Explicit user ``mem_gb_declared > node_uma_cap``
+        rejections and peaks exceeding physical RAM on all eligible nodes remain unchanged.
+        """
+        if not nodes:
+            return list(jobs)
+        out: list[JobRecord] = []
+        for job in jobs:
+            if not job.spec.mem_gb_calibrated_from:
+                out.append(job)
+                continue
+            hist_peak_gb = _parse_calibrated_peak_gb(job.spec.mem_gb_calibrated_from)
+            if hist_peak_gb is None:
+                out.append(job)
+                continue
+            declared = (
+                float(job.spec.mem_gb_declared)
+                if job.spec.mem_gb_declared is not None
+                else float(job.spec.mem_gb)
+            )
+            max_cap = cls._max_eligible_node_uma_cap(
+                nodes,
+                job.spec,
+                declared,
+                hist_peak_gb=hist_peak_gb,
+                policy=policy,
+            )
+            if (
+                max_cap is not None
+                and declared <= max_cap + 1e-9
+                and float(job.spec.mem_gb) > max_cap + 1e-9
+            ):
+                capped_spec = JobSpec.from_dict(job.spec.to_dict())
+                capped_spec.mem_gb = max(declared, max_cap)
+                capped_job = JobRecord.from_dict({**job.to_dict(), "spec": capped_spec.to_dict()})
+                out.append(capped_job)
+            else:
+                out.append(job)
+        return out
+
+    @staticmethod
+    def _estimate_duration_with_count_from_rows(
         rows: list[sqlite3.Row],
         label: str | None,
         chip_family: str | None = None,
         limit: int = 10,
-    ) -> float | None:
-        if not isinstance(label, str) or not label.strip():
+        *,
+        cmd_signature: str | None = None,
+        queue: str = "",
+        min_samples: int = 1,
+    ) -> tuple[float, int] | None:
+        use_label = isinstance(label, str) and bool(label.strip())
+        target_label = label.strip() if use_label else ""
+        target_sig = (
+            cmd_signature.strip()
+            if (not use_label and isinstance(cmd_signature, str) and cmd_signature.strip())
+            else ""
+        )
+        if not use_label and not target_sig:
             return None
-        target_label = label.strip()
         target_chip = (
             chip_family.strip().lower()
             if isinstance(chip_family, str) and chip_family.strip()
@@ -1149,15 +2581,39 @@ class StateStore:
                 continue
             if not isinstance(spec_d, dict):
                 continue
-            raw_label = spec_d.get("label")
-            if not isinstance(raw_label, str) or raw_label.strip() != target_label:
-                continue
+            if use_label:
+                raw_label = spec_d.get("label")
+                if not isinstance(raw_label, str) or raw_label.strip() != target_label:
+                    continue
+            else:
+                raw_label = spec_d.get("label")
+                if isinstance(raw_label, str) and raw_label.strip():
+                    continue
+                row_cmd = spec_d.get("cmd")
+                if not isinstance(row_cmd, list):
+                    continue
+                if command_calibration_signature(row_cmd, queue=queue) != target_sig:
+                    continue
             started = row["started_at"]
             finished = row["finished_at"]
             if started is None or finished is None:
                 continue
-            dur = float(finished) - float(started)
-            if not math.isfinite(dur) or dur < 0.0:
+            row_keys = set(row.keys())
+            raw_paused = row["paused_sec"] if "paused_sec" in row_keys else None
+            try:
+                raw_wall = float(finished) - float(started)
+                paused_s = float(raw_paused if raw_paused not in (None, "") else 0.0)
+            except (TypeError, ValueError):
+                continue
+            if (
+                not math.isfinite(raw_wall)
+                or raw_wall < 0.0
+                or not math.isfinite(paused_s)
+                or paused_s < 0.0
+            ):
+                continue
+            dur = max(0.0, raw_wall - paused_s)
+            if not math.isfinite(dur):
                 continue
             clamped = min(86400.0, max(1.0, dur))
             if len(all_samples) < sample_limit:
@@ -1180,47 +2636,121 @@ class StateStore:
             ):
                 break
 
-        if target_chip is not None and len(chip_samples) >= 2:
+        needed = max(1, int(min_samples))
+        if target_chip is not None and len(chip_samples) >= max(2, needed):
             chosen = chip_samples
-        elif all_samples:
+        elif len(all_samples) >= needed:
             chosen = all_samples
         else:
             return None
         med = _median_float(chosen)
-        return round(min(86400.0, max(1.0, med)), 3)
+        return round(min(86400.0, max(1.0, med)), 3), len(chosen)
+
+    @staticmethod
+    def _estimate_duration_from_rows(
+        rows: list[sqlite3.Row],
+        label: str | None,
+        chip_family: str | None = None,
+        limit: int = 10,
+        *,
+        cmd_signature: str | None = None,
+        queue: str = "",
+        min_samples: int = 1,
+    ) -> float | None:
+        res = StateStore._estimate_duration_with_count_from_rows(
+            rows,
+            label,
+            chip_family=chip_family,
+            limit=limit,
+            cmd_signature=cmd_signature,
+            queue=queue,
+            min_samples=min_samples,
+        )
+        return res[0] if res is not None else None
 
     def estimate_duration_from_history(
         self,
         label: str | None,
         chip_family: str | None = None,
         limit: int = 10,
+        *,
+        cmd: Sequence[str] | None = None,
+        queue: str | None = None,
     ) -> float | None:
-        """Estimate job runtime from recent succeeded jobs with matching ``label``.
+        """Estimate job runtime from recent succeeded jobs with matching ``label`` or command signature.
 
         Prefers samples executed on ``chip_family`` when at least 2 matching samples
-        exist; otherwise falls back to recent succeeded runs across any chip. Returns
-        median ``(finished_at - started_at)`` clamped to ``[1.0, 86400.0]`` or ``None``.
+        exist; otherwise falls back to recent succeeded runs across any chip. When
+        ``label`` is empty and ``cmd`` is given, falls back to a sanitized command
+        signature requiring at least 2 matching unlabeled runs. Returns median active
+        duration clamped to ``[1.0, 86400.0]`` or ``None``.
         """
-        if not isinstance(label, str) or not label.strip():
-            return None
-        target_label = label.strip()
-        rows = self._read_execute(
-            """
-            SELECT j.spec_json, j.started_at, j.finished_at, n.caps_json
-            FROM jobs j
-            LEFT JOIN nodes n ON n.node_id = j.node_id
-            WHERE j.state = ?
-              AND j.started_at IS NOT NULL
-              AND j.finished_at IS NOT NULL
-              AND json_extract(j.spec_json, '$.label') = ?
-            ORDER BY j.finished_at DESC, j.job_id DESC
-            LIMIT 200
-            """,
-            (str(JobState.SUCCEEDED), target_label),
-        )
-        return self._estimate_duration_from_rows(
-            rows, target_label, chip_family=chip_family, limit=limit
-        )
+        if isinstance(label, str) and label.strip():
+            target_label = label.strip()
+            rows = self._read_execute(
+                """
+                SELECT j.spec_json, j.started_at, j.finished_at, j.paused_sec, n.caps_json
+                FROM jobs j
+                LEFT JOIN nodes n ON n.node_id = j.node_id
+                WHERE j.state = ?
+                  AND j.started_at IS NOT NULL
+                  AND j.finished_at IS NOT NULL
+                  AND json_extract(j.spec_json, '$.label') = ?
+                ORDER BY j.finished_at DESC, j.job_id DESC
+                LIMIT 200
+                """,
+                (str(JobState.SUCCEEDED), target_label),
+            )
+            return self._estimate_duration_from_rows(
+                rows, target_label, chip_family=chip_family, limit=limit
+            )
+
+        if cmd:
+            q_str = queue.strip() if isinstance(queue, str) and queue.strip() else ""
+            sig = command_calibration_signature(cmd, queue=q_str)
+            if sig is None:
+                return None
+            if q_str:
+                rows = self._read_execute(
+                    """
+                    SELECT j.spec_json, j.started_at, j.finished_at, j.paused_sec, n.caps_json
+                    FROM jobs j
+                    LEFT JOIN nodes n ON n.node_id = j.node_id
+                    WHERE j.state = ?
+                      AND j.queue = ?
+                      AND j.started_at IS NOT NULL
+                      AND j.finished_at IS NOT NULL
+                      AND COALESCE(json_extract(j.spec_json, '$.label'), '') = ''
+                    ORDER BY j.finished_at DESC, j.job_id DESC
+                    LIMIT 200
+                    """,
+                    (str(JobState.SUCCEEDED), q_str),
+                )
+            else:
+                rows = self._read_execute(
+                    """
+                    SELECT j.spec_json, j.started_at, j.finished_at, j.paused_sec, n.caps_json
+                    FROM jobs j
+                    LEFT JOIN nodes n ON n.node_id = j.node_id
+                    WHERE j.state = ?
+                      AND j.started_at IS NOT NULL
+                      AND j.finished_at IS NOT NULL
+                      AND COALESCE(json_extract(j.spec_json, '$.label'), '') = ''
+                    ORDER BY j.finished_at DESC, j.job_id DESC
+                    LIMIT 200
+                    """,
+                    (str(JobState.SUCCEEDED),),
+                )
+            return self._estimate_duration_from_rows(
+                rows,
+                None,
+                chip_family=chip_family,
+                limit=limit,
+                cmd_signature=sig,
+                queue=q_str,
+                min_samples=2,
+            )
+        return None
 
     def submit_job_with_dedupe(
         self,
@@ -1246,7 +2776,25 @@ class StateStore:
         if jid in unique_deps:
             raise ValidationError("job cannot depend on itself")
 
-        with self._write_tx() as tx:
+        # Run read-only est_sec_auto and mem_gb history calibration BEFORE acquiring the
+        # exclusive write lock so json_extract history scans never stall concurrent heartbeats
+        # or claims.
+        calibrated_est_info: tuple[float, int, str] | None = None
+        calibrated_mem_info: tuple[float, float, int, str] | None = None
+        skip_calibration = False
+        if spec.dedupe_key is not None:
+            active_ph = ",".join("?" for _ in ACTIVE_JOB_STATES)
+            skip_calibration = bool(
+                self._read_execute(
+                    f"SELECT 1 FROM jobs WHERE dedupe_key = ? AND state IN ({active_ph}) LIMIT 1",
+                    (spec.dedupe_key, *(str(s) for s in ACTIVE_JOB_STATES)),
+                )
+            )
+        if not skip_calibration:
+            calibrated_est_info = self._calibrate_est_sec_info_readonly(spec)
+            calibrated_mem_info = self._calibrate_mem_gb_readonly(spec, now=ts)
+
+        with self._write_tx(job_changes=True) as tx:
             if spec.dedupe_key is not None:
                 active_placeholders = ",".join("?" for _ in ACTIVE_JOB_STATES)
                 dup_row = tx.execute(
@@ -1310,47 +2858,106 @@ class StateStore:
 
             spec_to_store = JobSpec.from_dict(spec.to_dict())
             spec_to_store.depends_on = unique_deps
+            # Server-authoritative calibration metadata: always treat spec.mem_gb as the
+            # caller's declared request and clear any caller-supplied/cloned calibration fields
+            # so a spoofed or cloned JobSpec cannot bypass explicit mem_gb > node_uma_cap checks.
+            spec_to_store.est_sec_declared = None
+            spec_to_store.est_sec_calibrated_from = None
+            spec_to_store.mem_gb_declared = None
+            spec_to_store.mem_gb_calibrated_from = None
 
-            if spec_to_store.est_sec_auto and spec_to_store.label.strip():
-                target_label = spec_to_store.label.strip()
-                raw_chip = (
-                    spec_to_store.require.get("chip_family")
-                    or spec_to_store.require.get("chip")
+            if calibrated_est_info is not None:
+                cal_est_sec, est_sample_count, est_cal_source = calibrated_est_info
+                declared_est = float(spec_to_store.est_sec)
+                orig_default_max_wait = max(
+                    1800.0, 3.0 * max(1.0, declared_est)
                 )
-                if not isinstance(raw_chip, str):
-                    raw_chip = (
-                        spec_to_store.prefer.get("chip_family")
-                        or spec_to_store.prefer.get("chip")
-                    )
-                chip_hint = raw_chip if isinstance(raw_chip, str) else None
-                hist_rows = tx.execute(
-                    """
-                    SELECT j.spec_json, j.started_at, j.finished_at, n.caps_json
-                    FROM jobs j
-                    LEFT JOIN nodes n ON n.node_id = j.node_id
-                    WHERE j.state = ?
-                      AND j.started_at IS NOT NULL
-                      AND j.finished_at IS NOT NULL
-                      AND json_extract(j.spec_json, '$.label') = ?
-                    ORDER BY j.finished_at DESC, j.job_id DESC
-                    LIMIT 200
-                    """,
-                    (str(JobState.SUCCEEDED), target_label),
-                ).fetchall()
-                calibrated = self._estimate_duration_from_rows(
-                    hist_rows, target_label, chip_family=chip_hint
-                )
-                if calibrated is not None:
-                    orig_default_max_wait = max(
-                        1800.0, 3.0 * max(1.0, float(spec_to_store.est_sec))
-                    )
-                    spec_to_store.est_sec = calibrated
+                if spec_to_store.est_sec_auto:
+                    spec_to_store.est_sec = cal_est_sec
                     if (
                         spec_to_store.max_wait_sec is None
                         or abs(float(spec_to_store.max_wait_sec) - orig_default_max_wait)
                         < 1e-9
                     ):
-                        spec_to_store.max_wait_sec = max(1800.0, 3.0 * calibrated)
+                        spec_to_store.max_wait_sec = max(1800.0, 3.0 * cal_est_sec)
+                else:
+                    # fs-7ylq: Calibrate explicit --est-sec when recent historical runs
+                    # consistently overrun the declared estimate by > 5x (e.g. est=120s
+                    # running 32m), respecting any explicit timeout_sec cap.
+                    baseline_est = max(1.0, declared_est)
+                    eff_cal_est = cal_est_sec
+                    if (
+                        spec_to_store.timeout_sec is not None
+                        and float(spec_to_store.timeout_sec) > 0.0
+                    ):
+                        eff_cal_est = min(eff_cal_est, float(spec_to_store.timeout_sec))
+                    has_enough_est = est_sample_count >= 2 or (
+                        est_sample_count >= 1
+                        and eff_cal_est >= _EST_OVERRUN_SINGLE_SAMPLE_MIN_SEC
+                    )
+                    if has_enough_est and eff_cal_est > max(
+                        _EST_OVERRUN_MIN_SEC,
+                        _EST_OVERRUN_CALIBRATION_RATIO * baseline_est,
+                    ):
+                        spec_to_store.est_sec_declared = declared_est
+                        spec_to_store.est_sec = round(eff_cal_est, 3)
+                        suffix = f":n={est_sample_count}:med={cal_est_sec:.0f}s:overrun>5x"
+                        clean_src = (
+                            sanitize_log_line(
+                                est_cal_source, max_len=max(1, 128 - len(suffix))
+                            )
+                            or "hist"
+                        )
+                        spec_to_store.est_sec_calibrated_from = f"{clean_src}{suffix}"[:128]
+                        if (
+                            spec_to_store.max_wait_sec is None
+                            or abs(float(spec_to_store.max_wait_sec) - orig_default_max_wait)
+                            < 1e-9
+                        ):
+                            spec_to_store.max_wait_sec = max(1800.0, 3.0 * spec_to_store.est_sec)
+
+            # fs-bhhg: Auto-calibrate effective mem_gb floor from recent historical
+            # peak_phys_footprint_mib receipts with physical-fit anti-deadlock cap at the
+            # largest registered eligible node UMA cap.
+            if calibrated_mem_info is not None:
+                cal_mem_gb, hist_peak_gb, sample_count, cal_source = calibrated_mem_info
+                declared_mem_gb = float(spec_to_store.mem_gb)
+                has_enough_samples = (
+                    sample_count >= 2
+                    or (sample_count >= 1 and hist_peak_gb > _MEM_SINGLE_SAMPLE_HIGH_PEAK_GB)
+                )
+                severely_under_declared = (
+                    has_enough_samples
+                    and hist_peak_gb
+                    > max(
+                        _MEM_UNDER_DECLARED_MIN_GB,
+                        _MEM_UNDER_DECLARED_RATIO * declared_mem_gb,
+                    )
+                )
+                apply_default_floor = (
+                    spec_to_store.mem_gb_auto
+                    and has_enough_samples
+                    and cal_mem_gb > declared_mem_gb + 1e-9
+                )
+                if (apply_default_floor or severely_under_declared) and cal_mem_gb > declared_mem_gb + 1e-9:
+                    max_eligible_cap = self._max_eligible_node_uma_cap_locked(
+                        tx,
+                        spec_to_store,
+                        declared_mem_gb,
+                        hist_peak_gb=hist_peak_gb,
+                    )
+                    effective_mem_gb = cal_mem_gb
+                    if max_eligible_cap is not None and declared_mem_gb <= max_eligible_cap + 1e-9:
+                        effective_mem_gb = min(effective_mem_gb, max_eligible_cap)
+                    if effective_mem_gb > declared_mem_gb + 1e-9:
+                        spec_to_store.mem_gb_declared = declared_mem_gb
+                        spec_to_store.mem_gb = round(effective_mem_gb, 1)
+                        suffix = f":n={sample_count}:peak={hist_peak_gb:.2f}g"
+                        clean_src = (
+                            sanitize_log_line(cal_source, max_len=max(1, 128 - len(suffix)))
+                            or "hist"
+                        )
+                        spec_to_store.mem_gb_calibrated_from = f"{clean_src}{suffix}"[:128]
 
             tx.execute(
                 """
@@ -1435,7 +3042,7 @@ class StateStore:
         ts = float(now if now is not None else time.time())
         sched: SchedulingPolicy = policy if policy is not None else BoPFAgedSJFPolicy()
 
-        with self._write_tx() as tx:
+        with self._write_tx(job_changes=True) as tx:
             node_row = tx.execute(
                 "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
             ).fetchone()
@@ -1473,8 +3080,57 @@ class StateStore:
                 if is_stale:
                     node.reserved_strict_job_id = None
                     node.reserved_strict_since = None
+                    node.strict_settling_since = None
+                    node.strict_settling_job_id = None
                     tx.execute(
-                        "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE node_id = ?",
+                        """
+                        UPDATE nodes
+                        SET reserved_strict_job_id = NULL,
+                            reserved_strict_since = NULL,
+                            strict_settling_since = NULL,
+                            strict_settling_job_id = NULL
+                        WHERE node_id = ?
+                        """,
+                        (node_id,),
+                    )
+
+            # Clear stale strict_settling timestamp if its job is no longer queued/ready now.
+            if node.strict_settling_job_id is not None:
+                s_row = tx.execute(
+                    "SELECT state, not_before FROM jobs WHERE job_id = ?",
+                    (node.strict_settling_job_id,),
+                ).fetchone()
+                s_stale = (
+                    s_row is None
+                    or str(s_row["state"]) != str(JobState.QUEUED)
+                    or (
+                        s_row["not_before"] is not None
+                        and float(s_row["not_before"]) > ts
+                    )
+                )
+                if s_stale:
+                    node.strict_settling_since = None
+                    node.strict_settling_job_id = None
+                    tx.execute(
+                        "UPDATE nodes SET strict_settling_since = NULL, strict_settling_job_id = NULL WHERE node_id = ?",
+                        (node_id,),
+                    )
+
+            # Clear expired or stale strict-reservation yield window.
+            if node.strict_yield_until is not None:
+                yield_stale = ts >= float(node.strict_yield_until)
+                if not yield_stale and node.strict_yield_job_id is not None:
+                    y_row = tx.execute(
+                        "SELECT state FROM jobs WHERE job_id = ?",
+                        (node.strict_yield_job_id,),
+                    ).fetchone()
+                    if y_row is None or str(y_row["state"]) != str(JobState.QUEUED):
+                        yield_stale = True
+                if yield_stale:
+                    node.strict_yield_until = None
+                    node.strict_yield_job_id = None
+                    tx.execute(
+                        "UPDATE nodes SET strict_yield_until = NULL, strict_yield_job_id = NULL WHERE node_id = ?",
                         (node_id,),
                     )
 
@@ -1490,6 +3146,34 @@ class StateStore:
             ).fetchall()
             all_active = [self._row_to_job(r) for r in active_rows]
             active_on_node = [j for j in all_active if j.node_id == node_id]
+            unpaused_active_on_node = [
+                j
+                for j in active_on_node
+                if not (j.paused or j.pause_requested or getattr(j, "phase", None) == "paused")
+            ]
+            # Track when a strict reservation actually becomes idle (zero unpaused managed
+            # jobs) so strict_reserve_max_idle_sec measures stalled idle wait rather than
+            # active managed-job drain time (fs-7ylq). Once recorded for a reserved job,
+            # preserve it monotonically for that same job so transient paused-CPU resume/re-pause
+            # during multi-slice CLTM cooldown never resets the idle timer to 0s (P0-2).
+            if node.reserved_strict_job_id is not None:
+                if (
+                    node.strict_settling_job_id is not None
+                    and node.strict_settling_job_id != node.reserved_strict_job_id
+                ):
+                    node.strict_settling_since = None
+                    node.strict_settling_job_id = None
+                    tx.execute(
+                        "UPDATE nodes SET strict_settling_since = NULL, strict_settling_job_id = NULL WHERE node_id = ?",
+                        (node_id,),
+                    )
+                if not unpaused_active_on_node and node.strict_settling_since is None:
+                    node.strict_settling_since = ts
+                    node.strict_settling_job_id = node.reserved_strict_job_id
+                    tx.execute(
+                        "UPDATE nodes SET strict_settling_since = ?, strict_settling_job_id = ? WHERE node_id = ?",
+                        (ts, node.reserved_strict_job_id, node_id),
+                    )
 
             queued_rows = tx.execute(
                 """
@@ -1512,12 +3196,32 @@ class StateStore:
                     continue
                 queued_jobs.append(candidate)
 
-            def _run_select() -> Any:
+            # fs-bhhg: In-memory anti-deadlock cap on auto-calibrated mem_gb floors!
+            # Evaluates ALL registered eligible nodes with the physical-RAM fit guard
+            # (hist_peak_gb <= node.caps.mem_gb) without mutating persisted spec_json,
+            # so pre-registered jobs schedule cleanly on the largest physically-fitting node
+            # and retries/requeues never get permanently downgraded when a large node blinks offline.
+            all_nodes_for_cap: list[NodeRecord] | None = None
+            if any(j.spec.mem_gb_calibrated_from for j in queued_jobs) or any(
+                j.spec.mem_gb_calibrated_from for j in all_active
+            ):
+                all_node_rows = tx.execute("SELECT * FROM nodes").fetchall()
+                all_nodes_for_cap = [self._row_to_node(r) for r in all_node_rows]
+                if all_nodes_for_cap:
+                    queued_jobs = self._apply_calibrated_mem_caps(
+                        queued_jobs, all_nodes_for_cap, sched
+                    )
+                    all_active = self._apply_calibrated_mem_caps(
+                        all_active, all_nodes_for_cap, sched
+                    )
+                    active_on_node = [j for j in all_active if j.node_id == node_id]
+            def _run_select(cand_queued: Sequence[JobRecord] | None = None) -> Any:
+                eff_queued = queued_jobs if cand_queued is None else cand_queued
                 if isinstance(sched, BoPFAgedSJFPolicy):
                     return sched.select_next_job(
                         node,
                         queues,
-                        queued_jobs,
+                        eff_queued,
                         active_on_node,
                         all_active,
                         ts,
@@ -1527,7 +3231,7 @@ class StateStore:
                 return sched.select_next_job(
                     node,
                     queues,
-                    queued_jobs,
+                    eff_queued,
                     active_on_node,
                     all_active,
                     ts,
@@ -1535,23 +3239,93 @@ class StateStore:
 
             selection = _run_select()
 
+            # fs-7ylq: Persist strict-reservation / strict_settling idle-wait yield & cooldown.
+            yielded_jid = getattr(selection, "yielded_strict_job_id", None)
+            if yielded_jid is not None:
+                yield_sec = float(node.config.strict_reserve_yield_sec)
+                node.reserved_strict_job_id = None
+                node.reserved_strict_since = None
+                node.strict_settling_since = None
+                node.strict_settling_job_id = None
+                node.strict_yield_until = (ts + yield_sec) if yield_sec > 0.0 else None
+                node.strict_yield_job_id = yielded_jid if yield_sec > 0.0 else None
+                tx.execute(
+                    """
+                    UPDATE nodes
+                    SET reserved_strict_job_id = NULL,
+                        reserved_strict_since = NULL,
+                        strict_settling_since = NULL,
+                        strict_settling_job_id = NULL,
+                        strict_yield_until = ?,
+                        strict_yield_job_id = ?
+                    WHERE node_id = ?
+                    """,
+                    (node.strict_yield_until, node.strict_yield_job_id, node_id),
+                )
+
             # If a strict reservation is held yet the reserved job can neither be admitted
             # nor still needs strict drain (e.g. its queue was paused or node state changed),
             # clear the stale reservation and re-run selection once so eligible jobs proceed.
+            # Exclude the just-cleared reserved job from the fallback re-select so clearing
+            # node.reserved_strict_job_id cannot flip paused_cpu_only True -> False and
+            # immediately self-re-reserve the same job in a claim2 feedback loop.
+            # When the clear was caused by external desktop contention / AGX / swap, enter
+            # strict_reserve_yield_sec cooldown so the exact same strict job cannot
+            # immediately re-reserve and starve short normal jobs (fs-7ylq).
             if (
                 node.reserved_strict_job_id is not None
                 and selection.selected_job is None
                 and not selection.needs_strict_drain
             ):
+                cleared_strict_job_id = node.reserved_strict_job_id
+                tel_now = node.telemetry
+                has_unpaused_gpu = any(
+                    j.workload_class in GPU_WORKLOAD_CLASSES
+                    for j in unpaused_active_on_node
+                )
+                ext_blocked = (
+                    tel_now.burden_state == BurdenState.CONTENDED_EXTERNAL
+                    or (
+                        tel_now.external_contenders is not None
+                        and int(tel_now.external_contenders) > 0
+                    )
+                    or (
+                        not has_unpaused_gpu
+                        and tel_now.agx_util_pct is not None
+                        and float(tel_now.agx_util_pct) >= STRICT_MAX_AGX_UTIL_PCT
+                    )
+                    or (
+                        not unpaused_active_on_node
+                        and tel_now.swap_delta_10s_mib is not None
+                        and float(tel_now.swap_delta_10s_mib) > 0.0
+                    )
+                )
+                yield_sec = float(node.config.strict_reserve_yield_sec)
                 node.reserved_strict_job_id = None
                 node.reserved_strict_since = None
+                node.strict_settling_since = None
+                node.strict_settling_job_id = None
+                if ext_blocked and yield_sec > 0.0:
+                    node.strict_yield_until = ts + yield_sec
+                    node.strict_yield_job_id = cleared_strict_job_id
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE node_id = ?",
-                    (node_id,),
+                    """
+                    UPDATE nodes
+                    SET reserved_strict_job_id = NULL,
+                        reserved_strict_since = NULL,
+                        strict_settling_since = NULL,
+                        strict_settling_job_id = NULL,
+                        strict_yield_until = ?,
+                        strict_yield_job_id = ?
+                    WHERE node_id = ?
+                    """,
+                    (node.strict_yield_until, node.strict_yield_job_id, node_id),
                 )
-                selection = _run_select()
+                selection = _run_select(
+                    [j for j in queued_jobs if j.job_id != cleared_strict_job_id]
+                )
 
-
+            # Automatic safe preemption (fs-yard): if no job could be admitted directly,
             # check whether a higher-priority waiter outranks a running --preemptible
             # non-strict job on this node by >= queue.preempt_priority_margin.
             if (
@@ -1581,31 +3355,67 @@ class StateStore:
                     )
 
             if selection.needs_strict_drain and selection.reserved_job is not None:
+                res_jid = selection.reserved_job.job_id
                 res_since = (
                     node.reserved_strict_since
                     if (
-                        node.reserved_strict_job_id == selection.reserved_job.job_id
+                        node.reserved_strict_job_id == res_jid
                         and node.reserved_strict_since is not None
                     )
                     else ts
                 )
+                if (
+                    node.strict_settling_job_id == res_jid
+                    and node.strict_settling_since is not None
+                ):
+                    next_settling_since: float | None = node.strict_settling_since
+                    next_settling_job_id: str | None = res_jid
+                elif unpaused_active_on_node:
+                    next_settling_since = None
+                    next_settling_job_id = None
+                else:
+                    next_settling_since = ts
+                    next_settling_job_id = res_jid
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = ?, reserved_strict_since = ? WHERE node_id = ?",
-                    (selection.reserved_job.job_id, res_since, node_id),
+                    """
+                    UPDATE nodes
+                    SET reserved_strict_job_id = ?,
+                        reserved_strict_since = ?,
+                        strict_settling_since = ?,
+                        strict_settling_job_id = ?
+                    WHERE node_id = ?
+                    """,
+                    (res_jid, res_since, next_settling_since, next_settling_job_id, node_id),
                 )
                 return ClaimResult(
                     job=None,
                     needs_strict_drain=True,
-                    reserved_job_id=selection.reserved_job.job_id,
+                    reserved_job_id=res_jid,
                     retry_after_sec=0.5,
                     reason=selection.reason,
                 )
 
             if selection.selected_job is None:
+                sel_reason = selection.reason or "no_eligible_jobs"
+                if sel_reason.startswith("strict_settling:"):
+                    settle_jid = getattr(selection, "settling_strict_job_id", None)
+                    if (
+                        node.strict_settling_since is None
+                        or (settle_jid is not None and node.strict_settling_job_id != settle_jid)
+                    ):
+                        tx.execute(
+                            "UPDATE nodes SET strict_settling_since = ?, strict_settling_job_id = ? WHERE node_id = ?",
+                            (ts, settle_jid, node_id),
+                        )
+                elif node.strict_settling_since is not None or node.strict_settling_job_id is not None:
+                    tx.execute(
+                        "UPDATE nodes SET strict_settling_since = NULL, strict_settling_job_id = NULL WHERE node_id = ?",
+                        (node_id,),
+                    )
                 return ClaimResult(
                     job=None,
                     needs_strict_drain=False,
-                    reason=selection.reason or "no_eligible_jobs",
+                    reason=sel_reason,
                 )
 
             claimed = selection.selected_job
@@ -1653,12 +3463,38 @@ class StateStore:
                 ),
             )
 
-            # Unconditionally clear any strict reservation referencing the claimed job
-            # across all nodes (including sibling nodes).
+            # Unconditionally clear any strict reservation or settling timer referencing the
+            # claimed job across all nodes (including sibling nodes).
             tx.execute(
-                "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
+                """
+                UPDATE nodes
+                SET reserved_strict_job_id = NULL,
+                    reserved_strict_since = NULL,
+                    strict_settling_since = NULL,
+                    strict_settling_job_id = NULL
+                WHERE reserved_strict_job_id = ?
+                """,
                 (claimed.job_id,),
             )
+            tx.execute(
+                """
+                UPDATE nodes
+                SET strict_settling_since = NULL,
+                    strict_settling_job_id = NULL
+                WHERE strict_settling_job_id = ? OR node_id = ?
+                """,
+                (claimed.job_id, node_id),
+            )
+            if is_strict_claim:
+                tx.execute(
+                    """
+                    UPDATE nodes
+                    SET strict_yield_until = NULL,
+                        strict_yield_job_id = NULL
+                    WHERE strict_yield_job_id = ?
+                    """,
+                    (claimed.job_id,),
+                )
 
             # Persist exact BoPF jumps_suffered for eligible older same-queue waiters.
             if selection.jumped_job_ids:
@@ -1675,8 +3511,13 @@ class StateStore:
                 "SELECT * FROM jobs WHERE job_id = ?", (claimed.job_id,)
             ).fetchone()
             assert claimed_row is not None
+            claimed_rec = self._row_to_job(claimed_row)
+            if claimed_rec.spec.mem_gb_calibrated_from and all_nodes_for_cap:
+                claimed_rec = self._apply_calibrated_mem_caps(
+                    [claimed_rec], all_nodes_for_cap, sched
+                )[0]
             return ClaimResult(
-                job=self._row_to_job(claimed_row),
+                job=claimed_rec,
                 needs_strict_drain=False,
                 reason="claimed",
             )
@@ -1914,7 +3755,20 @@ class StateStore:
                         (str(JobState.QUEUED), ts),
                     ).fetchall()
                     q_jobs = [self._row_to_job(r) for r in q_job_rows]
-                    pair = BoPFAgedSJFPolicy().find_preemption_victim(
+                    sched_preempt = BoPFAgedSJFPolicy()
+                    if any(j.spec.mem_gb_calibrated_from for j in q_jobs) or any(
+                        j.spec.mem_gb_calibrated_from for j in act_on_node
+                    ):
+                        all_node_rows = tx.execute("SELECT * FROM nodes").fetchall()
+                        all_nodes = [self._row_to_node(r) for r in all_node_rows]
+                        if all_nodes:
+                            q_jobs = self._apply_calibrated_mem_caps(
+                                q_jobs, all_nodes, sched_preempt
+                            )
+                            act_on_node = self._apply_calibrated_mem_caps(
+                                act_on_node, all_nodes, sched_preempt
+                            )
+                    pair = sched_preempt.find_preemption_victim(
                         node_obj,
                         q_map,
                         q_jobs,
@@ -1946,6 +3800,8 @@ class StateStore:
                 or paused_gpu_uma_mib is not None
             ):
                 result_hb["pause_requested"] = bool(job.pause_requested)
+            if job.spec.timeout_sec is not None:
+                result_hb["timeout_sec"] = float(job.spec.timeout_sec)
             return result_hb
 
     def heartbeat_job(
@@ -2038,7 +3894,7 @@ class StateStore:
         instead of resurrecting it.
         """
         ts = float(now if now is not None else time.time())
-        with self._write_tx() as tx:
+        with self._write_tx(job_changes=True) as tx:
             row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 raise NotFoundError(f"job {job_id!r} not found")
@@ -2072,7 +3928,22 @@ class StateStore:
                     ),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
+                    """
+                    UPDATE nodes
+                    SET reserved_strict_job_id = NULL,
+                        reserved_strict_since = NULL,
+                        strict_settling_since = NULL,
+                        strict_settling_job_id = NULL
+                    WHERE reserved_strict_job_id = ?
+                    """,
+                    (job_id,),
+                )
+                tx.execute(
+                    "UPDATE nodes SET strict_settling_since = NULL, strict_settling_job_id = NULL WHERE strict_settling_job_id = ?",
+                    (job_id,),
+                )
+                tx.execute(
+                    "UPDATE nodes SET strict_yield_until = NULL, strict_yield_job_id = NULL WHERE strict_yield_job_id = ?",
                     (job_id,),
                 )
                 self._resolve_dependents_locked(tx, job_id, terminal, ts)
@@ -2117,9 +3988,39 @@ class StateStore:
                     ),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
+                    """
+                    UPDATE nodes
+                    SET reserved_strict_job_id = NULL,
+                        reserved_strict_since = NULL,
+                        strict_settling_since = NULL,
+                        strict_settling_job_id = NULL
+                    WHERE reserved_strict_job_id = ?
+                    """,
                     (job_id,),
                 )
+                tx.execute(
+                    "UPDATE nodes SET strict_settling_since = NULL, strict_settling_job_id = NULL WHERE strict_settling_job_id = ?",
+                    (job_id,),
+                )
+                if reason == "strict_quiescence_contended":
+                    n_row = tx.execute(
+                        "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                    ).fetchone()
+                    if n_row is not None:
+                        rel_node = self._row_to_node(n_row)
+                        yield_sec = float(rel_node.config.strict_reserve_yield_sec)
+                        if yield_sec > 0.0:
+                            tx.execute(
+                                """
+                                UPDATE nodes
+                                SET strict_yield_until = ?,
+                                    strict_yield_job_id = ?,
+                                    strict_settling_since = NULL,
+                                    strict_settling_job_id = NULL
+                                WHERE node_id = ?
+                                """,
+                                (ts + yield_sec, job_id, node_id),
+                            )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             assert updated is not None
             return self._row_to_job(updated)
@@ -2256,7 +4157,7 @@ class StateStore:
             else (dict(receipt) if isinstance(receipt, Mapping) else None)
         )
 
-        with self._write_tx() as tx:
+        with self._write_tx(job_changes=True) as tx:
             row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 raise NotFoundError(f"job {job_id!r} not found")
@@ -2491,12 +4392,106 @@ class StateStore:
             assert updated is not None
             return self._row_to_job(updated)
 
+    def _calibrate_est_sec_info_readonly(
+        self, spec: JobSpec
+    ) -> tuple[float, int, str] | None:
+        """Read-only history lookup returning ``(median_sec, sample_count, source)``."""
+        raw_chip = spec.require.get("chip_family") or spec.require.get("chip")
+        if not isinstance(raw_chip, str):
+            raw_chip = spec.prefer.get("chip_family") or spec.prefer.get("chip")
+        chip_hint = raw_chip if isinstance(raw_chip, str) else None
+        if spec.label.strip():
+            target_label = spec.label.strip()
+            hist_rows = self._read_execute(
+                """
+                SELECT j.spec_json, j.started_at, j.finished_at, j.paused_sec, n.caps_json
+                FROM jobs j
+                LEFT JOIN nodes n ON n.node_id = j.node_id
+                WHERE j.state = ?
+                  AND j.started_at IS NOT NULL
+                  AND j.finished_at IS NOT NULL
+                  AND json_extract(j.spec_json, '$.label') = ?
+                ORDER BY j.finished_at DESC, j.job_id DESC
+                LIMIT 200
+                """,
+                (str(JobState.SUCCEEDED), target_label),
+            )
+            res = self._estimate_duration_with_count_from_rows(
+                hist_rows, target_label, chip_family=chip_hint
+            )
+            if res is None:
+                return None
+            return res[0], res[1], f"label:{target_label}"
+        cmd_sig = command_calibration_signature(spec.cmd, queue=spec.queue)
+        if cmd_sig is None:
+            return None
+        hist_rows = self._read_execute(
+            """
+            SELECT j.spec_json, j.started_at, j.finished_at, j.paused_sec, n.caps_json
+            FROM jobs j
+            LEFT JOIN nodes n ON n.node_id = j.node_id
+            WHERE j.state = ?
+              AND j.queue = ?
+              AND j.started_at IS NOT NULL
+              AND j.finished_at IS NOT NULL
+              AND COALESCE(json_extract(j.spec_json, '$.label'), '') = ''
+            ORDER BY j.finished_at DESC, j.job_id DESC
+            LIMIT 200
+            """,
+            (str(JobState.SUCCEEDED), spec.queue),
+        )
+        res = self._estimate_duration_with_count_from_rows(
+            hist_rows,
+            None,
+            chip_family=chip_hint,
+            cmd_signature=cmd_sig,
+            queue=spec.queue,
+            min_samples=2,
+        )
+        if res is None:
+            return None
+        return res[0], res[1], f"cmd:{cmd_sig}"
+
+    def _calibrate_est_sec_readonly(self, spec: JobSpec) -> float | None:
+        """Read-only history lookup for ``est_sec_auto`` run outside ``_write_tx``."""
+        info = self._calibrate_est_sec_info_readonly(spec)
+        return info[0] if info is not None else None
+
     def reap_expired_leases(self, now: float | None = None) -> list[JobRecord]:
         """Expire stale running leases and requeue only idempotent opt-in jobs."""
         ts = float(now if now is not None else time.time())
+        has_expired = bool(
+            self._read_execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE state = ? AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+                LIMIT 1
+                """,
+                (str(JobState.RUNNING), ts),
+            )
+        )
+        has_stale_reservation = False
+        if not has_expired:
+            has_stale_reservation = bool(
+                self._read_execute(
+                    """
+                    SELECT 1 FROM nodes
+                    WHERE reserved_strict_job_id IS NOT NULL
+                      AND reserved_strict_job_id NOT IN (
+                          SELECT job_id FROM jobs
+                          WHERE state = ? AND (not_before IS NULL OR not_before <= ?)
+                      )
+                    LIMIT 1
+                    """,
+                    (str(JobState.QUEUED), ts),
+                )
+            )
+        if not has_expired and not has_stale_reservation:
+            return []
+
         affected: list[JobRecord] = []
 
-        with self._write_tx() as tx:
+        with self._write_tx(job_changes=True) as tx:
             rows = tx.execute(
                 """
                 SELECT * FROM jobs
@@ -2566,14 +4561,29 @@ class StateStore:
                 if updated is not None:
                     affected.append(self._row_to_job(updated))
 
-            # Clear any strict reservation whose job is no longer queued/ready now.
+            # Clear any strict reservation or settling timer whose job is no longer queued/ready now.
             tx.execute(
                 """
                 UPDATE nodes
                 SET reserved_strict_job_id = NULL,
-                    reserved_strict_since = NULL
+                    reserved_strict_since = NULL,
+                    strict_settling_since = NULL,
+                    strict_settling_job_id = NULL
                 WHERE reserved_strict_job_id IS NOT NULL
                   AND reserved_strict_job_id NOT IN (
+                      SELECT job_id FROM jobs
+                      WHERE state = ? AND (not_before IS NULL OR not_before <= ?)
+                  )
+                """,
+                (str(JobState.QUEUED), ts),
+            )
+            tx.execute(
+                """
+                UPDATE nodes
+                SET strict_settling_since = NULL,
+                    strict_settling_job_id = NULL
+                WHERE strict_settling_job_id IS NOT NULL
+                  AND strict_settling_job_id NOT IN (
                       SELECT job_id FROM jobs
                       WHERE state = ? AND (not_before IS NULL OR not_before <= ?)
                   )
@@ -2611,6 +4621,55 @@ class StateStore:
             if row is None:
                 raise NotFoundError(f"job {job_id!r} not found")
             job = self._row_to_job(row)
+            if job.state == JobState.RUNNING:
+                if job.spec.protected_node_id:
+                    raise ConflictError("protected job execution and placement cannot be changed")
+                disallowed = sorted(k for k in updates if k != "timeout_sec")
+                if relax_keys:
+                    disallowed.append("relax_require")
+                if disallowed:
+                    raise ConflictError(
+                        f"cannot tune job {job_id!r} in state 'running' for field(s) "
+                        f"{', '.join(disallowed)}; only monotonic timeout_sec extension is allowed while running"
+                    )
+                raw_timeout = updates.get("timeout_sec")
+                if (
+                    raw_timeout is None
+                    or isinstance(raw_timeout, bool)
+                    or not isinstance(raw_timeout, (int, float))
+                    or not math.isfinite(float(raw_timeout))
+                    or float(raw_timeout) <= 0.0
+                ):
+                    raise ValidationError("timeout_sec must be a finite number > 0")
+                new_timeout = float(raw_timeout)
+                if job.cancel_requested or job.preempt_requested:
+                    reason = "cancelling" if job.cancel_requested else "preempting"
+                    raise ConflictError(
+                        f"cannot extend timeout_sec on job {job_id!r} while {reason}"
+                    )
+                cur_timeout = effective_wall_timeout_sec(job)
+                if cur_timeout is None:
+                    raise ConflictError(
+                        f"cannot set finite timeout_sec={new_timeout:g} on unbounded running job {job_id!r}"
+                    )
+                if new_timeout <= cur_timeout:
+                    raise ConflictError(
+                        f"cannot shrink or keep timeout_sec on running job {job_id!r} "
+                        f"(requested {new_timeout:g}s <= current {cur_timeout:g}s); "
+                        "only strictly increasing timeout_sec is allowed while running"
+                    )
+                spec_dict = job.spec.to_dict()
+                spec_dict["timeout_sec"] = new_timeout
+                new_spec = JobSpec.from_dict(spec_dict)
+                new_spec.validate()
+                tx.execute(
+                    "UPDATE jobs SET spec_json = ? WHERE job_id = ?",
+                    (json.dumps(new_spec.to_dict(), sort_keys=True), job_id),
+                )
+                updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+                assert updated is not None
+                return self._row_to_job(updated)
+
             if job.state not in (JobState.QUEUED, JobState.PENDING):
                 raise ConflictError(
                     f"cannot tune job {job_id!r} in state {job.state.value!r}"
@@ -2625,6 +4684,10 @@ class StateStore:
             spec_dict = job.spec.to_dict()
             for key, value in updates.items():
                 spec_dict[key] = value
+            if "est_sec" in updates:
+                spec_dict["est_sec_auto"] = False
+                spec_dict.pop("est_sec_declared", None)
+                spec_dict.pop("est_sec_calibrated_from", None)
             if relax_keys:
                 req_map = dict(spec_dict.get("require") or {})
                 pref_map = dict(spec_dict.get("prefer") or {})
@@ -2636,7 +4699,7 @@ class StateStore:
                             pref_map[rk] = val
                 spec_dict["require"] = req_map
                 spec_dict["prefer"] = pref_map
-
+            # fs-8yh1: Tuning --quiesce soft|none on an exclusive_bench job must relax
             # strict admission instead of staying forced-strict via workload_class.
             if (
                 "quiesce" in updates
@@ -2680,7 +4743,22 @@ class StateStore:
                 ),
             )
             tx.execute(
-                "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
+                """
+                UPDATE nodes
+                SET reserved_strict_job_id = NULL,
+                    reserved_strict_since = NULL,
+                    strict_settling_since = NULL,
+                    strict_settling_job_id = NULL
+                WHERE reserved_strict_job_id = ?
+                """,
+                (job_id,),
+            )
+            tx.execute(
+                "UPDATE nodes SET strict_settling_since = NULL, strict_settling_job_id = NULL WHERE strict_settling_job_id = ?",
+                (job_id,),
+            )
+            tx.execute(
+                "UPDATE nodes SET strict_yield_until = NULL, strict_yield_job_id = NULL WHERE strict_yield_job_id = ?",
                 (job_id,),
             )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -2695,7 +4773,7 @@ class StateStore:
         reason: str = "preempted_by:operator",
         now: float | None = None,
     ) -> JobRecord:
-        """Explicit operator override to cooperatively preempt a running job."""
+        """Explicit operator override to cooperatively preempt a running job (fs-yard)."""
         ts = float(now if now is not None else time.time())
         cleaned_reason = sanitize_log_line(reason, max_len=200) or "preempted_by:operator"
         if not requeue:
@@ -2734,7 +4812,7 @@ class StateStore:
         reason: str | None = None,
     ) -> JobRecord:
         ts = float(now if now is not None else time.time())
-        with self._write_tx() as tx:
+        with self._write_tx(job_changes=True) as tx:
             row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 raise NotFoundError(f"job {job_id!r} not found")
@@ -2754,7 +4832,22 @@ class StateStore:
                     (str(JobState.CANCELLED), ts, reason or "cancelled", job_id),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
+                    """
+                    UPDATE nodes
+                    SET reserved_strict_job_id = NULL,
+                        reserved_strict_since = NULL,
+                        strict_settling_since = NULL,
+                        strict_settling_job_id = NULL
+                    WHERE reserved_strict_job_id = ?
+                    """,
+                    (job_id,),
+                )
+                tx.execute(
+                    "UPDATE nodes SET strict_settling_since = NULL, strict_settling_job_id = NULL WHERE strict_settling_job_id = ?",
+                    (job_id,),
+                )
+                tx.execute(
+                    "UPDATE nodes SET strict_yield_until = NULL, strict_yield_job_id = NULL WHERE strict_yield_job_id = ?",
                     (job_id,),
                 )
                 self._resolve_dependents_locked(tx, job_id, JobState.CANCELLED, ts)
@@ -2784,17 +4877,138 @@ class StateStore:
             raise NotFoundError(f"job {job_id!r} not found")
         return self._row_to_job(rows[0])
 
+    def get_job_state(self, job_id: str) -> JobState:
+        """Lightweight single-column state read avoiding ``spec_json``/``receipt_json`` parsing."""
+        rows = self._read_execute("SELECT state FROM jobs WHERE job_id = ?", (job_id,))
+        if not rows:
+            raise NotFoundError(f"job {job_id!r} not found")
+        return JobState(str(rows[0]["state"]))
+
+    def job_states(
+        self,
+        job_ids: Sequence[str],
+        *,
+        wait_ms: int = 0,
+        shutdown_event: threading.Event | None = None,
+        acquire_long_poll: Callable[[], bool] | None = None,
+        release_long_poll: Callable[[], None] | None = None,
+        on_degraded: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Read exact IDs, optionally waiting for a committed transition.
+
+        Reads execute outside both ``self._lock`` and ``self._job_change`` so a slow or
+        retrying read never blocks concurrent writers, while comparing ``_job_generation``
+        captured before the read closes any lost-wakeup window.
+        """
+        if not 1 <= len(job_ids) <= 256 or isinstance(job_ids, (str, bytes)):
+            raise ValidationError("expected 1..256 job IDs")
+        if type(wait_ms) is not int or not 0 <= wait_ms <= 5000:
+            raise ValidationError("wait_ms must be an integer in 0..5000")
+        ids = tuple(dict.fromkeys(job_ids))
+        sql = (
+            "SELECT job_id, state, node_id, exit_code, substr(failure_reason,1,512) AS failure_reason FROM jobs "
+            f"WHERE job_id IN ({','.join('?' for _ in ids)})"
+        )
+        deadline = time.monotonic() + wait_ms / 1000
+        initial = None
+        long_poll_acquired = False
+        try:
+            while True:
+                with self._job_change:
+                    if self._closed:
+                        raise RuntimeError("StateStore is closed")
+                    version = self._job_generation
+                rows = self._read_execute(sql, ids)
+                states = {r["job_id"]: r["state"] for r in rows}
+                missing = [jid for jid in ids if jid not in states]
+                remaining = deadline - time.monotonic()
+                if (
+                    missing
+                    or remaining <= 0
+                    or (shutdown_event is not None and shutdown_event.is_set())
+                    or any(s in TERMINAL_JOB_STATES for s in states.values())
+                    or (initial is not None and states != initial)
+                ):
+                    break
+                initial = states
+                with self._job_change:
+                    if self._closed:
+                        if shutdown_event is not None:
+                            break
+                        raise RuntimeError("StateStore is closed")
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        break
+                    if self._job_generation != version:
+                        continue
+                    if not long_poll_acquired:
+                        if acquire_long_poll is not None and not acquire_long_poll():
+                            if on_degraded is not None:
+                                on_degraded()
+                            break
+                        long_poll_acquired = True
+                    if not self._job_change.wait_for(
+                        lambda: (
+                            self._closed
+                            or (shutdown_event is not None and shutdown_event.is_set())
+                            or self._job_generation != version
+                        ),
+                        timeout=remaining,
+                    ):
+                        break
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        break
+                    if self._closed and shutdown_event is not None:
+                        break
+        finally:
+            if long_poll_acquired and release_long_poll is not None:
+                release_long_poll()
+        return {"jobs": [dict(row) for row in rows], "missing": missing}
+
+    def job_history(self, *, limit: int = 50, before: str | None = None) -> dict[str, Any]:
+        """Newest first. Seek on the index, including when the boundary row was GC'd."""
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValidationError("history limit must be in 1..200")
+        where = ""
+        params: tuple[Any, ...] = ()
+        if before is not None:
+            try:
+                stamp, jid = before.split(",", 1)
+                ts = float(stamp)
+                if not math.isfinite(ts) or not jid or len(jid) > 128:
+                    raise ValueError
+            except (AttributeError, ValueError) as exc:
+                raise ValidationError("invalid history cursor") from exc
+            where = "WHERE (created_at, job_id) < (?, ?)"
+            params = (ts, jid)
+        rows = self._read_execute(
+            "SELECT job_id, state, queue, owner, node_id, created_at, started_at, finished_at, exit_code "
+            f"FROM jobs {where} ORDER BY created_at DESC, job_id DESC LIMIT ?",
+            (*params, limit + 1),
+        )
+        cursor = None
+        if len(rows) > limit:
+            last = rows[limit - 1]
+            cursor = f"{last['created_at']},{last['job_id']}"
+        return {"jobs": [dict(row) for row in rows[:limit]], "next_cursor": cursor}
+
     def list_jobs(
         self,
         *,
         state: JobState | str | None = None,
         queue: str | None = None,
         node_id: str | None = None,
+        owner: str | None = None,
+        owner_prefix: str | None = None,
         group: str | None = None,
         tag: str | None = None,
         include_terminal: bool = True,
         limit: int = 100,
     ) -> list[JobRecord]:
+        if owner is not None and owner_prefix is not None:
+            raise ValidationError("cannot specify both owner and owner_prefix")
+        validated_prefix = (
+            validate_owner_prefix(owner_prefix) if owner_prefix is not None else None
+        )
         clauses: list[str] = []
         params: list[Any] = []
         if state is not None:
@@ -2810,27 +5024,98 @@ class StateStore:
         if node_id is not None:
             clauses.append("node_id = ?")
             params.append(node_id)
+        if owner is not None:
+            clauses.append("owner = ?")
+            params.append(owner)
+        elif validated_prefix is not None:
+            clauses.append("owner >= ?")
+            params.append(validated_prefix)
+            upper = owner_prefix_upper_bound(validated_prefix)
+            if upper is not None:
+                clauses.append("owner < ?")
+                params.append(upper)
+        cleaned_tag = tag.strip() if tag is not None else None
+        if cleaned_tag and _is_safe_ascii_instr_literal(cleaned_tag):
+            clauses.append("instr(tags_json, ?) > 0")
+            params.append(f'"{cleaned_tag}"')
+        if group is not None and _is_safe_ascii_instr_literal(group):
+            clauses.append("instr(spec_json, ?) > 0")
+            params.append(f'"{group}"')
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        from_clause = (
+            "FROM jobs INDEXED BY idx_jobs_owner_state"
+            if validated_prefix is not None
+            else "FROM jobs"
+        )
         sql = (
-            f"SELECT * FROM jobs {where} "
+            f"SELECT * {from_clause} {where} "
             "ORDER BY created_at DESC, job_id DESC"
         )
         needs_post_filter = (group is not None) or (tag is not None)
-        if not needs_post_filter and limit > 0:
-            sql += " LIMIT ?"
-            params.append(int(limit))
+        if not needs_post_filter:
+            if limit > 0:
+                sql += " LIMIT ?"
+                params.append(int(limit))
+            rows = self._read_execute(sql, tuple(params))
+            return [self._row_to_job(r) for r in rows]
 
-        rows = self._read_execute(sql, tuple(params))
-        jobs = [self._row_to_job(r) for r in rows]
-        if group is not None:
-            jobs = [j for j in jobs if j.group == group]
-        if tag is not None:
-            cleaned_tag = tag.strip()
-            jobs = [j for j in jobs if cleaned_tag in j.tags]
-        if needs_post_filter and limit > 0:
-            jobs = jobs[: int(limit)]
-        return jobs
+        # Stream in bounded batches when post-filtering by group/tag so large historical
+        # tables do not materialize every row before applying ``limit``.
+        max_attempts = 8
+        deadline = time.monotonic() + _SQLITE_RETRY_BUDGET_SEC
+        query_params = tuple(params)
+        for attempt in range(max_attempts):
+            try:
+                jobs: list[JobRecord] = []
+                if self._is_memory:
+                    with self._lock:
+                        cur = self._get_conn().execute(sql, query_params)
+                        try:
+                            while True:
+                                batch = cur.fetchmany(256)
+                                if not batch:
+                                    break
+                                for r in batch:
+                                    j = self._row_to_job(r)
+                                    if group is not None and j.group != group:
+                                        continue
+                                    if tag is not None and cleaned_tag not in j.tags:
+                                        continue
+                                    jobs.append(j)
+                                    if limit > 0 and len(jobs) >= int(limit):
+                                        return jobs
+                        finally:
+                            cur.close()
+                    return jobs
+                cur = self._get_conn().execute(sql, query_params)
+                try:
+                    while True:
+                        batch = cur.fetchmany(256)
+                        if not batch:
+                            break
+                        for r in batch:
+                            j = self._row_to_job(r)
+                            if group is not None and j.group != group:
+                                continue
+                            if tag is not None and cleaned_tag not in j.tags:
+                                continue
+                            jobs.append(j)
+                            if limit > 0 and len(jobs) >= int(limit):
+                                return jobs
+                finally:
+                    cur.close()
+                return jobs
+            except sqlite3.OperationalError as exc:
+                if (
+                    _is_busy_error(exc)
+                    and attempt + 1 < max_attempts
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(min(0.04, 0.003 * (attempt + 1)))
+                    continue
+                raise
+        return []  # pragma: no cover
 
     def build_cluster_status(
         self,
@@ -2840,6 +5125,8 @@ class StateStore:
         include_terminal: bool = False,
         queue: str | None = None,
         tag: str | None = None,
+        owner: str | None = None,
+        owner_prefix: str | None = None,
         limit: int = 100,
         now: float | None = None,
         pending_restart_when_idle: bool = False,
@@ -2847,6 +5134,11 @@ class StateStore:
         restart_waiting_job_ids: Sequence[str] | None = None,
     ) -> ClusterStatus:
         """Strictly read-only cluster snapshot for ``GET /v1/status``."""
+        if owner is not None and owner_prefix is not None:
+            raise ValidationError("cannot specify both owner and owner_prefix")
+        validated_prefix = (
+            validate_owner_prefix(owner_prefix) if owner_prefix is not None else None
+        )
         ts = float(now if now is not None else time.time())
         sched = policy if policy is not None else BoPFAgedSJFPolicy()
         nodes = self.list_nodes()
@@ -2854,6 +5146,8 @@ class StateStore:
         queue_map = {q.name: q for q in queues}
         jobs = self.list_jobs(
             queue=queue,
+            owner=owner,
+            owner_prefix=validated_prefix,
             tag=tag,
             include_terminal=include_terminal,
             limit=limit,
@@ -2863,6 +5157,10 @@ class StateStore:
             "SELECT * FROM jobs WHERE state = ?", (str(JobState.RUNNING),)
         )
         all_active_jobs = [self._row_to_job(r) for r in active_rows]
+        if nodes and any(j.spec.mem_gb_calibrated_from for j in all_active_jobs):
+            all_active_jobs = self._apply_calibrated_mem_caps(all_active_jobs, nodes, sched)
+        if nodes and any(j.spec.mem_gb_calibrated_from for j in jobs):
+            jobs = self._apply_calibrated_mem_caps(jobs, nodes, sched)
         if queue is not None:
             queued_rows = self._read_execute(
                 "SELECT * FROM jobs WHERE state = ? AND queue = ?",
@@ -2876,6 +5174,8 @@ class StateStore:
             )
             eta_active = all_active_jobs
         queued_jobs = [self._row_to_job(r) for r in queued_rows]
+        if nodes and any(j.spec.mem_gb_calibrated_from for j in queued_jobs):
+            queued_jobs = self._apply_calibrated_mem_caps(queued_jobs, nodes, sched)
 
         waiting_ids = (
             [str(jid) for jid in restart_waiting_job_ids]
@@ -2889,7 +5189,7 @@ class StateStore:
         rankings: list[dict[str, Any]] = []
         if include_why:
             owner_configs = {o.owner: o for o in self.list_owners()}
-            owner_usage = self._compute_owner_usage_locked(self._get_conn(), ts)
+            owner_usage = self._compute_owner_usage_readonly(ts)
             if isinstance(sched, BoPFAgedSJFPolicy):
                 rankings = sched.explain_ranking(
                     queued_jobs,
@@ -2935,6 +5235,222 @@ class StateStore:
             ),
             restart_waiting_job_ids=waiting_ids if pending_restart_when_idle else [],
         )
+
+    # ------------------------------------------------------------------
+    # Lightweight Block-Reason & Node-Idle Rollups (fast-worker stats)
+    # ------------------------------------------------------------------
+
+    def record_stats_sample(
+        self,
+        *,
+        policy: SchedulingPolicy | None = None,
+        dt_sec: float = 10.0,
+        now: float | None = None,
+        node_stale_sec: float = 15.0,
+        coordinator_draining_for_restart: bool = False,
+    ) -> dict[str, int]:
+        """Record one point-in-time node-state & block-reason rollup sample."""
+        from .stats import classify_stats_sample
+
+        ts = float(now if now is not None else time.time())
+        nodes = self.list_nodes()
+        queues = {q.name: q for q in self.list_queues()}
+        live_rows = self._read_execute(
+            "SELECT * FROM jobs WHERE state IN (?, ?)",
+            (str(JobState.RUNNING), str(JobState.QUEUED)),
+        )
+        active_jobs: list[JobRecord] = []
+        queued_jobs: list[JobRecord] = []
+        for r in live_rows:
+            rec = self._row_to_job(r)
+            if rec.state == JobState.RUNNING:
+                active_jobs.append(rec)
+            elif rec.state == JobState.QUEUED:
+                queued_jobs.append(rec)
+
+        sched_stats = policy if policy is not None else BoPFAgedSJFPolicy()
+        if nodes:
+            if any(j.spec.mem_gb_calibrated_from for j in active_jobs):
+                active_jobs = self._apply_calibrated_mem_caps(active_jobs, nodes, sched_stats)
+            if any(j.spec.mem_gb_calibrated_from for j in queued_jobs):
+                queued_jobs = self._apply_calibrated_mem_caps(queued_jobs, nodes, sched_stats)
+
+        node_inc, block_inc = classify_stats_sample(
+            nodes=nodes,
+            queues=queues,
+            active_jobs=active_jobs,
+            queued_jobs=queued_jobs,
+            now=ts,
+            dt_sec=dt_sec,
+            policy=policy,
+            node_stale_sec=node_stale_sec,
+            coordinator_draining_for_restart=coordinator_draining_for_restart,
+        )
+        if not node_inc and not block_inc:
+            return {"node_rows": 0, "block_rows": 0}
+
+        with self._write_tx() as tx:
+            if node_inc:
+                tx.executemany(
+                    """
+                    INSERT INTO stats_node_rollups (
+                        bucket_ts, node_id, state, reason, sample_sec, samples
+                    ) VALUES (?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(bucket_ts, node_id, state, reason) DO UPDATE SET
+                        sample_sec = sample_sec + excluded.sample_sec,
+                        samples = samples + 1
+                    """,
+                    node_inc,
+                )
+            if block_inc:
+                tx.executemany(
+                    """
+                    INSERT INTO stats_block_rollups (
+                        bucket_ts, queue, node_id, reason, blocker, wait_job_sec, samples
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(bucket_ts, queue, node_id, reason, blocker) DO UPDATE SET
+                        wait_job_sec = wait_job_sec + excluded.wait_job_sec,
+                        samples = samples + 1
+                    """,
+                    block_inc,
+                )
+        return {"node_rows": len(node_inc), "block_rows": len(block_inc)}
+
+    def build_cluster_stats(
+        self,
+        *,
+        since_sec: float = 86400.0,
+        queue: str | None = None,
+        node_id: str | None = None,
+        policy: SchedulingPolicy | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Strictly read-only cluster statistics report for ``GET /v1/stats``."""
+        from .stats import MAX_STATS_WINDOW_SEC, STATS_BUCKET_SEC, compute_cluster_stats
+
+        if isinstance(since_sec, bool) or not isinstance(since_sec, (int, float)):
+            raise ValidationError("since_sec must be a finite number > 0")
+        win = float(since_sec)
+        if not math.isfinite(win) or win <= 0.0 or win > MAX_STATS_WINDOW_SEC:
+            raise ValidationError(
+                f"since_sec must be > 0 and <= {int(MAX_STATS_WINDOW_SEC)}"
+            )
+
+        ts = float(now if now is not None else time.time())
+        t0 = ts - win
+        bucket_cutoff = int(t0 // STATS_BUCKET_SEC) * STATS_BUCKET_SEC
+
+        nodes = self.list_nodes()
+        job_rows = self._read_execute(
+            """
+            SELECT * FROM jobs
+            WHERE (enqueued_at >= ? AND enqueued_at <= ?)
+               OR (started_at IS NOT NULL AND started_at <= ? AND (finished_at IS NULL OR finished_at >= ?))
+               OR (finished_at IS NOT NULL AND finished_at >= ? AND enqueued_at <= ?)
+               OR (state IN ('queued', 'running') AND enqueued_at <= ?)
+            """,
+            (t0, ts, ts, t0, t0, ts, ts),
+        )
+        jobs = [self._row_to_job(r) for r in job_rows]
+        if nodes and any(j.spec.mem_gb_calibrated_from for j in jobs):
+            sched_stats = policy if policy is not None else BoPFAgedSJFPolicy()
+            jobs = self._apply_calibrated_mem_caps(jobs, nodes, sched_stats)
+
+        node_rollups = [
+            dict(r)
+            for r in self._read_execute(
+                """
+                SELECT node_id, state, reason,
+                       SUM(sample_sec) AS sample_sec,
+                       SUM(samples) AS samples
+                FROM stats_node_rollups
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                GROUP BY node_id, state, reason
+                """,
+                (bucket_cutoff, int(ts)),
+            )
+        ]
+        block_rollups = [
+            dict(r)
+            for r in self._read_execute(
+                """
+                SELECT queue, node_id, reason, blocker,
+                       SUM(wait_job_sec) AS wait_job_sec,
+                       SUM(samples) AS samples
+                FROM stats_block_rollups
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                GROUP BY queue, node_id, reason, blocker
+                """,
+                (bucket_cutoff, int(ts)),
+            )
+        ]
+        return compute_cluster_stats(
+            jobs=jobs,
+            nodes=nodes,
+            node_rollups=node_rollups,
+            block_rollups=block_rollups,
+            window_start=t0,
+            window_end=ts,
+            queue_filter=queue,
+            node_filter=node_id,
+            policy=policy,
+        )
+
+    def prune_old_stat_rollups(
+        self,
+        older_than_sec: float = 30.0 * 86400.0,
+        *,
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> int:
+        """Delete 5-minute stat rollup buckets older than ``older_than_sec``."""
+        from .stats import STATS_BUCKET_SEC
+
+        if isinstance(older_than_sec, bool) or not isinstance(older_than_sec, (int, float)):
+            raise ValidationError("older_than_sec must be a finite number >= 0")
+        age_sec = float(older_than_sec)
+        if not math.isfinite(age_sec) or age_sec < 0.0:
+            raise ValidationError("older_than_sec must be a finite number >= 0")
+        if not isinstance(dry_run, bool):
+            raise ValidationError("dry_run must be a boolean")
+
+        ts = float(now if now is not None else time.time())
+        cutoff_bucket = int((ts - age_sec) // STATS_BUCKET_SEC) * STATS_BUCKET_SEC
+        if dry_run:
+            n_rows = self._read_execute(
+                "SELECT COUNT(*) AS c FROM stats_node_rollups WHERE bucket_ts < ?",
+                (cutoff_bucket,),
+            )
+            b_rows = self._read_execute(
+                "SELECT COUNT(*) AS c FROM stats_block_rollups WHERE bucket_ts < ?",
+                (cutoff_bucket,),
+            )
+            return int(n_rows[0]["c"]) + int(b_rows[0]["c"])
+
+        has_old_rollups = bool(
+            self._read_execute(
+                "SELECT 1 FROM stats_node_rollups WHERE bucket_ts < ? LIMIT 1",
+                (cutoff_bucket,),
+            )
+        ) or bool(
+            self._read_execute(
+                "SELECT 1 FROM stats_block_rollups WHERE bucket_ts < ? LIMIT 1",
+                (cutoff_bucket,),
+            )
+        )
+        if not has_old_rollups:
+            return 0
+
+        with self._write_tx() as tx:
+            c1 = tx.execute(
+                "DELETE FROM stats_node_rollups WHERE bucket_ts < ?",
+                (cutoff_bucket,),
+            ).rowcount
+            c2 = tx.execute(
+                "DELETE FROM stats_block_rollups WHERE bucket_ts < ?",
+                (cutoff_bucket,),
+            ).rowcount
+        return max(0, int(c1)) + max(0, int(c2))
 
     # ------------------------------------------------------------------
     # Bundle Metadata & Soldered-SSD Disk GC (K11)
@@ -3106,39 +5622,109 @@ class StateStore:
                 size, mtime = _entry_size_and_mtime(entry)
                 scanned.append((entry, kind, item_id, size, mtime))
 
-        # 2. Query SQLite active job IDs, referenced active bundle IDs, and timestamps.
-        job_rows = self._read_execute(
-            "SELECT job_id, state, created_at, finished_at, spec_json FROM jobs"
+        # 2. Query SQLite active job IDs, referenced active bundle IDs, and timestamps
+        #    using targeted queries instead of scanning every historical job's spec_json.
+        active_states = tuple(str(s) for s in ACTIVE_JOB_STATES)
+        active_ph = ",".join("?" for _ in active_states)
+        active_rows = self._read_execute(
+            f"SELECT job_id, spec_json FROM jobs WHERE state IN ({active_ph})",
+            active_states,
         )
         active_job_ids: set[str] = set()
         active_bundle_ids: set[str] = set()
-        bundle_last_created: dict[str, float] = {}
-        finished_times: dict[str, float] = {}
-        for r in job_rows:
-            jid = str(r["job_id"])
-            st = JobState(str(r["state"]))
-            bid_str: str | None = None
+        for r in active_rows:
+            active_job_ids.add(str(r["job_id"]))
             try:
                 spec_d = json.loads(r["spec_json"])
                 bid = spec_d.get("bundle_id")
                 if isinstance(bid, str) and bid:
-                    bid_str = bid
-            except (ValueError, TypeError):
+                    active_bundle_ids.add(bid)
+            except (ValueError, TypeError, AttributeError):
                 pass
-            if st in ACTIVE_JOB_STATES:
-                active_job_ids.add(jid)
-                if bid_str is not None:
-                    active_bundle_ids.add(bid_str)
-            else:
-                if r["finished_at"] is not None:
-                    finished_times[jid] = float(r["finished_at"])
-                # Key on immutable created_at (never mutable enqueued_at) and ignore DEP_FAILED
-                # jobs so an immediately terminal dependency-failed job cannot clear HEAD grace.
-                if bid_str is not None and st != JobState.DEP_FAILED and r["created_at"] is not None:
-                    crt_ts = float(r["created_at"])
-                    prev_crt = bundle_last_created.get(bid_str)
-                    if prev_crt is None or crt_ts > prev_crt:
-                        bundle_last_created[bid_str] = crt_ts
+
+        finished_times: dict[str, float] = {}
+        disk_job_ids = sorted(
+            {
+                item_id
+                for _, kind, item_id, _, _ in scanned
+                if kind != "bundles" and item_id not in active_job_ids
+            }
+        )
+        for offset in range(0, len(disk_job_ids), 500):
+            chunk = disk_job_ids[offset : offset + 500]
+            ph = ",".join("?" for _ in chunk)
+            for r in self._read_execute(
+                f"SELECT job_id, finished_at FROM jobs WHERE job_id IN ({ph}) AND finished_at IS NOT NULL",
+                tuple(chunk),
+            ):
+                finished_times[str(r["job_id"])] = float(r["finished_at"])
+
+        bundle_last_created: dict[str, float] = {}
+        disk_bundle_ids = sorted(
+            {
+                item_id
+                for _, kind, item_id, _, _ in scanned
+                if kind == "bundles" and item_id not in active_bundle_ids
+            }
+        )
+        if disk_bundle_ids:
+            # Key on immutable created_at (never mutable enqueued_at) and ignore DEP_FAILED
+            # jobs so an immediately terminal dependency-failed job cannot clear HEAD grace.
+            excluded_states = (*active_states, str(JobState.DEP_FAILED))
+            excl_ph = ",".join("?" for _ in excluded_states)
+            used_json_extract = True
+            for offset in range(0, len(disk_bundle_ids), 500):
+                chunk = disk_bundle_ids[offset : offset + 500]
+                b_ph = ",".join("?" for _ in chunk)
+                try:
+                    b_created_rows = self._read_execute(
+                        f"""
+                        SELECT json_extract(spec_json, '$.bundle_id') AS bundle_id,
+                               MAX(created_at) AS max_created_at
+                        FROM jobs
+                        WHERE state NOT IN ({excl_ph})
+                          AND created_at IS NOT NULL
+                          AND spec_json LIKE '%"bundle_id"%'
+                          AND json_extract(spec_json, '$.bundle_id') IN ({b_ph})
+                        GROUP BY json_extract(spec_json, '$.bundle_id')
+                        """,
+                        (*excluded_states, *chunk),
+                    )
+                    for r in b_created_rows:
+                        bid = r["bundle_id"]
+                        if isinstance(bid, str) and bid and r["max_created_at"] is not None:
+                            crt_ts = float(r["max_created_at"])
+                            prev_crt = bundle_last_created.get(bid)
+                            if prev_crt is None or crt_ts > prev_crt:
+                                bundle_last_created[bid] = crt_ts
+                except sqlite3.OperationalError as exc:
+                    if not _is_json_extract_error(exc):
+                        raise
+                    used_json_extract = False
+                    bundle_last_created.clear()
+                    break
+            if not used_json_extract:
+                disk_bundle_set = set(disk_bundle_ids)
+                fallback_rows = self._read_execute(
+                    f"""
+                    SELECT created_at, spec_json
+                    FROM jobs
+                    WHERE state NOT IN ({excl_ph})
+                      AND created_at IS NOT NULL
+                      AND spec_json LIKE '%"bundle_id"%'
+                    """,
+                    excluded_states,
+                )
+                for r in fallback_rows:
+                    try:
+                        bid = json.loads(r["spec_json"]).get("bundle_id")
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    if isinstance(bid, str) and bid in disk_bundle_set:
+                        crt_ts = float(r["created_at"])
+                        prev_crt = bundle_last_created.get(bid)
+                        if prev_crt is None or crt_ts > prev_crt:
+                            bundle_last_created[bid] = crt_ts
 
         with self._lock:
             bundle_rows = self._read_execute("SELECT bundle_id, created_at FROM bundles")
@@ -3277,12 +5863,17 @@ class StateStore:
         state_dir: Path | str | None = None,
         dry_run: bool = False,
         now: float | None = None,
+        max_terminal_jobs: int | None = None,
+        cap_grace_sec: float = _TERMINAL_CAP_GRACE_SEC,
     ) -> dict[str, Any]:
-        """Prune old terminal job rows and their per-job state_dir files.
+        """Prune old or over-cap terminal job rows and their per-job state_dir files.
 
-        Never touches active jobs (``pending``, ``queued``, ``running``) or terminal
-        jobs that still have active dependents. File removal is strictly bounded inside
-        ``state_dir`` via ``Path.resolve().is_relative_to(state_dir.resolve())``.
+        Enforces both age retention (``older_than_sec``) and optional newest-row cap
+        (``max_terminal_jobs``, always respecting ``cap_grace_sec`` — default 5 minutes —
+        on freshly completed rows). Never touches active jobs (``pending``, ``queued``,
+        ``running``) or terminal jobs that still have active dependents. File removal is
+        strictly bounded inside ``state_dir`` via
+        ``Path.resolve().is_relative_to(state_dir.resolve())``.
         """
         if isinstance(older_than_sec, bool) or not isinstance(older_than_sec, (int, float)):
             raise ValidationError("older_than_sec must be a finite number >= 0")
@@ -3291,9 +5882,22 @@ class StateStore:
             raise ValidationError("older_than_sec must be a finite number >= 0")
         if not isinstance(dry_run, bool):
             raise ValidationError("dry_run must be a boolean")
+        if max_terminal_jobs is not None:
+            if (
+                isinstance(max_terminal_jobs, bool)
+                or not isinstance(max_terminal_jobs, int)
+                or max_terminal_jobs < 0
+            ):
+                raise ValidationError("max_terminal_jobs must be an integer >= 0 or None")
+        if isinstance(cap_grace_sec, bool) or not isinstance(cap_grace_sec, (int, float)):
+            raise ValidationError("cap_grace_sec must be a finite number >= 0")
+        grace_sec = float(cap_grace_sec)
+        if not math.isfinite(grace_sec) or grace_sec < 0.0:
+            raise ValidationError("cap_grace_sec must be a finite number >= 0")
 
         ts = float(now if now is not None else time.time())
         cutoff = ts - age_sec
+        cap_cutoff = ts - grace_sec
         bundle_cutoff = min(cutoff, ts - 60.0)
         active_states = tuple(str(s) for s in ACTIVE_JOB_STATES)
         terminal_states = tuple(str(s) for s in TERMINAL_JOB_STATES)
@@ -3324,22 +5928,46 @@ class StateStore:
             )
             protected_ids = {str(r["dep_job_id"]) for r in prot_rows}
 
-            cand_rows = fetch(
-                f"""
-                SELECT job_id, spec_json
-                FROM jobs
-                WHERE state IN ({term_ph})
-                  AND COALESCE(finished_at, enqueued_at, created_at) < ?
-                ORDER BY COALESCE(finished_at, enqueued_at, created_at) ASC, job_id ASC
-                """,
-                (*terminal_states, cutoff),
+            cand_rows = list(
+                fetch(
+                    f"""
+                    SELECT job_id, spec_json
+                    FROM jobs
+                    WHERE state IN ({term_ph})
+                      AND COALESCE(finished_at, enqueued_at, created_at) < ?
+                    ORDER BY COALESCE(finished_at, enqueued_at, created_at) ASC, job_id ASC
+                    """,
+                    (*terminal_states, cutoff),
+                )
             )
+            if max_terminal_jobs is not None:
+                cap_rows = fetch(
+                    f"""
+                    SELECT job_id, spec_json
+                    FROM (
+                        SELECT job_id, spec_json,
+                               COALESCE(finished_at, enqueued_at, created_at) AS term_ts
+                        FROM jobs
+                        WHERE state IN ({term_ph})
+                        ORDER BY term_ts DESC, job_id DESC
+                        LIMIT -1 OFFSET ?
+                    )
+                    WHERE term_ts < ?
+                    ORDER BY term_ts ASC, job_id ASC
+                    """,
+                    (*terminal_states, max_terminal_jobs, cap_cutoff),
+                )
+                if cap_rows:
+                    cand_rows.extend(cap_rows)
+
             pruned_ids: list[str] = []
+            seen_pruned: set[str] = set()
             cand_bundles: set[str] = set()
             for r in cand_rows:
                 jid = str(r["job_id"])
-                if jid in protected_ids:
+                if jid in protected_ids or jid in seen_pruned:
                     continue
+                seen_pruned.add(jid)
                 pruned_ids.append(jid)
                 bid = _extract_bundle_id(r["spec_json"])
                 if bid is not None:
@@ -3348,14 +5976,45 @@ class StateStore:
             orphan_bundles: list[str] = []
             if cand_bundles:
                 pruned_set = set(pruned_ids)
-                all_job_rows = fetch("SELECT job_id, spec_json FROM jobs", ())
                 still_referenced: set[str] = set()
-                for r in all_job_rows:
-                    if str(r["job_id"]) in pruned_set:
-                        continue
-                    bid = _extract_bundle_id(r["spec_json"])
-                    if bid is not None:
-                        still_referenced.add(bid)
+                cand_list = sorted(cand_bundles)
+                used_json_extract = True
+                for offset in range(0, len(cand_list), 500):
+                    chunk = cand_list[offset : offset + 500]
+                    c_ph = ",".join("?" for _ in chunk)
+                    try:
+                        ref_rows = fetch(
+                            f"""
+                            SELECT job_id, json_extract(spec_json, '$.bundle_id') AS bundle_id
+                            FROM jobs
+                            WHERE spec_json LIKE '%"bundle_id"%'
+                              AND json_extract(spec_json, '$.bundle_id') IN ({c_ph})
+                            """,
+                            tuple(chunk),
+                        )
+                        for r in ref_rows:
+                            if str(r["job_id"]) in pruned_set:
+                                continue
+                            bid = r["bundle_id"]
+                            if isinstance(bid, str) and bid.strip():
+                                still_referenced.add(bid)
+                    except sqlite3.OperationalError as exc:
+                        if not _is_json_extract_error(exc):
+                            raise
+                        used_json_extract = False
+                        still_referenced.clear()
+                        break
+                if not used_json_extract:
+                    all_job_rows = fetch(
+                        "SELECT job_id, spec_json FROM jobs WHERE spec_json LIKE '%\"bundle_id\"%'",
+                        (),
+                    )
+                    for r in all_job_rows:
+                        if str(r["job_id"]) in pruned_set:
+                            continue
+                        bid = _extract_bundle_id(r["spec_json"])
+                        if bid is not None:
+                            still_referenced.add(bid)
                 unreferenced = sorted(cand_bundles - still_referenced)
                 if unreferenced:
                     b_ph = ",".join("?" for _ in unreferenced)
@@ -3380,15 +6039,60 @@ class StateStore:
         if dry_run:
             pruned_job_ids, orphan_bundle_ids = _plan_candidates(self._read_execute)
         else:
-            with self._write_tx() as tx:
-                pruned_job_ids, orphan_bundle_ids = _plan_candidates(
-                    lambda sql, params: tx.execute(sql, params).fetchall()
+            has_expired = bool(
+                self._read_execute(
+                    f"""
+                    SELECT 1 FROM jobs
+                    WHERE finished_at IS NOT NULL
+                      AND finished_at < ?
+                      AND +state IN ({term_ph})
+                    LIMIT 1
+                    """,
+                    (cutoff, *terminal_states),
                 )
-                if pruned_job_ids:
-                    tx.executemany(
-                        "DELETE FROM jobs WHERE job_id = ?",
-                        [(jid,) for jid in pruned_job_ids],
+            )
+            if not has_expired:
+                has_expired = bool(
+                    self._read_execute(
+                        f"""
+                        SELECT 1 FROM jobs
+                        WHERE finished_at IS NULL
+                          AND state IN ({term_ph})
+                          AND COALESCE(enqueued_at, created_at) < ?
+                        LIMIT 1
+                        """,
+                        (*terminal_states, cutoff),
                     )
+                )
+            if not has_expired and max_terminal_jobs is not None:
+                has_expired = bool(
+                    self._read_execute(
+                        f"""
+                        SELECT 1 FROM (
+                            SELECT COALESCE(finished_at, enqueued_at, created_at) AS term_ts
+                            FROM jobs
+                            WHERE state IN ({term_ph})
+                            ORDER BY term_ts DESC, job_id DESC
+                            LIMIT -1 OFFSET ?
+                        )
+                        WHERE term_ts < ?
+                        LIMIT 1
+                        """,
+                        (*terminal_states, max_terminal_jobs, cap_cutoff),
+                    )
+                )
+            if not has_expired:
+                pruned_job_ids, orphan_bundle_ids = [], []
+            else:
+                with self._write_tx(job_changes=True) as tx:
+                    pruned_job_ids, orphan_bundle_ids = _plan_candidates(
+                        lambda sql, params: tx.execute(sql, params).fetchall()
+                    )
+                    if pruned_job_ids:
+                        tx.executemany(
+                            "DELETE FROM jobs WHERE job_id = ?",
+                            [(jid,) for jid in pruned_job_ids],
+                        )
 
         removed_files = 0
         freed_bytes = 0
@@ -3526,6 +6230,17 @@ class StateStore:
                                     pass
                         tx.execute("DELETE FROM bundles WHERE bundle_id = ?", (bid,))
 
+        from .stats import DEFAULT_STATS_RETENTION_SEC
+
+        pruned_stat_rollups = self.prune_old_stat_rollups(
+            max(age_sec, DEFAULT_STATS_RETENTION_SEC),
+            dry_run=dry_run,
+            now=ts,
+        )
+
+        if not dry_run and (pruned_job_ids or pruned_stat_rollups > 0):
+            self.maybe_checkpoint_and_vacuum(force_checkpoint=True)
+
         return {
             "dry_run": dry_run,
             "older_than_sec": age_sec,
@@ -3533,4 +6248,502 @@ class StateStore:
             "pruned_job_ids": pruned_job_ids,
             "removed_files": removed_files,
             "freed_bytes": freed_bytes,
+            "pruned_stat_rollups": pruned_stat_rollups,
         }
+
+    def maybe_checkpoint_and_vacuum(self, *, force_checkpoint: bool = False) -> dict[str, int]:
+        """Run non-blocking WAL PASSIVE checkpoint and bounded incremental_vacuum on file-backed DBs."""
+        out = {
+            "checkpoint_busy": 0,
+            "wal_frames": 0,
+            "checkpointed_frames": 0,
+            "incremental_vacuum": 0,
+        }
+        if self._is_memory or self._closed:
+            return out
+        wal_path = Path(f"{self.db_path}-wal")
+        wal_large = False
+        try:
+            wal_large = wal_path.exists() and wal_path.stat().st_size > _SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+        except OSError:
+            wal_large = False
+        if not force_checkpoint and not wal_large:
+            return out
+        try:
+            conn = self._get_conn()
+            with self._lock:
+                if self._closed:
+                    return out
+                cp = conn.execute("PRAGMA wal_checkpoint(PASSIVE);").fetchone()
+                if cp is not None:
+                    out["checkpoint_busy"] = int(cp[0])
+                    out["wal_frames"] = int(cp[1])
+                    out["checkpointed_frames"] = int(cp[2])
+                av = conn.execute("PRAGMA auto_vacuum;").fetchone()
+                if av is not None and int(av[0]) == 2:
+                    conn.execute("PRAGMA incremental_vacuum(512);")
+                    out["incremental_vacuum"] = 1
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+        return out
+
+    def compact_terminal_jobs(
+        self,
+        older_than_sec: float = DEFAULT_COMPACT_TERMINAL_AFTER_SEC,
+        *,
+        batch_limit: int | None = DEFAULT_COMPACT_BATCH_LIMIT,
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Compact aged terminal job payloads while preserving 100% history/stats/calibration parity.
+
+        Strips oversized inline ``cmd``/``env``/``preflight_cmd`` blobs (> 8 KB) and bulky
+        ``contender_samples`` arrays (plus redundant ``launch_assessment.contenders_seen`` copies)
+        while preserving ``command_calibration_signature``, ``_safe_job_label``, ``contenders_seen``,
+        ``timing_grade``, ``valid_row61``, ``swap_delta_mib``, and valid ``JobSpec``/``JobReceipt``
+        deserialization. Marks inspected rows via ``compacted_at`` so already-compacted rows are
+        never re-scanned on subsequent GC ticks.
+        """
+        if isinstance(older_than_sec, bool) or not isinstance(older_than_sec, (int, float)):
+            raise ValidationError("older_than_sec must be a finite number >= 0")
+        age_sec = float(older_than_sec)
+        if not math.isfinite(age_sec) or age_sec < 0.0:
+            raise ValidationError("older_than_sec must be a finite number >= 0")
+        if batch_limit is not None:
+            if isinstance(batch_limit, bool) or not isinstance(batch_limit, int) or batch_limit < 1:
+                raise ValidationError("batch_limit must be an integer >= 1 or None")
+        if not isinstance(dry_run, bool):
+            raise ValidationError("dry_run must be a boolean")
+
+        ts = float(now if now is not None else time.time())
+        cutoff = ts - age_sec
+        terminal_states = tuple(str(s) for s in TERMINAL_JOB_STATES)
+        term_ph = ",".join("?" for _ in terminal_states)
+
+        compacted_jobs = 0
+        scanned_jobs = 0
+        bytes_saved = 0
+        chunk_size = (
+            min(DEFAULT_COMPACT_BATCH_LIMIT, batch_limit)
+            if batch_limit is not None
+            else DEFAULT_COMPACT_BATCH_LIMIT
+        )
+
+        def _prepare_row(
+            row: sqlite3.Row,
+        ) -> tuple[str, str | None, str | None, str | None, bool, int]:
+            jid = str(row["job_id"])
+            queue_name = str(row["queue"] or "")
+            orig_spec_json: str = str(row["spec_json"] or "")
+            orig_receipt_json: str | None = (
+                str(row["receipt_json"]) if row["receipt_json"] is not None else None
+            )
+            orig_prior_json: str = str(row["prior_receipts_json"] or "[]")
+
+            new_spec_json: str | None = None
+            new_receipt_json: str | None = None
+            new_prior_json: str | None = None
+            row_changed = False
+            saved = 0
+
+            if orig_spec_json:
+                try:
+                    spec_d = json.loads(orig_spec_json)
+                    if isinstance(spec_d, Mapping):
+                        c_spec, spec_chg = _compact_spec_dict(spec_d, queue=queue_name)
+                        if spec_chg:
+                            cand_spec = json.dumps(
+                                c_spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                            )
+                            old_b = len(orig_spec_json.encode("utf-8"))
+                            new_b = len(cand_spec.encode("utf-8"))
+                            if new_b < old_b:
+                                new_spec_json = cand_spec
+                                saved += old_b - new_b
+                                row_changed = True
+                except (TypeError, ValueError, ValidationError):
+                    pass
+
+            if orig_receipt_json:
+                try:
+                    rec_d = json.loads(orig_receipt_json)
+                    if isinstance(rec_d, Mapping):
+                        c_rec, rec_chg = _compact_receipt_dict(rec_d, _allow_prior=True)
+                        if rec_chg:
+                            cand_rec = json.dumps(
+                                c_rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                            )
+                            old_b = len(orig_receipt_json.encode("utf-8"))
+                            new_b = len(cand_rec.encode("utf-8"))
+                            new_receipt_json = cand_rec
+                            saved += max(0, old_b - new_b)
+                            row_changed = True
+                except (TypeError, ValueError, ValidationError):
+                    pass
+
+            if orig_prior_json and orig_prior_json != "[]":
+                try:
+                    priors = json.loads(orig_prior_json)
+                    if isinstance(priors, list) and priors:
+                        new_priors: list[Any] = []
+                        priors_chg = False
+                        for item in priors:
+                            if isinstance(item, Mapping):
+                                c_item, item_chg = _compact_receipt_dict(item, _allow_prior=False)
+                                new_priors.append(c_item)
+                                priors_chg = priors_chg or item_chg
+                            else:
+                                new_priors.append(item)
+                        if priors_chg:
+                            cand_prior = json.dumps(
+                                new_priors, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                            )
+                            old_b = len(orig_prior_json.encode("utf-8"))
+                            new_b = len(cand_prior.encode("utf-8"))
+                            new_prior_json = cand_prior
+                            saved += max(0, old_b - new_b)
+                            row_changed = True
+                except (TypeError, ValueError, ValidationError):
+                    pass
+
+            return jid, new_spec_json, new_receipt_json, new_prior_json, row_changed, saved
+
+        fin_cursor: tuple[float, str] | None = None
+        null_cursor: tuple[float, str] | None = None
+        done_finished = False
+        remaining = batch_limit
+
+        while True:
+            take = chunk_size if remaining is None else min(chunk_size, remaining)
+            if take <= 0:
+                break
+
+            rows: list[sqlite3.Row] = []
+            if not done_finished:
+                if dry_run and fin_cursor is not None:
+                    rows = self._read_execute(
+                        f"""
+                        SELECT job_id, queue, spec_json, receipt_json, prior_receipts_json,
+                               finished_at AS sort_ts
+                        FROM jobs
+                        WHERE compacted_at IS NULL
+                          AND finished_at IS NOT NULL
+                          AND finished_at <= ?
+                          AND +state IN ({term_ph})
+                          AND (finished_at, job_id) > (?, ?)
+                        ORDER BY finished_at ASC, job_id ASC
+                        LIMIT ?
+                        """,
+                        (cutoff, *terminal_states, fin_cursor[0], fin_cursor[1], take),
+                    )
+                else:
+                    rows = self._read_execute(
+                        f"""
+                        SELECT job_id, queue, spec_json, receipt_json, prior_receipts_json,
+                               finished_at AS sort_ts
+                        FROM jobs
+                        WHERE compacted_at IS NULL
+                          AND finished_at IS NOT NULL
+                          AND finished_at <= ?
+                          AND +state IN ({term_ph})
+                        ORDER BY finished_at ASC, job_id ASC
+                        LIMIT ?
+                        """,
+                        (cutoff, *terminal_states, take),
+                    )
+                if dry_run and rows:
+                    fin_cursor = (float(rows[-1]["sort_ts"]), str(rows[-1]["job_id"]))
+                if len(rows) < take:
+                    done_finished = True
+
+            if not rows:
+                # Also sweep rare legacy terminal rows whose finished_at is NULL.
+                if dry_run and null_cursor is not None:
+                    rows = self._read_execute(
+                        f"""
+                        SELECT job_id, queue, spec_json, receipt_json, prior_receipts_json,
+                               COALESCE(enqueued_at, created_at) AS sort_ts
+                        FROM jobs
+                        WHERE compacted_at IS NULL
+                          AND finished_at IS NULL
+                          AND state IN ({term_ph})
+                          AND COALESCE(enqueued_at, created_at) <= ?
+                          AND (COALESCE(enqueued_at, created_at), job_id) > (?, ?)
+                        ORDER BY COALESCE(enqueued_at, created_at) ASC, job_id ASC
+                        LIMIT ?
+                        """,
+                        (*terminal_states, cutoff, null_cursor[0], null_cursor[1], take),
+                    )
+                else:
+                    rows = self._read_execute(
+                        f"""
+                        SELECT job_id, queue, spec_json, receipt_json, prior_receipts_json,
+                               COALESCE(enqueued_at, created_at) AS sort_ts
+                        FROM jobs
+                        WHERE compacted_at IS NULL
+                          AND finished_at IS NULL
+                          AND state IN ({term_ph})
+                          AND COALESCE(enqueued_at, created_at) <= ?
+                        ORDER BY COALESCE(enqueued_at, created_at) ASC, job_id ASC
+                        LIMIT ?
+                        """,
+                        (*terminal_states, cutoff, take),
+                    )
+                if not rows:
+                    break
+                if dry_run:
+                    null_cursor = (float(rows[-1]["sort_ts"]), str(rows[-1]["job_id"]))
+
+            # Compute compacted payloads OUTSIDE self._lock so JSON parsing never stalls heartbeats/claims.
+            prepared = [_prepare_row(r) for r in rows]
+            if dry_run:
+                for _, _, _, _, row_changed, saved in prepared:
+                    scanned_jobs += 1
+                    if row_changed:
+                        compacted_jobs += 1
+                        bytes_saved += saved
+            else:
+                chunk_updated = 0
+                with self._write_tx() as tx:
+                    for jid, new_spec, new_rec, new_prior, row_changed, saved in prepared:
+                        if row_changed:
+                            set_parts = ["compacted_at = ?"]
+                            params: list[Any] = [ts]
+                            if new_spec is not None:
+                                set_parts.append("spec_json = ?")
+                                params.append(new_spec)
+                            if new_rec is not None:
+                                set_parts.append("receipt_json = ?")
+                                params.append(new_rec)
+                            if new_prior is not None:
+                                set_parts.append("prior_receipts_json = ?")
+                                params.append(new_prior)
+                            params.extend([jid, *terminal_states])
+                            cur = tx.execute(
+                                f"UPDATE jobs SET {', '.join(set_parts)} "
+                                f"WHERE job_id = ? AND compacted_at IS NULL AND state IN ({term_ph})",
+                                tuple(params),
+                            )
+                        else:
+                            cur = tx.execute(
+                                f"UPDATE jobs SET compacted_at = ? "
+                                f"WHERE job_id = ? AND compacted_at IS NULL AND state IN ({term_ph})",
+                                (ts, jid, *terminal_states),
+                            )
+                        if int(cur.rowcount or 0) > 0:
+                            chunk_updated += 1
+                            scanned_jobs += 1
+                            if row_changed:
+                                compacted_jobs += 1
+                                bytes_saved += saved
+                if chunk_updated == 0:
+                    break
+
+            if remaining is not None:
+                remaining -= len(rows)
+                if remaining <= 0:
+                    break
+
+        return {
+            "dry_run": dry_run,
+            "older_than_sec": age_sec,
+            "compacted_jobs": compacted_jobs,
+            "scanned_jobs": scanned_jobs,
+            "bytes_saved": bytes_saved,
+        }
+
+    def _count_active_jobs_locked(self, conn: sqlite3.Connection) -> int:
+        terminal_states = tuple(str(s) for s in TERMINAL_JOB_STATES)
+        term_ph = ",".join("?" for _ in terminal_states)
+        cur = conn.execute(
+            f"""
+            SELECT COUNT(*) AS c
+            FROM jobs
+            WHERE state NOT IN ({term_ph})
+               OR paused != 0
+               OR lease_expires_at IS NOT NULL
+            """,
+            terminal_states,
+        )
+        try:
+            row = cur.fetchone()
+            return int(row["c"]) if row is not None else 0
+        finally:
+            cur.close()
+
+    def _db_files_size_bytes(self) -> int:
+        if self._is_memory:
+            return 0
+        db_file = Path(self.db_path)
+        total = 0
+        for candidate in (
+            db_file,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            try:
+                total += int(candidate.stat().st_size)
+            except OSError:
+                pass
+        return total
+
+    def check_vacuum_preflight(self) -> dict[str, Any]:
+        """Verify 0 active jobs and >= 3x DB size free disk space under ``self._lock``."""
+        import shutil
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("StateStore is closed")
+            if self._tx_depth > 0:
+                raise ConflictError(
+                    "cannot vacuum queue database while a write transaction is active",
+                    details={"reason": "transaction_active"},
+                )
+            conn = self._get_conn()
+            active_jobs = self._count_active_jobs_locked(conn)
+            if active_jobs > 0:
+                raise ConflictError(
+                    f"cannot vacuum queue database while {active_jobs} active job(s) exist",
+                    details={"reason": "active_jobs", "active_jobs": active_jobs},
+                )
+            db_bytes = self._db_files_size_bytes()
+            if not self._is_memory:
+                db_parent = Path(self.db_path).parent
+                try:
+                    usage = shutil.disk_usage(db_parent)
+                except OSError as exc:
+                    raise ConflictError(
+                        f"cannot vacuum queue database: unable to inspect free disk space ({exc})",
+                        details={"reason": "disk_usage_unavailable"},
+                    ) from exc
+                free_bytes = int(usage.free)
+                required_bytes = 3 * db_bytes
+                if free_bytes < required_bytes:
+                    raise ConflictError(
+                        f"cannot vacuum queue database: insufficient free disk space "
+                        f"({free_bytes}B free < {required_bytes}B required for 3x db_size={db_bytes}B)",
+                        details={
+                            "reason": "insufficient_disk_space",
+                            "free_bytes": free_bytes,
+                            "required_free_bytes": required_bytes,
+                            "db_size_bytes": db_bytes,
+                        },
+                    )
+            cur = conn.execute("PRAGMA auto_vacuum;")
+            try:
+                av_row = cur.fetchone()
+                av_code = int(av_row[0]) if av_row is not None else 0
+            finally:
+                cur.close()
+            return {
+                "db_bytes": db_bytes,
+                "auto_vacuum": av_code,
+                "auto_vacuum_mode": _auto_vacuum_mode_name(av_code),
+            }
+
+    def vacuum_if_idle(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Opt-in safe idle SQLite ``VACUUM`` with legacy ``auto_vacuum=0 -> INCREMENTAL`` migration.
+
+        Fails closed with ``ConflictError`` (HTTP 409) when ANY active/paused/leased job exists,
+        when free disk space on ``db_path.parent`` is ``< 3 * db_size`` (main + ``-wal`` + ``-shm``),
+        or when SQLite reports persistent lock/busy contention.
+        """
+        if not isinstance(dry_run, bool):
+            raise ValidationError("dry_run must be a boolean")
+
+        with self._lock:
+            preflight = self.check_vacuum_preflight()
+            db_bytes_before = int(preflight["db_bytes"])
+            av_before = int(preflight["auto_vacuum"])
+            if dry_run:
+                return {
+                    "vacuumed": False,
+                    "db_bytes_before": db_bytes_before,
+                    "db_bytes_after": db_bytes_before,
+                    "auto_vacuum_before": av_before,
+                    "auto_vacuum_after": av_before,
+                    "auto_vacuum_mode": _auto_vacuum_mode_name(av_before),
+                }
+
+            conn = self._get_conn()
+            if conn.in_transaction:
+                raise ConflictError(
+                    "cannot vacuum queue database while a SQLite transaction is open",
+                    details={"reason": "transaction_active"},
+                )
+
+            def _exec_with_retry(
+                sql: str,
+                *,
+                max_attempts: int = 6,
+                budget_sec: float = 3.0,
+            ) -> None:
+                deadline = time.monotonic() + budget_sec
+                for attempt in range(max_attempts):
+                    try:
+                        cur = conn.execute(sql)
+                        try:
+                            cur.fetchall()
+                        finally:
+                            cur.close()
+                        return
+                    except sqlite3.OperationalError as exc:
+                        if (
+                            _is_busy_error(exc)
+                            and attempt + 1 < max_attempts
+                            and time.monotonic() < deadline
+                        ):
+                            time.sleep(min(0.1, 0.01 * (attempt + 1)))
+                            continue
+                        if _is_busy_error(exc):
+                            raise ConflictError(
+                                f"cannot vacuum queue database: database is busy ({exc})",
+                                details={"reason": "database_busy"},
+                            ) from exc
+                        raise
+
+            if not self._is_memory:
+                _exec_with_retry("PRAGMA wal_checkpoint(TRUNCATE);")
+
+            switched_auto_vacuum = False
+            try:
+                if not self._is_memory and av_before == 0:
+                    _exec_with_retry("PRAGMA auto_vacuum = INCREMENTAL;")
+                    switched_auto_vacuum = True
+                _exec_with_retry("VACUUM;")
+            except BaseException:
+                if switched_auto_vacuum:
+                    try:
+                        cur = conn.execute("PRAGMA auto_vacuum = NONE;")
+                        cur.close()
+                    except sqlite3.Error:
+                        pass
+                raise
+
+            if not self._is_memory:
+                try:
+                    _exec_with_retry("PRAGMA wal_checkpoint(TRUNCATE);")
+                except ConflictError:
+                    # VACUUM already completed; best-effort passive checkpoint if a reader is active.
+                    try:
+                        cur = conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                        cur.close()
+                    except sqlite3.Error:
+                        pass
+
+            cur = conn.execute("PRAGMA auto_vacuum;")
+            try:
+                av_row = cur.fetchone()
+                av_after = int(av_row[0]) if av_row is not None else av_before
+            finally:
+                cur.close()
+            db_bytes_after = self._db_files_size_bytes()
+            return {
+                "vacuumed": True,
+                "db_bytes_before": db_bytes_before,
+                "db_bytes_after": db_bytes_after,
+                "auto_vacuum_before": av_before,
+                "auto_vacuum_after": av_after,
+                "auto_vacuum_mode": _auto_vacuum_mode_name(av_after),
+            }

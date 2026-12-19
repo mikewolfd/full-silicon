@@ -1332,25 +1332,33 @@ void fs_ar_adaptive_maxsim_fp16_topk(
 // 5. Part B: Uncached F_NOCACHE / Cross-Query Pooled NVMe & Cold-Mmap rerank.f16
 // =========================================================================
 __attribute__((visibility("default")))
-int fs_ar_disk_open_nocache(const char* path) {
-    if (path == nullptr) return -1;
-#if defined(__APPLE__)
-    const int fd = ::open(path, O_RDONLY);
+int fs_ar_disk_configure_nocache(int fd) {
     if (fd < 0) return -1;
+#if defined(__APPLE__)
     if (::fcntl(fd, F_NOCACHE, 1) < 0) {
-        ::close(fd);
         return -2;
     }
     (void)::fcntl(fd, F_RDAHEAD, 0);
-    return fd;
+    return 0;
 #elif defined(__linux__)
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+__attribute__((visibility("default")))
+int fs_ar_disk_open_nocache(const char* path) {
+    if (path == nullptr) return -1;
     const int fd = ::open(path, O_RDONLY);
     if (fd < 0) return -1;
-    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    const int rc = fs_ar_disk_configure_nocache(fd);
+    if (rc < 0) {
+        ::close(fd);
+        return rc;
+    }
     return fd;
-#else
-    return ::open(path, O_RDONLY);
-#endif
 }
 
 __attribute__((visibility("default")))
@@ -1893,6 +1901,9 @@ def _bind_adaptive_rescore_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.fs_ar_adaptive_maxsim_fp16_topk.restype = None
 
+    lib.fs_ar_disk_configure_nocache.argtypes = [c_i]
+    lib.fs_ar_disk_configure_nocache.restype = c_i
+
     lib.fs_ar_disk_open_nocache.argtypes = [ctypes.c_char_p]
     lib.fs_ar_disk_open_nocache.restype = c_i
 
@@ -1939,6 +1950,9 @@ def get_adaptive_rescore_lib(
 
     candidates = [resolved] if resolved == "portable_cpp" else [resolved, "portable_cpp"]
     for cand in candidates:
+        cached = _LIB_CACHE.get(cand)
+        if cached is not None:
+            return cand, cached
         with _LIB_LOCK:
             if cand in _LIB_CACHE:
                 cached = _LIB_CACHE[cand]
@@ -2720,6 +2734,41 @@ def adaptive_dense_fp16_rerank_fast(
     return out_i, out_s
 
 
+def close_handles(*handles: Any) -> None:
+    """Close ``handles`` in order, closing every one even when an earlier close raises.
+
+    ``None`` and plain ``bytes`` are skipped, ``memoryview`` entries are released and anything else
+    is ``.close()``d. Every handle must be idempotent to close and own its descriptor (file objects,
+    ``mmap``s, readers), never a raw ``int`` fd: callers keep their references until this returns, so
+    an interrupted teardown can simply be retried, and an abandoned one is reclaimed by GC.
+    ``BufferError`` from a ``memoryview`` or ``mmap`` with a live external export is ignored: the
+    export keeps that mapping valid and its private descriptor is freed when the export is dropped.
+    Any other exception, including ``KeyboardInterrupt``, is re-raised after the remaining handles
+    are closed (the first one wins). The mmap readers across ``fast_search`` share this helper; it
+    lives in this low-level module because ``vpack`` and ``ivf`` already load it and the text/sparse
+    readers can import it without a cycle.
+    """
+    first: BaseException | None = None
+    for handle in handles:
+        if handle is None or isinstance(handle, bytes):
+            continue
+        try:
+            if isinstance(handle, memoryview):
+                handle.release()
+            else:
+                handle.close()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below after the remaining closes
+            if isinstance(exc, BufferError) and isinstance(handle, (memoryview, mmap.mmap)):
+                continue
+            if first is None:
+                first = exc
+    if first is not None:
+        try:
+            raise first
+        finally:
+            first = None  # break the frame <-> traceback cycle that would pin closed handles
+
+
 class AdaptiveDiskRerankStore:
     """Uncached NVMe ``F_NOCACHE`` / cold-mmap ``rerank.f16`` store with cross-query pooled wave I/O.
 
@@ -2782,42 +2831,45 @@ class AdaptiveDiskRerankStore:
         self.mode: DiskRerankMode = mode
         self.cpu_backend: CpuBackendMode = cpu_backend
         self.is_nocache: bool = False
-        self._fd: int = -1
+        self._fd: int = -1  # borrowed from ``_fd_file`` for ``pread`` and the native wave engine
+        self._fd_file: Any | None = None
         self._file: Any | None = None
         self._mm: mmap.mmap | None = None
         self._mm_view: np.ndarray | None = None
         self._closed: bool = False
 
-        if mode == "nocache_pread":
-            _, lib = get_adaptive_rescore_lib(cpu_backend=cpu_backend)
-            if lib is not None:
-                fd = int(lib.fs_ar_disk_open_nocache(os.fsencode(resolved)))
-                if fd >= 0:
-                    self._fd = fd
+        try:
+            if mode == "nocache_pread":
+                # Resolve the native backend before opening, then open directly into an owning
+                # FileIO before applying native cache hints: builtin open() assigns FileIO.fd
+                # inside C with no Python window between open(2) and ownership transfer, so any
+                # interrupt at c_call/c_return leaves 0 leaked fds.
+                _, lib = get_adaptive_rescore_lib(cpu_backend=cpu_backend)
+                self._fd_file = open(resolved, "rb", buffering=0)
+                self._fd = self._fd_file.fileno()
+                if lib is not None and int(lib.fs_ar_disk_configure_nocache(self._fd)) == 0:
                     self.is_nocache = os.uname().sysname == "Darwin"
                 else:
-                    # Fallback cleanly if filesystem does not support F_NOCACHE
-                    self._fd = os.open(resolved, os.O_RDONLY)
                     self.is_nocache = False
             else:
-                self._fd = os.open(resolved, os.O_RDONLY)
-                self.is_nocache = False
-        else:
-            self._file = resolved.open("rb")
-            if eff_n > 0:
-                self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
-                madv = getattr(mmap, "MADV_RANDOM", None)
-                if madv is not None and hasattr(self._mm, "madvise"):
-                    with contextlib.suppress(OSError, ValueError):
-                        self._mm.madvise(madv)
-                self._mm_view = np.frombuffer(
-                    self._mm,
-                    dtype=np.float16,
-                    count=eff_n * self.dim,
-                    offset=self.data_offset,
-                ).reshape(eff_n, self.dim)
-            else:
-                self._mm_view = np.empty((0, self.dim), dtype=np.float16)
+                self._file = resolved.open("rb")
+                if eff_n > 0:
+                    self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+                    madv = getattr(mmap, "MADV_RANDOM", None)
+                    if madv is not None and hasattr(self._mm, "madvise"):
+                        with contextlib.suppress(OSError, ValueError):
+                            self._mm.madvise(madv)
+                    self._mm_view = np.frombuffer(
+                        self._mm,
+                        dtype=np.float16,
+                        count=eff_n * self.dim,
+                        offset=self.data_offset,
+                    ).reshape(eff_n, self.dim)
+                else:
+                    self._mm_view = np.empty((0, self.dim), dtype=np.float16)
+        except BaseException:
+            self.close()
+            raise
 
     @classmethod
     def write_fp16(
@@ -2875,22 +2927,16 @@ class AdaptiveDiskRerankStore:
             raise
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        """Close the store; idempotent, and safe to retry after an interrupted close."""
+        self._closed = True  # refuse reads first; the handles stay owned until they are closed
+        self._fd = -1
         self._mm_view = None
-        if self._mm is not None:
-            with contextlib.suppress(BufferError):
-                self._mm.close()
-            self._mm = None
-        if self._file is not None:
-            self._file.close()
-            self._file = None
-        if self._fd >= 0:
-            fd = self._fd
-            self._fd = -1
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        close_handles(
+            getattr(self, "_mm", None),
+            getattr(self, "_file", None),
+            getattr(self, "_fd_file", None),
+        )
+        self._mm = self._file = self._fd_file = None
 
     def __enter__(self) -> AdaptiveDiskRerankStore:
         return self
@@ -3219,6 +3265,7 @@ __all__ = [
     "adaptive_grouped9_rerank_fast",
     "adaptive_maxsim_fp16_rerank_fast",
     "adaptive_packed10_rerank_fast",
+    "close_handles",
     "compute_pq4d_sigma_u8",
     "get_adaptive_rescore_lib",
     "is_adaptive_rescore_eligible",

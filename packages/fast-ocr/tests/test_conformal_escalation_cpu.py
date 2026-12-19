@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for Split-Conformal Risk Control (`Split-CRC`) OvisOCR3 escalation."""
+"""Pure-CPU unit tests for `fs-m03c` Split-Conformal Risk Control (`Split-CRC`) OvisOCR3 escalation."""
 
 from __future__ import annotations
 
@@ -458,11 +458,60 @@ def test_cli_flags_max_error_rate_and_conformal_calibration_cpu(tmp_path: Path) 
     assert ocr_custom.conformal_escalation_rule.threshold == -4.0
     assert ocr_custom.conformal_escalation_rule.min_window_margin_cutoff == 4.0
 
-    # Invalid --max-error-rate values rejected cleanly with SystemExit(2)
-    for bad in ("0", "0.0", "-0.05", "1", "1.0", "1.5", "nan", "inf", "-inf", "abc"):
+    # Non-positive / non-finite / malformed --max-error-rate values rejected at parse time with SystemExit(2)
+    for bad in ("0", "0.0", "-0.05", "nan", "inf", "-inf", "abc"):
         with pytest.raises(SystemExit) as exc_info:
             parser.parse_args(["run", "doc.png", "--max-error-rate", bad])
         assert exc_info.value.code == 2
+
+    # Values >= 1.0 without --conformal-calibration (built-in bound_b=1.0) rejected by cli_main / _build_ocr_from_args
+    for bad_unit in ("1", "1.0", "1.5"):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["run", "doc.png", "--max-error-rate", bad_unit])
+        assert exc_info.value.code == 2
+        with pytest.raises(ValueError, match="--max-error-rate"):
+            _build_ocr_from_args(parser.parse_args(["run", "doc.png", "--max-error-rate", bad_unit]))
+
+    # Dimensional --max-error-rate in (1.0, bound_b) passes cleanly with custom --conformal-calibration JSON
+    dim_path = tmp_path / "custom_b25.json"
+    ConformalCalibrationDataset(
+        model="custom-b25",
+        bound_b=2.5,
+        min_window_margins=tuple(12.0 - 0.1 * i for i in range(40)),
+        losses=tuple(0.0 if i < 30 else 2.5 for i in range(40)),
+    ).save_json(dim_path)
+    args_dim = parser.parse_args(
+        [
+            "run",
+            "doc.png",
+            "--max-error-rate",
+            "1.5",
+            "--conformal-calibration",
+            str(dim_path),
+            "--conformal-guarantee",
+            "score_sdr_ebh",
+        ]
+    )
+    ocr_dim = _build_ocr_from_args(args_dim)
+    assert ocr_dim.conformal_escalation_rule is not None
+    assert ocr_dim.conformal_escalation_rule.guarantee_type == "score_sdr_ebh"
+    assert ocr_dim.conformal_escalation_rule.alpha == pytest.approx(1.5)
+    assert ocr_dim.conformal_escalation_rule.bound_b == pytest.approx(2.5)
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        _build_ocr_from_args(
+            parser.parse_args(
+                [
+                    "run",
+                    "doc.png",
+                    "--max-error-rate",
+                    "2.5",
+                    "--conformal-calibration",
+                    str(dim_path),
+                    "--conformal-guarantee",
+                    "score_sdr_ebh",
+                ]
+            )
+        )
 
     # --conformal-calibration without --max-error-rate rejected cleanly
     with pytest.raises(SystemExit) as exc_info:
@@ -916,7 +965,7 @@ def test_parquet_resume_run_config_and_cli_help_conformal_hardening_cpu(tmp_path
 
 
 def test_pac_parity_with_fast_shared_croq_and_n64_fail_closed_warnings_cpu() -> None:
-    """PAC RCPS/DKW match `fast_shared.croq` bit-for-bit, expose `risk_semantics`/`empirical_conditional_risk`, and fail closed on N=64."""
+    """`fs-dm3b`: PAC RCPS/DKW match `fast_shared.croq` bit-for-bit, expose `risk_semantics`/`empirical_conditional_risk`, and fail closed on N=64."""
     import random
 
     ds = DEFAULT_OVISOCR3_X4V_CALIBRATION
@@ -1597,13 +1646,17 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
         "sys.modules['_ce_probe'] = mod\n"
         "spec.loader.exec_module(mod)\n"
         "assert 'mlx' not in sys.modules and 'numpy' not in sys.modules and 'fast_shared' not in sys.modules\n"
-        "for gt in ('marginal_split_crc', 'pac_conditional_rcps', 'pac_conditional_dkw'):\n"
-        "    mod.calibrate_conformal_escalation(0.10, guarantee_type=gt, delta=0.05, warn=False)\n"
+        "for gt in ('marginal_split_crc', 'pac_conditional_rcps', 'pac_conditional_dkw', 'score_sdr_ebh'):\n"
+        "    r_mod = mod.calibrate_conformal_escalation(0.10, guarantee_type=gt, delta=0.05, warn=False)\n"
+        "    if gt == 'score_sdr_ebh':\n"
+        "        r_mod.evaluate_batch_margins([10.5, 9.8, 3.0, None])\n"
         "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules\n"
         f"sys.path.insert(0, {str(src_dir)!r})\n"
         "from fast_ocr.conformal_escalation import calibrate_conformal_escalation\n"
-        "for gt in ('marginal_split_crc', 'pac_conditional_rcps', 'pac_conditional_dkw'):\n"
-        "    calibrate_conformal_escalation(0.10, guarantee_type=gt, delta=0.05, warn=False)\n"
+        "for gt in ('marginal_split_crc', 'pac_conditional_rcps', 'pac_conditional_dkw', 'score_sdr_ebh'):\n"
+        "    r_ocr = calibrate_conformal_escalation(0.10, guarantee_type=gt, delta=0.05, warn=False)\n"
+        "    if gt == 'score_sdr_ebh':\n"
+        "        r_ocr.evaluate_batch_margins([10.5, 9.8, 3.0, None])\n"
         "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules\n"
     )
     proc = subprocess.run([sys.executable, "-B", "-c", sub_code], capture_output=True, text=True)
@@ -1648,22 +1701,29 @@ def test_round1_review_p2_hardening_is_binary_subnormal_neg_ntokens_and_dpi_pac_
     with pytest.raises(ValueError, match="is_binary"):
         ds_bin.calibrate(0.10, guarantee_type="pac_conditional_rcps", is_binary=1, warn=False)  # type: ignore[arg-type]
 
-    # P2-2: Dedicated `subnormal_delta_underflow` warning (even when alpha >= bound_b makes min_n_required == 1 <= n_cal!)
+    # P2-2: Dedicated `subnormal_delta_underflow` warning (even when valid 0 < alpha < bound_b yields min_n_required <= n_cal!)
     sub = math.nextafter(0.0, 1.0)
     ds_small_b = ConformalCalibrationDataset(
         model="small-b",
-        min_window_margins=(9.0, 8.0, 7.0),
-        losses=(0.0, 0.0, 0.0),
+        min_window_margins=tuple(10.0 - 0.1 * i for i in range(25)),
+        losses=tuple(0.0 for _ in range(25)),
         bound_b=0.05,
     )
-    with pytest.warns(UserWarning, match="underflowed"):
-        r_sub = ds_small_b.calibrate(
+    # Dimensional alpha >= bound_b MUST be rejected fail-closed!
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        ds_small_b.calibrate(
             0.10, guarantee_type="pac_conditional_rcps", delta=sub, grid_size=8, is_binary=False, warn=True
         )
+    alpha_near_b = math.nextafter(0.05, 0.0)
+    with pytest.warns(UserWarning, match="underflowed"):
+        r_sub = ds_small_b.calibrate(
+            alpha_near_b, guarantee_type="pac_conditional_rcps", delta=sub, grid_size=8, is_binary=False, warn=True
+        )
     assert r_sub.feasible is False and r_sub.escalate_all is True
+    assert r_sub.min_n_required is not None and r_sub.min_n_required <= ds_small_b.n_cal
     assert r_sub.calibration.ucb_bound == "hoeffding_kl"
     assert [w["code"] for w in r_sub.warnings] == ["subnormal_delta_underflow"]
-    assert "requires at least min_n_required=1" not in r_sub.warnings[0]["message"]
+    assert "requires at least min_n_required=" not in r_sub.warnings[0]["message"]
     json.dumps(r_sub.summary_dict(), allow_nan=False)
 
     # Subnormal underflow with is_binary=True on continuous losses still fails closed with ValueError
@@ -1868,3 +1928,644 @@ def test_round2_review_edge_cases_huge_grid_size1_is_binary_and_ocr_parquet_help
     assert man["config"]["conformal_guarantee"] == "pac_conditional_rcps"
     assert man["config"]["conformal_delta"] == pytest.approx(0.02)
     assert man["config"]["conformal_grid_size"] == 4
+
+
+def test_dimensional_alpha_bound_b_validation_and_scale_invariance_cpu() -> None:
+    """`fs-f47d` Part B: `validate_target_unescalated_risk` enforces exact `0 < alpha < bound_b` with subnormal `Fraction` fallback."""
+    # Direct dimensional validation
+    assert validate_target_unescalated_risk(1.5, bound_b=2.5) == pytest.approx(1.5)
+    assert validate_target_unescalated_risk(0.10) == pytest.approx(0.10)
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        validate_target_unescalated_risk(2.5, bound_b=2.5)
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        validate_target_unescalated_risk(2.6, bound_b=2.5)
+    # Default bound_b=1.0 stays 100% backward compatible
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        validate_target_unescalated_risk(1.5)
+
+    # Subnormal < 1e-290 exact Fraction fallback
+    assert validate_target_unescalated_risk(5e-321, bound_b=1e-320) == 5e-321
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        validate_target_unescalated_risk(1e-320, bound_b=1e-320)
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        validate_target_unescalated_risk(2e-320, bound_b=1e-320)
+    for bad_b in (0.0, -1.0, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError, match="bound_b"):
+            validate_target_unescalated_risk(0.1, bound_b=bad_b)  # type: ignore[arg-type]
+
+    # Calibration against dataset.bound_b across all 4 guarantee modes
+    mwms = tuple(12.0 - 0.1 * i for i in range(60))
+    unit_losses = tuple(0.0 if i < 45 else 1.0 for i in range(60))
+    scaled_losses = tuple(2.5 * lv for lv in unit_losses)
+    ds_unit = ConformalCalibrationDataset(model="dim-unit", min_window_margins=mwms, losses=unit_losses, bound_b=1.0)
+    ds_scaled = ConformalCalibrationDataset(
+        model="dim-scaled", min_window_margins=mwms, losses=scaled_losses, bound_b=2.5
+    )
+
+    for gt in VALID_CONFORMAL_GUARANTEE_TYPES:
+        r_ok = ds_scaled.calibrate(1.5, guarantee_type=gt, warn=False)
+        assert r_ok.alpha == pytest.approx(1.5)
+        assert r_ok.bound_b == pytest.approx(2.5)
+        with pytest.raises(ValueError, match="target_unescalated_risk"):
+            ds_scaled.calibrate(2.5, guarantee_type=gt, warn=False)
+        with pytest.raises(ValueError, match="target_unescalated_risk"):
+            ds_scaled.calibrate(3.0, guarantee_type=gt, warn=False)
+
+    # Scale invariance for score_sdr_ebh: (alpha=0.15, B=1.0) == (alpha=0.375, B=2.5)
+    test_mwms = [11.2, 10.4, 9.6, 8.8, 7.9, 6.5, 5.2, 3.0]
+    r_u = ds_unit.calibrate(0.15, guarantee_type="score_sdr_ebh", warn=False)
+    r_s = ds_scaled.calibrate(0.375, guarantee_type="score_sdr_ebh", warn=False)
+    esc_u, sdr_u = r_u.evaluate_batch_margins(test_mwms)
+    esc_s, sdr_s = r_s.evaluate_batch_margins(test_mwms)
+    assert sdr_u is not None and sdr_s is not None
+    assert esc_u == esc_s
+    assert sdr_u.selected_indices == sdr_s.selected_indices
+    assert sdr_s.n_selected > 0
+
+
+def test_score_sdr_ebh_roundtrip_aliases_fail_closed_m1_and_cli_rejection_cpu() -> None:
+    """`fs-f47d` Part B: `score_sdr_ebh` JSON round-trip, aliases, fail-closed edges, `m = 1` parity, and pipeline/CLI delta rejection."""
+    import numpy as np
+    from fast_ocr.conformal_escalation import ConformalEscalationRule, ScoreSDRCalibration
+    from fast_shared._selective_risk import select_batch_score_sdr
+
+    # 1. Guarantee aliases normalize cleanly
+    assert validate_conformal_guarantee_type("score_sdr_ebh") == "score_sdr_ebh"
+    assert validate_conformal_guarantee_type("score_sdr") == "score_sdr_ebh"
+    assert validate_conformal_guarantee_type("ebh") == "score_sdr_ebh"
+    assert validate_conformal_guarantee_type("split_crc") == "marginal_split_crc"
+
+    ds = DEFAULT_OVISOCR3_X4V_CALIBRATION
+    rule = calibrate_conformal_escalation(0.15, calibration=ds, guarantee_type="score_sdr", warn=False)
+    assert rule.guarantee_type == "score_sdr_ebh"
+    assert isinstance(rule.calibration, ScoreSDRCalibration)
+    assert rule.delta is None
+    assert rule.grid_size is None
+    assert rule.pac_valid is False
+    assert rule.feasible is True
+    assert rule.threshold_kind == "batch_adaptive"
+    assert rule.threshold is None
+    assert rule.finite_min_window_margin_cutoff is None
+    assert rule.escalate_all is False
+    assert rule.escalate_none is False
+    assert rule.risk_semantics == "expected_batch_selective_deployment_risk_le_alpha"
+
+    # 2. Lossless RFC 8259 JSON round-trip (to_dict / from_dict / to_json / from_json) across ALL 4 modes
+    for gt in VALID_CONFORMAL_GUARANTEE_TYPES:
+        r_gt = ds.calibrate(0.15, guarantee_type=gt, delta=0.05, grid_size=8, warn=False)
+        raw_json = r_gt.to_json()
+        assert "NaN" not in raw_json and "Infinity" not in raw_json
+        reloaded = ConformalEscalationRule.from_json(raw_json)
+        assert reloaded == r_gt
+        assert ConformalEscalationRule.from_dict(r_gt.to_dict()) == r_gt
+
+    # Infeasible score_sdr_ebh also round-trips cleanly and escalates all
+    r_infeas = ds.calibrate(0.01, guarantee_type="score_sdr_ebh", warn=False)
+    assert r_infeas.feasible is False and r_infeas.escalate_all is True
+    assert r_infeas.threshold_kind == "neg_inf" and r_infeas.min_window_margin_cutoff == float("inf")
+    assert ConformalEscalationRule.from_json(r_infeas.to_json()) == r_infeas
+    assert r_infeas.should_escalate_margin(12.0) is True
+    dec_inf = r_infeas.evaluate_result(_make_result(0, "p0", min_window_margin=12.0))
+    assert dec_inf.evaluated is True and dec_inf.should_escalate is True
+    assert "escalate_all" in dec_inf.reason
+    json.dumps(dec_inf.to_dict(), allow_nan=False)
+
+    # Tampered ScoreSDRCalibration JSON rejected fail-closed
+    bad_payload = r_infeas.to_dict()
+    bad_payload["calibration"]["feasible"] = True
+    with pytest.raises(ValueError, match="feasible"):
+        ConformalEscalationRule.from_dict(bad_payload)
+
+    # 3. Fail-closed on None / NaN / +inf / -inf / missing metadata / invalid n_tokens / truncation / bool
+    for bad_m in (None, float("nan"), float("inf"), float("-inf")):
+        assert rule.should_escalate_margin(bad_m) is True
+        dec = rule.evaluate_result(_make_result(0, "bad", min_window_margin=bad_m))
+        assert dec.evaluated is True and dec.should_escalate is True
+        assert dec.e_value == 0.0
+        json.dumps(dec.to_dict(), allow_nan=False)
+    for bool_v in (True, False, np.bool_(True)):
+        with pytest.raises(ValueError, match="bool"):
+            rule.should_escalate_margin(bool_v)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="bool"):
+            rule.evaluate_batch_margins([10.5, bool_v])  # type: ignore[list-item]
+    assert rule.evaluate_result(_make_result(0, "no_conf", include_conf=False)).should_escalate is True
+    assert rule.evaluate_result(_make_result(1, "len", min_window_margin=11.5, finish_reason="length")).should_escalate is True
+    assert rule.evaluate_result(_make_result(2, "loop", min_window_margin=11.5, finish_reason="loop")).should_escalate is True
+    assert rule.evaluate_result(_make_result(3, "", min_window_margin=0.0, n_tokens=0)).should_escalate is False
+    assert rule.evaluate_result(_make_result(4, "", min_window_margin=float("nan"), n_tokens=0)).should_escalate is True
+
+    # 4. m = 1 single-page consistency: should_escalate_margin == evaluate_result == evaluate_batch([1]) == direct select_batch_score_sdr
+    for m_val in (11.5, 10.5, 9.5, 9.21875, 8.34375, 7.77832, 5.0, 1.0, 0.0):
+        direct = select_batch_score_sdr(ds.cal_scores, ds.losses, [-m_val], alpha=0.15, loss_upper_bound=1.0)
+        exp_esc = not direct.selected_mask[0]
+        assert rule.should_escalate_margin(m_val) is exp_esc
+        dec_1 = rule.evaluate_result(_make_result(0, "m1", min_window_margin=m_val))
+        assert dec_1.should_escalate is exp_esc
+        assert dec_1.batch_size == 1
+        assert dec_1.e_value == pytest.approx(direct.e_values[0])
+        decs_b, sdr_b = rule.evaluate_batch([_make_result(0, "m1", min_window_margin=m_val)])
+        assert sdr_b == direct
+        assert decs_b[0] == dec_1
+
+    # Mixed-backend batch: native & apple-vision pages do NOT inflate SCoRE-SDR batch size m
+    mixed_pages = [
+        _make_result(0, "nat", backend_used="native"),
+        _make_result(1, "ovis_hi", min_window_margin=10.8),
+        _make_result(2, "vis", backend_used="apple-vision:accurate:b1"),
+        _make_result(3, "ovis_lo", min_window_margin=2.0),
+    ]
+    mixed_decs, mixed_sdr = rule.evaluate_batch(mixed_pages)
+    assert mixed_sdr is not None and mixed_sdr.n_test == 2
+    assert mixed_decs[0].evaluated is False and mixed_decs[0].should_escalate is False
+    assert mixed_decs[2].evaluated is False and mixed_decs[2].should_escalate is False
+    assert mixed_decs[1].evaluated is True and mixed_decs[1].batch_size == 2
+    assert mixed_decs[3].evaluated is True and mixed_decs[3].batch_size == 2
+
+    # 5. pipeline.py & cli.py validation for score_sdr_ebh
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        FastOCR(conformal_guarantee="score_sdr_ebh")
+    with pytest.raises(ValueError, match="conformal_delta"):
+        FastOCR(target_unescalated_risk=0.10, conformal_guarantee="score_sdr_ebh", conformal_delta=0.01)
+    with pytest.raises(ValueError, match="conformal_grid_size"):
+        FastOCR(target_unescalated_risk=0.10, conformal_guarantee="score_sdr_ebh", conformal_grid_size=12)
+
+    parser = build_parser()
+    run_help = " ".join(parser._subparsers._group_actions[0].choices["run"].format_help().split())  # type: ignore[union-attr]
+    assert "score_sdr_ebh" in run_help
+    for argv in (
+        ["run", "doc.png", "--max-error-rate", "0.15", "--conformal-guarantee", "score_sdr_ebh"],
+        ["bench", "doc.png", "--max-error-rate", "0.15", "--conformal-guarantee", "score_sdr_ebh"],
+        ["parquet", "in.parquet", "out.parquet", "--max-error-rate", "0.15", "--conformal-guarantee", "score_sdr_ebh"],
+    ):
+        parsed = parser.parse_args(argv)
+        built = _build_ocr_from_args(parsed)
+        assert built.conformal_escalation_rule is not None
+        assert built.conformal_escalation_rule.guarantee_type == "score_sdr_ebh"
+        assert built.conformal_escalation_rule.delta is None
+        assert built.conformal_escalation_rule.pac_valid is False
+
+    for bad_argv in (
+        ["run", "doc.png", "--conformal-guarantee", "score_sdr_ebh"],
+        ["run", "doc.png", "--max-error-rate", "0.15", "--conformal-guarantee", "score_sdr_ebh", "--conformal-delta", "0.05"],
+        ["run", "doc.png", "--max-error-rate", "0.15", "--conformal-guarantee", "score_sdr_ebh", "--conformal-delta", "0.01"],
+        ["parquet", "in.parquet", "out.parquet", "--max-error-rate", "0.15", "--conformal-guarantee", "score_sdr_ebh", "--conformal-delta", "0.05"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(bad_argv)
+        assert exc_info.value.code == 2
+        with pytest.raises(ValueError):
+            _build_ocr_from_args(parser.parse_args(bad_argv))
+
+
+def test_score_sdr_ebh_multipage_pdf_packet_acceptance_gate_cpu() -> None:
+    """`fs-f47d` Multi-Page PDF Packet Gate: `m in {16, 64}`, `N in {64, 100}`, SDR <= alpha + 2.5*SE, >=25% escalation cut vs PAC-RCPS, <10 ms/64-pg, 0 MLX, 0 Split-CRC m=1 drift."""
+    import random
+
+    rng = random.Random(20261217)
+    alpha = 0.15
+    n_trials = 300
+
+    for n_cal in (64, 100):
+        for m_pages in (16, 64):
+            sdrs: list[float] = []
+            esc_rates_sdr: list[float] = []
+            esc_rates_rcps: list[float] = []
+            for _ in range(n_trials):
+                # Exchangeable split drawn from identical OvisOCR3-like clean/hard mixture (~24% base err)
+                def _draw(k: int) -> tuple[list[float], list[float]]:
+                    ms: list[float] = []
+                    ls: list[float] = []
+                    for _ in range(k):
+                        if rng.random() < 0.65:
+                            ms.append(rng.uniform(7.5, 11.5))
+                            ls.append(1.0 if rng.random() < 0.02 else 0.0)
+                        else:
+                            ms.append(rng.uniform(1.5, 7.5))
+                            ls.append(1.0 if rng.random() < 0.65 else 0.0)
+                    return ms, ls
+
+                cal_m, cal_l = _draw(n_cal)
+                test_m, test_l = _draw(m_pages)
+                ds_t = ConformalCalibrationDataset(model="ovis-pkt", min_window_margins=cal_m, losses=cal_l)
+                r_sdr = ds_t.calibrate(alpha, guarantee_type="score_sdr_ebh", warn=False)
+                r_rcps = ds_t.calibrate(alpha, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=8, warn=False)
+
+                esc_sdr, sdr_res = r_sdr.evaluate_batch_margins(test_m)
+                esc_rcps, _ = r_rcps.evaluate_batch_margins(test_m)
+                assert sdr_res is not None and sdr_res.n_test == m_pages
+
+                sel_losses = [lv for esc, lv in zip(esc_sdr, test_l) if not esc]
+                sdrs.append((sum(sel_losses) / len(sel_losses)) if sel_losses else 0.0)
+                esc_rates_sdr.append(sum(esc_sdr) / m_pages)
+                esc_rates_rcps.append(sum(esc_rcps) / m_pages)
+
+            mean_sdr = sum(sdrs) / n_trials
+            var_sdr = sum((x - mean_sdr) ** 2 for x in sdrs) / max(1, n_trials - 1)
+            se_sdr = math.sqrt(var_sdr / n_trials)
+            assert mean_sdr <= alpha + 2.5 * se_sdr, (
+                f"SDR violation at N={n_cal}, m={m_pages}: mean_sdr={mean_sdr:.4f} > {alpha + 2.5 * se_sdr:.4f}"
+            )
+
+            mean_esc_sdr = sum(esc_rates_sdr) / n_trials
+            mean_esc_rcps = sum(esc_rates_rcps) / n_trials
+            reduction = (mean_esc_rcps - mean_esc_sdr) / max(1e-12, mean_esc_rcps)
+            assert reduction >= 0.25, (
+                f"Escalation reduction < 25% at N={n_cal}, m={m_pages}: "
+                f"RCPS={mean_esc_rcps:.3f}, SDR={mean_esc_sdr:.3f} (cut={reduction * 100:.1f}%)"
+            )
+
+    # Latency gate: < 10 ms per 64-page packet via full evaluate_batch
+    ds_stage0 = DEFAULT_OVISOCR3_X4V_CALIBRATION
+    rule_64 = calibrate_conformal_escalation(0.15, calibration=ds_stage0, guarantee_type="score_sdr_ebh", warn=False)
+    packet_64 = [_make_result(i, f"pg_{i}", min_window_margin=10.8 - 0.12 * i) for i in range(64)]
+    lat_ms: list[float] = []
+    for _ in range(30):
+        t0 = time.perf_counter()
+        decs_64, sdr_64 = rule_64.evaluate_batch(packet_64)
+        lat_ms.append((time.perf_counter() - t0) * 1000.0)
+    lat_ms.sort()
+    median_ms = lat_ms[len(lat_ms) // 2]
+    assert median_ms < 10.0, f"64-page evaluate_batch median latency {median_ms:.3f} ms >= 10 ms"
+    assert sdr_64 is not None and sdr_64.n_test == 64 and len(decs_64) == 64
+
+    # Zero regression on m = 1 marginal_split_crc exact Stage-0 cutoffs
+    for a_ref, exp_cut in ((0.05, 9.21875), (0.10, 8.34375), (0.15, 7.77832), (0.20, 2.90625)):
+        r_m1 = calibrate_conformal_escalation(a_ref, warn=False)
+        assert r_m1.guarantee_type == "marginal_split_crc"
+        assert r_m1.min_window_margin_cutoff == exp_cut
+        assert r_m1.should_escalate_margin(exp_cut) is True
+        assert r_m1.should_escalate_margin(math.nextafter(exp_cut, math.inf)) is False
+
+
+def test_score_sdr_ebh_end_to_end_pipeline_batch_streaming_dpi_and_parquet_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end `FastOCR` multi-page batch, streaming chunked Qwen4, DPI retry, and Parquet resume for `score_sdr_ebh`."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from fast_ocr.preprocess import PDFiumRenderOwner
+
+    # 16-page calibrated packet on built-in Stage-0 N=64 at alpha=0.15:
+    # PAC-RCPS fails closed (16/16 escalated to Qwen4), while SCoRE-SDR + e-BH evaluates the packet jointly
+    # and auto-accepts confident pages (strictly fewer Qwen4 escalations!).
+    packet_margins = [
+        10.9, 10.8, 10.7, 10.6, 10.5, 10.4, 10.3, 10.2,
+        10.1, 10.0, 9.9, 9.8, 6.0, 5.0, 3.0, 2.0,
+    ]
+    imgs = [Image.new("RGB", (24, 24), "white") for _ in packet_margins]
+
+    class _FakeBatchOvis:
+        def __init__(self, margins: Sequence[float]) -> None:
+            self._margins = list(margins)
+
+        def ocr_images(self, sources: Sequence[Any], **kw: Any) -> list[OCRResult]:
+            return [_make_result(i, f"ovis_p{i}", min_window_margin=m) for i, m in enumerate(self._margins)]
+
+        def close(self) -> None:
+            pass
+
+    qwen4_escalated_counts: list[int] = []
+
+    class _FakeQwen4:
+        model_name = "Qwen4-35B-A3B-test"
+        last_mtp_stats = None
+
+        def __init__(self, _model_dir: Any, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _FakeQwen4:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+        def ocr_image(self, _img: Any, **_kw: Any) -> Any:
+            qwen4_escalated_counts.append(1)
+            return SimpleNamespace(text="Q4_SINGLE", prompt_tokens=32, completion_tokens=8, finish_reason="stop")
+
+        def ocr_images_batch(self, batch_imgs: Sequence[Any], **_kw: Any) -> list[Any]:
+            qwen4_escalated_counts.append(len(batch_imgs))
+            return [
+                SimpleNamespace(text=f"Q4_BATCH_{j}", prompt_tokens=32, completion_tokens=8, finish_reason="stop")
+                for j in range(len(batch_imgs))
+            ]
+
+    ocr_rcps = FastOCR(
+        backend="ovis",
+        ovis_engine=_FakeBatchOvis(packet_margins),
+        escalate_qwen4=True,
+        qwen4_engine_factory=_FakeQwen4,
+        target_unescalated_risk=0.15,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.05,
+    )
+    outs_rcps = ocr_rcps.ocr_images(imgs)
+    assert ocr_rcps.last_qwen4_escalation_summary is not None
+    rcps_esc_count = ocr_rcps.last_qwen4_escalation_summary["escalated_count"]
+    assert rcps_esc_count == 16
+    assert all(r.backend_used.startswith("qwen4_vlm:") for r in outs_rcps)
+
+    qwen4_escalated_counts.clear()
+    ocr_sdr = FastOCR(
+        backend="ovis",
+        ovis_engine=_FakeBatchOvis(packet_margins),
+        escalate_qwen4=True,
+        qwen4_engine_factory=_FakeQwen4,
+        target_unescalated_risk=0.15,
+        conformal_guarantee="score_sdr_ebh",
+    )
+    outs_sdr = ocr_sdr.ocr_images(imgs)
+    assert ocr_sdr.last_conformal_escalation_summary is not None
+    assert ocr_sdr.last_qwen4_escalation_summary is not None
+    sdr_esc_count = ocr_sdr.last_qwen4_escalation_summary["escalated_count"]
+    assert sdr_esc_count < rcps_esc_count
+    assert (rcps_esc_count - sdr_esc_count) / rcps_esc_count >= 0.50
+    assert sum(qwen4_escalated_counts) == sdr_esc_count
+    assert "score_sdr_batch" in ocr_sdr.last_conformal_escalation_summary
+    assert ocr_sdr.last_conformal_escalation_summary["score_sdr_batch"]["n_test"] == 16
+    assert ocr_sdr.last_conformal_escalation_summary["score_sdr_batch"]["n_selected"] == 16 - sdr_esc_count
+    json.dumps(ocr_sdr.last_qwen4_escalation_summary, allow_nan=False)
+
+    # Check per-page telemetry on accepted vs escalated pages
+    acc_meta = outs_sdr[0].metadata["conformal_escalation"]
+    assert acc_meta["guarantee_type"] == "score_sdr_ebh"
+    assert acc_meta["should_escalate"] is False
+    assert acc_meta["batch_size"] == 16
+    assert acc_meta["n_selected"] == 16 - sdr_esc_count
+    assert acc_meta["batch_selection_rate"] == pytest.approx((16 - sdr_esc_count) / 16.0)
+    assert acc_meta["e_value"] is not None and acc_meta["e_value"] > 0.0
+    assert acc_meta["ebh_threshold"] is not None and acc_meta["ebh_threshold"] > 0.0
+    assert outs_sdr[0].backend_used.startswith("ovis:")
+    esc_meta = outs_sdr[-1].metadata["conformal_escalation"]
+    assert esc_meta["should_escalate"] is True
+    assert outs_sdr[-1].backend_used.startswith("qwen4_vlm:")
+
+    # Non-isolated chunked streaming path (`_finalize_stream_qwen4` with batch_size=2 < escalated_count)
+    # MUST preserve exact full-packet SCoRE-SDR decisions (identical escalated_indices & batch_size=16)!
+    dummy_pdf = tmp_path / "packet16.pdf"
+    imgs[0].save(dummy_pdf, format="PDF", save_all=True, append_images=imgs[1:])
+    pipe_stream = AutoOCRPipeline(
+        backend="ovis",
+        escalate_qwen4=True,
+        qwen4_engine_factory=_FakeQwen4,
+        qwen4_subprocess_isolate=False,
+        target_unescalated_risk=0.15,
+        conformal_guarantee="score_sdr_ebh",
+    )
+    raw_results = [_make_result(i, f"ovis_p{i}", min_window_margin=m) for i, m in enumerate(packet_margins)]
+    with PDFiumRenderOwner(dummy_pdf) as owner:
+        stream_outs = pipe_stream._finalize_stream_qwen4(
+            owner,
+            raw_results,
+            dpi=72,
+            max_pixels=None,
+            upscale_dpis={},
+            apply_pre_filters=False,
+            vision_texts=None,
+            batch_size=2,
+        )
+    assert pipe_stream.last_conformal_escalation_summary is not None
+    assert pipe_stream.last_qwen4_escalation_summary is not None
+    assert (
+        pipe_stream.last_qwen4_escalation_summary["escalated_indices"]
+        == ocr_sdr.last_qwen4_escalation_summary["escalated_indices"]
+    )
+    assert pipe_stream.last_qwen4_escalation_summary["score_sdr_batch"]["n_test"] == 16
+    assert all(r.metadata["conformal_escalation"]["batch_size"] == 16 for r in stream_outs)
+    json.dumps(pipe_stream.last_qwen4_escalation_summary, allow_nan=False)
+
+    # PDF DPI retry uses joint batch evaluate_batch under score_sdr_ebh
+    render_calls: list[list[int]] = []
+
+    def _fake_render(_pdf: Any, *, dpi: int, page_indices: Any = None, **_kw: Any):
+        idxs = [int(i) for i in (page_indices or [])]
+        render_calls.append(idxs)
+        return [Image.new("RGB", (24, 24), "white") for _ in idxs], idxs, 1.0
+
+    class _FakeRetryOvis:
+        def ocr_images(self, sources: Sequence[Any], **kw: Any) -> list[OCRResult]:
+            return [_make_result(int(idx), f"DPI_SDR_{idx}", min_window_margin=10.9) for idx in kw["page_indices"]]
+
+    pipe_dpi = AutoOCRPipeline(
+        backend="ovis",
+        confidence_escalate_dpi=300,
+        target_unescalated_risk=0.15,
+        conformal_guarantee="score_sdr_ebh",
+        ovis_engine=_FakeRetryOvis(),
+    )
+    monkeypatch.setattr(pipe_dpi, "_render_pdf_subset", _fake_render)
+    dpi_outs = pipe_dpi._maybe_escalate_low_confidence_pdf_pages(
+        dummy_pdf,
+        raw_results,
+        base_dpi=180,
+        output_format="markdown",
+        table_mode="hybrid",
+        batch_size=4,
+        max_pixels=None,
+    )
+    assert render_calls == [ocr_sdr.last_qwen4_escalation_summary["escalated_indices"]]
+    assert dpi_outs[0].text == "ovis_p0"
+    assert dpi_outs[-1].text == "DPI_SDR_15"
+    assert dpi_outs[-1].metadata["confidence_escalation"]["conformal_guarantee"] == "score_sdr_ebh"
+
+    # Parquet checkpoint manifest records score_sdr_ebh and invalidates on guarantee switch
+    img_p = tmp_path / "pq0.png"
+    Image.new("RGB", (24, 24), "white").save(img_p)
+    in_pq = tmp_path / "in_sdr.parquet"
+    out_pq = tmp_path / "out_sdr"
+    pq.write_table(pa.table({"image_path": [str(img_p)]}), in_pq)
+
+    class _CountOvis:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def ocr_images(self, sources: Sequence[Any], **kw: Any) -> list[OCRResult]:
+            self.calls += 1
+            return [_make_result(0, f"run_{self.calls}", min_window_margin=10.8)]
+
+    c1 = _CountOvis()
+    with FastOCR(backend="ovis", ovis_engine=c1, target_unescalated_risk=0.15, conformal_guarantee="score_sdr_ebh") as o1:
+        s1 = o1.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
+    assert s1["processed_rows"] == 1 and c1.calls == 1
+    man_sdr = json.loads((out_pq / "manifest.json").read_text(encoding="utf-8"))
+    assert man_sdr["config"]["conformal_guarantee"] == "score_sdr_ebh"
+    assert man_sdr["config"]["conformal_threshold_kind"] == "batch_adaptive"
+    assert man_sdr["config"]["conformal_threshold"] is None
+
+    # Resumes cleanly on identical score_sdr_ebh config
+    c2 = _CountOvis()
+    with FastOCR(backend="ovis", ovis_engine=c2, target_unescalated_risk=0.15, conformal_guarantee="score_sdr_ebh") as o2:
+        s2 = o2.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
+    assert s2["skipped_rows"] == 1 and c2.calls == 0
+
+    # Switching to marginal_split_crc invalidates cleanly
+    c3 = _CountOvis()
+    with FastOCR(backend="ovis", ovis_engine=c3, target_unescalated_risk=0.15, conformal_guarantee="marginal_split_crc") as o3:
+        s3 = o3.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
+    assert s3["processed_rows"] == 1 and c3.calls == 1
+
+
+def test_blind_review_a2_p1_p2_regressions_cpu(tmp_path: Path) -> None:
+    """Blind-review A2 regressions: CLI dimensional alpha (P1-1), ScoreSDRCalibration exports (P1-2), from_dict hardening (P2-1), and batch_infeasible propagation (P2-2)."""
+    import copy
+    import fast_ocr
+    import fast_ocr.conformal_escalation as ocr_ce
+    import fast_shared
+    import fast_shared.conformal_escalation as shared_ce
+    from fast_ocr import ScoreSDRCalibration as OcrTopScoreSDR
+    from fast_ocr.conformal_escalation import ConformalEscalationRule, ScoreSDRCalibration as OcrSubScoreSDR
+    from fast_shared import ScoreSDRCalibration as SharedTopScoreSDR
+    from fast_shared.conformal_escalation import ScoreSDRCalibration as SharedSubScoreSDR
+
+    # P1-2: Consistent ScoreSDRCalibration exports across fast_shared and fast_ocr (__all__ + identity)
+    assert SharedTopScoreSDR is SharedSubScoreSDR
+    assert OcrTopScoreSDR is SharedTopScoreSDR
+    assert OcrSubScoreSDR is SharedTopScoreSDR
+    for mod in (fast_shared, shared_ce, fast_ocr, ocr_ce):
+        assert "ScoreSDRCalibration" in mod.__all__
+
+    # Verify importing ScoreSDRCalibration from fast_shared / fast_ocr loads zero mlx or numpy
+    src_ocr = Path(__file__).resolve().parents[1] / "src"
+    src_shared = Path(__file__).resolve().parents[2] / "fast-shared" / "src"
+    sub_code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(src_shared)!r})\n"
+        f"sys.path.insert(0, {str(src_ocr)!r})\n"
+        "from fast_shared import ScoreSDRCalibration as S1\n"
+        "assert 'mlx' not in sys.modules and 'numpy' not in sys.modules\n"
+        "from fast_ocr import ScoreSDRCalibration as S2\n"
+        "assert S1 is S2\n"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules\n"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", sub_code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    # P1-1: CLI dimensional alpha < bound_b works across run/bench/parquet and rejects >= bound_b or >= 1 without calibration
+    b25_path = tmp_path / "b25.json"
+    ConformalCalibrationDataset(
+        model="b25-cli",
+        bound_b=2.5,
+        min_window_margins=tuple(11.0 - 0.1 * i for i in range(40)),
+        losses=tuple(0.0 if i < 28 else 2.5 for i in range(40)),
+    ).save_json(b25_path)
+    parser = build_parser()
+    for sub_argv in (
+        ["run", "doc.png", "--max-error-rate", "1.5", "--conformal-calibration", str(b25_path), "--conformal-guarantee", "score_sdr_ebh"],
+        ["bench", "doc.png", "--max-error-rate", "1.5", "--conformal-calibration", str(b25_path), "--conformal-guarantee", "marginal_split_crc"],
+        ["parquet", "in.parquet", "out.parquet", "--max-error-rate", "1.5", "--conformal-calibration", str(b25_path), "--conformal-guarantee", "score_sdr_ebh"],
+    ):
+        parsed = parser.parse_args(sub_argv)
+        built = _build_ocr_from_args(parsed)
+        assert built.conformal_escalation_rule is not None
+        assert built.conformal_escalation_rule.alpha == pytest.approx(1.5)
+        assert built.conformal_escalation_rule.bound_b == pytest.approx(2.5)
+    for bad_no_cal in ("1", "1.0", "1.5"):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["run", "doc.png", "--max-error-rate", bad_no_cal, "--conformal-guarantee", "score_sdr_ebh"])
+        assert exc_info.value.code == 2
+
+    # P2-1: Harden ScoreSDRCalibration.from_dict and ConformalEscalationRule.from_dict
+    base_rule = DEFAULT_OVISOCR3_X4V_CALIBRATION.calibrate(0.15, guarantee_type="score_sdr_ebh", warn=False)
+    base_dict = base_rule.to_dict()
+    assert ConformalEscalationRule.from_dict(base_dict) == base_rule
+
+    # coverage_gate_passed mismatch or non-bool rejected
+    for bad_cgp in (False, 1, "true", None):
+        p = copy.deepcopy(base_dict)
+        p["calibration"]["coverage_gate_passed"] = bad_cgp
+        with pytest.raises(ValueError, match="coverage_gate_passed"):
+            ConformalEscalationRule.from_dict(p)
+
+    # cal_n_accepted out-of-range, bool, or float rejected
+    for bad_n_acc in (-1, 65, True, False, 1.0, "0", None):
+        p = copy.deepcopy(base_dict)
+        p["calibration"]["cal_n_accepted"] = bad_n_acc
+        with pytest.raises(ValueError, match="cal_n_accepted"):
+            ConformalEscalationRule.from_dict(p)
+
+    # cal_coverage out-of-range, non-finite, or bool rejected
+    for bad_cov in (-0.01, 1.01, float("nan"), float("inf"), float("-inf"), True, False, "0.5", None):
+        p = copy.deepcopy(base_dict)
+        p["calibration"]["cal_coverage"] = bad_cov
+        with pytest.raises(ValueError, match="cal_coverage"):
+            ConformalEscalationRule.from_dict(p)
+
+    # Non-finite floats nested inside details rejected recursively
+    for bad_details in (
+        {"x": float("nan")},
+        {"x": float("inf")},
+        {"x": float("-inf")},
+        {"nested": {"inner": [1, {"bad": float("nan")}]}},
+        {"nested_list": [0.5, float("inf")]},
+    ):
+        p = copy.deepcopy(base_dict)
+        p["calibration"]["details"] = bad_details
+        with pytest.raises(ValueError, match="details"):
+            ConformalEscalationRule.from_dict(p)
+
+    # ConformalEscalationRule.from_dict rejects bad window_size and blank model/loss_name
+    for bad_win in (0, -4, True, False, 16.0, "16", None):
+        p = copy.deepcopy(base_dict)
+        p["window_size"] = bad_win
+        with pytest.raises(ValueError, match="window_size"):
+            ConformalEscalationRule.from_dict(p)
+    for field_name in ("model", "loss_name"):
+        for bad_str in ("", "   ", "\t\n"):
+            p = copy.deepcopy(base_dict)
+            p[field_name] = bad_str
+            with pytest.raises(ValueError, match=field_name):
+                ConformalEscalationRule.from_dict(p)
+
+    # P2-2: Propagate batch infeasibility (`not sdr_res.feasible`) to per-page decision.feasible & reason
+    # Case A: Continuous losses (`is_binary=False`) with n_cal=9, alpha=0.10, B=1.0:
+    #   m=1 uses gamma=alpha -> 1.0 <= 0.10*10 (feasible=True),
+    #   m=2 uses gamma=0.9*alpha -> 1.0*2 > 0.09*10*2=1.8 (batch_infeasible: sdr_res.feasible=False!)
+    ds_cont_9 = ConformalCalibrationDataset(
+        model="cont-n9",
+        min_window_margins=tuple(10.0 - 0.5 * i for i in range(9)),
+        losses=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.5),
+    )
+    r_cont_9 = ds_cont_9.calibrate(0.10, guarantee_type="score_sdr_ebh", is_binary=False, warn=False)
+    assert r_cont_9.feasible is True
+    decs_m1, sdr_m1 = r_cont_9.evaluate_batch([_make_result(0, "ok1", min_window_margin=10.5)])
+    assert sdr_m1 is not None and sdr_m1.feasible is True
+    assert decs_m1[0].feasible is True
+    assert decs_m1[0].should_escalate is False
+
+    decs_m2, sdr_m2 = r_cont_9.evaluate_batch(
+        [_make_result(0, "ok1", min_window_margin=10.5), _make_result(1, "ok2", min_window_margin=10.4)]
+    )
+    assert sdr_m2 is not None and sdr_m2.feasible is False and sdr_m2.n_selected == 0
+    for d in decs_m2:
+        assert d.evaluated is True
+        assert d.should_escalate is True
+        assert d.feasible is False
+        assert d.reason.endswith(":batch_infeasible")
+        json.dumps(d.to_dict(), allow_nan=False)
+
+    # Case B: Binary rule feasible for all-finite batch, but missing/NaN pages drop m_finite so B*m > alpha*(n+1)*m_finite
+    ds_bin_15 = ConformalCalibrationDataset(
+        model="bin-n15",
+        min_window_margins=tuple(11.0 - 0.3 * i for i in range(15)),
+        losses=tuple(0.0 for _ in range(15)),
+    )
+    r_bin_15 = ds_bin_15.calibrate(0.10, guarantee_type="score_sdr_ebh", warn=False)
+    assert r_bin_15.feasible is True
+    # m=4, m_finite=1 -> B*m = 4 > alpha*(n+1)*m_finite = 0.10 * 16 * 1 = 1.6 -> sdr_res.feasible is False!
+    mixed_infeas = [
+        _make_result(0, "valid_hi", min_window_margin=11.5),
+        _make_result(1, "nan_pg", min_window_margin=float("nan")),
+        _make_result(2, "missing_pg", min_window_margin=None),
+        _make_result(3, "trunc_pg", min_window_margin=11.5, finish_reason="length"),
+    ]
+    decs_mix, sdr_mix = r_bin_15.evaluate_batch(mixed_infeas)
+    assert sdr_mix is not None and sdr_mix.feasible is False and sdr_mix.n_selected == 0
+    assert decs_mix[0].should_escalate is True
+    assert decs_mix[0].feasible is False
+    assert decs_mix[0].reason.endswith(":batch_infeasible")
+    assert decs_mix[1].reason == "conformal_nan_min_window_margin" and decs_mix[1].feasible is False
+    assert decs_mix[2].reason == "conformal_missing_min_window_margin" and decs_mix[2].feasible is False
+    assert decs_mix[3].reason == "finish_reason=length" and decs_mix[3].feasible is False
+    for d in decs_mix:
+        json.dumps(d.to_dict(), allow_nan=False)

@@ -90,10 +90,12 @@ def test_resolve_ovis_gdn_state_mode_compact_fp32_and_overrides_cpu(monkeypatch:
         assert resolve_ovis_gdn_state_mode("auto", batch_size=8, hidden_size=1024, host_gb=host_gb) == "fp32"
         assert resolve_ovis_gdn_state_mode(None, batch_size=8, hidden_size=1536, host_gb=host_gb) == "fp32"
 
+    # On >= 36 GB UMA, compact VLMs keep exact fp32 through B=32 (304-608 MiB fits comfortably); B > 32 defers to auto (int8_ef4).
     assert resolve_ovis_gdn_state_mode("auto", batch_size=16, hidden_size=1024, host_gb=48.0) == "fp32"
     assert resolve_ovis_gdn_state_mode("auto", batch_size=32, hidden_size=1024, host_gb=48.0) == "fp32"
     assert resolve_ovis_gdn_state_mode("auto", batch_size=64, hidden_size=1024, host_gb=48.0) == "auto"
 
+    # On < 36 GB (e.g. 24 GB Base M5), B > 8 compact VLMs and larger 4B/9B models defer to "auto" -> int8_ef4 (never int8_blk32).
     assert resolve_ovis_gdn_state_mode("auto", batch_size=16, hidden_size=1024, host_gb=24.0) == "auto"
     assert resolve_ovis_gdn_state_mode("auto", batch_size=32, hidden_size=1024, host_gb=24.0) == "auto"
     assert resolve_ovis_gdn_state_mode("auto", batch_size=4, hidden_size=2560, host_gb=24.0) == "auto"
@@ -104,8 +106,8 @@ def test_resolve_ovis_gdn_state_mode_compact_fp32_and_overrides_cpu(monkeypatch:
     assert resolve_ovis_gdn_state_mode("int8_blk32", batch_size=4, hidden_size=1024) == "int8_blk32"
     assert resolve_ovis_gdn_state_mode("bf16", batch_size=4, hidden_size=1024) == "bf16"
     assert resolve_ovis_gdn_state_mode("fp32", batch_size=16, hidden_size=2560) == "fp32"
-    assert resolve_ovis_gdn_state_mode("int8_blk32", batch_size=1, hidden_size=1024) == "int8_blk32"
-    assert resolve_gdn_state_mode("int8_blk32", batch_size=1, head_k_dim=128) == "int8_blk32"
+    assert resolve_ovis_gdn_state_mode("int8_ef4", batch_size=1, hidden_size=1024) == "int8_ef4"
+    assert resolve_gdn_state_mode("int8_ef4", batch_size=1, head_k_dim=128) == "int8_ef4"
 
     # Explicit FAST_QWEN3_GDN_STATE_MODE env override wins over "auto", while explicit caller wins over env.
     monkeypatch.setenv("FAST_QWEN3_GDN_STATE_MODE", "int8_blk32")
@@ -115,11 +117,12 @@ def test_resolve_ovis_gdn_state_mode_compact_fp32_and_overrides_cpu(monkeypatch:
     monkeypatch.setenv("FAST_QWEN3_GDN_STATE_MODE", "auto")
     assert resolve_ovis_gdn_state_mode("auto", batch_size=4, hidden_size=1024) == "fp32"
 
+    # Downstream resolve_gdn_state_mode never silently drops to int8_blk32 (`fs-qwk2`).
     monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
     assert resolve_gdn_state_mode("auto", batch_size=1, head_k_dim=128, host_gb=24.0) == "fp32"
-    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128, host_gb=24.0) in ("int8_blk32", "fp32")
-    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128, host_gb=24.0) in ("int8_blk32", "fp32")
-    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128, host_gb=48.0) in ("int8_blk32", "fp32")
+    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128, host_gb=24.0) in ("int8_ef4", "fp32")
+    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128, host_gb=24.0) in ("int8_ef4", "fp32")
+    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128, host_gb=48.0) in ("int8_ef4", "fp32")
 
 
 def test_detect_vertical_split_tables_tp_and_zero_fp_controls_cpu() -> None:
@@ -681,3 +684,4 @@ def test_ocr_images_detects_vertical_split_before_tqa_recovery_and_varies_prepro
     assert retry_calls[0]["crop_margins"] is False
     assert retry_calls[0]["normalize_faded_scans"] is True
     assert res_crop[1].metadata["vertical_split_recovery"]["retry_variant"] == "b1_no_crop"
+

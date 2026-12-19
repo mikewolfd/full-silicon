@@ -9,9 +9,9 @@ use vpack_core::fwht::{
 };
 use vpack_core::sha256::sha256_prefixed_hex;
 use vpack_core::{
-    AlignedBytes, IVF_PQ4D_MAGIC, IvfDtype, IvfPq4dManifest, IvfPq4dView, PcaProjectionHeader,
-    QuantMode, RidLayout, ShardSectionInput, VpackCodec, VpackV3View, VpackV3WriteSpec,
-    write_aligned_shard, write_ivf_pq4d_manifest_json, write_vpack_v3,
+    AlignedBytes, IVF_PQ4D_MAGIC, IvfDtype, IvfPq4dManifest, IvfPq4dView, L5CompandMode,
+    PcaProjectionHeader, QuantMode, RidLayout, ShardSectionInput, VpackCodec, VpackV3View,
+    VpackV3WriteSpec, write_aligned_shard, write_ivf_pq4d_manifest_json, write_vpack_v3,
 };
 
 #[test]
@@ -246,11 +246,13 @@ fn all_legacy_codecs_roundtrip() {
         VpackCodec::Gw1bFwht,
         VpackCodec::Pq4dC16,
         VpackCodec::E8_2b,
+        VpackCodec::L5R4,
         VpackCodec::E8qC4,
     ] {
         let words = match codec {
             VpackCodec::Gw1bFwht | VpackCodec::Pq4dC16 => dim / 32,
             VpackCodec::E8_2b => dim / 16,
+            VpackCodec::L5R4 => 11,
             VpackCodec::E8qC4 => dim / 64,
             _ => unreachable!(),
         };
@@ -264,6 +266,11 @@ fn all_legacy_codecs_roundtrip() {
             rot_mode: RotMode::Fwht128x2,
             quant_mode: QuantMode::OsqUniform,
             rid_layout: RidLayout::Explicit,
+            l5_compand_mode: if codec == VpackCodec::L5R4 {
+                L5CompandMode::Dg55_75
+            } else {
+                L5CompandMode::None
+            },
             vector_space: Some("test_128"),
             clip_sigma: None,
             unbiased: true,
@@ -361,6 +368,7 @@ fn high_u64_fwht_seed_roundtrips_losslessly() {
             rot_mode: RotMode::Fwht128x2,
             quant_mode: QuantMode::OsqUniform,
             rid_layout: RidLayout::Identity,
+            l5_compand_mode: L5CompandMode::None,
             vector_space: None,
             clip_sigma: None,
             unbiased: true,
@@ -422,6 +430,7 @@ fn vpack_v3_rejects_section_aliasing_and_strict_header_violations() {
         rot_mode: RotMode::FusedPcaRot,
         quant_mode: QuantMode::OsqUniform,
         rid_layout: RidLayout::Identity,
+        l5_compand_mode: L5CompandMode::None,
         vector_space: None,
         clip_sigma: None,
         unbiased: true,
@@ -737,6 +746,7 @@ fn pca_with_full_dim_rerank_f16_roundtrips_and_enforces_exact_len() {
         rot_mode: RotMode::FusedPcaRot,
         quant_mode: QuantMode::OsqUniform,
         rid_layout: RidLayout::Identity,
+        l5_compand_mode: L5CompandMode::None,
         vector_space: None,
         clip_sigma: Some(2.514),
         unbiased: true,

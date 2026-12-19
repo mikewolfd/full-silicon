@@ -1,11 +1,25 @@
-"""Gated Delta Network slots and replay state for batched inference."""
+"""Unified Gated Delta Network (`GDN`) slot caches, resting `RHT-128` snapshots, and ragged replay banks.
+
+Canonical shared implementation unifying `fast-qwen4` and `fast-qwen3` rolling/single-slot GDN state
+management (`fs-mduc`, unblocking `fs-p75t` B=1 straggler handoff & B<=4 ragged tail speculation):
+
+- `DeltaSlotCache`: single/batched GDN conv + recurrent state container with deferred `ReplaySsmRingBuffer`.
+- `DeltaSlotSnapshot`: detached, `PrefixTree`/`PrefixDiskStore`-accountable single-slot GDN snapshot
+  (`gdn_raw`, `gdn_i8`, `gdn_i8ef4`, and opt-in resting `gdn_rht128` / `gdn_fp16`).
+- `RollingDeltaSlotCache`: fixed `[B_slots, ...]` GDN conv & recurrent slot banks with raw-bit slot
+  isolation, `extract_b1_cache` (0.0 ULP active handoff supporting both Qwen4 and Qwen3 `DeltaSlotCache`),
+  `slice_for_slots`/`scatter_from_subcache`, `commit_replay_ragged`/`flush_replay_ring`, and atomic
+  two-phase `_prepare_restore`/`_apply_prepared_restore`.
+"""
+
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import inspect
 import math
+import threading
 from typing import Any
 
 import mlx.core as mx
@@ -17,11 +31,36 @@ from .gdn_kernels import (
     dequantize_gdn_state,
     normalize_gdn_state_mode,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
     resolve_replay_ssm_policy,
 )
 
-_VALID_RESTING_GDN_CODECS = frozenset({"auto", "none", "raw", "fp32"})
-_UNCOMPRESSED_GDN_SNAPSHOT_KINDS: frozenset[str] = frozenset({"gdn_raw", "gdn_i8"})
+RESTING_GDN_CODEC_RHT128: str = "rht128_vint8_g32_fp16"
+_VALID_RESTING_GDN_CODECS: frozenset[str] = frozenset(
+    {"auto", "none", "raw", "fp32", "rht128", RESTING_GDN_CODEC_RHT128}
+)
+_COMPRESSED_GDN_SNAPSHOT_KINDS: frozenset[str] = frozenset({"gdn_rht128", "gdn_fp16"})
+_UNCOMPRESSED_GDN_SNAPSHOT_KINDS: frozenset[str] = frozenset({"gdn_raw", "gdn_i8", "gdn_i8ef4"})
+# Remains opt-in (`"none"`) by default after live M4 Pro verification (`fs-u342`):
+# RHT-128 meets all SNR (>=45.04 dB Qwen4-35B 30L, >=45.33 dB Qwen3.5-4B 24L) and shrink
+# (3.45x RAM/disk, 61.41 -> 17.81 MiB) gates, but ~45.6 dB int8 resting quantization still causes
+# autoregressive greedy flips (80/128 Qwen3.5-4B, 128/128 Qwen4-35B; gsm_widgets 35 -> 3) and
+# +4.39 ms restore overhead on 30 layers (>2.5 ms gate). Opt in via `compress_gdn_state=True` or
+# `resting_snapshot_codec="rht128_vint8_g32_fp16"` for high-concurrency memory-constrained serving.
+_AUTO_RESTING_GDN_CODEC: str = "none"
+_AUTO_CODEC_HOOKS: list[Callable[[], str | None]] = []
+_RHT128_MIN_KEY_DIM: int = 128
+_RHT128_GROUP_SIZE: int = 32
+_MAX_THREAD_SCRATCH_ELEMS: int = 2 * 1024 * 1024  # 8 MiB float32 thread-local decode scratch cap
+_DECODE_SCRATCH_LOCAL = threading.local()
+
+
+def _register_auto_resting_gdn_codec_hook(hook: Callable[[], str | None]) -> None:
+    """Register a zero-coupling fallback provider for compatibility re-export modules."""
+    if hook not in _AUTO_CODEC_HOOKS:
+        _AUTO_CODEC_HOOKS.append(hook)
+
+
 def _detach_copy(arr: mx.array) -> mx.array:
     """Create a fresh contiguous allocation that does not pin a larger source bank."""
     if arr.size == 0:
@@ -46,12 +85,28 @@ def _slot_ids(slot_ids: Any, batch: int, slots: int) -> tuple[int, ...]:
 
 
 def resolve_resting_gdn_codec(compress_gdn_state: bool | str = "auto") -> str:
-    """Save uncompressed state and reject any request for an unsupported format."""
-    if compress_gdn_state is False:
-        return "none"
-    if isinstance(compress_gdn_state, str) and compress_gdn_state.strip().lower() in _VALID_RESTING_GDN_CODECS:
-        return "none"
-    raise ValueError(f"Unsupported snapshot mode {compress_gdn_state!r}")
+    """Validate and resolve the resting GDN snapshot codec (`'rht128_vint8_g32_fp16'` or `'none'`)."""
+    if isinstance(compress_gdn_state, bool):
+        return RESTING_GDN_CODEC_RHT128 if compress_gdn_state else "none"
+    if isinstance(compress_gdn_state, str):
+        norm = compress_gdn_state.strip().lower()
+        if norm == "auto":
+            if _AUTO_RESTING_GDN_CODEC != "none":
+                return _AUTO_RESTING_GDN_CODEC
+            for hook in _AUTO_CODEC_HOOKS:
+                val = hook()
+                if isinstance(val, str) and val != "none":
+                    return val
+            return _AUTO_RESTING_GDN_CODEC
+        if norm in ("none", "raw", "fp32"):
+            return "none"
+        if norm in ("rht128", RESTING_GDN_CODEC_RHT128):
+            return RESTING_GDN_CODEC_RHT128
+    raise ValueError(
+        f"compress_gdn_state must be bool or one of {sorted(_VALID_RESTING_GDN_CODECS)}, "
+        f"got {compress_gdn_state!r}"
+    )
+
 
 def _validate_layer_idx(layer_idx: int) -> int:
     if isinstance(layer_idx, (bool, np.bool_)) or not isinstance(layer_idx, (int, np.integer)):
@@ -83,6 +138,8 @@ def _validate_min_snr_db(min_snr_db: float | None) -> float | None:
 
 def _expected_gdn_snapshot_kind(state_mode: str) -> str:
     norm = normalize_gdn_state_mode(state_mode)
+    if norm == "int8_ef4":
+        return "gdn_i8ef4"
     if norm == "int8_blk32":
         return "gdn_i8"
     return "gdn_raw"
@@ -150,7 +207,7 @@ def _prepare_delta_b1_restore(
         if conv is not None:
             _validate_b1_mx_tensor(conv, name="Legacy delta_b1 conv")
         if norm_live in GDN_BLK32_STATE_MODES:
-            exp_len = 2
+            exp_len = 3 if norm_live == "int8_ef4" else 2
             if rec is None:
                 new_rec: mx.array | tuple[mx.array, ...] | None = None
             elif isinstance(rec, tuple):
@@ -183,6 +240,16 @@ def _prepare_delta_b1_restore(
     if isinstance(gs, DeltaSlotSnapshot):
         if gs.conv is not None:
             _validate_b1_mx_tensor(gs.conv, name="GDN snapshot conv")
+        if gs.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS:
+            if norm_live != "fp32":
+                raise ValueError(
+                    f"Compressed GDN snapshot kind {gs.kind!r} requires live fp32 "
+                    f"DeltaSlotCache, got mode={entry.state_mode!r}"
+                )
+            rec_f32 = _decode_resting_gdn_snapshot_rec(gs)
+            new_conv = _detach_or_repeat_mx(gs.conv, repeat_b) if gs.conv is not None else None
+            new_rec = mx.repeat(rec_f32, repeat_b, axis=0) if repeat_b > 1 else rec_f32
+            return new_conv, new_rec
         if gs.kind in _UNCOMPRESSED_GDN_SNAPSHOT_KINDS:
             expected_kind = _expected_gdn_snapshot_kind(norm_live)
             if gs.kind != expected_kind:
@@ -190,8 +257,8 @@ def _prepare_delta_b1_restore(
                     f"GDN snapshot kind {gs.kind!r} does not match DeltaSlotCache mode {entry.state_mode!r} "
                     f"(expected {expected_kind!r})"
                 )
-            if gs.kind == "gdn_i8":
-                exp_len = 2
+            if gs.kind in ("gdn_i8", "gdn_i8ef4"):
+                exp_len = 3 if gs.kind == "gdn_i8ef4" else 2
                 if not isinstance(gs.rec, tuple) or len(gs.rec) != exp_len:
                     raise ValueError(f"GDN packed snapshot {gs.kind!r} requires a {exp_len}-tuple of mx.array")
                 for idx_p, p in enumerate(gs.rec):
@@ -209,6 +276,258 @@ def _prepare_delta_b1_restore(
         raise ValueError(f"Unsupported GDN snapshot kind: {gs.kind!r}")
 
     raise TypeError(f"Unsupported GDN snapshot payload type for DeltaSlotCache: {type(gs).__name__}")
+
+
+def _import_resting_state_codec():
+    """Lazily import `fast_shared._state_codec_neon` so module import stays zero-overhead."""
+    from . import _state_codec_neon as sc
+
+    return sc
+
+
+def _get_decode_scratch_f32(
+    target_shape: tuple[int, ...],
+    *avoid_arrays: np.ndarray,
+) -> np.ndarray:
+    """Return a thread-local writeable C-contiguous float32 scratch buffer avoiding macOS mmap churn."""
+    n_elems = int(math.prod(target_shape))
+    if n_elems <= 0 or n_elems > _MAX_THREAD_SCRATCH_ELEMS:
+        return np.empty(target_shape, dtype=np.float32)
+    buf = getattr(_DECODE_SCRATCH_LOCAL, "buf_f32", None)
+    if buf is None or int(buf.size) < n_elems or not buf.flags.c_contiguous or not buf.flags.writeable:
+        buf = np.empty((n_elems,), dtype=np.float32)
+        _DECODE_SCRATCH_LOCAL.buf_f32 = buf
+    view = buf[:n_elems].reshape(target_shape)
+    for arr in avoid_arrays:
+        if np.shares_memory(view, arr):
+            return np.empty(target_shape, dtype=np.float32)
+    return view
+
+
+def _is_rht128_fp32_eligible(rec_src: Any) -> bool:
+    if not isinstance(rec_src, mx.array):
+        return False
+    if rec_src.dtype != mx.float32 or rec_src.ndim != 4 or rec_src.size <= 0:
+        return False
+    _, hv, dv, dk = (int(d) for d in rec_src.shape)
+    return hv > 0 and dv > 0 and dk >= _RHT128_MIN_KEY_DIM and (dk % _RHT128_MIN_KEY_DIM) == 0
+
+
+def _encode_resting_gdn_slot_fp32(
+    rec_src: mx.array,
+    *,
+    slot_id: int | None,
+    layer_idx: int,
+    min_snr_db: float | None = None,
+) -> tuple[str, Any, tuple[int, int] | None] | None:
+    """Compress one resting `[1, Hv, Dv, Dk]` FP32 GDN slot via RHT-128 + Layer-0/adaptive FP16 guard.
+
+    Returns ``(kind, rec_payload, codec_meta)`` for compressed snapshots (``'gdn_rht128'`` or
+    ``'gdn_fp16'``), or ``None`` when the tensor is ineligible or falls back to lossless raw FP32.
+    """
+    if not _is_rht128_fp32_eligible(rec_src):
+        return None
+    shape = tuple(int(d) for d in rec_src.shape)
+    if slot_id is not None:
+        s = _validate_slot_id(slot_id, shape[0])
+    else:
+        if shape[0] != 1:
+            return None
+        s = None
+
+    sc = _import_resting_state_codec()
+    valid_min_snr = _validate_min_snr_db(min_snr_db)
+    eff_min_snr = sc.RHT128_DEFAULT_MIN_SNR_DB if valid_min_snr is None else valid_min_snr
+
+    mv: memoryview | None = None
+    full_np: np.ndarray | None = None
+    cand_np: np.ndarray | None = None
+    slot_np: np.ndarray | None = None
+    try:
+        try:
+            mv = memoryview(rec_src)
+        except (BufferError, TypeError, ValueError):
+            mv = None
+        if mv is not None and mv.c_contiguous and mv.nbytes == int(rec_src.nbytes):
+            full_np = np.frombuffer(mv, dtype=np.float32).reshape(shape)
+            cand_np = full_np if s is None else full_np[s : s + 1]
+            if cand_np.flags.c_contiguous:
+                slot_np = cand_np
+        if slot_np is None:
+            cand_np = None
+            full_np = None
+            if mv is not None:
+                mv.release()
+                mv = None
+            sliced = rec_src if s is None else rec_src[s : s + 1]
+            contig = mx.contiguous(sliced)
+            mx.eval(contig)  # guard: allow-eval
+            slot_np = np.ascontiguousarray(np.asarray(contig, dtype=np.float32), dtype=np.float32)
+
+        pkt = sc.encode_resting_state(
+            slot_np,
+            layer_idx=int(layer_idx),
+            min_snr_db=eff_min_snr,
+            layer0_passthrough="fp16",
+        )
+    finally:
+        slot_np = None
+        cand_np = None
+        full_np = None
+        if mv is not None:
+            mv.release()
+
+    if pkt.mode == sc.RHT128_CODEC_NAME and pkt.codes_i8 is not None and pkt.scales_u16 is not None:
+        codes = np.ascontiguousarray(pkt.codes_i8, dtype=np.int8)
+        scales = np.ascontiguousarray(pkt.scales_u16, dtype=np.uint16)
+        codes.setflags(write=False)
+        scales.setflags(write=False)
+        return ("gdn_rht128", (codes, scales), (int(pkt.seed), int(pkt.rows_per_head)))
+    if pkt.mode == "fp16" and pkt.raw_payload is not None:
+        f16_u16 = np.ascontiguousarray(pkt.raw_payload, dtype=np.uint16)
+        f16_u16.setflags(write=False)
+        return ("gdn_fp16", f16_u16, None)
+    return None
+
+
+def _decode_resting_gdn_snapshot_rec(
+    snapshot: DeltaSlotSnapshot,
+    *,
+    expected_shape: tuple[int, int, int, int] | None = None,
+) -> mx.array:
+    """Decode a compressed ``gdn_rht128`` or ``gdn_fp16`` :class:`DeltaSlotSnapshot` back to FP32."""
+    sc = _import_resting_state_codec()
+    if snapshot.kind == "gdn_rht128":
+        if not isinstance(snapshot.rec, tuple) or len(snapshot.rec) != 2:
+            raise ValueError("GDN RHT-128 snapshot rec must be a (codes_i8, scales_u16) 2-tuple")
+        codes_raw, scales_raw = snapshot.rec
+        if isinstance(codes_raw, mx.array):
+            if codes_raw.dtype != mx.int8:
+                raise ValueError(f"GDN RHT-128 codes must be int8, got {codes_raw.dtype!r}")
+            codes_np = np.ascontiguousarray(np.asarray(codes_raw), dtype=np.int8)
+        elif isinstance(codes_raw, np.ndarray):
+            if codes_raw.dtype != np.int8:
+                raise ValueError(f"GDN RHT-128 codes must be int8, got {codes_raw.dtype!r}")
+            codes_np = codes_raw if codes_raw.flags.c_contiguous else np.ascontiguousarray(codes_raw, dtype=np.int8)
+        else:
+            raise ValueError("GDN RHT-128 codes must be an int8 array")
+
+        if isinstance(scales_raw, mx.array):
+            if scales_raw.dtype == mx.uint16:
+                scales_np = np.ascontiguousarray(np.asarray(scales_raw), dtype=np.uint16)
+            elif scales_raw.dtype == mx.float16:
+                scales_np = np.ascontiguousarray(np.asarray(scales_raw), dtype=np.float16).view(np.uint16)
+            else:
+                raise ValueError(f"GDN RHT-128 scales must be uint16/float16, got {scales_raw.dtype!r}")
+        elif isinstance(scales_raw, np.ndarray):
+            if scales_raw.dtype == np.uint16:
+                scales_np = (
+                    scales_raw
+                    if scales_raw.flags.c_contiguous
+                    else np.ascontiguousarray(scales_raw, dtype=np.uint16)
+                )
+            elif scales_raw.dtype == np.float16:
+                scales_np = np.ascontiguousarray(scales_raw, dtype=np.float16).view(np.uint16)
+            else:
+                raise ValueError(f"GDN RHT-128 scales must be uint16/float16, got {scales_raw.dtype!r}")
+        else:
+            raise ValueError("GDN RHT-128 scales must be a uint16/float16 array")
+
+        if codes_np.ndim != 4 or int(codes_np.shape[0]) != 1:
+            raise ValueError(f"GDN RHT-128 snapshot codes shape mismatch: {codes_np.shape}")
+        target_shape = tuple(int(d) for d in codes_np.shape)
+        if target_shape[-1] < _RHT128_MIN_KEY_DIM or (target_shape[-1] % _RHT128_MIN_KEY_DIM) != 0:
+            raise ValueError(f"GDN RHT-128 snapshot key dim must be a multiple of 128, got {target_shape}")
+        if expected_shape is not None and target_shape != expected_shape:
+            raise ValueError(
+                f"GDN RHT-128 snapshot shape {target_shape} does not match expected {expected_shape}"
+            )
+        exp_scales_shape = (*target_shape[:-1], target_shape[-1] // _RHT128_GROUP_SIZE)
+        if tuple(int(d) for d in scales_np.shape) != exp_scales_shape:
+            raise ValueError(
+                f"GDN RHT-128 scales shape {scales_np.shape} does not match expected {exp_scales_shape}"
+            )
+        meta = snapshot.codec_meta
+        if not isinstance(meta, tuple) or len(meta) != 2:
+            raise ValueError("GDN RHT-128 snapshot requires codec_meta=(seed, rows_per_head)")
+        seed_raw, rph_raw = meta
+        if (
+            isinstance(seed_raw, (bool, np.bool_))
+            or not isinstance(seed_raw, (int, np.integer))
+            or isinstance(rph_raw, (bool, np.bool_))
+            or not isinstance(rph_raw, (int, np.integer))
+        ):
+            raise ValueError(f"Invalid GDN RHT-128 codec_meta: {meta!r}")
+        seed_int = int(seed_raw)
+        rph_int = int(rph_raw)
+        if not (0 <= seed_int <= 0xFFFFFFFFFFFFFFFF) or not (0 <= rph_int <= 0x7FFFFFFFFFFFFFFF):
+            raise ValueError(f"GDN RHT-128 codec_meta out of range: {meta!r}")
+
+        scratch = _get_decode_scratch_f32(target_shape, codes_np, scales_np)
+        sc.rht128_decode(
+            codes_np,
+            scales_np,
+            shape=target_shape,
+            seed=seed_int,
+            rows_per_head=rph_int,
+            out=scratch,
+        )
+        return mx.array(scratch)
+
+    if snapshot.kind == "gdn_fp16":
+        rec_raw = snapshot.rec
+        if rec_raw is None or isinstance(rec_raw, tuple):
+            raise ValueError("GDN FP16 snapshot rec must be a single uint16/float16 array")
+        if isinstance(rec_raw, mx.array):
+            if rec_raw.dtype not in (mx.uint16, mx.float16):
+                raise ValueError(f"GDN FP16 snapshot rec must be uint16/float16, got {rec_raw.dtype!r}")
+            target_shape = tuple(int(d) for d in rec_raw.shape)
+            if len(target_shape) != 4 or target_shape[0] != 1:
+                raise ValueError(f"GDN FP16 snapshot shape mismatch: {target_shape}")
+            if expected_shape is not None and target_shape != expected_shape:
+                raise ValueError(
+                    f"GDN FP16 snapshot shape {target_shape} does not match expected {expected_shape}"
+                )
+            f16_mx = rec_raw.view(mx.float16) if rec_raw.dtype == mx.uint16 else rec_raw
+            return _detach_copy(f16_mx.astype(mx.float32))  # guard: allow-fp32
+        if not isinstance(rec_raw, np.ndarray) or rec_raw.dtype not in (np.uint16, np.float16):
+            raise ValueError("GDN FP16 snapshot rec must be a uint16/float16 array")
+        target_shape = tuple(int(d) for d in rec_raw.shape)
+        if len(target_shape) != 4 or target_shape[0] != 1:
+            raise ValueError(f"GDN FP16 snapshot shape mismatch: {target_shape}")
+        if expected_shape is not None and target_shape != expected_shape:
+            raise ValueError(
+                f"GDN FP16 snapshot shape {target_shape} does not match expected {expected_shape}"
+            )
+        u16_np = (
+            rec_raw
+            if (rec_raw.dtype == np.uint16 and rec_raw.flags.c_contiguous)
+            else (
+                np.ascontiguousarray(rec_raw, dtype=np.float16).view(np.uint16)
+                if rec_raw.dtype == np.float16
+                else np.ascontiguousarray(rec_raw, dtype=np.uint16)
+            )
+        )
+        scratch = _get_decode_scratch_f32(target_shape, u16_np)
+        pkt = sc.RestingStatePacket(
+            mode="fp16",
+            fp16_passthrough=True,
+            shape=target_shape,
+            seed=0,
+            rows_per_head=0,
+            codes_i8=None,
+            scales_u16=None,
+            raw_payload=u16_np,
+            snr_db=float("nan"),
+            raw_nbytes=int(u16_np.size) * 4,
+            compressed_nbytes=int(u16_np.nbytes),
+            fallback_reason="",
+            isa="",
+        )
+        sc.decode_resting_state(pkt, out=scratch)
+        return mx.array(scratch)
+
+    raise ValueError(f"Unsupported compressed GDN snapshot kind: {snapshot.kind!r}")
 
 
 def snapshot_nbytes(obj: Any) -> int:
@@ -298,7 +617,7 @@ class DeltaSlotCache:
 
 @dataclass(frozen=True)
 class DeltaSlotSnapshot:
-    """A detached single-slot snapshot with byte accounting."""
+    """Detached single-slot GDN state (`gdn_raw` / `gdn_i8` / `gdn_i8ef4` / `gdn_rht128` / `gdn_fp16`) accountable by `PrefixTree`."""
 
     kind: str
     conv: mx.array | None
@@ -307,7 +626,7 @@ class DeltaSlotSnapshot:
 
     @property
     def is_compressed(self) -> bool:
-        return False
+        return self.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS
 
     @property
     def nbytes(self) -> int:
@@ -395,9 +714,10 @@ class RollingDeltaSlotCache:
         )
         self.rec_codes: mx.array | None = None
         self.rec_scales: mx.array | None = None
+        self.rec_ef: mx.array | None = None
         self.rec_state: mx.array | None = None
         if self.state_mode in GDN_BLK32_STATE_MODES:
-            self.rec_codes, self.rec_scales = self._zero_blk32(self.b_slots)
+            self.rec_codes, self.rec_scales, self.rec_ef = self._zero_blk32(self.b_slots)
         else:
             st_dt = mx.bfloat16 if self.state_mode == "bf16" else mx.float32
             self.rec_state = mx.zeros(
@@ -422,20 +742,27 @@ class RollingDeltaSlotCache:
 
     @property
     def snapshot_kind(self) -> str:
+        if self.state_mode == "int8_ef4":
+            return "gdn_i8ef4"
         if self.state_mode == "int8_blk32":
             return "gdn_i8"
         return "gdn_raw"
 
-    def _zero_blk32(self, n: int) -> tuple[mx.array, mx.array]:
+    def _zero_blk32(self, n: int) -> tuple[mx.array, mx.array, mx.array | None]:
         shape = (n, self.hv, self.dv)
         return (
             mx.zeros((*shape, self.dk), dtype=mx.int8),
             mx.zeros((*shape, self.dk // 32), dtype=mx.bfloat16),
+            mx.zeros((*shape, self.dk // 4), dtype=mx.uint16)
+            if self.state_mode == "int8_ef4"
+            else None,
         )
 
     def _blk32_pools(self) -> tuple[mx.array, ...]:
         assert self.rec_codes is not None and self.rec_scales is not None
-        return (self.rec_codes, self.rec_scales)
+        if self.rec_ef is None:
+            return (self.rec_codes, self.rec_scales)
+        return (self.rec_codes, self.rec_scales, self.rec_ef)
 
     def _build_subcache(
         self,
@@ -452,12 +779,15 @@ class RollingDeltaSlotCache:
         if has_layer_idx and "layer_idx" not in kw:
             kw["layer_idx"] = self.layer_idx
         if has_rec_codes and isinstance(rec, tuple):
-            codes, scales = rec
+            codes = rec[0]
+            scales = rec[1]
+            ef = rec[2] if len(rec) > 2 else None
             return target_cls(
                 conv_state=conv,
                 state_mode=eff_mode,
                 rec_codes=codes,
                 rec_scales=scales,
+                rec_ef=ef,
                 **kw,
             )
         return target_cls(
@@ -499,7 +829,7 @@ class RollingDeltaSlotCache:
         return mx.take(self.rec_state, idx, axis=0)
 
     def flush_replay_ring(self, *, eff_mode: str | None = None) -> None:
-        """Flush any pending per-slot ragged ReplaySSM ring entries into the rolling bank."""
+        """Flush any pending per-slot ragged ReplaySSM ring entries into the rolling bank (`fs-9sq4`)."""
         if self.replay_ring is not None and self.replay_ring.has_pending:
             mode = eff_mode or self._eff_state_mode or self.state_mode
             base = self._raw_rec_base()
@@ -615,8 +945,16 @@ class RollingDeltaSlotCache:
             if rec is None:
                 return
             if not isinstance(rec, tuple):
-                rec = quantize_gdn_state_blk32(rec)
-            self.write_slots(idx, rec)
+                rec = (
+                    quantize_gdn_state_ef4(rec)
+                    if self.rec_ef is not None
+                    else quantize_gdn_state_blk32(rec)
+                )
+            elif self.rec_ef is not None and len(rec) < 3:
+                ef_z = self._zero_blk32(int(rec[0].shape[0]))[2]
+                assert ef_z is not None
+                rec = (rec[0], rec[1], ef_z)
+            self.write_slots(idx, rec[: len(self._blk32_pools())])
             return
 
         dense = sub_cache.rec_state
@@ -649,10 +987,12 @@ class RollingDeltaSlotCache:
             (n, self.conv_depth, self.channels), dtype=self.conv_dtype
         )
         if self.state_mode in GDN_BLK32_STATE_MODES:
-            codes, scales = self._zero_blk32(n)
+            codes, scales, ef = self._zero_blk32(n)
             assert self.rec_codes is not None and self.rec_scales is not None
             self.rec_codes[idx] = codes
             self.rec_scales[idx] = scales
+            if self.rec_ef is not None and ef is not None:
+                self.rec_ef[idx] = ef
         else:
             assert self.rec_state is not None
             self.rec_state[idx] = mx.zeros(
@@ -668,13 +1008,13 @@ class RollingDeltaSlotCache:
         min_snr_db: float | None = None,
         layer_idx: int | None = None,
     ) -> DeltaSlotSnapshot:
-        """Capture a detached single-slot snapshot without changing its precision."""
+        """Capture detached single-slot GDN state; compresses resting FP32 Dk=128 via RHT-128 when enabled."""
         s = _validate_slot_id(slot_id, self.b_slots)
-        self.layer_idx if layer_idx is None else _validate_layer_idx(layer_idx)
-        resolve_resting_gdn_codec(
+        eff_layer_idx = self.layer_idx if layer_idx is None else _validate_layer_idx(layer_idx)
+        eff_codec = resolve_resting_gdn_codec(
             self.resting_snapshot_codec if compress_gdn_state is None else compress_gdn_state
         )
-        _validate_min_snr_db(min_snr_db)
+        eff_min_snr = _validate_min_snr_db(min_snr_db)
         self.flush_replay_ring()
         conv = _detach_copy(self.conv_state[s : s + 1])
         if self.state_mode in GDN_BLK32_STATE_MODES:
@@ -684,8 +1024,26 @@ class RollingDeltaSlotCache:
             snap = DeltaSlotSnapshot(self.snapshot_kind, conv, rec)
         else:
             assert self.rec_state is not None
-            rec = _detach_copy(self.rec_state[s : s + 1])
-            snap = DeltaSlotSnapshot(self.snapshot_kind, conv, rec)
+            encoded = (
+                _encode_resting_gdn_slot_fp32(
+                    self.rec_state,
+                    slot_id=s,
+                    layer_idx=eff_layer_idx,
+                    min_snr_db=eff_min_snr,
+                )
+                if (
+                    eff_codec == RESTING_GDN_CODEC_RHT128
+                    and self.state_mode == "fp32"
+                    and self.rec_state.dtype == mx.float32
+                )
+                else None
+            )
+            if encoded is not None:
+                snap_kind, snap_rec, codec_meta = encoded
+                snap = DeltaSlotSnapshot(snap_kind, conv, snap_rec, codec_meta=codec_meta)
+            else:
+                rec = _detach_copy(self.rec_state[s : s + 1])
+                snap = DeltaSlotSnapshot(self.snapshot_kind, conv, rec)
         if materialize:
             arrs = snap.arrays()
             if arrs:
@@ -704,6 +1062,16 @@ class RollingDeltaSlotCache:
             or snapshot.conv.dtype != self.conv_dtype
         ):
             raise ValueError("GDN snapshot conv shape/dtype mismatch")
+        if snapshot.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS:
+            if self.state_mode != "fp32" or self.rec_state is None or self.rec_state.dtype != mx.float32:
+                raise ValueError(
+                    f"Compressed GDN snapshot kind {snapshot.kind!r} requires live fp32 state, "
+                    f"got mode={self.state_mode!r}"
+                )
+            rec_f32 = _decode_resting_gdn_snapshot_rec(
+                snapshot, expected_shape=(1, self.hv, self.dv, self.dk)
+            )
+            return snapshot.conv, rec_f32
         if snapshot.kind != self.snapshot_kind:
             raise ValueError(
                 f"GDN snapshot kind {snapshot.kind!r} does not match live mode {self.snapshot_kind!r}"
@@ -753,7 +1121,7 @@ class RollingDeltaSlotCache:
                 self.rec_state[s] = rec[0]
 
     def restore_slot(self, slot_id: int, snapshot: DeltaSlotSnapshot) -> None:
-        """Restore a matching single-slot snapshot."""
+        """Restore raw or RHT-128/FP16 resting snapshot into `slot_id` (active state stays exact FP32)."""
         s = _validate_slot_id(slot_id, self.b_slots)
         conv, rec = self._prepare_restore(snapshot)
         self._apply_prepared_restore((s,), conv, rec)
@@ -778,7 +1146,10 @@ class RollingDeltaSlotCache:
 __all__ = [
     "DeltaSlotCache",
     "DeltaSlotSnapshot",
+    "RESTING_GDN_CODEC_RHT128",
     "RollingDeltaSlotCache",
+    "_decode_resting_gdn_snapshot_rec",
+    "_encode_resting_gdn_slot_fp32",
     "_prepare_delta_b1_restore",
     "resolve_resting_gdn_codec",
     "snapshot_nbytes",

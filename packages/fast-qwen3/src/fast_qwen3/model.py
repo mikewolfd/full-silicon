@@ -9,11 +9,13 @@ from dataclasses import dataclass
 from functools import lru_cache
 import gc
 import glob
+import inspect
 import json
 import math
 import os
 from pathlib import Path
 import struct
+import threading
 from typing import Any, Literal
 
 import mlx.core as mx
@@ -39,11 +41,36 @@ from fast_shared.kv_quant import (
     normalize_kv_mode,
 )
 from fast_shared._kv_decode_metal import merge_attention_lse_log2
+from fast_shared.kv_sketch import (
+    ROPE_QWEN35_D256,
+    RoPEProfile,
+    SketchKVCache,
+    can_use_sparse_gather_4d,
+    can_use_sparse_gather_4d_quant_ht,
+    sparse_gather_sdpa_4d_metal,
+    sparse_gather_sdpa_4d_quant_ht_metal,
+    zero_copy_gather_disabled,
+)
 from fast_shared.moe_qmv_metal import (
+    compute_mixed_prefill_split,
+    gather_qmm_mixed_prefill,
+    moe_qmv_mixed_switch_glu,
     moe_qmv_uniform_switch_glu,
     supports_moe_qmv_metal,
 )
 from fast_shared.moe_router_metal import moe_gate_logits_fp32
+from fast_shared.sparse_kv import (
+    SparseKvPagePool,
+    SparseKvSlotBuffer,
+    collapse_uniform_positive_span,
+    defer_pending_zero_flushes,
+    planes_all_hit_writable_window,
+    prune_pending_zero_targets,
+    release_sparse_shared_pins,
+    rollback_sparse_targets,
+    snapshot_sparse_targets,
+    unmap_sparse_trailing_pages,
+)
 
 from ._mpp_linear import install_qwen_mpp_linears
 from .gdn_kernels import (
@@ -58,6 +85,7 @@ from .gdn_kernels import (
     normalize_gdn_chunkwise_wy_mode,
     normalize_gdn_state_mode,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
     resolve_gdn_chunkwise_wy,
     resolve_gdn_state_mode,
     resolve_replay_ssm_policy,
@@ -254,7 +282,15 @@ _GDN_EXACT_AUTO_MAX_T: int = 16
 
 @lru_cache(maxsize=1)
 def _auto_exact_gdn_min_t() -> int:
-    """Minimum `s_len` for default auto `exact_order=True` FP32 Metal GDN."""
+    """Minimum `s_len` for default auto `exact_order=True` FP32 Metal GDN (`fs-viwu`).
+
+    - Apple10 (M5) or MLX >= 0.32.5: `min_t = 1` (+2.0% Qwen3.5-4B / +2.5% OvisOCR2 on Base M5
+      and eliminates MLX 0.32.5 `mx.fast.gated_delta_update` drift).
+    - Earlier Apple Silicon on MLX < 0.32.5 (e.g., M4 Pro / MLX 0.32.4): `min_t = 2` so `T=1`
+      retains native `mx.fast.gated_delta_update` throughput (`1.00x`) while `T=2..16` verify
+      gets single-pass `exact_order=True` (`0.0 ULP`). Explicit `exact_gdn_order(True)` forces
+      `T>=1` everywhere.
+    """
     ver_raw = str(getattr(mx, "__version__", "") or "")
     ver_parts: list[int] = []
     for tok in ver_raw.split(".")[:3]:
@@ -315,7 +351,7 @@ def should_use_apple10_force_fused_sdpa(
     q: mx.array,
     k: mx.array,
 ) -> bool:
-    """Gate Apple10 D=256 `force_fused=True` SDPA via the unified two-regime predicate."""
+    """Gate Apple10 D=256 `force_fused=True` SDPA via the unified two-regime predicate (`fs-jkxx`)."""
     if not use_apple10_force_fused:
         return False
     dev = mx.default_device()
@@ -467,6 +503,8 @@ def _run_gdn_recurrence(
     state_mode: str,
     exact_order: bool | None = None,
     chunkwise_wy: bool | str | None = None,
+    layer_idx: int | None = None,
+    native_any_b: bool | None = None,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     eff_exact = _resolve_gdn_exact_order(exact_order)
     if chunkwise_wy is None:
@@ -518,6 +556,7 @@ def _run_gdn_recurrence(
                 prev_rec,
                 state_mode="fp32",
                 exact_order=True,
+                layer_idx=layer_idx,
             )
         if s_len > 1:
             # Fallback for non-128 `dk`, quantized/BF16 states (which requantize per step), or CPU:
@@ -534,10 +573,14 @@ def _run_gdn_recurrence(
                     rec,
                     state_mode=state_mode,
                     exact_order=False,
+                    layer_idx=layer_idx,
                 )
                 ys.append(yj)
             return mx.concatenate(ys, axis=1), rec
 
+    # fs-viwu: default FP32 dk==128 T<=16 decode/verify on Metal GPU to exact_order=True Metal kernel
+    # (min_t=1 on Apple10/MLX>=0.32.5 for +2.0-2.5% M5 decode + cross-MLX parity; min_t=2 on Apple9/MLX<0.32.5
+    # to preserve 1.00x M4 Pro T=1 decode; s_len>16/CPU/quant/False always fall back cleanly).
     if (
         eff_exact is None
         and env_metal is not False
@@ -553,6 +596,7 @@ def _run_gdn_recurrence(
             prev_rec,
             state_mode="fp32",
             exact_order=True,
+            layer_idx=layer_idx,
         )
 
     # Unconditionally block Chunkwise WY under `_GDN_FORCE_NATIVE` or `FAST_QWEN3_USE_GDN_METAL=0`
@@ -598,6 +642,8 @@ def _run_gdn_recurrence(
             prev_rec,
             state_mode=state_mode,
             chunkwise_wy="off",
+            layer_idx=layer_idx,
+            native_any_b=native_any_b,
         )
     if isinstance(prev_rec, tuple):
         prev_dense: mx.array | None = dequantize_gdn_state(prev_rec, dtype=mx.float32)
@@ -607,6 +653,9 @@ def _run_gdn_recurrence(
     if state_mode == "bf16" and new_rec.dtype != mx.bfloat16:
         new_rec = new_rec.astype(mx.bfloat16)
     return y, new_rec
+
+
+_ORIG_RUN_GDN_RECURRENCE = _run_gdn_recurrence
 
 
 _VALID_GDN_VERIFY_STRATEGIES: frozenset[str] = frozenset({"exact_replay", "trace", "tree_wy_replay"})
@@ -661,6 +710,7 @@ class DeltaSlotCache:
         state_mode: str = "fp32",
         rec_codes: mx.array | None = None,
         rec_scales: mx.array | None = None,
+        rec_ef: mx.array | None = None,
         verify_strategy: str = "exact_replay",
         replay_window: int = 16,
     ) -> None:
@@ -677,6 +727,7 @@ class DeltaSlotCache:
         self._rec_state: mx.array | None = None
         self.rec_codes: mx.array | None = None
         self.rec_scales: mx.array | None = None
+        self.rec_ef: mx.array | None = None
         self._replay_ring: ReplaySsmRingBuffer | None = (
             ReplaySsmRingBuffer(window_size=self.replay_window)
             if self.verify_strategy == "tree_wy_replay"
@@ -708,7 +759,7 @@ class DeltaSlotCache:
         ) = None
         self._verify_trace_exact_order: bool = False
         if rec_codes is not None and rec_scales is not None:
-            self.rec_state = (rec_codes, rec_scales)
+            self.rec_state = (rec_codes, rec_scales, rec_ef)
         elif rec_state is not None:
             self.rec_state = rec_state
 
@@ -729,10 +780,13 @@ class DeltaSlotCache:
             self._store_rec_output(None)
             return
         if isinstance(value, tuple):
-            if len(value) != 2:
-                raise ValueError("Expected a pair of GDN state codes and scales.")
             if mode == "int8_blk32":
                 self._store_rec_output((value[0], value[1]))
+            elif mode == "int8_ef4":
+                ef = value[2] if len(value) > 2 else None
+                if ef is None:
+                    ef = mx.zeros((*value[0].shape[:3], int(value[0].shape[3]) // 4), dtype=mx.uint16)
+                self._store_rec_output((value[0], value[1], ef))
             else:
                 target_dt = mx.bfloat16 if mode == "bf16" else mx.float32
                 self._store_rec_output(dequantize_gdn_state(value, dtype=target_dt))
@@ -744,7 +798,7 @@ class DeltaSlotCache:
             and int(value.shape[-1]) % 32 == 0
         ):
             self._store_rec_output(
-                quantize_gdn_state_blk32(value)
+                quantize_gdn_state_ef4(value) if mode == "int8_ef4" else quantize_gdn_state_blk32(value)
             )
         elif mode == "bf16" and value.dtype != mx.bfloat16:
             self._store_rec_output(value.astype(mx.bfloat16))
@@ -755,6 +809,8 @@ class DeltaSlotCache:
 
     def _raw_rec_base(self) -> mx.array | tuple[mx.array, ...] | None:
         if self.state_mode in GDN_BLK32_STATE_MODES and self.rec_codes is not None and self.rec_scales is not None:
+            if self.rec_ef is not None:
+                return (self.rec_codes, self.rec_scales, self.rec_ef)
             return (self.rec_codes, self.rec_scales)
         return self._rec_state
 
@@ -775,11 +831,13 @@ class DeltaSlotCache:
     def _store_rec_output(self, new_rec: mx.array | tuple[mx.array, ...] | None) -> None:
         if isinstance(new_rec, tuple):
             self.rec_codes, self.rec_scales = new_rec[0], new_rec[1]
+            self.rec_ef = new_rec[2] if len(new_rec) > 2 else None
             self._rec_state = None
         else:
             self._rec_state = new_rec
             self.rec_codes = None
             self.rec_scales = None
+            self.rec_ef = None
 
     def eval_arrays(self) -> list[mx.array]:
         """Return live MLX arrays (`conv_state`, base `rec_state`, and pending ring buffers) without flushing."""
@@ -922,28 +980,358 @@ class DeltaSlotCache:
         )
 
 
+def _detach_copy(arr: mx.array) -> mx.array:
+    """Create a fresh contiguous allocation that never aliases a sparse or larger source bank."""
+    if arr.size == 0:
+        return mx.zeros(arr.shape, dtype=arr.dtype)
+    return mx.contiguous(mx.take(arr, mx.arange(arr.shape[0], dtype=mx.int32), axis=0))
+
+
+def _detach_quant_tuple(
+    parts: tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array],
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Detach-copy and materialize packed `(kw, ks, kb, vw, vs, vb)` tensors off any sparse bank."""
+    kw = _detach_copy(parts[0])
+    ks = _detach_copy(parts[1])
+    kb = _detach_copy(parts[2])
+    vw = _detach_copy(parts[3])
+    vs = _detach_copy(parts[4])
+    vb = _detach_copy(parts[5])
+    mx.eval(kw, ks, kb, vw, vs, vb)  # guard: allow-eval
+    return (kw, ks, kb, vw, vs, vb)
+
+
+_VALID_QUANT_CHUNK_MODES: frozenset[str] = frozenset({"q8", "q4_quarot"})
+_VALID_KV_FLOAT_DTYPES: frozenset[mx.Dtype] = frozenset({mx.bfloat16, mx.float16, mx.float32})
+_VALID_I8_CODE_DTYPES: frozenset[mx.Dtype] = frozenset({mx.int8})
+
+
+def _parse_and_validate_window_sig(sig: Any) -> tuple[str, int, int, int, int, int, bool]:
+    """Strictly parse and validate a `kv_win_v1` signature byte string."""
+    if not isinstance(sig, (bytes, bytearray)):
+        raise ValueError(f"kv_win_v1 signature must be bytes, got {type(sig).__name__}")
+    try:
+        parts = bytes(sig).decode("ascii").split(":")
+    except UnicodeDecodeError as exc:
+        raise ValueError("kv_win_v1 signature must be valid ASCII") from exc
+    if len(parts) != 7:
+        raise ValueError(f"kv_win_v1 signature must have 7 fields, got {len(parts)}")
+    sig_mode = parts[0]
+    if sig_mode not in _VALID_QUANT_CHUNK_MODES:
+        raise ValueError(f"Unsupported kv_win_v1 mode {sig_mode!r}")
+    try:
+        bits = int(parts[1])
+        gs = int(parts[2])
+        n_sinks = int(parts[3])
+        n_hot = int(parts[4])
+        page_size = int(parts[5])
+    except ValueError as exc:
+        raise ValueError(f"Malformed numeric field in kv_win_v1 signature {sig!r}") from exc
+    quarot_raw = parts[6]
+    if quarot_raw not in ("0", "1"):
+        raise ValueError(f"Invalid kv_win_v1 quarot flag {quarot_raw!r}")
+    src_quarot = quarot_raw == "1"
+    if bits not in (4, 8):
+        raise ValueError(f"Unsupported kv_win_v1 bits {bits}")
+    if gs not in (32, 64, 128):
+        raise ValueError(f"Unsupported kv_win_v1 group_size {gs}")
+    if n_sinks < 0 or n_hot < 0 or page_size < 1:
+        raise ValueError(
+            f"Invalid kv_win_v1 window params: n_sinks={n_sinks}, n_hot={n_hot}, page_size={page_size}"
+        )
+    if (sig_mode == "q4_quarot") != (bits == 4 and src_quarot):
+        raise ValueError(
+            f"Inconsistent kv_win_v1 signature mode={sig_mode!r} bits={bits} quarot={int(src_quarot)}"
+        )
+    return (sig_mode, bits, gs, n_sinks, n_hot, page_size, src_quarot)
+
+
+def _validate_quant_sixpack(
+    parts: Sequence[Any],
+    *,
+    bits: int,
+    group_size: int,
+    label: str,
+) -> tuple[int, int, int]:
+    """Validate a packed `(kw, ks, kb, vw, vs, vb)` 6-tuple and return `(b, h_kv, head_dim)`."""
+    if len(parts) != 6 or not all(isinstance(p, mx.array) for p in parts):
+        raise ValueError(f"{label} must contain 6 mx.array tensors")
+    kw, ks, kb, vw, vs, vb = parts
+    if kw.ndim != 4 or ks.ndim != 4 or kb.ndim != 4 or vw.ndim != 4 or vs.ndim != 4 or vb.ndim != 4:
+        raise ValueError(f"{label} tensors must be 4D")
+    if kw.dtype != mx.uint32 or vw.dtype != mx.uint32:
+        raise ValueError(f"{label} packed weights must be uint32, got {kw.dtype}/{vw.dtype}")
+    if ks.dtype not in _VALID_KV_FLOAT_DTYPES or not (ks.dtype == kb.dtype == vs.dtype == vb.dtype):
+        raise ValueError(
+            f"{label} scales/biases must share a floating dtype, got {ks.dtype}/{kb.dtype}/{vs.dtype}/{vb.dtype}"
+        )
+    if kw.shape != vw.shape or not (ks.shape == kb.shape == vs.shape == vb.shape):
+        raise ValueError(f"{label} K/V tensor shapes must match")
+    if kw.shape[:3] != ks.shape[:3]:
+        raise ValueError(f"{label} packed weight and scale leading shapes must match")
+    pack_d = int(kw.shape[3])
+    if pack_d <= 0 or (pack_d * 32) % bits != 0:
+        raise ValueError(f"{label} invalid packed head dimension {pack_d} for bits={bits}")
+    d = (pack_d * 32) // bits
+    if d % group_size != 0 or int(ks.shape[3]) != d // group_size:
+        raise ValueError(
+            f"{label} scale group count {int(ks.shape[3])} does not match head_dim={d} / group_size={group_size}"
+        )
+    b, h_kv = int(kw.shape[0]), int(kw.shape[1])
+    if b <= 0 or h_kv <= 0:
+        raise ValueError(f"Invalid {label} dims {(b, h_kv, d)}")
+    return (b, h_kv, d)
+
+
+def _classify_kv_chunk_payload(chunk: Any) -> tuple[tuple[str, ...], tuple[int, int, int] | None]:
+    """Validate one KV chunk payload and return `(contiguous_run_key, (b, h_kv, head_dim) | None)`."""
+    if not isinstance(chunk, tuple):
+        raise ValueError(f"KV chunk payload must be a tuple, got {type(chunk).__name__}")
+    n = len(chunk)
+    if n == 3 and isinstance(chunk[0], (bytes, bytearray)) and bytes(chunk[0]) == b"kv_win_v1":
+        _, src_bits, src_gs, _, _, _, src_quarot = _parse_and_validate_window_sig(chunk[1])
+        segs = chunk[2]
+        if not isinstance(segs, (tuple, list)):
+            raise ValueError(f"kv_win_v1 segments must be a tuple or list, got {type(segs).__name__}")
+        dims: tuple[int, int, int] | None = None
+        for seg in segs:
+            if not isinstance(seg, (tuple, list)) or not seg or not isinstance(seg[0], (bytes, bytearray)):
+                raise ValueError("Malformed kv_win_v1 segment")
+            seg_kind = bytes(seg[0])
+            if seg_kind == b"bf16":
+                if len(seg) != 3 or not isinstance(seg[1], mx.array) or not isinstance(seg[2], mx.array):
+                    raise ValueError("kv_win_v1 b'bf16' segment must be (b'bf16', k, v) with mx.array tensors")
+                ks_arr, vs_arr = seg[1], seg[2]
+                if ks_arr.ndim != 4 or ks_arr.shape != vs_arr.shape:
+                    raise ValueError("kv_win_v1 b'bf16' segment K/V must be 4D with matching shapes")
+                if ks_arr.dtype != vs_arr.dtype or ks_arr.dtype not in _VALID_KV_FLOAT_DTYPES:
+                    raise ValueError(
+                        f"kv_win_v1 b'bf16' segment K/V must share a floating dtype, got {ks_arr.dtype}/{vs_arr.dtype}"
+                    )
+                seg_dims = (int(ks_arr.shape[0]), int(ks_arr.shape[1]), int(ks_arr.shape[3]))
+                if seg_dims[0] <= 0 or seg_dims[1] <= 0 or seg_dims[2] <= 0:
+                    raise ValueError(f"Invalid kv_win_v1 b'bf16' segment dims {seg_dims}")
+            elif seg_kind == b"quant":
+                if len(seg) != 7:
+                    raise ValueError("kv_win_v1 b'quant' segment must have length 7")
+                seg_dims = _validate_quant_sixpack(
+                    seg[1:], bits=src_bits, group_size=src_gs, label="kv_win_v1 b'quant' segment"
+                )
+            else:
+                raise ValueError(f"Unknown windowed KV segment kind {seg[0]!r}")
+            if src_quarot and (seg_dims[2] % 64 != 0):
+                raise ValueError(f"QuaRot kv_win_v1 head_dim {seg_dims[2]} must be divisible by 64")
+            if dims is None:
+                dims = seg_dims
+            elif seg_dims != dims:
+                raise ValueError(f"Mismatched kv_win_v1 segment dims {seg_dims} != {dims}")
+        return (("kv_win_v1",), dims)
+
+    if n == 7 and isinstance(chunk[0], (bytes, bytearray, str)):
+        raw_tag = chunk[0]
+        if isinstance(raw_tag, (bytes, bytearray)):
+            try:
+                src_mode = bytes(raw_tag).decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Invalid quantized KV chunk mode tag {raw_tag!r}") from exc
+        else:
+            src_mode = raw_tag
+        if src_mode not in _VALID_QUANT_CHUNK_MODES:
+            raise ValueError(f"Unsupported quantized KV chunk mode {src_mode!r}")
+        src_bits = 4 if src_mode == "q4_quarot" else 8
+        dims = _validate_quant_sixpack(
+            chunk[1:], bits=src_bits, group_size=64, label=f"Quantized {src_mode!r} KV chunk"
+        )
+        return (("quant7", src_mode, str(chunk[2].dtype)), dims)
+
+    if n == 4:
+        if not all(isinstance(p, mx.array) for p in chunk):
+            raise ValueError("Legacy INT8 KV chunk must contain 4 mx.array tensors")
+        kq, ks, vq, vs = chunk
+        if kq.ndim != 4 or ks.ndim != 4 or vq.ndim != 4 or vs.ndim != 4:
+            raise ValueError("Legacy INT8 KV chunk tensors must be 4D")
+        if kq.dtype != vq.dtype or kq.dtype not in _VALID_I8_CODE_DTYPES:
+            raise ValueError(
+                f"Legacy INT8 KV codes must share an int8 dtype, got {kq.dtype}/{vq.dtype}"
+            )
+        if ks.dtype != vs.dtype or ks.dtype not in _VALID_KV_FLOAT_DTYPES:
+            raise ValueError(
+                f"Legacy INT8 KV scales must share a floating dtype, got {ks.dtype}/{vs.dtype}"
+            )
+        if kq.shape != vq.shape or ks.shape != vs.shape or kq.shape[:3] != ks.shape[:3]:
+            raise ValueError("Legacy INT8 KV chunk tensor shapes must match")
+        dims = (int(kq.shape[0]), int(kq.shape[1]), int(kq.shape[3]))
+        if dims[0] <= 0 or dims[1] <= 0 or dims[2] <= 0:
+            raise ValueError(f"Invalid legacy INT8 KV chunk dims {dims}")
+        scale_dim = int(ks.shape[3])
+        if scale_dim not in (1, dims[2]):
+            raise ValueError(
+                f"Legacy INT8 KV scale dim {scale_dim} incompatible with head_dim {dims[2]}"
+            )
+        return (("i8", str(scale_dim), str(ks.dtype)), dims)
+
+    if n == 2:
+        if not (isinstance(chunk[0], mx.array) and isinstance(chunk[1], mx.array)):
+            raise ValueError("BF16 KV chunk must contain 2 mx.array tensors")
+        k_arr, v_arr = chunk
+        if k_arr.ndim != 4 or v_arr.ndim != 4 or k_arr.shape != v_arr.shape:
+            raise ValueError("BF16 KV chunk tensors must be 4D with matching shapes")
+        if k_arr.dtype != v_arr.dtype or k_arr.dtype not in _VALID_KV_FLOAT_DTYPES:
+            raise ValueError(
+                f"BF16 KV chunk tensors must share a floating dtype, got {k_arr.dtype}/{v_arr.dtype}"
+            )
+        dims = (int(k_arr.shape[0]), int(k_arr.shape[1]), int(k_arr.shape[3]))
+        if dims[0] <= 0 or dims[1] <= 0 or dims[2] <= 0:
+            raise ValueError(f"Invalid BF16 KV chunk dims {dims}")
+        return (("bf16", str(k_arr.dtype)), dims)
+
+    raise ValueError(f"Unsupported KV chunk payload format (len={n})")
+
+
+def _detach_window_payload(payload: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Detach-copy and materialize all tensors in a `kv_win_v1` payload off any sparse/live bank."""
+    if not (isinstance(payload, tuple) and len(payload) == 3 and payload[0] == b"kv_win_v1"):
+        return payload
+    detached_segs: list[tuple[Any, ...]] = []
+    to_eval: list[mx.array] = []
+    for seg in payload[2]:
+        kind = seg[0]
+        if kind == b"bf16":
+            k_c = _detach_copy(seg[1])
+            v_c = _detach_copy(seg[2])
+            detached_segs.append((b"bf16", k_c, v_c))
+            to_eval.extend((k_c, v_c))
+        elif kind == b"quant":
+            q_parts = tuple(_detach_copy(arr) for arr in seg[1:])
+            detached_segs.append((b"quant", *q_parts))
+            to_eval.extend(q_parts)
+        else:
+            detached_segs.append(seg)
+    if to_eval:
+        mx.eval(*to_eval)  # guard: allow-eval
+    return (payload[0], payload[1], tuple(detached_segs))
+
+
+def _snapshot_all_sparse_unmapped(
+    planes: Sequence[SparseKvSlotBuffer],
+) -> tuple[
+    list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]],
+    list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]],
+]:
+    """Snapshot all unmapped/deferred `(sid, lp)` entries across `planes` under `pool._lock`."""
+    pre_unmapped: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]] = []
+    pre_deferred: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]] = []
+    by_pool: dict[int, tuple[SparseKvPagePool, list[SparseKvSlotBuffer]]] = {}
+    seen_planes: set[int] = set()
+    for plane in planes:
+        pl_id = id(plane)
+        if pl_id in seen_planes:
+            continue
+        seen_planes.add(pl_id)
+        pid = id(plane.pool)
+        entry = by_pool.get(pid)
+        if entry is None:
+            by_pool[pid] = (plane.pool, [plane])
+        else:
+            entry[1].append(plane)
+    for pool, pool_planes in by_pool.values():
+        if pool.closed:
+            continue
+        with pool._lock:
+            if pool.closed:
+                continue
+            for plane in pool_planes:
+                if plane._closed:
+                    continue
+                u_list: list[tuple[int, int]] = []
+                d_list: list[tuple[int, int]] = []
+                for sid in range(plane.b_slots):
+                    k_row = plane._slot_k_pages[sid]
+                    v_row = plane._slot_v_pages[sid]
+                    dset = plane._slot_deferred_pages[sid]
+                    for lp in range(plane.pages_per_slot):
+                        if k_row[lp] is None and (plane.single_buffer or v_row[lp] is None):
+                            u_list.append((sid, lp))
+                        elif lp in dset:
+                            d_list.append((sid, lp))
+                if u_list:
+                    pre_unmapped.append((plane, u_list))
+                if d_list:
+                    pre_deferred.append((plane, d_list))
+    return pre_unmapped, pre_deferred
+
+
+def _unmap_sparse_trailing_pages(
+    planes: Sequence[SparseKvSlotBuffer],
+    keep_tokens: int,
+    *,
+    deferred_fence: bool = False,
+) -> int:
+    """Unmap and release any sparse pages at token offsets strictly beyond `keep_tokens` across all slots."""
+    return unmap_sparse_trailing_pages(planes, keep_tokens, deferred_fence=deferred_fence)
+
+
 class GrowingKVCache:
-    """Chunk-allocated `O(1)` decode KV cache supporting `bf16`, fused-`qmm` `q8`, `q4_quarot`."""
+    """Chunk-allocated `O(1)` decode KV cache supporting `bf16`, fused-`qmm` `q8`, `q4_quarot`, opt-in placement-sparse `_qcache`, and 32B `Hist11Exact` sketch shortlisting."""
 
     def __init__(
         self,
         step: int = 256,
         *,
         kv_i8: bool | str = False,
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_len: int = 16384,
+        kv_sketch_n_sinks: int = 16,
+        kv_sketch_n_local: int = 128,
+        kv_sketch_profile: RoPEProfile = ROPE_QWEN35_D256,
         kv_bf16_window: bool | None = None,
+        sparse_pool: SparseKvPagePool | None = None,
+        sparse_capacity: int | None = None,
     ) -> None:
+        if (sparse_pool is None) != (sparse_capacity is None):
+            raise ValueError("Pass sparse_pool and sparse_capacity together")
+        eff_sparse_cap: int | None = None
+        if sparse_pool is not None:
+            if not isinstance(sparse_pool, SparseKvPagePool):
+                raise TypeError(
+                    f"sparse_pool must be a SparseKvPagePool or None; got {type(sparse_pool).__name__}"
+                )
+            if (
+                isinstance(sparse_capacity, (bool, np.bool_))
+                or not isinstance(sparse_capacity, (int, np.integer))
+                or int(sparse_capacity) <= 0
+            ):
+                raise ValueError(f"sparse_capacity must be a positive integer, got {sparse_capacity!r}")
+            eff_sparse_cap = int(sparse_capacity)
         self.step: int = int(step)
         self.kv_mode: KVMode = normalize_kv_mode(kv_i8)
         self.kv_i8: bool = self.kv_mode != "bf16"
         self.use_quarot: bool = self.kv_mode == "q4_quarot"
+        if sparse_pool is not None and self.kv_mode == "bf16":
+            raise ValueError(
+                "GrowingKVCache placement-sparse backing requires quantized kv_i8 ('q8' or 'q4_quarot')"
+            )
+        self._sparse_pool: SparseKvPagePool | None = sparse_pool
+        self._sparse_capacity: int | None = eff_sparse_cap
+        self._closed: bool = False
         self.keys: mx.array | None = None
         self.values: mx.array | None = None
         self.k_scales: mx.array | None = None
         self.v_scales: mx.array | None = None
         self._offset: int = 0
         self._shared_prefix_bf16: tuple[mx.array, mx.array] | None = None
+        self.kv_sketch_k: int | None = None if kv_sketch_k is None else int(kv_sketch_k)
+        self.kv_sketch_min_len: int = int(kv_sketch_min_len)
+        self.kv_sketch_n_sinks: int = int(kv_sketch_n_sinks)
+        self.kv_sketch_n_local: int = int(kv_sketch_n_local)
+        self.kv_sketch_profile: RoPEProfile = kv_sketch_profile
+        self._sketch: SketchKVCache | None = None
+        if self.kv_sketch_k is not None:
+            if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
+                raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
+        # Default Sink8+Hot32 BF16 window ON for q4_quarot when kv_sketch_k is inactive (`fs-gadf`, `fs-hnqq`)
         eff_bf16_win = self.use_quarot if kv_bf16_window is None else bool(kv_bf16_window)
-        use_window = eff_bf16_win
+        use_window = eff_bf16_win and self.kv_sketch_k is None
         self._qcache: QuantizedKVCache | None = (
             QuantizedKVCache(
                 step=self.step,
@@ -951,10 +1339,523 @@ class GrowingKVCache:
                 group_size=64,
                 use_quarot=self.use_quarot,
                 bf16_window=use_window,
+                sparse_pool=self._sparse_pool,
+                sparse_capacity=self._sparse_capacity,
             )
             if self.kv_mode != "bf16"
             else None
         )
+
+    @property
+    def is_placement_sparse(self) -> bool:
+        return bool(self._qcache is not None and self._qcache.is_placement_sparse)
+
+    @property
+    def sparse_pool(self) -> SparseKvPagePool | None:
+        return self._sparse_pool
+
+    @property
+    def sparse_capacity(self) -> int | None:
+        return self._sparse_capacity
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("GrowingKVCache is closed")
+
+    def __enter__(self) -> GrowingKVCache:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            if getattr(self, "_sparse_pool", None) is not None and not getattr(self, "_closed", True):
+                self.close()
+        except Exception:
+            pass
+
+    def ensure_mapped(
+        self,
+        start_positions: int | Sequence[int],
+        spans: int | Sequence[int],
+        *,
+        slot_ids: Sequence[int] | None = None,
+        deferred_fence: bool = False,
+    ) -> int:
+        """Map sparse `_qcache` pages across all 3 planes in one fence with scalar-`int` O(1) fast path & atomic OOM rollback."""
+        self._require_open()
+        parsed_slots: list[int] | None
+        if slot_ids is None:
+            parsed_slots = None
+        else:
+            if (
+                isinstance(slot_ids, (str, bytes, bool, np.bool_, int, float, np.number))
+                or not hasattr(slot_ids, "__iter__")
+                or (isinstance(slot_ids, np.ndarray) and slot_ids.ndim != 1)
+            ):
+                raise ValueError(f"slot_ids must be a sequence of integers, got {slot_ids!r}")
+            parsed_slots = []
+            for raw_s in slot_ids:
+                if isinstance(raw_s, (bool, np.bool_)) or not isinstance(raw_s, (int, np.integer)):
+                    raise ValueError(f"slot_ids must contain integers, got {raw_s!r}")
+                sid = int(raw_s)
+                if sid < 0:
+                    raise ValueError(f"slot_id {sid} must be non-negative")
+                parsed_slots.append(sid)
+
+        if isinstance(start_positions, (bool, np.bool_)):
+            raise ValueError(f"start_positions must be an int or sequence of ints, got {start_positions!r}")
+        if isinstance(start_positions, (int, np.integer)):
+            pos_scalar: int | None = int(start_positions)
+            if pos_scalar < 0:
+                raise ValueError(f"start_positions must be non-negative, got {pos_scalar}")
+            pos_list: list[int] | None = None
+        else:
+            if (
+                isinstance(start_positions, (str, bytes, float, np.floating, complex, np.complexfloating))
+                or not hasattr(start_positions, "__iter__")
+                or (isinstance(start_positions, np.ndarray) and start_positions.ndim != 1)
+            ):
+                raise ValueError(f"start_positions must be an int or sequence of ints, got {start_positions!r}")
+            pos_scalar = None
+            pos_list = []
+            for raw_p in start_positions:
+                if isinstance(raw_p, (bool, np.bool_)) or not isinstance(raw_p, (int, np.integer)):
+                    raise ValueError(f"start_positions must contain integers, got {raw_p!r}")
+                p_val = int(raw_p)
+                if p_val < 0:
+                    raise ValueError(f"start_positions must be non-negative, got {p_val}")
+                pos_list.append(p_val)
+
+        if isinstance(spans, (bool, np.bool_)):
+            raise ValueError(f"spans must be an int or sequence of ints, got {spans!r}")
+        if isinstance(spans, (int, np.integer)):
+            span_scalar: int | None = int(spans)
+            if span_scalar < 0:
+                raise ValueError(f"Packed KV write span must be non-negative, got {span_scalar}")
+            span_list: list[int] | None = None
+        else:
+            if (
+                isinstance(spans, (str, bytes, float, np.floating, complex, np.complexfloating))
+                or not hasattr(spans, "__iter__")
+                or (isinstance(spans, np.ndarray) and spans.ndim != 1)
+            ):
+                raise ValueError(f"spans must be an int or sequence of ints, got {spans!r}")
+            span_scalar = None
+            span_list = []
+            for raw_sp in spans:
+                if isinstance(raw_sp, (bool, np.bool_)) or not isinstance(raw_sp, (int, np.integer)):
+                    raise ValueError(f"spans must contain integers, got {raw_sp!r}")
+                sp_val = int(raw_sp)
+                if sp_val < 0:
+                    raise ValueError(f"Packed KV write span must be non-negative, got {sp_val}")
+                span_list.append(sp_val)
+
+        if parsed_slots is not None:
+            if pos_list is not None and len(pos_list) != len(parsed_slots):
+                raise ValueError("slot_ids and start_positions length mismatch")
+            if span_list is not None and len(span_list) != len(parsed_slots):
+                raise ValueError("slot_ids and spans length mismatch")
+        elif pos_list is not None and span_list is not None and len(pos_list) != len(span_list):
+            raise ValueError("start_positions and spans length mismatch")
+
+        qc = self._qcache
+        if qc is None or qc._sparse is None:
+            if self._sparse_capacity is not None:
+                cap = int(self._sparse_capacity)
+                if pos_scalar is not None:
+                    if pos_scalar > cap or (span_scalar is not None and pos_scalar + span_scalar > cap):
+                        raise ValueError("Packed KV write exceeds sparse capacity")
+                    if span_list is not None:
+                        for sp_val in span_list:
+                            if pos_scalar + sp_val > cap:
+                                raise ValueError("Packed KV write exceeds sparse capacity")
+                elif pos_list is not None:
+                    if span_scalar is not None:
+                        for p_val in pos_list:
+                            if p_val > cap or p_val + span_scalar > cap:
+                                raise ValueError("Packed KV write exceeds sparse capacity")
+                    elif span_list is not None:
+                        for p_val, sp_val in zip(pos_list, span_list):
+                            if p_val > cap or p_val + sp_val > cap:
+                                raise ValueError("Packed KV write exceeds sparse capacity")
+            if self._sparse_pool is not None and self._sparse_pool.closed:
+                self._sparse_pool._require_open()
+            return 0
+        sparse = qc._sparse
+        planes = sparse.planes
+        pool = sparse.pool
+
+        def _require_sparse_open() -> None:
+            if not planes or any(plane._closed for plane in planes):
+                raise RuntimeError("Sparse quantized KV storage is closed")
+            if pool.closed:
+                pool._require_open()
+
+        if parsed_slots is None:
+            norm_slots: list[int] = sparse.slots
+        else:
+            for sid in parsed_slots:
+                if sid < 0 or sid >= sparse.batch:
+                    raise ValueError(f"slot_id {sid} out of range for batch {sparse.batch}")
+            norm_slots = parsed_slots
+        if not norm_slots:
+            if pos_scalar is not None and pos_scalar > sparse.capacity:
+                raise ValueError("Packed KV write exceeds sparse capacity")
+            if pos_scalar is not None and span_scalar is not None and pos_scalar + span_scalar > sparse.capacity:
+                raise ValueError("Packed KV write exceeds sparse capacity")
+            _require_sparse_open()
+            return 0
+        n_slots = len(norm_slots)
+        if pos_scalar is not None:
+            if pos_scalar > sparse.capacity:
+                raise ValueError("Packed KV write exceeds sparse capacity")
+            norm_pos: list[int] = [pos_scalar] * n_slots
+        else:
+            assert pos_list is not None
+            if len(pos_list) != n_slots:
+                raise ValueError("slot_ids and start_positions length mismatch")
+            for pos in pos_list:
+                if pos > sparse.capacity:
+                    raise ValueError("Packed KV write exceeds sparse capacity")
+            norm_pos = pos_list
+        if span_scalar is not None:
+            if pos_scalar is not None:
+                if pos_scalar + span_scalar > sparse.capacity:
+                    raise ValueError("Packed KV write exceeds sparse capacity")
+            else:
+                for pos in norm_pos:
+                    if pos + span_scalar > sparse.capacity:
+                        raise ValueError("Packed KV write exceeds sparse capacity")
+            if span_scalar == 0:
+                _require_sparse_open()
+                return 0
+            eff_spans: int | Sequence[int] = span_scalar
+        else:
+            assert span_list is not None
+            if len(span_list) != n_slots:
+                raise ValueError("slot_ids and spans length mismatch")
+            for pos, sp in zip(norm_pos, span_list):
+                if pos + sp > sparse.capacity:
+                    raise ValueError("Packed KV write exceeds sparse capacity")
+            if all(sp == 0 for sp in span_list):
+                _require_sparse_open()
+                return 0
+            eff_spans = collapse_uniform_positive_span(span_list, n_slots)
+
+        if planes_all_hit_writable_window(planes, norm_slots, norm_pos, eff_spans):
+            return 0
+
+        _require_sparse_open()
+        pre_unmapped, pre_deferred, pre_shared = snapshot_sparse_targets(
+            planes, norm_slots, norm_pos, eff_spans, pin_shared=True
+        )
+        total_new = 0
+        failed = False
+        try:
+            with defer_pending_zero_flushes((pool,)):
+                for plane in planes:
+                    total_new += plane.ensure_mapped_batch_for_write(
+                        norm_slots, norm_pos, eff_spans, deferred_fence=True
+                    )
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                if failed:
+                    prune_pending_zero_targets(pre_unmapped)
+                if failed or not deferred_fence:
+                    try:
+                        with pool._lock:
+                            if not pool.closed and (total_new > 0 or pool.has_uncommitted_fence):
+                                pool.commit_map_fence()
+                    except Exception:
+                        if not failed:
+                            failed = True
+                            raise
+                    except BaseException:
+                        failed = True
+                        raise
+            finally:
+                try:
+                    if failed:
+                        try:
+                            rollback_sparse_targets(
+                                pre_unmapped, pre_deferred, pre_shared=pre_shared
+                            )
+                        except Exception:
+                            pass
+                finally:
+                    release_sparse_shared_pins(pre_shared)
+        return total_new
+
+    def _unmap_trailing_sparse_pages(self, *, deferred_fence: bool = False) -> int:
+        qc = self._qcache
+        if qc is None or qc._sparse is None or self._closed:
+            return 0
+        return _unmap_sparse_trailing_pages(
+            qc._sparse.planes, qc.n_sealed, deferred_fence=deferred_fence
+        )
+
+    def _capture_qcache_rollback_state(
+        self,
+        *,
+        snapshot_all_pages: bool = False,
+    ) -> tuple[Any, ...]:
+        qc = self._qcache
+        assert qc is not None
+        pre_u: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]] = []
+        pre_d: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]]]] = []
+        snapshotted_pages = bool(snapshot_all_pages and qc._sparse is not None)
+        if snapshotted_pages:
+            assert qc._sparse is not None
+            pre_u, pre_d = _snapshot_all_sparse_unmapped(qc._sparse.planes)
+        defer_active = bool(qc.defer_seal_active)
+        return (
+            int(qc.offset),
+            int(qc._defer_base_offset) if defer_active else int(qc.offset),
+            int(qc._defer_new_len) if defer_active else 0,
+            int(qc.sink_len),
+            int(qc.n_sealed),
+            int(qc.hot_len),
+            list(qc.row_ends) if qc.row_ends is not None else None,
+            list(qc.row_hot_lens) if qc.row_hot_lens is not None else None,
+            qc._last_seal_backup,
+            qc._sparse is not None,
+            int(self._sketch.offset) if self._sketch is not None else None,
+            snapshotted_pages,
+            pre_u,
+            pre_d,
+        )
+
+    def _restore_qcache_on_error(self, state: tuple[Any, ...]) -> None:
+        qc = self._qcache
+        if qc is None:
+            return
+        (
+            prev_offset,
+            prev_base_offset,
+            prev_defer_new_len,
+            prev_sink,
+            prev_sealed,
+            prev_hot,
+            prev_row_ends,
+            prev_row_hot,
+            prev_backup,
+            had_sparse,
+            prev_sketch_off,
+            snapshotted_pages,
+            pre_u,
+            pre_d,
+        ) = state
+        if not had_sparse and qc._sparse is not None and prev_sealed == 0:
+            try:
+                qc._sparse.close()
+            except Exception:
+                pass
+            qc._sparse = None
+            qc._set_packed((None,) * 6)
+        elif snapshotted_pages:
+            if pre_u or pre_d:
+                try:
+                    rollback_sparse_targets(pre_u, pre_d)
+                except Exception:
+                    pass
+        elif qc._sparse is not None:
+            try:
+                _unmap_sparse_trailing_pages(qc._sparse.planes, prev_sealed)
+            except Exception:
+                pass
+        qc.sink_len = prev_sink
+        qc.n_sealed = prev_sealed
+        qc.hot_len = prev_hot
+        if qc.defer_seal_active:
+            qc._defer_new_len = prev_defer_new_len
+            qc.offset = prev_offset
+        else:
+            qc.offset = prev_base_offset
+        qc.row_ends = prev_row_ends
+        qc.row_hot_lens = prev_row_hot
+        qc._last_seal_backup = prev_backup
+        if prev_sink == 0 and prev_sealed == 0 and prev_hot == 0:
+            qc.k_sink = qc.v_sink = qc.k_hot = qc.v_hot = None
+        if self._sketch is not None:
+            if prev_sketch_off is None:
+                self._sketch = None
+            elif self._sketch.offset > prev_sketch_off:
+                self._sketch.rewind_to(prev_sketch_off)
+
+    def _pre_ensure_sparse_for_write(
+        self,
+        b: int,
+        s: int,
+        *,
+        valid_lengths: Sequence[int] | None = None,
+    ) -> None:
+        """Pre-map sparse pages atomically with scalar-`int` spans when `_sparse` is already initialized."""
+        qc = self._qcache
+        if qc is None or qc._sparse is None or qc.defer_seal_active or s <= 0:
+            return
+        if valid_lengths is None and qc.row_ends is None:
+            if not qc.has_bf16_window:
+                self.ensure_mapped(int(qc.suffix_offset), int(s))
+                return
+            eff_sinks = qc._effective_local_n_sinks()
+            take_sink = min(s, max(0, eff_sinks - qc.sink_len))
+            rem_s = s - take_sink
+            tot_u = qc.hot_len + rem_s
+            avail = tot_u - qc.n_hot
+            n_to_seal = (avail // qc.page_size) * qc.page_size if avail >= qc.page_size else 0
+            if n_to_seal > 0:
+                self.ensure_mapped(int(qc.n_sealed), int(n_to_seal))
+            return
+        v_lens = [int(x) for x in valid_lengths] if valid_lengths is not None else [int(s)] * int(b)
+        if len(v_lens) != int(b):
+            return
+        row_ends = qc.row_ends if qc.row_ends is not None else [int(qc.suffix_offset)] * int(b)
+        if not qc.has_bf16_window:
+            active_rows = [(i, int(row_ends[i]), vi) for i, vi in enumerate(v_lens) if vi > 0]
+            if active_rows:
+                self.ensure_mapped(
+                    [p0 for _, p0, _ in active_rows],
+                    [vi for _, _, vi in active_rows],
+                    slot_ids=[i for i, _, _ in active_rows],
+                )
+            return
+        eff_sinks = qc._effective_local_n_sinks()
+        row_hots = qc.row_hot_lens if qc.row_hot_lens is not None else [int(qc.hot_len)] * int(b)
+        seal_rows: list[tuple[int, int, int]] = []
+        for i, (ln_i, h_i, vi) in enumerate(zip(row_ends, row_hots, v_lens)):
+            if vi <= 0:
+                continue
+            s_take = min(vi, max(0, eff_sinks - ln_i))
+            rem_s = vi - s_take
+            tot_u = h_i + rem_s
+            avail = tot_u - qc.n_hot
+            if avail >= qc.page_size:
+                n_seal_i = (avail // qc.page_size) * qc.page_size
+                ln_after_sink = ln_i + s_take
+                q_i = ln_after_sink - min(eff_sinks, ln_after_sink) - h_i
+                seal_rows.append((i, int(q_i), int(n_seal_i)))
+        if seal_rows:
+            self.ensure_mapped(
+                [q_i for _, q_i, _ in seal_rows],
+                [n_seal_i for _, _, n_seal_i in seal_rows],
+                slot_ids=[i for i, _, _ in seal_rows],
+            )
+
+    def _prepare_sparse_ragged_meta_zeroing(
+        self,
+        k: mx.array,
+        valid_lengths: Sequence[int] | None,
+    ) -> None:
+        """Zero unwritten mapped scale/bias pad tails on reused unzeroed `MTLHeap` sparse pages.
+
+        On placement-sparse ragged batches, shorter rows leave `[q_i : min(max_q, mapped_end_i))`
+        unwritten on the SAME mapped physical page of the `s`/`b` floating metadata planes.
+        Reused `MTLHeap` pages are unzeroed and can decode as `bfloat16 NaN`, poisoning
+        `fetch_dequantized()` and `quantized_matmul` (`0.0 * NaN == NaN`). Zeroing strictly
+        within each row's already-needed mapped page range allocates 0 extra physical pages.
+        """
+        qc = self._qcache
+        if qc is None or not qc.is_placement_sparse or qc.defer_seal_active:
+            return
+        b, h_kv, s_len, d = map(int, k.shape)
+        if s_len <= 0 or (b <= 1 and qc.row_ends is None):
+            return
+        is_ragged_call = qc.row_ends is not None or (
+            valid_lengths is not None and any(int(vi) != s_len for vi in valid_lengths)
+        )
+        if not is_ragged_call:
+            return
+        v_lens = [int(x) for x in valid_lengths] if valid_lengths is not None else [s_len] * b
+        if len(v_lens) != b:
+            return
+        if not qc.has_bf16_window:
+            if qc.row_ends is None and qc.suffix_offset == 0:
+                prev_q_lens = [0] * b
+                post_q_lens = list(v_lens)
+            else:
+                row_ends = qc.row_ends if qc.row_ends is not None else [int(qc.suffix_offset)] * b
+                prev_q_lens = [int(r) for r in row_ends]
+                post_q_lens = [int(r) + int(vi) for r, vi in zip(row_ends, v_lens)]
+        else:
+            eff_sinks = qc._effective_local_n_sinks()
+            if qc.row_ends is None and qc.suffix_offset == 0:
+                prev_q_lens = [0] * b
+                post_q_lens = []
+                for ln in v_lens:
+                    s_i = min(eff_sinks, ln)
+                    rem = max(0, ln - s_i)
+                    avail = rem - qc.n_hot
+                    q_i = (avail // qc.page_size) * qc.page_size if avail >= qc.page_size else 0
+                    post_q_lens.append(q_i)
+            else:
+                row_ends = qc.row_ends if qc.row_ends is not None else [int(qc.suffix_offset)] * b
+                row_hots = qc.row_hot_lens if qc.row_hot_lens is not None else [int(qc.hot_len)] * b
+                prev_q_lens = []
+                post_q_lens = []
+                for ln_i, h_i, vi in zip(row_ends, row_hots, v_lens):
+                    pq_i = max(0, int(ln_i) - min(eff_sinks, int(ln_i)) - int(h_i))
+                    prev_q_lens.append(pq_i)
+                    if vi <= 0:
+                        post_q_lens.append(pq_i)
+                    else:
+                        s_take = min(vi, max(0, eff_sinks - int(ln_i)))
+                        tot_u = int(h_i) + (vi - s_take)
+                        avail = tot_u - qc.n_hot
+                        n_seal_i = (avail // qc.page_size) * qc.page_size if avail >= qc.page_size else 0
+                        post_q_lens.append(pq_i + n_seal_i)
+        eff_max_q = max(max(post_q_lens, default=0), int(qc.n_sealed))
+        if eff_max_q <= 0 or not any(0 < q_i < eff_max_q for q_i in post_q_lens):
+            return
+        if qc._sparse is None:
+            qc._ensure_capacity(b, h_kv, eff_max_q, d, k.dtype)
+        assert qc._sparse is not None
+        # Atomically map all 3 planes for active rows first so no partial pages leak on OOM.
+        delta_rows = [
+            (i, prev_q_lens[i], post_q_lens[i] - prev_q_lens[i])
+            for i in range(b)
+            if post_q_lens[i] > prev_q_lens[i]
+        ]
+        if delta_rows:
+            self.ensure_mapped(
+                [p0 for _, p0, _ in delta_rows],
+                [sp for _, _, sp in delta_rows],
+                slot_ids=[i for i, _, _ in delta_rows],
+            )
+        prev_eff_max_q = max(max(prev_q_lens, default=0), int(qc.n_sealed))
+        meta_tpp = qc._sparse.planes[1].toks_per_page
+        touched_meta = False
+        for i, (prev_q_i, post_q_i) in enumerate(zip(prev_q_lens, post_q_lens)):
+            if not (0 < post_q_i < eff_max_q):
+                continue
+            mapped_end_i = ((post_q_i - 1) // meta_tpp + 1) * meta_tpp
+            prev_mapped_end_i = 0 if prev_q_i <= 0 else (((prev_q_i - 1) // meta_tpp + 1) * meta_tpp)
+            already_zeroed_end_i = min(prev_eff_max_q, prev_mapped_end_i) if prev_q_i > 0 else 0
+            zero_start = max(post_q_i, already_zeroed_end_i)
+            zero_end = min(eff_max_q, mapped_end_i)
+            if zero_end > zero_start:
+                z_meta = mx.zeros((1, h_kv, zero_end - zero_start, qc._sparse.groups), dtype=qc._sparse.dtype)
+                sid_arr = qc._sparse.ids[i : i + 1]
+                for plane in (qc._sparse.planes[1], qc._sparse.planes[2]):
+                    plane.scatter_prefill(
+                        [i],
+                        z_meta,
+                        z_meta,
+                        start_pos=zero_start,
+                        slot_ids_arr=sid_arr,
+                        already_mapped=True,
+                    )
+                touched_meta = True
+        if touched_meta:
+            qc._set_packed(qc._sparse.arrays())
 
     @property
     def shared_prefix_len(self) -> int:
@@ -972,18 +1873,23 @@ class GrowingKVCache:
 
     @offset.setter
     def offset(self, value: int) -> None:
+        self._require_open()
         val = int(value)
         if self._qcache is not None:
             if val <= self._qcache.offset:
-                self._qcache.rewind_to(val)
-            else:
-                self._qcache.offset = val
+                self.rewind_to(val)
+                return
+            self._qcache.offset = val
         else:
             pre = self.shared_prefix_len
             self._offset = max(0, val - pre)
+        if self._sketch is not None and val < self._sketch.offset:
+            self._sketch.rewind_to(val)
 
     def attach_shared_prefix(self, prefix_cache: GrowingKVCache) -> None:
         """Attach a `B=1` shared-prefix `GrowingKVCache` zero-copy (`1x` KV RAM across all `B` batch slots)."""
+        self._require_open()
+        prefix_cache._require_open()
         if self._qcache is not None:
             if prefix_cache._qcache is None:
                 raise TypeError("Quantized GrowingKVCache requires a quantized prefix_cache")
@@ -1042,6 +1948,32 @@ class GrowingKVCache:
             self.values = new_v
         return prev
 
+    def _append_sketch_post_rope(
+        self,
+        k_post_rope: mx.array,
+        *,
+        q_prefill: mx.array | None = None,
+    ) -> None:
+        if self.kv_sketch_k is None:
+            return
+        b, h_kv, _s, d = k_post_rope.shape
+        if b == 1 and d == 256:
+            if self._sketch is None:
+                self._sketch = SketchKVCache(
+                    n_kv_heads=h_kv,
+                    head_dim=d,
+                    profile=self.kv_sketch_profile,
+                    n_sinks=self.kv_sketch_n_sinks,
+                    n_local=self.kv_sketch_n_local,
+                    k_total=self.kv_sketch_k,
+                    cal_tokens=2048,
+                )
+            self._sketch.append_mx(
+                k_post_rope[0],
+                q_prefill_mx=q_prefill[0] if q_prefill is not None else None,
+            )
+        else:
+            self._sketch = None
 
     def _write_bf16(
         self,
@@ -1049,9 +1981,23 @@ class GrowingKVCache:
         v: mx.array,
         *,
         q_prefill: mx.array | None = None,
+        k_sketch: mx.array | None = None,
     ) -> int:
+        self._require_open()
         if self._qcache is not None:
+            if self._qcache.is_placement_sparse:
+                b_in, _, s_in, _ = map(int, k.shape)
+                self._pre_ensure_sparse_for_write(b_in, s_in)
+                state = self._capture_qcache_rollback_state(snapshot_all_pages=False)
+                try:
+                    needed = self._qcache.write(k, v)
+                    self._append_sketch_post_rope(k if k_sketch is None else k_sketch, q_prefill=q_prefill)
+                    return needed
+                except BaseException:
+                    self._restore_qcache_on_error(state)
+                    raise
             needed = self._qcache.write(k, v)
+            self._append_sketch_post_rope(k if k_sketch is None else k_sketch, q_prefill=q_prefill)
             return needed
         b, h_kv, s, d = k.shape
         needed = self._offset + s
@@ -1060,82 +2006,393 @@ class GrowingKVCache:
         self.keys[:, :, prev:needed, :] = k
         self.values[:, :, prev:needed, :] = v
         self._offset = needed
+        self._append_sketch_post_rope(k if k_sketch is None else k_sketch, q_prefill=q_prefill)
         return needed
 
     def append_cached_bf16(self, k: mx.array, v: mx.array, *, src_quarot: bool = False) -> None:
         """Append prefilled `BF16` KV slices during prefix restore, adjusting `QuaRot` basis if needed."""
+        self._require_open()
+        if int(k.shape[2]) == 0:
+            return
+        k_post_rope = (
+            get_hadamard_bank(int(k.shape[-1])).transform(k, inverse=True)
+            if (src_quarot and self.kv_sketch_k is not None)
+            else k
+        )
         if src_quarot != self.use_quarot:
             bank = get_hadamard_bank(int(k.shape[-1]))
             k = bank.transform(k, inverse=src_quarot)
             v = bank.transform(v, inverse=src_quarot)
-        self._write_bf16(k, v)
+        self._write_bf16(k, v, k_sketch=k_post_rope)
 
     def append_cached_i8(self, kq: mx.array, ks: mx.array, vq: mx.array, vs: mx.array) -> None:
         """Legacy helper converting symmetric `INT8` + `BF16` scale slices into the active cache."""
         k_bf = kq.astype(mx.bfloat16) * ks.astype(mx.bfloat16)
         v_bf = vq.astype(mx.bfloat16) * vs.astype(mx.bfloat16)
+        active_dt = self._active_float_dtype()
+        if active_dt is not None and active_dt != k_bf.dtype:
+            k_bf = k_bf.astype(active_dt)
+            v_bf = v_bf.astype(active_dt)
         self.append_cached_bf16(k_bf, v_bf, src_quarot=False)
 
-    def extract_chunk_payload(self, start: int, end: int) -> tuple[Any, ...]:
-        """Extract `[start:end]` KV chunk payload for `PrefixTree` (`0` dequantization)."""
+    def extract_chunk_payload(
+        self,
+        start: int,
+        end: int,
+        *,
+        borrow_for_disk: bool = False,
+    ) -> tuple[Any, ...]:
+        """Extract detached `[start:end]` KV chunk payload for `PrefixTree` / `PrefixDiskStore` (`0` dequantization).
+
+        Always detach-copies tensors (ignoring `borrow_for_disk=True`) so `MTLResourceStorageModePrivate`
+        placement-sparse views and live cache banks can never leak into `PrefixTree` or `PrefixDiskStore`.
+        """
+        self._require_open()
+        del borrow_for_disk
         if self._qcache is not None:
-            if self._qcache.has_bf16_window:
-                return self._qcache.extract_window_payload(start, end)
-            kw, ks, kb, vw, vs, vb = self._qcache.slice_quantized(start, end)
-            mx.eval(kw, ks, kb, vw, vs, vb)  # guard: allow-eval
+            if self._qcache.has_bf16_window or self._qcache.defer_seal_active:
+                return _detach_window_payload(self._qcache.extract_window_payload(start, end))
+            kw, ks, kb, vw, vs, vb = _detach_quant_tuple(self._qcache.slice_quantized(start, end))
             return (self.kv_mode.encode("ascii"), kw, ks, kb, vw, vs, vb)
         assert self.keys is not None and self.values is not None
-        kc = mx.contiguous(self.keys[:, :, start:end, :])
-        vc = mx.contiguous(self.values[:, :, start:end, :])
+        kc = _detach_copy(self.keys[:, :, start:end, :])
+        vc = _detach_copy(self.values[:, :, start:end, :])
         mx.eval(kc, vc)  # guard: allow-eval
         return (kc, vc)
 
+    def _active_float_dtype(self) -> mx.Dtype | None:
+        """Return the active floating storage dtype of this cache (`bfloat16`/`float16`), or `None` if empty."""
+        qc = self._qcache
+        if qc is not None:
+            if qc._sparse is not None:
+                return qc._sparse.dtype
+            if qc.suffix_offset > 0:
+                for arr in (qc.k_sink, qc.k_hot, qc.k_s, qc._defer_k):
+                    if arr is not None:
+                        return arr.dtype
+            sp = qc._shared_prefix
+            if sp is not None and sp.offset > 0:
+                for arr in (sp.k_sink, sp.k_hot, sp.k_s, sp._defer_k):
+                    if arr is not None:
+                        return arr.dtype
+            return None
+        if self._offset > 0 and self.keys is not None:
+            return self.keys.dtype
+        if self._shared_prefix_bf16 is not None:
+            return self._shared_prefix_bf16[0].dtype
+        return None
+
+    def _active_chunk_dims(self) -> tuple[int | None, int, int] | None:
+        """Return `(expected_b_or_None, h_kv, head_dim)` for an already-populated cache, or `None` if empty."""
+        qc = self._qcache
+        if qc is not None:
+            if qc.suffix_offset > 0:
+                if qc._sparse is not None:
+                    return (qc._sparse.batch, qc._sparse.heads, int(qc.head_dim))
+                for arr in (qc.k_sink, qc.k_hot, qc._defer_k):
+                    if arr is not None:
+                        return (int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[3]))
+                if qc.k_w is not None:
+                    d_q = (int(qc.k_w.shape[3]) * 32) // qc.bits
+                    return (int(qc.k_w.shape[0]), int(qc.k_w.shape[1]), d_q)
+            sp = qc._shared_prefix
+            if sp is not None and sp.offset > 0:
+                for arr in (sp.k_sink, sp.k_hot, sp._defer_k):
+                    if arr is not None:
+                        return (None, int(arr.shape[1]), int(arr.shape[3]))
+                if sp.k_w is not None:
+                    d_sp = (int(sp.k_w.shape[3]) * 32) // sp.bits
+                    return (None, int(sp.k_w.shape[1]), d_sp)
+            return None
+        if self._offset > 0 and self.keys is not None:
+            return (int(self.keys.shape[0]), int(self.keys.shape[1]), int(self.keys.shape[3]))
+        if self._shared_prefix_bf16 is not None:
+            kp = self._shared_prefix_bf16[0]
+            return (None, int(kp.shape[1]), int(kp.shape[3]))
+        return None
+
+    def _group_chunk_payload_runs(
+        self, chunks: Sequence[tuple[Any, ...]]
+    ) -> list[tuple[tuple[str, ...], Sequence[tuple[Any, ...]]]]:
+        """Validate all chunks upfront and group consecutive same-format/mode chunks into contiguous runs."""
+        active = self._active_chunk_dims()
+        exp_b: int | None = None if active is None else active[0]
+        exp_hd: tuple[int, int] | None = None if active is None else (active[1], active[2])
+        runs: list[tuple[tuple[str, ...], list[tuple[Any, ...]]]] = []
+        for ch in chunks:
+            run_key, ch_dims = _classify_kv_chunk_payload(ch)
+            if ch_dims is not None:
+                ch_b, ch_h, ch_d = ch_dims
+                if exp_b is None:
+                    exp_b = ch_b
+                elif ch_b != exp_b:
+                    raise ValueError(f"KV chunk batch size {ch_b} does not match expected {exp_b}")
+                if exp_hd is None:
+                    exp_hd = (ch_h, ch_d)
+                elif (ch_h, ch_d) != exp_hd:
+                    raise ValueError(
+                        f"KV chunk (heads, head_dim)={(ch_h, ch_d)} does not match expected {exp_hd}"
+                    )
+            if runs and runs[-1][0] == run_key:
+                runs[-1][1].append(ch)
+            else:
+                runs.append((run_key, [ch]))
+        if exp_hd is not None:
+            if self._qcache is not None and (exp_hd[1] % self._qcache.group_size != 0):
+                raise ValueError(
+                    f"KV chunk head_dim={exp_hd[1]} is not divisible by group_size={self._qcache.group_size}"
+                )
+            if self.use_quarot and (exp_hd[1] % 64 != 0):
+                raise ValueError(f"QuaRot KV cache requires head_dim divisible by 64, got {exp_hd[1]}")
+        if len(runs) == 1 and isinstance(chunks, (list, tuple)):
+            return [(runs[0][0], chunks)]
+        return runs
+
     def append_chunk_payloads(self, chunks: Sequence[tuple[Any, ...]]) -> None:
-        """Restore concatenated `PrefixTree` KV chunks (`0` double-quantization when modes match)."""
-        if not chunks:
+        """Restore concatenated `PrefixTree` KV chunks (`0` double-quantization when modes match).
+
+        Supports homogeneous and mixed-precision chains across `bf16` 2-tuples, `kv_win_v1`
+        3-tuples, legacy `i8` 4-tuples, and `q8`/`q4_quarot` 7-tuples by grouping contiguous
+        same-format/mode runs (keeping the zero-extra-copy fast path on uniform chains).
+        """
+        self._require_open()
+        if isinstance(chunks, (str, bytes, bytearray)) or not hasattr(chunks, "__iter__"):
+            raise ValueError(f"chunks must be a sequence of chunk tuples, got {type(chunks).__name__}")
+        if isinstance(chunks, (list, tuple)) and not chunks:
             return
-        sample = chunks[0]
-        if len(sample) == 3 and sample[0] == b"kv_win_v1":
-            if self._qcache is not None:
-                self._qcache.append_window_payloads(chunks)
-                return
-            for ch in chunks:
-                _, src_bits, src_gs, _, _, _, src_quarot = QuantizedKVCache._parse_window_signature_bytes(ch[1])
-                for seg in ch[2]:
-                    if seg[0] == b"bf16":
-                        self.append_cached_bf16(seg[1], seg[2], src_quarot=src_quarot)
-                    elif seg[0] == b"quant":
-                        _, kw, ks, kb, vw, vs, vb = seg
-                        k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
-                        v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
-                        self.append_cached_bf16(k_dq, v_dq, src_quarot=src_quarot)
+        runs = self._group_chunk_payload_runs(chunks)
+        if not runs:
             return
-        if len(sample) == 7 and isinstance(sample[0], (bytes, str)):
-            src_mode = sample[0].decode("ascii") if isinstance(sample[0], bytes) else str(sample[0])
-            kw_cat = mx.concatenate([ch[1] for ch in chunks], axis=2)
-            ks_cat = mx.concatenate([ch[2] for ch in chunks], axis=2)
-            kb_cat = mx.concatenate([ch[3] for ch in chunks], axis=2)
-            vw_cat = mx.concatenate([ch[4] for ch in chunks], axis=2)
-            vs_cat = mx.concatenate([ch[5] for ch in chunks], axis=2)
-            vb_cat = mx.concatenate([ch[6] for ch in chunks], axis=2)
-            if self._qcache is not None and src_mode == self.kv_mode:
-                self._qcache.append_cached_quantized(kw_cat, ks_cat, kb_cat, vw_cat, vs_cat, vb_cat)
-                return
-            src_bits = 4 if src_mode == "q4_quarot" else 8
-            k_dq = mx.dequantize(kw_cat, ks_cat, kb_cat, group_size=64, bits=src_bits, dtype=mx.bfloat16)
-            v_dq = mx.dequantize(vw_cat, vs_cat, vb_cat, group_size=64, bits=src_bits, dtype=mx.bfloat16)
-            self.append_cached_bf16(k_dq, v_dq, src_quarot=(src_mode == "q4_quarot"))
-            return
-        if len(sample) == 4:
-            kq_cat = mx.concatenate([ch[0] for ch in chunks], axis=2)
-            ks_cat = mx.concatenate([ch[1] for ch in chunks], axis=2)
-            vq_cat = mx.concatenate([ch[2] for ch in chunks], axis=2)
-            vs_cat = mx.concatenate([ch[3] for ch in chunks], axis=2)
-            self.append_cached_i8(kq_cat, ks_cat, vq_cat, vs_cat)
-            return
-        k_cat = mx.concatenate([ch[0] for ch in chunks], axis=2)
-        v_cat = mx.concatenate([ch[1] for ch in chunks], axis=2)
-        self.append_cached_bf16(k_cat, v_cat, src_quarot=False)
+        if self._qcache is not None and self._qcache.defer_seal_active:
+            seal_state = (
+                self._capture_qcache_rollback_state(snapshot_all_pages=True)
+                if self._qcache.is_placement_sparse
+                else None
+            )
+            try:
+                self._qcache.seal_deferred_prefill()
+            except BaseException:
+                if seal_state is not None:
+                    self._restore_qcache_on_error(seal_state)
+                raise
+        sparse_state: tuple[Any, ...] | None = None
+        hot_backup: tuple[mx.array, mx.array] | None = None
+        sink_backup: tuple[mx.array, mx.array] | None = None
+        if self._qcache is not None and self._qcache.is_placement_sparse:
+            sparse_state = self._capture_qcache_rollback_state(snapshot_all_pages=True)
+            qc = self._qcache
+            if qc.hot_len > 0 and qc.k_hot is not None and qc.v_hot is not None:
+                hot_backup = (
+                    mx.contiguous(qc.k_hot[:, :, : qc.hot_len, :]),
+                    mx.contiguous(qc.v_hot[:, :, : qc.hot_len, :]),
+                )
+            if (
+                0 < qc.sink_len < qc._effective_local_n_sinks()
+                and qc.k_sink is not None
+                and qc.v_sink is not None
+            ):
+                sink_backup = (
+                    mx.contiguous(qc.k_sink[:, :, : qc.sink_len, :]),
+                    mx.contiguous(qc.v_sink[:, :, : qc.sink_len, :]),
+                )
+        try:
+            self._append_chunk_payload_runs(runs)
+        except BaseException:
+            if sparse_state is not None:
+                self._restore_qcache_on_error(sparse_state)
+                qc = self._qcache
+                if qc is not None:
+                    if hot_backup is not None and qc.hot_len > 0:
+                        if qc.k_hot is not None and qc.v_hot is not None and int(qc.k_hot.shape[2]) >= qc.hot_len:
+                            qc.k_hot[:, :, : qc.hot_len, :] = hot_backup[0]
+                            qc.v_hot[:, :, : qc.hot_len, :] = hot_backup[1]
+                        else:
+                            qc.k_hot, qc.v_hot = hot_backup
+                    if sink_backup is not None and qc.sink_len > 0:
+                        if qc.k_sink is not None and qc.v_sink is not None and int(qc.k_sink.shape[2]) >= qc.sink_len:
+                            qc.k_sink[:, :, : qc.sink_len, :] = sink_backup[0]
+                            qc.v_sink[:, :, : qc.sink_len, :] = sink_backup[1]
+                        else:
+                            qc.k_sink, qc.v_sink = sink_backup
+            raise
+
+    def _append_chunk_payload_runs(
+        self, runs: Sequence[tuple[tuple[str, ...], Sequence[tuple[Any, ...]]]]
+    ) -> None:
+        for run_key, run in runs:
+            kind = run_key[0]
+            if kind == "kv_win_v1":
+                if self._qcache is not None:
+                    active_dt = self._active_float_dtype()
+                    if active_dt is None:
+                        for ch in run:
+                            for seg in ch[2]:
+                                if int(seg[1].shape[2]) > 0:
+                                    active_dt = seg[1].dtype if bytes(seg[0]) == b"bf16" else seg[2].dtype
+                                    break
+                            if active_dt is not None:
+                                break
+                    needs_norm = any(
+                        any(
+                            int(seg[1].shape[2]) == 0
+                            or (
+                                active_dt is not None
+                                and (
+                                    (bytes(seg[0]) == b"bf16" and seg[1].dtype != active_dt)
+                                    or (bytes(seg[0]) == b"quant" and seg[2].dtype != active_dt)
+                                )
+                            )
+                            for seg in ch[2]
+                        )
+                        for ch in run
+                    )
+                    eff_run: Sequence[tuple[Any, ...]] = run
+                    if needs_norm:
+                        norm_run: list[tuple[Any, ...]] = []
+                        for ch in run:
+                            norm_segs: list[tuple[Any, ...]] = []
+                            for seg in ch[2]:
+                                if int(seg[1].shape[2]) == 0:
+                                    continue
+                                if active_dt is not None:
+                                    seg_kind = bytes(seg[0])
+                                    if seg_kind == b"bf16" and seg[1].dtype != active_dt:
+                                        norm_segs.append(
+                                            (seg[0], seg[1].astype(active_dt), seg[2].astype(active_dt))
+                                        )
+                                        continue
+                                    if seg_kind == b"quant" and seg[2].dtype != active_dt:
+                                        norm_segs.append(
+                                            (
+                                                seg[0],
+                                                seg[1],
+                                                seg[2].astype(active_dt),
+                                                seg[3].astype(active_dt),
+                                                seg[4],
+                                                seg[5].astype(active_dt),
+                                                seg[6].astype(active_dt),
+                                            )
+                                        )
+                                        continue
+                                norm_segs.append(seg)
+                            norm_run.append((ch[0], ch[1], tuple(norm_segs)))
+                        eff_run = norm_run
+                    prev_off = int(self._qcache.offset)
+                    self._qcache.append_window_payloads(eff_run)
+                    new_off = int(self._qcache.offset)
+                    if self.kv_sketch_k is not None and new_off > prev_off:
+                        active_dims = self._active_chunk_dims()
+                        can_sketch = (
+                            active_dims is not None
+                            and active_dims[0] == 1
+                            and int(self._qcache.head_dim) == 256
+                        )
+                        if can_sketch:
+                            k_dq, _ = self._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+                            k_new = k_dq[:, :, prev_off:new_off, :]
+                            k_sk = (
+                                get_hadamard_bank(int(k_new.shape[-1])).transform(k_new, inverse=True)
+                                if self.use_quarot
+                                else k_new
+                            )
+                            self._append_sketch_post_rope(k_sk)
+                        else:
+                            self._sketch = None
+                else:
+                    for ch in run:
+                        _, src_bits, src_gs, _, _, _, src_quarot = _parse_and_validate_window_sig(ch[1])
+                        for seg in ch[2]:
+                            seg_kind = bytes(seg[0])
+                            if seg_kind == b"bf16":
+                                if int(seg[1].shape[2]) == 0:
+                                    continue
+                                ks_seg, vs_seg = seg[1], seg[2]
+                                active_dt = self._active_float_dtype()
+                                if active_dt is not None and ks_seg.dtype != active_dt:
+                                    ks_seg = ks_seg.astype(active_dt)
+                                    vs_seg = vs_seg.astype(active_dt)
+                                self.append_cached_bf16(ks_seg, vs_seg, src_quarot=src_quarot)
+                            elif seg_kind == b"quant":
+                                _, kw, ks, kb, vw, vs, vb = seg
+                                if int(kw.shape[2]) == 0:
+                                    continue
+                                active_dt = self._active_float_dtype()
+                                out_dt = (
+                                    active_dt
+                                    if active_dt is not None
+                                    else (ks.dtype if ks.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16)
+                                )
+                                k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=out_dt)
+                                v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=out_dt)
+                                self.append_cached_bf16(k_dq, v_dq, src_quarot=src_quarot)
+                            else:
+                                raise ValueError(f"Unknown windowed KV segment kind {seg[0]!r}")
+            elif kind == "quant7":
+                src_mode = run_key[1]
+                if len(run) == 1:
+                    _, kw_cat, ks_cat, kb_cat, vw_cat, vs_cat, vb_cat = run[0]
+                else:
+                    kw_cat = mx.concatenate([ch[1] for ch in run], axis=2)
+                    ks_cat = mx.concatenate([ch[2] for ch in run], axis=2)
+                    kb_cat = mx.concatenate([ch[3] for ch in run], axis=2)
+                    vw_cat = mx.concatenate([ch[4] for ch in run], axis=2)
+                    vs_cat = mx.concatenate([ch[5] for ch in run], axis=2)
+                    vb_cat = mx.concatenate([ch[6] for ch in run], axis=2)
+                if int(kw_cat.shape[2]) == 0:
+                    continue
+                src_bits = 4 if src_mode == "q4_quarot" else 8
+                if self._qcache is not None and src_mode == self.kv_mode:
+                    active_dt = self._active_float_dtype()
+                    if active_dt is not None and ks_cat.dtype != active_dt:
+                        ks_cat = ks_cat.astype(active_dt)
+                        kb_cat = kb_cat.astype(active_dt)
+                        vs_cat = vs_cat.astype(active_dt)
+                        vb_cat = vb_cat.astype(active_dt)
+                    self._qcache.append_cached_quantized(kw_cat, ks_cat, kb_cat, vw_cat, vs_cat, vb_cat)
+                    if self.kv_sketch_k is not None:
+                        if int(kw_cat.shape[0]) == 1 and int(self._qcache.head_dim) == 256:
+                            k_sk = mx.dequantize(
+                                kw_cat, ks_cat, kb_cat, group_size=64, bits=src_bits, dtype=mx.bfloat16
+                            )
+                            if src_mode == "q4_quarot":
+                                k_sk = get_hadamard_bank(int(k_sk.shape[-1])).transform(k_sk, inverse=True)
+                            self._append_sketch_post_rope(k_sk)
+                        else:
+                            self._sketch = None
+                else:
+                    active_dt = self._active_float_dtype()
+                    out_dt = (
+                        active_dt
+                        if active_dt is not None
+                        else (ks_cat.dtype if ks_cat.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16)
+                    )
+                    k_dq = mx.dequantize(kw_cat, ks_cat, kb_cat, group_size=64, bits=src_bits, dtype=out_dt)
+                    v_dq = mx.dequantize(vw_cat, vs_cat, vb_cat, group_size=64, bits=src_bits, dtype=out_dt)
+                    self.append_cached_bf16(k_dq, v_dq, src_quarot=(src_mode == "q4_quarot"))
+            elif kind == "i8":
+                if len(run) == 1:
+                    kq_cat, ks_cat, vq_cat, vs_cat = run[0]
+                else:
+                    kq_cat = mx.concatenate([ch[0] for ch in run], axis=2)
+                    ks_cat = mx.concatenate([ch[1] for ch in run], axis=2)
+                    vq_cat = mx.concatenate([ch[2] for ch in run], axis=2)
+                    vs_cat = mx.concatenate([ch[3] for ch in run], axis=2)
+                if int(kq_cat.shape[2]) == 0:
+                    continue
+                self.append_cached_i8(kq_cat, ks_cat, vq_cat, vs_cat)
+            else:
+                if len(run) == 1:
+                    k_cat, v_cat = run[0]
+                else:
+                    k_cat = mx.concatenate([ch[0] for ch in run], axis=2)
+                    v_cat = mx.concatenate([ch[1] for ch in run], axis=2)
+                if int(k_cat.shape[2]) == 0:
+                    continue
+                active_dt = self._active_float_dtype()
+                if active_dt is not None and k_cat.dtype != active_dt:
+                    k_cat = k_cat.astype(active_dt)
+                    v_cat = v_cat.astype(active_dt)
+                self.append_cached_bf16(k_cat, v_cat, src_quarot=False)
 
     def update_and_fetch(
         self,
@@ -1168,9 +2425,13 @@ class GrowingKVCache:
         scale: float,
         mask: str | mx.array | None = "causal",
         use_apple10_force_fused: bool = False,
+        allow_kv_sketch: bool = True,
+        q_sketch: mx.array | None = None,
+        k_sketch: mx.array | None = None,
         valid_lengths: mx.array | Sequence[int] | None = None,
     ) -> mx.array:
         """Write `(k, v)` and execute `fused_quantized_sdpa` (`q8`/`q4_quarot`), quantized 4D gather, or `BF16` Flash SDPA."""
+        self._require_open()
         s_len = int(q.shape[2])
         exact_singleton = bool(
             _EXACT_VERIFY_MODE.get()
@@ -1191,22 +2452,161 @@ class GrowingKVCache:
                             scale=scale,
                             mask="causal",
                             use_apple10_force_fused=use_apple10_force_fused,
+                            allow_kv_sketch=allow_kv_sketch,
+                            q_sketch=(q_sketch[:, :, j : j + 1, :] if q_sketch is not None else None),
+                            k_sketch=(k_sketch[:, :, j : j + 1, :] if k_sketch is not None else None),
                         )
                     )
                 return mx.concatenate(q_outs, axis=2)
-            return self._qcache.attend(
-                q,
-                k,
-                v,
-                scale=scale,
-                mask=mask,
-                use_apple10_force_fused=should_use_apple10_force_fused_sdpa(
-                    use_apple10_force_fused, q, k
-                ),
-                valid_lengths=valid_lengths,
-            )
+            sparse_state: tuple[Any, ...] | None = None
+            eff_valid_lengths: mx.array | Sequence[int] | None = valid_lengths
+            if self._qcache.is_placement_sparse:
+                b_in = int(k.shape[0])
+                parsed_vl: list[int] | None = None
+                if valid_lengths is not None:
+                    raw_vl = (
+                        np.array(valid_lengths).tolist()  # guard: allow-sync
+                        if isinstance(valid_lengths, mx.array)
+                        else valid_lengths
+                    )
+                    if (
+                        isinstance(raw_vl, (str, bytes, bool, np.bool_, int, float, np.number))
+                        or not hasattr(raw_vl, "__iter__")
+                        or (isinstance(raw_vl, np.ndarray) and raw_vl.ndim != 1)
+                    ):
+                        raise ValueError(
+                            f"valid_lengths must be a sequence of length {b_in}, got {valid_lengths!r}"
+                        )
+                    parsed_vl = []
+                    for idx_i, raw_vi in enumerate(raw_vl):
+                        if isinstance(raw_vi, (bool, np.bool_)) or not isinstance(raw_vi, (int, np.integer)):
+                            raise ValueError(f"valid_lengths[{idx_i}] must be an integer, got {raw_vi!r}")
+                        vi = int(raw_vi)
+                        if vi < 0 or vi > s_len:
+                            raise ValueError(
+                                f"valid_lengths[{idx_i}]={vi} out of bounds for step width {s_len}"
+                            )
+                        parsed_vl.append(vi)
+                    if len(parsed_vl) != b_in:
+                        raise ValueError(
+                            f"valid_lengths length {len(parsed_vl)} does not match batch size {b_in}"
+                        )
+                    eff_valid_lengths = parsed_vl
+                is_ragged_ctx = self._qcache.row_ends is not None or parsed_vl is not None
+                if self._qcache.defer_seal_active and is_ragged_ctx:
+                    seal_state = self._capture_qcache_rollback_state(snapshot_all_pages=True)
+                    try:
+                        self._qcache.seal_deferred_prefill()
+                    except BaseException:
+                        self._restore_qcache_on_error(seal_state)
+                        raise
+                pre_vl = (
+                    parsed_vl
+                    if (
+                        parsed_vl is not None
+                        and (self._qcache.row_ends is not None or not isinstance(mask, mx.array))
+                    )
+                    else None
+                )
+                sparse_state = self._capture_qcache_rollback_state(snapshot_all_pages=is_ragged_ctx)
+                try:
+                    self._pre_ensure_sparse_for_write(
+                        b_in,
+                        s_len,
+                        valid_lengths=pre_vl,
+                    )
+                    self._prepare_sparse_ragged_meta_zeroing(
+                        k,
+                        pre_vl,
+                    )
+                except BaseException:
+                    self._restore_qcache_on_error(sparse_state)
+                    raise
+            try:
+                q_sk = q if q_sketch is None else q_sketch
+                k_sk = k if k_sketch is None else k_sketch
+                q_cal = (
+                    q_sk
+                    if (
+                        allow_kv_sketch
+                        and self.kv_sketch_k is not None
+                        and (self._sketch is None or not self._sketch.calibrated)
+                        and s_len > 1
+                    )
+                    else None
+                )
+                self._append_sketch_post_rope(k_sk, q_prefill=q_cal)
+                if (
+                    allow_kv_sketch
+                    and self._sketch is not None
+                    and (self._sketch.calibrated or self._sketch.offset > 0)
+                    and self.kv_sketch_k is not None
+                    and s_len == 1
+                    and int(q.shape[0]) == 1
+                    and (self._qcache.offset + 1) >= max(self.kv_sketch_min_len, self.kv_sketch_k)
+                    and not self._qcache.defer_seal_active
+                    and mask in (None, "causal")
+                    and abs(float(scale) - (1.0 / math.sqrt(int(q.shape[-1])))) < 1e-6
+                    and self._qcache.group_size == 64
+                    and self._qcache.bits in (4, 8)
+                    and not zero_copy_gather_disabled()
+                    and mx.metal.is_available()
+                    and mx.default_device().type == mx.DeviceType.gpu
+                    and q.dtype == mx.bfloat16
+                ):
+                    self._qcache.write(k, v)
+                    assert self._qcache.k_w is not None and self._qcache.k_s is not None and self._qcache.k_b is not None
+                    assert self._qcache.v_w is not None and self._qcache.v_s is not None and self._qcache.v_b is not None
+                    q_sk_2d = mx.contiguous(q_sk[0, :, 0, :])
+                    surv = self._sketch.shortlist(q_sk_2d, k_total=self.kv_sketch_k)
+                    q_2d = mx.contiguous(q[0, :, 0, :])
+                    k_bank = (self._qcache.k_w, self._qcache.k_s, self._qcache.k_b)
+                    v_bank = (self._qcache.v_w, self._qcache.v_s, self._qcache.v_b)
+                    if can_use_sparse_gather_4d_quant_ht(
+                        q_2d, k_bank, v_bank, surv, bits=self._qcache.bits, group_size=self._qcache.group_size
+                    ):
+                        out_2d = sparse_gather_sdpa_4d_quant_ht_metal(
+                            q_2d,
+                            k_bank,
+                            v_bank,
+                            surv,
+                            bits=self._qcache.bits,  # type: ignore[arg-type]
+                            slot_id=0,
+                            num_splits=4,
+                        )
+                        return out_2d[None, :, None, :]
+                    needed = self._qcache.offset
+                    eff_mask_q: str | mx.array | None = None if mask == "causal" else mask
+                    from fast_shared.kv_quant import fused_quantized_sdpa  # noqa: PLC0415
+
+                    return fused_quantized_sdpa(
+                        q,
+                        (k_bank[0][:, :, :needed, :], k_bank[1][:, :, :needed, :], k_bank[2][:, :, :needed, :]),
+                        (v_bank[0][:, :, :needed, :], v_bank[1][:, :, :needed, :], v_bank[2][:, :, :needed, :]),
+                        scale=scale,
+                        mask=eff_mask_q,
+                        k_bits=self._qcache.bits,
+                        k_group_size=self._qcache.group_size,
+                        v_bits=self._qcache.bits,
+                        v_group_size=self._qcache.group_size,
+                    )
+                return self._qcache.attend(
+                    q,
+                    k,
+                    v,
+                    scale=scale,
+                    mask=mask,
+                    use_apple10_force_fused=should_use_apple10_force_fused_sdpa(
+                        use_apple10_force_fused, q, k
+                    ),
+                    valid_lengths=eff_valid_lengths,
+                )
+            except BaseException:
+                if sparse_state is not None:
+                    self._restore_qcache_on_error(sparse_state)
+                raise
         if exact_singleton:
-            if self._shared_prefix_bf16 is not None:
+            if (allow_kv_sketch and self.kv_sketch_k is not None) or self._shared_prefix_bf16 is not None:
                 s_outs: list[mx.array] = []
                 for j in range(s_len):
                     s_outs.append(
@@ -1217,6 +2617,7 @@ class GrowingKVCache:
                             scale=scale,
                             mask="causal",
                             use_apple10_force_fused=use_apple10_force_fused,
+                            allow_kv_sketch=allow_kv_sketch,
                         )
                     )
                 return mx.concatenate(s_outs, axis=2)
@@ -1242,7 +2643,16 @@ class GrowingKVCache:
                         mx.fast.scaled_dot_product_attention(qj, kj, vj, scale=scale, mask=None)
                     )
             return mx.concatenate(step_outs, axis=2)
-        q_cal = None
+        q_cal = (
+            q
+            if (
+                allow_kv_sketch
+                and self.kv_sketch_k is not None
+                and (self._sketch is None or not self._sketch.calibrated)
+                and s_len > 1
+            )
+            else None
+        )
         if self._shared_prefix_bf16 is not None:
             needed_loc = self._write_bf16(k, v, q_prefill=q_cal)
             assert self.keys is not None and self.values is not None
@@ -1256,14 +2666,19 @@ class GrowingKVCache:
             eff_mask_sp: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
             if s_len <= 8:
                 if isinstance(eff_mask_sp, mx.array):
-                    mask_pre: str | mx.array | None = eff_mask_sp[..., :pre_len]
-                    mask_loc: str | mx.array | None = eff_mask_sp[..., pre_len : pre_len + needed_loc]
+                    if int(eff_mask_sp.shape[-1]) == 1:
+                        mask_pre: str | mx.array | None = eff_mask_sp
+                        mask_loc: str | mx.array | None = eff_mask_sp
+                    else:
+                        mask_pre = eff_mask_sp[..., :pre_len]
+                        mask_loc = eff_mask_sp[..., pre_len : pre_len + needed_loc]
                 else:
                     mask_pre = None
                     mask_loc = eff_mask_sp
                 o_pre, lse_pre = _bf16_sdpa_with_lse(q, kp, vp, scale=scale, mask=mask_pre)
                 o_loc, lse_loc = _bf16_sdpa_with_lse(q, k_loc, v_loc, scale=scale, mask=mask_loc)
                 return merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=q.dtype)
+            # Prefill (`s_len > 8`): enforce `B * needed >= 8192` / 32 MiB batch-chunking guard (`fs-iw0g`)
             elem_bytes = 4 if q.dtype == mx.float32 else 2
             mat_nbytes = 2 * b * h_kv * needed_tot * d * elem_bytes
             should_chunk = (
@@ -1314,6 +2729,36 @@ class GrowingKVCache:
                 )
             return mx.fast.scaled_dot_product_attention(q, k_all_sp, v_all_sp, scale=scale, mask=eff_mask_sp)
         k_all, v_all = self.update_and_fetch(k, v, q_prefill=q_cal)
+        if (
+            allow_kv_sketch
+            and self._sketch is not None
+            and (self._sketch.calibrated or self._sketch.offset > 0)
+            and self.kv_sketch_k is not None
+            and s_len == 1
+            and int(q.shape[0]) == 1
+            and self._offset >= max(self.kv_sketch_min_len, self.kv_sketch_k)
+            and mask in (None, "causal")
+            and abs(float(scale) - (1.0 / math.sqrt(int(q.shape[-1])))) < 1e-6
+            and self.keys is not None
+            and self.values is not None
+            and not zero_copy_gather_disabled()
+            and mx.metal.is_available()
+            and mx.default_device().type == mx.DeviceType.gpu
+            and q.dtype == self.keys.dtype == self.values.dtype == mx.bfloat16
+        ):
+            q_2d = mx.contiguous(q[0, :, 0, :])
+            surv = self._sketch.shortlist(q_2d, k_total=self.kv_sketch_k)
+            if can_use_sparse_gather_4d(q_2d, self.keys, self.values, surv, layout="ht"):
+                out_2d = sparse_gather_sdpa_4d_metal(
+                    q_2d,
+                    self.keys,
+                    self.values,
+                    surv,
+                    layout="ht",
+                    slot_id=0,
+                    num_splits=4,
+                )
+                return out_2d[None, :, None, :]
         eff_mask: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
         if should_use_apple10_force_fused_sdpa(use_apple10_force_fused, q, k_all):
             return mx.fast.scaled_dot_product_attention(
@@ -1321,6 +2766,8 @@ class GrowingKVCache:
             )
         return mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale, mask=eff_mask)
 
+    def sketch_nbytes(self) -> int:
+        return self._sketch.active_nbytes() if self._sketch is not None else 0
 
     def active_nbytes(self, *, include_shared_prefix: bool = False) -> int:
         if self._qcache is not None:
@@ -1331,9 +2778,24 @@ class GrowingKVCache:
         off = self._offset
         return total + int(self.keys[:, :, :off, :].nbytes + self.values[:, :, :off, :].nbytes)  # type: ignore[index]
 
+    def allocated_nbytes(self, *, include_shared_prefix: bool = False) -> int:
+        if self._qcache is not None:
+            return self._qcache.allocated_nbytes(include_shared_prefix=include_shared_prefix)
+        total = self.shared_prefix_nbytes() if include_shared_prefix else 0
+        if self.keys is not None:
+            total += int(self.keys.nbytes)
+        if self.values is not None:
+            total += int(self.values.nbytes)
+        return total
+
     def rewind_to(self, new_offset: int) -> None:
+        self._require_open()
         if self._qcache is not None:
             self._qcache.rewind_to(new_offset)
+            if self._qcache.is_placement_sparse:
+                self._unmap_trailing_sparse_pages()
+            if self._sketch is not None and int(new_offset) < self._sketch.offset:
+                self._sketch.rewind_to(int(new_offset))
             return
         pre = self.shared_prefix_len
         cur = pre + self._offset
@@ -1342,6 +2804,76 @@ class GrowingKVCache:
                 f"Invalid rewind offset {new_offset} for current offset {cur} (shared_prefix_len={pre})"
             )
         self._offset = int(new_offset) - pre
+        if self._sketch is not None and new_offset < self._sketch.offset:
+            self._sketch.rewind_to(new_offset)
+
+    def trim(self, n_tokens: int) -> int:
+        """Roll back up to `n_tokens` local tokens and release any vacated sparse pages."""
+        self._require_open()
+        if (
+            isinstance(n_tokens, (bool, np.bool_))
+            or not isinstance(n_tokens, (int, np.integer))
+            or int(n_tokens) < 0
+        ):
+            raise ValueError(f"trim requires a non-negative integer, got {n_tokens!r}")
+        n = int(n_tokens)
+        pre = self.shared_prefix_len
+        cur = self.offset
+        taken = min(n, max(0, cur - pre))
+        if taken > 0:
+            self.rewind_to(cur - taken)
+        return taken
+
+    def reset(self, *, keep_shared_prefix: bool = False) -> None:
+        """Reset cache contents to empty, unmapping any owned sparse pages cleanly for reuse."""
+        self._require_open()
+        if not keep_shared_prefix:
+            self.detach_shared_prefix()
+        if self._qcache is not None:
+            if self._qcache.is_placement_sparse:
+                self._qcache.close()
+            else:
+                self._qcache.discard_deferred_prefill()
+                self._qcache._set_packed((None,) * 6)
+                self._qcache.k_hot = self._qcache.v_hot = None
+                self._qcache.k_sink = self._qcache.v_sink = None
+                self._qcache.n_sealed = self._qcache.hot_len = self._qcache.sink_len = 0
+                self._qcache.offset = self._qcache.shared_prefix_len
+                self._qcache.row_ends = self._qcache.row_hot_lens = self._qcache._last_seal_backup = None
+        else:
+            self.keys = None
+            self.values = None
+            self.k_scales = None
+            self.v_scales = None
+            self._offset = 0
+        self._sketch = None
+
+    def close(self) -> None:
+        """Release all owned sparse virtual buffers/physical pages and local state (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._qcache is not None:
+                if self._qcache.is_placement_sparse:
+                    self._qcache.close()
+                else:
+                    self._qcache.discard_deferred_prefill()
+                    self._qcache._set_packed((None,) * 6)
+                    self._qcache.k_hot = self._qcache.v_hot = None
+                    self._qcache.k_sink = self._qcache.v_sink = None
+                    self._qcache.n_sealed = self._qcache.hot_len = self._qcache.sink_len = 0
+                    self._qcache.offset = 0
+                    self._qcache.row_ends = self._qcache.row_hot_lens = self._qcache._last_seal_backup = None
+                self._qcache.detach_shared_prefix()
+        finally:
+            self.keys = None
+            self.values = None
+            self.k_scales = None
+            self.v_scales = None
+            self._shared_prefix_bf16 = None
+            self._offset = 0
+            self._sketch = None
 
 
 @dataclass(frozen=True)
@@ -1357,8 +2889,14 @@ def snapshot_hybrid_cache(
     cache: Sequence[DeltaSlotCache | GrowingKVCache],
     *,
     compress_gdn_int8: bool = False,
+    borrow_for_disk: bool = False,
 ) -> HybridPrefixSnapshot:
-    """Snapshot a `B=1` hybrid cache, keeping shared-prefix GDN states in exact `FP32` by default (opt-in `INT8`)."""
+    """Snapshot a `B=1` hybrid cache, keeping shared-prefix GDN states in exact `FP32` by default (opt-in `INT8`).
+
+    Always detach-copies `GrowingKVCache` slices (even when `borrow_for_disk=True`) so placement-sparse
+    `MTLResourceStorageModePrivate` views never escape into `HybridPrefixSnapshot`, `PrefixTree`, or `PrefixDiskStore`.
+    """
+    del borrow_for_disk
     saved: list[Any] = []
     for entry in cache:
         if isinstance(entry, DeltaSlotCache):
@@ -1368,7 +2906,10 @@ def snapshot_hybrid_cache(
                 if compress_gdn_int8:
                     arrs = [mx.contiguous(a) for a in packed]
                     mx.eval(*([conv] if conv is not None else []), *arrs)
-                    saved.append(("gdn_i8", conv, *arrs, mx.float32))
+                    if len(arrs) == 3:
+                        saved.append(("gdn_i8ef4", conv, *arrs))
+                    else:
+                        saved.append(("gdn_i8", conv, *arrs, mx.float32))
                 else:
                     rec = mx.contiguous(dequantize_gdn_state(packed, dtype=mx.float32))
                     if conv is not None:
@@ -1395,14 +2936,14 @@ def snapshot_hybrid_cache(
                     mx.eval(rec)
                 saved.append(("gdn_raw", conv, rec))
         elif isinstance(entry, GrowingKVCache):
+            entry._require_open()
             off = entry.offset
             if off > 0 and entry._qcache is not None:
                 if entry._qcache.has_bf16_window or entry._qcache.defer_seal_active:
-                    pl = entry._qcache.extract_window_payload(0, off)
+                    pl = _detach_window_payload(entry._qcache.extract_window_payload(0, off))
                     saved.append(("kv_qwin", entry.kv_mode, off, pl))
                 elif entry._qcache.k_w is not None:
-                    kw, ks, kb, vw, vs, vb = entry._qcache.slice_quantized(0, off)
-                    mx.eval(kw, ks, kb, vw, vs, vb)
+                    kw, ks, kb, vw, vs, vb = _detach_quant_tuple(entry._qcache.slice_quantized(0, off))
                     saved.append(("kv_q", entry.kv_mode, off, kw, ks, kb, vw, vs, vb))
                 else:
                     saved.append(("kv", 0, None, None))
@@ -1410,15 +2951,15 @@ def snapshot_hybrid_cache(
                 if entry._shared_prefix_bf16 is not None:
                     kp, vp = entry._shared_prefix_bf16
                     if entry._offset > 0 and entry.keys is not None and entry.values is not None:
-                        ks = mx.contiguous(mx.concatenate([kp, entry.keys[:, :, : entry._offset, :]], axis=2))
-                        vs = mx.contiguous(mx.concatenate([vp, entry.values[:, :, : entry._offset, :]], axis=2))
+                        ks = _detach_copy(mx.concatenate([kp, entry.keys[:, :, : entry._offset, :]], axis=2))
+                        vs = _detach_copy(mx.concatenate([vp, entry.values[:, :, : entry._offset, :]], axis=2))
                     else:
-                        ks = mx.contiguous(kp)
-                        vs = mx.contiguous(vp)
+                        ks = _detach_copy(kp)
+                        vs = _detach_copy(vp)
                 else:
                     assert entry.keys is not None and entry.values is not None
-                    ks = mx.contiguous(entry.keys[:, :, :off, :])
-                    vs = mx.contiguous(entry.values[:, :, :off, :])
+                    ks = _detach_copy(entry.keys[:, :, :off, :])
+                    vs = _detach_copy(entry.values[:, :, :off, :])
                 mx.eval(ks, vs)
                 saved.append(("kv", off, ks, vs))
             else:
@@ -1428,10 +2969,6 @@ def snapshot_hybrid_cache(
     return HybridPrefixSnapshot(prefix_tokens=tuple(int(t) for t in prefix_tokens), layer_states=tuple(saved))
 
 
-def _is_auto_gdn_mode(mode: str | None) -> bool:
-    return mode is None or str(mode).strip().lower() in ("", "auto")
-
-
 def restore_hybrid_cache(
     snapshot: HybridPrefixSnapshot,
     *,
@@ -1439,165 +2976,241 @@ def restore_hybrid_cache(
     kv_step: int = 256,
     kv_i8: bool | str = False,
     gdn_state_mode: str = "auto",
+    kv_sketch_k: int | None = None,
+    kv_sketch_min_len: int = 16384,
+    kv_sketch_n_sinks: int = 16,
+    kv_sketch_n_local: int = 128,
+    kv_sketch_profile: RoPEProfile = ROPE_QWEN35_D256,
+    sparse_pool: SparseKvPagePool | None = None,
+    sparse_capacity: int | None = None,
 ) -> list[DeltaSlotCache | GrowingKVCache]:
     """Materialize an isolated `B=batch_size` hybrid cache from a `HybridPrefixSnapshot`."""
+    if (sparse_pool is None) != (sparse_capacity is None):
+        raise ValueError("Pass sparse_pool and sparse_capacity together")
     b = max(1, int(batch_size))
+    eff_sketch_k = kv_sketch_k if b == 1 else None
     inferred_dk = 128
     for item in snapshot.layer_states:
-        if item[0] in ("gdn_i8", "gdn_raw"):
+        if item[0] in ("gdn_i8", "gdn_i8ef4", "gdn_raw"):
             inferred_dk = int(item[2].shape[-1])
             break
     restored: list[DeltaSlotCache | GrowingKVCache] = []
-    protect_l0 = _is_auto_gdn_mode(gdn_state_mode)
-    for layer_idx, item in enumerate(snapshot.layer_states):
-        kind = item[0]
-        if kind == "gdn_none":
-            conv = item[1]
-            c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
-            resolved = resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=inferred_dk)
-            eff_mode = gdn_layer_state_mode(resolved, layer_idx) if protect_l0 else resolved
-            restored.append(DeltaSlotCache(conv_state=c_b, rec_state=None, state_mode=eff_mode))
-        elif kind == "gdn_i8":
-            conv, packed = item[1], (item[2], item[3])
-            orig_dtype = item[4]
-            dk_i = int(packed[0].shape[-1])
-            resolved = resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i)
-            eff_mode = gdn_layer_state_mode(resolved, layer_idx) if protect_l0 else resolved
-            c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
-            if eff_mode in GDN_BLK32_STATE_MODES:
-                codes_b, scales_b = (
-                    mx.repeat(a, b, axis=0) if (a is not None and b > 1) else a for a in packed
+    try:
+        for layer_idx, item in enumerate(snapshot.layer_states):
+            kind = item[0]
+            if kind == "gdn_none":
+                conv = item[1]
+                c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
+                eff_mode = gdn_layer_state_mode(
+                    resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=inferred_dk), layer_idx
                 )
-                restored.append(
-                    DeltaSlotCache(
-                        conv_state=c_b,
-                        state_mode=eff_mode,
-                        rec_codes=codes_b,
-                        rec_scales=scales_b,
-                    )
+                restored.append(DeltaSlotCache(conv_state=c_b, rec_state=None, state_mode=eff_mode))
+            elif kind in ("gdn_i8", "gdn_i8ef4"):
+                conv, packed = item[1], (item[2], item[3], item[4] if kind == "gdn_i8ef4" else None)
+                orig_dtype = item[4] if kind == "gdn_i8" else mx.float32
+                dk_i = int(packed[0].shape[-1])
+                eff_mode = gdn_layer_state_mode(
+                    resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i), layer_idx
                 )
-            else:
-                target_dt = mx.bfloat16 if eff_mode == "bf16" else orig_dtype
-                rec1 = dequantize_gdn_state(packed, dtype=target_dt)
-                r_b = mx.repeat(rec1, b, axis=0) if b > 1 else rec1
-                restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
-        elif kind == "gdn_raw":
-            _, conv, rec1 = item
-            dk_i = int(rec1.shape[-1])
-            resolved = resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i)
-            eff_mode = gdn_layer_state_mode(resolved, layer_idx) if protect_l0 else resolved
-            c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
-            if eff_mode in GDN_BLK32_STATE_MODES and dk_i >= 32 and (dk_i % 32 == 0):
-                q_c, q_s = quantize_gdn_state_blk32(rec1)
-                codes_b = mx.repeat(q_c, b, axis=0) if b > 1 else q_c
-                scales_b = mx.repeat(q_s, b, axis=0) if b > 1 else q_s
-                restored.append(
-                    DeltaSlotCache(
-                        conv_state=c_b,
-                        state_mode=eff_mode,
-                        rec_codes=codes_b,
-                        rec_scales=scales_b,
+                c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
+                if eff_mode in GDN_BLK32_STATE_MODES:
+                    codes_b, scales_b, ef_b = (
+                        mx.repeat(a, b, axis=0) if (a is not None and b > 1) else a for a in packed
                     )
-                )
-            else:
-                target_dt = mx.bfloat16 if eff_mode == "bf16" else rec1.dtype
-                r1 = rec1 if rec1.dtype == target_dt else rec1.astype(target_dt)
-                r_b = mx.repeat(r1, b, axis=0) if b > 1 else r1
-                restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
-        elif kind == "kv_qwin":
-            _, src_mode, off, pl = item
-            target_mode = normalize_kv_mode(kv_i8)
-            kv = GrowingKVCache(
-                step=kv_step,
-                kv_i8=kv_i8,
-                kv_bf16_window=(target_mode == "q4_quarot"),
-            )
-            if off > 0:
-                if b > 1:
-                    pre_kv = GrowingKVCache(
-                        step=max(1, int(off)),
-                        kv_i8=kv_i8,
-                        kv_bf16_window=(target_mode == "q4_quarot"),
+                    restored.append(
+                        DeltaSlotCache(
+                            conv_state=c_b,
+                            state_mode=eff_mode,
+                            rec_codes=codes_b,
+                            rec_scales=scales_b,
+                            rec_ef=ef_b,
+                        )
                     )
-                    if pre_kv._qcache is not None:
-                        pre_kv._qcache.append_window_payloads([pl], repeat_batch=1)
-                    else:
-                        _, src_bits, src_gs, _, _, _, src_quarot = QuantizedKVCache._parse_window_signature_bytes(pl[1])
-                        for seg in pl[2]:
-                            if seg[0] == b"bf16":
-                                pre_kv.append_cached_bf16(seg[1], seg[2], src_quarot=src_quarot)
-                            elif seg[0] == b"quant":
-                                _, kw, ks, kb, vw, vs, vb = seg
-                                k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
-                                v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
-                                pre_kv.append_cached_bf16(k_dq, v_dq, src_quarot=src_quarot)
-                    kv.attach_shared_prefix(pre_kv)
-                elif kv._qcache is not None:
-                    kv._qcache.append_window_payloads([pl], repeat_batch=1)
                 else:
-                    _, src_bits, src_gs, _, _, _, src_quarot = QuantizedKVCache._parse_window_signature_bytes(pl[1])
-                    for seg in pl[2]:
-                        if seg[0] == b"bf16":
-                            kv.append_cached_bf16(seg[1], seg[2], src_quarot=src_quarot)
-                        elif seg[0] == b"quant":
-                            _, kw, ks, kb, vw, vs, vb = seg
-                            k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
-                            v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
-                            kv.append_cached_bf16(k_dq, v_dq, src_quarot=src_quarot)
-            restored.append(kv)
-        elif kind == "kv_q":
-            _, src_mode, off, kw, ks, kb, vw, vs, vb = item
-            kv = GrowingKVCache(
-                step=kv_step,
-                kv_i8=kv_i8,
-            )
-            if off > 0:
-                if b > 1:
-                    pre_kv = GrowingKVCache(
-                        step=max(1, int(off)),
-                        kv_i8=kv_i8,
-                        kv_bf16_window=(kv._qcache.has_bf16_window if kv._qcache is not None else False),
-                    )
-                    if pre_kv._qcache is not None and pre_kv.kv_mode == src_mode:
-                        pre_kv._qcache.append_cached_quantized(kw, ks, kb, vw, vs, vb)
+                    target_dt = mx.bfloat16 if eff_mode == "bf16" else orig_dtype
+                    rec1 = dequantize_gdn_state(packed, dtype=target_dt)
+                    r_b = mx.repeat(rec1, b, axis=0) if b > 1 else rec1
+                    restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
+            elif kind == "gdn_raw":
+                _, conv, rec1 = item
+                dk_i = int(rec1.shape[-1])
+                eff_mode = gdn_layer_state_mode(
+                    resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i), layer_idx
+                )
+                c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
+                if eff_mode in GDN_BLK32_STATE_MODES and dk_i >= 32 and (dk_i % 32 == 0):
+                    if eff_mode == "int8_ef4":
+                        q_c, q_s, q_ef = quantize_gdn_state_ef4(rec1)
+                        codes_b = mx.repeat(q_c, b, axis=0) if b > 1 else q_c
+                        scales_b = mx.repeat(q_s, b, axis=0) if b > 1 else q_s
+                        ef_b = mx.repeat(q_ef, b, axis=0) if b > 1 else q_ef
                     else:
-                        src_bits = 4 if src_mode == "q4_quarot" else 8
-                        k_dq = mx.dequantize(kw, ks, kb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
-                        v_dq = mx.dequantize(vw, vs, vb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
-                        pre_kv.append_cached_bf16(k_dq, v_dq, src_quarot=(src_mode == "q4_quarot"))
-                    kv.attach_shared_prefix(pre_kv)
-                elif kv._qcache is not None and kv.kv_mode == src_mode:
-                    kv._qcache.append_cached_quantized(kw, ks, kb, vw, vs, vb)
+                        q_c, q_s = quantize_gdn_state_blk32(rec1)
+                        codes_b = mx.repeat(q_c, b, axis=0) if b > 1 else q_c
+                        scales_b = mx.repeat(q_s, b, axis=0) if b > 1 else q_s
+                        ef_b = None
+                    restored.append(
+                        DeltaSlotCache(
+                            conv_state=c_b,
+                            state_mode=eff_mode,
+                            rec_codes=codes_b,
+                            rec_scales=scales_b,
+                            rec_ef=ef_b,
+                        )
+                    )
                 else:
-                    src_bits = 4 if src_mode == "q4_quarot" else 8
-                    k_dq = mx.dequantize(kw, ks, kb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
-                    v_dq = mx.dequantize(vw, vs, vb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
-                    kv.append_cached_bf16(k_dq, v_dq, src_quarot=(src_mode == "q4_quarot"))
-            restored.append(kv)
-        elif kind == "kv":
-            _, off, ks, vs = item
-            kv = GrowingKVCache(
-                step=kv_step,
-                kv_i8=kv_i8,
-            )
-            if ks is not None and vs is not None and off > 0:
-                if b > 1:
-                    if kv._qcache is not None:
+                    target_dt = mx.bfloat16 if eff_mode == "bf16" else rec1.dtype
+                    r1 = rec1 if rec1.dtype == target_dt else rec1.astype(target_dt)
+                    r_b = mx.repeat(r1, b, axis=0) if b > 1 else r1
+                    restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
+            elif kind == "kv_qwin":
+                _, src_mode, off, pl = item
+                target_mode = normalize_kv_mode(kv_i8)
+                kv = GrowingKVCache(
+                    step=kv_step,
+                    kv_i8=kv_i8,
+                    kv_sketch_k=eff_sketch_k,
+                    kv_sketch_min_len=kv_sketch_min_len,
+                    kv_sketch_n_sinks=kv_sketch_n_sinks,
+                    kv_sketch_n_local=kv_sketch_n_local,
+                    kv_sketch_profile=kv_sketch_profile,
+                    kv_bf16_window=(target_mode == "q4_quarot" and eff_sketch_k is None),
+                    sparse_pool=sparse_pool,
+                    sparse_capacity=sparse_capacity,
+                )
+                restored.append(kv)
+                if off > 0:
+                    if not (
+                        isinstance(pl, tuple)
+                        and len(pl) == 3
+                        and isinstance(pl[0], (bytes, bytearray))
+                        and bytes(pl[0]) == b"kv_win_v1"
+                    ):
+                        raise ValueError("Unsupported windowed KV payload format")
+                    if b > 1:
+                        # Zero-copy 1x shared prefix across all B batch slots (`fs-8pru` / `fs-k7w2`)
                         pre_kv = GrowingKVCache(
                             step=max(1, int(off)),
                             kv_i8=kv_i8,
-                            kv_bf16_window=kv._qcache.has_bf16_window,
+                            kv_bf16_window=(target_mode == "q4_quarot"),
                         )
-                        pre_kv.append_cached_bf16(ks, vs, src_quarot=False)
+                        pre_kv.append_chunk_payloads([pl])
                         kv.attach_shared_prefix(pre_kv)
                     else:
-                        kv._shared_prefix_bf16 = (ks, vs)
-                else:
-                    kv.append_cached_bf16(ks, vs, src_quarot=False)
-            restored.append(kv)
-        else:
-            raise ValueError(f"Unknown snapshot kind {kind!r}")
+                        kv.append_chunk_payloads([pl])
+            elif kind == "kv_q":
+                _, src_mode, off, kw, ks, kb, vw, vs, vb = item
+                kv = GrowingKVCache(
+                    step=kv_step,
+                    kv_i8=kv_i8,
+                    kv_sketch_k=eff_sketch_k,
+                    kv_sketch_min_len=kv_sketch_min_len,
+                    kv_sketch_n_sinks=kv_sketch_n_sinks,
+                    kv_sketch_n_local=kv_sketch_n_local,
+                    kv_sketch_profile=kv_sketch_profile,
+                    sparse_pool=sparse_pool,
+                    sparse_capacity=sparse_capacity,
+                )
+                restored.append(kv)
+                if off > 0:
+                    q_chunk = (src_mode, kw, ks, kb, vw, vs, vb)
+                    if b > 1:
+                        pre_kv = GrowingKVCache(
+                            step=max(1, int(off)),
+                            kv_i8=kv_i8,
+                            kv_bf16_window=(kv._qcache.has_bf16_window if kv._qcache is not None else False),
+                        )
+                        pre_kv.append_chunk_payloads([q_chunk])
+                        kv.attach_shared_prefix(pre_kv)
+                    else:
+                        kv.append_chunk_payloads([q_chunk])
+            elif kind == "kv":
+                _, off, ks, vs = item
+                kv = GrowingKVCache(
+                    step=kv_step,
+                    kv_i8=kv_i8,
+                    kv_sketch_k=eff_sketch_k,
+                    kv_sketch_min_len=kv_sketch_min_len,
+                    kv_sketch_n_sinks=kv_sketch_n_sinks,
+                    kv_sketch_n_local=kv_sketch_n_local,
+                    kv_sketch_profile=kv_sketch_profile,
+                    sparse_pool=sparse_pool,
+                    sparse_capacity=sparse_capacity,
+                )
+                restored.append(kv)
+                if ks is not None and vs is not None and off > 0:
+                    if b > 1:
+                        if kv._qcache is not None:
+                            pre_kv = GrowingKVCache(
+                                step=max(1, int(off)),
+                                kv_i8=kv_i8,
+                                kv_bf16_window=kv._qcache.has_bf16_window,
+                            )
+                            pre_kv.append_cached_bf16(ks, vs, src_quarot=False)
+                            kv.attach_shared_prefix(pre_kv)
+                        else:
+                            kv._shared_prefix_bf16 = (ks, vs)
+                    else:
+                        kv.append_cached_bf16(ks, vs, src_quarot=False)
+            else:
+                raise ValueError(f"Unknown snapshot kind {kind!r}")
+    except BaseException:
+        close_hybrid_cache(restored)
+        raise
     return restored
+
+
+def iter_qwen3_sparse_caches(cache: Any) -> list[GrowingKVCache]:
+    """Return all open placement-sparse `GrowingKVCache` entries from a hybrid cache sequence."""
+    if cache is None:
+        return []
+    if isinstance(cache, GrowingKVCache):
+        return [cache] if (cache.is_placement_sparse and not cache.closed) else []
+    if not isinstance(cache, (list, tuple)):
+        return []
+    return [
+        entry
+        for entry in cache
+        if isinstance(entry, GrowingKVCache) and entry.is_placement_sparse and not entry.closed
+    ]
+
+
+def close_hybrid_cache(
+    cache: Sequence[Any] | None,
+    *,
+    owned_pool: SparseKvPagePool | None = None,
+) -> None:
+    """Close all `GrowingKVCache` entries in `cache` and any caller-owned `SparseKvPagePool`."""
+    same_thread = (
+        owned_pool is None
+        or owned_pool.gpu_thread_id is None
+        or threading.get_ident() == owned_pool.gpu_thread_id
+    )
+    first_err: BaseException | None = None
+    try:
+        if owned_pool is not None and not same_thread:
+            try:
+                owned_pool.close()
+            except BaseException as exc:
+                first_err = exc
+        if cache is not None:
+            entries = (cache,) if isinstance(cache, GrowingKVCache) else cache
+            for entry in entries:
+                if isinstance(entry, GrowingKVCache):
+                    try:
+                        entry.close()
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+    finally:
+        if owned_pool is not None:
+            try:
+                owned_pool.close()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def compact_hybrid_cache(
@@ -1616,7 +3229,7 @@ def compact_hybrid_cache(
             packed = entry._raw_rec_base()
             if isinstance(packed, tuple):
                 entry._store_rec_output(tuple(mx.take(a, idx_mx, axis=0) for a in packed))
-                to_eval.extend(a for a in (entry.rec_codes, entry.rec_scales) if a is not None)
+                to_eval.extend(a for a in (entry.rec_codes, entry.rec_scales, entry.rec_ef) if a is not None)
             elif entry._rec_state is not None:
                 entry._rec_state = mx.take(entry._rec_state, idx_mx, axis=0)
                 to_eval.append(entry._rec_state)
@@ -1692,6 +3305,32 @@ def build_linear_from_weights(
     return lin_d
 
 
+def _pack_single_lora_entry(
+    entry: tuple[mx.array, mx.array, float] | None,
+) -> tuple[mx.array, mx.array, float] | None:
+    """Pack PEFT `(lora_A[r, in], lora_B[out, r], scale)` for coalesced Apple Silicon MLX GEMV/GEMM.
+
+    Keeps `lora_A` backed by contiguous row-major `(r, in)` BF16 and exposes a zero-copy transposed
+    `(in, r)` view (stride-1 along `in`) so both `model.py` and `rolling.py` dispatch MLX's fast
+    transposed-RHS path (eliminating the 5.35x col-major `(in, r)` regression) without changing the
+    `(la_t, lb_t, scale)` tuple contract. Keeps `lora_B` contiguous `(r, out)` (stride-1 along `out`,
+    strictly faster than `(out, r).T` at `B=2..8` on both Apple9 and Apple10).
+    """
+    if entry is None:
+        return None
+    la, lb, sc = entry
+    if la.ndim != 2 or lb.ndim != 2 or int(la.shape[0]) != int(lb.shape[1]):
+        raise ValueError(
+            f"Expected 2D LoRA tensors (r, in) and (out, r) with matching rank; "
+            f"got A={tuple(la.shape)} and B={tuple(lb.shape)}"
+        )
+    if int(la.shape[0]) == 0:
+        return None
+    la_t = mx.contiguous(la.astype(mx.bfloat16)).T
+    lb_t = mx.contiguous(lb.astype(mx.bfloat16).T)
+    return (la_t, lb_t, float(sc))
+
+
 class SwiGLUMLP(nn.Module):
     """Spec-bucketed `SwiGLU` MLP (`1` GEMM when `gate/up` match bit-width, `2` GEMMs on mixed `OptiQ`)."""
 
@@ -1754,14 +3393,7 @@ class SwiGLUMLP(nn.Module):
         if up is not None:
             slices.append(("up", up[0], up[1], up[2]))
         self.gate_up.set_lora_slices(slices)
-        if down is not None:
-            self._down_lora = (
-                mx.contiguous(down[0].astype(mx.bfloat16).T),
-                mx.contiguous(down[1].astype(mx.bfloat16).T),
-                float(down[2]),
-            )
-        else:
-            self._down_lora = None
+        self._down_lora = _pack_single_lora_entry(down)
 
     def __call__(self, x: mx.array) -> mx.array:
         gu = _apply_maybe_exact_group(self.gate_up, x)
@@ -1829,6 +3461,8 @@ class SparseMoeBlock(nn.Module):
             )
         )
 
+        self._mixed_n_hot: int | None = None
+        self._deterministic_dispatch: bool = False
         self.exp_bits: int = 0
         self.exp_gs: int = 64
 
@@ -1898,8 +3532,174 @@ class SparseMoeBlock(nn.Module):
                 self.exp_quant = False
                 self.gate_up_w, self.down_w = gu, dw
 
+    @property
+    def is_mixed_bit(self) -> bool:
+        return self._mixed_n_hot is not None
+
+    @property
+    def n_hot(self) -> int | None:
+        return self._mixed_n_hot
+
+    def configure_mixed_bit(
+        self,
+        *,
+        n_hot: int,
+        num_experts: int | None = None,
+        gate_up_q4: tuple[mx.array, mx.array, mx.array] | None = None,
+        gate_up_q3: tuple[mx.array, mx.array, mx.array] | None = None,
+        down_q4: tuple[mx.array, mx.array, mx.array] | None = None,
+        down_q3: tuple[mx.array, mx.array, mx.array] | None = None,
+    ) -> SparseMoeBlock:
+        """Bind offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` expert projections."""
+        total_e = self.num_experts if num_experts is None else int(num_experts)
+        n_hot_i = int(n_hot)
+        if not 0 <= n_hot_i <= total_e:
+            raise ValueError(f"Mixed-bit n_hot={n_hot_i} out of bounds for num_experts={total_e}")
+        if total_e <= 0:
+            raise ValueError("Mixed-bit SparseMoeBlock requires at least 1 expert")
+
+        def _validate_tuple(
+            name: str,
+            tup: tuple[mx.array, mx.array, mx.array] | None,
+            *,
+            expected_e: int,
+            expected_n: int,
+            expected_k: int,
+            bits: int,
+        ) -> tuple[mx.array, mx.array, mx.array]:
+            if tup is None or len(tup) != 3:
+                raise ValueError(f"{name} must be an affine (weight, scales, biases) 3-tuple")
+            w_t, s_t, b_t = tup
+            if w_t is None or s_t is None or b_t is None:
+                raise ValueError(f"{name} requires non-None (weight, scales, biases)")
+            if int(w_t.shape[0]) != expected_e or int(w_t.shape[1]) != expected_n:
+                raise ValueError(
+                    f"{name} weight shape {w_t.shape} does not match expected ({expected_e}, {expected_n}, *)"
+                )
+            exp_w_k = (expected_k * bits) // 32
+            exp_g_k = expected_k // 64
+            if int(w_t.shape[2]) != exp_w_k or int(s_t.shape[2]) != exp_g_k or int(b_t.shape[2]) != exp_g_k:
+                raise ValueError(
+                    f"{name} must be affine Q{bits}_g64 for K={expected_k}, got w={w_t.shape}, s={s_t.shape}, b={b_t.shape}"
+                )
+            return (
+                w_t,
+                s_t if s_t.dtype == mx.bfloat16 else s_t.astype(mx.bfloat16),
+                b_t if b_t.dtype == mx.bfloat16 else b_t.astype(mx.bfloat16),
+            )
+
+        if n_hot_i > 0:
+            gu4 = _validate_tuple(
+                "gate_up_q4",
+                gate_up_q4,
+                expected_e=n_hot_i,
+                expected_n=2 * self.moe_inter,
+                expected_k=self.hidden_size,
+                bits=4,
+            )
+            dn4 = _validate_tuple(
+                "down_q4",
+                down_q4,
+                expected_e=n_hot_i,
+                expected_n=self.hidden_size,
+                expected_k=self.moe_inter,
+                bits=4,
+            )
+        else:
+            gu4 = None
+            dn4 = None
+
+        n_cold = total_e - n_hot_i
+        if n_cold > 0:
+            gu3 = _validate_tuple(
+                "gate_up_q3",
+                gate_up_q3,
+                expected_e=n_cold,
+                expected_n=2 * self.moe_inter,
+                expected_k=self.hidden_size,
+                bits=3,
+            )
+            dn3 = _validate_tuple(
+                "down_q3",
+                down_q3,
+                expected_e=n_cold,
+                expected_n=self.hidden_size,
+                expected_k=self.moe_inter,
+                bits=3,
+            )
+        else:
+            gu3 = None
+            dn3 = None
+
+        for key in (
+            "gate_up_w",
+            "gate_up_s",
+            "gate_up_b",
+            "down_w",
+            "down_s",
+            "down_b",
+            "gate_up_q4_w",
+            "gate_up_q4_s",
+            "gate_up_q4_b",
+            "gate_up_q3_w",
+            "gate_up_q3_s",
+            "gate_up_q3_b",
+            "down_q4_w",
+            "down_q4_s",
+            "down_q4_b",
+            "down_q3_w",
+            "down_q3_s",
+            "down_q3_b",
+        ):
+            self.pop(key, None)
+
+        if gu4 is not None and dn4 is not None:
+            self.gate_up_q4_w, self.gate_up_q4_s, self.gate_up_q4_b = gu4
+            self.down_q4_w, self.down_q4_s, self.down_q4_b = dn4
+        if gu3 is not None and dn3 is not None:
+            self.gate_up_q3_w, self.gate_up_q3_s, self.gate_up_q3_b = gu3
+            self.down_q3_w, self.down_q3_s, self.down_q3_b = dn3
+
+        self.num_experts = total_e
+        self._mixed_n_hot = n_hot_i
+        self.exp_quant = True
+        self.exp_gs = 64
+        return self
+
+    def _mixed_tuples(
+        self,
+    ) -> tuple[
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+    ]:
+        h_gu = (
+            (self["gate_up_q4_w"], self["gate_up_q4_s"], self["gate_up_q4_b"])
+            if "gate_up_q4_w" in self
+            else None
+        )
+        c_gu = (
+            (self["gate_up_q3_w"], self["gate_up_q3_s"], self["gate_up_q3_b"])
+            if "gate_up_q3_w" in self
+            else None
+        )
+        h_dn = (
+            (self["down_q4_w"], self["down_q4_s"], self["down_q4_b"])
+            if "down_q4_w" in self
+            else None
+        )
+        c_dn = (
+            (self["down_q3_w"], self["down_q3_s"], self["down_q3_b"])
+            if "down_q3_w" in self
+            else None
+        )
+        return h_gu, c_gu, h_dn, c_dn
+
     def _can_qmv_metal(self, x_flat: mx.array, m_tasks: int, *, exact: bool) -> int | None:
-        if exact or not self.exp_quant:
+        if exact or not self.exp_quant or self._mixed_n_hot is not None:
+            return None
+        if getattr(self, "_deterministic_dispatch", False):
             return None
         if os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") == "1":
             return None
@@ -1940,6 +3740,60 @@ class SparseMoeBlock(nn.Module):
 
         exact = bool(_EXACT_VERIFY_MODE.get() or (_GDN_EXACT_ORDER.get() is True))
 
+        if self._mixed_n_hot is not None:
+            h_gu, c_gu, h_dn, c_dn = self._mixed_tuples()
+            if (
+                not exact
+                and not getattr(self, "_deterministic_dispatch", False)
+                and os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") != "1"
+            ):
+                return moe_qmv_mixed_switch_glu(
+                    x_flat,
+                    *(h_gu if h_gu is not None else (None, None, None)),
+                    *(c_gu if c_gu is not None else (None, None, None)),
+                    *(h_dn if h_dn is not None else (None, None, None)),
+                    *(c_dn if c_dn is not None else (None, None, None)),
+                    indices,
+                    n_hot=self._mixed_n_hot,
+                    k_dim=self.hidden_size,
+                    interm_dim=self.moe_inter,
+                    act="silu",
+                )
+            fl_m = indices.reshape(-1).astype(mx.uint32)
+            ord_m = mx.argsort(fl_m)
+            inv_m = mx.argsort(ord_m)
+            rhs_m = fl_m[ord_m]
+            lhs_m = (ord_m // self.top_k).astype(mx.uint32)
+            split = (
+                compute_mixed_prefill_split(rhs_m, self._mixed_n_hot)
+                if 0 < self._mixed_n_hot < self.num_experts
+                else None
+            )
+            gu_m = gather_qmm_mixed_prefill(
+                mx.contiguous(x_flat),
+                rhs_m,
+                lhs_m,
+                hot_tuple=h_gu,
+                cold_tuple=c_gu,
+                n_hot=self._mixed_n_hot,
+                num_experts=self.num_experts,
+                n_dim=2 * self.moe_inter,
+                split=split,
+            )
+            gm, um = mx.split(gu_m, 2, axis=-1)
+            mid_m = fused_swiglu(gm, um)
+            dn_m = gather_qmm_mixed_prefill(
+                mid_m,
+                rhs_m,
+                mx.arange(m_tasks, dtype=mx.uint32),
+                hot_tuple=h_dn,
+                cold_tuple=c_dn,
+                n_hot=self._mixed_n_hot,
+                num_experts=self.num_experts,
+                n_dim=self.hidden_size,
+                split=split,
+            )
+            return dn_m[inv_m].reshape(n_tok, self.top_k, self.hidden_size)
 
         qmv_bits = self._can_qmv_metal(x_flat, m_tasks, exact=exact)
         if qmv_bits is not None:
@@ -2024,20 +3878,21 @@ class SparseMoeBlock(nn.Module):
             return d_d.squeeze(-2)
 
         # Sort expert assignments so `gather_qmm` / `gather_mm` coalesces expert weight tiles (`sorted_indices=True`).
+        # Pre-gather `x_sorted` with `lhs_indices=None` so MLX 0.32+ takes the fast `right_sorted_` kernel (`fs-dmog`).
         fl = indices.reshape(-1)
         ord_i = mx.argsort(fl)
         inv_i = mx.argsort(ord_i)
         sorted_exp = fl[ord_i].astype(mx.uint32)
         lhs_idx = (ord_i // self.top_k).astype(mx.uint32)
-        x_3d = x_flat.reshape(n_tok, 1, self.hidden_size)
+        x_sorted = mx.take(x_flat, lhs_idx, axis=0)[:, None, :]
 
         if self.exp_quant:
             gu = mx.gather_qmm(
-                x_3d,
+                x_sorted,
                 self.gate_up_w,
                 self.gate_up_s,
                 self.gate_up_b,
-                lhs_indices=lhs_idx,
+                lhs_indices=None,
                 rhs_indices=sorted_exp,
                 transpose=True,
                 group_size=self.exp_gs,
@@ -2046,11 +3901,12 @@ class SparseMoeBlock(nn.Module):
             )
             g, u = mx.split(gu, 2, axis=-1)
             act = fused_swiglu(g, u)
-            d = mx.gather_qmm(  # guard: allow-lhs-indices
+            d = mx.gather_qmm(
                 act,
                 self.down_w,
                 self.down_s,
                 self.down_b,
+                lhs_indices=None,
                 rhs_indices=sorted_exp,
                 transpose=True,
                 group_size=self.exp_gs,
@@ -2063,9 +3919,8 @@ class SparseMoeBlock(nn.Module):
         dn_wt = mx.swapaxes(self.down_w, -1, -2)
         if mx.default_device() == mx.cpu:
             gu_d = mx.gather_mm(
-                x_3d.astype(mx.float32),  # guard: allow-fp32
+                x_sorted.astype(mx.float32),  # guard: allow-fp32
                 gu_wt.astype(mx.float32),  # guard: allow-fp32
-                lhs_indices=lhs_idx,
                 rhs_indices=sorted_exp,
                 sorted_indices=True,
             ).astype(x_flat.dtype)
@@ -2079,9 +3934,8 @@ class SparseMoeBlock(nn.Module):
             ).astype(x_flat.dtype)
         else:
             gu_d = mx.gather_mm(
-                x_3d,
+                x_sorted,
                 gu_wt,
-                lhs_indices=lhs_idx,
                 rhs_indices=sorted_exp,
                 sorted_indices=True,
             )
@@ -2128,7 +3982,12 @@ class SparseMoeBlock(nn.Module):
         x_2d = x.reshape(n_tok, self.hidden_size)
 
         router_logits = self._project_router_logits(self.gate, x_2d)
-        neg_idx = mx.argpartition(-router_logits, kth=self.top_k - 1, axis=-1)[:, : self.top_k]
+        if getattr(self, "_deterministic_dispatch", False):
+            # Canonical sorted descending top-k order so tie-breaks and FP32 `sum(axis=1)`
+            # accumulation order never depend on `argpartition` implementation details.
+            neg_idx = mx.argsort(-router_logits, axis=-1)[:, : self.top_k]
+        else:
+            neg_idx = mx.argpartition(-router_logits, kth=self.top_k - 1, axis=-1)[:, : self.top_k]
         top_logits = mx.take_along_axis(router_logits, neg_idx, axis=-1)
         scores_f32 = mx.softmax(top_logits, axis=-1, precise=True)
 
@@ -2155,6 +4014,7 @@ class GatedDeltaLayer(nn.Module):
         quantize_group_size: int = 64,
     ) -> None:
         super().__init__()
+        self.layer_idx = int(layer_idx)
         px = prefix or f"model.layers.{layer_idx}.linear_attn"
         self.num_k_heads = int(cfg.linear_num_key_heads)
         self.num_v_heads = int(cfg.linear_num_value_heads)
@@ -2230,14 +4090,7 @@ class GatedDeltaLayer(nn.Module):
             if entry is not None:
                 slices.append((nm, entry[0], entry[1], entry[2]))
         self.in_group.set_lora_slices(slices)
-        if out is not None:
-            self._out_lora = (
-                mx.contiguous(out[0].astype(mx.bfloat16).T),
-                mx.contiguous(out[1].astype(mx.bfloat16).T),
-                float(out[2]),
-            )
-        else:
-            self._out_lora = None
+        self._out_lora = _pack_single_lora_entry(out)
 
     def __call__(
         self,
@@ -2361,17 +4214,28 @@ class GatedDeltaLayer(nn.Module):
             state_mode = cache.state_mode if cache is not None else "fp32"
             ctx_wy = _GDN_CHUNKWISE_WY.get()
             eff_wy_arg = ctx_wy if ctx_wy is not None else getattr(self, "gdn_chunkwise_wy", "auto")
-            y, new_rec = _run_gdn_recurrence(
-                q,
-                k,
-                v,
-                g,
-                beta,
-                prev_rec,
-                state_mode=state_mode,
-                exact_order=eff_exact,
-                chunkwise_wy=eff_wy_arg,
-            )
+            rec_fn = _run_gdn_recurrence
+            rec_kw: dict[str, Any] = {
+                "state_mode": state_mode,
+                "exact_order": eff_exact,
+                "chunkwise_wy": eff_wy_arg,
+            }
+            layer_i = getattr(self, "layer_idx", None)
+            is_masked_or_ragged = (valid_token_scale is not None) or (valid_lengths is not None)
+            native_override = False if is_masked_or_ragged else None
+            if rec_fn is _ORIG_RUN_GDN_RECURRENCE:
+                rec_kw["layer_idx"] = layer_i
+                rec_kw["native_any_b"] = native_override
+            else:
+                rec_params = inspect.signature(rec_fn).parameters
+                has_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in rec_params.values()
+                )
+                if has_varkw or "layer_idx" in rec_params:
+                    rec_kw["layer_idx"] = layer_i
+                if has_varkw or "native_any_b" in rec_params:
+                    rec_kw["native_any_b"] = native_override
+            y, new_rec = rec_fn(q, k, v, g, beta, prev_rec, **rec_kw)
             if cache is not None:
                 cache._store_rec_output(new_rec)
 
@@ -2471,14 +4335,7 @@ class FullAttentionLayer(nn.Module):
         if v is not None:
             slices.append(("v", v[0], v[1], v[2]))
         self.qkvg_group.set_lora_slices(slices)
-        if o is not None:
-            self._o_lora = (
-                mx.contiguous(o[0].astype(mx.bfloat16).T),
-                mx.contiguous(o[1].astype(mx.bfloat16).T),
-                float(o[2]),
-            )
-        else:
-            self._o_lora = None
+        self._o_lora = _pack_single_lora_entry(o)
 
     def __call__(
         self,
@@ -2499,11 +4356,16 @@ class FullAttentionLayer(nn.Module):
         gate = parts["gate"]
 
         use_quarot = bool(cache is not None and getattr(cache, "use_quarot", False))
+        need_sketch_raw = bool(use_quarot and cache is not None and getattr(cache, "kv_sketch_k", None) is not None)
+        q_sketch_raw: mx.array | None = None
+        k_sketch_raw: mx.array | None = None
         if rope_trig is not None:
             cos_a, sin_a = rope_trig
             q = apply_partial_rope_trig(q, cos_a, sin_a, self.rot_dims)
             k = apply_partial_rope_trig(k, cos_a, sin_a, self.rot_dims)
             if use_quarot:
+                if need_sketch_raw:
+                    q_sketch_raw, k_sketch_raw = q, k
                 bank = get_hadamard_bank(self.head_dim)
                 qkv = bank.transform(mx.concatenate([q, k, v], axis=1), inverse=False)
                 q, k, v = mx.split(qkv, [self.num_q_heads, self.num_q_heads + self.num_kv_heads], axis=1)
@@ -2512,6 +4374,8 @@ class FullAttentionLayer(nn.Module):
             qk = mx.concatenate([q, k], axis=1)
             qk = self.rope(qk, offset=cache.offset + int(rope_offset_delta))
             if use_quarot:
+                if need_sketch_raw:
+                    q_sketch_raw, k_sketch_raw = mx.split(qk, [self.num_q_heads], axis=1)
                 bank = get_hadamard_bank(self.head_dim)
                 qkv = bank.transform(mx.concatenate([qk, v], axis=1), inverse=False)
                 q, k, v = mx.split(qkv, [self.num_q_heads, self.num_q_heads + self.num_kv_heads], axis=1)
@@ -2530,6 +4394,9 @@ class FullAttentionLayer(nn.Module):
                 scale=self.scale,
                 mask=attn_mask,
                 use_apple10_force_fused=self._use_apple10_force_fused,
+                allow_kv_sketch=(rope_trig is None and int(rope_offset_delta) == 0),
+                q_sketch=q_sketch_raw,
+                k_sketch=k_sketch_raw,
                 valid_lengths=valid_lengths,
             )
             if use_quarot:
@@ -2537,6 +4404,8 @@ class FullAttentionLayer(nn.Module):
                 attn_out = get_hadamard_bank(self.head_dim).transform(attn_out, inverse=True)
         else:
             if stateless_flash_sdpa:
+                # Stateless single-pass inference (`fs-qybv`): bypass O(S^2) safe_training_sdpa
+                # with Apple10 D=256 force_fused parity strictly on GPU BF16/FP16 two-regime calls.
                 eff_mask: str | mx.array | None = None if (attn_mask == "causal" and s_len <= 1) else attn_mask
                 use_ff = should_use_apple10_force_fused_sdpa(self._use_apple10_force_fused, q, k)
                 if use_ff:
@@ -3033,6 +4902,34 @@ class FastQwen3Model(nn.Module):
             allow_w8a8=mpp_w8a8,
             apple10_nax=apple10_nax,
         )
+        self._l5_dir: Path | None = None
+        self._l5_backend: str | None = None
+        self._l5_load_stats: dict[str, Any] | None = None
+        self._xort_dir: Path | None = None
+        self._xort_load_stats: dict[str, Any] | None = None
+        self._deterministic_dispatch: bool = False
+
+    def set_deterministic_dispatch(self, enabled: bool = True) -> None:
+        """Pin single-backend MoE expert dispatch and FP32 routing across all layers."""
+        flag = bool(enabled)
+        self._deterministic_dispatch = flag
+        if flag:
+            if not hasattr(self, "_orig_fp32_router"):
+                self._orig_fp32_router = bool(getattr(self, "fp32_router", True))
+            self.fp32_router = True
+        elif hasattr(self, "_orig_fp32_router"):
+            self.fp32_router = bool(self._orig_fp32_router)
+        for layer in getattr(self, "layers", ()):
+            mlp = getattr(layer, "mlp", None)
+            if mlp is not None:
+                setattr(mlp, "_deterministic_dispatch", flag)
+                if hasattr(mlp, "fp32_router"):
+                    if flag:
+                        if not hasattr(mlp, "_orig_fp32_router"):
+                            mlp._orig_fp32_router = bool(mlp.fp32_router)
+                        mlp.fp32_router = True
+                    elif hasattr(mlp, "_orig_fp32_router"):
+                        mlp.fp32_router = bool(mlp._orig_fp32_router)
 
     def clear_mpp_packed_weights(self) -> int:
         """Release cached Apple10 NAX packed weight buffers under memory pressure."""
@@ -3040,18 +4937,24 @@ class FastQwen3Model(nn.Module):
         return int(st.clear()) if st is not None else 0
 
     def close(self) -> None:
-        """Release packed MPP caches and close any disk-backed `ColdLMHead` mmap handles."""
-        self.clear_mpp_packed_weights()
-        cold = getattr(self, "_cold_lm_head", None)
-        if isinstance(cold, ColdLMHead):
-            cold.close()
-            self._cold_lm_head = None
+        """Release packed MPP caches and close any disk-backed cold LM head handles."""
+        try:
+            self.clear_mpp_packed_weights()
+        finally:
+            cold = getattr(self, "_cold_lm_head", None)
+            if cold is not None:
+                close_cold = getattr(cold, "close", None)
+                if callable(close_cold):
+                    close_cold()
+                    self._cold_lm_head = None
 
     def __del__(self) -> None:
         try:
             cold = getattr(self, "_cold_lm_head", None)
-            if isinstance(cold, ColdLMHead):
-                cold.close()
+            if cold is not None:
+                close_cold = getattr(cold, "close", None)
+                if callable(close_cold):
+                    close_cold()
         except Exception:
             pass
 
@@ -3086,6 +4989,20 @@ class FastQwen3Model(nn.Module):
             return int(self.lm_head.weight.shape[0])
         return int(self.cfg.vocab_size)
 
+    def _kv_sketch_rope_profile(self) -> RoPEProfile:
+        head_dim = int(self.cfg.head_dim)
+        rope_dims = max(2, min(head_dim, int(self.cfg.rot_dims)))
+        if rope_dims % 2 != 0:
+            rope_dims -= 1
+        theta = float(self.cfg.rope_theta)
+        if head_dim == 256 and rope_dims == 64 and theta == 10_000_000.0:
+            return ROPE_QWEN35_D256
+        return RoPEProfile(
+            name=f"qwen3_d{head_dim}_r{rope_dims}",
+            head_dim=head_dim,
+            rope_dims=rope_dims,
+            theta=theta,
+        )
 
     def make_cache(
         self,
@@ -3094,10 +5011,18 @@ class FastQwen3Model(nn.Module):
         kv_i8: bool | str = False,
         gdn_state_mode: str | None = "auto",
         batch_size: int = 1,
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_len: int = 16384,
+        kv_sketch_n_sinks: int = 16,
+        kv_sketch_n_local: int = 128,
         kv_bf16_window: bool | None = None,
         verify_strategy: str = "exact_replay",
         replay_window: int | None = None,
+        sparse_pool: SparseKvPagePool | None = None,
+        sparse_capacity: int | None = None,
     ) -> list[DeltaSlotCache | GrowingKVCache]:
+        if (sparse_pool is None) != (sparse_capacity is None):
+            raise ValueError("Pass sparse_pool and sparse_capacity together")
         resolved_gdn = resolve_gdn_state_mode(
             gdn_state_mode,
             batch_size=int(batch_size),
@@ -3108,30 +5033,87 @@ class FastQwen3Model(nn.Module):
             has_rollback=(str(verify_strategy) == "tree_wy_replay"),
             window_size=replay_window,
         )
+        eff_sketch_k = kv_sketch_k if int(batch_size) == 1 else None
+        sketch_profile = self._kv_sketch_rope_profile() if eff_sketch_k is not None else ROPE_QWEN35_D256
         eff_bf16_window = (
-            (normalize_kv_mode(kv_i8) == "q4_quarot")
+            (normalize_kv_mode(kv_i8) == "q4_quarot" and eff_sketch_k is None)
             if kv_bf16_window is None
-            else (bool(kv_bf16_window))
+            else (bool(kv_bf16_window) and eff_sketch_k is None)
         )
-        protect_l0 = _is_auto_gdn_mode(gdn_state_mode)
-        return [
-            DeltaSlotCache(
-                state_mode=(
-                    gdn_layer_state_mode(resolved_gdn, layer_idx) if protect_l0 else resolved_gdn
-                ),
-                verify_strategy=verify_strategy,
-                replay_window=eff_replay_w,
-            )
-            if layer.is_linear
-            else GrowingKVCache(
-                step=kv_step,
-                kv_i8=kv_i8,
-                kv_bf16_window=eff_bf16_window,
-            )
-            for layer_idx, layer in enumerate(self.layers)
-        ]
+        caches: list[DeltaSlotCache | GrowingKVCache] = []
+        try:
+            for layer_idx, layer in enumerate(self.layers):
+                if layer.is_linear:
+                    caches.append(
+                        DeltaSlotCache(
+                            state_mode=gdn_layer_state_mode(resolved_gdn, layer_idx),
+                            verify_strategy=verify_strategy,
+                            replay_window=eff_replay_w,
+                        )
+                    )
+                else:
+                    caches.append(
+                        GrowingKVCache(
+                            step=kv_step,
+                            kv_i8=kv_i8,
+                            kv_sketch_k=eff_sketch_k,
+                            kv_sketch_min_len=kv_sketch_min_len,
+                            kv_sketch_n_sinks=kv_sketch_n_sinks,
+                            kv_sketch_n_local=kv_sketch_n_local,
+                            kv_sketch_profile=sketch_profile,
+                            kv_bf16_window=eff_bf16_window,
+                            sparse_pool=sparse_pool,
+                            sparse_capacity=sparse_capacity,
+                        )
+                    )
+        except BaseException:
+            close_hybrid_cache(caches)
+            raise
+        return caches
 
     def precompute_rope_trig(self, pos_2d: mx.array) -> tuple[mx.array, mx.array]:
+        if mx.issubdtype(pos_2d.dtype, mx.integer):
+            from fast_shared.rope_q064 import (
+                build_rope_q064_table,
+                build_standard_inv_freq_f64,
+                rope_q064_cos_sin,
+            )
+
+            cur_inv = getattr(self, "_inv_freq", None)
+            w_u32 = getattr(self, "_rope_w_u32", None)
+            cached_inv_ref = getattr(self, "_rope_w_u32_inv_freq_ref", None)
+            if w_u32 is None or cur_inv is not cached_inv_ref:
+                cfg = getattr(self, "cfg", None)
+                if (
+                    cfg is not None
+                    and getattr(cfg, "rot_dims", None) is not None
+                    and getattr(cfg, "rope_theta", None) is not None
+                ):
+                    cfg_inv_f64 = build_standard_inv_freq_f64(int(cfg.rot_dims), float(cfg.rope_theta))
+                    if cur_inv is None or (
+                        tuple(cur_inv.shape) == cfg_inv_f64.shape
+                        and np.allclose(
+                            np.asarray(cur_inv, dtype=np.float32),
+                            cfg_inv_f64.astype(np.float32),
+                            rtol=1e-6,
+                            atol=1e-12,
+                        )
+                    ):
+                        inv_f64 = cfg_inv_f64
+                    else:
+                        inv_f64 = np.asarray(cur_inv, dtype=np.float64)
+                elif cur_inv is not None:
+                    inv_f64 = np.asarray(cur_inv, dtype=np.float64)
+                else:
+                    raise ValueError(
+                        "precompute_rope_trig requires `_inv_freq` or `cfg` with `rot_dims` and `rope_theta`"
+                    )
+                _, w_u32_np = build_rope_q064_table(inv_f64, exact_decimal=True)
+                w_u32 = mx.array(w_u32_np, dtype=mx.uint32)
+                self._rope_w_u32 = w_u32
+                self._rope_w_u32_inv_freq_ref = cur_inv
+            cos_a, sin_a = rope_q064_cos_sin(pos_2d, w_u32, out_dtype=mx.bfloat16)
+            return cos_a[:, None, :, :], sin_a[:, None, :, :]
         angles = (pos_2d.astype(mx.float32)[:, None, :, None]) * self._inv_freq[None, None, None, :]
         return mx.cos(angles).astype(mx.bfloat16), mx.sin(angles).astype(mx.bfloat16)
 
@@ -3149,9 +5131,30 @@ class FastQwen3Model(nn.Module):
         exact_order: bool | None = None,
         keep_from_col: int = 0,
     ) -> mx.array:
+        if isinstance(keep_from_col, bool) or not isinstance(keep_from_col, (int, np.integer)):
+            raise ValueError(f"keep_from_col must be an integer >= 0, got {keep_from_col!r}")
+        kfc = int(keep_from_col)
+        if kfc < 0:
+            raise ValueError(f"keep_from_col must be >= 0, got {kfc}")
         if inputs_embeds is not None:
+            if kfc > 0:
+                if len(inputs_embeds.shape) != 3:
+                    raise ValueError(
+                        f"Expected 3D inputs_embeds [B, S, D], got shape {tuple(int(d) for d in inputs_embeds.shape)}"
+                    )
+                s_len = int(inputs_embeds.shape[1])
+                if kfc >= s_len:
+                    raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len}), got {kfc}")
             h = inputs_embeds
         elif input_ids is not None:
+            if kfc > 0:
+                if len(input_ids.shape) != 2:
+                    raise ValueError(
+                        f"Expected 2D input_ids [B, S], got shape {tuple(int(d) for d in input_ids.shape)}"
+                    )
+                s_len = int(input_ids.shape[1])
+                if kfc >= s_len:
+                    raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len}), got {kfc}")
             h = self.embed_tokens(input_ids)
         else:
             raise ValueError("Either input_ids or inputs_embeds must be provided")
@@ -3179,13 +5182,7 @@ class FastQwen3Model(nn.Module):
                     rope_offset_delta=rope_offset_delta,
                     exact_order=exact_order,
                 )
-        kfc = int(keep_from_col)
-        if kfc < 0:
-            raise ValueError(f"keep_from_col must be >= 0, got {kfc}")
         if kfc > 0:
-            s_len = int(h.shape[1])
-            if kfc >= s_len:
-                raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len}), got {kfc}")
             h = h[:, kfc:, :]
         return self.norm(h)
 
@@ -3201,7 +5198,13 @@ class FastQwen3Model(nn.Module):
         keep_from_col: int = 0,
         exact_order: bool = False,
     ) -> mx.array:
-        """Stateless FlashSDPA forward pass with RK3 ODE-damped looping across ``start_layer..end_layer``."""
+        """Stateless FlashSDPA forward pass with RK3 ODE-damped looping across ``start_layer..end_layer``.
+
+        Implements the audited ``fs-6p4x`` / ``fs-qybv`` hook (default ``L12..L15, K=3, beta=0.0``):
+        runs every decoder block with ``cache=None``, native FP32 GDN recurrence (``exact_order=False``),
+        and direct ``mx.fast.scaled_dot_product_attention`` (bypassing ``safe_training_sdpa`` with
+        Apple10 ``D=256`` ``force_fused`` parity) on FullAttention layers.
+        """
         n_layers = len(self.layers)
         if (
             isinstance(start_layer, bool)
@@ -3494,7 +5497,16 @@ class FastQwen3Model(nn.Module):
         precision: Literal["native", "fp32"] = "native",
         full_vocab: bool = False,
     ) -> mx.array:
-        """Project only the requested `K` candidate token rows in native (`0.0 ULP`) or FP32 precision."""
+        """Project only the requested `K` candidate token rows in native (`0.0 ULP`) or FP32 precision.
+
+        - `precision="native"` slices only `K` rows of `lm_head` / tied `embed_tokens` and runs the
+          exact native-dtype matmul / `quantized_matmul` (matching `project_logits(h) -> mx.take(ids)`
+          bit-for-bit at `0.0 ULP` while avoiding the full `248,320`-row GEMM).
+        - `precision="fp32"` dequantizes/upcasts only the `K` target rows to FP32 to avoid BF16 ULP binning.
+        - Single-row small-`K` (`K <= UMA_CANDIDATE_MAX_K`) dispatches zero-copy via `UmaCandidateHeadView`
+          + `score_candidate_rows_1d`, avoiding Metal command-buffer round-trips (`fs-6n66`).
+        - Unrecognized custom/wrapped heads safely fall back to `project_logits` + `mx.take`.
+        """
         uma_res = self._score_candidate_logits_uma_np(
             h, token_ids, precision=precision, full_vocab=full_vocab
         )
@@ -3730,12 +5742,38 @@ class FastQwen3Model(nn.Module):
         mpp_w8a8: bool | None = None,
         apple10_nax: bool | None = None,
         use_cold_lm_head: bool = True,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
         fp32_router: bool = True,
     ) -> tuple[FastQwen3Model, dict[str, mx.array]]:
+        """Stream-load Qwen3.5/3.6 shards skipping `vision_tower`/`visual` (and optional `l5_dir`/`xort_dir`) tensors."""
+        if l5_backend not in ("auto", "nax", "simdgroup"):
+            raise ValueError(
+                f"Unsupported l5_backend={l5_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
+            )
+        if l5_dir is not None or xort_dir is not None:
+            from ._l5_loader import load_qwen3_model_with_overlays
+
+            return load_qwen3_model_with_overlays(
+                model_dir,
+                l5_dir=l5_dir,
+                l5_backend=l5_backend,
+                xort_dir=xort_dir,
+                vocab_remap=vocab_remap,
+                enable_fusion=enable_fusion,
+                quantize_bf16_bits=quantize_bf16_bits,
+                quantize_group_size=quantize_group_size,
+                load_mtp_tensors=load_mtp_tensors,
+                allow_oversubscribe=allow_oversubscribe,
+                enable_mpp_linear=enable_mpp_linear,
+                mpp_w8a8=mpp_w8a8,
+                apple10_nax=apple10_nax,
+                use_cold_lm_head=use_cold_lm_head,
+                fp32_router=fp32_router,
+            )
         mdir = Path(model_dir).expanduser().resolve()
         raw_cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
-        if "mixed_bit_experts" in raw_cfg or "omx_xort" in raw_cfg:
-            raise ValueError("Unsupported checkpoint format. Use a standard MLX checkpoint.")
         cfg = Qwen3Config.from_dict(raw_cfg)
 
         # Host RAM guard for 30B+ MoE / 27B dense on <= 24 GB machines

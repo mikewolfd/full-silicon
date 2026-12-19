@@ -263,7 +263,7 @@ def _resolve_or_build_ane_ring(
     if ane_ring_variant == "w8" and not is_w8_bundle_calibrated(bundle):
         warnings.warn(
             f"ANE ring bundle {bundle.name} is Linear-W8 without a domain-corpus/QAT calibration manifest; "
-            "consider ane_ring_variant='fp16'.",
+            "consider ane_ring_variant='fp16' or calibrating with `--awq-mse --calib-file ...`.",
             UserWarning,
             stacklevel=2,
         )
@@ -297,7 +297,7 @@ def run_decode_batch(
     max_tokens: int = 512,
     temperature: float = 0.0,
     top_p: float = 1.0,
-    seed: int = 42,
+    seed: int | None = 42,
     compact: bool = True,
     compact_ratio: float = 0.55,
     tail_handoff_b: int = 4,
@@ -308,8 +308,13 @@ def run_decode_batch(
     enable_ff_jump: bool = True,
     repeat_4gram_breaker: bool | None = None,
     decode_fn: Callable[[Sequence[int]], str] | None = None,
+    deterministic: bool = False,
 ) -> dict[str, Any]:
     """Optimized batched decode: lazy init_lg argmax, eager compaction down to B=1, optional PromptLookup tail handoff."""
+    eff_det = bool(deterministic) or bool(getattr(model, "_deterministic_dispatch", False))
+    if eff_det:
+        tail_handoff_b = 0
+    eff_seed = 0 if (eff_det and seed is None) else seed
     eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
     eff_decode_fn = (
         _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
@@ -336,7 +341,7 @@ def run_decode_batch(
         llm_steps = 1
         ff_jump_steps = 0
         ff_jump_tokens = 0
-        rng = np.random.default_rng(seed)
+        rng = np.random.default_rng(eff_seed)
 
         def consume_sampled(
             orig_b: int,
@@ -1577,6 +1582,10 @@ def run_decode_session_suffix_b1(
     }
 
 
+# Re-exported from `fast_shared.suffix_drafter` for backward compatibility (`fs-e6uu` hoist):
+# `PendingMtpPair`, `LazyMtpCatchupTracker`, `CascadeRouterState`.
+
+
 def run_decode_suffix_mtp_cascade_b1(
     model: FastGemma4Model,
     stop_token_ids: frozenset[int],
@@ -1598,6 +1607,7 @@ def run_decode_suffix_mtp_cascade_b1(
     preserve_session: bool = False,
     enable_mtp_breaker: bool = True,
     mtp_breaker: MtpCircuitBreaker | None = None,
+    deterministic: bool = False,
     apple10_nax: bool | None = None,
     repeat_4gram_breaker: bool | None = None,
     decode_fn: Callable[[Sequence[int]], str] | None = None,
@@ -1610,7 +1620,15 @@ def run_decode_suffix_mtp_cascade_b1(
     allow_multi_slot_cache: bool = False,
     ff_splice: bool | None = None,
 ) -> dict[str, Any]:
-    """Exact `B == 1` dense Gemma-4 cascade: `0 ms SessionSuffixTree -> stateless Gemma4MtpDrafter -> L_q=1`."""
+    """Exact `B == 1` dense Gemma-4 cascade: `0 ms SessionSuffixTree -> stateless Gemma4MtpDrafter -> L_q=1` (`fs-306e`).
+
+    Enforces `L_q <= 8` (`max_draft_k <= 7`, single-pass exact QMV) and SWA ring-wrap safety
+    (`swa_ring_cap >= window_size + max_draft_k`, `1024` for Gemma-4 `window_size=512`), delivering
+    `100%` SHA-256 bit-exact greedy parity with `L_q = 1` vanilla decode across unconstrained prose,
+    code-edit/QA sessions, `llguidance` JSON grammar + FF jump, and `repeat_4gram_breaker`.
+    Supports opt-in zero-copy in-place continuation of a sole surviving slot in a multi-slot rolling
+    cache (`allow_multi_slot_cache=True`, `slot_id=s`, `initial_pending_tok=...`).
+    """
     b_cache = int(cache.get("batch_size", 1))
     if not allow_multi_slot_cache and b_cache != 1:
         raise ValueError(f"run_decode_suffix_mtp_cascade_b1 requires batch_size==1, got {cache.get('batch_size')}")
@@ -1656,8 +1674,11 @@ def run_decode_suffix_mtp_cascade_b1(
         else (2 if (catchup_tracker is not None and mtp_catchup_fn is not None) else 1)
     )
 
+    eff_det_casc = bool(deterministic) or bool(getattr(model, "_deterministic_dispatch", False))
+    if eff_det_casc:
+        suffix_drafter = None
     eff_breaker: MtpCircuitBreaker | None = None
-    if mtp_drafter is not None and enable_mtp_breaker:
+    if mtp_drafter is not None and enable_mtp_breaker and not eff_det_casc:
         if mtp_breaker is not None:
             eff_breaker = mtp_breaker
         elif hasattr(mtp_drafter, "make_circuit_breaker"):
@@ -2510,12 +2531,14 @@ def run_decode_rolling(
     group_size: int = 16,
     temperature: float = 0.0,
     top_p: float = 1.0,
-    seed: int = 42,
+    seed: int | None = 42,
     sort_by_length: bool = True,
     layer15_prefix_split: bool = True,
     max_ff_drain: int = 8,
     tail_ff_max_b: int = 24,  # Case-2 tail forced-token drain; 0 = off (why: comment at the Case-2 gate)
     kv_i8: bool | None = None,
+    kv_sketch_k: int | None = None,
+    kv_sketch_min_seq_len: int | None = None,
     doc_cap_full: int = 0,
     per_doc_grammars: Sequence[Any] | None = None,
     use_ane_ring: bool | str = False,
@@ -2531,7 +2554,24 @@ def run_decode_rolling(
     mtp_drafter_fn: Callable[[], Any | None] | None = None,
     suffix_drafter: SessionSuffixTree | None = None,
     b1_mtp_handoff: bool = True,
+    deterministic: bool = False,
 ) -> dict[str, Any]:
+    """
+    Continuous length-sorted slot-refill rolling GPU (+ optional Async Hybrid ANE+GPU) scheduler:
+      - Wave-0 `50/50` simultaneous `GPU + ANE` bootstrap + background `AsyncHybridPrefillRing` slot refills (`use_ane_ring`)
+      - zero-copy `IOSurface -> Metal KV_i8` ring scatter (`<1 ms` GPU) + `1`-token `LastTok` admission
+      - single-launch causal slice jumping (`forward_ff_jump_slot`) across forced `llguidance` spans (`B <= 8`)
+      - exits forced llguidance FF slots after Layer 14 KV scatter (`layer15_prefix_split`)
+      - batch-drains pure FF runs (`max_ff_drain`) via 14-layer `forward_early14_slot`
+    With the tail drain on (`tail_ff_max_b > 0`, default 24, and `max_ff_drain > 1`), every drain call, the all-forced
+    drains included, takes the batched Early14 linears (`exact=False`), and the SWA ring is raised for the whole call
+    to hold the window plus one drain (1024 for a 512 window), which sets slot-cache memory and FF-jump eligibility
+    and overrides a smaller explicit `swa_ring_cap` (a larger one is kept). `tail_ff_max_b=0` or `max_ff_drain <= 1`
+    keeps the requested ring and the exact path.
+      - avoids `[B, 1, V]` logit writes on greedy steps via `fused_softcap_argmax_bf16` (with NaN `-1` guard)
+      - optional zero-copy GPU pre-mask telemetry (`lse_all`, `H_pre`, `top2_margin`, + `lse_valid` via `uint32` bitmask)
+      - propagates `valid_schemas` directly from live matchers without re-parsing from token 0
+    """
     eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
     eff_decode_fn = (
         _resolve_loop_decode_fn(
@@ -2658,6 +2698,10 @@ def run_decode_rolling(
     }
     if int(max_ff_drain) > 16:
         slot_cache_kwargs["drain_slack"] = int(max_ff_drain)
+    if kv_sketch_k is not None:
+        slot_cache_kwargs["kv_sketch_k"] = int(kv_sketch_k)
+        if kv_sketch_min_seq_len is not None:
+            slot_cache_kwargs["kv_sketch_min_seq_len"] = int(kv_sketch_min_seq_len)
     cache = model.make_slot_cache(prefix_kv, **slot_cache_kwargs)
 
     active_ane_ring = _resolve_or_build_ane_ring(
@@ -2692,8 +2736,12 @@ def run_decode_rolling(
     ff_pad_cap = max(1, max_ff_drain, 32 if enable_ff_jump else 1)
     ff_pad_np = np.zeros((B_slots, ff_pad_cap), dtype=np.int32)
 
+    eff_det_roll = bool(deterministic) or bool(getattr(model, "_deterministic_dispatch", False))
+    if eff_det_roll:
+        suffix_drafter = None
     return_logits = temperature > 0.0
-    rng = np.random.default_rng(seed)
+    eff_roll_seed = 0 if (eff_det_roll and seed is None) else seed
+    rng = np.random.default_rng(eff_roll_seed)
     can_ff_jump = bool(enable_ff_jump and hasattr(model, "forward_ff_jump_slot"))
 
     ff_skipped = 0
@@ -3299,12 +3347,14 @@ def run_decode_rolling(
             ane_thread = threading.Thread(target=_ane_producer, name="fg4-ane-ring-producer", daemon=True)
             ane_thread.start()
 
+            # Wave-0 50/50 simultaneous GPU + ANE bootstrap
             if gpu_boot_k > 0:
                 boot_slots = free_slots[:gpu_boot_k]
                 del free_slots[:gpu_boot_k]
                 _admit_batch(doc_order[:gpu_boot_k], boot_slots)
                 gpu_boot_cohorts = 1
 
+            # Admit the ANE half of Wave-0 so decode starts at full B_slots occupancy
             ane_wave0_target = init_k - gpu_boot_k
             ane_wave0_done = 0
             while ane_wave0_done < ane_wave0_target and not ane_done_producing:
@@ -3313,7 +3363,7 @@ def run_decode_rolling(
                     break
                 if ane_cohorts > prev_cohorts:
                     ane_wave0_done = init_k - len(free_slots) - gpu_boot_k
-            next_doc = N
+            next_doc = N  # All remaining Wave-1+ documents are owned by `_ane_producer`!
         else:
             init_slots = free_slots[:init_k]
             del free_slots[:init_k]
@@ -3430,6 +3480,14 @@ def run_decode_rolling(
                 decode_sec += time.perf_counter() - td0
                 continue
 
+            # Case 2: tail FF drain, on by default (tail_ff_max_b=24; 0 turns it off). With no docs pending and
+            # <= tail_ff_max_b live rows, forced rows are drained through Early14 calls before the decode step, one
+            # call per drain on the batched linears over the raised ring (exact=False; full reach in the docstring).
+            # Drained this way it was faster than no drain on single calls of 16-24 documents on both chips (each
+            # under one MLX version) and with refills on the base M5, where no shape loses on the means; the ring
+            # costs 0.81 GB at 128 slots. Split to one token a call by the wrap guard, or on the exact singleton
+            # linears, it was slower. Evidence, scope and what is owed: the dead-ends registry row for this drain
+            # (apple-silicon-ml-optimizer skill) and docs/benchmarks/m5-gemma-rolling-20261129.json.
             no_pending_docs = (
                 (pending_ane_item is None and ane_done_producing)
                 if active_ane_ring is not None
@@ -3496,6 +3554,8 @@ def run_decode_rolling(
                                 initial_gen_toks=gen_toks[d_sole],
                                 initial_pending_tok=pending_tok,
                                 allow_multi_slot_cache=True,
+                                enable_mtp_breaker=(not eff_det_roll),
+                                deterministic=eff_det_roll,
                             )
                         finally:
                             if suffix_drafter is not None:

@@ -32,7 +32,6 @@ from fast_shared.doc_hygiene import (
     HygieneResult,
     HygieneStatus,
     check_text_hygiene,
-    strip_invisible,
 )
 from fast_shared.croq import (
     BatchGroupConformalRouter,
@@ -66,6 +65,7 @@ DecisionStatus = Literal["ok", "oos", "unusable_ocr"]
 CovarianceMode = Literal["auto", "oas_woodbury", "diag", "full", "none"]
 ScoringMetric = Literal["auto", "cosine", "mahalanobis"]
 OosPolicy = Literal["target_far", "youden", "macro_f1", "f1", "in_scope_quantile"]
+PrototypeDebiasMode = Literal["auto", "eb_woodbury_loo", "woodbury_loo", "none"]
 
 
 
@@ -662,6 +662,104 @@ def fit_oas_precision_fp64(
     )
 
 
+def _compute_sd_loo_woodbury_fp64(
+    res64: np.ndarray,
+    nc_vec: np.ndarray,
+    inv_alpha: float,
+    woodbury_factor64: np.ndarray | None,
+    beta: float,
+    dim: int,
+) -> float:
+    """Exact cancellation-free FP64 rank-1 Woodbury-LOO trace estimate ``S_D_loo``."""
+    n_res = int(res64.shape[0])
+    if n_res == 0:
+        return float(dim)
+    scale_nc = nc_vec / np.maximum(1.0, nc_vec - 1.0)
+    row_norm2 = np.sum(res64 * res64, axis=1)
+    if woodbury_factor64 is not None and woodbury_factor64.shape[0] > 0:
+        rm = res64 @ woodbury_factor64.T
+        q_i = np.maximum(0.0, float(inv_alpha) * row_norm2 - np.sum(rm * rm, axis=1))
+    else:
+        q_i = np.maximum(0.0, float(inv_alpha) * row_norm2)
+    denom = np.maximum(1e-3, 1.0 - float(beta) * q_i)
+    val = float(np.mean(scale_nc * (q_i / denom)))
+    return val if math.isfinite(val) else float(dim)
+
+
+def _compute_sd_loo_dense_fp64(
+    res64: np.ndarray,
+    nc_vec: np.ndarray,
+    prec64: np.ndarray,
+    beta: float,
+    dim: int,
+) -> float:
+    """Exact FP64 rank-1 Sherman-Morrison LOO trace estimate ``S_D_loo`` for dense precision."""
+    n_res = int(res64.shape[0])
+    if n_res == 0:
+        return float(dim)
+    q_i = np.maximum(0.0, np.sum((res64 @ prec64) * res64, axis=1))
+    denom = np.maximum(1e-3, 1.0 - float(beta) * q_i)
+    scale_nc = nc_vec / np.maximum(1.0, nc_vec - 1.0)
+    val = float(np.mean(scale_nc * (q_i / denom)))
+    return val if math.isfinite(val) else float(dim)
+
+
+def _compute_sd_loo_diag_fp64(
+    res64: np.ndarray,
+    nc_vec: np.ndarray,
+    p_diag64: np.ndarray,
+    beta: float,
+    dim: int,
+) -> float:
+    """Exact FP64 coordinate-wise rank-1 LOO trace estimate ``S_D_loo`` for diagonal precision."""
+    n_res = int(res64.shape[0])
+    if n_res == 0:
+        return float(dim)
+    h_ij = (res64 * res64) * p_diag64[None, :]
+    denom = np.maximum(1e-3, 1.0 - float(beta) * h_ij)
+    scale_nc = nc_vec / np.maximum(1.0, nc_vec - 1.0)
+    val = float(np.mean(scale_nc * np.sum(h_ij / denom, axis=1)))
+    return val if math.isfinite(val) else float(dim)
+
+
+def _compute_effective_inv_n(
+    counts: np.ndarray,
+    label_name_weights: np.ndarray | None,
+) -> np.ndarray:
+    """Compute effective centroid estimation-variance multiplier ``I_k = n_k / (n_k + w_nm)^2``."""
+    n_f = np.maximum(counts.astype(np.float64), 1.0)
+    if label_name_weights is None:
+        return 1.0 / n_f
+    w_f = np.maximum(np.asarray(label_name_weights, dtype=np.float64), 0.0)
+    return n_f / ((n_f + w_f) ** 2)
+
+
+def _compute_eb_woodbury_loo_scalars(
+    d_norms: np.ndarray,
+    i_k: np.ndarray,
+    s_d_loo: float,
+    *,
+    s2_min: float = 0.05,
+    s2_max: float = 10.0,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Compute S_D_loo-calibrated EB shrinkage ``alpha_c`` and additive estimation-noise offset."""
+    c_num = int(d_norms.shape[0])
+    i_bar = float(np.mean(i_k))
+    sd_eff = max(1e-6, float(s_d_loo))
+    s2_raw = float(np.sum(d_norms)) / (float(max(1, c_num - 1)) * sd_eff) - i_bar
+    s2 = float(np.clip(s2_raw, float(s2_min), float(s2_max))) if math.isfinite(s2_raw) else float(s2_min)
+
+    alpha_c = s2 / (s2 + i_k)
+    one_m_a = 1.0 - alpha_c
+    # Exact finite-C noise variance multiplier of mu_c^EB = alpha_c * mu_c + (1 - alpha_c) * mu_bar.
+    i_noise = (alpha_c * alpha_c + (2.0 * alpha_c * one_m_a) / float(max(1, c_num))) * i_k + (
+        (one_m_a * one_m_a) / float(max(1, c_num))
+    ) * i_bar
+    delta_i = np.maximum(0.0, float(np.max(i_noise)) - i_noise)
+    d2_offset = delta_i * float(s_d_loo)
+    return s2, alpha_c, d2_offset
+
+
 class FewShotPrototypeRouter:
     """Few-shot 512d MRL INT8 prototype router with multi-signal OOS gate and CROQ union schemas.
 
@@ -677,6 +775,7 @@ class FewShotPrototypeRouter:
         use_int8: bool = True,
         covariance_mode: CovarianceMode = "auto",
         scoring_metric: ScoringMetric = "auto",
+        prototype_debias: PrototypeDebiasMode = "auto",
         cov_shrinkage: float = 0.15,
         energy_temperature: float | None = None,
         croq_alpha: float = 0.05,
@@ -704,6 +803,8 @@ class FewShotPrototypeRouter:
             raise ValueError(f"Unsupported covariance_mode={covariance_mode!r}")
         if scoring_metric not in ("auto", "cosine", "mahalanobis"):
             raise ValueError(f"Unsupported scoring_metric={scoring_metric!r}")
+        if prototype_debias not in ("auto", "eb_woodbury_loo", "woodbury_loo", "none"):
+            raise ValueError(f"Unsupported prototype_debias={prototype_debias!r}")
         if not (0.0 <= float(cov_shrinkage) <= 1.0):
             raise ValueError(f"cov_shrinkage must lie in [0, 1], got {cov_shrinkage!r}")
         if int(max_union_k) < 1:
@@ -734,6 +835,7 @@ class FewShotPrototypeRouter:
         self.use_int8 = bool(use_int8)
         self.covariance_mode: CovarianceMode = covariance_mode
         self.scoring_metric: ScoringMetric = scoring_metric
+        self.prototype_debias: PrototypeDebiasMode = prototype_debias
         self.cov_shrinkage = float(cov_shrinkage)
         self.energy_temperature = float(energy_temperature) if energy_temperature is not None else None
         self.croq_alpha = float(croq_alpha)
@@ -776,6 +878,13 @@ class FewShotPrototypeRouter:
         self.precision_matrix_: np.ndarray | None = None
         self._prec_centroids_: np.ndarray | None = None
         self._centroid_weighted_norms_: np.ndarray | None = None
+        self.resolved_prototype_debias_: Literal["eb_woodbury_loo", "woodbury_loo", "none"] = "none"
+        self.woodbury_s_d_loo_: float | None = None
+        self.centroid_inv_n_: np.ndarray | None = None
+        self.eb_between_var_: float | None = None
+        self.eb_alphas_: np.ndarray | None = None
+        self._d2_debias_offset_: np.ndarray | None = None
+        self._debias_zero_d2_: float | None = None
 
         # Calibrated OOS & CROQ state
         self.temperature_: float = 0.08
@@ -911,6 +1020,7 @@ class FewShotPrototypeRouter:
         sup_means = np.zeros((n_cls, self.dim_), dtype=np.float64)
         mean_centroids = np.zeros((n_cls, self.dim_), dtype=np.float32)
         counts = np.zeros(n_cls, dtype=np.int64)
+        lbl_weights = np.zeros(n_cls, dtype=np.float64)
         for ci, lbl in enumerate(unique_labels):
             cls_vecs = sup_in[y_idx == ci]
             counts[ci] = int(cls_vecs.shape[0])
@@ -923,8 +1033,12 @@ class FewShotPrototypeRouter:
                     self.dim_,
                 )[0]
                 w_nm = float(label_name_weight)
+                if not math.isfinite(w_nm) or w_nm < 0.0:
+                    raise ValueError(f"label_name_weight must be finite and >= 0, got {label_name_weight!r}")
                 sum_v = sum_v + w_nm * nm_v.astype(np.float64)
                 denom += w_nm
+                if w_nm > 0.0:
+                    lbl_weights[ci] = w_nm
             mean_v = (sum_v / max(1e-12, denom)).astype(np.float32)
             mean_centroids[ci] = mean_v
             raw_centroids[ci] = truncate_and_normalize(mean_v, self.dim_)
@@ -942,6 +1056,7 @@ class FewShotPrototypeRouter:
             counts,
             sup_means=sup_means,
             mean_centroids=mean_centroids,
+            label_name_weights=(lbl_weights if bool(np.any(lbl_weights > 0.0)) else None),
         )
         if self.scoring_metric == "cosine":
             self.resolved_scoring_metric_ = "cosine"
@@ -977,6 +1092,9 @@ class FewShotPrototypeRouter:
             "raw_dim": self.raw_dim_,
             "resolved_cov_mode": self.resolved_cov_mode_,
             "resolved_scoring_metric": self.resolved_scoring_metric_,
+            "resolved_prototype_debias": self.resolved_prototype_debias_,
+            "woodbury_s_d_loo": (round(self.woodbury_s_d_loo_, 6) if self.woodbury_s_d_loo_ is not None else None),
+            "eb_between_var": (round(self.eb_between_var_, 6) if self.eb_between_var_ is not None else None),
             "oas_rho": self.oas_rho_,
             "oas_alpha": self.oas_alpha_,
             "precision_nbytes": self.precision_nbytes(),
@@ -1022,6 +1140,7 @@ class FewShotPrototypeRouter:
         *,
         sup_means: np.ndarray | None = None,
         mean_centroids: np.ndarray | None = None,
+        label_name_weights: np.ndarray | None = None,
     ) -> None:
         assert self._eff_centroids_ is not None
         self.precision_diag_ = None
@@ -1034,6 +1153,13 @@ class FewShotPrototypeRouter:
         self.woodbury_factor_ = None
         self._woodbury_cm_ = None
         self._mahal_centroids_ = None
+        self.resolved_prototype_debias_ = "none"
+        self.woodbury_s_d_loo_ = None
+        self.centroid_inv_n_ = None
+        self.eb_between_var_ = None
+        self.eb_alphas_ = None
+        self._d2_debias_offset_ = None
+        self._debias_zero_d2_ = None
 
         if self.covariance_mode == "none":
             self.resolved_cov_mode_ = "none"
@@ -1047,6 +1173,18 @@ class FewShotPrototypeRouter:
         keep_mask = np.isin(y_idx, multi_classes)
         n_res = int(np.sum(keep_mask))
         dof = max(1, n_res - len(multi_classes))
+        nc_vec = counts[y_idx[keep_mask]].astype(np.float64)
+
+        resolved_debias: Literal["eb_woodbury_loo", "woodbury_loo", "none"]
+        if self.prototype_debias == "none" or counts.size < 2:
+            resolved_debias = "none"
+        elif self.prototype_debias == "woodbury_loo":
+            resolved_debias = "woodbury_loo"
+        else:
+            resolved_debias = "eb_woodbury_loo"
+        use_debias = resolved_debias != "none"
+        use_eb = resolved_debias == "eb_woodbury_loo"
+        i_k = _compute_effective_inv_n(counts, label_name_weights)
 
         eff_mode = self.covariance_mode
         if eff_mode == "auto":
@@ -1075,39 +1213,132 @@ class FewShotPrototypeRouter:
                 self.oas_rho_ = float(oas.rho)
                 self.oas_alpha_ = float(oas.alpha)
                 self.woodbury_inv_alpha_ = float(oas.inv_alpha)
-                self._mahal_centroids_ = mahal_c
+                beta_oas = (1.0 - float(oas.rho)) / float(dof) if oas.mode != "isotropic" else 0.0
 
                 if oas.mode in ("oas_woodbury", "isotropic"):
+                    m64 = (
+                        oas.woodbury_factor
+                        if (oas.woodbury_factor is not None and oas.woodbury_factor.shape[0] > 0)
+                        else None
+                    )
                     m32 = (
-                        np.ascontiguousarray(oas.woodbury_factor, dtype=np.float32)
-                        if oas.woodbury_factor is not None
+                        np.ascontiguousarray(m64, dtype=np.float32)
+                        if m64 is not None
                         else np.zeros((0, self.dim_), dtype=np.float32)
                     )
                     self.woodbury_factor_ = m32
                     if m32.shape[0] > 0:
                         cm64 = mahal_c64 @ m32.astype(np.float64).T
-                        self._woodbury_cm_ = np.ascontiguousarray(cm64, dtype=np.float64)
-                        c_norms64 = oas.inv_alpha * np.sum(mahal_c64 * mahal_c64, axis=1) - np.sum(cm64 * cm64, axis=1)
+                        raw_c_norms = np.maximum(
+                            0.0, oas.inv_alpha * np.sum(mahal_c64 * mahal_c64, axis=1) - np.sum(cm64 * cm64, axis=1)
+                        )
                     else:
-                        self._woodbury_cm_ = np.zeros((mahal_c.shape[0], 0), dtype=np.float64)
-                        c_norms64 = oas.inv_alpha * np.sum(mahal_c64 * mahal_c64, axis=1)
-                    self._centroid_weighted_norms_ = np.maximum(0.0, c_norms64).astype(np.float64)
+                        cm64 = np.zeros((mahal_c.shape[0], 0), dtype=np.float64)
+                        raw_c_norms = np.maximum(0.0, oas.inv_alpha * np.sum(mahal_c64 * mahal_c64, axis=1))
+
+                    if use_debias:
+                        s_d_loo = _compute_sd_loo_woodbury_fp64(
+                            res_oas,
+                            nc_vec,
+                            float(oas.inv_alpha),
+                            m64,
+                            beta_oas,
+                            self.dim_,
+                        )
+                        self.resolved_prototype_debias_ = resolved_debias
+                        self.woodbury_s_d_loo_ = s_d_loo
+                        self.centroid_inv_n_ = i_k
+                        self._debias_zero_d2_ = float(np.mean(raw_c_norms)) if raw_c_norms.size > 0 else 0.0
+                        if use_eb:
+                            mu_bar = np.mean(mahal_c64, axis=0, keepdims=True)
+                            delta = mahal_c64 - mu_bar
+                            if cm64.shape[1] > 0:
+                                cm_bar = np.mean(cm64, axis=0, keepdims=True)
+                                cm_delta = cm64 - cm_bar
+                                d_norms = np.maximum(
+                                    0.0,
+                                    oas.inv_alpha * np.sum(delta * delta, axis=1) - np.sum(cm_delta * cm_delta, axis=1),
+                                )
+                            else:
+                                cm_bar = cm64
+                                cm_delta = cm64
+                                d_norms = np.maximum(0.0, oas.inv_alpha * np.sum(delta * delta, axis=1))
+                            s2, alpha_c, d2_off = _compute_eb_woodbury_loo_scalars(d_norms, i_k, s_d_loo)
+                            self.eb_between_var_ = s2
+                            self.eb_alphas_ = alpha_c
+                            eb_c64 = mu_bar + alpha_c[:, None] * delta
+                            if cm64.shape[1] > 0:
+                                eb_cm64 = cm_bar + alpha_c[:, None] * cm_delta
+                                eb_norms64 = np.maximum(
+                                    0.0,
+                                    oas.inv_alpha * np.sum(eb_c64 * eb_c64, axis=1) - np.sum(eb_cm64 * eb_cm64, axis=1),
+                                )
+                            else:
+                                eb_cm64 = cm64
+                                eb_norms64 = np.maximum(0.0, oas.inv_alpha * np.sum(eb_c64 * eb_c64, axis=1))
+                            self._mahal_centroids_ = np.ascontiguousarray(eb_c64, dtype=np.float32)
+                            self._woodbury_cm_ = np.ascontiguousarray(eb_cm64, dtype=np.float64)
+                            self._centroid_weighted_norms_ = eb_norms64.astype(np.float64)
+                            self._d2_debias_offset_ = d2_off
+                        else:
+                            self._mahal_centroids_ = mahal_c
+                            self._woodbury_cm_ = np.ascontiguousarray(cm64, dtype=np.float64)
+                            self._centroid_weighted_norms_ = raw_c_norms.astype(np.float64)
+                            self._d2_debias_offset_ = np.maximum(0.0, (float(np.max(i_k)) - i_k) * s_d_loo)
+                    else:
+                        self._mahal_centroids_ = mahal_c
+                        self._woodbury_cm_ = np.ascontiguousarray(cm64, dtype=np.float64)
+                        self._centroid_weighted_norms_ = raw_c_norms.astype(np.float64)
                     self.resolved_cov_mode_ = "oas_woodbury"
                     return
 
                 assert oas.precision_matrix is not None
-                prec_f32 = np.ascontiguousarray(oas.precision_matrix, dtype=np.float32)
+                prec64 = oas.precision_matrix
+                prec_f32 = np.ascontiguousarray(prec64, dtype=np.float32)
                 self.precision_matrix_ = prec_f32
-                prec_c64 = mahal_c64 @ oas.precision_matrix
-                self._prec_centroids_ = np.ascontiguousarray(prec_c64, dtype=np.float32)
-                self._centroid_weighted_norms_ = np.maximum(
-                    0.0, np.sum(prec_c64 * mahal_c64, axis=1)
-                ).astype(np.float64)
+                prec_c64 = mahal_c64 @ prec64
+                raw_c_norms = np.maximum(0.0, np.sum(prec_c64 * mahal_c64, axis=1))
+                if use_debias:
+                    s_d_loo = _compute_sd_loo_dense_fp64(res_oas, nc_vec, prec64, beta_oas, self.dim_)
+                    self.resolved_prototype_debias_ = resolved_debias
+                    self.woodbury_s_d_loo_ = s_d_loo
+                    self.centroid_inv_n_ = i_k
+                    self._debias_zero_d2_ = float(np.mean(raw_c_norms)) if raw_c_norms.size > 0 else 0.0
+                    if use_eb:
+                        mu_bar = np.mean(mahal_c64, axis=0, keepdims=True)
+                        p_mu_bar = np.mean(prec_c64, axis=0, keepdims=True)
+                        delta = mahal_c64 - mu_bar
+                        p_delta = prec_c64 - p_mu_bar
+                        d_norms = np.maximum(0.0, np.sum(delta * p_delta, axis=1))
+                        s2, alpha_c, d2_off = _compute_eb_woodbury_loo_scalars(d_norms, i_k, s_d_loo)
+                        self.eb_between_var_ = s2
+                        self.eb_alphas_ = alpha_c
+                        eb_c64 = mu_bar + alpha_c[:, None] * delta
+                        p_eb64 = p_mu_bar + alpha_c[:, None] * p_delta
+                        eb_norms64 = np.maximum(0.0, np.sum(eb_c64 * p_eb64, axis=1))
+                        self._mahal_centroids_ = np.ascontiguousarray(eb_c64, dtype=np.float32)
+                        self._prec_centroids_ = np.ascontiguousarray(p_eb64, dtype=np.float32)
+                        self._centroid_weighted_norms_ = eb_norms64.astype(np.float64)
+                        self._d2_debias_offset_ = d2_off
+                    else:
+                        self._mahal_centroids_ = mahal_c
+                        self._prec_centroids_ = np.ascontiguousarray(prec_c64, dtype=np.float32)
+                        self._centroid_weighted_norms_ = raw_c_norms.astype(np.float64)
+                        self._d2_debias_offset_ = np.maximum(0.0, (float(np.max(i_k)) - i_k) * s_d_loo)
+                else:
+                    self._mahal_centroids_ = mahal_c
+                    self._prec_centroids_ = np.ascontiguousarray(prec_c64, dtype=np.float32)
+                    self._centroid_weighted_norms_ = raw_c_norms.astype(np.float64)
                 self.resolved_cov_mode_ = "oas_dense"
                 return
             eff_mode = "diag"
 
         res = (sup_in[keep_mask] - self._eff_centroids_[y_idx[keep_mask]]).astype(np.float64)
+        base_c64 = (
+            mean_centroids.astype(np.float64)
+            if (use_eb and mean_centroids is not None)
+            else self._eff_centroids_.astype(np.float64)
+        )
 
         if eff_mode == "full":
             cov = (res.T @ res) / float(dof)
@@ -1119,10 +1350,42 @@ class FewShotPrototypeRouter:
                 prec = 0.5 * (prec + prec.T)
                 prec_f32 = np.ascontiguousarray(prec, dtype=np.float32)
                 self.precision_matrix_ = prec_f32
-                self._prec_centroids_ = np.ascontiguousarray(self._eff_centroids_ @ prec_f32, dtype=np.float32)
-                self._centroid_weighted_norms_ = np.sum(
-                    self._prec_centroids_ * self._eff_centroids_, axis=1
-                ).astype(np.float32)
+                if use_debias:
+                    beta_full = (1.0 - sh) / float(dof)
+                    s_d_loo = _compute_sd_loo_dense_fp64(res, nc_vec, prec, beta_full, self.dim_)
+                    self.resolved_prototype_debias_ = resolved_debias
+                    self.woodbury_s_d_loo_ = s_d_loo
+                    self.centroid_inv_n_ = i_k
+                    p_base64 = base_c64 @ prec
+                    raw_c_norms = np.maximum(0.0, np.sum(base_c64 * p_base64, axis=1))
+                    self._debias_zero_d2_ = float(np.mean(raw_c_norms)) if raw_c_norms.size > 0 else 0.0
+                    if use_eb:
+                        mu_bar = np.mean(base_c64, axis=0, keepdims=True)
+                        p_mu_bar = np.mean(p_base64, axis=0, keepdims=True)
+                        delta = base_c64 - mu_bar
+                        p_delta = p_base64 - p_mu_bar
+                        d_norms = np.maximum(0.0, np.sum(delta * p_delta, axis=1))
+                        s2, alpha_c, d2_off = _compute_eb_woodbury_loo_scalars(d_norms, i_k, s_d_loo)
+                        self.eb_between_var_ = s2
+                        self.eb_alphas_ = alpha_c
+                        eb_c64 = mu_bar + alpha_c[:, None] * delta
+                        p_eb64 = p_mu_bar + alpha_c[:, None] * p_delta
+                        eb_norms64 = np.maximum(0.0, np.sum(eb_c64 * p_eb64, axis=1))
+                        self._mahal_centroids_ = np.ascontiguousarray(eb_c64, dtype=np.float32)
+                        self._prec_centroids_ = np.ascontiguousarray(p_eb64, dtype=np.float32)
+                        self._centroid_weighted_norms_ = eb_norms64.astype(np.float64)
+                        self._d2_debias_offset_ = d2_off
+                    else:
+                        self._prec_centroids_ = np.ascontiguousarray(self._eff_centroids_ @ prec_f32, dtype=np.float32)
+                        self._centroid_weighted_norms_ = np.sum(
+                            self._prec_centroids_ * self._eff_centroids_, axis=1
+                        ).astype(np.float32)
+                        self._d2_debias_offset_ = np.maximum(0.0, (float(np.max(i_k)) - i_k) * s_d_loo)
+                else:
+                    self._prec_centroids_ = np.ascontiguousarray(self._eff_centroids_ @ prec_f32, dtype=np.float32)
+                    self._centroid_weighted_norms_ = np.sum(
+                        self._prec_centroids_ * self._eff_centroids_, axis=1
+                    ).astype(np.float32)
                 self.resolved_cov_mode_ = "full"
                 return
             except np.linalg.LinAlgError:
@@ -1132,11 +1395,41 @@ class FewShotPrototypeRouter:
         mean_var = max(1e-6, float(np.mean(var)))
         sh = self.cov_shrinkage
         shrunk_var = (1.0 - sh) * var + sh * mean_var + 1e-6
-        p_diag = (1.0 / shrunk_var).astype(np.float32)
+        p_diag64 = 1.0 / shrunk_var
+        p_diag = p_diag64.astype(np.float32)
         self.precision_diag_ = p_diag
-        self._centroid_weighted_norms_ = np.sum(
-            (self._eff_centroids_ * p_diag[None, :]) * self._eff_centroids_, axis=1
-        ).astype(np.float32)
+        if use_debias:
+            beta_diag = (1.0 - sh) / float(dof)
+            s_d_loo = _compute_sd_loo_diag_fp64(res, nc_vec, p_diag64, beta_diag, self.dim_)
+            self.resolved_prototype_debias_ = resolved_debias
+            self.woodbury_s_d_loo_ = s_d_loo
+            self.centroid_inv_n_ = i_k
+            p_base64 = base_c64 * p_diag64[None, :]
+            raw_c_norms = np.maximum(0.0, np.sum(base_c64 * p_base64, axis=1))
+            self._debias_zero_d2_ = float(np.mean(raw_c_norms)) if raw_c_norms.size > 0 else 0.0
+            if use_eb:
+                mu_bar = np.mean(base_c64, axis=0, keepdims=True)
+                p_mu_bar = np.mean(p_base64, axis=0, keepdims=True)
+                delta = base_c64 - mu_bar
+                p_delta = p_base64 - p_mu_bar
+                d_norms = np.maximum(0.0, np.sum(delta * p_delta, axis=1))
+                s2, alpha_c, d2_off = _compute_eb_woodbury_loo_scalars(d_norms, i_k, s_d_loo)
+                self.eb_between_var_ = s2
+                self.eb_alphas_ = alpha_c
+                eb_c64 = mu_bar + alpha_c[:, None] * delta
+                eb_norms64 = np.maximum(0.0, np.sum((eb_c64 * p_diag64[None, :]) * eb_c64, axis=1))
+                self._mahal_centroids_ = np.ascontiguousarray(eb_c64, dtype=np.float32)
+                self._centroid_weighted_norms_ = eb_norms64.astype(np.float64)
+                self._d2_debias_offset_ = d2_off
+            else:
+                self._centroid_weighted_norms_ = np.sum(
+                    (self._eff_centroids_ * p_diag[None, :]) * self._eff_centroids_, axis=1
+                ).astype(np.float32)
+                self._d2_debias_offset_ = np.maximum(0.0, (float(np.max(i_k)) - i_k) * s_d_loo)
+        else:
+            self._centroid_weighted_norms_ = np.sum(
+                (self._eff_centroids_ * p_diag[None, :]) * self._eff_centroids_, axis=1
+            ).astype(np.float32)
         self.resolved_cov_mode_ = "diag"
 
     def _compute_cos_mahal_and_d2(
@@ -1155,6 +1448,7 @@ class FewShotPrototypeRouter:
             c_norms = self._centroid_weighted_norms_
             p_cent = self._prec_centroids_
             w_cm = self._woodbury_cm_
+            d2_off = self._d2_debias_offset_
         else:
             c_i8 = self.centroids_i8_[cand_idx]
             c_sc = self.centroid_scales_f16_[cand_idx]
@@ -1163,6 +1457,7 @@ class FewShotPrototypeRouter:
             c_norms = self._centroid_weighted_norms_[cand_idx] if self._centroid_weighted_norms_ is not None else None
             p_cent = self._prec_centroids_[cand_idx] if self._prec_centroids_ is not None else None
             w_cm = self._woodbury_cm_[cand_idx] if self._woodbury_cm_ is not None else None
+            d2_off = self._d2_debias_offset_[cand_idx] if self._d2_debias_offset_ is not None else None
 
         if self.use_int8:
             q_i8, q_sc = quantize_int8_symmetric(q_trunc)
@@ -1170,6 +1465,7 @@ class FewShotPrototypeRouter:
         else:
             cos_sims = np.ascontiguousarray(q_trunc @ c_eff.T, dtype=np.float32)
 
+        zero_probe: np.ndarray | None = None
         if (
             self.resolved_cov_mode_ == "oas_woodbury"
             and self.woodbury_factor_ is not None
@@ -1181,6 +1477,7 @@ class FewShotPrototypeRouter:
             q64 = q_trunc.astype(np.float64)
             c64 = c_mahal.astype(np.float64)
             q_norm2 = np.sum(q64 * q64, axis=1, keepdims=True)
+            zero_probe = q_norm2
             qc = q64 @ c64.T
             if self.woodbury_factor_.shape[0] > 0:
                 qm = (q_trunc @ self.woodbury_factor_.T).astype(np.float64)
@@ -1190,7 +1487,6 @@ class FewShotPrototypeRouter:
                 q_w = inv_a * q_norm2
                 cross = inv_a * qc
             d2 = np.maximum(0.0, q_w + c_norms[None, :] - 2.0 * cross)
-            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
         elif (
             self.resolved_cov_mode_ == "oas_dense"
             and self.precision_matrix_ is not None
@@ -1200,22 +1496,38 @@ class FewShotPrototypeRouter:
             q64 = q_trunc.astype(np.float64)
             qp = (q_trunc @ self.precision_matrix_).astype(np.float64)
             qq = np.sum(qp * q64, axis=1, keepdims=True)
+            zero_probe = qq
             d2 = np.maximum(0.0, qq + c_norms[None, :] - 2.0 * (q64 @ p_cent.astype(np.float64).T))
-            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
-        elif self.resolved_cov_mode_ == "full" and self.precision_matrix_ is not None and p_cent is not None and c_norms is not None:
+        elif (
+            self.resolved_cov_mode_ == "full"
+            and self.precision_matrix_ is not None
+            and p_cent is not None
+            and c_norms is not None
+        ):
             qp = q_trunc @ self.precision_matrix_
             qq = np.sum(qp * q_trunc, axis=1, keepdims=True)
+            zero_probe = qq
             d2 = np.maximum(0.0, (qq + c_norms[None, :] - 2.0 * (q_trunc @ p_cent.T)).astype(np.float64))
-            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
         elif self.resolved_cov_mode_ == "diag" and self.precision_diag_ is not None and c_norms is not None:
             qp = q_trunc * self.precision_diag_[None, :]
             qq = np.sum(qp * q_trunc, axis=1, keepdims=True)
-            d2 = np.maximum(0.0, (qq + c_norms[None, :] - 2.0 * (qp @ c_eff.T)).astype(np.float64))
-            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
+            zero_probe = qq
+            d2 = np.maximum(0.0, (qq + c_norms[None, :] - 2.0 * (qp @ c_mahal.T)).astype(np.float64))
         else:
             d2 = np.maximum(0.0, 2.0 - 2.0 * cos_sims.astype(np.float64))
             mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
+            return cos_sims, mahal, d2
 
+        if d2_off is not None:
+            # Keep shifted d2 unclamped so pairwise differences (argmax, margin, energy, probs,
+            # and rare-only candidate_labels) remain strictly shift-invariant even when d2_raw < |d2_off|.
+            d2 = d2 + d2_off[None, :]
+            if zero_probe is not None and self._debias_zero_d2_ is not None:
+                zero_mask = zero_probe[:, 0] <= 1e-24
+                if bool(np.any(zero_mask)):
+                    d2[zero_mask, :] = self._debias_zero_d2_
+
+        mahal = np.sqrt(np.maximum(0.0, np.min(d2, axis=1))).astype(np.float64)
         return cos_sims, mahal, d2
 
     def _compute_cos_and_mahal(
@@ -1841,6 +2153,7 @@ __all__ = [
     "HygieneStatus",
     "OasPrecisionModel",
     "OosPolicy",
+    "PrototypeDebiasMode",
     "RoutingDecision",
     "RoutingMode",
     "ScoringMetric",

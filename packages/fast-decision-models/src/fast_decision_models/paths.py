@@ -170,13 +170,9 @@ def ensure_laya_dylib(
         src_root = pkg_home
     else:
         src_root = pkg_checkout
-    # Wheels carry only the runner sources. Write compiled files in the caller's cache.
-    bundled = Path(__file__).resolve().parent
-    if not (src_root / "native" / "laya_ane_runner.mm").is_file() and (bundled / "native" / "laya_ane_runner.mm").is_file():
-        src_root = bundled
     src_mm = src_root / "native" / "laya_ane_runner.mm"
     src_h = src_root / "native" / "laya_ane_runner.h"
-    dylib = (pkg_home if src_root == bundled else src_root) / "build" / "liblaya_ane_runner.dylib"
+    dylib = src_root / "build" / "liblaya_ane_runner.dylib"
 
     if not src_mm.is_file():
         if dylib.is_file() and not force_rebuild:

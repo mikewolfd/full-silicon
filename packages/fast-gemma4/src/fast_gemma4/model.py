@@ -49,10 +49,12 @@ from .kernels import (
     scatter_v_only_i8_slot_precomputed,
     scatter_v_only_slot_precomputed,
 )
-from ._checkpoint import (
+from ._ple_profile import (
     MULTIMODAL_PREFIXES,
+    PLE_TIER_PROFILES,
     is_ple_gate_or_proj_key,
     quantize_q4_0_sym_u32,
+    resolve_ple_tier_profile,
 )
 from .paths import Gemma4Paths, resolve_paths
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
@@ -61,12 +63,16 @@ from fast_shared.suffix_drafter import compute_safe_spec_swa_ring_cap
 
 try:
     from fast_shared.moe_qmv_metal import (
+        compute_mixed_prefill_split,
+        gather_qmm_mixed_prefill,
+        moe_qmv_mixed_switch_glu,
         moe_qmv_uniform_switch_glu,
         supports_moe_qmv_metal,
     )
 except ImportError:
-
-
+    compute_mixed_prefill_split = None  # type: ignore[assignment]
+    gather_qmm_mixed_prefill = None  # type: ignore[assignment]
+    moe_qmv_mixed_switch_glu = None  # type: ignore[assignment]
     moe_qmv_uniform_switch_glu = None  # type: ignore[assignment]
     supports_moe_qmv_metal = None  # type: ignore[assignment]
 
@@ -80,6 +86,42 @@ except ImportError:
     get_or_pack_affine_module_weights = None  # type: ignore[assignment]
     mpp_quantized_linear = None  # type: ignore[assignment]
     should_use_mpp_int8_linear = None  # type: ignore[assignment]
+
+try:
+    import fast_shared.mpp_linear as _mpp_linear_mod
+except ImportError:
+    _mpp_linear_mod = None  # type: ignore[assignment]
+
+
+def _is_mpp_cpu_only() -> bool:
+    if _mpp_linear_mod is not None:
+        return bool(_mpp_linear_mod.is_mpp_cpu_only())
+    return os.environ.get("FAST_SILICON_CPU_ONLY", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _is_mpp_gpu_device() -> bool:
+    if _mpp_linear_mod is not None:
+        return bool(_mpp_linear_mod._is_gpu_default_device())
+    try:
+        dev = mx.default_device()
+        return getattr(dev, "type", dev) == mx.DeviceType.gpu
+    except Exception:
+        return False
+
+
+def _can_dispatch_mpp(x: mx.array) -> bool:
+    if _mpp_linear_mod is not None:
+        return bool(_mpp_linear_mod.can_dispatch_mpp(x))
+    if x.dtype not in (mx.bfloat16, mx.float16):
+        return False
+    if _is_mpp_cpu_only():
+        return False
+    return _is_mpp_gpu_device()
 
 try:
     from fast_shared.hw_check import detect_apple10_d256_force_fused
@@ -98,7 +140,11 @@ def should_force_fused_sdpa(
     sdpa_supports_force_fused: bool = True,
     macos_version: tuple[int, ...] = (26, 2),
 ) -> bool:
-    """Gate SDPA `force_fused=True` strictly to Apple10 (M5+) SWA D=256 prefill (`seq_l >= 128`)."""
+    """Gate SDPA `force_fused=True` strictly to Apple10 (M5+) SWA D=256 prefill (`seq_l >= 128`) (`fs-doqd`).
+
+    Never enabled on Apple9 (M4 Pro regresses on fused SDPA), never on D=512 full-attention layers,
+    and never on decode/short queries (`seq_l < 128`). Supports BF16 and FP16 verified on Base M5.
+    """
     return (
         bool(is_apple10)
         and bool(sdpa_supports_force_fused)
@@ -1178,21 +1224,296 @@ class Gemma4Router:
 
 
 class Gemma4SwitchGLU:
-    """Sparse experts using uniform projections."""
-    def __init__(self, gate_up_proj: _SwitchProj, down_proj: _SwitchProj) -> None:
-        self.gate_up_proj = gate_up_proj
-        self.down_proj = down_proj
-        self._num_experts = int(gate_up_proj.weight.shape[0])
-        self._interm_size = int(gate_up_proj.weight.shape[1]) // 2
-        self._hidden_size = int(down_proj.weight.shape[1])
+    """Sparse MoE SwitchGLU supporting uniform (`_SwitchProj`) and mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64`."""
+
+    def __init__(
+        self,
+        gate_up_proj: _SwitchProj | None = None,
+        down_proj: _SwitchProj | None = None,
+        *,
+        n_hot: int | None = None,
+        num_experts: int | None = None,
+        gate_up_proj_q4: _SwitchProj | None = None,
+        gate_up_proj_q3: _SwitchProj | None = None,
+        down_proj_q4: _SwitchProj | None = None,
+        down_proj_q3: _SwitchProj | None = None,
+    ) -> None:
+        self.gate_up_proj: _SwitchProj | None = gate_up_proj
+        self.down_proj: _SwitchProj | None = down_proj
+        self.gate_up_proj_q4: _SwitchProj | None = None
+        self.gate_up_proj_q3: _SwitchProj | None = None
+        self.down_proj_q4: _SwitchProj | None = None
+        self.down_proj_q3: _SwitchProj | None = None
+        self._mixed_n_hot: int | None = None
+        self._num_experts: int = int(num_experts) if num_experts is not None else 0
+        self._interm_size: int = 0
+        self._hidden_size: int = 0
+
+        if n_hot is not None or any(
+            p is not None for p in (gate_up_proj_q4, gate_up_proj_q3, down_proj_q4, down_proj_q3)
+        ):
+            if gate_up_proj is not None or down_proj is not None:
+                raise ValueError("Cannot mix uniform (gate_up_proj/down_proj) and mixed-bit Q4/Q3 projections")
+            eff_n_hot = (
+                int(n_hot)
+                if n_hot is not None
+                else (int(gate_up_proj_q4.weight.shape[0]) if gate_up_proj_q4 is not None else 0)
+            )
+            self.configure_mixed_bit(
+                n_hot=eff_n_hot,
+                num_experts=num_experts,
+                gate_up_proj_q4=gate_up_proj_q4,
+                gate_up_proj_q3=gate_up_proj_q3,
+                down_proj_q4=down_proj_q4,
+                down_proj_q3=down_proj_q3,
+            )
+        else:
+            if gate_up_proj is None or down_proj is None:
+                raise ValueError("Uniform Gemma4SwitchGLU requires both gate_up_proj and down_proj")
+            self._num_experts = int(gate_up_proj.weight.shape[0])
+            self._interm_size = int(gate_up_proj.weight.shape[1]) // 2
+            self._hidden_size = int(down_proj.weight.shape[1])
+
+    @property
+    def is_mixed_bit(self) -> bool:
+        return self._mixed_n_hot is not None
+
+    @property
+    def n_hot(self) -> int | None:
+        return self._mixed_n_hot
 
     @property
     def num_experts(self) -> int:
         return self._num_experts
 
+    def configure_mixed_bit(
+        self,
+        *,
+        n_hot: int,
+        num_experts: int | None = None,
+        gate_up_proj_q4: _SwitchProj | None = None,
+        gate_up_proj_q3: _SwitchProj | None = None,
+        down_proj_q4: _SwitchProj | None = None,
+        down_proj_q3: _SwitchProj | None = None,
+    ) -> "Gemma4SwitchGLU":
+        """Bind offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` expert projections (`fs-oskt`)."""
+        n_q4 = int(gate_up_proj_q4.weight.shape[0]) if gate_up_proj_q4 is not None else 0
+        n_q3 = int(gate_up_proj_q3.weight.shape[0]) if gate_up_proj_q3 is not None else 0
+        total_e = int(num_experts) if num_experts is not None else (n_q4 + n_q3)
+        n_hot_i = int(n_hot)
+        if not 0 <= n_hot_i <= total_e:
+            raise ValueError(f"Mixed-bit n_hot={n_hot_i} out of bounds for num_experts={total_e}")
+        if total_e <= 0:
+            raise ValueError("Mixed-bit Gemma4SwitchGLU requires at least 1 expert")
+
+        if n_hot_i > 0:
+            if gate_up_proj_q4 is None or down_proj_q4 is None:
+                raise ValueError(f"gate_up_proj_q4 and down_proj_q4 required when n_hot={n_hot_i} > 0")
+            for pname, proj in (("gate_up_proj_q4", gate_up_proj_q4), ("down_proj_q4", down_proj_q4)):
+                if (
+                    not proj.is_quantized
+                    or proj.mode != "affine"
+                    or int(proj.bits) != 4
+                    or int(proj.group_size) != 64
+                    or proj.biases is None
+                ):
+                    raise ValueError(
+                        f"{pname} must be affine Q4_g64 with biases, got mode={proj.mode!r}, bits={proj.bits}, gs={proj.group_size}"
+                    )
+                if int(proj.weight.shape[0]) != n_hot_i:
+                    raise ValueError(f"{pname} has {int(proj.weight.shape[0])} experts, expected n_hot={n_hot_i}")
+            if int(gate_up_proj_q4.weight.shape[1]) % 2 != 0:
+                raise ValueError(f"gate_up_proj_q4 output dim must be even, got {gate_up_proj_q4.weight.shape}")
+        else:
+            gate_up_proj_q4 = None
+            down_proj_q4 = None
+
+        n_cold = total_e - n_hot_i
+        if n_cold > 0:
+            if gate_up_proj_q3 is None or down_proj_q3 is None:
+                raise ValueError(f"gate_up_proj_q3 and down_proj_q3 required when n_hot={n_hot_i} < {total_e}")
+            for pname, proj in (("gate_up_proj_q3", gate_up_proj_q3), ("down_proj_q3", down_proj_q3)):
+                if (
+                    not proj.is_quantized
+                    or proj.mode != "affine"
+                    or int(proj.bits) != 3
+                    or int(proj.group_size) != 64
+                    or proj.biases is None
+                ):
+                    raise ValueError(
+                        f"{pname} must be affine Q3_g64 with biases, got mode={proj.mode!r}, bits={proj.bits}, gs={proj.group_size}"
+                    )
+                if int(proj.weight.shape[0]) != n_cold:
+                    raise ValueError(f"{pname} has {int(proj.weight.shape[0])} experts, expected {n_cold}")
+            if int(gate_up_proj_q3.weight.shape[1]) % 2 != 0:
+                raise ValueError(f"gate_up_proj_q3 output dim must be even, got {gate_up_proj_q3.weight.shape}")
+        else:
+            gate_up_proj_q3 = None
+            down_proj_q3 = None
+
+        gu_ref = gate_up_proj_q4 if gate_up_proj_q4 is not None else gate_up_proj_q3
+        dn_ref = down_proj_q4 if down_proj_q4 is not None else down_proj_q3
+        assert gu_ref is not None and dn_ref is not None and gu_ref.scales is not None
+        interm_dim = int(gu_ref.weight.shape[1]) // 2
+        hidden_dim = int(gu_ref.scales.shape[2]) * 64
+        if gate_up_proj_q4 is not None and gate_up_proj_q3 is not None:
+            assert gate_up_proj_q3.scales is not None and down_proj_q4 is not None and down_proj_q3 is not None
+            if (
+                int(gate_up_proj_q3.weight.shape[1]) // 2 != interm_dim
+                or int(gate_up_proj_q3.scales.shape[2]) * 64 != hidden_dim
+                or int(down_proj_q4.weight.shape[1]) != hidden_dim
+                or int(down_proj_q3.weight.shape[1]) != hidden_dim
+            ):
+                raise ValueError("Mismatched Q4/Q3 expert projection dimensions in Gemma4SwitchGLU")
+
+        self.gate_up_proj = None
+        self.down_proj = None
+        self.gate_up_proj_q4 = gate_up_proj_q4
+        self.gate_up_proj_q3 = gate_up_proj_q3
+        self.down_proj_q4 = down_proj_q4
+        self.down_proj_q3 = down_proj_q3
+        self._mixed_n_hot = n_hot_i
+        self._num_experts = total_e
+        self._interm_size = interm_dim
+        self._hidden_size = hidden_dim
+        return self
+
+    def _mixed_tuples(
+        self,
+    ) -> tuple[
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+    ]:
+        h_gu = (
+            (self.gate_up_proj_q4.weight, self.gate_up_proj_q4.scales, self.gate_up_proj_q4.biases)
+            if self.gate_up_proj_q4 is not None
+            and self.gate_up_proj_q4.scales is not None
+            and self.gate_up_proj_q4.biases is not None
+            else None
+        )
+        c_gu = (
+            (self.gate_up_proj_q3.weight, self.gate_up_proj_q3.scales, self.gate_up_proj_q3.biases)
+            if self.gate_up_proj_q3 is not None
+            and self.gate_up_proj_q3.scales is not None
+            and self.gate_up_proj_q3.biases is not None
+            else None
+        )
+        h_dn = (
+            (self.down_proj_q4.weight, self.down_proj_q4.scales, self.down_proj_q4.biases)
+            if self.down_proj_q4 is not None
+            and self.down_proj_q4.scales is not None
+            and self.down_proj_q4.biases is not None
+            else None
+        )
+        c_dn = (
+            (self.down_proj_q3.weight, self.down_proj_q3.scales, self.down_proj_q3.biases)
+            if self.down_proj_q3 is not None
+            and self.down_proj_q3.scales is not None
+            and self.down_proj_q3.biases is not None
+            else None
+        )
+        return h_gu, c_gu, h_dn, c_dn
+
     def parameters(self) -> list[Any]:
+        if self._mixed_n_hot is not None:
+            return [
+                p.parameters()
+                for p in (
+                    self.gate_up_proj_q4,
+                    self.gate_up_proj_q3,
+                    self.down_proj_q4,
+                    self.down_proj_q3,
+                )
+                if p is not None
+            ]
         assert self.gate_up_proj is not None and self.down_proj is not None
         return [self.gate_up_proj.parameters(), self.down_proj.parameters()]
+
+    def _forward_mixed_tokens(
+        self,
+        x: mx.array,
+        top_k_indices: mx.array,
+        top_k_weights: mx.array,
+        *,
+        singleton: bool = False,
+    ) -> mx.array:
+        assert self._mixed_n_hot is not None
+        orig_idx_shape = top_k_indices.shape
+        k_top = int(orig_idx_shape[-1])
+        in_dim = int(x.shape[-1])
+        m_tokens = int(x.size // in_dim) if in_dim > 0 else 0
+        m_tasks = m_tokens * k_top
+        if m_tasks == 0:
+            return mx.zeros((*orig_idx_shape[:-1], in_dim), dtype=x.dtype)
+
+        h_gu, c_gu, h_dn, c_dn = self._mixed_tuples()
+        if not singleton and moe_qmv_mixed_switch_glu is not None:
+            y = moe_qmv_mixed_switch_glu(
+                mx.contiguous(x).reshape((m_tokens, in_dim)),
+                *(h_gu if h_gu is not None else (None, None, None)),
+                *(c_gu if c_gu is not None else (None, None, None)),
+                *(h_dn if h_dn is not None else (None, None, None)),
+                *(c_dn if c_dn is not None else (None, None, None)),
+                top_k_indices.reshape((m_tokens, k_top)),
+                n_hot=self._mixed_n_hot,
+                k_dim=in_dim,
+                interm_dim=self._interm_size,
+                act="geglu",
+            ).reshape((*orig_idx_shape, in_dim))
+            return (
+                mx.expand_dims(top_k_weights.astype(mx.float32), -1) * y.astype(mx.float32)  # guard: allow-fp32
+            ).sum(axis=-2).astype(y.dtype)
+
+        if gather_qmm_mixed_prefill is None:
+            raise RuntimeError("fast_shared.moe_qmv_metal is required for mixed-bit Gemma4SwitchGLU")
+
+        x_flat = mx.contiguous(x).reshape((m_tokens, in_dim))
+        flat_experts = top_k_indices.reshape((-1,)).astype(mx.uint32)
+        order = mx.argsort(flat_experts)
+        inv_order = mx.argsort(order)
+        rhs_indices = flat_experts[order]
+        lhs_indices = (order // k_top).astype(mx.uint32)
+        split = (
+            compute_mixed_prefill_split(rhs_indices, self._mixed_n_hot)
+            if compute_mixed_prefill_split is not None
+            and 0 < self._mixed_n_hot < self._num_experts
+            else None
+        )
+
+        gu = gather_qmm_mixed_prefill(
+            x_flat,
+            rhs_indices,
+            lhs_indices,
+            hot_tuple=h_gu,
+            cold_tuple=c_gu,
+            n_hot=self._mixed_n_hot,
+            num_experts=self._num_experts,
+            n_dim=2 * self._interm_size,
+            split=split,
+        )
+        if mx.default_device() == mx.gpu:
+            act = fused_geglu_split(gu)
+        else:
+            g, u = mx.split(gu, 2, axis=-1)
+            act = (nn.gelu_approx(g.astype(mx.float32)) * u.astype(mx.float32)).astype(gu.dtype)  # guard: allow-fp32
+        down_lhs = mx.arange(m_tasks, dtype=mx.uint32)
+        y_sorted = gather_qmm_mixed_prefill(
+            act,
+            rhs_indices,
+            down_lhs,
+            hot_tuple=h_dn,
+            cold_tuple=c_dn,
+            n_hot=self._mixed_n_hot,
+            num_experts=self._num_experts,
+            n_dim=in_dim,
+            split=split,
+        )
+        y = y_sorted[inv_order].reshape((*orig_idx_shape, in_dim))
+        return (
+            mx.expand_dims(top_k_weights.astype(mx.float32), -1) * y.astype(mx.float32)  # guard: allow-fp32
+        ).sum(axis=-2).astype(y.dtype)
 
     def _forward_tokens(
         self,
@@ -1202,6 +1523,8 @@ class Gemma4SwitchGLU:
         *,
         singleton: bool = False,
     ) -> mx.array:
+        if self._mixed_n_hot is not None:
+            return self._forward_mixed_tokens(x, top_k_indices, top_k_weights, singleton=singleton)
 
         assert self.gate_up_proj is not None and self.down_proj is not None
         orig_idx_shape = top_k_indices.shape
@@ -1316,6 +1639,106 @@ class Gemma4SwitchGLU:
         return self._forward_tokens(x, top_k_indices, top_k_weights, singleton=singleton)
 
 
+def _try_load_mixed_moe_experts(
+    raw: dict[str, mx.array],
+    lp: str,
+    qcfg: dict[str, Any],
+    dtype: mx.Dtype,
+    *,
+    hidden_size: int,
+    moe_interm: int,
+    num_experts: int,
+) -> Gemma4SwitchGLU | None:
+    """Detect and load offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` MoE expert tensors."""
+    mixed_suffixes = (
+        "gate_up_proj_q4",
+        "gate_up_proj_q3",
+        "gate_proj_q4",
+        "up_proj_q4",
+        "gate_proj_q3",
+        "up_proj_q3",
+        "down_proj_q4",
+        "down_proj_q3",
+    )
+    matched_prefix: str | None = None
+    for cand_pfx in (f"{lp}.experts.switch_glu", f"{lp}.experts"):
+        if any(f"{cand_pfx}.{s}.weight" in raw for s in mixed_suffixes) or f"{cand_pfx}.n_hot" in raw:
+            matched_prefix = cand_pfx
+            break
+    if matched_prefix is None:
+        return None
+
+    for legacy in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+        if f"{matched_prefix}.{legacy}.weight" in raw:
+            raise ValueError(f"Conflicting uniform and mixed-bit MoE expert weights under {matched_prefix}")
+
+    def _load_opt_proj(proj_name: str, expected_in_f: int, expected_bits: int) -> _SwitchProj | None:
+        key_pfx = f"{matched_prefix}.{proj_name}"
+        w_key = f"{key_pfx}.weight"
+        if w_key not in raw:
+            return None
+        if int(raw[w_key].shape[0]) == 0:
+            return None
+        proj = _load_3d_switch_proj(raw, key_pfx, qcfg, dtype, expected_in_f=expected_in_f)
+        if not proj.is_quantized or proj.mode != "affine" or int(proj.bits) != expected_bits or int(proj.group_size) != 64:
+            raise ValueError(
+                f"{key_pfx} must be affine Q{expected_bits}_g64, got mode={proj.mode!r}, bits={proj.bits}, gs={proj.group_size}"
+            )
+        return proj
+
+    def _load_opt_gu(suffix: str, expected_bits: int) -> _SwitchProj | None:
+        fused = _load_opt_proj(f"gate_up_proj{suffix}", hidden_size, expected_bits)
+        g_p = _load_opt_proj(f"gate_proj{suffix}", hidden_size, expected_bits)
+        u_p = _load_opt_proj(f"up_proj{suffix}", hidden_size, expected_bits)
+        if fused is not None and (g_p is not None or u_p is not None):
+            raise ValueError(f"Conflicting fused and split mixed-bit {suffix} projections under {matched_prefix}")
+        if fused is not None:
+            return fused
+        if (g_p is None) != (u_p is None):
+            raise ValueError(f"Both gate_proj{suffix} and up_proj{suffix} are required under {matched_prefix}")
+        if g_p is not None and u_p is not None:
+            return _concat_switch_projs(g_p, u_p)
+        return None
+
+    gu_q4 = _load_opt_gu("_q4", 4)
+    dn_q4 = _load_opt_proj("down_proj_q4", moe_interm, 4)
+    gu_q3 = _load_opt_gu("_q3", 3)
+    dn_q3 = _load_opt_proj("down_proj_q3", moe_interm, 3)
+
+    if (gu_q4 is None) != (dn_q4 is None):
+        raise ValueError(f"{matched_prefix}: gate_up_proj_q4 and down_proj_q4 must be present together")
+    if (gu_q3 is None) != (dn_q3 is None):
+        raise ValueError(f"{matched_prefix}: gate_up_proj_q3 and down_proj_q3 must be present together")
+    if gu_q4 is None and gu_q3 is None:
+        raise ValueError(f"{matched_prefix}: missing mixed-bit MoE expert weights")
+
+    n_q4 = int(gu_q4.weight.shape[0]) if gu_q4 is not None else 0
+    n_q3 = int(gu_q3.weight.shape[0]) if gu_q3 is not None else 0
+    total_e = n_q4 + n_q3
+    if num_experts > 0 and total_e != int(num_experts):
+        raise ValueError(
+            f"{matched_prefix}: mixed-bit expert counts Q4({n_q4}) + Q3({n_q3}) != num_experts({num_experts})"
+        )
+
+    n_hot_key = f"{matched_prefix}.n_hot"
+    if n_hot_key in raw:
+        n_hot_arr = raw[n_hot_key]
+        if int(n_hot_arr.size) != 1:
+            raise ValueError(f"{n_hot_key} must be scalar/1-element, got {n_hot_arr.shape}")
+        n_hot_val = int(n_hot_arr.reshape(-1)[0].item())  # guard: allow-eval
+        if n_hot_val != n_q4:
+            raise ValueError(f"{n_hot_key}={n_hot_val} != Q4 expert count {n_q4}")
+
+    return Gemma4SwitchGLU(
+        n_hot=n_q4,
+        num_experts=total_e,
+        gate_up_proj_q4=gu_q4,
+        gate_up_proj_q3=gu_q3,
+        down_proj_q4=dn_q4,
+        down_proj_q3=dn_q3,
+    )
+
+
 def _load_moe_experts(
     raw: dict[str, mx.array],
     lp: str,
@@ -1326,6 +1749,17 @@ def _load_moe_experts(
     moe_interm: int,
     num_experts: int,
 ) -> Gemma4SwitchGLU:
+    mixed = _try_load_mixed_moe_experts(
+        raw,
+        lp,
+        qcfg,
+        dtype,
+        hidden_size=hidden_size,
+        moe_interm=moe_interm,
+        num_experts=num_experts,
+    )
+    if mixed is not None:
+        return mixed
 
     sg_gate = f"{lp}.experts.switch_glu.gate_proj"
     sg_up = f"{lp}.experts.switch_glu.up_proj"
@@ -1368,13 +1802,46 @@ def _load_moe_experts(
         )
         return _SwitchProj(w_st, s_st, b_st, group_size=gs, bits=bits, mode=mode)
 
+    # Detect contiguous per-expert mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` layout
     if f"{lp}.experts.0.gate_proj.scales" in raw:
         per_specs = [
             _resolve_quant_spec(raw, f"{lp}.experts.{e}.gate_proj", qcfg, expected_in_f=hidden_size)
             for e in range(e_cnt)
         ]
         if len(set(per_specs)) > 1:
-            raise ValueError("Use the same quantization for every expert in a layer.")
+            q4_ids = [e for e, sp in enumerate(per_specs) if sp == (4, 64, "affine")]
+            q3_ids = [e for e, sp in enumerate(per_specs) if sp == (3, 64, "affine")]
+            if q4_ids == list(range(len(q4_ids))) and q3_ids == list(range(len(q4_ids), e_cnt)):
+                n_hot_e = len(q4_ids)
+                gu_q4 = (
+                    _concat_switch_projs(
+                        _stack_expert_subset("gate_proj", hidden_size, q4_ids),
+                        _stack_expert_subset("up_proj", hidden_size, q4_ids),
+                    )
+                    if q4_ids
+                    else None
+                )
+                dn_q4 = _stack_expert_subset("down_proj", moe_interm, q4_ids) if q4_ids else None
+                gu_q3 = (
+                    _concat_switch_projs(
+                        _stack_expert_subset("gate_proj", hidden_size, q3_ids),
+                        _stack_expert_subset("up_proj", hidden_size, q3_ids),
+                    )
+                    if q3_ids
+                    else None
+                )
+                dn_q3 = _stack_expert_subset("down_proj", moe_interm, q3_ids) if q3_ids else None
+                return Gemma4SwitchGLU(
+                    n_hot=n_hot_e,
+                    num_experts=e_cnt,
+                    gate_up_proj_q4=gu_q4,
+                    gate_up_proj_q3=gu_q3,
+                    down_proj_q4=dn_q4,
+                    down_proj_q3=dn_q3,
+                )
+            raise ValueError(
+                f"Per-expert mixed quantization under {lp}.experts must be contiguous [0..n_hot) Q4_g64 + [n_hot..E) Q3_g64"
+            )
 
     all_ids = list(range(e_cnt))
     p_g = _stack_expert_subset("gate_proj", hidden_size, all_ids)
@@ -1439,6 +1906,30 @@ def _resolve_gemma4_base_prefix(keys: Iterable[str]) -> str:
         ):
             has_mlm = True
     return "model.language_model" if has_mlm else "model"
+
+
+def _allowed_gemma4_overlay_stems(
+    layer_idx: int,
+    *,
+    first_kv_shared: int,
+    has_moe_layer: bool,
+) -> set[str]:
+    lpx = f"layers.{layer_idx}"
+    attn_in = "self_attn.q_proj" if layer_idx >= first_kv_shared else "self_attn.qkv_proj"
+    allowed = {
+        f"{lpx}.{attn_in}",
+        f"{lpx}.self_attn.o_proj",
+        f"{lpx}.mlp.gate_up_proj",
+        f"{lpx}.mlp.down_proj",
+    }
+    if has_moe_layer:
+        allowed.update(
+            (
+                f"{lpx}.mlp.switch_mlp.gate_up_proj",
+                f"{lpx}.mlp.switch_mlp.down_proj",
+            )
+        )
+    return allowed
 
 
 def _fuse_linears(mods: Sequence[nn.Module], dtype: mx.Dtype) -> nn.Module:
@@ -1554,7 +2045,14 @@ def _compute_previous_kvs(layer_types: Sequence[str], num_kv_shared: int) -> lis
 
 
 class _TieredQuantizedEmbedding(nn.Module):
-    """Multi-tier GPU-resident PLE table with EarlyExit14-invariant zero-copy slot permutation."""
+    """Multi-tier GPU-resident PLE table with EarlyExit14-invariant zero-copy slot permutation (`fs-w6xi`).
+
+    Stores `N >= 1` contiguous `nn.QuantizedEmbedding` tiers (e.g. `head` Q6-g64 + `mid` Q4-g64 +
+    `tail` Q3/Q2-g64 with FP16 group scales/biases). `__call__` performs only `mx.concatenate` across
+    tiers with zero runtime gather/scatter/transpose copies; consumer layers index their permuted slot
+    via `model._layer_idx_mx[orig_layer]`. Layers `0..unpermuted_prefix_layers-1` stay strictly
+    contiguous and unpermuted inside `self.head` so `EarlyExit14` and ANE export remain bit-exact.
+    """
 
     def __init__(
         self,
@@ -1711,7 +2209,12 @@ class _TieredQuantizedEmbedding(nn.Module):
 
 
 class _SplitQuantizedEmbedding(_TieredQuantizedEmbedding):
-    """Asymmetric 2-tier GPU-resident split PLE table (`L0..split-1` I8-g64 + `Lsplit..end` Q3/Q4-g64,."""
+    """Asymmetric 2-tier GPU-resident split PLE table (`L0..split-1` I8-g64 + `Lsplit..end` Q3/Q4-g64, `fs-ih24`).
+
+    Saves 500-660 MiB vs uniform INT8 (2.74-2.90 GiB vs BF16 on Gemma-4-E2B) while keeping
+    EarlyExit14 (`L0..first_kv_shared-2`) strictly inside the high-precision head slice with
+    zero CPU syncs and zero `np.memmap` SSD page faults.
+    """
 
     def __init__(
         self,
@@ -1774,6 +2277,182 @@ def _chunk_safe_for_fp16(row_src: mx.array) -> bool:
     return bool(all_fin.item()) and float(max_abs.item()) <= _FP16_SCALE_MAX_ABS
 
 
+def _build_tiered_ple_from_raw(
+    raw: dict[str, mx.array],
+    ple_prefix: str,
+    qcfg: dict[str, Any],
+    act_dtype: mx.Dtype,
+    *,
+    tier_spec: dict[str, Any],
+    num_layers: int,
+    ple_dim: int,
+    chunk_rows: int = 16384,
+) -> _TieredQuantizedEmbedding:
+    """Stream-permute and quantize inline PLE weights into zero-copy `_TieredQuantizedEmbedding`."""
+    w_key = f"{ple_prefix}.weight"
+    s_key = f"{ple_prefix}.scales"
+    b_key = f"{ple_prefix}.biases"
+    total_cols = int(num_layers) * int(ple_dim)
+    has_scales = s_key in raw
+    src_bits, src_gs, src_mode = (
+        _resolve_quant_spec(raw, ple_prefix, qcfg, expected_in_f=total_cols) if has_scales else (0, 0, "")
+    )
+    vocab_rows = int(raw[w_key].shape[0])
+    gs = int(tier_spec["group_size"])
+    sd_name = str(tier_spec.get("scale_dtype", "float16")).strip().lower()
+    quant_in_dtype = mx.float16 if sd_name in ("float16", "f16", "fp16") else act_dtype
+
+    tiers_info = list(tier_spec["tiers"])
+    tier_idx_mx = [mx.array(list(t["layers"]), dtype=mx.int32) for t in tiers_info]
+
+    while True:
+        tier_w_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+        tier_s_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+        tier_b_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+        fp16_overflow = False
+
+        for r0 in range(0, vocab_rows, chunk_rows):
+            r1 = min(vocab_rows, r0 + chunk_rows)
+            if has_scales:
+                sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
+                bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
+                row_src = mx.dequantize(
+                    raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
+                )
+            else:
+                row_src = raw[w_key][r0:r1]
+            if quant_in_dtype == mx.float16 and not _chunk_safe_for_fp16(row_src):
+                fp16_overflow = True
+                break
+            row_c = row_src.astype(quant_in_dtype)
+            row_3d = row_c.reshape(r1 - r0, int(num_layers), int(ple_dim))
+            to_eval: list[mx.array] = []
+            for t_i, t_info in enumerate(tiers_info):
+                sub_c = row_3d[:, tier_idx_mx[t_i], :].reshape(r1 - r0, int(t_info["cols"]))
+                tw, ts, tb = mx.quantize(sub_c, group_size=gs, bits=int(t_info["bits"]), mode="affine")
+                tier_w_parts[t_i].append(tw)
+                tier_s_parts[t_i].append(ts)
+                tier_b_parts[t_i].append(tb)
+                to_eval.extend((tw, ts, tb))
+            mx.eval(*to_eval)  # guard: allow-eval
+
+        if fp16_overflow:
+            quant_in_dtype = act_dtype
+            continue
+        break
+
+    tier_mods: list[nn.QuantizedEmbedding] = []
+    tier_names: list[str] = []
+    for t_i, t_info in enumerate(tiers_info):
+        emb = nn.QuantizedEmbedding(
+            vocab_rows,
+            int(t_info["cols"]),
+            group_size=gs,
+            bits=int(t_info["bits"]),
+            mode="affine",
+        )
+        emb.weight = mx.concatenate(tier_w_parts[t_i], axis=0)
+        emb.scales = mx.concatenate(tier_s_parts[t_i], axis=0)
+        emb.biases = mx.concatenate(tier_b_parts[t_i], axis=0)
+        tier_mods.append(emb)
+        tier_names.append(str(t_info["name"]))
+    mx.eval(*[m.parameters() for m in tier_mods])  # guard: allow-eval
+    return _TieredQuantizedEmbedding(
+        tier_mods,
+        layer_order=tier_spec["layer_order"],
+        ple_dim=int(ple_dim),
+        head_cols=int(tiers_info[0]["cols"]),
+        out_dtype=act_dtype,
+        profile=str(tier_spec.get("profile", "custom")),
+        tier_names=tier_names,
+    )
+
+
+def _build_split_ple_from_raw(
+    raw: dict[str, mx.array],
+    ple_prefix: str,
+    qcfg: dict[str, Any],
+    act_dtype: mx.Dtype,
+    *,
+    split_cols: int,
+    total_cols: int,
+    head_bits: int = 8,
+    tail_bits: int = 4,
+    group_size: int = 64,
+    chunk_rows: int = 16384,
+    scale_dtype: str | mx.Dtype = "float16",
+) -> _SplitQuantizedEmbedding:
+    """Chunk-quantize an existing inline PLE table into GPU-resident `_SplitQuantizedEmbedding`.
+
+    Defaults to `scale_dtype="float16"` (`0` extra bytes, `-30.9%` 4dom KL on Gemma-4 split PLE)
+    when `max(|row_c|) <= 32768.0`, falling back automatically to `act_dtype` (`bfloat16`) if any
+    chunk exceeds the FP16 safe range.
+    """
+    w_key = f"{ple_prefix}.weight"
+    s_key = f"{ple_prefix}.scales"
+    b_key = f"{ple_prefix}.biases"
+    has_scales = s_key in raw
+    src_bits, src_gs, src_mode = (
+        _resolve_quant_spec(raw, ple_prefix, qcfg, expected_in_f=total_cols) if has_scales else (0, 0, "")
+    )
+    vocab_rows = int(raw[w_key].shape[0])
+    tail_cols = total_cols - split_cols
+    want_fp16 = (scale_dtype == mx.float16) or (
+        isinstance(scale_dtype, str) and scale_dtype.strip().lower() in ("float16", "f16", "fp16")
+    )
+    quant_in_dtype = mx.float16 if want_fp16 else act_dtype
+
+    while True:
+        hw_parts: list[mx.array] = []
+        hs_parts: list[mx.array] = []
+        hb_parts: list[mx.array] = []
+        tw_parts: list[mx.array] = []
+        ts_parts: list[mx.array] = []
+        tb_parts: list[mx.array] = []
+        fp16_overflow = False
+
+        for r0 in range(0, vocab_rows, chunk_rows):
+            r1 = min(vocab_rows, r0 + chunk_rows)
+            if has_scales:
+                sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
+                bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
+                row_src = mx.dequantize(
+                    raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
+                )
+            else:
+                row_src = raw[w_key][r0:r1]
+            if quant_in_dtype == mx.float16 and not _chunk_safe_for_fp16(row_src):
+                fp16_overflow = True
+                break
+            row_c = row_src.astype(quant_in_dtype)
+            hw, hs, hb = mx.quantize(row_c[:, :split_cols], group_size=group_size, bits=head_bits, mode="affine")
+            tw, ts, tb = mx.quantize(row_c[:, split_cols:], group_size=group_size, bits=tail_bits, mode="affine")
+            mx.eval(hw, hs, hb, tw, ts, tb)  # guard: allow-eval
+            hw_parts.append(hw)
+            hs_parts.append(hs)
+            hb_parts.append(hb)
+            tw_parts.append(tw)
+            ts_parts.append(ts)
+            tb_parts.append(tb)
+
+        if fp16_overflow:
+            quant_in_dtype = act_dtype
+            continue
+        break
+
+    head_emb = nn.QuantizedEmbedding(vocab_rows, split_cols, group_size=group_size, bits=head_bits, mode="affine")
+    head_emb.weight = mx.concatenate(hw_parts, axis=0)
+    head_emb.scales = mx.concatenate(hs_parts, axis=0)
+    head_emb.biases = mx.concatenate(hb_parts, axis=0)
+
+    tail_emb = nn.QuantizedEmbedding(vocab_rows, tail_cols, group_size=group_size, bits=tail_bits, mode="affine")
+    tail_emb.weight = mx.concatenate(tw_parts, axis=0)
+    tail_emb.scales = mx.concatenate(ts_parts, axis=0)
+    tail_emb.biases = mx.concatenate(tb_parts, axis=0)
+    mx.eval(head_emb.parameters(), tail_emb.parameters())  # guard: allow-eval
+    return _SplitQuantizedEmbedding(head_emb, tail_emb, head_cols=split_cols, out_dtype=act_dtype)
+
+
 class FastGemma4Model:
     """
     Standalone hardware-limit Gemma-4 E2B/E4B/12B/26B-A4B/31B runner for Apple Silicon (M4 / M5+):
@@ -1799,10 +2478,15 @@ class FastGemma4Model:
         kv_i8: bool | str = "auto",
         ple_mmap: bool | str = "auto",
         ple_profile: str = "auto",
+        ple_asym_bits: int | None = None,
+        ple_tier_profile: str | None = None,
         vec4_reduce: bool = True,
         mpp_m32_cutoff: int = 96,
         use_fused_softcap_argmax: bool = True,
         allow_mpp_on_apple10: bool = False,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
     ) -> None:
         if mlp_dtype not in ("auto", "bfloat16", "quantized"):
             raise ValueError(f"Unsupported mlp_dtype={mlp_dtype!r}")
@@ -1815,6 +2499,21 @@ class FastGemma4Model:
         ple_profile_norm = str(ple_profile or "auto").strip().lower()
         if ple_profile_norm not in ("auto", "interactive", "throughput"):
             raise ValueError(f"Unsupported ple_profile={ple_profile!r}")
+        if ple_asym_bits is not None and int(ple_asym_bits) not in (3, 4):
+            raise ValueError(f"Unsupported ple_asym_bits={ple_asym_bits!r}; expected None, 3, or 4")
+        raw_tier_prof = (
+            os.environ.get("FAST_GEMMA4_PLE_TIER_PROFILE", "").strip()
+            if ple_tier_profile is None
+            else str(ple_tier_profile).strip()
+        )
+        tier_prof_norm = raw_tier_prof.lower() if raw_tier_prof else ""
+        if tier_prof_norm in ("", "off", "none", "false", "0"):
+            eff_tier_profile: str | None = None
+        elif tier_prof_norm in ("auto", *PLE_TIER_PROFILES.keys()):
+            eff_tier_profile = tier_prof_norm
+        else:
+            valid_tp = ", ".join(sorted(("auto", "off", *PLE_TIER_PROFILES.keys())))
+            raise ValueError(f"Unsupported ple_tier_profile={raw_tier_prof!r}; expected one of: {valid_tp}")
         if vocab_out is not None and int(vocab_out) <= 0:
             raise ValueError(f"vocab_out must be a positive integer (or None), got {vocab_out!r}")
 
@@ -1831,13 +2530,22 @@ class FastGemma4Model:
             self._gpu_family == "apple10" and detect_apple10_d256_force_fused()
         )
         self._host_ram_gib = _detect_host_ram_gib()
+        # Apple10 BF16 MPP remains opt-in (`allow_mpp_on_apple10=False`): Base M5 paired ABBA
+        # re-screen (`fs-aa4t`) showed native MLX NAX `fused_geglu_split(x @ w_gu.T)` still beats
+        # zero-spill `tG+tU` `mpp_fused_geglu_bf16` across Gemma-4 E2B/E4B/31B (`B=1..16`, `M=64..2048`).
         self._mpp_apple10_enabled = bool(allow_mpp_on_apple10)
         self._mpp_prefill_min_m = 2048
         self._lm_head_mpp_min_m = 64
         self._use_mpp_requested = bool(use_mpp)
-        self.use_mpp = bool(use_mpp and (mlp_dtype in ("bfloat16", "auto")) and self._mpp_bf16_supported)
+        mpp_runtime_ok = (not _is_mpp_cpu_only()) and _is_mpp_gpu_device()
+        self.use_mpp = bool(
+            use_mpp and (mlp_dtype in ("bfloat16", "auto")) and self._mpp_bf16_supported and mpp_runtime_ok
+        )
         self._mpp_apple10_int8_enabled = bool(
-            self._use_mpp_requested and self._gpu_family == "apple10" and mpp_quantized_linear is not None
+            self._use_mpp_requested
+            and self._gpu_family == "apple10"
+            and mpp_quantized_linear is not None
+            and mpp_runtime_ok
         )
         self.lm_head_mode = lm_head_mode
         if isinstance(kv_i8, bool):
@@ -1848,6 +2556,8 @@ class FastGemma4Model:
             self.kv_i8 = False
         self.ple_mmap_requested: bool | str = ple_mmap if isinstance(ple_mmap, bool) else "auto"
         self.ple_profile = ple_profile_norm
+        self.ple_asym_bits: int | None = int(ple_asym_bits) if ple_asym_bits is not None else None
+        self.ple_tier_profile_requested: str | None = eff_tier_profile
         self.ple_tier_profile: str | None = None
         self.ple_mmap_enabled = False
         self._ple_mmap_scale_mode = "per_row_fp16"
@@ -1897,18 +2607,176 @@ class FastGemma4Model:
         if not sf_files:
             raise FileNotFoundError(f"Missing model*.safetensors in {self.model_dir}")
 
+        has_overlay = l5_dir is not None or xort_dir is not None
+        l5_manifest: Any = None
+        l5_weight_by_layer: dict[int, set[str]] = {}
+        l5_bias_by_layer: dict[int, set[str]] = {}
+        l5_layer_set: set[int] = set()
+        l5_io_fns: dict[str, Any] = {}
+        xort_manifest: Any = None
+        xort_weight_by_layer: dict[int, set[str]] = {}
+        xort_bias_by_layer: dict[int, set[str]] = {}
+        xort_layer_set: set[int] = set()
+        xort_io_fns: dict[str, Any] = {}
+        skipped_l5_keys: set[str] = set()
+        skipped_xort_keys: set[str] = set()
+        opened_base_shards: list[str] = []
+        skipped_base_shards: list[str] = []
+        loaded_base_tensors = 0
+
+        if l5_dir is not None:
+            from fast_shared.l5_io import (
+                _build_l5_switch_glu_from_tensors,
+                _slice_l5_linear_rows,
+                discover_l5_layer_files,
+                discover_l5_layer_projections,
+                load_l5_layer_tensors,
+                load_l5_linear,
+            )
+            from fast_shared.l5_metal import VALID_L5_BACKENDS
+
+            if l5_backend not in VALID_L5_BACKENDS:
+                raise ValueError(
+                    f"Unsupported l5_backend={l5_backend!r}; expected one of {VALID_L5_BACKENDS}"
+                )
+            l5_manifest = discover_l5_layer_files(l5_dir)
+            l5_weight_by_layer, l5_bias_by_layer = discover_l5_layer_projections(
+                l5_manifest, num_hidden_layers=self.num_layers
+            )
+            l5_layer_set = set(l5_manifest.layer_files)
+            l5_io_fns = {
+                "load_layer": load_l5_layer_tensors,
+                "load_linear": load_l5_linear,
+                "build_switch": _build_l5_switch_glu_from_tensors,
+                "slice_rows": _slice_l5_linear_rows,
+            }
+
+        if xort_dir is not None:
+            from fast_shared.xort_io import (
+                _build_xort_switch_glu_from_tensors,
+                _slice_xort_linear_rows,
+                discover_xort_layer_files,
+                discover_xort_layer_projections,
+                load_xort_layer_tensors,
+                load_xort_linear,
+            )
+
+            xort_manifest = discover_xort_layer_files(
+                xort_dir, num_hidden_layers=self.num_layers
+            )
+            xort_weight_by_layer, xort_bias_by_layer = discover_xort_layer_projections(
+                xort_manifest, num_hidden_layers=self.num_layers
+            )
+            xort_layer_set = set(xort_manifest.layer_files)
+            xort_io_fns = {
+                "load_layer": load_xort_layer_tensors,
+                "load_linear": load_xort_linear,
+                "build_switch": _build_xort_switch_glu_from_tensors,
+                "slice_rows": _slice_xort_linear_rows,
+            }
+
         raw: dict[str, mx.array] = {}
         all_header_keys: set[str] | None = None
-        for sf_path in sf_files:
-            raw_all_plain: dict[str, mx.array] = mx.load(str(sf_path))
-            for k, v in raw_all_plain.items():
-                if _is_gemma4_text_key(k):
-                    raw[k] = v
-            del raw_all_plain
-        base_p = _resolve_gemma4_base_prefix(raw.keys())
-        allowed_plain_prefixes = (f"{base_p}.", *_GEMMA4_LM_HEAD_PREFIXES)
-        raw = {k: v for k, v in raw.items() if k.startswith(allowed_plain_prefixes)}
-        has_any_scales = any(k.endswith(".scales") for k in raw)
+        if has_overlay:
+            from fast_shared.xort_io import _match_overlay_skipped_base_keys
+
+            shard_headers: list[tuple[Path, set[str]]] = []
+            text_header_keys: set[str] = set()
+            for sf_path in sf_files:
+                hdr_keys = _inspect_safetensor_header_keys(sf_path)
+                shard_headers.append((sf_path, hdr_keys))
+                for k in hdr_keys:
+                    if _is_gemma4_text_key(k):
+                        text_header_keys.add(k)
+            base_p = _resolve_gemma4_base_prefix(text_header_keys)
+            allowed_key_prefixes = (f"{base_p}.", *_GEMMA4_LM_HEAD_PREFIXES)
+            text_header_keys = {
+                k for k in text_header_keys if k.startswith(allowed_key_prefixes)
+            }
+            all_header_keys = text_header_keys
+
+            for tag, w_map in (("L5", l5_weight_by_layer), ("XORT", xort_weight_by_layer)):
+                for li, stems in sorted(w_map.items()):
+                    has_moe_layer = bool(
+                        self.enable_moe
+                        and f"{base_p}.layers.{li}.router.proj.weight" in text_header_keys
+                    )
+                    allowed = _allowed_gemma4_overlay_stems(
+                        li, first_kv_shared=self.first_kv_shared, has_moe_layer=has_moe_layer
+                    )
+                    unexpected = sorted(stems - allowed)
+                    if unexpected:
+                        raise ValueError(
+                            f"Unsupported Gemma-4 {tag} projection stem(s) on layer {li} "
+                            f"(is_shared={li >= self.first_kv_shared}, has_moe={has_moe_layer}): "
+                            f"{unexpected}"
+                        )
+                    gu_stem = f"layers.{li}.mlp.switch_mlp.gate_up_proj"
+                    dn_stem = f"layers.{li}.mlp.switch_mlp.down_proj"
+                    if (gu_stem in stems) != (dn_stem in stems):
+                        raise ValueError(
+                            f"Gemma-4 {tag} layer {li} must provide both {gu_stem!r} and {dn_stem!r}"
+                        )
+
+            l5_all_stems = {s for stems in l5_weight_by_layer.values() for s in stems}
+            xort_all_stems = {s for stems in xort_weight_by_layer.values() for s in stems}
+            if l5_all_stems and xort_all_stems:
+                overlap = sorted(l5_all_stems & xort_all_stems)
+                if overlap:
+                    raise ValueError(
+                        f"Conflicting l5_dir and xort_dir both cover projections: {overlap}"
+                    )
+
+            base_scoped_keys = [k for k in text_header_keys if k.startswith(f"{base_p}.")]
+            if l5_weight_by_layer:
+                skipped_l5_keys = _match_overlay_skipped_base_keys(
+                    l5_weight_by_layer,
+                    l5_bias_by_layer,
+                    base_scoped_keys,
+                    architecture="gemma4",
+                )
+            if xort_weight_by_layer:
+                skipped_xort_keys = _match_overlay_skipped_base_keys(
+                    xort_weight_by_layer,
+                    xort_bias_by_layer,
+                    base_scoped_keys,
+                    architecture="gemma4",
+                )
+            skipped_base_keys = skipped_l5_keys | skipped_xort_keys
+            ple_key_pfx = f"{base_p}.embed_tokens_per_layer"
+            for sf_path, hdr_keys in shard_headers:
+                useful_keys = [
+                    k for k in hdr_keys if k in text_header_keys and k not in skipped_base_keys
+                ]
+                if not useful_keys:
+                    skipped_base_shards.append(sf_path.name)
+                    continue
+                opened_base_shards.append(sf_path.name)
+                raw_all = mx.load(str(sf_path))
+                kept_eval: list[mx.array] = []
+                for k in useful_keys:
+                    tensor = raw_all[k]
+                    raw[k] = tensor
+                    loaded_base_tensors += 1
+                    if not k.startswith(ple_key_pfx):
+                        kept_eval.append(tensor)
+                del raw_all
+                if kept_eval:
+                    mx.eval(*kept_eval)  # guard: allow-eval
+                del kept_eval
+                mx.clear_cache()
+            has_any_scales = any(k.endswith(".scales") for k in text_header_keys)
+        else:
+            for sf_path in sf_files:
+                raw_all_plain: dict[str, mx.array] = mx.load(str(sf_path))
+                for k, v in raw_all_plain.items():
+                    if _is_gemma4_text_key(k):
+                        raw[k] = v
+                del raw_all_plain
+            base_p = _resolve_gemma4_base_prefix(raw.keys())
+            allowed_plain_prefixes = (f"{base_p}.", *_GEMMA4_LM_HEAD_PREFIXES)
+            raw = {k: v for k, v in raw.items() if k.startswith(allowed_plain_prefixes)}
+            has_any_scales = any(k.endswith(".scales") for k in raw)
         dir_lower = str(self.model_dir).lower()
         prov_qmode = ""
         prov_file = self.model_dir / "provenance.json"
@@ -1981,9 +2849,14 @@ class FastGemma4Model:
             has_ckpt_sidecar = ckpt_sidecar_json.is_file()
             has_inline_ple = ple_w_key in raw
             ple_nbytes = sum(int(raw[k].nbytes) for k in (ple_w_key, ple_s_key, ple_b_key) if k in raw)
+            use_runtime_tiered = bool(
+                self.ple_tier_profile_requested is not None
+                and self.ple_mmap_requested is not True
+                and has_inline_ple
+            )
             use_ple_mmap = (
                 False
-                if (has_tiered_ple or has_split_ple)
+                if (has_tiered_ple or has_split_ple or use_runtime_tiered or self.ple_asym_bits is not None)
                 else should_use_ple_mmap(
                     ple_mmap=self.ple_mmap_requested,
                     ple_dim=self.ple_dim,
@@ -2057,6 +2930,71 @@ class FastGemma4Model:
                     head_emb, tail_emb, head_cols=head_cols, out_dtype=self.act_dtype
                 )
                 self.ple_asym_bits = int(tail_emb.bits)
+            elif use_runtime_tiered:
+                assert self.ple_tier_profile_requested is not None
+                tier_spec = resolve_ple_tier_profile(
+                    self.ple_tier_profile_requested,
+                    num_layers=self.num_layers,
+                    first_kv_shared=self.first_kv_shared,
+                    ple_dim=self.ple_dim,
+                )
+                if tier_spec is not None:
+                    self.embed_tokens_per_layer = _build_tiered_ple_from_raw(
+                        raw,
+                        ple_prefix,
+                        qcfg,
+                        self.act_dtype,
+                        tier_spec=tier_spec,
+                        num_layers=self.num_layers,
+                        ple_dim=self.ple_dim,
+                    )
+                    self.ple_tier_profile = self.embed_tokens_per_layer.profile
+                    for _pk in (ple_w_key, ple_s_key, ple_b_key):
+                        raw.pop(_pk, None)
+                elif 0 < self.first_kv_shared < self.num_layers:
+                    # Non-35-layer Gemma-4 cleanly falls back to fs-ih24 asymmetric split PLE
+                    split_cols = self.first_kv_shared * self.ple_dim
+                    total_cols = self.num_layers * self.ple_dim
+                    fb_tail_bits = self.ple_asym_bits if self.ple_asym_bits is not None else 4
+                    self.embed_tokens_per_layer = _build_split_ple_from_raw(
+                        raw,
+                        ple_prefix,
+                        qcfg,
+                        self.act_dtype,
+                        split_cols=split_cols,
+                        total_cols=total_cols,
+                        head_bits=8,
+                        tail_bits=fb_tail_bits,
+                        group_size=64,
+                    )
+                    self.ple_asym_bits = int(fb_tail_bits)
+                    for _pk in (ple_w_key, ple_s_key, ple_b_key):
+                        raw.pop(_pk, None)
+                else:
+                    self.embed_tokens_per_layer = _load_qembedding(
+                        raw,
+                        ple_prefix,
+                        qcfg,
+                        self.act_dtype,
+                        expected_in_f=self.num_layers * self.ple_dim,
+                        auto_qat_q4_0=auto_qat_q4_0,
+                    )
+            elif self.ple_asym_bits is not None and has_inline_ple and 0 < self.first_kv_shared < self.num_layers:
+                split_cols = self.first_kv_shared * self.ple_dim
+                total_cols = self.num_layers * self.ple_dim
+                self.embed_tokens_per_layer = _build_split_ple_from_raw(
+                    raw,
+                    ple_prefix,
+                    qcfg,
+                    self.act_dtype,
+                    split_cols=split_cols,
+                    total_cols=total_cols,
+                    head_bits=8,
+                    tail_bits=self.ple_asym_bits,
+                    group_size=64,
+                )
+                for _pk in (ple_w_key, ple_s_key, ple_b_key):
+                    raw.pop(_pk, None)
             elif use_ple_mmap:
                 sidecar_json = self._resolve_or_build_ple_sidecar_json(
                     ckpt_sidecar_json=ckpt_sidecar_json,
@@ -2287,7 +3225,12 @@ class FastGemma4Model:
                 self.old_to_new = self.new_to_old
 
         self.vocab_size = int(len(self.new_to_old))
-        if self.lm_head_mode == "bf16_mpp" and self._mpp_bf16_supported:
+        if (
+            self.lm_head_mode == "bf16_mpp"
+            and self._mpp_bf16_supported
+            and not _is_mpp_cpu_only()
+            and _is_mpp_gpu_device()
+        ):
             self.w_lm_bf16_pad: mx.array | None = _slice_to_bf16_padded(self.lm_head, pad_mult=64)
         else:
             self.w_lm_bf16_pad = None
@@ -2298,6 +3241,8 @@ class FastGemma4Model:
         inv_full = _build_rope_inv_freq(tcfg, is_full=True)
 
         self.layers: list[dict[str, Any]] = []
+        loaded_l5_projections = 0
+        loaded_xort_projections = 0
         for i in range(self.num_layers):
             lp = f"{base_p}.layers.{i}"
             is_full = self.layer_types[i] == "full_attention"
@@ -2307,49 +3252,95 @@ class FastGemma4Model:
             layer_n_kv = self.n_global_kv_heads if layer_k_eq_v else self.n_kv_heads
             eff_interm = self.intermediate_size * (2 if (self.use_double_wide_mlp and is_shared) else 1)
 
+            l5_tensors = (
+                l5_io_fns["load_layer"](l5_manifest.root, i, l5_manifest.layer_files[i])
+                if i in l5_layer_set
+                else None
+            )
+            xort_tensors = (
+                xort_io_fns["load_layer"](xort_manifest.root, i, xort_manifest.layer_files[i])
+                if i in xort_layer_set
+                else None
+            )
+
+            def _take_overlay_linear(rel_stem: str) -> tuple[nn.Module | None, str | None]:
+                nonlocal loaded_l5_projections, loaded_xort_projections
+                full_stem = f"layers.{i}.{rel_stem}"
+                if l5_tensors is not None and f"{full_stem}.fused" in l5_tensors:
+                    loaded_l5_projections += 1
+                    return (
+                        l5_io_fns["load_linear"](
+                            l5_tensors, full_stem, manifest=l5_manifest, backend=l5_backend
+                        ),
+                        "l5",
+                    )
+                if (
+                    xort_tensors is not None
+                    and f"{full_stem}.packed" in xort_tensors
+                    and f"{full_stem}.meta" in xort_tensors
+                ):
+                    loaded_xort_projections += 1
+                    return (
+                        xort_io_fns["load_linear"](
+                            xort_tensors, full_stem, manifest=xort_manifest
+                        ),
+                        "xort",
+                    )
+                return None, None
+
+            qkv_src: str | None = None
             if not is_shared:
+                ov_qkv, ov_qkv_src = _take_overlay_linear("self_attn.qkv_proj")
                 has_v_proj_key = (
                     f"{lp}.self_attn.v_proj.weight" in all_header_keys
                     if all_header_keys is not None
                     else f"{lp}.self_attn.v_proj.weight" in raw
                 )
-                q_proj_raw = _load_linear(
-                    raw,
-                    f"{lp}.self_attn.q_proj",
-                    qcfg,
-                    self.act_dtype,
-                    expected_in_f=self.hidden_size,
-                    auto_qat_q4_0=auto_qat_q4_0,
-                )
-                k_proj_raw = _load_linear(
-                    raw,
-                    f"{lp}.self_attn.k_proj",
-                    qcfg,
-                    self.act_dtype,
-                    expected_in_f=self.hidden_size,
-                    auto_qat_q4_0=auto_qat_q4_0,
-                )
-                if layer_k_eq_v and not has_v_proj_key:
-                    # Fuse ONLY [q_proj, k_proj] (`(n_q + n_kv)*D`) — zero wk duplication!
-                    qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw], self.act_dtype)
-                    eff_k_eq_v = True
+                if ov_qkv is not None:
+                    qkv_proj = ov_qkv
+                    qkv_src = ov_qkv_src
+                    eff_k_eq_v = bool(layer_k_eq_v and not has_v_proj_key)
                 else:
-                    v_proj_raw = _load_linear(
+                    q_proj_raw = _load_linear(
                         raw,
-                        f"{lp}.self_attn.v_proj",
+                        f"{lp}.self_attn.q_proj",
                         qcfg,
                         self.act_dtype,
                         expected_in_f=self.hidden_size,
                         auto_qat_q4_0=auto_qat_q4_0,
                     )
-                    qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw, v_proj_raw], self.act_dtype)
-                    eff_k_eq_v = False
+                    k_proj_raw = _load_linear(
+                        raw,
+                        f"{lp}.self_attn.k_proj",
+                        qcfg,
+                        self.act_dtype,
+                        expected_in_f=self.hidden_size,
+                        auto_qat_q4_0=auto_qat_q4_0,
+                    )
+                    if layer_k_eq_v and not has_v_proj_key:
+                        # Fuse ONLY [q_proj, k_proj] (`(n_q + n_kv)*D`) — zero wk duplication!
+                        qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw], self.act_dtype)
+                        eff_k_eq_v = True
+                    else:
+                        v_proj_raw = _load_linear(
+                            raw,
+                            f"{lp}.self_attn.v_proj",
+                            qcfg,
+                            self.act_dtype,
+                            expected_in_f=self.hidden_size,
+                            auto_qat_q4_0=auto_qat_q4_0,
+                        )
+                        qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw, v_proj_raw], self.act_dtype)
+                        eff_k_eq_v = False
                 q_proj = None
                 w_kn = raw[f"{lp}.self_attn.k_norm.weight"].astype(self.act_dtype)
             else:
                 qkv_proj = None
+                ov_q, _ = _take_overlay_linear("self_attn.q_proj")
                 q_proj = (
-                    _load_linear(
+                    ov_q
+                    if ov_q is not None
+                    else _load_linear(
                         raw,
                         f"{lp}.self_attn.q_proj",
                         qcfg,
@@ -2361,8 +3352,11 @@ class FastGemma4Model:
                 w_kn = None
                 eff_k_eq_v = False
 
+            ov_o, _ = _take_overlay_linear("self_attn.o_proj")
             o_proj = (
-                _load_linear(
+                ov_o
+                if ov_o is not None
+                else _load_linear(
                     raw,
                     f"{lp}.self_attn.o_proj",
                     qcfg,
@@ -2371,27 +3365,34 @@ class FastGemma4Model:
                     auto_qat_q4_0=auto_qat_q4_0,
                 )
             )
-            gate_p = _load_linear(
-                raw,
-                f"{lp}.mlp.gate_proj",
-                qcfg,
-                self.act_dtype,
-                promote_bf16=promote_mlp,
-                expected_in_f=self.hidden_size,
-                auto_qat_q4_0=auto_qat_q4_0,
-            )
-            up_p = _load_linear(
-                raw,
-                f"{lp}.mlp.up_proj",
-                qcfg,
-                self.act_dtype,
-                promote_bf16=promote_mlp,
-                expected_in_f=self.hidden_size,
-                auto_qat_q4_0=auto_qat_q4_0,
-            )
-            gate_up_proj = _fuse_linears([gate_p, up_p], self.act_dtype)
+            ov_gu, _ = _take_overlay_linear("mlp.gate_up_proj")
+            if ov_gu is not None:
+                gate_up_proj = ov_gu
+            else:
+                gate_p = _load_linear(
+                    raw,
+                    f"{lp}.mlp.gate_proj",
+                    qcfg,
+                    self.act_dtype,
+                    promote_bf16=promote_mlp,
+                    expected_in_f=self.hidden_size,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                )
+                up_p = _load_linear(
+                    raw,
+                    f"{lp}.mlp.up_proj",
+                    qcfg,
+                    self.act_dtype,
+                    promote_bf16=promote_mlp,
+                    expected_in_f=self.hidden_size,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                )
+                gate_up_proj = _fuse_linears([gate_p, up_p], self.act_dtype)
+            ov_dn, _ = _take_overlay_linear("mlp.down_proj")
             down_p = (
-                _load_linear(
+                ov_dn
+                if ov_dn is not None
+                else _load_linear(
                     raw,
                     f"{lp}.mlp.down_proj",
                     qcfg,
@@ -2449,15 +3450,35 @@ class FastGemma4Model:
                     eps=self.eps,
                     dtype=self.act_dtype,
                 )
-                moe_experts = _load_moe_experts(
-                    raw,
-                    lp,
-                    qcfg,
-                    self.act_dtype,
-                    hidden_size=self.hidden_size,
-                    moe_interm=self.moe_intermediate_size,
-                    num_experts=layer_experts,
-                )
+                sw_gu_l5 = f"layers.{i}.mlp.switch_mlp.gate_up_proj.fused"
+                sw_gu_xort = f"layers.{i}.mlp.switch_mlp.gate_up_proj.packed"
+                if l5_tensors is not None and sw_gu_l5 in l5_tensors:
+                    moe_experts: Any = l5_io_fns["build_switch"](
+                        l5_tensors,
+                        i,
+                        manifest=l5_manifest,
+                        backend=l5_backend,
+                        act="geglu",
+                    )
+                    loaded_l5_projections += 1
+                elif xort_tensors is not None and sw_gu_xort in xort_tensors:
+                    moe_experts = xort_io_fns["build_switch"](
+                        xort_tensors,
+                        i,
+                        manifest=xort_manifest,
+                        act="geglu",
+                    )
+                    loaded_xort_projections += 1
+                else:
+                    moe_experts = _load_moe_experts(
+                        raw,
+                        lp,
+                        qcfg,
+                        self.act_dtype,
+                        hidden_size=self.hidden_size,
+                        moe_interm=self.moe_intermediate_size,
+                        num_experts=layer_experts,
+                    )
                 w_post_ff_1: mx.array | None = raw[f"{lp}.post_feedforward_layernorm_1.weight"].astype(self.act_dtype)
                 w_pre_ff_2: mx.array | None = raw[f"{lp}.pre_feedforward_layernorm_2.weight"].astype(self.act_dtype)
                 w_post_ff_2: mx.array | None = raw[f"{lp}.post_feedforward_layernorm_2.weight"].astype(self.act_dtype)
@@ -2522,15 +3543,85 @@ class FastGemma4Model:
                 ld["w_dn"] = down_p.weight
             if i == self.first_kv_shared - 1 and qkv_proj is not None:
                 q_dim = self.n_q_heads * head_dim
-                ld["kv_proj_only"] = _slice_kv_from_qkv(qkv_proj, q_dim)
-                ld["q_proj_split"] = _slice_q_from_qkv(qkv_proj, q_dim)
+                if qkv_src == "l5":
+                    out_f = int(qkv_proj.out_features)
+                    if 0 < q_dim < out_f:
+                        ld["q_proj_split"] = l5_io_fns["slice_rows"](qkv_proj, 0, q_dim)
+                        ld["kv_proj_only"] = l5_io_fns["slice_rows"](qkv_proj, q_dim, out_f)
+                elif qkv_src == "xort":
+                    out_f = int(qkv_proj.out_features)
+                    if 0 < q_dim < out_f:
+                        ld["q_proj_split"] = xort_io_fns["slice_rows"](qkv_proj, 0, q_dim)
+                        ld["kv_proj_only"] = xort_io_fns["slice_rows"](qkv_proj, q_dim, out_f)
+                else:
+                    ld["kv_proj_only"] = _slice_kv_from_qkv(qkv_proj, q_dim)
+                    ld["q_proj_split"] = _slice_q_from_qkv(qkv_proj, q_dim)
             self.layers.append(ld)
+            if has_overlay:
+                ld_targets = [
+                    v.parameters() if callable(getattr(v, "parameters", None)) else v
+                    for v in ld.values()
+                    if isinstance(v, mx.array) or callable(getattr(v, "parameters", None))
+                ]
+                ld_arrs = [a for _, a in tree_flatten(ld_targets) if isinstance(a, mx.array)]
+                if ld_arrs:
+                    mx.eval(*ld_arrs)  # guard: allow-eval
+                del ld_targets, ld_arrs, l5_tensors, xort_tensors
+                lp_dot = f"{lp}."
+                for rk in [k for k in raw if k.startswith(lp_dot)]:
+                    del raw[rk]
+                mx.clear_cache()
 
         del raw
         self.swa_layers = [i for i in range(self.first_kv_shared) if not self.layers[i]["is_full"]]
         self.full_layers = [i for i in range(self.first_kv_shared) if self.layers[i]["is_full"]]
         self.swa_slot = {l: k for k, l in enumerate(self.swa_layers)}
         self.full_slot = {l: k for k, l in enumerate(self.full_layers)}
+        if l5_manifest is not None:
+            self._l5_dir: Path | None = l5_manifest.root
+            self._l5_backend: str | None = str(l5_backend)
+            self._l5_load_stats: dict[str, Any] | None = {
+                "format_version": l5_manifest.format_version,
+                "kind": l5_manifest.kind,
+                "box_bits": l5_manifest.box_bits,
+                "symmetric": l5_manifest.symmetric,
+                "use_subgain": l5_manifest.use_subgain,
+                "input_transform": l5_manifest.input_transform,
+                "backend": str(l5_backend),
+                "loaded_l5_layers": sorted(l5_layer_set),
+                "loaded_l5_layer_count": len(l5_layer_set),
+                "loaded_l5_projection_count": loaded_l5_projections,
+                "skipped_base_tensor_count": len(skipped_l5_keys),
+                "loaded_base_tensor_count": loaded_base_tensors,
+                "total_base_shards": len(sf_files),
+                "opened_base_shards": len(opened_base_shards),
+                "opened_base_shard_names": opened_base_shards,
+                "skipped_base_shards": skipped_base_shards,
+            }
+        else:
+            self._l5_dir = None
+            self._l5_backend = None
+            self._l5_load_stats = None
+        if xort_manifest is not None:
+            self._xort_dir: Path | None = xort_manifest.root
+            self._xort_load_stats: dict[str, Any] | None = {
+                "format_version": xort_manifest.format_version,
+                "codec": xort_manifest.codec,
+                "kind": xort_manifest.kind,
+                "L": xort_manifest.L,
+                "loaded_xort_layers": sorted(xort_layer_set),
+                "loaded_xort_layer_count": len(xort_layer_set),
+                "loaded_xort_projection_count": loaded_xort_projections,
+                "skipped_base_tensor_count": len(skipped_xort_keys),
+                "loaded_base_tensor_count": loaded_base_tensors,
+                "total_base_shards": len(sf_files),
+                "opened_base_shards": len(opened_base_shards),
+                "opened_base_shard_names": opened_base_shards,
+                "skipped_base_shards": skipped_base_shards,
+            }
+        else:
+            self._xort_dir = None
+            self._xort_load_stats = None
 
         mx.eval(self._eval_targets())
         self.param_gb = sum(int(v.nbytes) for _, v in tree_flatten(self._eval_targets())) / (1024**3)
@@ -2829,9 +3920,15 @@ class FastGemma4Model:
             return False
         if getattr(self, "_gpu_family", "apple9") == "apple10" and not getattr(self, "_mpp_apple10_enabled", False):
             return False
+        if not _can_dispatch_mpp(x_in):
+            return False
         M = x_in.size // x_in.shape[-1] if x_in.size > 0 else 0
         min_m = int(getattr(self, "_lm_head_mpp_min_m", 64))
-        return M >= min_m and x_in.dtype == getattr(self, "act_dtype", mx.bfloat16)
+        return (
+            M >= min_m
+            and x_in.dtype == mx.bfloat16
+            and x_in.dtype == getattr(self, "act_dtype", mx.bfloat16)
+        )
 
     def _apply_lm_head(self, x_in: mx.array, apply_softcap: bool = True) -> mx.array:
         if self._can_use_lm_head_mpp(x_in):
@@ -2867,7 +3964,7 @@ class FastGemma4Model:
         return np.asarray(lg_f32)
 
     def _resolve_uma_cand_view(self, full_head: Any) -> Any:
-        """Return lazy-cached zero-copy UMA candidate head view for `K <= 64`."""
+        """Return lazy-cached zero-copy UMA candidate head view for `K <= 64` (`fs-9pxn`)."""
         cache = getattr(self, "_uma_cand_head_cache", None)
         if cache is not None and cache[0] == id(full_head):
             return cache[1]
@@ -2885,7 +3982,7 @@ class FastGemma4Model:
         *,
         apply_softcap: bool = True,
     ) -> np.ndarray:
-        """Compute `O(K)` full-vocab candidate logits (`float32 [K]`) without scanning all `262,144` rows."""
+        """Compute `O(K)` full-vocab candidate logits (`float32 [K]`) without scanning all `262,144` rows (`fs-9pxn`)."""
         cids = np.asarray(valid_ids, dtype=np.int64).reshape(-1)
         if cids.size == 0:
             return np.empty((0,), dtype=np.float32)
@@ -3111,7 +4208,7 @@ class FastGemma4Model:
             and mpp_quantized_linear is not None
             and isinstance(mod, nn.QuantizedLinear)
             and getattr(mod, "biases", None) is not None
-            and mx.default_device() == mx.gpu
+            and _can_dispatch_mpp(x)
         ):
             bits = int(mod.bits)
             gs = int(mod.group_size)
@@ -3169,7 +4266,15 @@ class FastGemma4Model:
         gpu_ok = gpu_fam != "apple10" or getattr(self, "_mpp_apple10_enabled", False)
         prefill_min_m = int(getattr(self, "_mpp_prefill_min_m", 2048))
         mlp_mode = getattr(self, "mlp_dtype_name", "bfloat16")
-        if self.use_mpp and allow_mpp and mpp_os_ok and gpu_ok:
+        if (
+            self.use_mpp
+            and allow_mpp
+            and mpp_os_ok
+            and gpu_ok
+            and getattr(mlp_in, "dtype", None) in (mx.bfloat16, "bfloat16")
+            and not _is_mpp_cpu_only()
+            and _is_mpp_gpu_device()
+        ):
             use_bf16_mpp = False
             if mlp_mode == "bfloat16":
                 use_bf16_mpp = "w_g" in ld
@@ -3517,6 +4622,9 @@ class FastGemma4Model:
                 if l["is_full"]:
                     vf = v_sys_list[i][:s1].transpose(1, 0, 2)[None, :, :, :]
                     if keqv_v_only[i] and s0 > 0:
+                        # Mirror `_prefill_early14_slot_group` (`fs-ef3o`): on V-only `k_eq_v` global layers,
+                        # chunks with `s0 > 0` reconstruct K from the stored BF16 V so PrefixTree reuse is
+                        # 0-ULP bit-exact against fresh slot prefill.
                         kf = reconstruct_k_from_v_norm(
                             vf, l["w_kn"], l["inv_freq"], pos_start=0, rotary_dims=128
                         )
@@ -3633,6 +4741,15 @@ class FastGemma4Model:
             "meta_full": mx.array([l_sys, doc_cap_full, 0, 0, ns_full, -1], dtype=mx.int32),
         }
 
+    @staticmethod
+    def _validate_keep_from_col(keep_from_col: Any, L_q: int) -> int:
+        if isinstance(keep_from_col, bool) or not isinstance(keep_from_col, (int, np.integer)):
+            raise ValueError(f"keep_from_col must be an integer >= 0, got {keep_from_col!r}")
+        kfc = int(keep_from_col)
+        if kfc < 0 or kfc >= L_q:
+            raise ValueError(f"Expected 0 <= keep_from_col < L_q ({L_q}), got {kfc}")
+        return kfc
+
     def forward_step_ragged(
         self,
         toks: mx.array,
@@ -3646,22 +4763,59 @@ class FastGemma4Model:
     ) -> mx.array:
         """Full multi-layer ragged batched step for `L_q >= 1` (`1` decode, `L_q > 1` MLX SDPA, or `keep_from_col` slice jump)."""
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
-        if keep_from_col < 0 or keep_from_col >= L_q:
-            raise ValueError(f"Expected 0 <= keep_from_col < L_q ({L_q}), got {keep_from_col}")
+        keep_from_col = self._validate_keep_from_col(keep_from_col, L_q)
         swa_cap = self._cache_swa_cap(cache)
         if swa_cap > 0 and L_q > swa_cap:
             raise ValueError(
                 f"forward_step_ragged L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap}; "
                 "chunk inputs to <= swa_cap."
             )
+        split_idx = self.first_kv_shared - 1
+        num_kv_shared = int(
+            getattr(
+                self,
+                "num_kv_shared",
+                len(self.layers) - int(getattr(self, "first_kv_shared", len(self.layers))),
+            )
+        )
+        can_early_slice = bool(
+            allow_early_exit
+            and keep_from_col > 0
+            and num_kv_shared > 0
+            and 0 <= split_idx < len(self.layers)
+            and self.layers[split_idx].get("kv_proj_only") is not None
+            and self.layers[split_idx].get("q_proj_split") is not None
+        )
         step_len = self._swa_safe_step_len(cache, off_b, L_q)
         if step_len < L_q:
+            can_early_prefix = bool(
+                can_early_slice
+                and (
+                    getattr(self, "ple_dim", 0) <= 0
+                    or split_idx <= 0
+                    or (
+                        getattr(self, "pli_proj_14", None) is not None
+                        and int(getattr(self, "_n_early_pli_layers", 0)) >= split_idx
+                    )
+                )
+            )
             out_chunks: list[mx.array] = []
             x_chunks: list[mx.array] = []
             for col in range(0, L_q, step_len):
                 c_end = min(L_q, col + step_len)
                 if c_end <= keep_from_col:
-                    self.forward_early14_ragged(toks[:, col:c_end], cache, off_b + col)
+                    if can_early_prefix:
+                        self.forward_early14_ragged(toks[:, col:c_end], cache, off_b + col)
+                    else:
+                        self.forward_step_ragged(
+                            toks[:, col:c_end],
+                            cache,
+                            off_b + col,
+                            apply_softcap=False,
+                            keep_from_col=0,
+                            project_lm_head=False,
+                            allow_early_exit=False,
+                        )
                     continue
                 local_keep = max(0, keep_from_col - col)
                 out_c = self.forward_step_ragged(
@@ -3684,16 +4838,6 @@ class FastGemma4Model:
         v_sys_l = cache["v_sys"]
         doc_layers = cache["layers"]
 
-        split_idx = self.first_kv_shared - 1
-        num_kv_shared = int(getattr(self, "num_kv_shared", len(self.layers) - int(getattr(self, "first_kv_shared", len(self.layers)))))
-        can_early_slice = bool(
-            allow_early_exit
-            and keep_from_col > 0
-            and num_kv_shared > 0
-            and 0 <= split_idx < len(self.layers)
-            and self.layers[split_idx].get("kv_proj_only") is not None
-            and self.layers[split_idx].get("q_proj_split") is not None
-        )
         use_early_pli = bool(
             can_early_slice
             and getattr(self, "ple_dim", 0) > 0
@@ -4824,6 +5968,15 @@ class FastGemma4Model:
                 arrs.extend((c["k"], c["k_s"], c["v"], c["v_s"]))
             else:
                 arrs.extend((c["k"], c["v"]))
+        for c in doc_layers:
+            sketches = c.get("sketches")
+            if sketches is None:
+                continue
+            for sk in sketches:
+                if sk.calibrated and sk._keys_u32 is not None:
+                    arrs.append(sk._keys_u32)
+                elif sk._staging_k:
+                    arrs.append(sk._staging_k[-1])
         return arrs
 
     @staticmethod
@@ -4835,7 +5988,7 @@ class FastGemma4Model:
             mx.eval(*arrs)
 
     def _can_use_keqv_v_only_layer(self, l: dict[str, Any], *, use_kv_i8: bool) -> bool:
-        """Strict guard for single-buffer `k_eq_v` V-only global KV, `-50%` RAM, `VarA_v3c_T8`)."""
+        """Strict guard for single-buffer `k_eq_v` V-only global KV (`fs-eats`, `-50%` RAM, `VarA_v3c_T8`)."""
         if os.environ.get("FAST_GEMMA4_DISABLE_KEQV_V_ONLY", "").strip().lower() in ("1", "true", "yes"):
             return False
         if not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu):
@@ -4885,7 +6038,7 @@ class FastGemma4Model:
         pos_slot: mx.array,
         use_kv_i8: bool,
     ) -> None:
-        """Scatter step KV into either single-buffer V-only or standard 2-buffer slot cache."""
+        """Scatter step KV into either single-buffer V-only (`fs-eats`) or standard 2-buffer slot cache."""
         if c.get("v_only", False):
             if use_kv_i8:
                 scatter_v_only_i8_slot_precomputed(c["v"], c["v_s"], v_norm, slot_idx, pos_slot)
@@ -4906,6 +6059,8 @@ class FastGemma4Model:
         swa_ring_cap: int | None = None,
         kv_i8: bool | None = None,
         drain_slack: int = 16,
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_seq_len: int | None = None,
         keqv_v_only: bool | None = None,
         *,
         speculative_max_l_q: int = 1,
@@ -4925,10 +6080,25 @@ class FastGemma4Model:
         slack = int(drain_slack)
         if slack < 0:
             raise ValueError(f"drain_slack must be >= 0, got {slack}")
-        allow_v_only = True if keqv_v_only is None else bool(keqv_v_only)
+        eff_sketch_k: int | None = None
+        if kv_sketch_k is not None:
+            eff_sketch_k = int(kv_sketch_k)
+            if eff_sketch_k < 512:
+                raise ValueError(f"kv_sketch_k must be >= 512 for Gemma-4 D=512 global layers, got {eff_sketch_k}")
+            if keqv_v_only is True:
+                raise ValueError(
+                    "keqv_v_only=True cannot be combined with kv_sketch_k (SketchKVCacheD512 reads c['k']); "
+                    "pass keqv_v_only=None/False when enabling kv_sketch_k."
+                )
+        allow_v_only = (eff_sketch_k is None) if keqv_v_only is None else bool(keqv_v_only)
         use_kv_i8 = self.kv_i8 if kv_i8 is None else bool(kv_i8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
         full_cap_alloc = doc_cap_full + slack
+        sketch_cls: Any = None
+        if eff_sketch_k is not None:
+            from fast_shared.kv_sketch import SketchKVCacheD512  # noqa: PLC0415
+
+            sketch_cls = SketchKVCacheD512
         layers: list[dict[str, Any]] = []
         eval_arrs: list[mx.array] = []
         any_v_only = False
@@ -4980,6 +6150,11 @@ class FastGemma4Model:
                     "v_only": False,
                 }
                 eval_arrs.extend((c["k"], c["v"]))
+            if sketch_cls is not None and l["is_full"] and D == 512 and not v_only:
+                c["sketches"] = [
+                    sketch_cls(n_kv_heads=n_kv, k_total=eff_sketch_k, chunk_step=min(2048, max(512, full_cap_alloc)))
+                    for _ in range(batch_size)
+                ]
             layers.append(c)
         mx.eval(*eval_arrs)
 
@@ -4995,6 +6170,8 @@ class FastGemma4Model:
             "drain_slack": slack,
             "kv_i8": use_kv_i8,
             "keqv_v_only": any_v_only,
+            "kv_sketch_k": eff_sketch_k,
+            "kv_sketch_min_seq_len": (None if kv_sketch_min_seq_len is None else int(kv_sketch_min_seq_len)),
             "meta_cache": {},
         }
 
@@ -5023,8 +6200,66 @@ class FastGemma4Model:
             cache["meta_cache"][key] = m
         return m
 
+    @staticmethod
+    def _reset_or_rewind_sketch(sk: Any, start_pos: int) -> None:
+        if start_pos == 0 and sk.offset > 0:
+            # Slot reuse for a fresh document: clear prior doc's calibration while keeping `r_base_np` / buffer.
+            sk.calibrated = False
+            sk.offset = 0
+            sk._staging_k.clear()
+            sk._n_staged = 0
+        elif start_pos < sk.offset:
+            sk.rewind_to(start_pos)
 
-    def _attend_slot(
+    @staticmethod
+    def _append_slot_sketch_step(
+        c: dict[str, Any],
+        slot_idx: mx.array,
+        pos_slot: mx.array,
+        k_rot: mx.array,
+        l_sys: int,
+    ) -> None:
+        """Keep opt-in `SketchKVCacheD512` synced on slot decode/verify/FF steps (`fs-ivu0`; no-op when off)."""
+        sketches = c.get("sketches")
+        if sketches is None or l_sys != 0:
+            return
+        mx.eval(slot_idx, pos_slot)  # guard: allow-eval (opt-in D=512 kv_sketch_k sync)
+        slots_np = np.asarray(slot_idx).reshape(-1)
+        pos_np = np.asarray(pos_slot)
+        k_4d = k_rot if k_rot.ndim == 4 else k_rot[:, :, None, :]
+        for b, s_raw in enumerate(slots_np):
+            s_id = int(s_raw)
+            p0 = int(pos_np[b]) if pos_np.ndim == 1 else int(pos_np[b, 0])
+            sk = sketches[s_id]
+            FastGemma4Model._reset_or_rewind_sketch(sk, p0)
+            if p0 == sk.offset:
+                sk.append_mx(mx.contiguous(k_4d[b].transpose(1, 0, 2)))
+
+    @staticmethod
+    def _append_slot_sketch_prefill(
+        c: dict[str, Any],
+        slot_indices: Sequence[int],
+        k_rot: mx.array,
+        s0: int,
+        pre_lens: Sequence[int],
+        l_sys: int,
+    ) -> None:
+        """Keep opt-in `SketchKVCacheD512` synced during chunked slot prefill (`fs-ivu0`; no-op when off)."""
+        sketches = c.get("sketches")
+        if sketches is None or l_sys != 0:
+            return
+        k_4d = k_rot if k_rot.ndim == 4 else k_rot[:, :, None, :]
+        lc = int(k_4d.shape[1])
+        for j, s_id in enumerate(slot_indices):
+            real_n = min(lc, max(0, int(pre_lens[j]) - s0))
+            if real_n <= 0:
+                continue
+            sk = sketches[int(s_id)]
+            FastGemma4Model._reset_or_rewind_sketch(sk, s0)
+            if s0 == sk.offset:
+                sk.append_mx(mx.contiguous(k_4d[j, :real_n].transpose(1, 0, 2)))
+
+    def _attend_slot_with_optional_sketch(
         self,
         l: dict[str, Any],
         c: dict[str, Any],
@@ -5039,6 +6274,68 @@ class FastGemma4Model:
         meta_swa: mx.array,
         cache: dict[str, Any],
     ) -> mx.array:
+        """Dispatch `D=512` `SketchKVCacheD512` zero-copy 4D gather on eligible `B=1, L_q=1` global steps, else dense SDPA."""
+        sketches = c.get("sketches")
+        eff_k = cache.get("kv_sketch_k")
+        if (
+            sketches is not None
+            and eff_k is not None
+            and c.get("k") is not None
+            and l["is_full"]
+            and int(l["head_dim"]) == 512
+            and int(cache["l_sys"]) == 0
+            and int(q_rot.shape[0]) == 1
+            and int(q_rot.shape[1]) == 1
+            and q_rot.dtype == mx.bfloat16
+            and mx.metal.is_available()
+            and mx.default_device().type == mx.DeviceType.gpu
+        ):
+            from fast_shared.kv_sketch import (  # noqa: PLC0415
+                can_use_sparse_gather_4d,
+                can_use_sparse_gather_4d_kvi8_th,
+                sparse_gather_sdpa_4d_d512_kvi8_th_metal,
+                sparse_gather_sdpa_4d_metal,
+                zero_copy_gather_disabled,
+            )
+
+            if not zero_copy_gather_disabled():
+                mx.eval(slot_idx, off_b)  # guard: allow-eval (opt-in D=512 kv_sketch_k dispatch)
+                slot_id = int(slot_idx[0])
+                seq_len = int(off_b[0]) + 1
+                sk = sketches[slot_id]
+                n_kv = int(c["k"].shape[2])
+                min_len = cache.get("kv_sketch_min_seq_len")
+                eff_min = (16384 if n_kv >= 2 else 32768) if min_len is None else int(min_len)
+                if sk.offset == seq_len and seq_len > int(eff_k) and seq_len >= eff_min:
+                    q_2d = q_rot[0, 0]
+                    n_q = int(q_2d.shape[0])
+                    surv = sk.shortlist(q_2d, k_total=int(eff_k))
+                    if "k_s" in c:
+                        if can_use_sparse_gather_4d_kvi8_th(q_2d, c["k"], c["k_s"], c["v"], c["v_s"], surv):
+                            return sparse_gather_sdpa_4d_d512_kvi8_th_metal(
+                                q_2d,
+                                c["k"],
+                                c["k_s"],
+                                c["v"],
+                                c["v_s"],
+                                surv,
+                                slot_id=slot_id,
+                                scale=1.0,
+                                num_splits=4,
+                                qh_per_tg=2,
+                            ).reshape(1, 1, n_q * 512)
+                    elif can_use_sparse_gather_4d(q_2d, c["k"], c["v"], surv, layout="th"):
+                        return sparse_gather_sdpa_4d_metal(
+                            q_2d,
+                            c["k"],
+                            c["v"],
+                            surv,
+                            layout="th",
+                            slot_id=slot_id,
+                            scale=1.0,
+                            num_splits=4,
+                        ).reshape(1, 1, n_q * 512)
+
         if c.get("v_only", False):
             owner = self.layers[l["prev_kv"]]
             return mqa_sdpa_keqv_v_only_slot(
@@ -5079,7 +6376,12 @@ class FastGemma4Model:
         return min((int(c["cap"]) for c in cache.get("layers", ()) if c.get("ring")), default=0)
 
     def _swa_safe_step_len(self, cache: dict[str, Any], off_b: mx.array, L_q: int) -> int:
-        """Return max chunk length `<= L_q` that avoids pre-SDPA SWA ring clobber."""
+        """Return max chunk length `<= L_q` that avoids pre-SDPA SWA ring clobber (`fs-ol2p`).
+
+        Zero-sync fast path: returns `L_q` immediately whenever `L_q <= 1`, `swa_cap <= 0`, or
+        `swa_cap >= window_size + L_q - 1`. Only on undersized SWA rings (`swa_cap < W + L_q - 1`)
+        inspects `max(off_b) - l_sys` and chunks into `max(1, swa_cap - W + 1)` once wrap begins.
+        """
         if L_q <= 1:
             return L_q
         swa_cap = self._cache_swa_cap(cache)
@@ -5120,7 +6422,11 @@ class FastGemma4Model:
     ) -> None:
         """Advance active slots through KV-owning layers only (`L_q >= 1`).
 
-        Exact mode keeps singleton linear operations for short sequences. Other calls use batched operations.
+        `exact=True` runs `B <= 8`, `L_q > 1` calls on the singleton linears (bit-identical to `L_q=1`). From 8
+        row-tokens they cost 33-331 ms a call on the Base M5 against 6-17 ms on the batched linears (11 ms at 6;
+        up to 19x on the M5, up to 6x on the M4 Pro over the same cells;
+        `docs/benchmarks/m5-gemma-rolling-20261129.json`, `drain_fix_findings`); `exact=False` always takes the
+        batched linears.
         """
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
         drain_slack = int(cache.get("drain_slack", 16))
@@ -5180,6 +6486,7 @@ class FastGemma4Model:
                     kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
                 )
                 self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                 break
 
             qkv = (
@@ -5191,8 +6498,9 @@ class FastGemma4Model:
                 qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
             )
             self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+            self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
 
-            att = self._attend_slot(
+            att = self._attend_slot_with_optional_sketch(
                 l, c, q_rot, k_sys_l[i], v_sys_l[i], off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
             )
             attn_out = (
@@ -5216,8 +6524,7 @@ class FastGemma4Model:
     ) -> mx.array:
         """Full slot-indexed step for `L_q >= 1` -> `[B, L_q - keep_from_col, V]`."""
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
-        if keep_from_col < 0 or keep_from_col >= L_q:
-            raise ValueError(f"Expected 0 <= keep_from_col < L_q ({L_q}), got {keep_from_col}")
+        keep_from_col = self._validate_keep_from_col(keep_from_col, L_q)
         rows = B * L_q
         l_sys = cache["l_sys"]
         swa_cap = cache["swa_cap"]
@@ -5292,6 +6599,7 @@ class FastGemma4Model:
                         kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
                     )
                     self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+                    self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                     x_in = mx.contiguous(x_in[:, keep_from_col:, :])
                     h = mx.contiguous(h[:, keep_from_col:, :])
                     if pli is not None:
@@ -5306,11 +6614,12 @@ class FastGemma4Model:
                         qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
                     )
                     self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+                    self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
             else:
                 q_raw = self._apply_qlinear(l, "q_proj", x_in)
                 q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
 
-            att = self._attend_slot(
+            att = self._attend_slot_with_optional_sketch(
                 l, c, q_rot, k_sys_l[kv_idx], v_sys_l[kv_idx], off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
             )
 
@@ -5422,6 +6731,7 @@ class FastGemma4Model:
                         kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
                     )
                     self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+                    self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                     x_in = mx.contiguous(x_in[:, keep_from_col:, :])
                     h = mx.contiguous(h[:, keep_from_col:, :])
                     if pli is not None:
@@ -5441,11 +6751,12 @@ class FastGemma4Model:
                         qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
                     )
                     self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+                    self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
             else:
                 q_raw = self._apply_qlinear(l, "q_proj", x_in)
                 q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
 
-            att = self._attend_slot(
+            att = self._attend_slot_with_optional_sketch(
                 l, c, q_rot, k_sys_l[kv_idx], v_sys_l[kv_idx], off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
             )
 
@@ -5527,6 +6838,7 @@ class FastGemma4Model:
                     qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
                 )
                 self._scatter_slot_kv(c, k_rot, v_norm, slot_idx, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                 if i == split_idx and n_keep < B:
                     q_rot = q_rot[:n_keep]
                     h = h[:n_keep]
@@ -5540,7 +6852,7 @@ class FastGemma4Model:
                 q_raw = self._apply_qlinear(l, "q_proj", x_in)
                 q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
 
-            att = self._attend_slot(
+            att = self._attend_slot_with_optional_sketch(
                 l, c, q_rot, k_sys_l[kv_idx], v_sys_l[kv_idx], off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
             )
 
@@ -5580,8 +6892,7 @@ class FastGemma4Model:
     ) -> tuple[mx.array, mx.array]:
         """Exact `K+1` MTP verification (+ optional `keep_from_col` FF jump) matching `L_q=1` `0.0` ULP."""
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
-        if keep_from_col < 0 or keep_from_col >= L_q:
-            raise ValueError(f"Expected 0 <= keep_from_col < L_q ({L_q}), got {keep_from_col}")
+        keep_from_col = self._validate_keep_from_col(keep_from_col, L_q)
         swa_cap_eff = self._cache_swa_cap(cache)
         if swa_cap_eff > 0 and L_q > swa_cap_eff:
             raise ValueError(
@@ -5683,6 +6994,7 @@ class FastGemma4Model:
                     if is_slot_cache:
                         pos_slot = swa_slot if c["ring"] else full_slot
                         self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+                        self._append_slot_sketch_step(c, eff_slot_idx, pos_slot, k_rot, l_sys)
                     else:
                         ring_cap = c["cap"] if c["ring"] else 0
                         scatter_kv_ragged(c["k"], c["v"], k_rot, v_norm, off_b, l_sys, ring_cap)
@@ -5701,6 +7013,7 @@ class FastGemma4Model:
                     if is_slot_cache:
                         pos_slot = swa_slot if c["ring"] else full_slot
                         self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
+                        self._append_slot_sketch_step(c, eff_slot_idx, pos_slot, k_rot, l_sys)
                     else:
                         ring_cap = c["cap"] if c["ring"] else 0
                         scatter_kv_ragged(c["k"], c["v"], k_rot, v_norm, off_b, l_sys, ring_cap)
@@ -5709,7 +7022,7 @@ class FastGemma4Model:
                 q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
 
             if is_slot_cache:
-                att = self._attend_slot(
+                att = self._attend_slot_with_optional_sketch(
                     l,
                     c,
                     q_rot,
@@ -5948,6 +7261,7 @@ class FastGemma4Model:
                         else:
                             c["k"][b_idx, s0:s1] = k_store
                             c["v"][b_idx, s0:s1] = v_store
+                        self._append_slot_sketch_prefill(c, slot_indices, k_rot, s0, tok_lens, l_sys)
                     if include_last:
                         self._capture_early14_last_tokens(
                             h,
@@ -6018,6 +7332,7 @@ class FastGemma4Model:
                             vp_prev = c["v"][b_idx, :s1]
                             kd = kp_prev.transpose(0, 2, 1, 3) if is_4d else kp_prev[:, None, :, :]
                             vd = vp_prev.transpose(0, 2, 1, 3) if is_4d else vp_prev[:, None, :, :]
+                    self._append_slot_sketch_prefill(c, slot_indices, k_rot, s0, tok_lens, l_sys)
                     parts_k = []
                     parts_v = []
                     if l_sys > 0:
@@ -6174,7 +7489,7 @@ class FastGemma4Model:
                 q_raw = self._apply_qlinear(l, "q_proj", x_in)
             q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
 
-            att = self._attend_slot(
+            att = self._attend_slot_with_optional_sketch(
                 l,
                 c,
                 q_rot,
@@ -6593,6 +7908,7 @@ class FastGemma4Model:
                 k_sc = k_rot[:, -swa_cap:] if (is_ring and swa_tail) else k_rot
                 v_sc = v_norm[:, -swa_cap:] if (is_ring and swa_tail) else v_norm
                 self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
                 break
 
             qkv = self._apply_qlinear(l, "qkv_proj", x_in)
@@ -6625,9 +7941,11 @@ class FastGemma4Model:
                     masks,
                 )
                 self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
             else:
                 self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
-                att = self._attend_slot(
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
+                att = self._attend_slot_with_optional_sketch(
                     l, c, q_rot, k_sys_l[i], v_sys_l[i], eff_off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
                 )
             attn_out = self._apply_qlinear(l, "o_proj", att)

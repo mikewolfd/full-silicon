@@ -316,7 +316,10 @@ def test_cli_six_subcommands_default_engine_and_cleanup(
 
 
 def test_cli_explicit_flags_and_thinking_forwarding(
-    tmp_path: Path, spy_stack: dict[str, Any], capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spy_stack: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
     schema_path = tmp_path / "schema.json"
@@ -346,7 +349,7 @@ def test_cli_explicit_flags_and_thinking_forwarding(
             "--mtp",
             "on",
             "--gdn-state-mode",
-            "int8_blk32",
+            "int8_ef4",
             "--thinking-budget-tokens",
             "64",
             "--answer-max-tokens",
@@ -366,7 +369,7 @@ def test_cli_explicit_flags_and_thinking_forwarding(
         "ple_mmap": "on",
         "profile": "interactive",
         "load_mtp": True,
-        "gdn_state_mode": "int8_blk32",
+        "gdn_state_mode": "int8_ef4",
     }
     assert eng.generate_calls == []
     assert len(eng.chat_calls) == 1
@@ -383,21 +386,26 @@ def test_cli_explicit_flags_and_thinking_forwarding(
     assert out["text"] == "chat:ok" and out["reasoning"] == "thought"
 
     # 2. chat --messages + non-off effort without budget defaults thinking cap to 512.
-    rc = cli_module.main(
-        [
-            "chat",
-            "--messages",
-            str(msgs_path),
-            "--reasoning-effort",
-            "low",
-            "--mtp",
-            "off",
-            "--gdn-state-mode",
-            "int8_blk32",
-            "--ple-mmap",
-            "off",
-        ]
-    )
+    #    Mock host_phys_memory_gib=48.0 so `--ple-mmap off` is deterministic on <24 GiB CI runners.
+    import fast_shared.hw_check as hw_check_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(hw_check_mod, "host_phys_memory_gib", lambda default=48.0: 48.0)
+        rc = cli_module.main(
+            [
+                "chat",
+                "--messages",
+                str(msgs_path),
+                "--reasoning-effort",
+                "low",
+                "--mtp",
+                "off",
+                "--gdn-state-mode",
+                "int8_blk32",
+                "--ple-mmap",
+                "off",
+            ]
+        )
     assert rc == 0
     eng2 = _SpyEngine.instances[-1]
     assert eng2.init_kwargs["load_mtp"] is False
@@ -532,7 +540,6 @@ def test_cli_invalid_inputs_fail_before_engine_construction(
         ["chat", "--messages", str(empty_msgs)],
         ["chat", "--messages", str(bad_role_msgs)],
         # Incompatible flags
-        ["generate", "hi", "--ple-mmap", "off", "--ple-path", "/tmp/some.ple"],
         ["generate", "hi", "--reasoning-effort", "off", "--thinking-budget-tokens", "16"],
         ["chat"],
         ["chat", "both prompt", "--messages", str(good_msgs)],
@@ -544,12 +551,47 @@ def test_cli_invalid_inputs_fail_before_engine_construction(
         assert excinfo.value.code == 2, f"Expected exit 2 for {argv}"
         assert _SpyEngine.instances == [], f"Engine constructed on invalid argv: {argv}"
 
-    # Also verify --ple-mmap off fails when FAST_QWEN4_PLE_PATH is set in environment.
-    monkeypatch.setenv("FAST_QWEN4_PLE_PATH", "/tmp/env.ple")
-    with pytest.raises(SystemExit) as excinfo:
-        cli_module.main(["generate", "hi", "--ple-mmap", "off"])
-    assert excinfo.value.code == 2
-    assert _SpyEngine.instances == []
+    # Verify --ple-mmap off is allowed with --ple-path / FAST_QWEN4_PLE_PATH when Two-Cap fits,
+    # and fails closed when host RAM / Two-Cap budget obviously cannot hold the PLE table unless forced.
+    import fast_shared.hw_check as hw_check_mod
+
+    monkeypatch.delenv("FAST_QWEN4_FORCE_PLE_RESIDENT", raising=False)
+    with monkeypatch.context() as mp:
+        mp.setattr(hw_check_mod, "host_phys_memory_gib", lambda default=48.0: 48.0)
+        rc = cli_module.main(["generate", "hi", "--ple-mmap", "off", "--ple-path", "/tmp/some.ple"])
+        assert rc == 0
+        assert _SpyEngine.instances[-1].init_kwargs["ple_mmap"] == "off"
+        assert _SpyEngine.instances[-1].init_kwargs["ple_path"] == "/tmp/some.ple"
+        mp.setenv("FAST_QWEN4_PLE_PATH", "/tmp/env.ple")
+        rc_env = cli_module.main(["generate", "hi", "--ple-mmap", "off"])
+        assert rc_env == 0
+        assert _SpyEngine.instances[-1].init_kwargs["ple_mmap"] == "off"
+
+    _SpyEngine.instances.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(hw_check_mod, "host_phys_memory_gib", lambda default=48.0: 16.0)
+        mp.delenv("FAST_QWEN4_PLE_PATH", raising=False)
+        # `--ple-mmap off` WITHOUT `--ple-path` MUST still fail closed on 16 GiB host!
+        with pytest.raises(SystemExit) as excinfo:
+            cli_module.main(["generate", "hi", "--ple-mmap", "off"])
+        assert excinfo.value.code == 2
+        assert _SpyEngine.instances == []
+
+        with pytest.raises(SystemExit) as excinfo:
+            cli_module.main(["generate", "hi", "--ple-mmap", "off", "--ple-path", "/tmp/some.ple"])
+        assert excinfo.value.code == 2
+        assert _SpyEngine.instances == []
+
+        mp.setenv("FAST_QWEN4_PLE_PATH", "/tmp/env.ple")
+        with pytest.raises(SystemExit) as excinfo:
+            cli_module.main(["generate", "hi", "--ple-mmap", "off"])
+        assert excinfo.value.code == 2
+        assert _SpyEngine.instances == []
+
+        mp.setenv("FAST_QWEN4_FORCE_PLE_RESIDENT", "1")
+        rc_forced = cli_module.main(["generate", "hi", "--ple-mmap", "off"])
+        assert rc_forced == 0
+        assert len(_SpyEngine.instances) == 1
 
 
 @pytest.mark.parametrize(

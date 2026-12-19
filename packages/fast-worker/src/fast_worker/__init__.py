@@ -44,6 +44,7 @@ if False:  # pragma: no cover — static type-checking exports without eager `ty
         ACTIVE_JOB_STATES as ACTIVE_JOB_STATES,
         ANE_WORKLOAD_CLASSES as ANE_WORKLOAD_CLASSES,
         CPU_WORKLOAD_CLASSES as CPU_WORKLOAD_CLASSES,
+        DEFAULT_HEADROOM_AGX_WAIT_SEC as DEFAULT_HEADROOM_AGX_WAIT_SEC,
         FAILED_JOB_STATES as FAILED_JOB_STATES,
         GPU_WORKLOAD_CLASSES as GPU_WORKLOAD_CLASSES,
         MEM_WORKLOAD_CLASSES as MEM_WORKLOAD_CLASSES,
@@ -86,6 +87,7 @@ if False:  # pragma: no cover — static type-checking exports without eager `ty
         MAX_BUNDLE_BYTES as MAX_BUNDLE_BYTES,
         MAX_LOG_READ_LIMIT as MAX_LOG_READ_LIMIT,
         ROUTE_GC as ROUTE_GC,
+        ROUTE_STATS as ROUTE_STATS,
         AuthError as AuthError,
         ClaimResult as ClaimResult,
         ClusterStatus as ClusterStatus,
@@ -116,6 +118,8 @@ if False:  # pragma: no cover — static type-checking exports without eager `ty
         SelectionResult as SelectionResult,
         estimate_queue_etas as estimate_queue_etas,
         find_gpu_pause_preemption_candidates as find_gpu_pause_preemption_candidates,
+        find_headroom_cpu_pause_candidates as find_headroom_cpu_pause_candidates,
+        resolve_headroom_agx_wait_sec as resolve_headroom_agx_wait_sec,
     )
     from .store import StateStore as StateStore
     from .sync import (
@@ -135,6 +139,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "BurdenState": ("models", "BurdenState"),
     "CPU_WORKLOAD_CLASSES": ("models", "CPU_WORKLOAD_CLASSES"),
     "CoreTier": ("models", "CoreTier"),
+    "DEFAULT_HEADROOM_AGX_WAIT_SEC": ("models", "DEFAULT_HEADROOM_AGX_WAIT_SEC"),
     "FAILED_JOB_STATES": ("models", "FAILED_JOB_STATES"),
     "GPU_WORKLOAD_CLASSES": ("models", "GPU_WORKLOAD_CLASSES"),
     "JobReceipt": ("models", "JobReceipt"),
@@ -187,6 +192,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "MAX_LOG_READ_LIMIT": ("protocol", "MAX_LOG_READ_LIMIT"),
     "NotFoundError": ("protocol", "NotFoundError"),
     "ROUTE_GC": ("protocol", "ROUTE_GC"),
+    "ROUTE_STATS": ("protocol", "ROUTE_STATS"),
     "SubmitJobResult": ("protocol", "SubmitJobResult"),
     "ValidationError": ("protocol", "ValidationError"),
     "error_from_http": ("protocol", "error_from_http"),
@@ -199,8 +205,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SelectionResult": ("scheduler", "SelectionResult"),
     "estimate_queue_etas": ("scheduler", "estimate_queue_etas"),
     "find_gpu_pause_preemption_candidates": ("scheduler", "find_gpu_pause_preemption_candidates"),
+    "find_headroom_cpu_pause_candidates": ("scheduler", "find_headroom_cpu_pause_candidates"),
+    "resolve_headroom_agx_wait_sec": ("scheduler", "resolve_headroom_agx_wait_sec"),
     # store
     "StateStore": ("store", "StateStore"),
+    # stats
+    "classify_stats_sample": ("stats", "classify_stats_sample"),
+    "compute_cluster_stats": ("stats", "compute_cluster_stats"),
+    "format_stats_text": ("stats", "format_stats_text"),
+    "normalize_block_reason": ("stats", "normalize_block_reason"),
+    "read_cluster_stats_from_db": ("stats", "read_cluster_stats_from_db"),
     # native Darwin & cooperative GPU pause primitives
     "BonjourAdvertiser": ("discovery", "BonjourAdvertiser"),
     "DEFAULT_BONJOUR_SERVICE_TYPE": ("discovery", "DEFAULT_BONJOUR_SERVICE_TYPE"),

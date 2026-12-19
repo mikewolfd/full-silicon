@@ -5,9 +5,13 @@ import numpy as np
 import pytest
 
 from fast_shared.metal_mpp_int8 import (
+    DEFAULT_MPP_INT8_64X128_MIN_M,
+    DEFAULT_MPP_INT8_64X128_MIN_N,
     PACKS_META_ONLY,
     pack_affine_weights_for_mpp_i8,
     quantize_activations_i8_k64,
+    select_mpp_int8_tile,
+    should_use_mpp_int8_band16,
     should_use_mpp_int8_linear,
     should_use_mpp_w4a8,
     should_use_mpp_w8a8,
@@ -283,3 +287,315 @@ def test_mpp_linear_wrappers_wide_n_and_consumer_compat_cpu() -> None:
         assert wrap_linear_if_mpp_eligible(qwen_down, st_med, min_out_features=8192) is qwen_down
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_select_mpp_int8_tile_regimes_and_overrides_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fast_shared
+
+    monkeypatch.delenv("FAST_SILICON_MPP_INT8_TILE", raising=False)
+    assert DEFAULT_MPP_INT8_64X128_MIN_M == 512
+    assert DEFAULT_MPP_INT8_64X128_MIN_N == 128
+    assert fast_shared.DEFAULT_MPP_INT8_64X128_MIN_M == 512
+    assert fast_shared.DEFAULT_MPP_INT8_64X128_MIN_N == 128
+    assert fast_shared.select_mpp_int8_tile is select_mpp_int8_tile
+
+    # Wave 5b cold-DRAM M <= 16 stays gated OFF on W8A8/W4A8 linear predicates
+    for m_cold in (1, 2, 4, 8, 16):
+        assert not should_use_mpp_w8a8(m_cold, 4096, 8192, apple10_nax=True, allow_w8a8=True)
+        assert not should_use_mpp_w4a8(m_cold, 4096, 8192, apple10_nax=True)
+
+    # Small M < 64 routes to 32x64 sg4 in both inline and packed modes
+    for m_sm in (1, 2, 8, 16, 32, 63):
+        for inl in (True, False):
+            assert select_mpp_int8_tile(m_sm, 4096, 8192, bits=8, inline_weight_unpack=inl) == (32, 64, 4)
+            assert select_mpp_int8_tile(m_sm, 4096, 8192, bits=4, inline_weight_unpack=inl) == (32, 64, 4)
+
+    # Mid 64 <= M < 512 stays on 64x64 sg4 (avoids M=256 64x128 wave dip)
+    for m_mid in (64, 128, 256, 511):
+        for inl in (True, False):
+            assert select_mpp_int8_tile(m_mid, 4096, 8192, bits=8, inline_weight_unpack=inl) == (64, 64, 4)
+            assert select_mpp_int8_tile(m_mid, 4096, 8192, bits=4, inline_weight_unpack=inl) == (64, 64, 4)
+
+    # M >= 512, N >= 128: packed mode promotes to 64x128 sg8; inline PACKS_META_ONLY stays 64x64 sg4
+    for m_hi in (512, 513, 1024, 2048):
+        for n_w in (128, 192, 4096, 8192, 12352):
+            for bits in (4, 8):
+                assert select_mpp_int8_tile(m_hi, 4096, n_w, bits=bits, inline_weight_unpack=False) == (64, 128, 8)
+                assert select_mpp_int8_tile(m_hi, 4096, n_w, bits=bits, inline_weight_unpack=True) == (64, 64, 4)
+        # Narrow N < 128 stays on 64x64 even in packed mode
+        assert select_mpp_int8_tile(m_hi, 4096, 64, bits=8, inline_weight_unpack=False) == (64, 64, 4)
+
+    # Explicit tile_mode overrides and env var override (including tile_mode="auto" overriding env var)
+    assert select_mpp_int8_tile(16, 4096, 8192, bits=8, inline_weight_unpack=True, tile_mode="64x128") == (64, 128, 8)
+    assert select_mpp_int8_tile(2048, 4096, 8192, bits=8, inline_weight_unpack=False, tile_mode="64x64") == (64, 64, 4)
+    assert select_mpp_int8_tile(2048, 4096, 8192, bits=8, inline_weight_unpack=False, tile_mode="32x64") == (32, 64, 4)
+
+    monkeypatch.setenv("FAST_SILICON_MPP_INT8_TILE", "64x128")
+    assert select_mpp_int8_tile(512, 4096, 8192, bits=8, inline_weight_unpack=True) == (64, 128, 8)
+    assert select_mpp_int8_tile(512, 4096, 8192, bits=8, inline_weight_unpack=True, tile_mode="64x64") == (64, 64, 4)
+    assert select_mpp_int8_tile(512, 4096, 8192, bits=8, inline_weight_unpack=True, tile_mode="auto") == (64, 64, 4)
+
+    # Unrecognized non-empty env var fails closed (ValueError)
+    monkeypatch.setenv("FAST_SILICON_MPP_INT8_TILE", "64x256")
+    with pytest.raises(ValueError, match="FAST_SILICON_MPP_INT8_TILE"):
+        select_mpp_int8_tile(512, 4096, 8192, bits=8, inline_weight_unpack=True)
+    # Explicit tile_mode still succeeds even if env is invalid
+    assert select_mpp_int8_tile(512, 4096, 8192, bits=8, inline_weight_unpack=True, tile_mode="64x64") == (64, 64, 4)
+    monkeypatch.delenv("FAST_SILICON_MPP_INT8_TILE", raising=False)
+
+    # Fail-closed validation against bools, floats, non-bool inline_weight_unpack, non-positive dims, bad bits, bad tile_mode
+    for bad_kw in (
+        {"m": True, "k": 4096, "n": 8192, "bits": 8},
+        {"m": 512.9, "k": 4096, "n": 8192, "bits": 8},
+        {"m": 512, "k": 4096.0, "n": 8192, "bits": 8},
+        {"m": 512, "k": 4096, "n": 8192, "bits": 8, "inline_weight_unpack": "false"},
+        {"m": 512, "k": 4096, "n": 8192, "bits": 8, "inline_weight_unpack": 0},
+        {"m": 0, "k": 4096, "n": 8192, "bits": 8},
+        {"m": -1, "k": 4096, "n": 8192, "bits": 8},
+        {"m": 512, "k": 4096, "n": 8192, "bits": 6},
+        {"m": 512, "k": 4096, "n": 8192, "bits": 8, "tile_mode": "128x128"},
+        {"m": 512, "k": 4096, "n": 8192, "bits": 8, "tile_mode": 64},
+    ):
+        with pytest.raises(ValueError):
+            select_mpp_int8_tile(**bad_kw)  # type: ignore[arg-type]
+
+
+def test_mpp_int8_64x128_msl_and_validation_cpu() -> None:
+    from unittest.mock import patch
+
+    from fast_shared import metal_mpp_int8 as mppi
+
+    slc_m5 = 16 * 1024 * 1024
+    # Auto tn=None resolves via select_mpp_int8_tile: packed W8 M>=512 selects TN=128 -> band16=False!
+    assert not should_use_mpp_int8_band16(
+        2048, 4096, 12288, bits=8, slc_bytes=slc_m5, inline_weight_unpack=False
+    )
+    assert should_use_mpp_int8_band16(
+        2048, 4096, 12288, bits=8, slc_bytes=slc_m5, inline_weight_unpack=True
+    )
+    # Explicit tn=64 override still honors packed W8 band16, while explicit tn=128 keeps it OFF
+    assert should_use_mpp_int8_band16(
+        2048, 4096, 12288, bits=8, tm=64, tn=64, slc_bytes=slc_m5, inline_weight_unpack=False
+    )
+    assert not should_use_mpp_int8_band16(
+        2048, 4096, 12288, bits=8, tm=64, tn=128, slc_bytes=slc_m5, inline_weight_unpack=False
+    )
+    assert should_use_mpp_int8_band16(
+        2048, 4096, 12288, bits=8, tm=64, tn=128, slc_bytes=slc_m5, inline_weight_unpack=True
+    )
+
+    # Verify band_tiles=8 (TN=128) tile-coordinate bijection across non-divisible (n_tiles, m_tiles)
+    for n_tiles in (1, 3, 8, 9, 15, 16, 17, 97):
+        for m_tiles in (1, 8, 16, 17, 19, 32):
+            seen: set[tuple[int, int]] = set()
+            for tg_x in range(n_tiles):
+                for tg_y in range(m_tiles):
+                    if m_tiles > 16:
+                        band = tg_x // 8
+                        band_w = min(8, n_tiles - band * 8)
+                        lin = (tg_x % 8) * m_tiles + tg_y
+                        nt = band * 8 + (lin % band_w)
+                        mt = lin // band_w
+                    else:
+                        nt, mt = tg_x, tg_y
+                    assert 0 <= nt < n_tiles and 0 <= mt < m_tiles
+                    seen.add((nt, mt))
+            assert len(seen) == n_tiles * m_tiles
+
+    def _capture(**kwargs: object) -> tuple[str, str, str]:
+        captured: list[dict[str, object]] = []
+
+        def _fake(*args, **kw):
+            captured.append({"args": args, "kwargs": kw})
+            return object()
+
+        saved = dict(mppi._GEMM_KERNELS)
+        try:
+            mppi._GEMM_KERNELS.clear()
+            with patch.object(mppi.mx.fast, "metal_kernel", side_effect=_fake):
+                mppi._get_gemm_kernel(**kwargs)
+        finally:
+            mppi._GEMM_KERNELS.clear()
+            mppi._GEMM_KERNELS.update(saved)
+        assert len(captured) == 1
+        a, kw = captured[0]["args"], captured[0]["kwargs"]
+        name = str(a[0]) if a else str(kw["name"])
+        return name, str(kw.get("header", "")), str(kw["source"])
+
+    with patch.object(mppi, "_chip_slc_bytes", return_value=slc_m5):
+        # Inline W8 64x128 sg8
+        nm, hdr, src = _capture(
+            bits=8, k=4096, n=8192, tm=64, tn=128, sgs=8, has_bias=False, inline_weight_unpack=True, use_band16=False
+        )
+        assert "64x128_8" in nm and not nm.endswith("_b16")
+        assert "threadgroup uint4 tg_w[2][128 * 4];" in src
+        assert "(tid + 256u)" in hdr
+        assert "execution_simdgroups<8>" in hdr
+
+        # Inline W4 64x128 sg8 with explicit band16 scales band width to 8 tiles (8*128 == 1024 cols)
+        nm4, hdr4, src4 = _capture(
+            bits=4, k=4096, n=8192, tm=64, tn=128, sgs=8, has_bias=True, inline_weight_unpack=True, use_band16=True
+        )
+        assert nm4.endswith("_b_b16")
+        assert "threadgroup uint4 tg_w[2][128 * 2];" in src4
+        assert "uint band = tg_x / 8u;" in src4
+        assert "threadgroup float tg_bias[TN];" in src4
+        assert "execution_simdgroups<8>" in hdr4
+
+        # Packed W8 64x128 sg8 uses double-buffered tg_xm[2][TM] / tg_wm[2][TN] and auto-disables band16
+        nmp, hdrp, srcp = _capture(
+            bits=8, k=4096, n=12288, tm=64, tn=128, sgs=8, has_bias=False, inline_weight_unpack=False
+        )
+        assert "64x128_8" in nmp and not nmp.endswith("_b16")
+        assert "threadgroup float2 tg_xm[2][TM];" in srcp
+        assert "threadgroup uint tg_wm[2][TN];" in srcp
+        assert "execution_simdgroups<8>" in hdrp
+
+    # Invalid geometries fail closed with distinct divisibility, capacity, and TG-SRAM errors
+    with pytest.raises(ValueError, match="not divisible"):
+        mppi._get_gemm_kernel(bits=8, k=256, n=256, tm=49, tn=64, sgs=4, has_bias=False)
+    with pytest.raises(ValueError, match="32 elements/thread"):
+        mppi._get_gemm_kernel(bits=8, k=256, n=256, tm=64, tn=128, sgs=4, has_bias=False)
+    with pytest.raises(ValueError, match="TG-SRAM"):
+        mppi._get_gemm_kernel(bits=8, k=256, n=256, tm=64, tn=256, sgs=16, has_bias=False)
+
+
+def test_mpp_int8_64x128_macho_zero_spill_const_device_and_advisories_cpu() -> None:
+    """Verify spill_guard collection, 0 B spill, const_device=ok, <= 32 KiB TG-SRAM, and 0 hw_advisories."""
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from fast_shared import metal_mpp_int8 as mppi
+    from fast_shared import spill_guard as sg
+
+    # AST builder coverage AND live collector coverage must include the new 64x128 and packed variants
+    repo_root = Path(__file__).resolve().parents[3]
+    missing = [m for m in sg.check_registry_coverage(repo_root, packages=["fast-shared"]) if "metal_mpp_int8" in m]
+    assert missing == [], f"Missing spill_guard builders for metal_mpp_int8: {missing}"
+    collected = sg.collect_repo_kernels(repo_root, modules=["fast_shared.metal_mpp_int8"])
+    collected_keys = {sp.key for sp in collected}
+    expected_keys = {
+        "fast_shared.metal_mpp_int8::mpp_qx_i8_k64_bf16_2048",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_inline_bf16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_inline_bf16_b16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_packed_64x128_bf16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_packed_64x128_bf16_bias",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w4_packed_64x128_bf16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w4_packed_64x128_bf16_b16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_inline_64x128_bf16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_inline_64x128_bf16_b16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_inline_64x128_bf16_bias",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w4_inline_64x128_bf16",
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w4_inline_64x128_bf16_b16",
+    }
+    assert expected_keys <= collected_keys, f"Missing collected spill_guard keys: {expected_keys - collected_keys}"
+    assert all(sp.capture_error is None for sp in collected), [sp.capture_error for sp in collected if sp.capture_error]
+
+    if not sg.is_metal_compiler_available():
+        pytest.skip("macOS Metal.framework CPU compiler unavailable")
+
+    host = sg.detect_host_metal_info()
+    # On BOTH Apple9 and Apple10+, verify _get_qx_kernel (bf16 & f16) has 0 B spill & 0 advisories
+    for dt_name, t_metal in (("bf16", "bfloat"), ("f16", "half")):
+        captured_qx: list[dict[str, object]] = []
+        orig_mk = mppi.mx.fast.metal_kernel
+
+        def _spy_qx(*args, **kw):
+            captured_qx.append({"args": args, "kwargs": kw})
+            return orig_mk(*args, **kw)
+
+        saved_qx = dict(mppi._QX_KERNELS)
+        try:
+            mppi._QX_KERNELS.clear()
+            with patch.object(mppi.mx.fast, "metal_kernel", side_effect=_spy_qx):
+                mppi._get_qx_kernel(2048, dt_name)
+        finally:
+            mppi._QX_KERNELS.clear()
+            mppi._QX_KERNELS.update(saved_qx)
+        a, kw = captured_qx[0]["args"], captured_qx[0]["kwargs"]
+        kname = str(a[0]) if a else str(kw["name"])
+        in_n = list(a[1]) if len(a) > 1 else list(kw["input_names"])
+        out_n = list(a[2]) if len(a) > 2 else list(kw["output_names"])
+        ov_qx = {"x": f"const device {t_metal}*", "x_q": "device int8_t*", "x_meta": "device uint*"}
+        msl_d = sg.build_standalone_msl(kname, str(kw.get("header", "")), str(kw["source"]), in_n, out_n, t_metal=t_metal, buf_overrides=ov_qx)
+        msl_c = sg.build_standalone_msl(kname, str(kw.get("header", "")), str(kw["source"]), in_n, out_n, t_metal=t_metal, buf_overrides=ov_qx, input_address_space="constant")
+        res_qx = sg.compile_and_inspect_msl(msl_d, kname, const_msl_source=msl_c)
+        assert res_qx.status == "ok", f"{kname}: {res_qx.compile_error}"
+        assert res_qx.spill_bytes == 0, f"{kname}: spill={res_qx.spill_bytes}"
+        assert res_qx.const_device_violation is False, f"{kname}: {res_qx.const_device_error}"
+        assert res_qx.hw_advisories == (), f"{kname}: adv={res_qx.hw_advisories}"
+
+    if host.gpu_generation not in ("apple10", "apple11"):
+        pytest.skip("metal_mpp_int8 64x128 sg8 GEMM requires Apple10+ Metal 4 NAX compiler")
+
+    # On Apple10+, audit ALL 64x128 sg8 variants across bits, inline/packed, bias, dtype, and band16
+    for bits in (4, 8):
+        for inline_unpack in (True, False):
+            for has_bias in (False, True):
+                for out_dt, t_metal in (("bf16", "bfloat"), ("f16", "half")):
+                    for use_band16 in (False, True):
+                        if out_dt == "f16" and use_band16:
+                            continue  # keep pure-CPU suite fast while covering full matrix
+                        captured: list[dict[str, object]] = []
+                        orig_mk = mppi.mx.fast.metal_kernel
+
+                        def _spy(*args, **kw):
+                            captured.append({"args": args, "kwargs": kw})
+                            return orig_mk(*args, **kw)
+
+                        saved = dict(mppi._GEMM_KERNELS)
+                        try:
+                            mppi._GEMM_KERNELS.clear()
+                            with patch.object(mppi.mx.fast, "metal_kernel", side_effect=_spy):
+                                mppi._get_gemm_kernel(
+                                    bits=bits,
+                                    k=4096,
+                                    n=8192,
+                                    tm=64,
+                                    tn=128,
+                                    sgs=8,
+                                    has_bias=has_bias,
+                                    out_dtype_name=out_dt,
+                                    inline_weight_unpack=inline_unpack,
+                                    use_band16=use_band16,
+                                )
+                        finally:
+                            mppi._GEMM_KERNELS.clear()
+                            mppi._GEMM_KERNELS.update(saved)
+
+                        assert len(captured) == 1
+                        a, kw = captured[0]["args"], captured[0]["kwargs"]
+                        kname = str(a[0]) if a else str(kw["name"])
+                        in_n = list(a[1]) if len(a) > 1 else list(kw["input_names"])
+                        out_n = list(a[2]) if len(a) > 2 else list(kw["output_names"])
+                        ov = {
+                            "x_q": "const device int8_t*",
+                            "x_meta": "const device uint*",
+                            "wq": "const device uint*",
+                            "w_i8": "const device int8_t*",
+                            "w_i4": "const device uint*",
+                            "w_meta": "const device uint*",
+                            "bias": f"const device {t_metal}*",
+                            "out": f"device {t_metal}*",
+                        }
+                        msl_d = sg.build_standalone_msl(
+                            kname, str(kw.get("header", "")), str(kw["source"]), in_n, out_n, t_metal=t_metal, buf_overrides=ov
+                        )
+                        msl_c = sg.build_standalone_msl(
+                            kname,
+                            str(kw.get("header", "")),
+                            str(kw["source"]),
+                            in_n,
+                            out_n,
+                            t_metal=t_metal,
+                            buf_overrides=ov,
+                            input_address_space="constant",
+                        )
+                        res = sg.compile_and_inspect_msl(msl_d, kname, const_msl_source=msl_c)
+                        assert res.status == "ok", f"{kname}: {res.compile_error}"
+                        assert res.spill_bytes == 0, f"{kname}: spill={res.spill_bytes}"
+                        assert res.tg_sram_bytes is not None and res.tg_sram_bytes <= 32_768, (
+                            f"{kname}: tg_sram_bytes={res.tg_sram_bytes}"
+                        )
+                        assert res.const_device_violation is False, f"{kname}: {res.const_device_error}"
+                        assert res.hw_advisories == (), f"{kname}: hw_advisories={res.hw_advisories}"

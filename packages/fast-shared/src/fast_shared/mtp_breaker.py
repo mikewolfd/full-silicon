@@ -1,4 +1,4 @@
-"""Shared chip-aware acceptance-rate circuit breaker for speculative decoding."""
+"""Shared chip-aware acceptance-rate circuit breaker for speculative decoding (`fs-0a03` / `fs-ag7o` / `fs-kdvh` / `fs-riwi`)."""
 
 from __future__ import annotations
 
@@ -18,10 +18,10 @@ DEFAULT_REPROBE_AFTER_TOKENS: int = 32
 _DEFAULT_REPROBE_AFTER_TOKENS: int = DEFAULT_REPROBE_AFTER_TOKENS
 _DEFAULT_BACKOFF_CAP_FACTOR: int = 8
 _REF_CODEC_BPW: float = 4.0
-_REF_BW_APPLE10_GBS: float = 153.0
-_REF_BW_APPLE9_GBS: float = 273.0
+_REF_BW_APPLE10_GBS: float = 153.0  # Base M5 nominal DRAM BW (fs-0a03 calibration baseline)
+_REF_BW_APPLE9_GBS: float = 273.0  # M4 Pro nominal DRAM BW (fs-0a03 calibration baseline)
 _REF_BW_UNKNOWN_GBS: float = 200.0
-_BPW_TOKEN_RE = re.compile(r"(?:^|[_-])q(\d+)(?:bpw|b)?(?:$|[_-])")
+_BPW_TOKEN_RE = re.compile(r"(?:^|[_-])(?:q|xort|e8[_-]?|l5[_-]?)(\d+)(?:bpw|b)?(?:$|[_-])")
 _BPW_SUFFIX_RE = re.compile(r"(\d+(?:\.\d+)?)bpw")
 
 
@@ -84,6 +84,28 @@ def _estimate_format_bpw(label: str | None) -> float | None:
         return 8.0
     if label in ("mxfp4", "affine_q4", "affine_q4_g64", "affine_q4_g32", "affine_q4_g128", "q4", "oq4e"):
         return 4.0
+    if label.startswith("xort_g128") or label.startswith("xort2"):
+        return 2.0
+    if label.startswith("xort3"):
+        return 3.0
+    if label.startswith("l5_box"):
+        m_l5 = _BPW_SUFFIX_RE.search(label)
+        if m_l5 is not None:
+            try:
+                val = float(m_l5.group(1))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return val if (math.isfinite(val) and val > 0.0) else None
+        return 4.0
+    if label.startswith("e8"):
+        m_e8 = _BPW_SUFFIX_RE.search(label)
+        if m_e8 is not None:
+            try:
+                val = float(m_e8.group(1))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return val if (math.isfinite(val) and val > 0.0) else None
+        return 3.0
     m_bpw = _BPW_SUFFIX_RE.search(label)
     if m_bpw is not None:
         try:
@@ -106,6 +128,8 @@ def _resolve_effective_codec_bpw(codec: str | None, hot_format: str | None) -> f
     cold_bpw = _estimate_format_bpw(codec)
     hot_bpw = _estimate_format_bpw(hot_format)
     if cold_bpw is not None and hot_bpw is not None:
+        # Mixed oMX checkpoints (e.g. cold xort_g128_v1 + hot affine_q4_g64/mxfp4) route a majority
+        # of active tokens through hot experts; weight 60% hot / 40% cold.
         return 0.60 * hot_bpw + 0.40 * cold_bpw
     if hot_bpw is not None:
         return hot_bpw
@@ -344,6 +368,7 @@ def recommended_mtp_breaker_config(
     hot_format: str | None = None,
     k_cfg: int | None = None,
     dram_bw_gbs: float | None = None,
+    is_moe: bool = False,
     reprobe_after_tokens: int | None = _DEFAULT_REPROBE_AFTER_TOKENS,
     probe_rounds: int = 2,
     probe_draft_k: int | None = None,
@@ -351,10 +376,11 @@ def recommended_mtp_breaker_config(
     max_reprobe_after_tokens: int | None = None,
     min_probe_tokens_per_round: float | None = None,
 ) -> MtpCircuitBreakerConfig:
-    """Return chip-, mode-, replay-, codec-, horizon-, and BW-aware break-even breaker thresholds."""
+    """Return chip-, mode-, replay-, codec-, horizon-, BW-, and MoE-aware break-even breaker thresholds."""
     grammar_on = _require_bool(has_grammar, "has_grammar")
     single_sub = _require_bool(single_submission, "single_submission")
     replay_on = _require_bool(deferred_replay, "deferred_replay")
+    moe_on = _require_bool(is_moe, "is_moe")
     if apple10_nax is not None:
         a10_override: bool | None = _require_bool(apple10_nax, "apple10_nax")
     else:
@@ -401,16 +427,26 @@ def recommended_mtp_breaker_config(
         if is_a10:
             base_tpr = 1.90 if single_sub else 2.15
         elif is_a9:
-            base_tpr = 1.65 if single_sub else 1.80
+            if moe_on:
+                # Sparse MoE verify (`T = 1 + K`) fans out across distinct top-k experts per row;
+                # M4 Pro Qwen4-35B-A3B oQ4e two_sync_staged paired ABBA measures 2.15x AR cost/round
+                # at K=3 (2.10x prose / 2.21x code) and ~2.46x at K=4 (`fs-riwi`).
+                base_tpr = 1.90 if single_sub else 2.15
+            else:
+                base_tpr = 1.65 if single_sub else 1.80
         else:
             base_tpr = 1.80 if single_sub else 1.90
 
     adj = 0.0
 
     # 1. Draft horizon `k_cfg` relative to chip/mode calibration horizon (`recommended_mtp_draft_k`).
-    k_ref = 3 if (is_a10 or grammar_on or not is_a9) else 4
+    k_ref = 3 if (is_a10 or grammar_on or moe_on or not is_a9) else 4
     if eff_k_cfg is not None and eff_k_cfg != k_ref:
-        k_step = 0.12 if grammar_on else (0.20 if is_a10 else 0.15)
+        k_step = (
+            0.12
+            if grammar_on
+            else (0.25 if (is_a9 and moe_on) else (0.20 if is_a10 else 0.15))
+        )
         try:
             k_delta = float(eff_k_cfg - k_ref) * k_step
         except OverflowError as exc:
@@ -419,11 +455,14 @@ def recommended_mtp_breaker_config(
             raise ValueError(f"k_cfg is too large; got {k_cfg!r}")
         adj += k_delta
 
-    # 2. Deferred ReplaySSM (`int8_blk32`): amortizes GDN state writes/requantization
+    # 2. Deferred ReplaySSM (`int8_ef4` / `int8_blk32`): amortizes GDN state writes/requantization
     #    across W=8..16 and makes rollback zero-cost, lowering verify-to-base overhead vs eager commit.
     if replay_on:
         adj += -0.05 if grammar_on else -0.08
 
+    # 3. Target weight codec / `hot_format`: the MTP draft head (~0.485 GB, fixed) dominates more
+    #    when target MoE weights are lower-bpw (e.g. uniform xort2/xort3), raising break-even TPR,
+    #    and dominates less on heavier codecs (q6/q8/fp8/bf16), lowering break-even TPR.
     eff_bpw = _resolve_effective_codec_bpw(norm_codec, norm_hot)
     if eff_bpw is not None and math.isfinite(eff_bpw) and eff_bpw > 0.0:
         codec_delta = 0.14 * (math.log2(_REF_CODEC_BPW) - math.log2(eff_bpw))

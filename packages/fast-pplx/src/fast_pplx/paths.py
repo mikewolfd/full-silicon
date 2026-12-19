@@ -108,13 +108,13 @@ def require_runtime_paths(home: str | Path | None = None, require_ane: bool = Fa
     if not has_weights:
         raise FileNotFoundError(
             f"Missing exported weights at {p.weights_npz} or {p.model_dir}. "
-            "Run `fast-pplx setup-weights`."
+            "Run `fast-pplx setup-weights` or `scripts/export_weights.py`."
         )
     has_tok = p.tokenizer_json.exists() or (p.model_dir / "tokenizer.json").exists()
     if not has_tok:
         raise FileNotFoundError(
             f"Missing tokenizer file: {p.tokenizer_json}. "
-            "Run `fast-pplx setup-weights`."
+            "Run `fast-pplx setup-weights` or `scripts/export_weights.py`."
         )
     if require_ane:
         if not p.coreml_dylib.exists():

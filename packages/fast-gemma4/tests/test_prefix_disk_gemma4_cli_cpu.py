@@ -1,4 +1,4 @@
-"""Pure-CPU tests for Part A: `fast-gemma4` CLI `--prefix-disk-*` wiring & `serve` propagation."""
+"""Pure-CPU tests for `fs-ezpa` Part A: `fast-gemma4` CLI `--prefix-disk-*` wiring & `serve` propagation."""
 
 from __future__ import annotations
 

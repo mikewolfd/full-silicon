@@ -17,7 +17,6 @@ from __future__ import annotations
 import atexit
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-import contextlib
 import json
 import math
 import mmap
@@ -31,14 +30,18 @@ from typing import Any, Literal
 import numpy as np
 
 from fast_search.backends import cpu as _cpu_kernels
+from fast_search.codecs.common import _resolve_use_metal
+from fast_search.codecs.pq4d import pq4d_c16_maxsim_score_candidates_metal
 from fast_search.backends.ivf_native import (
     ivf_count_allowed_per_list_fast,
     ivf_soar_batch_topk_fast,
     warp_select_route_batch_fast,
 )
+from fast_search.codecs.adaptive_rescore import close_handles
 from fast_search.backends.cpu import (
     CpuBackendMode,
     detect_cpu_isa,
+    exact_topk_rows,
     fp16_maxsim_rerank_candidates_fast,
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_ivf_batch_topk_fastscan,
@@ -765,10 +768,7 @@ def _open_aligned_shard(
         return file_obj, mm, views
     except BaseException:
         views.clear()
-        if mm is not None:
-            with contextlib.suppress(BufferError):
-                mm.close()
-        file_obj.close()
+        close_handles(mm, file_obj)
         raise
 
 
@@ -970,26 +970,8 @@ class IVFPQ4DIndex:
         self._doc_ids_backing = None
         self._vec_to_slot_backing = None
 
-        rmm, rf = self._rerank_mmap_handle, self._rerank_mmap_file
-        mm, fobj = self._mmap_handle, self._mmap_file
-        self._rerank_mmap_handle = None
-        self._rerank_mmap_file = None
-        self._mmap_handle = None
-        self._mmap_file = None
-        try:
-            if rmm is not None:
-                with contextlib.suppress(BufferError):
-                    rmm.close()
-        finally:
-            if rf is not None:
-                rf.close()
-            try:
-                if mm is not None:
-                    with contextlib.suppress(BufferError):
-                        mm.close()
-            finally:
-                if fobj is not None:
-                    fobj.close()
+        close_handles(self._rerank_mmap_handle, self._rerank_mmap_file, self._mmap_handle, self._mmap_file)
+        self._rerank_mmap_handle = self._rerank_mmap_file = self._mmap_handle = self._mmap_file = None
 
     def __enter__(self) -> IVFPQ4DIndex:
         return self
@@ -2494,32 +2476,19 @@ class IVFPQ4DIndex:
             )
             if cand_scores.ndim == 1:
                 cand_scores = cand_scores[None, :]
-            for li in range(m_rows):
-                dst_qi = li if row_indices is None else int(row_indices[li])
-                vm = valid_mask[li]
-                if not bool(np.any(vm)):
-                    continue
-                v_idx = c_i32[li, vm]
-                c_ids = self.doc_ids_i64[v_idx]
-                top_sc, top_ids = _exact_topk_custom_ids(cand_scores[li, vm], c_ids, int(top_k))
-                take = int(top_ids.size)
-                if take > 0:
-                    out_sc[dst_qi, :take] = top_sc
-                    out_id[dst_qi, :take] = top_ids
-            return
-
-        for li in range(m_rows):
-            dst_qi = li if row_indices is None else int(row_indices[li])
-            vm = valid_mask[li]
-            if not bool(np.any(vm)):
-                continue
-            v_idx = cand_vidx[li, vm]
-            c_ids = self.doc_ids_i64[v_idx]
-            top_sc, top_ids = _exact_topk_custom_ids(cand_sc[li, vm], c_ids, int(top_k))
-            take = int(top_ids.size)
-            if take > 0:
-                out_sc[dst_qi, :take] = top_sc
-                out_id[dst_qi, :take] = top_ids
+            cand_sc = cand_scores
+        # Same order as `_exact_topk_custom_ids` per row: NaNs dropped, `(-score, doc_id)`.
+        top_id, top_sc = exact_topk_rows(
+            cand_sc,
+            self.doc_ids_i64[np.where(valid_mask, cand_vidx, 0)],
+            int(top_k),
+            valid=valid_mask,
+            drop_nan=True,
+            id_dtype=np.int64,
+        )
+        dst = slice(None) if row_indices is None else row_indices
+        out_sc[dst, :top_k] = top_sc
+        out_id[dst, :top_k] = top_id
 
     def _search_soar_or_muc_numpy(
         self,
@@ -2929,7 +2898,7 @@ class IVFPQ4DIndex:
                     out_sc[row_indices, :top_k] = rr_s
                 return
 
-            cand_scores = rerank_dense_fp16_candidates_fast(
+            slot_s = rerank_dense_fp16_candidates_fast(
                 q_f16,
                 self.rerank_fp16,
                 cand_vidx,
@@ -2937,32 +2906,12 @@ class IVFPQ4DIndex:
                 cpu_backend=cpu_backend,
                 max_threads=int(max_threads),
             )
-            for li in range(m_rows):
-                dst_qi = li if row_indices is None else int(row_indices[li])
-                vm = valid_mask[li]
-                if not bool(np.any(vm)):
-                    continue
-                v_slots = slot_i[li, vm]
-                c_ids = self.slot_doc_ids[v_slots]
-                c_sc = cand_scores[li, vm]
-                take = min(int(top_k), int(c_ids.size))
-                order = np.lexsort((c_ids, -c_sc))[:take]
-                out_sc[dst_qi, :take] = c_sc[order]
-                out_id[dst_qi, :take] = c_ids[order]
-            return
-
-        for li in range(m_rows):
-            dst_qi = li if row_indices is None else int(row_indices[li])
-            vm = valid_mask[li]
-            if not bool(np.any(vm)):
-                continue
-            v_slots = slot_i[li, vm]
-            c_ids = self.slot_doc_ids[v_slots]
-            c_sc = slot_s[li, vm]
-            take = min(int(top_k), int(c_ids.size))
-            order = np.lexsort((c_ids, -c_sc))[:take]
-            out_sc[dst_qi, :take] = c_sc[order]
-            out_id[dst_qi, :take] = c_ids[order]
+        top_id, top_sc = exact_topk_rows(
+            slot_s, self.slot_doc_ids[safe_slots], int(top_k), valid=valid_mask, id_dtype=np.int64
+        )
+        dst = slice(None) if row_indices is None else row_indices
+        out_sc[dst, :top_k] = top_sc
+        out_id[dst, :top_k] = top_id
 
     def search(
         self,
@@ -3984,7 +3933,12 @@ class IVFPQ4DIndex:
         )
         rr_file: Any | None = None
         rr_mm: mmap.mmap | None = None
+        rr_views: dict[str, np.ndarray] | None = None
         rr_view: np.ndarray | None = None
+        mu_c_norms_view: np.ndarray | None = None
+        b2l_view: np.ndarray | None = None
+        sigma_u8_view: np.ndarray | None = None
+        obj: IVFPQ4DIndex | None = None
         try:
             rr_secs = manifest.get("rerankSections")
             if load_rerank and isinstance(rr_secs, dict):
@@ -4047,14 +4001,15 @@ class IVFPQ4DIndex:
             return obj
         except BaseException:
             views.clear()
-            if rr_mm is not None:
-                with contextlib.suppress(BufferError):
-                    rr_mm.close()
-            if rr_file is not None:
-                rr_file.close()
-            with contextlib.suppress(BufferError):
-                mm.close()
-            file_obj.close()
+            if rr_views is not None:
+                rr_views.clear()
+            rr_view = None
+            mu_c_norms_view = None
+            b2l_view = None
+            sigma_u8_view = None
+            if obj is not None:
+                obj.close()
+            close_handles(rr_mm, rr_file, mm, file_obj)
             raise
 
 
@@ -4191,6 +4146,7 @@ class IVFMaxSimIndex:
         self._r1_f32: np.ndarray = r1
         self._r2_f32: np.ndarray = r2
         self._packed_blocks: np.ndarray | None = None
+        self._metal_bufs: tuple[tuple[Any, ...], dict[str, Any]] | None = None
         self._mmap_handle: mmap.mmap | None = None
         self._mmap_file: Any | None = None
         self._rerank_mmap_handle: mmap.mmap | None = None
@@ -4235,6 +4191,7 @@ class IVFMaxSimIndex:
         return self._packed_blocks
 
     def close(self) -> None:
+        self._metal_bufs = None
         if (
             self._mmap_handle is None
             and self._mmap_file is None
@@ -4254,26 +4211,8 @@ class IVFMaxSimIndex:
         self.centroid_doc_ids_i32 = None  # type: ignore[assignment]
         self.rerank_fp16 = None
 
-        rmm, rf = self._rerank_mmap_handle, self._rerank_mmap_file
-        mm, fobj = self._mmap_handle, self._mmap_file
-        self._rerank_mmap_handle = None
-        self._rerank_mmap_file = None
-        self._mmap_handle = None
-        self._mmap_file = None
-        try:
-            if rmm is not None:
-                with contextlib.suppress(BufferError):
-                    rmm.close()
-        finally:
-            if rf is not None:
-                rf.close()
-            try:
-                if mm is not None:
-                    with contextlib.suppress(BufferError):
-                        mm.close()
-            finally:
-                if fobj is not None:
-                    fobj.close()
+        close_handles(self._rerank_mmap_handle, self._rerank_mmap_file, self._mmap_handle, self._mmap_file)
+        self._rerank_mmap_handle = self._rerank_mmap_file = self._mmap_handle = self._mmap_file = None
 
     def __enter__(self) -> IVFMaxSimIndex:
         return self
@@ -4448,6 +4387,7 @@ class IVFMaxSimIndex:
             self.centroid_doc_offsets_i32 = built.centroid_doc_offsets_i32
             self.rerank_fp16 = built.rerank_fp16
             self._packed_blocks = None
+            self._metal_bufs = None
             return n_new_docs
 
         new_doc_ids, new_is_id = _validate_doc_ids_for_insert(doc_ids, n_new_docs, old_docs)
@@ -4510,6 +4450,7 @@ class IVFMaxSimIndex:
         )
         self._identity_doc_ids = bool(self._identity_doc_ids and new_is_id)
         self._packed_blocks = None
+        self._metal_bufs = None
         return n_new_docs
 
     def _score_candidate_docs_maxsim(
@@ -4704,6 +4645,190 @@ class IVFMaxSimIndex:
             out_id[:take] = top_ids
         return out_sc, out_id
 
+    def _stage1_metal(
+        self,
+        mx: Any,
+        q_normed: np.ndarray,
+        cand_mat: np.ndarray,
+        cand_counts: np.ndarray,
+        stage1_k: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Score every routed candidate with exact FP32-LUT `pq4d_c16` MaxSim on Metal (`fs-4uyb`).
+
+        Returns the same `(s1_ids, s1_scs)` layout as the CPU Stage-1 loop: per query the top
+        `stage1_k` candidates by `(-score, doc id)`, NaN scores dropped, `-1` padding. Only the
+        routed candidates reach the kernel, so filters applied during routing cannot leak.
+        """
+        n_q, q_toks = int(q_normed.shape[0]), int(q_normed.shape[1])
+        s1_ids = np.full((n_q, stage1_k), -1, dtype=np.int32)
+        s1_scs = np.full((n_q, stage1_k), -1e30, dtype=np.float32)
+        width = int(cand_counts.max()) if n_q else 0
+        if width <= 0:
+            return s1_ids, s1_scs
+        # Rebuild the device copies whenever append() or load swapped any source array.
+        src = (self.codes_u32, self.scale_bias_f16, self.doc_offsets_i32, self.codebook_f32)
+        if (
+            self._metal_bufs is None
+            or len(self._metal_bufs[0]) != len(src)
+            or any(a is not b for a, b in zip(self._metal_bufs[0], src))
+        ):
+            bufs = {
+                "codes": mx.array(self.codes_u32, dtype=mx.uint32),
+                "sb": mx.array(self.scale_bias_f16, dtype=mx.float16),
+                "offsets": mx.array(self.doc_offsets_i32, dtype=mx.int32),
+                "codebook": mx.array(self.codebook_f32, dtype=mx.float32),  # guard: allow-fp32
+            }
+            mx.eval(*bufs.values())  # guard: allow-eval
+            self._metal_bufs = (src, bufs)
+        bufs = self._metal_bufs[1]
+        q_rot, q_const = _prepare_pq4d_queries_cpu(
+            q_normed.reshape(n_q * q_toks, self.dim), self.mu_f32, self._r1_f32, self._r2_f32
+        )
+        if bool(np.all(cand_counts == width)):
+            cand = np.ascontiguousarray(cand_mat[:, :width], dtype=np.int32)
+        else:
+            cand = np.where(
+                np.arange(width, dtype=np.int32)[None, :] < cand_counts[:, None], cand_mat[:, :width], -1
+            ).astype(np.int32)
+        scores_mx = pq4d_c16_maxsim_score_candidates_metal(
+            mx.array(q_rot.reshape(n_q, q_toks, self.dim), dtype=mx.float32),  # guard: allow-fp32
+            mx.array(q_const.reshape(n_q, q_toks), dtype=mx.float32),  # guard: allow-fp32
+            bufs["codebook"],
+            bufs["codes"],
+            bufs["offsets"],
+            mx.array(cand, dtype=mx.int32),
+            bufs["sb"],
+        )
+        mx.eval(scores_mx)  # guard: allow-eval
+        scores = np.asarray(scores_mx, dtype=np.float32)
+        n_docs = self.num_docs
+        for qi in range(n_q):
+            keep = (cand[qi] >= 0) & (cand[qi] < n_docs) & ~np.isnan(scores[qi])
+            ids = cand[qi, keep]
+            if ids.size == 0:
+                continue
+            scs = scores[qi, keep]
+            if self._identity_doc_ids:
+                order = np.lexsort((ids, -scs))[:stage1_k]
+            else:
+                order = np.lexsort((ids, self.doc_ids_i64[ids], -scs))[:stage1_k]
+            s1_ids[qi, : order.size] = ids[order]
+            s1_scs[qi, : order.size] = scs[order]
+        return s1_ids, s1_scs
+
+    def _stage1_native(
+        self,
+        ms_fn: Any,
+        q_normed: np.ndarray,
+        cand_mat: np.ndarray,
+        cand_counts: np.ndarray,
+        stage1_k: int,
+        *,
+        cpu_backend: CpuBackendMode,
+        max_threads: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-query native FastScan Stage-1 over routed candidates (the CPU twin of `_stage1_metal`)."""
+        n_q, q_toks = int(q_normed.shape[0]), int(q_normed.shape[1])
+        packed = self._get_packed_blocks(cpu_backend=cpu_backend, max_threads=max_threads)
+        q_rot_all, q_const_all = _prepare_pq4d_queries_cpu(
+            q_normed.reshape(n_q * q_toks, self.dim), self.mu_f32, self._r1_f32, self._r2_f32
+        )
+        q_rot_all = q_rot_all.reshape(n_q, q_toks, self.dim)
+        q_const_all = q_const_all.reshape(n_q, q_toks)
+        s1_ids = np.full((n_q, stage1_k), -1, dtype=np.int32)
+        s1_scs = np.full((n_q, stage1_k), -1e30, dtype=np.float32)
+        extra_kw: dict[str, Any] = {}
+        if _fn_accepts_kwarg(ms_fn, "polish_top_r"):
+            extra_kw["polish_top_r"] = max(64, stage1_k)
+
+        for qi in range(n_q):
+            cnt = int(cand_counts[qi])
+            if cnt <= 0:
+                continue
+            c_int = cand_mat[qi, :cnt]
+            eff_s1_k = cnt if (not self._identity_doc_ids) else min(stage1_k, cnt)
+            q_extra_kw = extra_kw
+            if not self._identity_doc_ids and "polish_top_r" in extra_kw and eff_s1_k > extra_kw["polish_top_r"]:
+                q_extra_kw = {"polish_top_r": eff_s1_k}
+            c_loc_ids, c_loc_sc = ms_fn(
+                q_rot_all[qi],
+                q_const_all[qi],
+                self.codebook_f32,
+                packed,
+                self.doc_offsets_i32,
+                self.scale_bias_f16,
+                k=eff_s1_k,
+                raw_codes=self.codes_u32,
+                doc_ids=c_int,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+                **q_extra_kw,
+            )
+            if not self._identity_doc_ids and int(c_loc_ids.size) > stage1_k:
+                valid_l = c_loc_ids >= 0
+                v_ids = c_loc_ids[valid_l]
+                v_scs = c_loc_sc[valid_l]
+                if v_ids.size > 0:
+                    take_s1 = min(stage1_k, int(v_ids.size))
+                    ord_s1 = np.lexsort((self.doc_ids_i64[v_ids], -v_scs))[:take_s1]
+                    s1_ids[qi, :take_s1] = v_ids[ord_s1]
+                    s1_scs[qi, :take_s1] = v_scs[ord_s1]
+            else:
+                n_ret = min(stage1_k, int(c_loc_ids.size))
+                s1_ids[qi, :n_ret] = c_loc_ids[:n_ret]
+                s1_scs[qi, :n_ret] = c_loc_sc[:n_ret]
+        return s1_ids, s1_scs
+
+    def _finish_stage1(
+        self,
+        q_normed: np.ndarray,
+        s1_ids: np.ndarray,
+        s1_scs: np.ndarray,
+        out_sc: np.ndarray,
+        out_id: np.ndarray,
+        *,
+        top_k: int,
+        eff_rerank_k: int,
+        cpu_backend: CpuBackendMode,
+        max_threads: int,
+    ) -> None:
+        """FP16-rerank (or keep) the Stage-1 shortlist and write the final top-k rows in place."""
+        n_q = int(q_normed.shape[0])
+        if self.rerank_fp16 is not None and eff_rerank_k > 0:
+            q_f16_batch = np.ascontiguousarray(q_normed.astype(np.float16).astype(np.float32), dtype=np.float32)
+            rr_mat = fp16_maxsim_rerank_candidates_fast(
+                q_f16_batch,
+                self.rerank_fp16,
+                self.doc_offsets_i32,
+                s1_ids,
+                agg="sum",
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+            )
+            for qi in range(n_q):
+                valid = s1_ids[qi] >= 0
+                if not bool(np.any(valid)):
+                    continue
+                sel_docs = s1_ids[qi, valid]
+                c_ext = self.doc_ids_i64[sel_docs]
+                top_sc, top_ids = _exact_topk_custom_ids(rr_mat[qi, valid], c_ext, top_k)
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[qi, :take] = top_sc
+                    out_id[qi, :take] = top_ids
+        else:
+            for qi in range(n_q):
+                valid = s1_ids[qi] >= 0
+                if not bool(np.any(valid)):
+                    continue
+                sel_docs = s1_ids[qi, valid]
+                c_ext = self.doc_ids_i64[sel_docs]
+                top_sc, top_ids = _exact_topk_custom_ids(s1_scs[qi, valid], c_ext, top_k)
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[qi, :take] = top_sc
+                    out_id[qi, :take] = top_ids
+
     def _warp_select_route_numpy(
         self,
         q_normed: np.ndarray,
@@ -4815,8 +4940,15 @@ class IVFMaxSimIndex:
         *,
         max_threads: int | None = None,
         query_vector_space: str | None = None,
+        use_metal: bool | Literal["auto"] = False,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Sublinear multi-vector MaxSim search returning `(scores, doc_ids)`."""
+        """Sublinear multi-vector MaxSim search returning `(scores, doc_ids)`.
+
+        `use_metal=True` runs the PQ4D Stage-1 candidate pass (routed or fixed candidate sets) on
+        Metal and raises when Metal is unavailable or `dim > 1024`; `"auto"` does so only when Metal
+        is available. Routing, the FP16 rerank and the exact-FP16 shortcut for candidate sets that
+        already fit `rerank_k` stay on CPU; queries without tokens keep the empty-token result.
+        """
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -4826,6 +4958,12 @@ class IVFMaxSimIndex:
             raise ValueError(f"top_k must be positive, got {top_k}")
         if nprobe <= 0:
             raise ValueError(f"nprobe must be positive, got {nprobe}")
+        if not (use_metal is True or use_metal is False or (isinstance(use_metal, str) and use_metal == "auto")):
+            raise ValueError(f"use_metal must be True, False or 'auto', got {use_metal!r}")
+        if use_metal is True and self.dim > 1024:
+            raise ValueError(f"Metal MaxSim Stage-1 supports dim <= 1024, got {self.dim}")
+        # Resolve before any early return so use_metal=True fails closed when Metal is unavailable.
+        metal = _resolve_use_metal(use_metal) if use_metal is not False and self.dim <= 1024 else None
 
         q_arr = np.asarray(query_toks, dtype=np.float32)
         was_2d = q_arr.ndim == 2
@@ -4837,6 +4975,8 @@ class IVFMaxSimIndex:
             )
         n_q = int(q_arr.shape[0])
         n_docs = self.num_docs
+        if metal is not None and int(q_arr.shape[1]) == 0:
+            metal = None  # no query tokens: nothing to score, keep the legacy empty-token result
         allow_bitset, allowed_docs = _resolve_custom_allow_filter(
             allow_ids, allow_mask, n_docs, self.doc_ids_i64, self._identity_doc_ids
         )
@@ -4912,10 +5052,19 @@ class IVFMaxSimIndex:
                         cpu_backend=cpu_backend,
                         max_threads=eff_thr,
                     )
-                    for qi, row in enumerate(scores, start):
-                        order = np.lexsort((ext_ids, -row))[:take]
-                        out_sc[qi, :take] = row[order]
-                        out_id[qi, :take] = ext_ids[order]
+                    stop = start + len(batch)
+                    out_id[start:stop, :take], out_sc[start:stop, :take] = exact_topk_rows(
+                        scores, ext_ids, take, id_dtype=np.int64
+                    )
+            elif metal is not None:
+                cand = np.ascontiguousarray(np.broadcast_to(fixed_docs.astype(np.int32), (n_q, fixed_docs.size)))
+                counts = np.full((n_q,), fixed_docs.size, dtype=np.int32)
+                stage1_k = max(int(top_k), eff_rerank_k) if (self.rerank_fp16 is not None and eff_rerank_k > 0) else int(top_k)
+                s1_ids, s1_scs = self._stage1_metal(metal, q_normed, cand, counts, stage1_k)
+                self._finish_stage1(
+                    q_normed, s1_ids, s1_scs, out_sc, out_id,
+                    top_k=int(top_k), eff_rerank_k=eff_rerank_k, cpu_backend=cpu_backend, max_threads=eff_thr,
+                )
             else:
                 for qi, q_mat in enumerate(q_normed):
                     q_rot, q_const = _prepare_pq4d_queries_cpu(
@@ -5006,93 +5155,19 @@ class IVFMaxSimIndex:
                     out_id[qi, :take] = top_ids
             return (out_sc[0], out_id[0]) if was_2d else (out_sc, out_id)
 
-        if use_batched_native:
-            assert ms_fn is not None
-            packed = self._get_packed_blocks(cpu_backend=cpu_backend, max_threads=eff_thr)
-            q_rot_all, q_const_all = _prepare_pq4d_queries_cpu(
-                q_normed.reshape(n_q * q_toks, self.dim), self.mu_f32, self._r1_f32, self._r2_f32
-            )
-            q_rot_all = q_rot_all.reshape(n_q, q_toks, self.dim)
-            q_const_all = q_const_all.reshape(n_q, q_toks)
-
-            stage1_k = eff_rerank_k if (self.rerank_fp16 is not None and eff_rerank_k > 0) else int(top_k)
-            s1_ids = np.full((n_q, stage1_k), -1, dtype=np.int32)
-            s1_scs = np.full((n_q, stage1_k), -1e30, dtype=np.float32)
-            extra_kw: dict[str, Any] = {}
-            if _fn_accepts_kwarg(ms_fn, "polish_top_r"):
-                extra_kw["polish_top_r"] = max(64, stage1_k)
-
-            for qi in range(n_q):
-                cnt = int(cand_counts[qi])
-                if cnt <= 0:
-                    continue
-                c_int = cand_mat[qi, :cnt]
-                eff_s1_k = cnt if (not self._identity_doc_ids) else min(stage1_k, cnt)
-                q_extra_kw = extra_kw
-                if not self._identity_doc_ids and "polish_top_r" in extra_kw and eff_s1_k > extra_kw["polish_top_r"]:
-                    q_extra_kw = {"polish_top_r": eff_s1_k}
-                c_loc_ids, c_loc_sc = ms_fn(
-                    q_rot_all[qi],
-                    q_const_all[qi],
-                    self.codebook_f32,
-                    packed,
-                    self.doc_offsets_i32,
-                    self.scale_bias_f16,
-                    k=eff_s1_k,
-                    raw_codes=self.codes_u32,
-                    doc_ids=c_int,
-                    cpu_backend=cpu_backend,
-                    max_threads=eff_thr,
-                    **q_extra_kw,
-                )
-                if not self._identity_doc_ids and int(c_loc_ids.size) > stage1_k:
-                    valid_l = c_loc_ids >= 0
-                    v_ids = c_loc_ids[valid_l]
-                    v_scs = c_loc_sc[valid_l]
-                    if v_ids.size > 0:
-                        take_s1 = min(stage1_k, int(v_ids.size))
-                        ord_s1 = np.lexsort((self.doc_ids_i64[v_ids], -v_scs))[:take_s1]
-                        s1_ids[qi, :take_s1] = v_ids[ord_s1]
-                        s1_scs[qi, :take_s1] = v_scs[ord_s1]
-                else:
-                    n_ret = min(stage1_k, int(c_loc_ids.size))
-                    s1_ids[qi, :n_ret] = c_loc_ids[:n_ret]
-                    s1_scs[qi, :n_ret] = c_loc_sc[:n_ret]
-
-            if self.rerank_fp16 is not None and eff_rerank_k > 0:
-                q_f16_batch = np.ascontiguousarray(q_normed.astype(np.float16).astype(np.float32), dtype=np.float32)
-                rr_mat = fp16_maxsim_rerank_candidates_fast(
-                    q_f16_batch,
-                    self.rerank_fp16,
-                    self.doc_offsets_i32,
-                    s1_ids,
-                    agg="sum",
-                    cpu_backend=cpu_backend,
-                    max_threads=eff_thr,
-                )
-                for qi in range(n_q):
-                    valid = s1_ids[qi] >= 0
-                    if not bool(np.any(valid)):
-                        continue
-                    sel_docs = s1_ids[qi, valid]
-                    c_ext = self.doc_ids_i64[sel_docs]
-                    top_sc, top_ids = _exact_topk_custom_ids(rr_mat[qi, valid], c_ext, int(top_k))
-                    take = int(top_ids.size)
-                    if take > 0:
-                        out_sc[qi, :take] = top_sc
-                        out_id[qi, :take] = top_ids
+        if metal is not None or use_batched_native:
+            stage1_k = max(int(top_k), eff_rerank_k) if (self.rerank_fp16 is not None and eff_rerank_k > 0) else int(top_k)
+            if metal is not None:
+                s1_ids, s1_scs = self._stage1_metal(metal, q_normed, cand_mat, cand_counts, stage1_k)
             else:
-                for qi in range(n_q):
-                    valid = s1_ids[qi] >= 0
-                    if not bool(np.any(valid)):
-                        continue
-                    sel_docs = s1_ids[qi, valid]
-                    c_ext = self.doc_ids_i64[sel_docs]
-                    top_sc, top_ids = _exact_topk_custom_ids(s1_scs[qi, valid], c_ext, int(top_k))
-                    take = int(top_ids.size)
-                    if take > 0:
-                        out_sc[qi, :take] = top_sc
-                        out_id[qi, :take] = top_ids
+                s1_ids, s1_scs = self._stage1_native(
+                    ms_fn, q_normed, cand_mat, cand_counts, stage1_k, cpu_backend=cpu_backend, max_threads=eff_thr
+                )
+
+            self._finish_stage1(
+                q_normed, s1_ids, s1_scs, out_sc, out_id,
+                top_k=int(top_k), eff_rerank_k=eff_rerank_k, cpu_backend=cpu_backend, max_threads=eff_thr,
+            )
             return (out_sc[0], out_id[0]) if was_2d else (out_sc, out_id)
 
         # Pure-NumPy / fallback candidate scoring path
@@ -5221,7 +5296,9 @@ class IVFMaxSimIndex:
         )
         rr_file: Any | None = None
         rr_mm: mmap.mmap | None = None
+        rr_views: dict[str, np.ndarray] | None = None
         rr_view: np.ndarray | None = None
+        obj: IVFMaxSimIndex | None = None
         try:
             rr_secs = manifest.get("rerankSections")
             if load_rerank and isinstance(rr_secs, dict):
@@ -5261,14 +5338,12 @@ class IVFMaxSimIndex:
             return obj
         except BaseException:
             views.clear()
-            if rr_mm is not None:
-                with contextlib.suppress(BufferError):
-                    rr_mm.close()
-            if rr_file is not None:
-                rr_file.close()
-            with contextlib.suppress(BufferError):
-                mm.close()
-            file_obj.close()
+            if rr_views is not None:
+                rr_views.clear()
+            rr_view = None
+            if obj is not None:
+                obj.close()
+            close_handles(rr_mm, rr_file, mm, file_obj)
             raise
 
 

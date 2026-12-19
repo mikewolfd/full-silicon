@@ -796,6 +796,69 @@ def test_genrm_scorer_pairwise_swap_invariant_and_validation() -> None:
         scorer.score_pairwise_swap_invariant([("p", "a")])  # type: ignore[list-item]
 
 
+def test_genrm_pairwise_result_optional_pv_tags_and_ssit_interop() -> None:
+    """GenRMPairwiseResult optional (position_slot, is_longer_response) tags stay 100% backward compatible and feed SSIT."""
+    # Backward-compatible 5-arg construction defaults both optional tags to None
+    legacy = GenRMPairwiseResult(0.7, 0.3, 0.8, 0.6, 0.2)
+    assert legacy.position_slot is None
+    assert legacy.is_longer_response is None
+
+    tagged = GenRMPairwiseResult(
+        p_a=0.7, p_b=0.3, p_fwd_a=0.8, p_rev_a=0.6, order_disagreement=0.2, position_slot=1, is_longer_response=True
+    )
+    assert tagged.position_slot == 1
+    assert tagged.is_longer_response is True
+
+    # score_pairwise_swap_invariant populates position_slot=0 and is_longer_response (True / False / None)
+    def _mock_pw_tags(prompts, system_prompt, verdict_suffix, option_variants):
+        _ = system_prompt, verdict_suffix, option_variants
+        assert len(prompts) == 10  # 5 items x 2 orders
+        return [
+            [0.85, 0.15], [0.65, 0.35],  # item 0 (A longer): p_fwd=0.85, p_rev=0.35, delta=+0.50
+            [0.82, 0.18], [0.68, 0.32],  # item 1 (A longer): p_fwd=0.82, p_rev=0.32, delta=+0.50
+            [0.35, 0.65], [0.25, 0.75],  # item 2 (A shorter): p_fwd=0.35, p_rev=0.75, delta=-0.40
+            [0.30, 0.70], [0.30, 0.70],  # item 3 (A shorter): p_fwd=0.30, p_rev=0.70, delta=-0.40
+            [0.55, 0.45], [0.45, 0.55],  # item 4 (equal length): p_fwd=0.55, p_rev=0.55, delta=0.00
+        ]
+
+    scorer = GenRMScorer(logit_scorer=_mock_pw_tags)
+    res = scorer.score_pairwise_swap_invariant(
+        [
+            ("p0", "Much longer candidate A text", "Short B"),
+            ("p1", "Another longer response A here", "Tiny B"),
+            ("p2", "Short A", "Much longer candidate B response"),
+            ("p3", "Tiny A", "Another longer response B text"),
+            ("p4", "EqualA", "EqualB"),
+        ]
+    )
+    assert [r.position_slot for r in res] == [0, 0, 0, 0, 0]
+    assert [r.is_longer_response for r in res] == [True, True, False, False, None]
+
+    from fast_shared.outcome_eval import compute_ssit
+
+    ssit = compute_ssit(pairwise_results=res, alpha=0.05)
+    assert ssit["mode"] == "swap_paired"
+    assert ssit["n_long"] == 2 and ssit["n_short"] == 2 and ssit["n_balanced"] == 1
+    assert ssit["rejected"] is True
+    assert ssit["interaction_effect"] == pytest.approx(0.90, abs=1e-12)
+
+    # [NIT-5] is_longer_response reflects post-strip() and post-truncate_balanced(..., max_cand_chars) shown text
+    def _mock_trunc(prompts, system_prompt, verdict_suffix, option_variants):
+        _ = system_prompt, verdict_suffix, option_variants
+        return [[0.5, 0.5] for _ in prompts]
+
+    scorer_t = GenRMScorer(logit_scorer=_mock_trunc)
+    res_t = scorer_t.score_pairwise_swap_invariant(
+        [
+            ("p_ws", "   Short   ", "LongerText"),  # padded whitespace makes raw len(A) > len(B), stripped len(A) < len(B)
+            ("p_tr", "A" * 200, "B" * 120),  # both exceed max_cand_chars=40 -> truncated to identical shown length
+        ],
+        max_cand_chars=40,
+    )
+    assert res_t[0].is_longer_response is False
+    assert res_t[1].is_longer_response is None
+
+
 def test_genrm_best_of_k_backward_compat_and_decision_margin() -> None:
     pos_res = GenRMBestOfKResult(1, (0.2, 0.8), 0.6)
     assert pos_res.pairwise_refined is False
@@ -947,7 +1010,7 @@ def test_genrm_binary_decisions_batched_parity_and_no_spurious_uncertain_cpu(
     tmp_path,
     batch_size: int,
 ) -> None:
-    """B=16/32 `_binary_decisions` matches sequential B=1 bit-for-bit with 0 spurious batch_size 'uncertain' aborts."""
+    """`fs-1tuc`: B=16/32 `_binary_decisions` matches sequential B=1 bit-for-bit with 0 spurious batch_size 'uncertain' aborts."""
     import mlx.core as mx
 
     from fast_decision_models.calibration import CalibrationProfile
@@ -1088,7 +1151,7 @@ def test_genrm_binary_decisions_batched_parity_and_no_spurious_uncertain_cpu(
 
 
 def test_genrm_native_candidate_head_slicing_zero_ulp_and_custom_fallback_cpu() -> None:
-    """Verify default `fp32_candidate_head=False` slices `O(K)` rows at `0.0 ULP` parity."""
+    """Verify `fs-3mg8`: default `fp32_candidate_head=False` slices `O(K)` rows at `0.0 ULP` parity."""
     import threading
     from types import SimpleNamespace
 
@@ -1263,3 +1326,4 @@ def test_genrm_native_candidate_head_slicing_zero_ulp_and_custom_fallback_cpu() 
         assert len(res_fb) == 1 and math.isclose(sum(res_fb[0]), 1.0, abs_tol=1e-9)
     finally:
         mx.set_default_device(prev_dev)
+

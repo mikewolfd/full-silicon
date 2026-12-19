@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from pathlib import Path
 import struct
 import threading
 import time
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 import warnings
 
 import numpy as np
@@ -21,8 +22,18 @@ from fast_shared.ane_plans import emit_ane_fallback_warning
 from fast_shared.embeddings import accepts_kwarg, resolve_embedding_dim, truncate_and_normalize
 from fast_search.index import (
     CompactRetrievalIndex,
+    CompressedCodec,
     IndexMode,
+    L5EncoderMode,
     WindowAgg,
+    _attach_compressed_metadata,
+    _map_indices_to_doc_ids,
+    _normalize_and_validate_doc_metadata,
+    _resolve_compressed_target_dim,
+    _unwrap_compressed_index,
+    as_ivf_query_batch,
+    build_compressed_index as _build_compressed_index,
+    search_engine_compressed_vectors,
 )
 
 from .config import DEFAULT_MODEL_NAME, DEFAULT_PPLX_CONFIG, PplxConfig
@@ -982,6 +993,142 @@ class _ANERunnerBackend:
         self.embed_mm = None
 
 
+# --- Multi-subquery search helpers (fs-c31k) ---
+# Keep this block identical in the BGE, EmbeddingGemma-2 and PPLX engines until it moves into
+# `fast_search.index`; packages/fast-pplx/tests/test_cluster_engines.py fails if the copies drift.
+
+
+def _encode_query_groups(
+    encode: Callable[[Any], np.ndarray], texts: Any, *, allow_empty_groups: bool = False
+) -> tuple[np.ndarray | list[np.ndarray], bool]:
+    """Encode `str | Sequence[str] | Sequence[Sequence[str]]` with one `encode` call.
+
+    Returns `(vectors, nested)`. Nested groups become `[G, L, D]` when every group holds `L`
+    strings and a ragged list of `[L_i, D]` arrays otherwise.
+    """
+    if isinstance(texts, str):
+        return encode(texts), False
+    seq = list(texts)
+    if not seq:
+        return encode(seq), False
+    if isinstance(seq[0], str):
+        if not all(isinstance(item, str) for item in seq):
+            raise TypeError("Pass flat query strings or nested Sequence[Sequence[str]] groups, not a mix")
+        return encode(seq), False
+    if any(isinstance(group, str) for group in seq):
+        raise TypeError("Pass flat query strings or nested Sequence[Sequence[str]] groups, not a mix")
+    groups = [list(group) for group in seq]
+    lens = [len(group) for group in groups]
+    if not allow_empty_groups and min(lens) == 0:
+        raise ValueError("Each multi-subquery group must contain at least one query string")
+    flat_texts = [text for group in groups for text in group]
+    if not all(isinstance(text, str) for text in flat_texts):
+        raise TypeError("Nested multi-subquery groups must contain only query strings")
+    flat = np.asarray(encode(flat_texts), dtype=np.float32)
+    if len(set(lens)) == 1:
+        return flat.reshape(len(groups), lens[0], flat.shape[-1]), True
+    return np.split(flat, np.cumsum(lens)[:-1]), True
+
+
+def _search_each_query(
+    search_one: Callable[[np.ndarray, Any], tuple[np.ndarray, np.ndarray]],
+    queries: np.ndarray | list[np.ndarray],
+    q_neg: np.ndarray | list[np.ndarray] | None = None,
+    *,
+    multivector_query: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Call `search_one(query, negatives)` per query, where a query is `[D]` or `[L, D]` subqueries.
+
+    `q_neg` is either per query (a ragged list, `[N, L_neg, D]`, or `[N, D]`) or shared by every
+    query (`[D]`, empty `[0, D]`, or `[L_neg, D]` clauses for a single query).
+    """
+    if isinstance(queries, np.ndarray) and queries.ndim not in (1, 2, 3):
+        raise ValueError(f"Query array must be 1D, 2D, or 3D, got shape {queries.shape}")
+    single = isinstance(queries, np.ndarray) and (
+        queries.ndim == 1 or (queries.ndim == 2 and multivector_query)
+    )
+    rows = [queries] if single else list(queries)
+    n = len(rows)
+    if isinstance(q_neg, np.ndarray) and q_neg.ndim not in (1, 2, 3):
+        raise ValueError(f"q_neg must be 1D, 2D, or 3D, got shape {q_neg.shape}")
+    if q_neg is None or (
+        isinstance(q_neg, np.ndarray)
+        and (q_neg.ndim == 1 or (q_neg.ndim == 2 and (n == 1 or int(q_neg.shape[0]) == 0)))
+    ):
+        negatives: list[Any] = [q_neg] * n
+    else:
+        negatives = list(q_neg)
+        if len(negatives) != n:
+            raise ValueError(f"q_neg batch size ({len(negatives)}) != queries len ({n})")
+    hits = [search_one(q, neg) for q, neg in zip(rows, negatives)]
+    ids = np.stack([hit[0] for hit in hits])
+    scores = np.stack([hit[1] for hit in hits])
+    return (ids[0], scores[0]) if single else (ids, scores)
+
+
+def _search_compressed_queries(
+    index: Any,
+    queries: np.ndarray | list[np.ndarray],
+    *,
+    nested: bool,
+    q_neg: np.ndarray | list[np.ndarray] | None,
+    multivector_query: bool,
+    return_doc_ids: bool,
+    **search_kw: Any,
+) -> tuple[Any, np.ndarray]:
+    """Search a `.vpack v3` index, running one search per query when queries or `q_neg` are ragged."""
+    cidx = _unwrap_compressed_index(index)
+    if nested and not (cidx.is_multi_vector or search_kw.get("doc_offsets") is not None):
+        raise ValueError(
+            "Nested multi-subquery strings Sequence[Sequence[str]] require a multi-vector index or `doc_offsets`"
+        )
+    if not isinstance(queries, list) and not isinstance(q_neg, list):
+        return search_engine_compressed_vectors(
+            index,
+            queries,
+            q_neg=q_neg,
+            multivector_query=multivector_query,
+            return_doc_ids=return_doc_ids,
+            **search_kw,
+        )
+
+    def search_one(query: np.ndarray, negatives: Any) -> tuple[np.ndarray, np.ndarray]:
+        return search_engine_compressed_vectors(
+            index, query, q_neg=negatives, multivector_query=query.ndim == 2, **search_kw
+        )
+
+    ids, scores = _search_each_query(search_one, queries, q_neg, multivector_query=multivector_query)
+    if return_doc_ids:
+        return _map_indices_to_doc_ids(ids, getattr(cidx, "doc_ids", None)), scores
+    return ids, scores
+
+
+def _search_ivf_queries(
+    index: Any, queries: np.ndarray | list[np.ndarray], *, encoded: bool, **search_kw: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    """Search an IVF index as `(ids, scores)`; encoded text gets the IVF query axis, ragged groups run one by one."""
+    if not isinstance(queries, list):
+        scores, ids = index.search(as_ivf_query_batch(index, queries) if encoded else queries, **search_kw)
+        return ids, scores
+
+    allow_ids = search_kw.get("allow_ids")
+    if (
+        allow_ids is not None
+        and isinstance(allow_ids, Iterable)
+        and not isinstance(allow_ids, (np.ndarray, Sequence, set, frozenset, str, bytes, bytearray))
+    ):
+        search_kw = {**search_kw, "allow_ids": list(allow_ids)}
+
+    def search_group(group: np.ndarray, _negatives: Any) -> tuple[np.ndarray, np.ndarray]:
+        scores, ids = index.search(as_ivf_query_batch(index, group[None]) if encoded else group[None], **search_kw)
+        return ids[0], scores[0]
+
+    return _search_each_query(search_group, queries)
+
+
+# --- End multi-subquery search helpers ---
+
+
 class FastPplx:
     """Unified Apple Silicon `pplx-embed-v2-context-0.6b` engine (Metal MLX GPU + 16-core ANE).
 
@@ -1183,7 +1330,7 @@ class FastPplx:
 
     @property
     def effective_encode_mode(self) -> str:
-        """Truthful encode mode label for telemetry (flags silent hetero->GPU fallback)."""
+        """Truthful encode mode label for telemetry/receipts (flags silent hetero->GPU fallback)."""
         req = getattr(self, "_requested_mode", getattr(self, "default_mode", "auto"))
         cur = str(getattr(self, "default_mode", "gpu"))
         det = bool(getattr(self, "deterministic", False))
@@ -2286,6 +2433,310 @@ class FastPplx:
             cpu_backend=cpu_backend,
             max_threads=max_threads,
         )
+
+    def build_compressed_index(
+        self,
+        corpus: Sequence[str] | Sequence[Sequence[int]] | np.ndarray,
+        *,
+        codec: CompressedCodec = "l5_r4",
+        multivector: bool = False,
+        window_tokens: int = 1024,
+        context_tokens: int | None = None,
+        repeat_header_tokens: int | None = 128,
+        sub_chunk_chars: int | None = None,
+        doc_ids: Sequence[str] | None = None,
+        doc_titles: Sequence[str | None] | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        mrl_dim: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        pq_iters: int = 12,
+        l5_encoder: L5EncoderMode = "B2_4x2",
+        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
+        fallback_to_e8: bool = False,
+        use_metal: bool | None = None,
+        batch_size: int = 16,
+        encode_mode: str | None = None,
+    ) -> Any:
+        """Build a `.vpack v3` `CompressedVPackIndex` (full `1024d` Dense + windowed/sub-chunk `MaxSim`, default `l5_r4` `dg_55_75`; `fs-pr2h`, `fs-mlla`)."""
+        from fast_search.vpack import (  # noqa: PLC0415
+            _resolve_l5_compand_mode_for_codec,
+            validate_v3_codec,
+        )
+
+        raw_codec = validate_v3_codec(codec)
+        eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
+        if multivector and sub_chunk_chars is not None:
+            raise ValueError("Pass at most one of `multivector=True` or `sub_chunk_chars`")
+        eff_context_tokens = (
+            int(context_tokens)
+            if context_tokens is not None
+            else (4096 if sub_chunk_chars is not None else 2048)
+        )
+        max_dim = int(getattr(self, "max_dim", EMBED_DIM))
+        eff_offsets: np.ndarray | Sequence[int] | None = doc_offsets
+
+        if isinstance(corpus, np.ndarray):
+            if corpus.ndim != 2:
+                raise ValueError(f"corpus ndarray must be 2D [N, D], got shape {corpus.shape}")
+            exp_docs = (len(doc_offsets) - 1) if doc_offsets is not None else int(corpus.shape[0])
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+            target_dim = _resolve_compressed_target_dim(
+                int(corpus.shape[1]), is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+            )
+            vecs = (
+                truncate_and_normalize(corpus.astype(np.float32, copy=False), target_dim)
+                if target_dim < corpus.shape[1]
+                else np.ascontiguousarray(corpus, dtype=np.float32)
+            )
+        else:
+            exp_docs = (
+                len(corpus)
+                if (multivector or sub_chunk_chars is not None)
+                else ((len(doc_offsets) - 1) if doc_offsets is not None else len(corpus))
+            )
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+            target_dim = _resolve_compressed_target_dim(
+                max_dim, is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+            )
+            if sub_chunk_chars is not None and corpus:
+                if not isinstance(corpus[0], str):
+                    raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+                from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+
+                vecs, eff_offsets = encode_contextual_subchunks(
+                    self,
+                    corpus,  # type: ignore[arg-type]
+                    doc_ids=doc_ids,
+                    doc_titles=doc_titles,
+                    sub_chunk_chars=int(sub_chunk_chars),
+                    context_tokens=eff_context_tokens,
+                    repeat_header_tokens=int(repeat_header_tokens or 0),
+                    dimensions=target_dim,
+                    encode_mode=encode_mode,
+                    batch_size=min(4, max(1, int(batch_size))),
+                )
+            elif not corpus:
+                vecs = np.empty((0, target_dim), dtype=np.float32)
+                if (multivector or sub_chunk_chars is not None) and eff_offsets is None:
+                    eff_offsets = np.zeros((1,), dtype=np.int32)
+            elif multivector:
+                if not isinstance(corpus[0], str):
+                    raise TypeError("multivector=True requires a sequence of raw document strings")
+                vecs, eff_offsets = self.encode_documents_multivector(
+                    corpus,  # type: ignore[arg-type]
+                    window_tokens=window_tokens,
+                    context_tokens=eff_context_tokens,
+                    repeat_header_tokens=repeat_header_tokens,
+                    batch_size=batch_size,
+                    dimensions=target_dim,
+                    output_dtype="float32",
+                    normalize=True,
+                    mode=encode_mode,
+                )
+            else:
+                vecs = self.encode_corpus(
+                    corpus,
+                    batch_size=batch_size,
+                    dimensions=target_dim,
+                    output_dtype="float32",
+                    normalize=True,
+                    mode=encode_mode,
+                )
+
+        n_docs = (len(eff_offsets) - 1) if eff_offsets is not None else int(vecs.shape[0])
+        _normalize_and_validate_doc_metadata(n_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+        build_offsets = (
+            list(eff_offsets)
+            if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
+            else eff_offsets
+        )
+        idx = _build_compressed_index(
+            vecs,
+            codec=codec,
+            doc_offsets=build_offsets,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            l5_compand_mode=eff_l5_cm,
+            fallback_to_e8=fallback_to_e8,
+            use_metal=use_metal,
+        )
+        return _attach_compressed_metadata(idx, doc_ids=doc_ids, doc_titles=doc_titles)
+
+    def search_compressed(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray,
+        k: int = 10,
+        *,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        rerank_top_r: int | None = None,
+        rerank_fp16: np.ndarray | None = None,
+        use_metal: bool | None = None,
+        query_bits: int | None = None,
+        batch_size: int = 16,
+        max_length: int = 32768,
+        encode_mode: str | None = None,
+        multivector_query: bool = False,
+        return_doc_ids: bool = False,
+        small_corpus_bypass: bool = True,
+        q_neg: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
+    ) -> tuple[Any, np.ndarray]:
+        """Search a `.vpack v3` index supporting Dense, windowed MaxSim, multi-subquery MaxSim, and `DC-MaxSim` (`fs-pr2h`, `fs-4yz3`, `fs-c31k`)."""
+        cidx = _unwrap_compressed_index(index)
+
+        def encode(texts: Any) -> np.ndarray:
+            if isinstance(texts, str):
+                mat = self.encode_queries(
+                    [texts],
+                    batch_size=1,
+                    max_length=max_length,
+                    dimensions=cidx.dim,
+                    output_dtype="float32",
+                    normalize=True,
+                    mode=encode_mode,
+                )
+                return np.asarray(mat[0], dtype=np.float32)
+            if not texts:
+                return np.empty((0, cidx.dim), dtype=np.float32)
+            return self.encode_queries(
+                texts,
+                batch_size=batch_size,
+                max_length=max_length,
+                dimensions=cidx.dim,
+                output_dtype="float32",
+                normalize=True,
+                mode=encode_mode,
+            )
+
+        nested = False
+        q_vecs: Any = queries
+        if not isinstance(queries, np.ndarray):
+            q_vecs, nested = _encode_query_groups(encode, queries)
+        q_neg_vecs: Any = q_neg
+        if q_neg is not None and not isinstance(q_neg, np.ndarray):
+            q_neg_vecs, _ = _encode_query_groups(encode, q_neg, allow_empty_groups=True)
+        return _search_compressed_queries(
+            index,
+            q_vecs,
+            nested=nested,
+            q_neg=q_neg_vecs,
+            multivector_query=multivector_query,
+            return_doc_ids=return_doc_ids,
+            k=k,
+            is_mrl_trained=bool(self.is_mrl_trained),
+            doc_offsets=doc_offsets,
+            rerank_top_r=rerank_top_r,
+            rerank_fp16=rerank_fp16,
+            use_metal=use_metal,
+            query_bits=query_bits,
+            small_corpus_bypass=small_corpus_bypass,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
+        )
+
+    def build_ivf_index(
+        self,
+        corpus: Sequence[str] | np.ndarray,
+        *,
+        sub_chunk_chars: int | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        nlist: int | None = None,
+        mrl_dim: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        encode_mode: str | None = None,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+    ) -> Any:
+        """Build a pure-CPU sublinear `IVFPQ4DIndex` (or `IVFMaxSimIndex`) for FastPplx."""
+        from fast_search.index import build_ivf_index as _build_ivf_index
+
+        eff_offsets = doc_offsets
+        if isinstance(corpus, np.ndarray) and corpus.ndim != 2:
+            raise ValueError(f"corpus ndarray must be 2D [N, D], got shape {corpus.shape}")
+        raw_dim = int(corpus.shape[1]) if isinstance(corpus, np.ndarray) else int(getattr(self, "max_dim", EMBED_DIM))
+        tdim = _resolve_compressed_target_dim(raw_dim, is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim)
+        if isinstance(corpus, np.ndarray):
+            vecs = (
+                truncate_and_normalize(corpus.astype(np.float32, copy=False), tdim)
+                if tdim < raw_dim
+                else np.ascontiguousarray(corpus, dtype=np.float32)
+            )
+        elif sub_chunk_chars is not None:
+            from fast_search.hybrid import encode_contextual_subchunks
+
+            if corpus and not isinstance(corpus[0], str):
+                raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+            vecs, chunk_offsets = encode_contextual_subchunks(
+                self, corpus, sub_chunk_chars=sub_chunk_chars, dimensions=tdim, encode_mode=encode_mode
+            )
+            if corpus or doc_offsets is None:
+                eff_offsets = chunk_offsets
+        elif not corpus:
+            vecs = np.empty((0, tdim), dtype=np.float32)
+        else:
+            vecs = self.encode_corpus(corpus, dimensions=tdim, mode=encode_mode)  # type: ignore[arg-type]
+        return _build_ivf_index(
+            vecs,
+            doc_offsets=eff_offsets,
+            nlist=nlist,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+
+    def search_ivf(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray,
+        k: int = 10,
+        *,
+        nprobe: int = 8,
+        rerank_k: int | None = None,
+        max_length: int = 32768,
+        encode_mode: str | None = None,
+        allow_ids: Any | None = None,
+        allow_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Search a pure-CPU `IVFPQ4DIndex` / `IVFMaxSimIndex` for FastPplx; nested groups run multi-subquery MaxSim."""
+        was_single = isinstance(queries, str)
+        encoded = not isinstance(queries, np.ndarray)
+        q_vecs: Any = queries
+        if encoded:
+            q_vecs, _ = _encode_query_groups(
+                lambda texts: self.encode_queries(
+                    texts,
+                    max_length=max_length,
+                    dimensions=index.dim,
+                    output_dtype="float32",
+                    normalize=True,
+                    mode=encode_mode,
+                ),
+                [queries] if was_single else queries,
+            )
+        top_i, top_s = _search_ivf_queries(
+            index,
+            q_vecs,
+            encoded=encoded,
+            top_k=k,
+            nprobe=nprobe,
+            rerank_k=rerank_k,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+        )
+        if was_single and top_i.ndim == 2:
+            return top_i[0], top_s[0]
+        return top_i, top_s
 
     def build_image_index(
         self,

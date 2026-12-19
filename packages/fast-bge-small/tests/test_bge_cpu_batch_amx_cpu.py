@@ -1,4 +1,4 @@
-"""Pure-CPU tests for thread-safe FP32 Accelerate AMX / portable C++17 BGE-small CPU encoder ().
+"""Pure-CPU tests for thread-safe FP32 Accelerate AMX / portable C++17 BGE-small CPU encoder (fs-03pt).
 
 Covers:
   1. Parity (`min_cos >= 0.999999`) vs pure-NumPy FP32 reference across B in {1, 4, 8, 16},
@@ -13,6 +13,7 @@ Covers:
   5. Portable non-Apple `-DBGE_DISABLE_ACCELERATE=1` `-Wall -Wextra -Werror` compilation (zero
      Accelerate linkage) and full FP32 parity.
   6. Real cached `bge_small_f16.npz` + `ref_vecs_64.npz` parity (auto-skipped if weights absent).
+  7. Pure-CPU micro-benchmark verifying >= 2.0x batched speedup (B=8/16, S>=128) over serial B=1.
 """
 
 from __future__ import annotations
@@ -465,8 +466,8 @@ print('BGE_CPU_MODE_ZERO_MLX_OK')
         ["embed", "--mode", "cpu", "hello"],
         ["bench", "--mode", "cpu", "--n", "8"],
         ["serve", "--mode", "cpu"],
-        ["index", "--mode", "cpu", "--input", "in.parquet", "--output", "index-dir"],
-        ["search", "--mode", "cpu", "--index", "index-dir", "query"],
+        ["index", "--mode", "cpu", "--input", "in.parquet", "--output", "out.vpack"],
+        ["search", "--mode", "cpu", "--index", "out.vpack", "query"],
     ):
         ns = parser.parse_args(argv)
         assert ns.mode == "cpu"
@@ -954,3 +955,50 @@ def test_real_bge_weights_cpu_parity_ref_64_cpu() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 6. Pure-CPU micro-benchmark: >= 2.0x batched speedup over serial B=1 baseline
+# ---------------------------------------------------------------------------
+
+
+def test_batched_amx_speedup_over_serial_b1_cpu(cpu_enc: BgeCpuEncoder) -> None:
+    """Verify batched AMX + GCD achieves >= 2.0x speedup over serial B=1 baseline at B=8/16, S>=128."""
+    if not cpu_enc.amx_compiled:
+        pytest.skip("Accelerate AMX speedup gate targets macOS Apple Silicon")
+
+    rng = np.random.default_rng(2027)
+    for B, S in ((8, 256), (16, 128)):
+        seqs = [rng.integers(0, 512, size=S, dtype=np.int32) for _ in range(B)]
+        # Warmup both paths
+        _ = cpu_enc.encode_single(seqs[0], n_threads=1)
+        _ = cpu_enc.encode_batch(seqs)
+        cpu_enc.reset_peak_workspace_bytes()
+
+        # Paired interleaved A/B/B/A rounds to reduce system jitter
+        t_serial: list[float] = []
+        t_batch: list[float] = []
+
+        def _time_serial() -> float:
+            t0 = time.perf_counter()
+            for s in seqs:
+                cpu_enc.encode_single(s, n_threads=1)
+            return time.perf_counter() - t0
+
+        def _time_batch() -> float:
+            t0 = time.perf_counter()
+            cpu_enc.encode_batch(seqs)
+            return time.perf_counter() - t0
+
+        # 3 paired interleaved A/B/B/A rounds (6 samples each); use best-of-6 to filter transient OS preemption
+        for _ in range(3):
+            t_serial.append(_time_serial())
+            t_batch.append(_time_batch())
+            t_batch.append(_time_batch())
+            t_serial.append(_time_serial())
+
+        best_s = min(t_serial)
+        best_b = min(t_batch)
+        speedup = best_s / max(best_b, 1e-9)
+        assert cpu_enc.peak_workspace_bytes <= BGE_MAX_WORKSPACE_BYTES
+        assert speedup >= 2.0, (
+            f"Batched B={B} S={S} speedup {speedup:.2f}x < 2.0x "
+            f"(best_serial={best_s * 1e3:.2f}ms, best_batch={best_b * 1e3:.2f}ms)"
+        )

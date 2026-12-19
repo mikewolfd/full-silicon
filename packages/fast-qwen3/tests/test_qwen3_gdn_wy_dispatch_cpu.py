@@ -23,6 +23,7 @@ from fast_shared.gdn_kernels import (
     gated_delta_update_fallback,
     gdn_chunkwise_wy_prefill,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
 )
 
 
@@ -44,7 +45,7 @@ def test_qwen3_run_gdn_recurrence_chunkwise_wy_dispatch_and_guards_cpu(
         b_s, t_l = int(q.shape[0]), int(q.shape[1])
         hv, dv, dk = int(v.shape[2]), int(v.shape[3]), int(q.shape[3])
         y = mx.zeros((b_s, t_l, hv, dv), dtype=q.dtype)
-        if state_mode == "int8_blk32":
+        if state_mode == "int8_ef4":
             return y, (
                 mx.zeros((b_s, hv, dv, dk), dtype=mx.int8),
                 mx.zeros((b_s, hv, dv, dk // 32), dtype=mx.bfloat16),
@@ -77,21 +78,21 @@ def test_qwen3_run_gdn_recurrence_chunkwise_wy_dispatch_and_guards_cpu(
     g = mx.ones((2, 128, 4), dtype=mx.float32)  # guard: allow-fp32
     beta = mx.zeros((2, 128, 4), dtype=mx.bfloat16)
 
-    # 1. Default auto stays fail-closed: fp32 -> mx.fast, int8_blk32 -> gdn_delta_update(chunkwise_wy="off")
+    # 1. Default auto stays fail-closed: fp32 -> mx.fast, int8_ef4 -> gdn_delta_update(chunkwise_wy="off")
     _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="fp32")
     assert wy_calls == [] and native_calls == [128]
-    _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="int8_blk32")
-    assert wy_calls == [] and delta_calls == [(128, "int8_blk32", False, "off")]
+    _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="int8_ef4")
+    assert wy_calls == [] and delta_calls == [(128, "int8_ef4", False, "off")]
 
-    # 2. Explicit chunkwise_wy="on" and chunkwise_wy_gdn("on") unlock BOTH fp32 and int8_blk32,
+    # 2. Explicit chunkwise_wy="on" and chunkwise_wy_gdn("on") unlock BOTH fp32 and int8_ef4,
     #    and explicit chunkwise_wy kwarg overrides active chunkwise_wy_gdn(...) context in both directions.
     _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="fp32", chunkwise_wy="on")
     with chunkwise_wy_gdn("on"):
-        _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="int8_blk32")
+        _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="int8_ef4")
         _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="fp32", chunkwise_wy="off")
     with chunkwise_wy_gdn("off"):
         _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="fp32", chunkwise_wy="on")
-    assert wy_calls == [(2, 128, "fp32"), (2, 128, "int8_blk32"), (2, 128, "fp32")]
+    assert wy_calls == [(2, 128, "fp32"), (2, 128, "int8_ef4"), (2, 128, "fp32")]
     assert native_calls == [128, 128]
 
     # 3. FAST_SILICON_GDN_WY=1 unlocks auto, while FAST_QWEN3_USE_GDN_METAL=0 UNCONDITIONALLY blocks
@@ -241,5 +242,80 @@ def test_qwen3_gated_delta_layer_context_precedence_cpu(monkeypatch: pytest.Monk
             layer(x)
 
         assert seen_wy == ["on", "off", "auto", "on", "off", "auto", "on"]
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_qwen3_gdn_wy_padded_valid_token_scale_and_ef4_parity_cpu() -> None:
+    """Pure-CPU parity for Qwen3-style padded batches (g=1, beta=0) across fp32 and int8_ef4."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(314)
+        b_sz, t_len, hk, hv, dk, dv = 2, 72, 2, 4, 32, 32
+        q = rng.standard_normal((b_sz, t_len, hk, dk)).astype(np.float32)
+        q /= np.linalg.norm(q, axis=-1, keepdims=True) + 1e-6
+        q *= dk**-0.5
+        k = rng.standard_normal((b_sz, t_len, hk, dk)).astype(np.float32)
+        k /= np.linalg.norm(k, axis=-1, keepdims=True) + 1e-6
+        v = (rng.standard_normal((b_sz, t_len, hv, dv)) * 0.4).astype(np.float32)
+        g = np.exp(-np.exp(rng.uniform(-4.0, -0.5, size=(b_sz, t_len, hv)))).astype(np.float32)
+        beta = (1.0 / (1.0 + np.exp(-rng.standard_normal((b_sz, t_len, hv))))).astype(np.float32)
+        s0 = (rng.standard_normal((b_sz, hv, dv, dk)) * 0.15).astype(np.float32)
+
+        # Simulate fast-qwen3 valid_token_scale right-padding on row 1 (len=45)
+        vmask = np.ones((b_sz, t_len, 1), dtype=np.float32)
+        vmask[1, 45:, 0] = 0.0
+        g_eff = np.where(vmask > 0, g, 1.0).astype(np.float32)
+        b_eff = np.where(vmask > 0, beta, 0.0).astype(np.float32)
+
+        q_mx = mx.array(q).astype(mx.bfloat16)
+        k_mx = mx.array(k).astype(mx.bfloat16)
+        v_mx = mx.array(v).astype(mx.bfloat16)
+        g_mx = mx.array(g_eff, dtype=mx.float32)  # guard: allow-fp32
+        b_mx = mx.array(b_eff).astype(mx.bfloat16)
+        s0_mx = mx.array(s0, dtype=mx.float32)  # guard: allow-fp32
+
+        for st_mode in ("fp32", "bf16", "int8_blk32", "int8_ef4"):
+            if st_mode == "int8_ef4":
+                st_in: mx.array | tuple[mx.array, ...] = quantize_gdn_state_ef4(s0_mx)
+            elif st_mode == "int8_blk32":
+                st_in = quantize_gdn_state_blk32(s0_mx)
+            elif st_mode == "bf16":
+                st_in = s0_mx.astype(mx.bfloat16)
+            else:
+                st_in = s0_mx
+            st_ref_in = (
+                dequantize_gdn_state(st_in, dtype=mx.float32)  # guard: allow-fp32
+                if isinstance(st_in, tuple)
+                else st_in.astype(mx.float32)  # guard: allow-fp32
+            )
+            y_ref, s_ref = gated_delta_update_fallback(q_mx, k_mx, v_mx, g_mx, b_mx, st_ref_in, state_mode="fp32")
+            y_wy, s_wy = gdn_chunkwise_wy_prefill(q_mx, k_mx, v_mx, g_mx, b_mx, st_in, state_mode=st_mode, use_kernel=False)
+            mx.eval(y_ref, s_ref, y_wy)
+            s_wy_f32 = (
+                dequantize_gdn_state(s_wy, dtype=mx.float32)  # guard: allow-fp32
+                if isinstance(s_wy, tuple)
+                else s_wy.astype(mx.float32)  # guard: allow-fp32
+            )
+            mx.eval(s_wy_f32)
+
+            y_diff = float(np.max(np.abs(np.asarray(y_wy.astype(mx.float32)) - np.asarray(y_ref.astype(mx.float32)))))  # guard: allow-fp32
+            assert y_diff <= 5e-4
+            if st_mode == "fp32":
+                assert isinstance(s_wy, mx.array) and s_wy.dtype == mx.float32
+                assert float(np.max(np.abs(np.asarray(s_wy_f32) - np.asarray(s_ref)))) <= 1e-4
+            elif st_mode == "bf16":
+                assert isinstance(s_wy, mx.array) and s_wy.dtype == mx.bfloat16
+                a_v = np.asarray(s_wy_f32).reshape(-1)
+                b_v = np.asarray(s_ref).reshape(-1)
+                assert float(np.dot(a_v, b_v) / (np.linalg.norm(a_v) * np.linalg.norm(b_v) + 1e-12)) >= 0.9999
+            else:
+                expected_len = 3 if st_mode == "int8_ef4" else 2
+                assert isinstance(s_wy, tuple) and len(s_wy) == expected_len
+                a_v = np.asarray(s_wy_f32).reshape(-1)
+                b_v = np.asarray(s_ref).reshape(-1)
+                min_cos = 0.9999 if st_mode == "int8_ef4" else 0.999
+                assert float(np.dot(a_v, b_v) / (np.linalg.norm(a_v) * np.linalg.norm(b_v) + 1e-12)) >= min_cos
     finally:
         mx.set_default_device(prev)

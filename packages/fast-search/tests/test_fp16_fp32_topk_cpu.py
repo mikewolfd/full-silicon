@@ -560,3 +560,4 @@ def test_fp16_and_fp32_inf_and_below_sentinel_scores_cpu(backend: str, q_n: int)
         assert i16[qi].tolist() == [9, 70, 5, 0, 1]
         assert np.isposinf(s16[qi, 0]) and np.isposinf(s16[qi, 1])
         assert s16[qi, 3] < -1e30 and np.isfinite(s16[qi, 3])
+

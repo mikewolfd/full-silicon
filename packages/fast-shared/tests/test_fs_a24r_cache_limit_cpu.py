@@ -1,4 +1,4 @@
-
+"""Pure-CPU unit tests for `fs-a24r`: never-raise MLX cache caps in `embeddings`, `runtime_lessons`, and `pipeline_llm`."""
 
 from __future__ import annotations
 

@@ -1,5 +1,21 @@
-"""One-command Apple Silicon roofline + human-outcome hardware benchmark CLI."""
+"""One-command Apple Silicon roofline + human-outcome hardware benchmark CLI (`fs-6wje`, Part A).
 
+Clean-room synthesis delivering:
+  1. Exact Apple Silicon hardware identity & M1-M5 DRAM/compute roofline utilization
+     (delegating M4/M5 profiles directly to `fast_shared.hw_check` and `fast_shared.roofline`).
+  2. Real C++17 NEON SIMD `cpu_retrieval` workload (`CompactRetrievalIndex` + `BM25Index` +
+     `HybridRetrievalPipeline`) on a deterministic 100K-scale seeded corpus with zero GPU lock.
+  3. Plain-English human wall-clock outcome cards alongside Row-61 benchmark hygiene:
+     `locked_swap_window().finalize()`, `peak_phys_footprint_gb`, `end_phys_footprint_gb`,
+     quiescence checks, `chain_ops >= 16` (zero unchained DCE loops), and deterministic
+     output SHA-256 parity verification.
+  4. Fail-closed receipt emission: refuses to write JSON/Markdown receipts if
+     `swap_delta_mib > 0`, `parity_pass` fails, `finalized` is False, or (by default)
+     host quiescence fails.
+
+Target promotion seam: `packages/fast-shared/src/fast_shared/hw_bench_cli.py`
+Console entrypoint: `fast-silicon-bench`
+"""
 
 from __future__ import annotations
 
@@ -15,6 +31,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -55,6 +72,7 @@ from fast_shared.roofline import (
     resolve_slc_rotation_policy,
 )
 from fast_shared.runtime_lessons import (
+    recommended_safe_wired_limit_bytes,
     resolve_safe_wired_limit_bytes,
 )
 
@@ -1139,7 +1157,7 @@ def evaluate_receipt_gates(
     require_quiescent: bool = True,
     require_gpu_clock_health: bool = False,
 ) -> list[str]:
-
+    """Evaluate Row-61 & fs-6wje/fs-tj0s fail-closed gates. Returns empty list iff all gates pass."""
     reasons: list[str] = []
     hygiene = receipt.get("hygiene")
     if not isinstance(hygiene, Mapping):
@@ -1177,7 +1195,7 @@ def evaluate_receipt_gates(
             "stop competing workloads or pass --allow-non-quiescent for non-submittable diagnostics)"
         )
 
-
+    # Row-61 / fs-tj0s AGX firmware-reset & GPU P-state collapse gates
     agx_tel = receipt.get("agx_telemetry")
     if isinstance(agx_tel, Mapping) and agx_tel.get("available"):
         rec_delta = agx_tel.get("recovery_delta")
@@ -1588,7 +1606,7 @@ def run_benchmark(
         finally:
             raw_agx = agx_win.stop()
 
-
+        # 5. Explicitly capture Row-61 finalized swap window and both peak + end physical footprint
         fp_end = fp_reader()
         swap_snap = swap_win.finalize()
 

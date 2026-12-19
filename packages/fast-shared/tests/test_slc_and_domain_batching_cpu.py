@@ -222,6 +222,19 @@ def test_homogeneous_domain_batching_helpers() -> None:
     assert batch_group.pick_homogeneous_refill_docs(
         [0, 3, 5], active_domains=[], doc_domains=domains, take_n=4, slc_b_star=2
     ) == [0, 3]
+    # Explicit clamp_to_slc_b_star=False disables concurrency clamping while keeping active-domain preference.
+    assert batch_group.pick_homogeneous_refill_docs(
+        [0, 3, 5],
+        active_domains=["code", "code"],
+        doc_domains=domains,
+        take_n=3,
+        slc_b_star=2,
+        clamp_to_slc_b_star=False,
+    ) == [3, 5, 0]
+    with pytest.raises(ValueError, match="clamp_to_slc_b_star"):
+        batch_group.pick_homogeneous_refill_docs(
+            [0, 3], active_domains=["code"], doc_domains=domains, take_n=1, clamp_to_slc_b_star=1  # type: ignore[arg-type]
+        )
 
     # Validation guards.
     with pytest.raises(ValueError):
@@ -340,7 +353,7 @@ def test_rolling_slc_b_star_resident_bytes_and_e2e_hooks() -> None:
             self.hyper_connection_mixer = lambda h: h
             self._hist: dict[int, list[int]] = {}
 
-        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_blk32", kv_mode: str = "bf16"):
+        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4", kv_mode: str = "bf16"):
             self._hist = {s: [] for s in range(b_slots)}
             cache = super().make_rolling_cache(capacity, b_slots, gdn_state_mode=gdn_state_mode, kv_mode=kv_mode)
             hist = self._hist
@@ -445,7 +458,7 @@ def test_rolling_slc_b_star_resident_bytes_and_e2e_hooks() -> None:
         assert len(res_think.items) == 4
         assert res_think.stats["homogeneous_domain_batching"] is True
 
-
+        # Speculative top-1 argmax_batch fast path runs under greedy grammar when all winners are allowed (fs-unjm),
         # while still skipping for temperature > 0 and collect_telemetry=True.
         class _DummyMatcher:
             def is_stopped(self) -> bool:
@@ -542,6 +555,7 @@ def test_rolling_slc_b_star_resident_bytes_and_e2e_hooks() -> None:
             )
             assert model.lm_head.argmax_batch_count == 0
             assert model.lm_head.call_count > 0
+
 
 
 # ---------------------------------------------------------------------------
@@ -686,7 +700,7 @@ def test_rolling_staggered_eos_refill_clamp_and_argmax_edge_cases(
             self._hist: dict[int, list[int]] = {}
             self._next_fn = next_fn
 
-        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_blk32", kv_mode: str = "bf16"):
+        def make_rolling_cache(self, capacity: int, b_slots: int, *, gdn_state_mode: str = "int8_ef4", kv_mode: str = "bf16"):
             self._hist = {s: [] for s in range(b_slots)}
             cache = super().make_rolling_cache(capacity, b_slots, gdn_state_mode=gdn_state_mode, kv_mode=kv_mode)
             hist = self._hist
@@ -784,6 +798,44 @@ def test_rolling_staggered_eos_refill_clamp_and_argmax_edge_cases(
             prompts, max_tokens=4, temperature=0.0, loop_abort=False, domains=domains, slc_b_star=3
         )
         assert [it.token_ids for it in res_empty_refill.items] == [it.token_ids for it in res_base.items]
+
+        # `fs-ujcn`: default homogeneous_domain_batching='auto' with auto-resolved slc_b_star=1
+        # MUST NOT clamp active concurrency (admits full b_slots=4), while still recording slc_b_star
+        # telemetry and preserving same-domain ordering & refill preference.
+        from fast_qwen4 import rolling as q4_rolling
+
+        with monkeypatch.context() as mp_slc:
+            mp_slc.setattr(q4_rolling, "_resolve_slc_b_star", lambda _m, **_kw: 1)
+            prefill_sizes.clear()
+            refill_calls = 0
+            res_auto = roll.generate_batch(
+                prompts, max_tokens=4, temperature=0.0, loop_abort=False, domains=domains
+            )
+            assert prefill_sizes[0] == 4
+            assert refill_calls >= 1
+            assert res_auto.stats["homogeneous_domain_batching"] is True
+            assert res_auto.stats["slc_b_star"] == 1
+            assert res_auto.stats["slc_micro_batch_cap"] == 4
+            assert res_auto.stats["slc_clamp_reason"] is None
+            assert res_auto.stats["admission_order"][:3] == [1, 2, 3]
+            assert [it.token_ids for it in res_auto.items] == [it.token_ids for it in res_base.items]
+
+            # Explicit opt-in clamp_to_slc_b_star=True clamps to auto-resolved slc_b_star=1.
+            prefill_sizes.clear()
+            res_opt_clamp = roll.generate_batch(
+                prompts,
+                max_tokens=4,
+                temperature=0.0,
+                loop_abort=False,
+                domains=domains,
+                clamp_to_slc_b_star=True,
+            )
+            assert prefill_sizes[0] == 1
+            assert max(prefill_sizes) == 1
+            assert res_opt_clamp.stats["slc_b_star"] == 1
+            assert res_opt_clamp.stats["slc_micro_batch_cap"] == 1
+            assert res_opt_clamp.stats["slc_clamp_reason"] == "slc_b_star=1 < admitted_b_slots=4"
+            assert [it.token_ids for it in res_opt_clamp.items] == [it.token_ids for it in res_base.items]
 
         # argmax_batch returning -1 -> invalid_logits.
         model.lm_head.force_val = -1

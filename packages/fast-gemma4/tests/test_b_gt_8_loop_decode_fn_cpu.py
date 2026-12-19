@@ -1,4 +1,4 @@
-"""CPU regression tests for: `decode_fn=self._loop_decode_fn()` across all `FastGemma4Engine` decode sites."""
+"""CPU regression tests for `fs-n0xa`: `decode_fn=self._loop_decode_fn()` across all `FastGemma4Engine` decode sites."""
 
 from __future__ import annotations
 
@@ -302,6 +302,7 @@ def test_b16_unconstrained_rolling_spares_latex_markdown_code_and_breaks_prose_l
         final_logit_softcap = None
         new_to_old = np.arange(vocab_n, dtype=np.int32)
         old_to_new = np.arange(vocab_n, dtype=np.int32)
+        # Crucially NO `.tokenizer` attribute (reproduces fs-n0xa root cause!).
 
         def __init__(self, seqs: list[list[int]]) -> None:
             self._seqs = seqs

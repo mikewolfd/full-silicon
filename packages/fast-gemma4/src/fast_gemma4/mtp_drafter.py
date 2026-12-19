@@ -1016,6 +1016,9 @@ def run_decode_mtp(
         L_step = cur_k + 1
 
         q_lens = [len(queues[b]) for b in active]
+        # GaaD FF-splicing (`fs-1pnn` Part C): when B=1 has a short forced prefix (`2 <= m_pend <= 4`),
+        # teacher-force `pending[:-1]` through the stateless MTP drafter and verify `[pending + drafts]`
+        # in ONE target forward pass (`keep_from_col = m_pend - 1`) instead of a draft-less FF jump!
         spliced_b1_handled = False
         if (
             eff_ff_splice

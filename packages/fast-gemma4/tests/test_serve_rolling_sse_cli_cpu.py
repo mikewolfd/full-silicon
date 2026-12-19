@@ -1,4 +1,14 @@
-"""Pure-CPU smoke tests for `fast-gemma4 serve --rolling-sse` CLI wiring Part A1)."""
+"""Pure-CPU smoke tests for `fast-gemma4 serve --rolling-sse` CLI wiring (`fs-tzm2` Part A1).
+
+Verifies:
+- `fast-gemma4 serve --rolling-sse` (without `--idle-unload-sec`) wraps the engine in
+  `RollingOpenAIChatAdapter` + `RollingChatHTTPServer` without `TypeError`, serves `/health`,
+  and shuts down cleanly.
+- `fast-gemma4 serve --rolling-sse --idle-unload-sec <N>` wraps `SubprocessIdleEngineManager`
+  cleanly in `RollingOpenAIChatAdapter` + `RollingChatHTTPServer`, serves `/health` and
+  `/v1/lifecycle` without spawning a cold worker, and shuts down cleanly.
+- `_cmd_serve` invokes `_build_serve_server`, serves cleanly, and calls `stop`/`close` on exit.
+"""
 
 from __future__ import annotations
 

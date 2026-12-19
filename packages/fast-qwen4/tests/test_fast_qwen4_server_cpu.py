@@ -487,6 +487,7 @@ def test_server_concurrent_coalescing_and_batch_isolation() -> None:
     )
     assert len(calls) == 2
 
+    # 3b. Same tools in permuted order canonicalize deterministically (fs-ck9l) and coalesce cleanly.
     calls, _ = _run_pair(
         {"messages": [{"role": "user", "content": "a"}], "tools": [WEATHER_TOOL, TIME_TOOL]},
         {"messages": [{"role": "user", "content": "b"}], "tools": [TIME_TOOL, WEATHER_TOOL]},

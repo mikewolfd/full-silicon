@@ -13,9 +13,15 @@ import struct
 import time
 from typing import Any
 
-from .agx_telemetry import AgxTelemetryWindow, gpu_dvfs_prewarm, warm_agx_telemetry
+from .agx_telemetry import (
+    AgxTelemetryWindow,
+    gpu_dvfs_prewarm,
+    read_agx_performance_stats,
+    warm_agx_telemetry,
+)
 from .bench import check_roofline_bw_sanity, resolve_host_dram_roofline, wired_limit
 from .hw_check import (
+    DEFAULT_ELL_MAX_LC_PER_W,
     default_roofline_ceilings,
     probe_host_hardware,
     resolve_chip_slc_mib,
@@ -434,23 +440,23 @@ def compute_model_roofline(
         if dram_gbs is None:
             dram_gbs = host_bw
 
-    tc = config.get("text_config", config)
-    L = int(tc.get("num_hidden_layers", 24))
-    H = int(tc.get("hidden_size", 2880))
-    d_ff = int(tc.get("intermediate_size", H))
-    n_q = int(tc.get("num_attention_heads", 32))
-    n_kv = int(tc.get("num_key_value_heads", n_q))
-    hd = int(tc.get("head_dim", H // max(1, n_q)))
-    V = int(tc.get("vocab_size", 128000))
+    tc = config.get("text_config") if isinstance(config.get("text_config"), Mapping) else config
+    L = int(tc.get("num_hidden_layers") or 24)
+    H = int(tc.get("hidden_size") or 2880)
+    d_ff = int(tc.get("intermediate_size") or H)
+    n_q = int(tc.get("num_attention_heads") or 32)
+    n_kv = int(tc.get("num_key_value_heads") or n_q)
+    hd = int(tc.get("head_dim") or (H // max(1, n_q)))
+    V = int(tc.get("vocab_size") or 128000)
     tied = bool(tc.get("tie_word_embeddings", True))
 
-    num_exp = int(tc.get("num_local_experts", tc.get("num_experts", 1)))
-    k_top = int(tc.get("num_experts_per_tok", 1))
-    n_shared_exp = int(tc.get("num_shared_experts", tc.get("n_shared_experts", 0)) or 0)
-    routed_dff = int(tc.get("moe_intermediate_size", d_ff) or d_ff)
-    shared_dff = int(tc.get("shared_expert_intermediate_size", d_ff) or d_ff)
+    num_exp = int(tc.get("num_local_experts") or tc.get("num_experts") or 1)
+    k_top = int(tc.get("num_experts_per_tok") or 1)
+    n_shared_exp = int(tc.get("num_shared_experts") or tc.get("n_shared_experts") or 0)
+    routed_dff = int(tc.get("moe_intermediate_size") or d_ff)
+    shared_dff = int(tc.get("shared_expert_intermediate_size") or d_ff)
 
-    n_kv_shared = int(tc.get("num_kv_shared_layers", 0))
+    n_kv_shared = int(tc.get("num_kv_shared_layers") or 0)
     n_kv_own = max(1, L - n_kv_shared)
 
     ltypes = tc.get("layer_types") or []
@@ -564,7 +570,7 @@ def compute_model_roofline(
             raise ValueError(f"slc_mib must be a positive finite number when provided, got {slc_mib!r}")
         eff_slc = float(slc_mib)
     if ell_max_lc_per_w is None:
-        eff_ell: float | None = None
+        eff_ell: float | None = DEFAULT_ELL_MAX_LC_PER_W
     else:
         if isinstance(ell_max_lc_per_w, bool) or not isinstance(ell_max_lc_per_w, (int, float)) or not math.isfinite(float(ell_max_lc_per_w)) or float(ell_max_lc_per_w) <= 0.0:
             raise ValueError(
@@ -1259,17 +1265,1048 @@ def measure_gemm_ceilings(
     }
 
 
+# ---------------------------------------------------------------------------
+# 5-Pipe AGX Execution-Roof & Pairwise Contention Probe (`fs-cu00`)
+# ---------------------------------------------------------------------------
+
+_AGX_PIPE_HEADER = """#include <metal_stdlib>
+using namespace metal;
+"""
+
+
+_AGX_PIPE_COMPAT_ALIASES: dict[str, str] = {
+    "fma32": "fma32_8",
+    "imul32": "imul32_8",
+    "bitop32": "xor32_16",
+    "cvt_u8_fma": "cvt_u8_k1_fma_8",
+    "tg_lsu_u32": "tg_lsu_coalesced_8",
+    "dual_fma_imul": "dual_fma_imul_8",
+    "dual_fma_bitop": "dual_fma_xor_16",
+    "dual_fma_lsu": "dual_fma_lsu_coal_8",
+}
+
+
+_AGX_PIPE_LUT_OFFSETS: tuple[int, ...] = (11, 37, 73, 109, 149, 181, 211, 241)
+_AGX_PIPE_PRNG_SEED: int = 20261218
+
+
+def _make_agx_pipe_seed_table() -> Any:
+    """Return a deterministic non-bijective `uint32[256]` PRNG table for realistic random LUT gather collisions."""
+    import numpy as np  # noqa: PLC0415
+
+    rng = np.random.default_rng(_AGX_PIPE_PRNG_SEED)
+    return rng.integers(0, 1 << 32, size=256, dtype=np.uint32)
+
+
+def _compute_agx_gather_collision_stats(seed_u32: Any | None = None) -> dict[str, Any]:
+    """Compute exact mod-32 bank-collision statistics for `perm_gather` (bijection) vs. `lut_gather_rand` (PRNG)."""
+    import numpy as np  # noqa: PLC0415
+
+    tbl = _make_agx_pipe_seed_table() if seed_u32 is None else np.asarray(seed_u32, dtype=np.uint32)
+    perm_max_lanes: list[int] = []
+    rand_max_lanes: list[int] = []
+    rand_max_distinct_words: list[int] = []
+    for sg in range(8):
+        lids = np.arange(sg * 32, (sg + 1) * 32, dtype=np.uint32)
+        for off in _AGX_PIPE_LUT_OFFSETS:
+            # Explicit bijective permutation: gcd(17, 32) == 1 -> strictly 1 lane per mod-32 bank
+            p_perm = (lids * np.uint32(17) + np.uint32(off)) & np.uint32(255)
+            perm_counts = np.bincount((p_perm & np.uint32(31)).astype(np.int64), minlength=32)
+            perm_max_lanes.append(int(perm_counts.max()))
+
+            # True i.i.d. PRNG LUT gather: birthday-paradox collisions on distinct words in same mod-32 bank
+            p_rand = tbl[(lids + np.uint32(off)) & np.uint32(255)] & np.uint32(255)
+            rand_counts = np.bincount((p_rand & np.uint32(31)).astype(np.int64), minlength=32)
+            rand_max_lanes.append(int(rand_counts.max()))
+            by_bank: dict[int, set[int]] = {}
+            for w in p_rand.tolist():
+                by_bank.setdefault(w & 31, set()).add(w)
+            rand_max_distinct_words.append(max(len(v) for v in by_bank.values()))
+
+    return {
+        "prng_seed": _AGX_PIPE_PRNG_SEED,
+        "perm_gather_max_lanes_per_mod32_bank": int(max(perm_max_lanes)),
+        "rand_gather_mean_max_lanes_per_mod32_bank": round(float(np.mean(rand_max_lanes)), 3),
+        "rand_gather_mean_max_distinct_words_per_mod32_bank": round(float(np.mean(rand_max_distinct_words)), 3),
+        "rand_gather_p90_distinct_words_per_mod32_bank": round(float(np.percentile(rand_max_distinct_words, 90)), 3),
+    }
+
+
+def _build_agx_pipe_probe_sources() -> dict[str, tuple[str, int]]:
+    """Return `{kernel_name: (msl_source, unit_ops_per_iter_per_thread)}` for the 20 V2 unconfounded AGX pipe probes."""
+
+    def _fma_src(unroll: int) -> str:
+        decl = "\n    ".join(f"float a{i} = float((s + {i}u) & 255u) * 0.00390625f;" for i in range(unroll))
+        body = "\n        ".join(f"a{i} = fma(a{i}, k0, k1);" for i in range(unroll))
+        red = " + ".join(f"a{i}" for i in range(unroll))
+        return f"""
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    uint s = seed[gid & 255u] ^ gid;
+    {decl}
+    for (uint it = 0u; it < n; ++it) {{
+        {body}
+    }}
+    out[gid] = {red};
+"""
+
+    def _imul_src(unroll: int) -> str:
+        decl = "\n    ".join(f"uint u{i} = (s + {i}u * 0x9E3779B9u) | 1u;" for i in range(unroll))
+        body = "\n        ".join(f"u{i} = u{i} * m + c;" for i in range(unroll))
+        red = " ^ ".join(f"u{i}" for i in range(unroll))
+        return f"""
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint m = params[1] | 1u;
+    uint c = params[2];
+    uint s = seed[gid & 255u] ^ gid;
+    {decl}
+    for (uint it = 0u; it < n; ++it) {{
+        {body}
+    }}
+    out[gid] = float(({red}) & 0xFFFFu);
+"""
+
+    # Unfused pure XOR (16-reg irreducible GF(2) lattice, 8-way ILP, zero shifted-iadd fusion)
+    src_xor32_16 = """
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint s = seed[gid & 255u] ^ gid;
+    uint u0 = s ^ 0x11111111u, u1 = s ^ 0x22222222u, u2 = s ^ 0x33333333u, u3 = s ^ 0x44444444u;
+    uint u4 = s ^ 0x55555555u, u5 = s ^ 0x66666666u, u6 = s ^ 0x77777777u, u7 = s ^ 0x88888888u;
+    uint u8 = s ^ 0x99999999u, u9 = s ^ 0xAAAAAAAAu, u10 = s ^ 0xBBBBBBBBu, u11 = s ^ 0xCCCCCCCCu;
+    uint u12 = s ^ 0xDDDDDDDDu, u13 = s ^ 0xEEEEEEEEu, u14 = s ^ 0x12345678u, u15 = s ^ 0x87654321u;
+    for (uint it = 0u; it < n; ++it) {
+        u0 ^= u8;  u1 ^= u9;  u2 ^= u10; u3 ^= u11;
+        u4 ^= u12; u5 ^= u13; u6 ^= u14; u7 ^= u15;
+        u8 ^= u1;  u9 ^= u2;  u10 ^= u3; u11 ^= u4;
+        u12 ^= u5; u13 ^= u6; u14 ^= u7; u15 ^= u0;
+    }
+    uint r = (u0^u1^u2^u3) ^ (u4^u5^u6^u7) ^ (u8^u9^u10^u11) ^ (u12^u13^u14^u15);
+    out[gid] = float(r & 0xFFFFu);
+"""
+
+    # Unfused pure IADD (16-reg Fibonacci lattice, 8-way ILP, zero shifted-iadd fusion)
+    src_iadd32_16 = """
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint s = seed[gid & 255u] ^ gid;
+    uint u0 = s + 1u, u1 = s + 3u, u2 = s + 5u, u3 = s + 7u;
+    uint u4 = s + 11u, u5 = s + 13u, u6 = s + 17u, u7 = s + 19u;
+    uint u8 = s + 23u, u9 = s + 29u, u10 = s + 31u, u11 = s + 37u;
+    uint u12 = s + 41u, u13 = s + 43u, u14 = s + 47u, u15 = s + 53u;
+    for (uint it = 0u; it < n; ++it) {
+        u0 += u8;  u1 += u9;  u2 += u10; u3 += u11;
+        u4 += u12; u5 += u13; u6 += u14; u7 += u15;
+        u8 += u1;  u9 += u2;  u10 += u3; u11 += u4;
+        u12 += u5; u13 += u6; u14 += u7; u15 += u0;
+    }
+    uint r = (u0+u1+u2+u3) ^ (u4+u5+u6+u7) ^ (u8+u9+u10+u11) ^ (u12+u13+u14+u15);
+    out[gid] = float(r & 0xFFFFu);
+"""
+
+    # TG-SRAM Regime A: conflict-free coalesced unit-stride tile staging (0 bank conflicts)
+    src_tg_coalesced_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    threadgroup uint tg[512];
+    tg[lid] = seed[lid] ^ (lid * 2654435761u);
+    tg[lid + 256u] = seed[(lid + 137u) & 255u] ^ ((lid + 256u) * 2654435761u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint lane = lid & 31u;
+    uint s0 = 0u, s1 = 1u, s2 = 2u, s3 = 3u, s4 = 4u, s5 = 5u, s6 = 6u, s7 = 7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 8u;
+        s0 += tg[b + lane + 0u];   s1 += tg[b + lane + 32u];
+        s2 += tg[b + lane + 64u];  s3 += tg[b + lane + 96u];
+        s4 += tg[b + lane + 128u]; s5 += tg[b + lane + 160u];
+        s6 += tg[b + lane + 192u]; s7 += tg[b + lane + 224u];
+    }
+    out[gid] = float((s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7) & 0xFFFFu);
+"""
+
+    # Distinct-word 2-way bank conflict control (same bank mod 32, distinct words -> no broadcast)
+    src_tg_2way_real_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    threadgroup uint tg[1024];
+    for (uint j = 0u; j < 4u; ++j) {
+        tg[j * 256u + lid] = seed[(lid + j * 53u) & 255u] ^ ((j * 256u + lid) * 2654435761u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint idx = ((lid & 15u) << 1u) + (((lid >> 4u) & 1u) << 5u);
+    uint s0 = 0u, s1 = 1u, s2 = 2u, s3 = 3u, s4 = 4u, s5 = 5u, s6 = 6u, s7 = 7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 9u;
+        s0 += tg[b + idx + 0u];   s1 += tg[b + idx + 64u];
+        s2 += tg[b + idx + 128u]; s3 += tg[b + idx + 192u];
+        s4 += tg[b + idx + 256u]; s5 += tg[b + idx + 320u];
+        s6 += tg[b + idx + 384u]; s7 += tg[b + idx + 448u];
+    }
+    out[gid] = float((s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7) & 0xFFFFu);
+"""
+
+    # Distinct-word 4-way bank conflict control (4 distinct words in same bank mod 32)
+    src_tg_4way_real_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    threadgroup uint tg[2048];
+    for (uint j = 0u; j < 8u; ++j) {
+        tg[j * 256u + lid] = seed[(lid + j * 41u) & 255u] ^ ((j * 256u + lid) * 2654435761u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint idx = ((lid & 7u) << 2u) + (((lid >> 3u) & 3u) << 5u);
+    uint s0 = 0u, s1 = 1u, s2 = 2u, s3 = 3u, s4 = 4u, s5 = 5u, s6 = 6u, s7 = 7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 10u;
+        s0 += tg[b + idx + 0u];   s1 += tg[b + idx + 128u];
+        s2 += tg[b + idx + 256u]; s3 += tg[b + idx + 384u];
+        s4 += tg[b + idx + 512u]; s5 += tg[b + idx + 640u];
+        s6 += tg[b + idx + 768u]; s7 += tg[b + idx + 896u];
+    }
+    out[gid] = float((s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7) & 0xFFFFu);
+"""
+
+    # TG-SRAM Regime B1: provably 0-mod-32-bank-conflict non-coalesced permutation gather (gcd(17, 32) == 1)
+    src_tg_perm_gather_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    threadgroup uint tg[512];
+    tg[lid] = seed[lid] ^ (lid * 2654435761u);
+    tg[lid + 256u] = seed[(lid + 137u) & 255u] ^ ((lid + 256u) * 2654435761u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint p0 = (lid * 17u + 11u) & 255u;
+    uint p1 = (lid * 17u + 37u) & 255u;
+    uint p2 = (lid * 17u + 73u) & 255u;
+    uint p3 = (lid * 17u + 109u) & 255u;
+    uint p4 = (lid * 17u + 149u) & 255u;
+    uint p5 = (lid * 17u + 181u) & 255u;
+    uint p6 = (lid * 17u + 211u) & 255u;
+    uint p7 = (lid * 17u + 241u) & 255u;
+    uint s0 = 0u, s1 = 1u, s2 = 2u, s3 = 3u, s4 = 4u, s5 = 5u, s6 = 6u, s7 = 7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 8u;
+        uint x = (it * 17u) & 255u;
+        s0 += tg[b + (p0 ^ x)]; s1 += tg[b + (p1 ^ x)];
+        s2 += tg[b + (p2 ^ x)]; s3 += tg[b + (p3 ^ x)];
+        s4 += tg[b + (p4 ^ x)]; s5 += tg[b + (p5 ^ x)];
+        s6 += tg[b + (p6 ^ x)]; s7 += tg[b + (p7 ^ x)];
+    }
+    out[gid] = float((s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7) & 0xFFFFu);
+"""
+
+    # TG-SRAM Regime B2: TRUE i.i.d. PRNG random LUT gather (birthday-paradox ~3.1-3.5 distinct words/bank)
+    src_tg_lut_gather_rand_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    threadgroup uint tg[512];
+    tg[lid] = seed[lid] ^ (lid * 2654435761u);
+    tg[lid + 256u] = seed[(lid + 137u) & 255u] ^ ((lid + 256u) * 2654435761u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint p0 = seed[(lid + 11u) & 255u] & 255u;
+    uint p1 = seed[(lid + 37u) & 255u] & 255u;
+    uint p2 = seed[(lid + 73u) & 255u] & 255u;
+    uint p3 = seed[(lid + 109u) & 255u] & 255u;
+    uint p4 = seed[(lid + 149u) & 255u] & 255u;
+    uint p5 = seed[(lid + 181u) & 255u] & 255u;
+    uint p6 = seed[(lid + 211u) & 255u] & 255u;
+    uint p7 = seed[(lid + 241u) & 255u] & 255u;
+    uint s0 = 0u, s1 = 1u, s2 = 2u, s3 = 3u, s4 = 4u, s5 = 5u, s6 = 6u, s7 = 7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 8u;
+        uint x = (it * 17u) & 255u;
+        s0 += tg[b + (p0 ^ x)]; s1 += tg[b + (p1 ^ x)];
+        s2 += tg[b + (p2 ^ x)]; s3 += tg[b + (p3 ^ x)];
+        s4 += tg[b + (p4 ^ x)]; s5 += tg[b + (p5 ^ x)];
+        s6 += tg[b + (p6 ^ x)]; s7 += tg[b + (p7 ^ x)];
+    }
+    out[gid] = float((s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7) & 0xFFFFu);
+"""
+
+    # CVT_U8 XOR-sink control (cvt + 1.0 XOR32/byte; upper bound, NOT zero-ALU k=0!)
+    src_cvt_xor_sink_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint m = params[1];
+    uint r0 = seed[gid & 255u] ^ gid;
+    uint r1 = seed[(gid + 97u) & 255u] ^ (gid * 3u);
+    uint x0 = r0 ^ 1u, x1 = r0 ^ 2u, x2 = r0 ^ 3u, x3 = r0 ^ 4u;
+    uint x4 = r1 ^ 5u, x5 = r1 ^ 6u, x6 = r1 ^ 7u, x7 = r1 ^ 8u;
+    for (uint it = 0u; it < n; ++it) {
+        x0 ^= as_type<uint>(float(uchar(r0)));
+        x1 ^= as_type<uint>(float(uchar(r0 >> 8u)));
+        x2 ^= as_type<uint>(float(uchar(r0 >> 16u)));
+        x3 ^= as_type<uint>(float(uchar(r0 >> 24u)));
+        x4 ^= as_type<uint>(float(uchar(r1)));
+        x5 ^= as_type<uint>(float(uchar(r1 >> 8u)));
+        x6 ^= as_type<uint>(float(uchar(r1 >> 16u)));
+        x7 ^= as_type<uint>(float(uchar(r1 >> 24u)));
+        r0 += m;
+        r1 += m;
+    }
+    out[gid] = float((x0 ^ x1 ^ x2 ^ x3 ^ x4 ^ x5 ^ x6 ^ x7) & 0xFFFFu);
+"""
+
+    # CVT_U8 matched-FMA 3-point sweep k in {1, 2, 3} FP32 FMAs/byte with thread-varying accumulators
+    src_cvt_k1_fma_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint m = params[1];
+    float k0 = fparams[0];
+    uint r0 = seed[gid & 255u] ^ gid;
+    uint r1 = seed[(gid + 97u) & 255u] ^ (gid * 3u);
+    float fs = float(r0 & 255u) * 0.00390625f;
+    float a0 = fs + 0.01f, a1 = fs + 0.02f, a2 = fs + 0.03f, a3 = fs + 0.04f;
+    float a4 = fs + 0.05f, a5 = fs + 0.06f, a6 = fs + 0.07f, a7 = fs + 0.08f;
+    for (uint it = 0u; it < n; ++it) {
+        a0 = fma(float(uchar(r0)), k0, a0);
+        a1 = fma(float(uchar(r0 >> 8u)), k0, a1);
+        a2 = fma(float(uchar(r0 >> 16u)), k0, a2);
+        a3 = fma(float(uchar(r0 >> 24u)), k0, a3);
+        a4 = fma(float(uchar(r1)), k0, a4);
+        a5 = fma(float(uchar(r1 >> 8u)), k0, a5);
+        a6 = fma(float(uchar(r1 >> 16u)), k0, a6);
+        a7 = fma(float(uchar(r1 >> 24u)), k0, a7);
+        r0 += m;
+        r1 += m;
+    }
+    out[gid] = (a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7) * 1e-4f;
+"""
+
+    src_cvt_k2_fma_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint m = params[1];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    uint r0 = seed[gid & 255u] ^ gid;
+    uint r1 = seed[(gid + 97u) & 255u] ^ (gid * 3u);
+    float fs = float(r0 & 255u) * 0.00390625f;
+    float a0 = fs + 0.01f, a1 = fs + 0.02f, a2 = fs + 0.03f, a3 = fs + 0.04f;
+    float a4 = fs + 0.05f, a5 = fs + 0.06f, a6 = fs + 0.07f, a7 = fs + 0.08f;
+    float b0 = fs + 0.11f, b1 = fs + 0.21f, b2 = fs + 0.31f, b3 = fs + 0.41f;
+    float b4 = fs + 0.51f, b5 = fs + 0.61f, b6 = fs + 0.71f, b7 = fs + 0.81f;
+    for (uint it = 0u; it < n; ++it) {
+        a0 = fma(float(uchar(r0)), k0, a0);
+        a1 = fma(float(uchar(r0 >> 8u)), k0, a1);
+        a2 = fma(float(uchar(r0 >> 16u)), k0, a2);
+        a3 = fma(float(uchar(r0 >> 24u)), k0, a3);
+        a4 = fma(float(uchar(r1)), k0, a4);
+        a5 = fma(float(uchar(r1 >> 8u)), k0, a5);
+        a6 = fma(float(uchar(r1 >> 16u)), k0, a6);
+        a7 = fma(float(uchar(r1 >> 24u)), k0, a7);
+        b0 = fma(b0, k0, k1); b1 = fma(b1, k0, k1); b2 = fma(b2, k0, k1); b3 = fma(b3, k0, k1);
+        b4 = fma(b4, k0, k1); b5 = fma(b5, k0, k1); b6 = fma(b6, k0, k1); b7 = fma(b7, k0, k1);
+        r0 += m;
+        r1 += m;
+    }
+    out[gid] = (a0+a1+a2+a3+a4+a5+a6+a7)*1e-4f + (b0+b1+b2+b3+b4+b5+b6+b7);
+"""
+
+    src_cvt_k3_fma_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint m = params[1];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    uint r0 = seed[gid & 255u] ^ gid;
+    uint r1 = seed[(gid + 97u) & 255u] ^ (gid * 3u);
+    float fs = float(r0 & 255u) * 0.00390625f;
+    float a0 = fs + 0.01f, a1 = fs + 0.02f, a2 = fs + 0.03f, a3 = fs + 0.04f;
+    float a4 = fs + 0.05f, a5 = fs + 0.06f, a6 = fs + 0.07f, a7 = fs + 0.08f;
+    float b0 = fs + 0.11f, b1 = fs + 0.21f, b2 = fs + 0.31f, b3 = fs + 0.41f;
+    float b4 = fs + 0.51f, b5 = fs + 0.61f, b6 = fs + 0.71f, b7 = fs + 0.81f;
+    for (uint it = 0u; it < n; ++it) {
+        a0 = fma(float(uchar(r0)), k0, a0);
+        a1 = fma(float(uchar(r0 >> 8u)), k0, a1);
+        a2 = fma(float(uchar(r0 >> 16u)), k0, a2);
+        a3 = fma(float(uchar(r0 >> 24u)), k0, a3);
+        a4 = fma(float(uchar(r1)), k0, a4);
+        a5 = fma(float(uchar(r1 >> 8u)), k0, a5);
+        a6 = fma(float(uchar(r1 >> 16u)), k0, a6);
+        a7 = fma(float(uchar(r1 >> 24u)), k0, a7);
+        b0 = fma(b0, k0, k1); b1 = fma(b1, k0, k1); b2 = fma(b2, k0, k1); b3 = fma(b3, k0, k1);
+        b4 = fma(b4, k0, k1); b5 = fma(b5, k0, k1); b6 = fma(b6, k0, k1); b7 = fma(b7, k0, k1);
+        a0 = fma(a0, k0, k1); a1 = fma(a1, k0, k1); a2 = fma(a2, k0, k1); a3 = fma(a3, k0, k1);
+        a4 = fma(a4, k0, k1); a5 = fma(a5, k0, k1); a6 = fma(a6, k0, k1); a7 = fma(a7, k0, k1);
+        r0 += m;
+        r1 += m;
+    }
+    out[gid] = (a0+a1+a2+a3+a4+a5+a6+a7)*1e-4f + (b0+b1+b2+b3+b4+b5+b6+b7);
+"""
+
+    def _dual_fma_imul(unroll: int) -> str:
+        decl_f = "\n    ".join(f"float a{i} = float((s + {i}u) & 255u) * 0.00390625f;" for i in range(unroll))
+        decl_u = "\n    ".join(f"uint u{i} = (s + {i}u * 0x9E3779B9u) | 1u;" for i in range(unroll))
+        body = "\n        ".join(f"a{i} = fma(a{i}, k0, k1); u{i} = u{i} * m + c;" for i in range(unroll))
+        red_f = " + ".join(f"a{i}" for i in range(unroll))
+        red_u = " ^ ".join(f"u{i}" for i in range(unroll))
+        return f"""
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    uint m = params[1] | 1u;
+    uint c = params[2];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    uint s = seed[gid & 255u] ^ gid;
+    {decl_f}
+    {decl_u}
+    for (uint it = 0u; it < n; ++it) {{
+        {body}
+    }}
+    out[gid] = ({red_f}) + float(({red_u}) & 255u) * 1e-4f;
+"""
+
+    src_dual_fma_xor_16 = """
+    uint gid = thread_position_in_grid.x;
+    uint n = params[0];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    uint s = seed[gid & 255u] ^ gid;
+    float fs = float(s & 255u) * 0.00390625f;
+    float a0=fs+0.1f,a1=fs+0.2f,a2=fs+0.3f,a3=fs+0.4f,a4=fs+0.5f,a5=fs+0.6f,a6=fs+0.7f,a7=fs+0.8f;
+    float a8=fs+0.11f,a9=fs+0.21f,a10=fs+0.31f,a11=fs+0.41f,a12=fs+0.51f,a13=fs+0.61f,a14=fs+0.71f,a15=fs+0.81f;
+    uint u0=s^0x11111111u,u1=s^0x22222222u,u2=s^0x33333333u,u3=s^0x44444444u;
+    uint u4=s^0x55555555u,u5=s^0x66666666u,u6=s^0x77777777u,u7=s^0x88888888u;
+    uint u8=s^0x99999999u,u9=s^0xAAAAAAAAu,u10=s^0xBBBBBBBBu,u11=s^0xCCCCCCCCu;
+    uint u12=s^0xDDDDDDDDu,u13=s^0xEEEEEEEEu,u14=s^0x12345678u,u15=s^0x87654321u;
+    for (uint it = 0u; it < n; ++it) {
+        a0=fma(a0,k0,k1); u0^=u8;   a1=fma(a1,k0,k1); u1^=u9;
+        a2=fma(a2,k0,k1); u2^=u10;  a3=fma(a3,k0,k1); u3^=u11;
+        a4=fma(a4,k0,k1); u4^=u12;  a5=fma(a5,k0,k1); u5^=u13;
+        a6=fma(a6,k0,k1); u6^=u14;  a7=fma(a7,k0,k1); u7^=u15;
+        a8=fma(a8,k0,k1); u8^=u1;   a9=fma(a9,k0,k1); u9^=u2;
+        a10=fma(a10,k0,k1); u10^=u3; a11=fma(a11,k0,k1); u11^=u4;
+        a12=fma(a12,k0,k1); u12^=u5; a13=fma(a13,k0,k1); u13^=u6;
+        a14=fma(a14,k0,k1); u14^=u7; a15=fma(a15,k0,k1); u15^=u0;
+    }
+    uint r = (u0^u1^u2^u3)^(u4^u5^u6^u7)^(u8^u9^u10^u11)^(u12^u13^u14^u15);
+    out[gid] = (a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15) + float(r & 255u)*1e-4f;
+"""
+
+    src_dual_fma_lsu_coal_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    threadgroup uint tg[512];
+    tg[lid] = seed[lid] ^ (lid * 2654435761u);
+    tg[lid + 256u] = seed[(lid + 137u) & 255u] ^ ((lid + 256u) * 2654435761u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint lane = lid & 31u;
+    float fs = float((seed[gid & 255u] ^ gid) & 255u) * 0.00390625f;
+    float a0=fs+0.1f,a1=fs+0.2f,a2=fs+0.3f,a3=fs+0.4f,a4=fs+0.5f,a5=fs+0.6f,a6=fs+0.7f,a7=fs+0.8f;
+    uint s0=0u,s1=1u,s2=2u,s3=3u,s4=4u,s5=5u,s6=6u,s7=7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 8u;
+        s0 += tg[b + lane + 0u];   a0 = fma(a0, k0, k1);
+        s1 += tg[b + lane + 32u];  a1 = fma(a1, k0, k1);
+        s2 += tg[b + lane + 64u];  a2 = fma(a2, k0, k1);
+        s3 += tg[b + lane + 96u];  a3 = fma(a3, k0, k1);
+        s4 += tg[b + lane + 128u]; a4 = fma(a4, k0, k1);
+        s5 += tg[b + lane + 160u]; a5 = fma(a5, k0, k1);
+        s6 += tg[b + lane + 192u]; a6 = fma(a6, k0, k1);
+        s7 += tg[b + lane + 224u]; a7 = fma(a7, k0, k1);
+    }
+    out[gid] = (a0+a1+a2+a3+a4+a5+a6+a7) + float((s0^s1^s2^s3^s4^s5^s6^s7) & 255u) * 1e-4f;
+"""
+
+    src_dual_imul_lsu_coal_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    uint m = params[1] | 1u;
+    uint c = params[2];
+    threadgroup uint tg[512];
+    tg[lid] = seed[lid] ^ (lid * 2654435761u);
+    tg[lid + 256u] = seed[(lid + 137u) & 255u] ^ ((lid + 256u) * 2654435761u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint lane = lid & 31u;
+    uint u0=lid+1u,u1=lid+2u,u2=lid+3u,u3=lid+4u,u4=lid+5u,u5=lid+6u,u6=lid+7u,u7=lid+8u;
+    uint s0=0u,s1=1u,s2=2u,s3=3u,s4=4u,s5=5u,s6=6u,s7=7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 8u;
+        s0 += tg[b + lane + 0u];   u0 = u0 * m + c;
+        s1 += tg[b + lane + 32u];  u1 = u1 * m + c;
+        s2 += tg[b + lane + 64u];  u2 = u2 * m + c;
+        s3 += tg[b + lane + 96u];  u3 = u3 * m + c;
+        s4 += tg[b + lane + 128u]; u4 = u4 * m + c;
+        s5 += tg[b + lane + 160u]; u5 = u5 * m + c;
+        s6 += tg[b + lane + 192u]; u6 = u6 * m + c;
+        s7 += tg[b + lane + 224u]; u7 = u7 * m + c;
+    }
+    out[gid] = float(((s0^s1^s2^s3^s4^s5^s6^s7) ^ (u0^u1^u2^u3^u4^u5^u6^u7)) & 0xFFFFu);
+"""
+
+    src_dual_fma_perm_gather_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    threadgroup uint tg[512];
+    tg[lid] = seed[lid] ^ (lid * 2654435761u);
+    tg[lid + 256u] = seed[(lid + 137u) & 255u] ^ ((lid + 256u) * 2654435761u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint p0 = (lid * 17u + 11u) & 255u;
+    uint p1 = (lid * 17u + 37u) & 255u;
+    uint p2 = (lid * 17u + 73u) & 255u;
+    uint p3 = (lid * 17u + 109u) & 255u;
+    uint p4 = (lid * 17u + 149u) & 255u;
+    uint p5 = (lid * 17u + 181u) & 255u;
+    uint p6 = (lid * 17u + 211u) & 255u;
+    uint p7 = (lid * 17u + 241u) & 255u;
+    float fs = float((seed[gid & 255u] ^ gid) & 255u) * 0.00390625f;
+    float a0=fs+0.1f,a1=fs+0.2f,a2=fs+0.3f,a3=fs+0.4f,a4=fs+0.5f,a5=fs+0.6f,a6=fs+0.7f,a7=fs+0.8f;
+    uint s0=0u,s1=1u,s2=2u,s3=3u,s4=4u,s5=5u,s6=6u,s7=7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 8u;
+        uint x = (it * 17u) & 255u;
+        s0 += tg[b + (p0 ^ x)]; a0 = fma(a0, k0, k1);
+        s1 += tg[b + (p1 ^ x)]; a1 = fma(a1, k0, k1);
+        s2 += tg[b + (p2 ^ x)]; a2 = fma(a2, k0, k1);
+        s3 += tg[b + (p3 ^ x)]; a3 = fma(a3, k0, k1);
+        s4 += tg[b + (p4 ^ x)]; a4 = fma(a4, k0, k1);
+        s5 += tg[b + (p5 ^ x)]; a5 = fma(a5, k0, k1);
+        s6 += tg[b + (p6 ^ x)]; a6 = fma(a6, k0, k1);
+        s7 += tg[b + (p7 ^ x)]; a7 = fma(a7, k0, k1);
+    }
+    out[gid] = (a0+a1+a2+a3+a4+a5+a6+a7) + float((s0^s1^s2^s3^s4^s5^s6^s7) & 255u) * 1e-4f;
+"""
+
+    src_dual_fma_lut_gather_rand_8 = """
+    uint gid = thread_position_in_grid.x;
+    uint lid = thread_position_in_threadgroup.x;
+    uint n = params[0];
+    float k0 = fparams[0];
+    float k1 = fparams[1];
+    threadgroup uint tg[512];
+    tg[lid] = seed[lid] ^ (lid * 2654435761u);
+    tg[lid + 256u] = seed[(lid + 137u) & 255u] ^ ((lid + 256u) * 2654435761u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint p0 = seed[(lid + 11u) & 255u] & 255u;
+    uint p1 = seed[(lid + 37u) & 255u] & 255u;
+    uint p2 = seed[(lid + 73u) & 255u] & 255u;
+    uint p3 = seed[(lid + 109u) & 255u] & 255u;
+    uint p4 = seed[(lid + 149u) & 255u] & 255u;
+    uint p5 = seed[(lid + 181u) & 255u] & 255u;
+    uint p6 = seed[(lid + 211u) & 255u] & 255u;
+    uint p7 = seed[(lid + 241u) & 255u] & 255u;
+    float fs = float((seed[gid & 255u] ^ gid) & 255u) * 0.00390625f;
+    float a0=fs+0.1f,a1=fs+0.2f,a2=fs+0.3f,a3=fs+0.4f,a4=fs+0.5f,a5=fs+0.6f,a6=fs+0.7f,a7=fs+0.8f;
+    uint s0=0u,s1=1u,s2=2u,s3=3u,s4=4u,s5=5u,s6=6u,s7=7u;
+    for (uint it = 0u; it < n; ++it) {
+        uint b = (it & 1u) << 8u;
+        uint x = (it * 17u) & 255u;
+        s0 += tg[b + (p0 ^ x)]; a0 = fma(a0, k0, k1);
+        s1 += tg[b + (p1 ^ x)]; a1 = fma(a1, k0, k1);
+        s2 += tg[b + (p2 ^ x)]; a2 = fma(a2, k0, k1);
+        s3 += tg[b + (p3 ^ x)]; a3 = fma(a3, k0, k1);
+        s4 += tg[b + (p4 ^ x)]; a4 = fma(a4, k0, k1);
+        s5 += tg[b + (p5 ^ x)]; a5 = fma(a5, k0, k1);
+        s6 += tg[b + (p6 ^ x)]; a6 = fma(a6, k0, k1);
+        s7 += tg[b + (p7 ^ x)]; a7 = fma(a7, k0, k1);
+    }
+    out[gid] = (a0+a1+a2+a3+a4+a5+a6+a7) + float((s0^s1^s2^s3^s4^s5^s6^s7) & 255u) * 1e-4f;
+"""
+
+    return {
+        "fma32_8": (_fma_src(8), 8),
+        "fma32_16": (_fma_src(16), 16),
+        "imul32_8": (_imul_src(8), 8),
+        "xor32_16": (src_xor32_16, 16),
+        "iadd32_16": (src_iadd32_16, 16),
+        "tg_lsu_coalesced_8": (src_tg_coalesced_8, 8),
+        "tg_lsu_2way_real_8": (src_tg_2way_real_8, 8),
+        "tg_lsu_4way_real_8": (src_tg_4way_real_8, 8),
+        "tg_lsu_perm_gather_8": (src_tg_perm_gather_8, 8),
+        "tg_lsu_lut_gather_rand_8": (src_tg_lut_gather_rand_8, 8),
+        "cvt_u8_xor_sink_8": (src_cvt_xor_sink_8, 8),
+        "cvt_u8_k1_fma_8": (src_cvt_k1_fma_8, 8),
+        "cvt_u8_k2_fma_8": (src_cvt_k2_fma_8, 8),
+        "cvt_u8_k3_fma_8": (src_cvt_k3_fma_8, 8),
+        "dual_fma_imul_8": (_dual_fma_imul(8), 8),
+        "dual_fma_xor_16": (src_dual_fma_xor_16, 16),
+        "dual_fma_lsu_coal_8": (src_dual_fma_lsu_coal_8, 8),
+        "dual_imul_lsu_coal_8": (src_dual_imul_lsu_coal_8, 8),
+        "dual_fma_perm_gather_8": (src_dual_fma_perm_gather_8, 8),
+        "dual_fma_lut_gather_rand_8": (src_dual_fma_lut_gather_rand_8, 8),
+    }
+
+
+AGX_PIPE_PROBE_SOURCES: dict[str, tuple[str, int]] = _build_agx_pipe_probe_sources()
+_AGX_PIPE_KERNELS: dict[str, Any] = {}
+
+
+def _inspect_agx_pipe_macho_metadata(
+    sources: Mapping[str, tuple[str, int]],
+) -> dict[str, dict[str, Any]]:
+    """Compile each AGX pipe probe via `spill_guard` to extract true Mach-O `spill_bytes` (`f14`) & `f0_regs`."""
+    from . import spill_guard as sg  # noqa: PLC0415
+
+    host = sg.detect_host_metal_info()
+    if not host.available:
+        return {
+            name: {
+                "compile_ok": False,
+                "spill_bytes": None,
+                "f0_regs": None,
+                "max_threads": None,
+                "tg_sram_bytes": None,
+                "text_bytes": None,
+                "error": "Metal offline compiler unavailable",
+            }
+            for name in sources
+        }
+
+    bridge = sg._get_bridge()
+    out: dict[str, dict[str, Any]] = {}
+    for name, (src, _) in sources.items():
+        fn_name = f"fs_probe_agx_pipe_{name}"
+        full_msl = f"""{_AGX_PIPE_HEADER}
+kernel void {fn_name}(
+    const device uint* seed [[buffer(0)]],
+    const device uint* params [[buffer(1)]],
+    const device float* fparams [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
+) {{
+{src}
+}}
+"""
+        comp = bridge.compile_to_archive(full_msl, fn_name, math_mode="fast")
+        if not comp.get("ok"):
+            out[name] = {
+                "compile_ok": False,
+                "spill_bytes": None,
+                "f0_regs": None,
+                "max_threads": None,
+                "tg_sram_bytes": None,
+                "text_bytes": None,
+                "error": str(comp.get("error", ""))[:200],
+            }
+            continue
+        meta = sg.parse_agx_binary_metadata(comp["archive_bytes"])
+        f0 = meta.inner_fields.get(0)
+        out[name] = {
+            "compile_ok": True,
+            "spill_bytes": int(meta.stack_spill_bytes),
+            "f0_regs": int(f0) if f0 is not None else None,
+            "max_threads": int(comp["max_threads"]),
+            "tg_sram_bytes": int(comp["tg_sram_bytes"]),
+            "text_bytes": int(meta.text_bytes),
+        }
+    return out
+
+
+def _build_agx_pipe_kernel(name: str) -> Any:
+    """Compile and cache one register-resident AGX execution-pipe probe kernel."""
+    import mlx.core as mx  # noqa: PLC0415
+
+    if name not in AGX_PIPE_PROBE_SOURCES:
+        raise ValueError(f"Unknown AGX pipe probe {name!r}; expected one of {sorted(AGX_PIPE_PROBE_SOURCES)}")
+    kern = _AGX_PIPE_KERNELS.get(name)
+    if kern is None:
+        src, _ = AGX_PIPE_PROBE_SOURCES[name]
+        kern = mx.fast.metal_kernel(
+            name=f"fs_probe_agx_pipe_{name}",
+            input_names=["seed", "params", "fparams"],
+            output_names=["out"],
+            header=_AGX_PIPE_HEADER,
+            source=src,
+            ensure_row_contiguous=True,
+        )
+        _AGX_PIPE_KERNELS[name] = kern
+    return kern
+
+
+def _nominal_gpu_clock_ghz(gpu_generation: str) -> float:
+    gen = str(gpu_generation or "").lower()
+    if gen == "apple9":
+        return 1.58
+    if gen == "apple10":
+        return 1.62
+    if gen == "apple11":
+        return 1.72
+    return 1.50
+
+
+def measure_agx_pipe_ceilings(
+    *,
+    host: Mapping[str, Any] | None = None,
+    iters_triplet: tuple[int, int, int] = (2048, 4096, 8192),
+    iters_pair: tuple[int, int] | None = None,
+    reps: int = 7,
+    dvfs_prewarm_ms: float = 250.0,
+    collect_agx_telemetry: bool = True,
+) -> dict[str, Any]:
+    """Measure V2 unconfounded 5-pipe AGX execution roofs & pairwise contention (`agx_pipes_v2`).
+
+    Enforces:
+      - Pre-prewarm quiescence capture (`read_agx_performance_stats` BEFORE `gpu_dvfs_prewarm`).
+      - Real Mach-O binary inspection (`spill_bytes` via `f14`, `f0_regs`, `max_threads`, `text_bytes`).
+      - Per-kernel `AgxTelemetryWindow` active MHz (`clock_lc_per_op`) + 3-point ABBA slope-drift check.
+      - Backwards-compatible V1 kernel aliases so `fast_codecs.agx_pipe_roofline.pipe_profile_from_probe_json`
+        consumes the emitted JSON directly.
+    """
+    import platform  # noqa: PLC0415
+    import statistics  # noqa: PLC0415
+    import mlx.core as mx  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+    from .spill_guard import detect_host_metal_info  # noqa: PLC0415
+
+    # 1. Capture quiescence BEFORE any GPU prewarm or telemetry warmup
+    pre_perf = read_agx_performance_stats() or {}
+    pre_perf_summary = {
+        "device_utilization_pct": pre_perf.get("device_utilization_pct"),
+        "renderer_utilization_pct": pre_perf.get("renderer_utilization_pct"),
+        "tiler_utilization_pct": pre_perf.get("tiler_utilization_pct"),
+    }
+
+    hw = dict(probe_host_hardware() if host is None else host)
+    metal_info = detect_host_metal_info()
+    gpu_gen = str(metal_info.gpu_generation or hw.get("gpu_family") or "unknown").lower()
+    gpu_cores = int(hw.get("gpu_cores") or (20 if gpu_gen == "apple9" else 10))
+    clock_ghz = _nominal_gpu_clock_ghz(gpu_gen)
+    nom_mlc_per_us = (gpu_cores * 128.0 * clock_ghz) / 1000.0
+
+    if iters_pair is not None:
+        n1, n2 = int(iters_pair[0]), int(iters_pair[1])
+        n0 = max(1, n1 // 2)
+    else:
+        n0, n1, n2 = int(iters_triplet[0]), int(iters_triplet[1]), int(iters_triplet[2])
+    if not (0 < n0 < n1 < n2):
+        raise ValueError(f"iters_triplet must satisfy 0 < n0 < n1 < n2, got {(n0, n1, n2)!r}")
+    n_lo_delta = n1 - n0
+    n_hi_delta = n2 - n1
+    tg = 256
+    n_threads = gpu_cores * 64 * tg
+    n_reps = max(3, int(reps))
+
+    # 2. Extract real Mach-O spill & register metadata via spill_guard
+    macho_map = _inspect_agx_pipe_macho_metadata(AGX_PIPE_PROBE_SOURCES)
+
+    if collect_agx_telemetry:
+        warm_agx_telemetry()
+    if dvfs_prewarm_ms > 0.0:
+        gpu_dvfs_prewarm(float(dvfs_prewarm_ms))
+
+    seed_np = _make_agx_pipe_seed_table()
+    gather_collision_stats = _compute_agx_gather_collision_stats(seed_np)
+    seed = mx.array(seed_np, dtype=mx.uint32)
+    fparams = mx.array([0.999987, 0.000123], dtype=mx.float32)
+    p_arrs = {
+        n: mx.array([n, 0x9E3779B1, 0xA5A5A5A5], dtype=mx.uint32)
+        for n in (n0, n1, n2)
+    }
+    mx.eval(seed, fparams, *p_arrs.values())
+
+    kernels_out: dict[str, Any] = {}
+    agx_summary: dict[str, Any] | None = None
+    agx_win = AgxTelemetryWindow().start() if collect_agx_telemetry else None
+    try:
+        for name, (_, ops_per_iter) in AGX_PIPE_PROBE_SOURCES.items():
+            kern = _build_agx_pipe_kernel(name)
+            for _ in range(2):
+                (y,) = kern(  # guard: allow-fp32 (offline synthetic AGX pipe micro-probe)
+                    inputs=[seed, p_arrs[n1], fparams],
+                    grid=(n_threads, 1, 1),
+                    threadgroup=(tg, 1, 1),
+                    output_shapes=[(n_threads,)],
+                    output_dtypes=[mx.float32],
+                )
+                mx.eval(y)
+
+            k_win = AgxTelemetryWindow().start() if collect_agx_telemetry else None
+            samples: dict[int, list[float]] = {n0: [], n1: [], n2: []}
+            try:
+                for rep in range(n_reps):
+                    seq = (n0, n1, n2) if (rep % 2 == 0) else (n2, n1, n0)
+                    for n in seq:
+                        t0 = time.perf_counter()
+                        (y,) = kern(  # guard: allow-fp32 (offline synthetic AGX pipe micro-probe)
+                            inputs=[seed, p_arrs[n], fparams],
+                            grid=(n_threads, 1, 1),
+                            threadgroup=(tg, 1, 1),
+                            output_shapes=[(n_threads,)],
+                            output_dtypes=[mx.float32],
+                        )
+                        mx.eval(y)
+                        samples[n].append((time.perf_counter() - t0) * 1e6)
+            finally:
+                k_tel = (k_win.stop() or {}) if k_win is not None else {}
+
+            active_mhz = float(k_tel.get("active_mhz") or k_tel.get("peak_mhz") or (clock_ghz * 1000.0))
+            peak_mhz = float(k_tel.get("peak_mhz") or active_mhz)
+            act_mlc_per_us = (gpu_cores * 128.0 * (active_mhz / 1000.0)) / 1000.0
+
+            t0_us = float(statistics.median(samples[n0]))
+            t1_us = float(statistics.median(samples[n1]))
+            t2_us = float(statistics.median(samples[n2]))
+            dt_us = max(t2_us - t1_us, 1e-6)
+            ratio_2x = t2_us / max(t1_us, 1e-9)
+
+            total_ops_lo = float(n_threads) * float(n_lo_delta) * float(ops_per_iter)
+            total_ops_hi = float(n_threads) * float(n_hi_delta) * float(ops_per_iter)
+            gops_s = total_ops_hi / (dt_us * 1e3)
+            gops_per_core = gops_s / float(gpu_cores)
+            nom_lc_per_op = (nom_mlc_per_us * dt_us * 1e6) / total_ops_hi
+
+            lc_lo_reps = [
+                (act_mlc_per_us * max(samples[n1][r] - samples[n0][r], 1e-6) * 1e6) / total_ops_lo
+                for r in range(n_reps)
+            ]
+            lc_hi_reps = [
+                (act_mlc_per_us * max(samples[n2][r] - samples[n1][r], 1e-6) * 1e6) / total_ops_hi
+                for r in range(n_reps)
+            ]
+            clock_lc_lo = float(statistics.median(lc_lo_reps))
+            clock_lc_hi = float(statistics.median(lc_hi_reps))
+            slope_drift_pct = 100.0 * (clock_lc_hi - clock_lc_lo) / max(clock_lc_lo, 1e-9)
+
+            macho = macho_map.get(name, {})
+            kernels_out[name] = {
+                "compile_ok": bool(macho.get("compile_ok", False)),
+                "spill_bytes": macho.get("spill_bytes"),
+                "f0_regs": macho.get("f0_regs"),
+                "max_threads": macho.get("max_threads"),
+                "tg_sram_bytes": macho.get("tg_sram_bytes"),
+                "text_bytes": macho.get("text_bytes"),
+                "active_mhz": round(active_mhz, 2),
+                "active_pct_peak": round(100.0 * active_mhz / max(peak_mhz, 1e-6), 2),
+                "cltm_frac": k_tel.get("cltm_clamped_frac"),
+                "t0_us": round(t0_us, 1),
+                "t1_us": round(t1_us, 1),
+                "t2_us": round(t2_us, 1),
+                "dt_us": round(dt_us, 1),
+                "ratio_2x": round(ratio_2x, 3),
+                "slope_drift_pct": round(slope_drift_pct, 2),
+                "gops_s": round(gops_s, 1),
+                "gops_per_core": round(gops_per_core, 2),
+                "nom_lc_per_op": round(nom_lc_per_op, 4),
+                "clock_lc_2k4k": round(clock_lc_lo, 4),
+                "clock_lc_per_op": round(clock_lc_hi, 4),
+            }
+    finally:
+        if agx_win is not None:
+            agx_summary = agx_win.stop()
+
+    primary_names = tuple(AGX_PIPE_PROBE_SOURCES.keys())
+    fma8_nom = float(kernels_out["fma32_8"]["nom_lc_per_op"])
+    fma8_clk = float(kernels_out["fma32_8"]["clock_lc_per_op"])
+    for k in primary_names:
+        rec = kernels_out[k]
+        rec["true_lc_per_op"] = round(float(rec["clock_lc_per_op"]) / max(fma8_clk, 1e-9), 4)
+
+    def _clk(k: str) -> float:
+        return float(kernels_out[k]["clock_lc_per_op"])
+
+    def _pair(dual_key: str, key_a: str, key_b: str) -> tuple[float, float]:
+        ta, tb, tab = _clk(key_a), _clk(key_b), _clk(dual_key)
+        extra = tab - max(ta, tb)
+        alpha = extra / max(min(ta, tb), 1e-9)
+        return round(alpha, 4), round(extra, 4)
+
+    alpha_fma_imul, delta_fma_imul = _pair("dual_fma_imul_8", "fma32_8", "imul32_8")
+    alpha_fma_xor, delta_fma_xor = _pair("dual_fma_xor_16", "fma32_16", "xor32_16")
+    alpha_fma_lsu_coal, delta_fma_lsu_coal = _pair("dual_fma_lsu_coal_8", "fma32_8", "tg_lsu_coalesced_8")
+    alpha_imul_lsu_coal, delta_imul_lsu_coal = _pair("dual_imul_lsu_coal_8", "imul32_8", "tg_lsu_coalesced_8")
+    alpha_fma_perm_gather, delta_fma_perm_gather = _pair("dual_fma_perm_gather_8", "fma32_8", "tg_lsu_perm_gather_8")
+    alpha_fma_lut_gather_rand, delta_fma_lut_gather_rand = _pair(
+        "dual_fma_lut_gather_rand_8", "fma32_8", "tg_lsu_lut_gather_rand_8"
+    )
+
+    cvt_xor_sink = _clk("cvt_u8_xor_sink_8")
+    cvt_k1 = _clk("cvt_u8_k1_fma_8")
+    cvt_k2 = _clk("cvt_u8_k2_fma_8")
+    cvt_k3 = _clk("cvt_u8_k3_fma_8")
+    cvt_slope_12 = cvt_k2 - cvt_k1
+    cvt_slope_23 = cvt_k3 - cvt_k2
+    cvt_extrap_12 = cvt_k1 - cvt_slope_12
+    cvt_extrap_23 = cvt_k2 - 2.0 * cvt_slope_23
+
+    max_abs_drift = round(max(abs(float(kernels_out[k]["slope_drift_pct"])) for k in primary_names), 2)
+    all_zero_spill = all(
+        kernels_out[k].get("compile_ok") is True and kernels_out[k].get("spill_bytes") == 0
+        for k in primary_names
+    )
+    cltm_vals = [
+        float(kernels_out[k]["cltm_frac"])
+        for k in primary_names
+        if kernels_out[k].get("cltm_frac") is not None
+    ]
+    max_cltm_frac = round(max(cltm_vals), 4) if cltm_vals else 0.0
+    total_throttles = (agx_summary or {}).get("total_throttles")
+    pre_dev = pre_perf_summary["device_utilization_pct"]
+    pre_ren = pre_perf_summary["renderer_utilization_pct"]
+    quiescent_clean = bool(
+        pre_dev == 0
+        and pre_ren in (0, None)
+        and max_abs_drift <= 5.0
+        and max_cltm_frac == 0.0
+        and (total_throttles in (0, None))
+        and all_zero_spill
+    )
+    med_active_mhz = float(statistics.median(float(kernels_out[k]["active_mhz"]) for k in primary_names))
+
+    # Populate V1 backwards-compatibility aliases so fast_codecs.agx_pipe_roofline works directly
+    for alias, src_key in _AGX_PIPE_COMPAT_ALIASES.items():
+        kernels_out[alias] = dict(kernels_out[src_key])
+
+    return {
+        "schema_version": "agx_pipes_v2",
+        "engine": "gpu",
+        "roofline_domain": "gpu_agx_execution_pipes",
+        "chip": hw.get("brand") or hw.get("chip_name") or metal_info.device_name,
+        "gpu_generation": gpu_gen,
+        "gpu_cores": gpu_cores,
+        "macos_version": platform.mac_ver()[0],
+        "mlx_version": getattr(mx, "__version__", "unknown"),
+        "nom_clock_ghz": clock_ghz,
+        "nom_mlc_per_us": round(nom_mlc_per_us, 4),
+        "n_threads": n_threads,
+        "iters_triplet": [n0, n1, n2],
+        "iters_pair": [n1, n2],
+        "dvfs_prewarm_ms": round(float(dvfs_prewarm_ms), 2),
+        "pre_prewarm_perf_stats": pre_perf_summary,
+        "gather_collision_stats": gather_collision_stats,
+        "max_abs_slope_drift_pct": max_abs_drift,
+        "max_cltm_clamped_frac": max_cltm_frac,
+        "all_zero_spill": all_zero_spill,
+        "quiescent_clean": quiescent_clean,
+        "agx_telemetry": agx_summary,
+        "kernels": kernels_out,
+        "derived": {
+            "active_clock_ghz": round(med_active_mhz / 1000.0, 3),
+            "effective_clock_ghz": round(clock_ghz / max(fma8_nom, 1e-9), 3),
+            "sustained_alu_clock_frac": round(1.0 / max(fma8_nom, 1e-9), 3),
+            "lc_fma32": 1.0,
+            "lc_fma32_8_clock": round(fma8_clk, 4),
+            "lc_fma32_16_clock": round(_clk("fma32_16"), 4),
+            "lc_imul32": kernels_out["imul32_8"]["true_lc_per_op"],
+            "lc_xor32_16": kernels_out["xor32_16"]["true_lc_per_op"],
+            "lc_iadd32_16": kernels_out["iadd32_16"]["true_lc_per_op"],
+            "lc_bitop32": kernels_out["xor32_16"]["true_lc_per_op"],
+            "lc_cvt_u8_fma_per_w": kernels_out["cvt_u8_k1_fma_8"]["true_lc_per_op"],
+            "cvt_u8_xor_sink_clock_lc": round(cvt_xor_sink, 4),
+            "cvt_u8_k1_fma_clock_lc": round(cvt_k1, 4),
+            "cvt_u8_k2_fma_clock_lc": round(cvt_k2, 4),
+            "cvt_u8_k3_fma_clock_lc": round(cvt_k3, 4),
+            "cvt_u8_slope_k1_k2": round(cvt_slope_12, 4),
+            "cvt_u8_slope_k2_k3": round(cvt_slope_23, 4),
+            "cvt_u8_extrap_from_k1_k2": round(cvt_extrap_12, 4),
+            "cvt_u8_extrap_from_k2_k3": round(cvt_extrap_23, 4),
+            "lc_tg_lsu_coalesced": kernels_out["tg_lsu_coalesced_8"]["true_lc_per_op"],
+            "lc_tg_lsu_2way_real": kernels_out["tg_lsu_2way_real_8"]["true_lc_per_op"],
+            "lc_tg_lsu_4way_real": kernels_out["tg_lsu_4way_real_8"]["true_lc_per_op"],
+            "lc_tg_lsu_perm_gather": kernels_out["tg_lsu_perm_gather_8"]["true_lc_per_op"],
+            "lc_tg_lsu_lut_gather_rand": kernels_out["tg_lsu_lut_gather_rand_8"]["true_lc_per_op"],
+            "lc_tg_lsu_u32": kernels_out["tg_lsu_coalesced_8"]["true_lc_per_op"],
+            "alpha_fma_imul": alpha_fma_imul,
+            "delta_lc_fma_imul": delta_fma_imul,
+            "alpha_fma_xor": alpha_fma_xor,
+            "alpha_fma_bitop": alpha_fma_xor,
+            "delta_lc_fma_xor": delta_fma_xor,
+            "alpha_fma_lsu_coal": alpha_fma_lsu_coal,
+            "alpha_fma_lsu": alpha_fma_lsu_coal,
+            "delta_lc_fma_lsu_coal": delta_fma_lsu_coal,
+            "alpha_imul_lsu_coal": alpha_imul_lsu_coal,
+            "delta_lc_imul_lsu_coal": delta_imul_lsu_coal,
+            "alpha_fma_perm_gather": alpha_fma_perm_gather,
+            "delta_lc_fma_perm_gather": delta_fma_perm_gather,
+            "alpha_fma_lut_gather_rand": alpha_fma_lut_gather_rand,
+            "delta_lc_fma_lut_gather_rand": delta_fma_lut_gather_rand,
+        },
+    }
+
+
+def _print_agx_pipes_summary(pipes: Mapping[str, Any]) -> None:
+    d = pipes["derived"]
+    pre = pipes.get("pre_prewarm_perf_stats") or {}
+    print(
+        f"\nAGX 5-Pipe Roofs V2 ({pipes['chip']}, {pipes['gpu_generation']}, "
+        f"{pipes['gpu_cores']}c, act_clk={d.get('active_clock_ghz', d.get('effective_clock_ghz'))} GHz, "
+        f"quiescent_clean={pipes.get('quiescent_clean')}, pre_util={pre.get('device_utilization_pct')}%, "
+        f"max_drift={pipes.get('max_abs_slope_drift_pct')}%):"
+    )
+    ordered = (
+        "fma32_8",
+        "fma32_16",
+        "imul32_8",
+        "xor32_16",
+        "iadd32_16",
+        "tg_lsu_coalesced_8",
+        "tg_lsu_2way_real_8",
+        "tg_lsu_4way_real_8",
+        "tg_lsu_perm_gather_8",
+        "tg_lsu_lut_gather_rand_8",
+        "cvt_u8_xor_sink_8",
+        "cvt_u8_k1_fma_8",
+        "cvt_u8_k2_fma_8",
+        "cvt_u8_k3_fma_8",
+        "dual_fma_imul_8",
+        "dual_fma_xor_16",
+        "dual_fma_lsu_coal_8",
+        "dual_imul_lsu_coal_8",
+        "dual_fma_perm_gather_8",
+        "dual_fma_lut_gather_rand_8",
+    )
+    kernels = pipes["kernels"]
+    for k in ordered:
+        if k not in kernels:
+            continue
+        r = kernels[k]
+        clk_lc = float(r.get("clock_lc_per_op", r.get("nom_lc_per_op", 0.0)))
+        drift = float(r.get("slope_drift_pct", 0.0))
+        f0 = r.get("f0_regs")
+        spill = r.get("spill_bytes")
+        print(
+            f"  {k:26s} | clk_lc={clk_lc:6.3f} | true={r['true_lc_per_op']:5.3f} | "
+            f"f0={str(f0):>3s} | spill={spill}B | drift={drift:+5.2f}% | ratio2x={r['ratio_2x']:.3f}"
+        )
+    print(
+        f"  Contention alpha: FMA<->IMUL={d.get('alpha_fma_imul', 0.0):.3f} | "
+        f"FMA<->XOR={d.get('alpha_fma_xor', d.get('alpha_fma_bitop', 0.0)):.3f} | "
+        f"FMA<->LSU_coal={d.get('alpha_fma_lsu_coal', d.get('alpha_fma_lsu', 0.0)):.3f} | "
+        f"IMUL<->LSU_coal={d.get('alpha_imul_lsu_coal', 0.0):.3f} | "
+        f"FMA<->PERM={d.get('alpha_fma_perm_gather', 0.0):.3f} | "
+        f"FMA<->LUT_rand={d.get('alpha_fma_lut_gather_rand', 0.0):.3f}"
+    )
+
+
 def main_probe(argv: list[str] | None = None) -> None:
     """CLI entrypoint for `fast-silicon-probe` / `probe_silicon_ceilings.py`."""
     p = argparse.ArgumentParser(description="Probe Apple Silicon M4/M5+ empirical DRAM BW, GEMM ceilings, and ridge.")
     p.add_argument("--k", type=int, default=2048)
     p.add_argument("--n", type=int, default=8192)
     p.add_argument("--quick", action="store_true", help="Run minimal fast smoke sweep")
+    p.add_argument("--pipes", action="store_true", help="Also run 3s 5-pipe AGX execution-roof & contention probe")
+    p.add_argument("--pipes-only", action="store_true", help="Run strictly the 3s 5-pipe AGX execution-roof probe")
     p.add_argument("--json-out", type=str, default="", help="Optional path to save JSON results")
     args = p.parse_args(argv)
     warn_if_untested_hardware()
 
     hw = probe_hardware_identity()
+    if args.pipes_only:
+        with wired_limit():
+            pipes = measure_agx_pipe_ceilings(host=hw)
+        _print_agx_pipes_summary(pipes)
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            with out_p.open("w", encoding="utf-8") as f:
+                json.dump(pipes, f, indent=2)
+        return
+
     slc_pol = resolve_slc_rotation_policy(hw)
     min_ooc_mb = int(slc_pol["min_out_of_cache_mb"])
     sizes = [min_ooc_mb, max(256, min_ooc_mb)] if args.quick else [min_ooc_mb, max(256, min_ooc_mb), 512]
@@ -1278,14 +2315,17 @@ def main_probe(argv: list[str] | None = None) -> None:
     with wired_limit():
         bw = measure_dram_bw(sizes, host=hw)
         gemm = measure_gemm_ceilings(ms, args.k, args.n)
+        pipes_res = measure_agx_pipe_ceilings(host=hw) if args.pipes else None
     ridge = round((gemm["peak_tf"] * 1000.0) / max(bw["peak_read_gbs"], 1.0), 1)
-    out = {
+    out: dict[str, Any] = {
         "hardware": hw,
         "engine_rooflines": build_engine_rooflines(hw),
         "dram_bw": bw,
         "gemm": gemm,
         "empirical_ridge_flop_per_byte": ridge,
     }
+    if pipes_res is not None:
+        out["agx_pipes"] = pipes_res
 
     print(
         f"Hardware: {hw['brand']} | {hw['architecture']} ({hw.get('gpu_family')}) | "
@@ -1315,9 +2355,13 @@ def main_probe(argv: list[str] | None = None) -> None:
             f"Q8={r['mlx_q8_tf']:5.2f} | Q4={r['mlx_q4_tf']:5.2f} ({r['ms_q4']:6.3f}ms){mpp_s}"
         )
     print(f"\nPeak GPU TFLOPS={gemm['peak_tf']} TF | Effective DRAM={bw['peak_read_gbs']} GB/s => Empirical Ridge = {ridge} FLOP/B")
+    if pipes_res is not None:
+        _print_agx_pipes_summary(pipes_res)
 
     if args.json_out:
-        with open(args.json_out, "w", encoding="utf-8") as f:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with out_p.open("w", encoding="utf-8") as f:
             json.dump(out, f, indent=2)
 
 

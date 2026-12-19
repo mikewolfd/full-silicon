@@ -1,4 +1,4 @@
-"""Pure-CPU FP64/NumPy tests for parameter-free PROUD OAS whitening regularization."""
+"""Pure-CPU FP64/NumPy tests for parameter-free PROUD OAS whitening regularization (`fs-ciex`)."""
 
 from __future__ import annotations
 
@@ -173,7 +173,7 @@ def test_proud_oas_composes_with_mandatory_015_clamp_and_zero_ood_drift_cpu() ->
         x_ood = mx.array(x_ood_np)
         y_base = mx.array(y_base_np)
 
-
+        # 1. Exact 0.00 pp OOD drift at initialization (B = 0)
         d_init, _ = ad(x_ood, y_base)
         dm_init, _ = ad_mol(x_ood, y_base)
         mx.eval(d_init, dm_init)

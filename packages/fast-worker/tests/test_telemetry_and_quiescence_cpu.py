@@ -1710,7 +1710,7 @@ def test_eviction_503_retry_state_check_and_evict_all() -> None:
 
 
 def test_window_server_desktop_threshold_and_agx_guard_fs_gxd3() -> None:
-    """routine desktop WindowServer (<80% CPU, idle AGX) is advisory, not a strict-bench blocker."""
+    """fs-gxd3: routine desktop WindowServer (<80% CPU, idle AGX) is advisory, not a strict-bench blocker."""
     ws_desktop = ProcessInfo(
         pid=394,
         ppid=1,
@@ -1842,7 +1842,7 @@ def test_window_server_desktop_threshold_and_agx_guard_fs_gxd3() -> None:
 
 
 def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
-    """classify MediaAnalysis/photoanalysisd as os_indexing_or_backup and surface sanitized basenames."""
+    """fs-fvof: classify MediaAnalysis/photoanalysisd as os_indexing_or_backup and surface sanitized basenames."""
     from fast_worker.quiescence import format_contender_summary, sanitize_contender_basename
 
     media_proc = ProcessInfo(
@@ -1933,7 +1933,7 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
 
     # Deep >120-char macOS framework paths must keep their full executable basename
     # (not truncated at char 120 like "mdworker_s" or "mtlcompi"); MTLCompilerService
-
+    # classifies under compiler_toolchain when idle while ANECompilerService is exempted (fs-yui4).
     deep_mdworker = ProcessInfo(
         pid=11613,
         ppid=1,
@@ -1989,7 +1989,7 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
 
 
 def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
-    """Electron/IDE UI helpers <= threshold with AGX < 5% are advisory; AGX >= 5% or > threshold blocks."""
+    """fs-rjg3: Electron/IDE UI helpers <= threshold with AGX < 5% are advisory; AGX >= 5% or > threshold blocks."""
     ide_idle = ProcessInfo(
         pid=83666,
         ppid=83926,
@@ -2039,7 +2039,7 @@ def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
     assert classify_contender_process(ide_idle) == "ide_helper"
     assert classify_contender_process(vscode_renderer) == "ide_helper"
     assert classify_contender_process(ide_heavy) == "ide_helper"
-
+    # IDE LSP language_server classifies under ide_helper (advisory <= 60%; fs-yui4).
     assert classify_contender_process(lang_server) == "ide_helper"
     non_ide_bg = ProcessInfo(
         pid=84558,
@@ -2107,7 +2107,7 @@ def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
 
 
 def test_darwin_agx_perf_stats_min_interval_prevents_self_reset_fs_pw8p() -> None:
-    """throttling sample_burden() prevents back-to-back calls from self-zeroing AGX util."""
+    """fs-pw8p: throttling sample_burden() prevents back-to-back calls from self-zeroing AGX util."""
     from fast_worker.telemetry import DarwinTelemetryProbe
 
     probe = object.__new__(DarwinTelemetryProbe)
@@ -2147,7 +2147,7 @@ def test_darwin_agx_perf_stats_min_interval_prevents_self_reset_fs_pw8p() -> Non
 
 
 def test_mtl_compiler_service_xpc_active_gpu_vs_idle_fs_65t4() -> None:
-    """MTLCompilerService blocks when active_gpu_jobs=0, advisory when active_gpu_jobs>0."""
+    """fs-65t4: MTLCompilerService blocks when active_gpu_jobs=0, advisory when active_gpu_jobs>0."""
     mtl_xpc = ProcessInfo(
         pid=28094,
         ppid=1,
@@ -2241,7 +2241,7 @@ def test_mtl_compiler_service_xpc_active_gpu_vs_idle_fs_65t4() -> None:
 
 
 def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> None:
-    """Verify CLTM OFF/IDLE exclusion, DVFS P0/starts_with_off guards, and heavy ML Python quiescence."""
+    """Verify CLTM OFF/IDLE exclusion, DVFS P0/starts_with_off guards, and heavy ML Python quiescence (fs-sm9y)."""
     from fast_worker.telemetry import (
         DarwinTelemetryProbe,
         compute_cltm_clamped_frac,
@@ -2368,7 +2368,7 @@ def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> Non
 def test_server_registry_auto_discovery_ssrf_and_dead_pid_pruning_fs_dfwu(
     tmp_path: Path,
 ) -> None:
-    """Verify pure-stdlib server registry discovery, anti-SSRF, dead-PID pruning, and ECONNREFUSED fail-soft."""
+    """Verify pure-stdlib server registry discovery, anti-SSRF, dead-PID pruning, and ECONNREFUSED fail-soft (fs-dfwu)."""
     import json
     import socket
     import subprocess
@@ -2540,3 +2540,180 @@ def test_sub_tick_back_to_back_sample_burden_preserves_recent_cpu_util_and_fails
     fake_mono[0] = 206.1
     d4 = darwin_probe.sample_burden()
     assert d4.cpu_util_pct == 50.0
+
+
+def test_fs_f3q3_ppid_tree_excludes_setsid_descendants_and_catches_unmanaged_same_binary() -> None:
+    """fs-f3q3: single-ps ppid/pgid tree walk excludes detached setsid descendants (lake->lean/leanchecker) while catching unmanaged same-binary processes."""
+    ps_table = """
+  100     1   100   0.2   10240  31 /bin/zsh
+  200   100   100   1.5   30720  31 /usr/bin/python3 -m fast_worker agent
+ 5000   200  5000  55.0  262144  31 /usr/local/bin/lake build Target
+ 5001  5000  5000   4.0   16384  31 /bin/sh -c lean Main.lean
+ 5002  5001  5002 185.0  921600  31 /usr/local/bin/lean Main.lean
+ 5003  5002  5003 160.0  524288  31 /usr/local/bin/leanchecker Target.olean
+ 7001   100  7001 175.0  819200  31 /usr/local/bin/lean Unmanaged.lean
+ 7002     1  7002  65.0  131072  31 /usr/bin/python3 unmanaged_worker.py
+"""
+    all_procs = parse_ps_axo_lines(ps_table)
+    assert len(all_procs) == 8
+    managed_only = [p for p in all_procs if p.pid < 7000]
+
+    # Managed job tree (lake + sh + setsid lean + nested setsid leanchecker) produces 0 external contenders.
+    rep_clean = scan_quiescence(
+        processes=managed_only,
+        managed_pids={5000},
+        managed_pgids={5000},
+        exclude_self=True,
+        self_pid=200,
+        agx_device_util_pct=0.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_clean.quiescent is True
+    assert rep_clean.contender_count == 0
+    assert rep_clean.contenders == []
+
+    # Independent unmanaged lean & python3 outside managed ancestry MUST still be flagged.
+    rep_mixed = scan_quiescence(
+        processes=all_procs,
+        managed_pids={5000},
+        managed_pgids={5000},
+        exclude_self=True,
+        self_pid=200,
+        agx_device_util_pct=0.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_mixed.quiescent is False
+    assert [c.pid for c in rep_mixed.contenders] == [7001, 7002]
+    assert {c.category for c in rep_mixed.contenders} == {"high_cpu_process", "compute_worker"}
+
+    # managed_ids_refresh merges newly launched/detached managed IDs discovered after list_processes().
+    class _MidScanProbe:
+        def list_processes(self) -> list[ProcessInfo]:
+            return managed_only
+
+    rep_refresh = scan_quiescence(
+        probe=_MidScanProbe(),  # type: ignore[arg-type]
+        managed_pids=(),
+        managed_pgids=(),
+        managed_ids_refresh=lambda: ({5000}, {5000}),
+        exclude_self=True,
+        self_pid=200,
+        agx_device_util_pct=0.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_refresh.quiescent is True
+    assert rep_refresh.contender_count == 0
+
+
+def test_fs_f3q3_ancestor_walk_cycle_safe_32_hop_bounded_and_self_guard() -> None:
+    """fs-f3q3: ancestor walk is cycle-safe, bounded at 32 hops, and never uses self_pid/self_pgid as a wildcard."""
+    from fast_worker.quiescence import _MAX_ANCESTOR_HOPS, _is_descendant_of_managed
+
+    assert _MAX_ANCESTOR_HOPS == 32
+
+    # 1. Malformed ppid cycles (2-cycle and self-loop) never hang and still surface as external contenders.
+    cycle_procs = [
+        ProcessInfo(pid=90001, ppid=90001, pgid=90001, cpu_pct=90.0, rss_mib=100.0, phys_footprint_mib=None, command="/usr/local/bin/lean selfloop.lean"),
+        ProcessInfo(pid=90002, ppid=90003, pgid=90002, cpu_pct=92.0, rss_mib=100.0, phys_footprint_mib=None, command="/usr/local/bin/lean cycle_a.lean"),
+        ProcessInfo(pid=90003, ppid=90002, pgid=90003, cpu_pct=94.0, rss_mib=100.0, phys_footprint_mib=None, command="/usr/local/bin/lean cycle_b.lean"),
+    ]
+    rep_cycle = scan_quiescence(
+        processes=cycle_procs,
+        managed_pids={5000},
+        managed_pgids={5000},
+        exclude_self=False,
+        agx_device_util_pct=0.0,
+        external_flock_held=False,
+    )
+    assert [c.pid for c in rep_cycle.contenders] == [90001, 90002, 90003]
+
+    # 2. Exact 32-hop bound: depth 32 matches managed root, depth 33 stops at 32 hops and is not excluded.
+    root_pid = 60000
+    chain_procs: list[ProcessInfo] = [
+        ProcessInfo(pid=root_pid, ppid=200, pgid=root_pid, cpu_pct=5.0, rss_mib=32.0, phys_footprint_mib=None, command="/usr/local/bin/lake build"),
+    ]
+    for depth in range(1, 34):
+        pid = root_pid + depth
+        ppid = root_pid + depth - 1
+        cpu = 95.0 if depth in (32, 33) else 1.0
+        chain_procs.append(
+            ProcessInfo(
+                pid=pid,
+                ppid=ppid,
+                pgid=pid,  # every hop has its own setsid PGID
+                cpu_pct=cpu,
+                rss_mib=64.0,
+                phys_footprint_mib=None,
+                command=f"/usr/local/bin/lean depth_{depth}.lean",
+            )
+        )
+    ppid_map = {p.pid: p.ppid for p in chain_procs}
+    pgid_map = {p.pid: p.pgid for p in chain_procs}
+    assert _is_descendant_of_managed(root_pid + 32, ppid_map, pgid_map, {root_pid}, {root_pid}, stop_pid=200) is True
+    assert _is_descendant_of_managed(root_pid + 33, ppid_map, pgid_map, {root_pid}, {root_pid}, stop_pid=200) is False
+
+    rep_depth = scan_quiescence(
+        processes=chain_procs,
+        managed_pids={root_pid},
+        managed_pgids={root_pid},
+        exclude_self=True,
+        self_pid=200,
+        agx_device_util_pct=0.0,
+        external_flock_held=False,
+    )
+    assert [c.pid for c in rep_depth.contenders] == [root_pid + 33]
+
+    # 3. self_pid / self_pgid / sentinel <=1 never hide unrelated siblings, children, or pgid=1 processes.
+    self_guard_procs = [
+        ProcessInfo(pid=100, ppid=1, pgid=100, cpu_pct=0.1, rss_mib=10.0, phys_footprint_mib=None, command="/bin/zsh"),
+        ProcessInfo(pid=200, ppid=100, pgid=100, cpu_pct=2.0, rss_mib=30.0, phys_footprint_mib=None, command="python3 -m fast_worker agent"),
+        ProcessInfo(pid=3000, ppid=200, pgid=3000, cpu_pct=80.0, rss_mib=256.0, phys_footprint_mib=None, command="lake build"),
+        ProcessInfo(pid=3002, ppid=3000, pgid=3002, cpu_pct=120.0, rss_mib=512.0, phys_footprint_mib=None, command="/usr/local/bin/lean Managed.lean"),
+        # Unrelated child of self_pid (must NOT walk through stop_pid=200 to match ancestor 100!)
+        ProcessInfo(pid=4100, ppid=200, pgid=4100, cpu_pct=90.0, rss_mib=256.0, phys_footprint_mib=None, command="/usr/local/bin/lean UnrelatedChild.lean"),
+        # Unrelated sibling sharing self_pgid=100 (must NOT be hidden even if 100 is passed in managed_pgids!)
+        ProcessInfo(pid=4101, ppid=100, pgid=100, cpu_pct=50.0, rss_mib=128.0, phys_footprint_mib=None, command="python3 unrelated_sibling.py"),
+        # Process with pgid=1 (must NOT be hidden even if sentinel 1 is passed in managed_pgids!)
+        ProcessInfo(pid=4102, ppid=1, pgid=1, cpu_pct=85.0, rss_mib=128.0, phys_footprint_mib=None, command="/usr/local/bin/lean RogueInitGroup.lean"),
+    ]
+    rep_guard = scan_quiescence(
+        processes=self_guard_procs,
+        managed_pids={0, 1, -5, 100, 3000},
+        managed_pgids={0, 1, 100, 3000},
+        managed_ids_refresh=lambda: ({200, 1}, {100, 1}),
+        exclude_self=True,
+        self_pid=200,
+        agx_device_util_pct=0.0,
+        external_flock_held=False,
+    )
+    assert [c.pid for c in rep_guard.contenders] == [4100, 4101, 4102]
+
+    # 4. Standalone caller compatibility (e.g. qwen4_watch passing managed_pids=(self_pid,)) still excludes its own child
+    #    while catching unrelated siblings under self's parent shell.
+    rep_standalone = scan_quiescence(
+        processes=[
+            ProcessInfo(pid=100, ppid=1, pgid=100, cpu_pct=0.1, rss_mib=10.0, phys_footprint_mib=None, command="/bin/zsh"),
+            ProcessInfo(pid=200, ppid=100, pgid=100, cpu_pct=2.0, rss_mib=30.0, phys_footprint_mib=None, command="python3 bench_watch.py"),
+            ProcessInfo(pid=3000, ppid=200, pgid=3000, cpu_pct=95.0, rss_mib=512.0, phys_footprint_mib=None, command="python3 bench_worker.py"),
+            ProcessInfo(pid=4101, ppid=100, pgid=100, cpu_pct=50.0, rss_mib=128.0, phys_footprint_mib=None, command="python3 sibling_noise.py"),
+        ],
+        managed_pids=(200,),
+        exclude_self=True,
+        self_pid=200,
+        agx_device_util_pct=0.0,
+        external_flock_held=False,
+    )
+    assert [c.pid for c in rep_standalone.contenders] == [4101]
+
+
+
+
+
+
+
+
+
+

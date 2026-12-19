@@ -9,7 +9,11 @@ crossover-law, or Clopper-Pearson code; ZERO `mlx` or `fast_decision_models` imp
       AND `d_clust_i < tau_d_clust`
       AND `(not use_table_drift or not table_drift_i)`
   - Selective unescalated error risk:
-      `R(lambda) = P(page_bad_i = 1 | auto_accepted_i = 1) <= r_target`
+      `R(lambda) = P(page_bad_i = 1 | auto_accepted_i = 1) <= r_target` (unclustered i.i.d. mode),
+      or **active-document-mean selective risk**
+      `E[E_d / A_d | A_d > 0] <= r_target` when document IDs (`cal_doc_ids` / `dev_doc_ids`) are
+      supplied (equal weight per active document; coincides with page-weighted risk when `A_d` is
+      constant across active documents or independent of `E_d / A_d`),
     certified with exact finite-sample `FWER <= alpha` via:
       - Full-`alpha` `pareto_ltt_fst` whenever an external disjoint dev proxy is provided OR
         `N_cal < crossover_floor` (e.g., `N = 80..160` at `r_target = 0.05` on `M = 256` tuples,
@@ -29,21 +33,36 @@ import numbers
 from typing import TYPE_CHECKING, Any, Literal
 
 from fast_shared.conformal_ltt import (
+    DEFAULT_CLUSTER_BETTING_GAMMAS,
+    DEFAULT_DESIGN_BETTING_UNIFORM_HEDGE,
     CascadeRouteDecision,
     CrossoverLawDiagnostics,
     ExactBinomialPValueTable,
     ParetoLttFstResult,
+    _best_case_design_hedge_weights,
+    _canonical_cluster_encoding,
     _coerce_1d_bool,
     _coerce_finite_1d_float64,
+    _compute_design_betting_weights_matrix,
+    _extract_active_cluster_losses,
     _is_bool_like,
+    _materialize_1d_sequence,
+    _select_clustered_cascade_route,
+    _split_cluster_indices,
+    _validate_betting_grid,
+    _validate_cluster_ids,
+    _validate_uniform_hedge,
     _validate_unique_ids,
     _validate_unit_open,
     clopper_pearson_upper,
+    cluster_betting_p_value_matrix,
+    cluster_betting_ucb,
     compute_cascade_crossover_law,
     mtp_bonferroni,
     mtp_weighted_holm,
     pareto_ltt_fst,
     select_cascade_calibration_route,
+    validate_disjoint_clusters,
     validate_disjoint_splits,
     verify_binomial_table_parity,
 )
@@ -437,6 +456,53 @@ def evaluate_ocr_3d_grid(
     return n_acc, n_err, cov
 
 
+def _evaluate_ocr_3d_grid_clustered(
+    min_window_margins: np.ndarray,
+    d_clust_scores: np.ndarray,
+    table_drift_flags: np.ndarray,
+    page_ok: np.ndarray,
+    doc_ids: list[Any],
+    grid_spec: Ocr3DGridSpec,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate 3D OCR grid per canonical document (shape `[D, M]`) using `O(N * M)` reduceat."""
+    np = _np()
+    _, _, order, starts = _canonical_cluster_encoding(doc_ids)
+    m_s = min_window_margins[order]
+    d_s = d_clust_scores[order]
+    dr_s = table_drift_flags[order]
+    bad_s = ~page_ok[order]
+
+    g_m = np.asarray(grid_spec.margin_grid, dtype=np.float64)
+    g_d = np.asarray(grid_spec.d_clust_grid, dtype=np.float64)
+    g_u = grid_spec.use_table_drift_grid
+    gm, gd, gu = int(g_m.shape[0]), int(g_d.shape[0]), len(g_u)
+    d_cnt = int(starts.shape[0])
+    m_grid = gm * gd * gu
+    n_pages = int(m_s.shape[0])
+
+    c_acc = np.empty((d_cnt, m_grid), dtype=np.int64)
+    c_err = np.empty((d_cnt, m_grid), dtype=np.int64)
+
+    ok_m = m_s[:, None] >= g_m[None, :]
+    ok_d = d_s[:, None] < g_d[None, :]
+
+    for u_idx, use_drift in enumerate(g_u):
+        ok_du = (ok_d & (~dr_s)[:, None]) if use_drift else ok_d
+        for im in range(gm):
+            acc_im = ok_m[:, im : im + 1] & ok_du
+            err_im = acc_im & bad_s[:, None]
+            d_acc_im = np.add.reduceat(acc_im.astype(np.int64), starts, axis=0)
+            d_err_im = np.add.reduceat(err_im.astype(np.int64), starts, axis=0)
+            col_indices = [((im * gd + id_i) * gu + u_idx) for id_i in range(gd)]
+            c_acc[:, col_indices] = d_acc_im
+            c_err[:, col_indices] = d_err_im
+
+    n_acc = np.sum(c_acc, axis=0)
+    n_err = np.sum(c_err, axis=0)
+    cov = n_acc.astype(np.float64) / float(n_pages)
+    return n_acc, n_err, cov, c_acc, c_err
+
+
 def calibrate_ocr_3d_split_crc(
     min_window_margins: Sequence[float] | Any,
     d_clust_scores: Sequence[float] | Any,
@@ -452,6 +518,11 @@ def calibrate_ocr_3d_split_crc(
     dev_page_ok: Sequence[bool] | Any | None = None,
     dev_page_ids: Sequence[Any] | None = None,
     cal_page_ids: Sequence[Any] | None = None,
+    dev_doc_ids: Sequence[Any] | None = None,
+    cal_doc_ids: Sequence[Any] | None = None,
+    betting_weights: Sequence[float] | None = None,
+    use_design_betting_weights: bool = False,
+    design_betting_uniform_hedge: float = DEFAULT_DESIGN_BETTING_UNIFORM_HEDGE,
     design_frac: float = 0.25,
     max_frontier: int = 16,
     grid_viability_mult: float = 2.0,
@@ -460,8 +531,18 @@ def calibrate_ocr_3d_split_crc(
 ) -> Ocr3DCalibrationResult:
     """Calibrate 3D OCR auto-accept thresholds `(tau_margin, tau_d_clust, use_table_drift)` with `FWER <= alpha`.
 
-    Delegates all binomial p-values, Pareto frontier extraction, FST, Bonferroni/Holm testing,
-    crossover-floor routing, and disjoint-split validation directly to `fast_shared.conformal_ltt`.
+    Delegates all binomial/cluster-betting p-values, Pareto frontier extraction, FST,
+    Bonferroni/Holm testing, crossover-floor routing, and disjoint-split validation directly to
+    `fast_shared.conformal_ltt`. When `cal_doc_ids` (and `dev_doc_ids` for external dev proxies)
+    are supplied, certifies **active-document-mean selective risk**
+    `E[E_d / A_d | A_d > 0] <= r_target` (equal weight per active document; coincides with
+    page-weighted risk when `A_d` is constant across active documents or independent of `E_d / A_d`),
+    reports `cal_empirical_error` as the certified active-document mean (`<= cal_error_ucb`),
+    enforces strict document disjointness, splits at document boundaries, and routes using exact
+    pre-data cluster-betting `D_min0` floors. Note that `use_design_betting_weights=True` applies
+    strictly on disjoint two-split FST branches and falls back to uniform `1/G` on full-sample
+    `grid_bonf`/`grid_holm` branches. When both doc ID arguments are `None`, preserves exact
+    shipped i.i.d. `binom_cdf_le` behavior bit-for-bit.
     """
     np = _np()
     if route_method not in ("auto", "pareto_ltt_fst", "grid_bonf", "grid_holm"):
@@ -470,6 +551,25 @@ def calibrate_ocr_3d_split_crc(
         )
     if _is_bool_like(split_seed) or not isinstance(split_seed, numbers.Integral):
         raise ValueError(f"split_seed must be an integer, got {split_seed!r}.")
+    if not isinstance(use_design_betting_weights, bool):
+        raise ValueError(f"use_design_betting_weights must be bool, got {use_design_betting_weights!r}.")
+    hedge_f = _validate_uniform_hedge(design_betting_uniform_hedge, name="design_betting_uniform_hedge")
+    if betting_weights is not None and use_design_betting_weights:
+        raise ValueError(
+            "calibrate_ocr_3d_split_crc: cannot specify both betting_weights and use_design_betting_weights=True."
+        )
+
+    clustered = dev_doc_ids is not None or cal_doc_ids is not None
+    betting_weights_clean: tuple[float, ...] | None = None
+    if betting_weights is not None:
+        _validate_betting_grid(DEFAULT_CLUSTER_BETTING_GAMMAS, betting_weights)
+        w_list = [float(x) for x in _materialize_1d_sequence(betting_weights, name="betting_weights")]
+        w_tot = math.fsum(sorted(w_list))
+        betting_weights_clean = tuple(w / w_tot for w in w_list)
+    if not clustered and (betting_weights_clean is not None or use_design_betting_weights):
+        raise ValueError(
+            "calibrate_ocr_3d_split_crc: betting_weights and use_design_betting_weights require cal_doc_ids."
+        )
 
     spec = grid_spec if grid_spec is not None else Ocr3DGridSpec()
     grid_tuples = spec.tuples()
@@ -499,6 +599,8 @@ def calibrate_ocr_3d_split_crc(
     dev_d: np.ndarray | None = None
     dev_dr: np.ndarray | None = None
     dev_ok: np.ndarray | None = None
+    dev_docs_list: list[Any] | None = None
+    cal_docs_list: list[Any] | None = None
     n_dev = 0
     if has_dev:
         dev_m = _coerce_finite_1d_float64(dev_min_window_margins, name="dev_min_window_margins")
@@ -521,9 +623,21 @@ def calibrate_ocr_3d_split_crc(
             cal_ids=cal_page_ids,
             context="calibrate_ocr_3d_split_crc",
         )
+        if clustered:
+            dev_docs_list, cal_docs_list = validate_disjoint_clusters(
+                dev_doc_ids,
+                cal_doc_ids,
+                n_design=n_dev,
+                n_cal=n_cal,
+                context="calibrate_ocr_3d_split_crc",
+                dev_name="dev_doc_ids",
+                cal_name="cal_doc_ids",
+            )
     else:
         if dev_page_ids is not None:
             raise ValueError("dev_page_ids cannot be provided without dev_* arrays.")
+        if dev_doc_ids is not None:
+            raise ValueError("dev_doc_ids cannot be provided without dev_* arrays.")
         if cal_page_ids is not None:
             _validate_unique_ids(
                 cal_page_ids,
@@ -531,6 +645,252 @@ def calibrate_ocr_3d_split_crc(
                 name="cal_page_ids",
                 context="calibrate_ocr_3d_split_crc",
             )
+        if clustered:
+            assert cal_doc_ids is not None
+            cal_docs_list = _validate_cluster_ids(
+                cal_doc_ids,
+                expected_len=n_cal,
+                name="cal_doc_ids",
+                context="calibrate_ocr_3d_split_crc",
+            )
+
+    if clustered:
+        assert cal_docs_list is not None
+        n_docs_total = len(set(cal_docs_list))
+        fst_floor_weights = (
+            _best_case_design_hedge_weights(uniform_hedge=hedge_f)
+            if use_design_betting_weights
+            else betting_weights_clean
+        )
+        base_dec = _select_clustered_cascade_route(
+            n_total=n_docs_total,
+            grid_size_total=m_grid,
+            r_e2e=r_target,
+            alpha=alpha,
+            design_frac=design_frac,
+            r_s1=None,
+            has_dev_proxy=has_dev,
+            max_frontier=max_frontier,
+            grid_viability_mult=grid_viability_mult,
+            grid_weights=betting_weights_clean,
+            fst_weights=fst_floor_weights,
+        )
+        diag = base_dec.diagnostics
+        crossover_floor = diag.n_grid_viable
+        if has_dev:
+            route_dec = Ocr3DRouteDecision(
+                route="pareto_ltt_fst",
+                reason=base_dec.reason,
+                crossover_floor=crossover_floor,
+                feasible=(diag.n_total >= diag.m_fst_min0),
+                min_n_required=diag.m_fst_min0,
+                diagnostics=diag,
+            )
+        elif float(diag.grid_size_total) <= diag.m_crit_kl_fst:
+            route_dec = Ocr3DRouteDecision(
+                route="grid_bonf",
+                reason=base_dec.reason,
+                crossover_floor=crossover_floor,
+                feasible=(diag.n_total >= diag.m_grid_min0),
+                min_n_required=diag.m_grid_min0,
+                diagnostics=diag,
+            )
+        elif diag.n_total >= crossover_floor:
+            route_dec = Ocr3DRouteDecision(
+                route="grid_bonf",
+                reason="above_crossover_floor_full_sample_grid_bonf",
+                crossover_floor=crossover_floor,
+                feasible=(diag.n_total >= diag.m_grid_min0),
+                min_n_required=diag.m_grid_min0,
+                diagnostics=diag,
+            )
+        else:
+            route_dec = Ocr3DRouteDecision(
+                route="pareto_ltt_fst",
+                reason="below_crossover_floor_split_pareto_ltt_fst",
+                crossover_floor=crossover_floor,
+                feasible=(diag.n_total >= diag.n_fst_min0),
+                min_n_required=diag.n_fst_min0,
+                diagnostics=diag,
+            )
+        chosen_route = route_dec.route if route_method == "auto" else route_method
+        chosen_reason = route_dec.reason if route_method == "auto" else f"explicit_override_{route_method}"
+
+        if chosen_route in ("grid_bonf", "grid_holm"):
+            n_acc, n_err, cov, c_acc, c_err = _evaluate_ocr_3d_grid_clustered(
+                cal_m, cal_d, cal_dr, cal_ok, cal_docs_list, spec
+            )
+            pvals = cluster_betting_p_value_matrix(c_err, c_acc, diag.r_min, weights=betting_weights_clean)
+            rej = mtp_bonferroni(pvals, diag.alpha) if chosen_route == "grid_bonf" else mtp_weighted_holm(pvals, diag.alpha)
+            cert_ids = np.flatnonzero(rej)
+            min_req = diag.m_grid_min0
+            feasible = n_docs_total >= min_req
+            if cert_ids.size == 0:
+                return Ocr3DCalibrationResult(
+                    certified=False,
+                    thresholds=None,
+                    route=chosen_route,
+                    route_reason=chosen_reason,
+                    executed_branch=f"{chosen_route}_clustered",
+                    crossover_floor=route_dec.crossover_floor,
+                    n_certified_set=0,
+                    frontier_size=m_grid,
+                    n_design_used=0,
+                    n_cal_used=n_docs_total,
+                    r_target=diag.r_min,
+                    alpha=diag.alpha,
+                    feasible=feasible,
+                    min_n_required=min_req,
+                    cal_auto_accept_coverage=0.0,
+                    cal_n_accepted=0,
+                    cal_n_errors=0,
+                    cal_empirical_error=None,
+                    cal_error_ucb=None,
+                    diagnostics=diag,
+                )
+            best_pos = int(np.argmax(cov[cert_ids]))
+            best_idx = int(cert_ids[best_pos])
+            tm, td, ud = grid_tuples[best_idx]
+            acc_sel = int(n_acc[best_idx])
+            err_sel = int(n_err[best_idx])
+            if chosen_route == "grid_bonf":
+                eff_level = diag.alpha / float(m_grid)
+            else:
+                order = np.argsort(pvals, kind="mergesort")
+                pos = int(np.flatnonzero(order == best_idx)[0])
+                eff_level = diag.alpha / float(m_grid - pos)
+            act_losses = _extract_active_cluster_losses(c_err[:, best_idx], c_acc[:, best_idx])
+            emp_doc_err = (math.fsum(sorted(act_losses)) / float(len(act_losses))) if act_losses else None
+            err_ucb = cluster_betting_ucb(act_losses, eff_level, weights=betting_weights_clean) if act_losses else 1.0
+            return Ocr3DCalibrationResult(
+                certified=True,
+                thresholds=Ocr3DThresholds(tau_margin=tm, tau_d_clust=td, use_table_drift=ud),
+                route=chosen_route,
+                route_reason=chosen_reason,
+                executed_branch=f"{chosen_route}_clustered",
+                crossover_floor=route_dec.crossover_floor,
+                n_certified_set=int(cert_ids.size),
+                frontier_size=m_grid,
+                n_design_used=0,
+                n_cal_used=n_docs_total,
+                r_target=diag.r_min,
+                alpha=diag.alpha,
+                feasible=feasible,
+                min_n_required=min_req,
+                cal_auto_accept_coverage=float(cov[best_idx]),
+                cal_n_accepted=acc_sel,
+                cal_n_errors=err_sel,
+                cal_empirical_error=emp_doc_err,
+                cal_error_ucb=err_ucb,
+                diagnostics=diag,
+            )
+
+        if has_dev:
+            assert dev_m is not None and dev_d is not None and dev_dr is not None and dev_ok is not None
+            assert dev_docs_list is not None
+            d_m, d_d, d_dr, d_ok, d_docs = dev_m, dev_d, dev_dr, dev_ok, dev_docs_list
+            c_m, c_d, c_dr, c_ok, c_docs = cal_m, cal_d, cal_dr, cal_ok, cal_docs_list
+            branch_name = "pareto_ltt_fst_devproxy_clustered"
+            min_req = diag.m_fst_min0
+            feasible = n_docs_total >= min_req
+        else:
+            d_idx, c_idx, d_docs, c_docs = _split_cluster_indices(
+                cal_docs_list,
+                design_frac=diag.design_frac,
+                split_seed=int(split_seed),
+                context="calibrate_ocr_3d_split_crc",
+            )
+            d_m, d_d, d_dr, d_ok = cal_m[d_idx], cal_d[d_idx], cal_dr[d_idx], cal_ok[d_idx]
+            c_m, c_d, c_dr, c_ok = cal_m[c_idx], cal_d[c_idx], cal_dr[c_idx], cal_ok[c_idx]
+            branch_name = "pareto_ltt_fst_split_clustered"
+            min_req = diag.n_fst_min0
+            feasible = n_docs_total >= min_req
+
+        nd_docs = len(set(d_docs))
+        nc_docs = len(set(c_docs))
+        _, _, d_cov, d_c_acc, d_c_err = _evaluate_ocr_3d_grid_clustered(d_m, d_d, d_dr, d_ok, d_docs, spec)
+        d_pvals = cluster_betting_p_value_matrix(d_c_err, d_c_acc, diag.r_min, weights=betting_weights_clean)
+
+        c_acc_tot, c_err_tot, c_cov, c_c_acc, c_c_err = _evaluate_ocr_3d_grid_clustered(
+            c_m, c_d, c_dr, c_ok, c_docs, spec
+        )
+        w_cal: Sequence[float] | np.ndarray | None
+        if use_design_betting_weights:
+            w_cal = _compute_design_betting_weights_matrix(d_c_err, d_c_acc, diag.r_min, uniform_hedge=hedge_f)
+        else:
+            w_cal = betting_weights_clean
+        c_pvals = cluster_betting_p_value_matrix(c_c_err, c_c_acc, diag.r_min, weights=w_cal)
+
+        fst_res = pareto_ltt_fst(
+            d_pvals,
+            d_cov,
+            c_pvals,
+            c_cov,
+            alpha=diag.alpha,
+            max_frontier=diag.max_frontier,
+            r_target=diag.r_min,
+            n_design=len(d_docs),
+            n_cal=len(c_docs),
+            cal_n_ans=c_acc_tot,
+            cal_n_err=c_err_tot,
+            dev_cluster_ids=d_docs,
+            cal_cluster_ids=c_docs,
+            _prevalidated_disjoint=True,
+        )
+        if not fst_res.certified or fst_res.chosen_index is None:
+            return Ocr3DCalibrationResult(
+                certified=False,
+                thresholds=None,
+                route=chosen_route,
+                route_reason=chosen_reason,
+                executed_branch=branch_name,
+                crossover_floor=route_dec.crossover_floor,
+                n_certified_set=0,
+                frontier_size=fst_res.frontier_size,
+                n_design_used=nd_docs,
+                n_cal_used=nc_docs,
+                r_target=diag.r_min,
+                alpha=diag.alpha,
+                feasible=feasible,
+                min_n_required=min_req,
+                cal_auto_accept_coverage=0.0,
+                cal_n_accepted=0,
+                cal_n_errors=0,
+                cal_empirical_error=None,
+                cal_error_ucb=None,
+                diagnostics=diag,
+            )
+
+        best_idx = fst_res.chosen_index
+        tm, td, ud = grid_tuples[best_idx]
+        acc_sel = int(c_acc_tot[best_idx])
+        err_sel = int(c_err_tot[best_idx])
+        sel_w = w_cal[:, best_idx].tolist() if isinstance(w_cal, np.ndarray) else betting_weights_clean
+        act_losses = _extract_active_cluster_losses(c_c_err[:, best_idx], c_c_acc[:, best_idx])
+        emp_doc_err = (math.fsum(sorted(act_losses)) / float(len(act_losses))) if act_losses else None
+        err_ucb = cluster_betting_ucb(act_losses, diag.alpha, weights=sel_w) if act_losses else 1.0
+        return Ocr3DCalibrationResult(
+            certified=True,
+            thresholds=Ocr3DThresholds(tau_margin=tm, tau_d_clust=td, use_table_drift=ud),
+            route=chosen_route,
+            route_reason=chosen_reason,
+            executed_branch=branch_name,
+            crossover_floor=route_dec.crossover_floor,
+            n_certified_set=fst_res.n_certified_set,
+            frontier_size=fst_res.frontier_size,
+            n_design_used=nd_docs,
+            n_cal_used=nc_docs,
+            r_target=diag.r_min,
+            alpha=diag.alpha,
+            feasible=feasible,
+            min_n_required=min_req,
+            cal_auto_accept_coverage=float(c_cov[best_idx]),
+            cal_n_accepted=acc_sel,
+            cal_n_errors=err_sel,
+            cal_empirical_error=emp_doc_err,
+            cal_error_ucb=err_ucb,
+            diagnostics=diag,
+        )
 
     route_dec = select_ocr_3d_calibration_route(
         n_cal=n_cal,

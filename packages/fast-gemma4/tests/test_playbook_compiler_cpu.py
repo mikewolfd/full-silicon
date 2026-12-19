@@ -1,4 +1,8 @@
-"""Pure-CPU unit tests for `fast_gemma4.playbook_compiler`."""
+"""Pure-CPU unit tests for `fast_gemma4.playbook_compiler` (`fs-6d0m`).
+
+Runs 100% on CPU (`mx.cpu`) with synthetic tiny Gemma-4 models — zero multi-GB weights,
+zero GPU memory, and zero `/tmp/m4_gpu_validation.lock` usage.
+"""
 
 from __future__ import annotations
 
@@ -494,7 +498,7 @@ def test_compile_playbook_adapter_end_to_end_cpu(tmp_path: Path) -> None:
 
 
 def test_distill_loss_custom_vjp_chunked_head_exact_parity_cpu() -> None:
-    """Verify `_compute_distill_loss` matches unchunked softcap KL/CE loss & LoRA grads (`<= 1e-5`)."""
+    """Verify `fs-3mg8` `_compute_distill_loss` matches unchunked softcap KL/CE loss & LoRA grads (`<= 1e-5`)."""
     from fast_gemma4.playbook_compiler import _compute_distill_loss, _lm_head_softcap_logits_f32
 
     model = _TinyMockGemma4Model(quantized=False, seed=707)

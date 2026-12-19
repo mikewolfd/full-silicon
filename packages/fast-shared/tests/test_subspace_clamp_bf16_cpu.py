@@ -1,4 +1,4 @@
-
+"""Strictly CPU-only regression tests for fs-6mte: BF16 residual norm clamp & zero-materialization MSL."""
 
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ def test_apply_residual_norm_clamp_dtype_and_parity_cpu(
     d_dtype: mx.Dtype, y_dtype: mx.Dtype, d_dim: int
 ) -> None:
     rng = np.random.default_rng(20261210 + d_dim)
-
+    # Mix small unclamped tokens (row 0) and huge clamped tokens (row 1)
     d_np = rng.standard_normal((2, 4, d_dim)).astype(np.float32)
     d_np[0] *= 0.02
     d_np[1] *= 15.0
@@ -111,7 +111,7 @@ def test_apply_residual_norm_clamp_dtype_and_parity_cpu(
         atol=1e-5,
     )
 
-
+    # Hard clamp bound check on row 1
     g1 = got[1].astype(mx.float32)
     y1 = y_base[1].astype(mx.float32)
     ratio = mx.sqrt(mx.mean(g1 * g1, axis=-1)) / mx.sqrt(mx.mean(y1 * y1, axis=-1) + 1e-6)

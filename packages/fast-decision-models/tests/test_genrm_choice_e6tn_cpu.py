@@ -1,4 +1,4 @@
-"""Pure-CPU tests for Part B1: header-deduped zero-truncation Choice prompts & calibrated P(None)."""
+"""Pure-CPU tests for fs-e6tn Part B1: header-deduped zero-truncation Choice prompts & calibrated P(None)."""
 
 from __future__ import annotations
 
@@ -144,7 +144,7 @@ def test_legalbench_shared_doc_header_dedup_zero_truncation_and_char_reduction()
     assert len(prompt_dedup) < len(prompt_nodedup) - 1000
     assert len(prompt_dedup) < pw_total_chars * 0.70
 
-
+    # 5. Uppercase A..H + I for None preserved (Dead End #47 / fs-eh4q invariant).
     assert "[Option I]\nNone of the candidates adequately answers the query.\n[/Option I]" in prompt_dedup
     assert "(A, B, C, D, E, F, G, H, or I for None)" in prompt_dedup
 
@@ -354,7 +354,7 @@ def test_uppercase_labels_rubric_prefix_order_and_pointwise_default_preserved() 
         assert f"or {none_lbl} for None)" in p_none
         assert f"[Option {none_lbl}]" not in p_only
 
-
+    # Pointwise routing stays default until GPU verification passes fs-e6tn LegalBench Hit@1 gate.
     assert GenRMRerankFusion().genrm_mode == "pointwise"
 
 

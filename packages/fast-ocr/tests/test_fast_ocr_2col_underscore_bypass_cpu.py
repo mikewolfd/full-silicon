@@ -1,4 +1,4 @@
-"""Pure-CPU unit and regression tests for clean 2-col prose bypass & underscore rule math fix."""
+"""Pure-CPU unit and regression tests for clean 2-col prose bypass & underscore rule math fix (`fs-42jv`)."""
 
 from __future__ import annotations
 

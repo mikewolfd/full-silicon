@@ -13,7 +13,9 @@ import ipaddress
 import json
 import math
 import os
+import random
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -21,7 +23,7 @@ import threading
 import time
 from typing import Any
 import urllib.error
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 import urllib.request
 
 from .models import (
@@ -36,6 +38,7 @@ from .models import (
     OwnerConfig,
     QueueConfig,
 )
+from .ownership import has_owner, live_daemon, read_daemon_info
 from .protocol import (
     CONTENT_TYPE_JSON,
     CONTENT_TYPE_OCTET_STREAM,
@@ -54,6 +57,7 @@ from .protocol import (
     ROUTE_OWNERS,
     ROUTE_QUEUES,
     ROUTE_RESTART,
+    ROUTE_STATS,
     ROUTE_STATUS,
     AuthError,
     ClaimResult,
@@ -68,6 +72,7 @@ from .protocol import (
     ValidationError,
     bundle_path,
     error_from_http,
+    validate_owner_prefix,
     job_artifact_path,
     job_artifacts_path,
     job_cancel_path,
@@ -208,36 +213,6 @@ def load_token(
     return None, None
 
 
-def read_daemon_info(state_dir: Path) -> dict[str, Any] | None:
-    """Read and parse ``<state_dir>/daemon.json``; return None if absent or corrupt."""
-    canonical_dir = Path(os.path.realpath(str(Path(state_dir).expanduser())))
-    daemon_path = canonical_dir / "daemon.json"
-    if not daemon_path.is_file():
-        return None
-    try:
-        raw = daemon_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    return data
-
-
-def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
 class _ResilientSendMixin:
     """Allow reading early server error responses (e.g. 413/401/409) when upload write breaks."""
 
@@ -305,9 +280,11 @@ def resolve_coordinator_url(raw_url: str, *, timeout_sec: float = 2.0) -> str:
     if low == "bonjour" or low.startswith("bonjour://"):
         target_node_id: str | None = None
         if low.startswith("bonjour://"):
-            suffix = cleaned[len("bonjour://") :].strip().strip("/")
-            if suffix:
-                target_node_id = suffix
+            safe_bonjour = sanitize_url_for_display(cleaned) or ""
+            if safe_bonjour.lower().startswith("bonjour://"):
+                suffix = safe_bonjour[len("bonjour://") :].strip().strip("/")
+                if suffix:
+                    target_node_id = suffix
         from .discovery import discover_coordinators
 
         found = discover_coordinators(timeout_sec=float(timeout_sec), node_id=target_node_id)
@@ -339,15 +316,18 @@ def _validate_base_url(base_url: str) -> tuple[str, str]:
     if not isinstance(base_url, str) or not base_url.strip():
         raise ClientConfigError("base_url must be a non-empty HTTP/HTTPS URL")
     cleaned = base_url.strip().rstrip("/")
+    safe_disp = sanitize_url_for_display(base_url) or "<redacted>"
     try:
         parsed = urlsplit(cleaned)
         _ = parsed.port
     except ValueError as exc:
         raise ClientConfigError(
-            f"Invalid coordinator URL {base_url!r}; expected http(s)://host[:port]"
+            f"Invalid coordinator URL {safe_disp!r}; expected http(s)://host[:port]"
         ) from exc
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ClientConfigError(f"Invalid coordinator URL {base_url!r}; expected http(s)://host[:port]")
+        raise ClientConfigError(
+            f"Invalid coordinator URL {safe_disp!r}; expected http(s)://host[:port]"
+        )
     return cleaned, parsed.hostname
 
 
@@ -490,8 +470,10 @@ class HttpCoordinatorClient:
                 fallback_message=str(exc.reason or f"HTTP {status_code}"),
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            safe_base = sanitize_url_for_display(base_url) or "<redacted>"
+            safe_exc = sanitize_error_message_urls(str(exc), raw_url=base_url)
             raise CoordinatorUnreachableError(
-                f"Cannot reach coordinator at {base_url}: {exc}"
+                f"Cannot reach coordinator at {safe_base}: {safe_exc}"
             ) from exc
 
     def _request_json(
@@ -558,9 +540,16 @@ class HttpCoordinatorClient:
         include_terminal: bool = False,
         queue: str | None = None,
         tag: str | None = None,
+        owner: str | None = None,
+        owner_prefix: str | None = None,
         limit: int = 100,
     ) -> ClusterStatus:
         """GET /v1/status (strictly read-only)."""
+        if owner is not None and owner_prefix is not None:
+            raise ValidationError("cannot specify both owner and owner_prefix")
+        validated_prefix = (
+            validate_owner_prefix(owner_prefix) if owner_prefix is not None else None
+        )
         query: dict[str, str] = {
             "include_why": "1" if include_why else "0",
             "include_terminal": "1" if include_terminal else "0",
@@ -570,8 +559,32 @@ class HttpCoordinatorClient:
             query["queue"] = queue
         if tag is not None:
             query["tag"] = tag
+        if owner is not None:
+            query["owner"] = owner
+        if validated_prefix is not None:
+            query["owner_prefix"] = validated_prefix
         data = self._request_json("GET", ROUTE_STATUS, query=query)
         return ClusterStatus.from_dict(data)
+
+    def stats(
+        self,
+        *,
+        since_sec: float = 86400.0,
+        queue: str | None = None,
+        node_id: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /v1/stats (strictly read-only)."""
+        if isinstance(since_sec, bool) or not isinstance(since_sec, (int, float)):
+            raise ValidationError("since_sec must be a finite number > 0")
+        win = float(since_sec)
+        if not math.isfinite(win) or win <= 0.0:
+            raise ValidationError("since_sec must be a finite number > 0")
+        query: dict[str, str] = {"since_sec": f"{win:.12g}"}
+        if queue is not None:
+            query["queue"] = queue
+        if node_id is not None:
+            query["node_id"] = node_id
+        return self._request_json("GET", ROUTE_STATS, query=query)
 
     def register_node(
         self,
@@ -697,12 +710,19 @@ class HttpCoordinatorClient:
         state: str | None = None,
         queue: str | None = None,
         node_id: str | None = None,
+        owner: str | None = None,
+        owner_prefix: str | None = None,
         group: str | None = None,
         tag: str | None = None,
         include_terminal: bool = True,
         limit: int = 100,
     ) -> list[JobRecord]:
         """GET /v1/jobs (strictly read-only)."""
+        if owner is not None and owner_prefix is not None:
+            raise ValidationError("cannot specify both owner and owner_prefix")
+        validated_prefix = (
+            validate_owner_prefix(owner_prefix) if owner_prefix is not None else None
+        )
         query: dict[str, str] = {
             "include_terminal": "1" if include_terminal else "0",
             "limit": str(int(limit)),
@@ -713,6 +733,10 @@ class HttpCoordinatorClient:
             query["queue"] = queue
         if node_id is not None:
             query["node_id"] = node_id
+        if owner is not None:
+            query["owner"] = owner
+        if validated_prefix is not None:
+            query["owner_prefix"] = validated_prefix
         if group is not None:
             query["group"] = group
         if tag is not None:
@@ -720,6 +744,43 @@ class HttpCoordinatorClient:
         data = self._request_json("GET", ROUTE_JOBS, query=query)
         raw_jobs = data.get("jobs", [])
         return [JobRecord.from_dict(item) for item in raw_jobs]
+
+    def job_states(self, job_ids: Sequence[str], *, wait_ms: int = 0) -> dict[str, Any]:
+        """Watch exact IDs. Older servers can still answer individual indexed reads."""
+        if isinstance(job_ids, (str, bytes)) or not 1 <= len(job_ids) <= 256:
+            raise ValidationError("expected 1..256 job IDs")
+        if type(wait_ms) is not int or not 0 <= wait_ms <= 5000:
+            raise ValidationError("wait_ms must be an integer in 0..5000")
+        ids = list(dict.fromkeys(job_ids))
+        try:
+            return self._request_json(
+                "POST", ROUTE_JOBS + "/states", json_body={"job_ids": ids, "wait_ms": wait_ms},
+                timeout_sec=max(self._timeout_sec, wait_ms / 1000 + 5),
+            )
+        except FastWorkerError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+        jobs = []
+        missing = []
+        for jid in ids:
+            try:
+                job = self.get_job(jid)
+            except FastWorkerError as exc:
+                if exc.status_code != 404:
+                    raise
+                missing.append(jid)
+            else:
+                jobs.append({
+                    "job_id": job.job_id, "state": str(job.state), "node_id": job.node_id,
+                    "exit_code": job.exit_code, "failure_reason": job.failure_reason[:512] if job.failure_reason else None,
+                })
+        return {"jobs": jobs, "missing": missing, "legacy": True}
+
+    def job_history(self, *, limit: int = 50, before: str | None = None) -> dict[str, Any]:
+        query = {"limit": str(limit)}
+        if before is not None:
+            query["before"] = before
+        return self._request_json("GET", ROUTE_JOBS + "/history", query=query)
 
     def get_job(self, job_id: str) -> JobRecord:
         """GET /v1/jobs/{job_id}."""
@@ -950,8 +1011,10 @@ class HttpCoordinatorClient:
                 fallback_message=str(exc.reason or f"HTTP {status_code}"),
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            safe_base = sanitize_url_for_display(base_url) or "<redacted>"
+            safe_exc = sanitize_error_message_urls(str(exc), raw_url=base_url)
             raise CoordinatorUnreachableError(
-                f"Cannot reach coordinator at {base_url}: {exc}"
+                f"Cannot reach coordinator at {safe_base}: {safe_exc}"
             ) from exc
 
     def bundle_exists(self, bundle_id: str) -> bool:
@@ -964,7 +1027,7 @@ class HttpCoordinatorClient:
         *,
         sha256: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/bundles with content-addressed HEAD pre-check dedup (<= 20 MiB tar.gz)."""
+        """POST /v1/bundles with content-addressed HEAD pre-check dedup (<= 40 MiB tar.gz)."""
         raw = bytes(data)
         actual_sha = hashlib.sha256(raw).hexdigest()
         if sha256 is None or sha256.strip().lower() == actual_sha:
@@ -1024,10 +1087,23 @@ class HttpCoordinatorClient:
         *,
         older_than_sec: float = 7.0 * 86400.0,
         dry_run: bool = False,
+        vacuum: bool = False,
     ) -> GcResult:
         """POST /v1/gc."""
-        req = GcRequest(older_than_sec=float(older_than_sec), dry_run=bool(dry_run))
-        data = self._request_json("POST", ROUTE_GC, json_body=req.to_dict())
+        if not isinstance(vacuum, bool):
+            raise ValidationError("vacuum must be a boolean")
+        req = GcRequest(
+            older_than_sec=float(older_than_sec),
+            dry_run=bool(dry_run),
+            vacuum=vacuum,
+        )
+        timeout_sec = max(self._timeout_sec, 120.0) if vacuum else None
+        data = self._request_json(
+            "POST",
+            ROUTE_GC,
+            json_body=req.to_dict(),
+            timeout_sec=timeout_sec,
+        )
         return GcResult.from_dict(data)
 
 
@@ -1170,6 +1246,208 @@ def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
+_EMBEDDED_URL_RE = re.compile(
+    r"(?i)(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://|(?<![\w:/])//)[^\s<>]+"
+)
+_NON_WS_TOKEN_RE = re.compile(r"[^\s<>]+")
+_KEY_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=")
+
+
+def _split_trailing_url_punct(tok: str) -> tuple[str, str]:
+    end = len(tok)
+    paren_excess = tok.count(")") - tok.count("(")
+    bracket_excess = tok.count("]") - tok.count("[")
+    while end > 0:
+        ch = tok[end - 1]
+        if ch in ".,;:'\"":
+            if end >= 3 and tok[end - 3 : end] == "://":
+                break
+            end -= 1
+            continue
+        if ch == ")" and paren_excess > 0:
+            paren_excess -= 1
+            end -= 1
+            continue
+        if ch == "]" and bracket_excess > 0:
+            bracket_excess -= 1
+            end -= 1
+            continue
+        break
+    return tok[:end], tok[end:]
+
+
+def _scrub_schemeless_token_match(match: re.Match[str], sanitizer: Any) -> str:
+    raw_tok = match.group(0)
+    if "@" not in raw_tok or ":" not in raw_tok:
+        return raw_tok
+    n = len(raw_tok)
+    start = 0
+    while start < n and raw_tok[start] in "(['\"":
+        start += 1
+    lead = raw_tok[:start]
+    rest = raw_tok[start:]
+    key_m = _KEY_PREFIX_RE.match(rest)
+    if key_m is not None:
+        lead += key_m.group(0)
+        rest = rest[key_m.end() :]
+        q_start = 0
+        while q_start < len(rest) and rest[q_start] in "(['\"":
+            q_start += 1
+        if q_start:
+            lead += rest[:q_start]
+            rest = rest[q_start:]
+    if not rest or "://" in rest or rest.startswith("//"):
+        return raw_tok
+    cand, tail = _split_trailing_url_punct(rest)
+    if not cand or "://" in cand or cand.startswith("//"):
+        return raw_tok
+    auth_end = len(cand)
+    for sep in ("/", "?", "#"):
+        idx = cand.find(sep)
+        if idx != -1 and idx < auth_end:
+            auth_end = idx
+    auth = cand[:auth_end]
+    at_idx = auth.rfind("@")
+    if at_idx <= 0:
+        return raw_tok
+    userinfo = auth[:at_idx]
+    colon_idx = userinfo.find(":")
+    if colon_idx <= 0 or colon_idx >= len(userinfo) - 1:
+        return raw_tok
+    safe = sanitizer(cand)
+    if safe is None:
+        return raw_tok
+    return f"{lead}{safe or '<redacted>'}{tail}"
+
+
+def _fallback_sanitize_url(cleaned: str) -> str:
+    stripped = cleaned.split("#", 1)[0].split("?", 1)[0]
+    if stripped.lower() == "bonjour":
+        return "bonjour"
+    if "://" in stripped:
+        scheme_part, rest = stripped.split("://", 1)
+        auth, sep, tail = rest.partition("/")
+        if "@" in auth:
+            auth = auth.rsplit("@", 1)[-1]
+        if scheme_part.lower() == "bonjour":
+            scheme_part = "bonjour"
+        return f"{scheme_part}://{auth}{sep}{tail}"
+    if stripped.startswith("//"):
+        auth, sep, tail = stripped[2:].partition("/")
+        if "@" in auth:
+            auth = auth.rsplit("@", 1)[-1]
+        return f"//{auth}{sep}{tail}"
+    if "@" in stripped:
+        auth, sep, tail = stripped.partition("/")
+        if "@" in auth:
+            auth = auth.rsplit("@", 1)[-1]
+        return f"{auth}{sep}{tail}"
+    return stripped
+
+
+def sanitize_url_for_display(raw_url: str | None) -> str | None:
+    """Return a display-safe URL stripped of userinfo, query params, and fragments.
+
+    Never raises ``ValueError`` (e.g. on malformed IPv6 or non-numeric ports) so it
+    is safe inside error formatters.
+    """
+    if not raw_url or not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    if cleaned.lower() == "bonjour":
+        return "bonjour"
+    try:
+        parsed = urlsplit(cleaned)
+        if not parsed.scheme or not parsed.netloc:
+            return _fallback_sanitize_url(cleaned)
+        if parsed.scheme.lower() == "bonjour":
+            netloc_no_auth = parsed.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((parsed.scheme.lower(), netloc_no_auth, parsed.path, "", ""))
+        host = parsed.hostname or ""
+        port = parsed.port
+        if not host:
+            return _fallback_sanitize_url(cleaned)
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{port}" if port is not None else host
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    except ValueError:
+        return _fallback_sanitize_url(cleaned)
+
+
+def sanitize_error_message_urls(message: str, raw_url: str | None = None) -> str:
+    """Scrub userinfo, query strings, and fragments from URLs embedded in error text."""
+    text = str(message)
+    if raw_url and isinstance(raw_url, str):
+        raw_clean = raw_url.strip()
+        if raw_clean:
+            safe_raw_opt = sanitize_url_for_display(raw_clean)
+            safe_raw = safe_raw_opt if safe_raw_opt else "<redacted>"
+            variants: list[tuple[str, str]] = [(raw_clean, safe_raw)]
+            raw_no_slash = raw_clean.rstrip("/")
+            if raw_no_slash and raw_no_slash != raw_clean:
+                safe_no_slash = sanitize_url_for_display(raw_no_slash) or "<redacted>"
+                variants.append((raw_no_slash, safe_no_slash))
+            if raw_clean.lower().startswith("bonjour://"):
+                raw_suffix = raw_clean[len("bonjour://") :].strip().strip("/")
+                safe_suffix = (
+                    safe_raw_opt[len("bonjour://") :].strip().strip("/")
+                    if (safe_raw_opt and safe_raw_opt.lower().startswith("bonjour://"))
+                    else ""
+                )
+                if raw_suffix and raw_suffix != safe_suffix:
+                    variants.append((raw_suffix, safe_suffix))
+            for needle, repl in variants:
+                if needle and needle in text:
+                    text = text.replace(needle, repl)
+
+    if "//" in text:
+
+        def _repl_url(match: re.Match[str]) -> str:
+            tok, tail = _split_trailing_url_punct(match.group(0))
+            safe = sanitize_url_for_display(tok)
+            if safe is None:
+                return tok + tail
+            return (safe or "<redacted>") + tail
+
+        text = _EMBEDDED_URL_RE.sub(_repl_url, text)
+
+    if "@" in text and ":" in text:
+        text = _NON_WS_TOKEN_RE.sub(
+            lambda m: _scrub_schemeless_token_match(m, sanitize_url_for_display),
+            text,
+        )
+    return text
+
+
+_CONNECT_RETRY_BACKOFFS_SEC: tuple[float, ...] = (0.04, 0.12)
+
+
+def _bounded_retry_delay_and_timeout(
+    *,
+    base_backoff: float,
+    health_timeout_sec: float,
+    deadline: float,
+) -> tuple[float, float] | None:
+    """Return ``(sleep_sec, retry_timeout_sec)`` within ``deadline``, or ``None`` if exhausted."""
+    remaining = deadline - time.monotonic()
+    min_probe_sec = 0.05
+    if remaining <= min_probe_sec:
+        return None
+    jittered = max(0.0, float(base_backoff)) * random.uniform(0.75, 1.25)
+    sleep_sec = min(jittered, max(0.0, remaining - min_probe_sec))
+    rem_after_sleep = remaining - sleep_sec
+    if rem_after_sleep < min_probe_sec:
+        return None
+    widened = min(1.5, max(float(health_timeout_sec) * 2.0, float(health_timeout_sec)))
+    retry_timeout = min(widened, rem_after_sleep)
+    if retry_timeout < min_probe_sec:
+        return None
+    return sleep_sec, retry_timeout
+
+
 def connect_or_autostart(
     *,
     url: str | None = None,
@@ -1178,6 +1456,7 @@ def connect_or_autostart(
     auto_start: bool = True,
     autostart_timeout_sec: float = 5.0,
     health_timeout_sec: float = 0.5,
+    connect_retry_budget_sec: float = 2.0,
     spawn_cmd: Sequence[str] | None = None,
 ) -> HttpCoordinatorClient | None:
     """Resolve a live coordinator client, auto-starting a local daemon if permitted.
@@ -1185,12 +1464,41 @@ def connect_or_autostart(
     Returns ``None`` ONLY when ``auto_start=False`` and no local daemon is running.
     Never auto-starts when an explicit ``url`` or ``FAST_WORKER_URL`` is configured.
     """
+    eff_autostart_timeout = (
+        float(autostart_timeout_sec)
+        if (
+            not isinstance(autostart_timeout_sec, bool)
+            and isinstance(autostart_timeout_sec, (int, float))
+            and math.isfinite(autostart_timeout_sec)
+            and float(autostart_timeout_sec) > 0.0
+        )
+        else 5.0
+    )
+    eff_health_timeout = (
+        max(0.05, float(health_timeout_sec))
+        if (
+            not isinstance(health_timeout_sec, bool)
+            and isinstance(health_timeout_sec, (int, float))
+            and math.isfinite(health_timeout_sec)
+        )
+        else 0.5
+    )
+    retry_budget = (
+        max(0.0, float(connect_retry_budget_sec))
+        if (
+            not isinstance(connect_retry_budget_sec, bool)
+            and isinstance(connect_retry_budget_sec, (int, float))
+            and math.isfinite(connect_retry_budget_sec)
+        )
+        else 2.0
+    )
     explicit_url = (url or os.environ.get("FAST_WORKER_URL") or "").strip()
 
     # 1. Explicit URL mode (remote, Bonjour, or explicit local): NEVER auto-starts.
     if explicit_url:
         resolved_explicit = resolve_coordinator_url(explicit_url)
         cleaned_url, hostname = _validate_base_url(resolved_explicit)
+        safe_cleaned_url = sanitize_url_for_display(cleaned_url) or "<redacted>"
         token, _ = load_token(token_file=token_file)
         if token is None and _is_loopback_host(hostname):
             local_dir = resolve_state_dir(state_dir)
@@ -1199,14 +1507,43 @@ def connect_or_autostart(
                 token = _try_read_token_quietly(info.get("token_path"))
         if token is None:
             raise ClientConfigError(
-                f"No bearer token found for coordinator URL {cleaned_url}; "
+                f"No bearer token found for coordinator URL {safe_cleaned_url}; "
                 "set --token-file, FAST_WORKER_TOKEN_FILE, or FAST_WORKER_TOKEN"
             )
-        probe = HttpCoordinatorClient(cleaned_url, token, timeout_sec=health_timeout_sec)
-        resp = probe.health()
+        # Start retry budget AFTER Bonjour/URL resolution so discovery cannot starve retries.
+        retry_deadline = time.monotonic() + retry_budget
+        probe_timeout = eff_health_timeout
+        resp: dict[str, Any] | None = None
+        last_exc: CoordinatorUnreachableError | None = None
+        for retry_idx in range(len(_CONNECT_RETRY_BACKOFFS_SEC) + 1):
+            try:
+                probe = HttpCoordinatorClient(cleaned_url, token, timeout_sec=probe_timeout)
+                resp = probe.health()
+                break
+            except CoordinatorUnreachableError as exc:
+                last_exc = exc
+                if retry_idx >= len(_CONNECT_RETRY_BACKOFFS_SEC):
+                    raise
+                plan = _bounded_retry_delay_and_timeout(
+                    base_backoff=_CONNECT_RETRY_BACKOFFS_SEC[retry_idx],
+                    health_timeout_sec=eff_health_timeout,
+                    deadline=retry_deadline,
+                )
+                if plan is None:
+                    raise
+                sleep_sec, next_timeout = plan
+                if sleep_sec > 0.0:
+                    time.sleep(sleep_sec)
+                rem_now = retry_deadline - time.monotonic()
+                if rem_now < 0.05:
+                    raise
+                probe_timeout = min(next_timeout, rem_now)
+        if resp is None:
+            assert last_exc is not None
+            raise last_exc
         if not _is_valid_authenticated_health(resp):
             raise CoordinatorUnreachableError(
-                f"Coordinator at {cleaned_url} returned unexpected health payload"
+                f"Coordinator at {safe_cleaned_url} returned unexpected health payload"
             )
         client = HttpCoordinatorClient(cleaned_url, token)
         client._initial_health_verified = True
@@ -1218,16 +1555,79 @@ def connect_or_autostart(
 
     # 2. Local zero-config mode: lock-free Fast Path first.
     resolved_dir = resolve_state_dir(state_dir)
-    client, _, _ = _try_connect_from_daemon_json(
+    retry_deadline = time.monotonic() + retry_budget
+    client, info, reason = _try_connect_from_daemon_json(
         resolved_dir,
         token_file=token_file,
-        health_timeout_sec=health_timeout_sec,
+        health_timeout_sec=eff_health_timeout,
     )
     if client is not None:
         return client
 
-    if not auto_start:
-        return None
+    owner_alive = has_owner(resolved_dir) or live_daemon(info)
+    if not owner_alive:
+        if not auto_start:
+            return None
+    else:
+        bootstrap_lock_exists = (resolved_dir / "bootstrap.lock").exists()
+        # If an active bootstrapper may still be bringing up the daemon (coordinator.lock held
+        # before daemon.json/token is written), serialize behind bootstrap.lock rather than
+        # failing early on missing_or_corrupt.
+        defer_to_bootstrap = (
+            auto_start
+            and reason in ("missing_or_corrupt", "missing_token", "invalid_url")
+            and bootstrap_lock_exists
+        )
+        if reason != "auth_mismatch" and not defer_to_bootstrap:
+            for base_backoff in _CONNECT_RETRY_BACKOFFS_SEC:
+                plan = _bounded_retry_delay_and_timeout(
+                    base_backoff=base_backoff,
+                    health_timeout_sec=eff_health_timeout,
+                    deadline=retry_deadline,
+                )
+                if plan is None:
+                    break
+                sleep_sec, next_timeout = plan
+                if sleep_sec > 0.0:
+                    time.sleep(sleep_sec)
+                rem_now = retry_deadline - time.monotonic()
+                if rem_now < 0.05:
+                    break
+                client, info, reason = _try_connect_from_daemon_json(
+                    resolved_dir,
+                    token_file=token_file,
+                    health_timeout_sec=min(next_timeout, rem_now),
+                )
+                if client is not None:
+                    return client
+                owner_alive = has_owner(resolved_dir) or live_daemon(info)
+                if reason == "auth_mismatch" or not owner_alive:
+                    break
+                if (
+                    auto_start
+                    and reason in ("missing_or_corrupt", "missing_token", "invalid_url")
+                    and (resolved_dir / "bootstrap.lock").exists()
+                ):
+                    bootstrap_lock_exists = True
+                    break
+        if owner_alive:
+            if auto_start and reason != "auth_mismatch" and (
+                bootstrap_lock_exists or (resolved_dir / "bootstrap.lock").exists()
+            ):
+                # Fall through to bootstrap.lock: followers serialize behind any active
+                # bootstrapper and attach cleanly; if idle and still unavailable, the
+                # bootstrap double-check refuses to spawn a duplicate.
+                pass
+            elif auto_start:
+                raise CoordinatorUnreachableError(
+                    f"Coordinator unavailable ({reason}); refusing to start a second instance"
+                )
+            else:
+                raise CoordinatorUnreachableError(
+                    f"Coordinator still owns state but is unavailable ({reason})"
+                )
+        elif not auto_start:
+            return None
 
     # 3. Slow Path: double-checked exclusive flock on bootstrap.lock.
     resolved_dir.mkdir(parents=True, exist_ok=True)
@@ -1245,37 +1645,22 @@ def connect_or_autostart(
                 client, info, reason = _try_connect_from_daemon_json(
                     resolved_dir,
                     token_file=token_file,
-                    health_timeout_sec=health_timeout_sec,
+                    health_timeout_sec=eff_health_timeout,
                 )
                 if client is not None:
                     return client
 
-                # Stale daemon.json recovery.
-                prefer_ephemeral = False
-                daemon_json_path = resolved_dir / "daemon.json"
-                if daemon_json_path.exists():
-                    if isinstance(info, dict):
-                        old_pid = info.get("pid")
-                        old_port = info.get("port")
-                        if (
-                            isinstance(old_pid, int)
-                            and not isinstance(old_pid, bool)
-                            and _pid_is_alive(old_pid)
-                            and (old_port == DEFAULT_COORDINATOR_PORT or reason == "auth_mismatch")
-                        ):
-                            prefer_ephemeral = True
-                    try:
-                        daemon_json_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                # Only the server that acquired the lifetime lock may replace discovery.
+                if (has_owner(resolved_dir) or live_daemon(info)):
+                    raise CoordinatorUnreachableError(
+                        f"Coordinator unavailable ({reason}); refusing to start a second instance"
+                    )
 
                 # Spawn detached local daemon (with single --port 0 fallback on EADDRINUSE).
                 daemon_log_path = resolved_dir / "daemon.log"
                 port_attempts: list[int | None]
                 if spawn_cmd is not None:
                     port_attempts = [None]
-                elif prefer_ephemeral:
-                    port_attempts = [0]
                 else:
                     port_attempts = [DEFAULT_COORDINATOR_PORT, 0]
 
@@ -1320,7 +1705,7 @@ def connect_or_autostart(
                     finally:
                         os.close(log_fd)
 
-                    deadline = time.monotonic() + float(autostart_timeout_sec)
+                    deadline = time.monotonic() + eff_autostart_timeout
                     retry_ephemeral = False
                     while True:
                         live_info = read_daemon_info(resolved_dir)
@@ -1333,7 +1718,7 @@ def connect_or_autostart(
                                 ready_client, _, _ = _try_connect_from_daemon_json(
                                     resolved_dir,
                                     token_file=token_file,
-                                    health_timeout_sec=health_timeout_sec,
+                                    health_timeout_sec=eff_health_timeout,
                                 )
                                 if ready_client is not None:
                                     return ready_client
@@ -1362,7 +1747,7 @@ def connect_or_autostart(
                             _terminate_process_group(proc)
                             tail = _read_log_tail(daemon_log_path, log_start_offset)
                             raise CoordinatorStartupError(
-                                f"Timed out after {autostart_timeout_sec:.1f}s waiting for "
+                                f"Timed out after {eff_autostart_timeout:.1f}s waiting for "
                                 f"local coordinator startup: {tail.strip()}"
                             )
 
@@ -1389,4 +1774,6 @@ __all__ = [
     "read_daemon_info",
     "resolve_coordinator_url",
     "resolve_state_dir",
+    "sanitize_error_message_urls",
+    "sanitize_url_for_display",
 ]

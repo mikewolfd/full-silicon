@@ -1,4 +1,4 @@
-"""Pure-CPU unit & native ABI tests for shared CoreML/NEON headers and unified `fast_shared.ane_plans`"""
+"""Pure-CPU unit & native ABI tests for shared CoreML/NEON headers and unified `fast_shared.ane_plans` (`fs-x9ar`)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,14 @@ import warnings
 import numpy as np
 import pytest
 
-from fast_shared.ane_plans import ThreadLocalStatsStore, emit_ane_fallback_warning, inspect_ane_plans
+from fast_shared.ane_plans import (
+    ThreadLocalStatsStore,
+    emit_ane_fallback_warning,
+    inspect_ane_plans,
+    inspect_mil_attention_ops,
+    inspect_mil_text,
+    parse_mil_functions,
+)
 from fast_shared.paths import artifact_completeness_score
 
 
@@ -432,3 +439,271 @@ def test_artifact_completeness_score_recognizes_laya_typed_coreml_bundles_cpu(tm
     assert artifact_completeness_score(with_ane)[0] == 7
     assert artifact_completeness_score(weights_only)[0] == 5
     assert artifact_completeness_score(with_ane) > artifact_completeness_score(weights_only)
+
+
+def test_mil_matmul_vs_einsum_staleness_detection_cpu(tmp_path: Path) -> None:
+    """fs-2gaz Part A: pure-CPU MIL staleness detector catches pre-fs-zxw2 matmul attention with zero false positives."""
+    stale_attn_mil = """program(1.3)
+[buildInfo = dict<string, string>({{"coremlc-component-MIL", "3520.4.1"}})]
+{
+    func main<ios18>(tensor<fp16, [1, 384, 1, 512]> emb_sum, tensor<fp16, [1, 1, 1, 512]> ext_mask) {
+        tensor<fp16, [1, 1152, 1, 512]> conv_0 = conv(x = emb_sum)[name = string("conv_0")];
+        bool matmul_0_tx = const()[name = string("matmul_0_tx"), val = bool(true)];
+        tensor<fp16, [1, 12, 512, 512]> matmul_0 = matmul(x = q, y = k)[name = string("matmul_0")];
+        tensor<fp16, [1, 12, 512, 512]> softmax_0 = softmax(axis = ax, x = matmul_0)[name = string("softmax_0")];
+        tensor<fp16, [1, 12, 512, 32]> matmul_1 = matmul(x = softmax_0, y = v)[name = string("matmul_1")];
+    } -> (matmul_1);
+}
+"""
+    fresh_einsum_mil = """program(1.3)
+{
+    func main<ios18>(tensor<fp16, [1, 384, 1, 512]> emb_sum) {
+        tensor<fp16, [1, 1152, 1, 512]> conv_0 = conv(x = emb_sum)[name = string("conv_0")];
+        // comment with fake = matmul(x, y) must be ignored
+        string dbg = const()[name = string("= matmul(x, y)"), val = string("softmax(x) = matmul(a, b)")];
+        tensor<fp16, [1, 512, 1, 512]> qk0 = einsum(equation = eq1, values = (k0, q0))[name = string("qk0")];
+        tensor<fp16, [1, 512, 1, 512]> sm0 = softmax(axis = ax, x = qk0)[name = string("sm0")];
+        tensor<fp16, [1, 32, 1, 512]> av0 = einsum(equation = eq2, values = (v0, sm0))[name = string("av0")];
+    } -> (av0);
+}
+"""
+    non_attn_conv_mil = """program(1.3)
+{
+    func main<ios18>(tensor<fp16, [1, 384, 1, 256]> x) {
+        tensor<fp16, [1, 32768, 1, 256]> y = conv(x = x)[name = string("c0")];
+    } -> (y);
+}
+"""
+    non_attn_mlp_classifier_mil = """program(1.3)
+{
+    func main<ios18>(tensor<fp16, [1, 512]> x) {
+        tensor<fp16, [1, 256]> h = matmul(x = x, y = w1)[name = string("fc1")];
+        tensor<fp16, [1, 10]> logits = matmul(x = h, y = w2)[name = string("fc2")];
+        tensor<fp16, [1, 10]> probs = softmax(axis = ax, x = logits)[name = string("probs")];
+    } -> (probs);
+}
+"""
+    hybrid_einsum_and_matmul_mil = """program(1.3)
+{
+    func main<ios18>(tensor<fp16, [1, 512, 1, 64]> x) {
+        tensor<fp16, [1, 64, 1, 64]> qk = einsum(equation = eq1, values = (k, q))[name = string("qk")];
+        tensor<fp16, [1, 64, 1, 64]> sm = softmax(axis = ax, x = qk)[name = string("sm")];
+        tensor<fp16, [1, 32, 1, 64]> av = einsum(equation = eq2, values = (v, sm))[name = string("av")];
+        tensor<fp16, [1, 32, 1, 64]> aux = matmul(x = av, y = p)[name = string("aux")];
+    } -> (aux);
+}
+"""
+    multifunction_mil = """program(1.3)
+[buildInfo = dict<string, string>({{"coremlc-component-MIL", "3520.4.1"}})]
+{
+    func bge_b1_s512<ios18>(tensor<fp16, [1, 384, 1, 512]> emb_sum) {
+        tensor<fp16, [1, 512, 1, 512]> qk0 = einsum(equation = eq1, values = (k0, q0))[name = string("qk0")];
+        tensor<fp16, [1, 512, 1, 512]> sm0 = softmax(axis = ax, x = qk0)[name = string("sm0")];
+        tensor<fp16, [1, 32, 1, 512]> av0 = einsum(equation = eq2, values = (v0, sm0))[name = string("av0")];
+    } -> (av0);
+    func bge_b2_s512<ios18>(tensor<fp16, [2, 384, 1, 512]> emb_sum) {
+        tensor<fp16, [2, 12, 512, 512]> qk0 = matmul(x = q, y = k)[name = string("qk0")];
+        tensor<fp16, [2, 12, 512, 512]> sm0 = softmax(axis = ax, x = qk0)[name = string("sm0")];
+        tensor<fp16, [2, 12, 512, 32]> av0 = matmul(x = sm0, y = v)[name = string("av0")];
+    } -> (av0);
+}
+"""
+
+    # Direct pure-CPU MIL text checks
+    st_stale = inspect_mil_text(stale_attn_mil)
+    assert st_stale is not None
+    assert st_stale["stale_matmul_attention"] is True
+    assert st_stale["einsum_ops"] == 0 and st_stale["matmul_ops"] == 2 and st_stale["softmax_ops"] == 1
+
+    st_fresh = inspect_mil_text(fresh_einsum_mil)
+    assert st_fresh is not None
+    assert st_fresh["stale_matmul_attention"] is False
+    assert st_fresh["einsum_ops"] == 2 and st_fresh["matmul_ops"] == 0 and st_fresh["softmax_ops"] == 1
+
+    st_conv = inspect_mil_text(non_attn_conv_mil)
+    assert st_conv is not None and st_conv["stale_matmul_attention"] is False
+    assert st_conv["conv_ops"] == 1 and st_conv["matmul_ops"] == 0 and st_conv["einsum_ops"] == 0
+
+    st_mlp = inspect_mil_text(non_attn_mlp_classifier_mil)
+    assert st_mlp is not None and st_mlp["stale_matmul_attention"] is False
+    assert st_mlp["matmul_ops"] == 2 and st_mlp["softmax_ops"] == 1 and st_mlp["einsum_ops"] == 0
+
+    st_hyb = inspect_mil_text(hybrid_einsum_and_matmul_mil)
+    assert st_hyb is not None and st_hyb["stale_matmul_attention"] is False
+    assert st_hyb["einsum_ops"] == 2 and st_hyb["matmul_ops"] == 1
+
+    # Multifunction parsing & per-function isolation
+    parsed_mf = parse_mil_functions(multifunction_mil)
+    assert set(parsed_mf.keys()) == {"bge_b1_s512", "bge_b2_s512"}
+    assert inspect_mil_text(multifunction_mil, fn_name="bge_b1_s512")["stale_matmul_attention"] is False  # type: ignore[index]
+    assert inspect_mil_text(multifunction_mil, fn_name="bge_b2_s512")["stale_matmul_attention"] is True  # type: ignore[index]
+    assert inspect_mil_text(multifunction_mil, fn_name="missing_fn") is None
+
+    # End-to-end inspect_ane_plans integration with real bundle dirs + symlink
+    stale_dir = tmp_path / "bge_b1_s512_fp16.mlmodelc"
+    fresh_dir = tmp_path / "emb2_pk_s512_w8.mlmodelc"
+    non_attn_dir = tmp_path / "router_conv1x1.mlmodelc"
+    mlp_dir = tmp_path / "classifier_mlp.mlmodelc"
+    mf_dir = tmp_path / "bge_ane_w8a16.mlmodelc"
+    for d, content in (
+        (stale_dir, stale_attn_mil),
+        (fresh_dir, fresh_einsum_mil),
+        (non_attn_dir, non_attn_conv_mil),
+        (mlp_dir, non_attn_mlp_classifier_mil),
+        (mf_dir, multifunction_mil),
+    ):
+        d.mkdir()
+        (d / "model.mil").write_text(content, encoding="utf-8")
+
+    sym_fresh = tmp_path / "bge_b1_s512_w8a16.mlmodelc"
+    sym_fresh.symlink_to(mf_dir.name)
+    sym_info = inspect_mil_attention_ops(sym_fresh)
+    assert sym_info is not None
+    assert sym_info["function_name"] == "bge_b1_s512"
+    assert sym_info["stale_matmul_attention"] is False
+
+    class _AllAneLib:
+        def get_plan(self, _p: bytes, _mode: int, a_p: object, g_p: object, c_p: object) -> int:
+            ctypes.cast(a_p, ctypes.POINTER(ctypes.c_int))[0] = 893
+            ctypes.cast(g_p, ctypes.POINTER(ctypes.c_int))[0] = 0
+            ctypes.cast(c_p, ctypes.POINTER(ctypes.c_int))[0] = 0
+            return 0
+
+        def get_plan_fn(self, _p: bytes, _fn: bytes, _mode: int, a_p: object, g_p: object, c_p: object) -> int:
+            ctypes.cast(a_p, ctypes.POINTER(ctypes.c_int))[0] = 893
+            ctypes.cast(g_p, ctypes.POINTER(ctypes.c_int))[0] = 0
+            ctypes.cast(c_p, ctypes.POINTER(ctypes.c_int))[0] = 0
+            return 0
+
+    # Stale bundle triggers warning despite 100% ANE (cpu=0, gpu=0); fresh & non-attention bundles stay silent
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        plans = inspect_ane_plans(
+            _AllAneLib(),
+            {
+                1: stale_dir,
+                2: fresh_dir,
+                3: non_attn_dir,
+                4: mlp_dir,
+                5: mf_dir,
+                6: mf_dir,
+            },
+            get_counts_symbol="get_plan",
+            get_counts_fn_symbol="get_plan_fn",
+            bucket_fn_names={1: None, 2: None, 3: None, 4: None, 5: "bge_b1_s512", 6: "bge_b2_s512"},
+            compute_mode=1,
+            warn_on_cpu_fallback=True,
+        )
+
+    assert plans[1] == {"ane_ops": 893, "gpu_ops": 0, "cpu_ops": 0, "mil_einsum_ops": 0, "mil_matmul_ops": 2}
+    assert plans[2] == {"ane_ops": 893, "gpu_ops": 0, "cpu_ops": 0, "mil_einsum_ops": 2, "mil_matmul_ops": 0}
+    assert plans[3] == {"ane_ops": 893, "gpu_ops": 0, "cpu_ops": 0, "mil_einsum_ops": 0, "mil_matmul_ops": 0}
+    assert plans[4] == {"ane_ops": 893, "gpu_ops": 0, "cpu_ops": 0, "mil_einsum_ops": 0, "mil_matmul_ops": 2}
+    assert plans[5] == {"ane_ops": 893, "gpu_ops": 0, "cpu_ops": 0, "mil_einsum_ops": 2, "mil_matmul_ops": 0}
+    assert plans[6] == {"ane_ops": 893, "gpu_ops": 0, "cpu_ops": 0, "mil_einsum_ops": 0, "mil_matmul_ops": 2}
+
+    rt_msgs = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(rt_msgs) == 2, f"Expected exactly 2 stale warnings (keys 1 and 6), got {rt_msgs}"
+    assert any("bge_b1_s512_fp16.mlmodelc" in m and "mil_einsum_ops=0" in m for m in rt_msgs)
+    assert any("bge_ane_w8a16.mlmodelc [bge_b2_s512]" in m and "mil_matmul_ops=2" in m for m in rt_msgs)
+
+    # Explicit warn_on_stale_matmul=False silences staleness warnings while preserving MIL counts
+    with warnings.catch_warnings(record=True) as silenced:
+        warnings.simplefilter("always")
+        plans_silent = inspect_ane_plans(
+            _AllAneLib(),
+            {1: stale_dir},
+            get_counts_symbol="get_plan",
+            warn_on_cpu_fallback=True,
+            warn_on_stale_matmul=False,
+        )
+    assert plans_silent[1]["mil_matmul_ops"] == 2
+    assert not [w for w in silenced if issubclass(w.category, RuntimeWarning)]
+
+    # warn_on_cpu_fallback=False + warn_on_stale_matmul=True still surfaces staleness warning
+    with warnings.catch_warnings(record=True) as explicit_on:
+        warnings.simplefilter("always")
+        _ = inspect_ane_plans(
+            _AllAneLib(),
+            {1: stale_dir},
+            get_counts_symbol="get_plan",
+            warn_on_cpu_fallback=False,
+            warn_on_stale_matmul=True,
+        )
+    assert len([w for w in explicit_on if issubclass(w.category, RuntimeWarning)]) == 1
+
+    # Mixed multifunction inspected with fn_name=None reports truthful mil_einsum_ops count (not hardcoded 0)
+    with warnings.catch_warnings(record=True) as mixed_caught:
+        warnings.simplefilter("always")
+        mixed_plans = inspect_ane_plans(
+            _AllAneLib(),
+            {1: mf_dir},
+            get_counts_symbol="get_plan",
+            warn_on_cpu_fallback=True,
+        )
+    assert mixed_plans[1]["mil_einsum_ops"] == 2
+    assert mixed_plans[1]["mil_matmul_ops"] == 2
+    mixed_rt = [str(w.message) for w in mixed_caught if issubclass(w.category, RuntimeWarning)]
+    assert len(mixed_rt) == 1 and "mil_einsum_ops=2" in mixed_rt[0] and "mil_matmul_ops=2" in mixed_rt[0]
+
+
+def test_mil_parser_ignores_comments_strings_func_attrs_and_handles_oserror_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fs-2gaz hardening: comments/strings/attrs before or inside funcs never desync MIL parsing; cache & OSError safe."""
+    import fast_shared.ane_plans as ane_plans_mod
+
+    tricky_mil = """program(1.3)
+[buildInfo = dict<string, string>({{"note", "func fake_in_str(unbalanced"}, {"ver", "1.0"}})]
+{
+    // func fake_in_line_comment(unbalanced
+    /* func fake_in_block_comment(unbalanced {
+       tensor<fp16, [1]> z = matmul(x = a, y = b);
+    */
+    func main<ios18>(tensor<fp16, [1, 384, 1, 128]> emb_sum)
+    [fnInfo = dict<string, string>({{"k", "v"}})]
+    {
+        /* tensor<fp16, [1]> bad1 = matmul(x = a, y = b);
+           tensor<fp16, [1]> bad2 = softmax(x = bad1);
+           tensor<fp16, [1]> bad3 = matmul(x = bad2, y = c); */
+        tensor<fp16, [1, 128, 1, 128]> qk = einsum(equation = eq1, values = (k, q))[name = string("qk")];
+        tensor<fp16, [1, 128, 1, 128]> sm = softmax(axis = ax, x = qk)[name = string("sm")];
+        tensor<fp16, [1, 32, 1, 128]> av = einsum(equation = eq2, values = (v, sm))[name = string("av")];
+    } -> (av);
+}
+"""
+    funcs = parse_mil_functions(tricky_mil)
+    assert list(funcs.keys()) == ["main"]
+    st = inspect_mil_text(tricky_mil)
+    assert st is not None
+    assert st["function_name"] == "main"
+    assert st["einsum_ops"] == 2
+    assert st["matmul_ops"] == 0
+    assert st["softmax_ops"] == 1
+    assert st["stale_matmul_attention"] is False
+
+    # Verify _parsed_cache prevents redundant parse_mil_functions calls when fn_name=None
+    bundle_dir = tmp_path / "cached_bundle.mlmodelc"
+    bundle_dir.mkdir()
+    (bundle_dir / "model.mil").write_text(tricky_mil, encoding="utf-8")
+    parse_calls = 0
+    orig_parse = ane_plans_mod.parse_mil_functions
+
+    def _counting_parse(txt: str) -> dict[str, str]:
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(txt)
+
+    monkeypatch.setattr(ane_plans_mod, "parse_mil_functions", _counting_parse)
+    cache: dict[Path, tuple[str, dict[str, str]]] = {}
+    info1 = inspect_mil_attention_ops(bundle_dir, _parsed_cache=cache)
+    info2 = inspect_mil_attention_ops(bundle_dir, _parsed_cache=cache)
+    assert info1 == info2 and info1 is not None and info1["einsum_ops"] == 2
+    assert parse_calls == 1, f"Expected single parse via _parsed_cache, got {parse_calls}"
+
+    # Verify symlink loop (ELOOP OSError on .mil path) returns None cleanly
+    loop_a = tmp_path / "loop_a.mil"
+    loop_b = tmp_path / "loop_b.mil"
+    loop_a.symlink_to(loop_b.name)
+    loop_b.symlink_to(loop_a.name)
+    assert inspect_mil_attention_ops(loop_a) is None

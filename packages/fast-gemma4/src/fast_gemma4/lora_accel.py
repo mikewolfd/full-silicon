@@ -35,6 +35,7 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
+from fast_shared.chunked_head import barron_cross_entropy_f32
 from fast_shared.hw_check import host_phys_memory_gib
 
 MASK_NEG_VAL: float = -float("inf")
@@ -45,14 +46,39 @@ MASK_NEG_VAL: float = -float("inf")
 # ---------------------------------------------------------------------------
 
 
+def _apply_softcap_shapeless_f32(x: mx.array, softcap_f32: mx.array) -> mx.array:
+    """Shapeless-safe softcap guard: `softcap_f32 <= 0` cleanly bypasses softcap without divide-by-zero."""
+    zero_f = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
+    one_f = mx.array(1.0, dtype=mx.float32)  # guard: allow-fp32
+    use_cap = softcap_f32 > zero_f
+    safe_cap = mx.where(use_cap, softcap_f32, one_f)
+    return mx.where(use_cap, mx.tanh(x / safe_cap) * safe_cap, x)
+
+
+def _weighted_barron_ce_f32(
+    logits_f32: mx.array,
+    targets: mx.array,
+    weights_f32: mx.array,
+    softcap_f32: mx.array | None = None,
+) -> mx.array:
+    """Shapeless-safe weighted Barron Eq. (6) CE sum with pre-softcap zero-weight `NaN`/`-inf` & target protection."""
+    zero_f = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
+    active = weights_f32 != zero_f
+    x_safe = mx.where(active[..., None], logits_f32, zero_f)
+    if softcap_f32 is not None:
+        x_safe = _apply_softcap_shapeless_f32(x_safe, softcap_f32)
+    y_safe = mx.where(active, targets.astype(mx.int32), mx.zeros_like(targets, dtype=mx.int32))
+    nll = barron_cross_entropy_f32(x_safe, y_safe, reduction="none")
+    return mx.sum(mx.where(active, nll * weights_f32, zero_f))
+
+
 @partial(mx.compile, shapeless=True)
 def compiled_softcap_ce_sum(
     logits: mx.array, targets: mx.array, softcap_f32: mx.array
 ) -> mx.array:
-    """Fused BF16->FP32 tanh softcap + cross-entropy sum (keeps FP32 logits in registers)."""
-    x = logits.astype(mx.float32)
-    x = mx.tanh(x / softcap_f32) * softcap_f32
-    return nn.losses.cross_entropy(x, targets, reduction="sum")
+    """Fused BF16->FP32 tanh softcap + Barron Eq. (6) cross-entropy sum (shapeless & Maaz `-inf` safe)."""
+    x = _apply_softcap_shapeless_f32(logits.astype(mx.float32), softcap_f32)  # guard: allow-fp32
+    return barron_cross_entropy_f32(x, targets, reduction="sum")
 
 
 @partial(mx.compile, shapeless=True)
@@ -62,26 +88,22 @@ def compiled_softcap_ce_weighted(
     weights_f32: mx.array,
     softcap_f32: mx.array,
 ) -> mx.array:
-    """Fused BF16->FP32 tanh softcap + weighted cross-entropy sum."""
-    x = logits.astype(mx.float32)
-    x = mx.tanh(x / softcap_f32) * softcap_f32
-    nll = nn.losses.cross_entropy(x, targets, reduction="none")
-    return (nll * weights_f32).sum()
+    """Fused BF16->FP32 tanh softcap + weighted Barron Eq. (6) cross-entropy sum."""
+    return _weighted_barron_ce_f32(logits.astype(mx.float32), targets, weights_f32, softcap_f32=softcap_f32)  # guard: allow-fp32
 
 
 @partial(mx.compile, shapeless=True)
 def compiled_ce_sum(logits: mx.array, targets: mx.array) -> mx.array:
-    """Fused BF16->FP32 cross-entropy sum without softcap."""
-    return nn.losses.cross_entropy(logits.astype(mx.float32), targets, reduction="sum")
+    """Fused BF16->FP32 Barron Eq. (6) cross-entropy sum without softcap."""
+    return barron_cross_entropy_f32(logits.astype(mx.float32), targets, reduction="sum")  # guard: allow-fp32
 
 
 @partial(mx.compile, shapeless=True)
 def compiled_ce_weighted(
     logits: mx.array, targets: mx.array, weights_f32: mx.array
 ) -> mx.array:
-    """Fused BF16->FP32 weighted cross-entropy sum without softcap."""
-    nll = nn.losses.cross_entropy(logits.astype(mx.float32), targets, reduction="none")
-    return (nll * weights_f32).sum()
+    """Fused BF16->FP32 weighted Barron Eq. (6) cross-entropy sum without softcap."""
+    return _weighted_barron_ce_f32(logits.astype(mx.float32), targets, weights_f32)  # guard: allow-fp32
 
 
 def _uncompiled_softcap_ce(
@@ -91,13 +113,14 @@ def _uncompiled_softcap_ce(
     softcap: float | None,
     weights_f32: mx.array | None,
 ) -> mx.array:
-    x = logits.astype(mx.float32)
-    if softcap is not None:
-        cap = float(softcap)
-        x = mx.tanh(x / cap) * cap
+    x = logits.astype(mx.float32)  # guard: allow-fp32
+    use_cap = softcap is not None and float(softcap) > 0.0
+    cap_mx = mx.array(float(softcap), dtype=mx.float32) if use_cap else None  # guard: allow-fp32
     if weights_f32 is not None:
-        return (nn.losses.cross_entropy(x, targets, reduction="none") * weights_f32).sum()
-    return nn.losses.cross_entropy(x, targets, reduction="sum")
+        return _weighted_barron_ce_f32(x, targets, weights_f32, softcap_f32=cap_mx)
+    if cap_mx is not None:
+        x = mx.tanh(x / cap_mx) * cap_mx
+    return barron_cross_entropy_f32(x, targets, reduction="sum")
 
 
 def chunked_softcap_ce_loss(
@@ -131,7 +154,8 @@ def chunked_softcap_ce_loss(
     from fast_shared.chunked_head import _is_lora_wrapped_head, chunked_ce_loss
 
     if _is_lora_wrapped_head(lm_head_fn):
-        softcap_arr = mx.array(float(softcap), dtype=mx.float32) if softcap is not None else None  # guard: allow-fp32
+        use_cap = softcap is not None and float(softcap) > 0.0
+        softcap_arr = mx.array(float(softcap), dtype=mx.float32) if use_cap else None  # guard: allow-fp32
         chunk_losses: list[mx.array] = []
         for c0 in range(0, n_tot_ans, chunk_size):
             c1 = min(n_tot_ans, c0 + chunk_size)
@@ -828,6 +852,10 @@ def run_frozen_prefix_packed(
 
     return h, masks, intermediates, pli_list, rope_tables
 
+
+# ---------------------------------------------------------------------------
+# P1.8 / fs-vomi: Exact 3-Action H-Treeverse ({KEEP, CKPT, DROP}) Planner & Executor
+# ---------------------------------------------------------------------------
 
 DECIMAL_UMA_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
 DEFAULT_UMA_POLICY_FRAC: float = 0.78
@@ -3090,7 +3118,17 @@ def run_shared_prefix_grad_accum_step(
     uma_policy_frac: float = DEFAULT_UMA_POLICY_FRAC,
     htreeverse_budget_gb: float | None = None,
 ) -> tuple[float, Any, list[float]]:
-    """Compute exact accumulated loss & LoRA gradients over ``K`` suffix micro-batches sharing ``sys_ids``."""
+    """Compute exact accumulated loss & LoRA gradients over ``K`` suffix micro-batches sharing ``sys_ids``.
+
+    Uses:
+      - Single-graph ``nn.value_and_grad`` when ``len(suffix_bins) == 1`` (zero second prefix forward).
+      - Exact two-stage VJP when ``len(suffix_bins) > 1`` so peak activation memory stays ``O(1)``
+        in ``grad_accum`` while ``sys_ids`` executes only once through storing layers ``0..last_storing``.
+      - Active-token checkpoint gating (`fs-vomi`): gates suffix checkpointing strictly on
+        ``sb.bin_suffix_tokens`` (not detached/frozen ``sys_len + sb.bin_suffix_tokens``), with
+        optional 3-action ``H-Treeverse`` scheduling when ``use_htreeverse=True`` or
+        ``htreeverse_budget_gb`` is provided.
+    """
     k_bins = len(suffix_bins)
     if k_bins == 0:
         raise ValueError("suffix_bins must be non-empty")
@@ -3540,3 +3578,4 @@ def build_shared_prefix_packed_groups(
     for ch in chunks:
         ordered.extend(ch)
     return ordered
+

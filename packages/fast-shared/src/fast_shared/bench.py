@@ -1757,9 +1757,14 @@ def check_system_quiescence(
     agx_settle_sec: float | None = None,
     agx_settle_interval_sec: float = 0.5,
 ) -> list[str]:
-    """Return active GPU/CPU contention warning lines from `ps aux` and AGXAccelerator GPU utilization."""
+    """Return active GPU/CPU contention warning lines from `ps aux` and AGXAccelerator GPU utilization.
 
-
+    Aligns routine desktop WindowServer (`< 80%`), idle browser helpers (`< 15%`),
+    and idle Electron/IDE UI helpers (`<= 60%`) with `fast-worker` Row-61 quiescence
+    while keeping sustained AGX GPU utilization (`>= 5%`) and real compute/indexing/
+    compiler contenders fail-closed. When using live IORegistry AGX readings, polls up
+    to `agx_settle_sec` (default `5.0s`) for brief post-job/compositor decay.
+    """
     out = subprocess.check_output(["ps", "aux"], text=True, stderr=subprocess.DEVNULL)
     self_pids = frozenset({os.getpid(), os.getppid()})
     warnings: list[str] = []
@@ -2755,7 +2760,7 @@ def read_host_swap_used_mib() -> float:
 
 
 class InsufficientUmaHeadroomError(RuntimeError):
-    """Raised when post-lock host available unified memory is below `min_free_mem_gib`"""
+    """Raised when post-lock host available unified memory is below `min_free_mem_gib` (`fs-1u5t`)."""
 
     def __init__(
         self,
@@ -2817,9 +2822,12 @@ def check_uma_headroom(
     lock_path: str | Path = "",
     reader: Callable[[], float | None] | None = None,
 ) -> float | None:
-    """Verify host available unified memory meets `min_free_mem_gib` before multi-GB loads."""
+    """Verify host available unified memory meets `min_free_mem_gib` before multi-GB loads (`fs-1u5t`).
 
-
+    Returns measured available GiB (or `None` when `min_free_mem_gib == 0.0` or the OS probe is
+    unavailable). Raises `InsufficientUmaHeadroomError` with actionable remediation details when
+    available host memory is strictly below `min_free_mem_gib`.
+    """
     req = _validate_min_free_mem_gib(min_free_mem_gib)
     assert req is not None
     if req <= 0.0:
@@ -2933,8 +2941,13 @@ def is_gpu_lock_inherited(lock_path: str | Path | None = None) -> bool:
 
 
 class SwapWindowInfo(dict[str, Any]):
-    """Live telemetry mapping returned by `locked_swap_window`"""
+    """Live telemetry mapping returned by `locked_swap_window` (`fs-mdwd`, `fs-1u5t`).
 
+    Serializing (`json.dumps(info)`, `dict(info)`, `{**info}`, `info.copy()`, `info.items()`,
+    `info.snapshot()`) or reading live fields (`hold_s`, `swap_end_mib`, `swap_delta_mib`)
+    inside the `with` block automatically refreshes from the live system so receipts serialized
+    before `__exit__` never silently record stale `hold_s=0.0, swap_delta_mib=0.0`.
+    """
 
     def __init__(
         self,
@@ -3072,7 +3085,7 @@ def locked_swap_window(
     min_free_mem_gib: float | None = None,
     free_mem_reader: Callable[[], float | None] | None = None,
 ) -> Iterator[SwapWindowInfo]:
-
+    """Acquire exclusive `flock` FIRST (or honor inherited ancestor lock), enforce optional `min_free_mem_gib` UMA headroom, then sample post-lock `swap_start_mib` (`fs-wvqg`, `fs-mdwd`, `fs-1u5t`)."""
     import fcntl
 
     req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
@@ -3144,7 +3157,7 @@ def optional_locked_swap_window(
     min_free_mem_gib: float | None = None,
     free_mem_reader: Callable[[], float | None] | None = None,
 ) -> Iterator[SwapWindowInfo | None]:
-    """Wrap a workload in `locked_swap_window` when `lock_path` is provided, else enforce optional UMA headroom with zero lock overhead."""
+    """Wrap a workload in `locked_swap_window` when `lock_path` is provided, else enforce optional UMA headroom with zero lock overhead (`fs-1u5t`)."""
     req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
     if lock_path is None or not str(lock_path).strip():
         if req_min_free is not None and req_min_free > 0.0:

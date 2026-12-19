@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for two-level soft-label temperature calibration (Part A)."""
+"""Pure-CPU unit tests for two-level soft-label temperature calibration (fs-mh9c Part A)."""
 
 from __future__ import annotations
 
@@ -173,7 +173,7 @@ def test_fit_two_level_temperature_cross_type_ece_and_zero_rank_flips() -> None:
     )
     assert flips == 0
 
-
+    # Macro cross-type ECE cut > 50% vs 1-scalar baseline
     ece_1s_by_type = []
     ece_2l_by_type = []
     for tau in ("noul", "choice", "score"):

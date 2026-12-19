@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests for PrefixTree.rollback_keys delegation & zero-orphan invariant."""
+"""Pure-CPU regression tests for `fs-yme4`: PrefixTree.rollback_keys delegation & zero-orphan invariant."""
 
 from __future__ import annotations
 
@@ -126,7 +126,12 @@ def test_genrm_attach_snapshot_budget_failure_rolls_back_zero_orphans_cpu() -> N
     one_plus_kv_budget = (kv_bytes + snap_bytes) + kv_bytes + (snap_bytes // 2)
     tree_partial = DecisionPrefixTree(chunk_tokens=64, byte_budget=one_plus_kv_budget, admission_min_hits=1)
     got_partial = score_next_token_logprobs_mlx(
-        eng, [seq], cands, prefix_tree=tree_partial, compress_gdn_prefix_int8=False
+        eng,
+        [seq],
+        cands,
+        prefix_tree=tree_partial,
+        compress_gdn_prefix_int8=False,
+        prefix_snapshot_stride=1,
     )
     assert max(abs(a - b) for a, b in zip(ref_probs[0], got_partial[0], strict=True)) == 0.0
     assert tree_partial.node_count == 1
@@ -177,6 +182,7 @@ def test_genrm_repeated_b16_b32_rollbacks_and_evictions_zero_orphans_cpu(batch_s
         batch_size=batch_size,
         prefix_tree=tight_tree,
         prefix_profile="interactive",
+        prefix_snapshot_stride=1,
     ) as scorer:
         for _round in range(2):
             got_scores = scorer.score_ragtruth_faithfulness(items)

@@ -1,4 +1,4 @@
-"""CPU unit tests for OCR escalation router (`min_window_margin` + opt-in `word_disagree`)."""
+"""CPU unit tests for `fs-iz0d` OCR escalation router (`min_window_margin` + opt-in `word_disagree`)."""
 
 from __future__ import annotations
 

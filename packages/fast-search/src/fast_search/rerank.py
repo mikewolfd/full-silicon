@@ -1,7 +1,6 @@
 """Pure-Python duck-typed candidate rerank fusion (`LayaRerankFusion`, `build_rerank_noul_qdef`, `format_candidate_concept_summary`)."""
 
 from __future__ import annotations
-from typing import Literal
 
 from collections.abc import Callable, Mapping, Sequence
 import math

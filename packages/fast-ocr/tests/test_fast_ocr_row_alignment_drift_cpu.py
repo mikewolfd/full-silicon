@@ -1,4 +1,4 @@
-"""CPU unit tests for row-alignment drift detection and engine metadata flags."""
+"""CPU unit tests for fs-oexw row-alignment drift detection and engine metadata flags."""
 
 from __future__ import annotations
 

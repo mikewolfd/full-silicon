@@ -1,5 +1,7 @@
-
-
+"""Pure-CPU regression tests for fs-jo23 (DtACI B=1 clip, BatchMVP higher quantile,
+_FastWeightedScoreWindow push_batch B > window_size) and fs-ug22 (BatchGCP capped
+sublinear regularization and high-accuracy aps_det/raps_det non-collapsing score scale).
+"""
 
 from __future__ import annotations
 
@@ -94,7 +96,7 @@ def _run_live_dtaci_b1(
 
 
 # ---------------------------------------------------------------------------
-
+# 1. fs-jo23 Part A: B=1 DtACI [-1.0, 1.0] Expert Clip
 # ---------------------------------------------------------------------------
 
 
@@ -133,8 +135,8 @@ def test_fs_jo23_part_a_dtaci_b1_clip_neg1_drift_and_stationary_cpu() -> None:
     )
 
     # 3. Stationary stream (multi-seed average over 20 x 300 = 6000 steps):
-
-
+    # - On default gammas, removing the upward [0,1] bias eliminates stationary over-miscoverage (no degradation <= 0.2 pp).
+    # - On standard Gibbs & Candes gammas (0.005..0.08), absolute stationary change <= 0.2 pp.
     old_stat_def, new_stat_def = [], []
     old_stat_gc, new_stat_gc = [], []
     gc_gammas = (0.005, 0.01, 0.02, 0.04, 0.08)
@@ -177,7 +179,7 @@ def test_fs_jo23_part_a_dtaci_b1_clip_neg1_drift_and_stationary_cpu() -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# 2. fs-jo23 Part B: BatchMVP method="higher" Order-Statistic Quantiles
 # ---------------------------------------------------------------------------
 
 
@@ -355,7 +357,7 @@ def test_fs_jo23_part_b_batch_mvp_higher_quantile_and_downward_shift_cpu() -> No
 
 
 # ---------------------------------------------------------------------------
-
+# 3. fs-jo23 Part C: _FastWeightedScoreWindow.push_batch When b_sz > window_size
 # ---------------------------------------------------------------------------
 
 
@@ -421,7 +423,7 @@ def test_fs_jo23_part_c_push_batch_exceeding_window_size_preserves_mass_cpu() ->
 
 
 # ---------------------------------------------------------------------------
-
+# 4. fs-jo23 RIND Hard-Kill Guards (R1, R2, K1b, K2)
 # ---------------------------------------------------------------------------
 
 
@@ -464,7 +466,7 @@ def test_fs_jo23_rind_hard_kills_preserved_cpu() -> None:
 
 
 # ---------------------------------------------------------------------------
-
+# 5. fs-ug22: Rare-Group >= +20 pp Lift, 95%-Acc aps_det/raps_det 2x2, d=10 n=80 Guard
 # ---------------------------------------------------------------------------
 
 

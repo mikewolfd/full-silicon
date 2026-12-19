@@ -153,7 +153,32 @@ def compute_adaptive_max_pixels(
     min_scale: float = 0.25,
     low_confidence_escape: bool = False,
 ) -> int:
-    'Compute a lossless `max_pixels` cap for `build_qwen_vision_inputs` from ANE `median_line_height`.'
+    """Compute a lossless `max_pixels` cap for `build_qwen_vision_inputs` from ANE `median_line_height`.
+
+    Standard pages are capped at `standard_max_pixels` (`3.15M` px = `1.873x` faster `olmOCR-bench`
+    and `-1.94 GB` peak memory with zero accuracy loss). `"tiny_font_scan"` pages are capped at
+    `tiny_font_max_pixels` (`8.39M` px, `fs-1qor`), preventing quadratic ViT blow-up and OOD RoPE
+    degradation on 12–48 MP smartphone photos (`+2.25 pp` across 10 >10 MP photos, `+3.02 pp` on
+    24–36 MP photos, `1.90x` faster wall, `-1.21 GiB` peak Metal VRAM, `0.00 pp` delta on
+    `olmOCR` tiny-font pages).
+
+    Pages with `"low_vision_confidence"` but without `"tiny_font_scan"` take the flat standard cap, whatever other
+    reasons they carry (`"multi_column_table"`, `"formula_or_math"`, ...). This is an owner decision of 2026-11-28, taken
+    with the full output head, on the 76 H1 escape pages above 3.15M px:
+    - criteria 1-3 passed: `olmOCR(42)` `1.84x` faster, `+2` olmOCR tests net, and no suite down more than 0.01;
+    - one old scan loses 1 of its 6 tests;
+    - the capped pages' MLX peak drops `4.6 -> 2.4 GB`;
+    - criterion 4 (peak footprint lower) failed as written, because the worst-case page is unchanged; the owner accepted.
+    Most of those pages are handwriting and phone photos with 168-491 px lines, where the 16.78M escape bought nothing.
+    The rule also reaches pages outside that set: in the confirming pass two of 13 CJK pages moved (`0.928 -> 0.927`,
+    `0.965 -> 0.955`), and the CJK mean went `0.6963 -> 0.6955`; the owner kept the rule for them too.
+    `low_confidence_escape=True` restores the old 16.78M bypass.
+
+    Sideways pre-passes (`inferred_rotation_cw % 180 == 90`) measure `median_line_height` along raw text line length
+    rather than font height, and dense multi-column financial tables (`>= 50` lines, `>= 4` columns) require the
+    standard `3.15M` px budget (~3,000 visual tokens) to avoid blurring dense digits/surnames; both take the flat
+    `eff_cap` without shrinking toward `min_max_pixels` and without escaping to `16.78M`.
+    """
     w, h = int(image_size[0]), int(image_size[1])
     if w <= 0 or h <= 0 or analysis is None:
         return int(default_max_pixels)

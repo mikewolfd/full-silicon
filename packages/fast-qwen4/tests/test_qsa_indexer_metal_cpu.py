@@ -1,4 +1,4 @@
-"""Pure-CPU contract & fallback tests for `fast_qwen4._qsa_indexer_metal` and `qsa.py` wiring."""
+"""Pure-CPU contract & fallback tests for `fast_qwen4._qsa_indexer_metal` (`fs-ojyr`) and `qsa.py` wiring."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def _cpu_device():
 def test_should_use_qsa_indexer_score_metal_gate_boundaries_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify exact `(B, H=4, T, D=128)` and `N>=1024` dispatch boundaries for."""
+    """Verify exact `(B, H=4, T, D=128)` and `N>=1024` dispatch boundaries for `fs-ojyr`."""
     q_ok = mx.zeros((1, 4, 32, 128), dtype=mx.bfloat16)
     k_ok = mx.zeros((1, 1024, 128), dtype=mx.bfloat16)
 
@@ -103,7 +103,7 @@ def test_fused_qsa_indexer_score_cpu_fallback_and_select_wiring_cpu() -> None:
 
 
 def test_fused_qsa_indexer_select_topk_chunked_and_streaming_parity_cpu() -> None:
-    """Verify Part A chunked `T_c` + causal skip + AttnEx streaming Top-K matches exact reference."""
+    """Verify `fs-1wj2` Part A chunked `T_c` + causal skip + AttnEx streaming Top-K matches exact reference."""
     q = (mx.random.normal((2, 4, 40, 128)) * 0.4).astype(mx.bfloat16)
     k = (mx.random.normal((2, 64, 128)) * 0.4).astype(mx.bfloat16)
     comp = mx.array(

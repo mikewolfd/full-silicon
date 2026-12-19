@@ -1,5 +1,24 @@
+"""Pure-CPU unit & HTTP integration tests for ticket `fs-ck9l`:
 
+Part A:
+  1. Top-level pure-CPU/lazy exports in `fast_shared` (`recommended_safe_wired_limit_bytes`,
+     `get_active_mlx_cache_limit_mb`, `set_active_mlx_cache_limit_mb`, `AgxTelemetryWindow`,
+     `read_agx_performance_stats`) with zero eager MLX import and `-B -I -S` stdlib cleanliness.
+  2. Safe `wired_limit` wiring in `server.py` (`ManagedHTTPServer`, `EmbeddingHTTPServer`,
+     `UnifiedOpenAIServer`) and `rolling_server.py` (`RollingChatHTTPServer`) routing through
+     `recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes)` across 24/36/48 GiB profiles,
+     explicit `use_wired_limit=False` bypass, and graceful non-macOS / no-MLX fallback.
 
+Part B:
+  1. `DELETE /v1/sessions/{session_id}` (with `?evict=true|false`, fail-closed `400` validation,
+     and idempotent unknown-session `200`) across `make_chat_handler`, `make_unified_handler`
+     (per-model `?model=` and all-models), and `make_rolling_chat_handler`, reclaiming single-session
+     RAM/SSD + `SessionSuffixTree` state while preserving shared multi-session prefixes and SALT
+     `_pinned_entries`.
+  2. PII-free `prefix_disk` stats (strictly stripping `root_dir` / paths) and zero-sudo
+     `agx_telemetry` snapshot (`device_utilization_pct`, `recovery_count`, `agx_trace_code_version`)
+     in `/health`, plus optional `prefix_disk_dir` / `prefix_disk_budget_mb` config forwarding.
+"""
 
 from __future__ import annotations
 

@@ -36,6 +36,9 @@ class GrammarHelper(_BaseGrammarHelper):
         separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = False,
         unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
+        budget_full_vocab: bool = False,
         _allow_ws_guard_when_fixed: bool = False,
     ) -> dict[str, Any]:
         if bool(canon_bpe_tier_a):
@@ -50,6 +53,9 @@ class GrammarHelper(_BaseGrammarHelper):
             separators=separators if separators is not None else ((",", ": ") if whitespace_flexible is None else (",", ":")),
             canon_bpe_tier_a=False,
             unordered_object_keys=unordered_object_keys,
+            max_tokens=max_tokens,
+            finite_set_trie=finite_set_trie,
+            budget_full_vocab=budget_full_vocab,
         )
 
     def __init__(
@@ -64,6 +70,9 @@ class GrammarHelper(_BaseGrammarHelper):
         separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = False,
         unordered_object_keys: bool = False,
+        max_tokens: int | None = None,
+        finite_set_trie: bool = False,
+        budget_full_vocab: bool = False,
     ) -> None:
         if bool(canon_bpe_tier_a):
             raise ValueError("canon_bpe_tier_a=True is strictly Gemma-4-only (Row 190); unsupported by fast-gpt-oss")
@@ -77,6 +86,9 @@ class GrammarHelper(_BaseGrammarHelper):
             eos_token_id=eos_token_id,
             canon_bpe_tier_a=False,
             unordered_object_keys=unordered_object_keys,
+            max_tokens=max_tokens,
+            finite_set_trie=finite_set_trie,
+            budget_full_vocab=budget_full_vocab,
         )
 
 

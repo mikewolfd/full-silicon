@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import contextlib
 from functools import partial
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import platform
@@ -180,7 +182,12 @@ def encode_kev_questions(
     max_branch_tokens: int = 2048,
     prompt_first: bool = False,
 ) -> tuple[list[int], list[dict[str, Any]]]:
-    'Pure-Python Kev question encoder (zero MLX weight load; single source of truth).'
+    """Pure-Python Kev question encoder (zero MLX weight load; single source of truth).
+
+    When ``prompt_first=True`` (opt-in shared-prefix mode, ``fs-xzgh``), hoists the common
+    question instruction prefix ahead of ``[STATE]`` so same-prompt / different-file batches
+    share their prompt tokens in PrefixTree / LCP prefill while preserving exact pointer offsets.
+    """
     if special_ids is None:
         s_ids = resolve_kev_special_ids(tok)
     else:
@@ -437,6 +444,387 @@ def _get_gdn_kernels_mod() -> Any:
     return _GDN_KERNELS_MOD
 
 
+def _validate_pointer_gather_index(idx: Any, seq_len: int | None, *, name: str) -> int:
+    """Validate one pointer gather index against LC2ICore Theorem E2 (`0 <= idx < L`, non-bool int)."""
+    if isinstance(idx, bool) or not isinstance(idx, numbers.Integral):
+        bound_desc = f" in [0, {seq_len})" if seq_len is not None else " >= 0"
+        raise ValueError(f"{name} must be a non-bool integer{bound_desc}, got {idx!r} ({type(idx).__name__})")
+    val = int(idx)
+    if val < 0:
+        hi_desc = f" and < {seq_len}" if seq_len is not None else ""
+        raise ValueError(f"{name} must be >= 0{hi_desc}, got {val}")
+    if seq_len is not None and val >= seq_len:
+        raise ValueError(
+            f"{name} out of bounds for seq_len={seq_len}: got {val} (expected 0 <= idx < {seq_len})"
+        )
+    return val
+
+
+def _validate_pointer_gather_indices(
+    decide_indices: Sequence[Any],
+    opts_list: Sequence[Sequence[Any]],
+    seq_len: int | None,
+) -> tuple[list[int], list[list[int]]]:
+    """Fail-closed validation of `decide_indices` and `opts_list` (permits unsorted/duplicate valid indices)."""
+    if len(decide_indices) != len(opts_list):
+        raise ValueError(
+            f"decide_indices length ({len(decide_indices)}) must match opts_list length ({len(opts_list)})"
+        )
+    if seq_len is not None and seq_len < 0:
+        raise ValueError(f"seq_len must be non-negative, got {seq_len}")
+    valid_decs: list[int] = []
+    valid_opts: list[list[int]] = []
+    for ri, (dec_raw, opts_raw) in enumerate(zip(decide_indices, opts_list)):
+        valid_decs.append(_validate_pointer_gather_index(dec_raw, seq_len, name=f"decide_indices[{ri}]"))
+        row_opts = [
+            _validate_pointer_gather_index(opt_raw, seq_len, name=f"opts_list[{ri}][{oi}]")
+            for oi, opt_raw in enumerate(opts_raw)
+        ]
+        valid_opts.append(row_opts)
+    return valid_decs, valid_opts
+
+
+def _validate_branch_rows_gather_indices(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[list[int], list[list[int]]]:
+    """Validate each branch row's `decide` and `opts` against its unpadded `len(row['ids'])`."""
+    valid_decs: list[int] = []
+    valid_opts: list[list[int]] = []
+    for ri, r in enumerate(rows):
+        br_len = len(r["ids"])
+        valid_decs.append(_validate_pointer_gather_index(r["decide"], br_len, name=f"rows[{ri}]['decide']"))
+        valid_opts.append(
+            [
+                _validate_pointer_gather_index(opt_raw, br_len, name=f"rows[{ri}]['opts'][{oi}]")
+                for oi, opt_raw in enumerate(r["opts"])
+            ]
+        )
+    return valid_decs, valid_opts
+
+
+def _snapshot_kev_gdn_layers(
+    mx: Any,
+    cache: Sequence[Any],
+    linear_layer_indices: Sequence[int],
+    *,
+    compress_int8: bool,
+    row_slice: slice | None = None,
+) -> tuple[tuple[Any, ...], tuple[Any, ...], list[Any]]:
+    """Capture GDN conv + recurrent prefix snapshots without mutating live cache state.
+
+    Mirrors `fs-bpws` (`genrm.py`) and `fs-qwk2` (`gdn_layer_state_mode`):
+    - Already-quantized `state_mode == "int8_ef4"` entries are snapshotted zero-copy via
+      `_raw_rec_snapshot()` (0 calls to `.rec_state` FP32 getter) into `(b"int8_ef4", q_c, s_c, ef_c)`.
+    - Dense FP32/BF16 entries preserve Layer 0 (`gdn_layer_state_mode("int8_ef4", l_idx) == "fp32"`)
+      losslessly, and compress non-L0 4D `Dk % 32 == 0` tensors using canonical Model-I
+      `quantize_gdn_state_ef4` into `(b"int8_ef4", q_c, s_c, ef_c)` when `compress_int8=True`.
+    - Live `cache[l_idx].rec_state` is never overwritten during snapshot capture.
+    """
+    conv_list: list[Any] = []
+    rec_list: list[Any] = []
+    eval_tensors: list[Any] = []
+    gk_mod: Any | None = None
+    mx_array_type = getattr(mx, "array", None)
+    has_mx_array_type = isinstance(mx_array_type, type)
+
+    def _slice_row(arr: Any) -> Any:
+        return arr[row_slice] if row_slice is not None else arr
+
+    for l_idx in linear_layer_indices:
+        entry = cache[l_idx]
+        conv_raw = entry.conv_state
+        if conv_raw is None:
+            conv_list.append(None)
+        else:
+            cv = mx.contiguous(_slice_row(conv_raw))
+            eval_tensors.append(cv)
+            conv_list.append(cv)
+
+        state_mode = getattr(entry, "state_mode", None)
+        raw_snap_fn = getattr(entry, "_raw_rec_snapshot", None)
+
+        if state_mode == "int8_ef4":
+            if callable(raw_snap_fn):
+                raw_snap = raw_snap_fn()
+                if raw_snap is None:
+                    rec_list.append(None)
+                    continue
+                if (
+                    isinstance(raw_snap, tuple)
+                    and len(raw_snap) >= 2
+                    and raw_snap[0] is not None
+                    and raw_snap[1] is not None
+                ):
+                    q_c = mx.contiguous(_slice_row(raw_snap[0]))
+                    s_c = mx.contiguous(_slice_row(raw_snap[1]))
+                    ef_raw = raw_snap[2] if len(raw_snap) >= 3 else None
+                    ef_c = mx.contiguous(_slice_row(ef_raw)) if ef_raw is not None else None
+                    eval_tensors.extend((q_c, s_c) if ef_c is None else (q_c, s_c, ef_c))
+                    rec_list.append((b"int8_ef4", q_c, s_c, ef_c))
+                    continue
+                if isinstance(raw_snap, tuple):
+                    rec_list.append(None)
+                    continue
+                rc = mx.contiguous(_slice_row(raw_snap))
+                eval_tensors.append(rc)
+                rec_list.append(rc)
+                continue
+            rec_codes = getattr(entry, "rec_codes", None)
+            rec_scales = getattr(entry, "rec_scales", None)
+            if rec_codes is not None and rec_scales is not None:
+                rec_ef = getattr(entry, "rec_ef", None)
+                q_c = mx.contiguous(_slice_row(rec_codes))
+                s_c = mx.contiguous(_slice_row(rec_scales))
+                ef_c = mx.contiguous(_slice_row(rec_ef)) if rec_ef is not None else None
+                eval_tensors.extend((q_c, s_c) if ef_c is None else (q_c, s_c, ef_c))
+                rec_list.append((b"int8_ef4", q_c, s_c, ef_c))
+                continue
+
+        if state_mode == "int8_blk32":
+            if callable(raw_snap_fn):
+                raw_blk = raw_snap_fn()
+                if raw_blk is None:
+                    rec_list.append(None)
+                    continue
+                if (
+                    isinstance(raw_blk, tuple)
+                    and len(raw_blk) >= 2
+                    and raw_blk[0] is not None
+                    and raw_blk[1] is not None
+                ):
+                    q_src = _slice_row(raw_blk[0])
+                    s_src = _slice_row(raw_blk[1])
+                    if compress_int8:
+                        q_c = mx.contiguous(q_src)
+                        s_c = mx.contiguous(s_src)
+                        eval_tensors.extend((q_c, s_c))
+                        rec_list.append((q_c, s_c, mx.float32))
+                        continue
+                    if gk_mod is None:
+                        gk_mod = _get_gdn_kernels_mod()
+                    rc = mx.contiguous(gk_mod.dequantize_gdn_state((q_src, s_src), dtype=mx.float32))
+                    eval_tensors.append(rc)
+                    rec_list.append(rc)
+                    continue
+                if isinstance(raw_blk, tuple):
+                    rec_list.append(None)
+                    continue
+            elif compress_int8:
+                rec_codes = getattr(entry, "rec_codes", None)
+                rec_scales = getattr(entry, "rec_scales", None)
+                if rec_codes is not None and rec_scales is not None:
+                    q_c = mx.contiguous(_slice_row(rec_codes))
+                    s_c = mx.contiguous(_slice_row(rec_scales))
+                    eval_tensors.extend((q_c, s_c))
+                    rec_list.append((q_c, s_c, mx.float32))
+                    continue
+
+        rs = entry.rec_state
+        if rs is None:
+            rec_list.append(None)
+            continue
+
+        rs_src = _slice_row(rs)
+        if (
+            compress_int8
+            and has_mx_array_type
+            and isinstance(rs_src, mx_array_type)
+            and rs_src.ndim == 4
+            and int(rs_src.shape[-1]) >= 32
+            and int(rs_src.shape[-1]) % 32 == 0
+        ):
+            if gk_mod is None:
+                gk_mod = _get_gdn_kernels_mod()
+            if gk_mod.gdn_layer_state_mode("int8_ef4", l_idx) == "int8_ef4":
+                q_c, s_c, ef_c = gk_mod.quantize_gdn_state_ef4(rs_src)
+                q_c = mx.contiguous(q_c)
+                s_c = mx.contiguous(s_c)
+                ef_c = mx.contiguous(ef_c)
+                eval_tensors.extend((q_c, s_c, ef_c))
+                rec_list.append((b"int8_ef4", q_c, s_c, ef_c))
+                continue
+
+        rc = mx.contiguous(rs_src)
+        eval_tensors.append(rc)
+        rec_list.append(rc)
+
+    return tuple(conv_list), tuple(rec_list), eval_tensors
+
+
+def _restore_kev_gdn_layers(
+    mx: Any,
+    cache: Sequence[Any],
+    linear_layer_indices: Sequence[int],
+    snapshot: tuple[Sequence[Any], Sequence[Any]],
+) -> None:
+    """Restore GDN conv + recurrent states from a `PrefixTree` snapshot.
+
+    Supports Model-I `int8_ef4` tagged 4-tuples `(b"int8_ef4", codes, scales, ef)` (zero-copy
+    when target `state_mode == "int8_ef4"`), legacy 3-tuple `int8_blk32` snapshots, and raw tensors.
+    """
+    conv_snaps, rec_snaps = snapshot
+    gk_mod: Any | None = None
+    dq_blk32_fn: Any | None = None
+    for gdn_i, l_idx in enumerate(linear_layer_indices):
+        entry = cache[l_idx]
+        entry.conv_state = conv_snaps[gdn_i]
+        rs_entry = rec_snaps[gdn_i]
+        if rs_entry is None:
+            entry.rec_state = None
+        elif isinstance(rs_entry, tuple) and len(rs_entry) == 4 and rs_entry[0] == b"int8_ef4":
+            _, codes, scales, ef = rs_entry
+            target_mode = getattr(entry, "state_mode", None)
+            if target_mode == "int8_ef4":
+                ef_arr = (
+                    ef
+                    if ef is not None
+                    else mx.zeros((*codes.shape[:3], int(codes.shape[3]) // 4), dtype=mx.uint16)
+                )
+                entry.rec_state = (codes, scales, ef_arr)
+            elif target_mode == "int8_blk32":
+                entry.rec_state = (codes, scales)
+            else:
+                if gk_mod is None:
+                    gk_mod = _get_gdn_kernels_mod()
+                raw_tuple = (codes, scales, ef) if ef is not None else (codes, scales)
+                target_dt = mx.bfloat16 if target_mode == "bf16" else mx.float32
+                entry.rec_state = gk_mod.dequantize_gdn_state(raw_tuple, dtype=target_dt)
+        elif isinstance(rs_entry, tuple) and len(rs_entry) == 3:
+            codes, scales, orig_dt = rs_entry
+            target_mode = getattr(entry, "state_mode", None)
+            if target_mode == "int8_blk32":
+                entry.rec_state = (codes, scales)
+            elif target_mode == "int8_ef4":
+                ef_zero = mx.zeros((*codes.shape[:3], int(codes.shape[3]) // 4), dtype=mx.uint16)
+                entry.rec_state = (codes, scales, ef_zero)
+            else:
+                if dq_blk32_fn is None:
+                    from fast_shared.prefix_tree import dequantize_gdn_state_block32
+
+                    dq_blk32_fn = dequantize_gdn_state_block32
+                target_dt = (
+                    orig_dt
+                    if orig_dt is not None
+                    else (mx.bfloat16 if target_mode == "bf16" else mx.float32)
+                )
+                entry.rec_state = dq_blk32_fn(codes, scales, out_dtype=target_dt)
+        else:
+            entry.rec_state = rs_entry
+
+
+def _validate_kev_snapshot_stride(prefix_snapshot_stride: int | None) -> int | None:
+    if prefix_snapshot_stride is None:
+        return None
+    if (
+        isinstance(prefix_snapshot_stride, bool)
+        or not isinstance(prefix_snapshot_stride, int)
+        or prefix_snapshot_stride < 1
+    ):
+        raise ValueError(
+            f"prefix_snapshot_stride must be None or a positive int, got {prefix_snapshot_stride!r}"
+        )
+    return int(prefix_snapshot_stride)
+
+
+def _estimate_kev_gdn_snapshot_bytes(
+    linear_layer_indices: Sequence[int],
+    cfg: Any,
+    *,
+    compress_int8: bool,
+    cache: Sequence[Any] | None = None,
+) -> int | None:
+    """Estimate byte size of one `PrefixTree` GDN snapshot for `KevMlxBackend`.
+
+    Returns `0` when `linear_layer_indices` is empty (verified pure full-attention),
+    exact per-snapshot bytes when `text_cfg`/config or live cache tensors are readable,
+    and `None` (fail-safe to sparse/leaf-only) when geometry cannot be determined.
+    """
+    if not linear_layer_indices:
+        return 0
+
+    def _read_pos_int(obj: Any, key: str) -> int | None:
+        val = obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+        if val is None or isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            return None
+        return int(val)
+
+    def _read_nonneg_int(obj: Any, key: str, default: int | None = None) -> int | None:
+        val = obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
+        if val is None or isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return None
+        return int(val)
+
+    if cfg is not None:
+        hv = _read_pos_int(cfg, "linear_num_value_heads")
+        hk = _read_nonneg_int(cfg, "linear_num_key_heads", 0)
+        dk = _read_pos_int(cfg, "linear_key_head_dim")
+        dv = _read_pos_int(cfg, "linear_value_head_dim")
+        conv_k = _read_nonneg_int(cfg, "linear_conv_kernel_dim", 4)
+        if hv is None or hk is None or dk is None or dv is None or conv_k is None:
+            return None
+        conv_depth = max(0, conv_k - 1)
+        conv_channels = 2 * hk * dk + hv * dv
+        conv_bytes = conv_depth * conv_channels * 2
+        rec_elems = hv * dv * dk
+        ef4_ok = dk >= 32 and (dk % 32) == 0
+        total = 0
+        for l_idx in linear_layer_indices:
+            if compress_int8 and ef4_ok and int(l_idx) != 0:
+                rec_bytes = rec_elems + (rec_elems // 32) * 2 + (rec_elems // 4) * 2 + 8
+            else:
+                rec_bytes = rec_elems * 4
+            total += conv_bytes + rec_bytes
+        return int(total)
+
+    if cache is not None:
+        total_live = 0
+        for l_idx in linear_layer_indices:
+            if l_idx < 0 or l_idx >= len(cache):
+                return None
+            entry = cache[l_idx]
+            cv = getattr(entry, "conv_state", None)
+            cv_b = getattr(cv, "nbytes", None)
+            state_mode = str(getattr(entry, "state_mode", None) or "").strip().lower()
+            raw_snap_fn = getattr(entry, "_raw_rec_snapshot", None)
+            rs_obj = raw_snap_fn() if callable(raw_snap_fn) else getattr(entry, "rec_state", None)
+            if rs_obj is None:
+                return None
+            if isinstance(rs_obj, tuple):
+                if state_mode == "int8_blk32" and not compress_int8 and len(rs_obj) >= 1:
+                    c_nb = getattr(rs_obj[0], "nbytes", None)
+                    if isinstance(c_nb, bool) or not isinstance(c_nb, int) or c_nb <= 0:
+                        return None
+                    rec_b = c_nb * 4
+                else:
+                    rec_b = 0
+                    for p in rs_obj:
+                        p_nb = getattr(p, "nbytes", None)
+                        if not isinstance(p_nb, bool) and isinstance(p_nb, int) and p_nb > 0:
+                            rec_b += p_nb
+                    if rec_b <= 0:
+                        return None
+                    if state_mode == "int8_ef4":
+                        rec_b += 8
+            else:
+                nb = getattr(rs_obj, "nbytes", None)
+                if isinstance(nb, bool) or not isinstance(nb, int) or nb <= 0:
+                    return None
+                shape = getattr(rs_obj, "shape", ())
+                last_d = int(shape[-1]) if shape else 0
+                if compress_int8 and last_d >= 32 and (last_d % 32) == 0 and int(l_idx) != 0:
+                    elems = 1
+                    for dim in shape:
+                        elems *= int(dim)
+                    rec_b = elems + (elems // 32) * 2 + (elems // 4) * 2 + 8
+                else:
+                    rec_b = nb
+            cv_valid = int(cv_b) if (not isinstance(cv_b, bool) and isinstance(cv_b, int) and cv_b > 0) else 0
+            total_live += cv_valid + int(rec_b)
+        return int(total_live) if total_live > 0 else None
+
+    return None
+
+
 def _run_kev_gdn_recurrence(
     q: Any,
     k: Any,
@@ -482,6 +870,22 @@ def _run_kev_gdn_recurrence(
             q, k, v, g, beta, init_st, state_mode="fp32", use_kernel=True
         )
     return mx_mod.fast.gated_delta_update(q, k, v, g, beta, init_st)
+
+
+def _precompute_partial_rope_trig_q064(
+    mx: Any,
+    pos_2d: Any,
+    rope_w_u32: Any,
+    inv_freq: Any,
+) -> tuple[Any, Any]:
+    """Compute `(cos, sin)` of shape `[B, 1, T, half_rot]` via Q0.64 2-bit quadrant-folded RoPE."""
+    if mx.issubdtype(pos_2d.dtype, mx.integer):
+        from fast_shared.rope_q064 import rope_q064_cos_sin
+
+        cos_a, sin_a = rope_q064_cos_sin(pos_2d, rope_w_u32, out_dtype=mx.bfloat16)
+        return cos_a[:, None, :, :], sin_a[:, None, :, :]
+    angles = (pos_2d.astype(mx.float32)[:, None, :, None]) * inv_freq[None, None, None, :]
+    return mx.cos(angles).astype(mx.bfloat16), mx.sin(angles).astype(mx.bfloat16)
 
 
 def _build_qwen35_backbone(
@@ -617,18 +1021,19 @@ def _build_qwen35_backbone(
     partial_rotary = float(rope_p.get("partial_rotary_factor", 0.25))
     rot_dims = int(head_dim * partial_rotary)
     half_rot = rot_dims // 2
-    inv_freq = mx.array(
-        [1.0 / (rope_theta ** (float(i) / float(rot_dims))) for i in range(0, rot_dims, 2)],
-        dtype=mx.float32,
+    from fast_shared.rope_q064 import build_standard_rope_q064_table
+
+    inv_freq_f64, _, rope_w_u32_np = build_standard_rope_q064_table(
+        rot_dims, rope_theta, exact_decimal=True
     )
+    inv_freq = mx.array(inv_freq_f64.tolist(), dtype=mx.float32)
+    rope_w_u32 = mx.array(rope_w_u32_np, dtype=mx.uint32)
     allow_d256_force_fused = (
         _detect_apple10_d256_force_fused(mx) if use_d256_force_fused is None else bool(use_d256_force_fused)
     )
 
-    @partial(mx.compile, shapeless=True)
     def _precompute_partial_rope_trig(pos_2d: Any) -> tuple[Any, Any]:
-        angles = (pos_2d.astype(mx.float32)[:, None, :, None]) * inv_freq[None, None, None, :]
-        return mx.cos(angles).astype(mx.bfloat16), mx.sin(angles).astype(mx.bfloat16)
+        return _precompute_partial_rope_trig_q064(mx, pos_2d, rope_w_u32, inv_freq)
 
     @partial(mx.compile, shapeless=True)
     def _fused_rot_pair(x0: Any, x1: Any, cos_a: Any, sin_a: Any) -> tuple[Any, Any]:
@@ -1081,6 +1486,7 @@ def _build_qwen35_backbone(
             self.norm.weight = norm_weights["norm.weight"].astype(mx.bfloat16)
             self.use_d256_force_fused = allow_d256_force_fused
             self._gdn_chunkwise_wy: bool | str = norm_chunkwise_wy
+            self.text_cfg: dict[str, Any] = dict(text_cfg)
 
         def set_gdn_chunkwise_wy(self, mode: bool | str = "auto") -> None:
             """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) on all linear layers."""
@@ -1263,7 +1669,7 @@ class KevMlxBackend:
         prefix_tree: PrefixTree | None = None,
         prefix_cache_mb: int | Literal["auto"] | None = "auto",
         prefix_chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
-        prefix_snapshot_stride: int = 1,
+        prefix_snapshot_stride: int | None = None,
         prefix_admission_min_hits: int | None = None,
         compress_gdn_prefix_int8: bool | Literal["auto"] = "auto",
         profile: Literal["auto", "backfill", "interactive"] = "auto",
@@ -1280,6 +1686,7 @@ class KevMlxBackend:
         self._mx = mx
         self._np = np
         explicit_type_temps = _normalize_type_temperatures(type_temperatures)
+        eff_snapshot_stride = _validate_kev_snapshot_stride(prefix_snapshot_stride)
         eff_variant = str(model_variant or self._DEFAULT_VARIANT).strip().lower()
         self.model_variant = "4b" if "4b" in eff_variant else "0.8b"
         self.profile = str(profile).strip().lower()
@@ -1376,7 +1783,7 @@ class KevMlxBackend:
         if not is_local_staged and not is_prebuilt_mlx:
             raise FileNotFoundError(
                 f"Missing Kev ({self.model_variant}) artifacts in {self.kev_dir}. "
-                "Run 'decision-models setup-weights' or enable prebuilt download."
+                "Run 'decision-models setup-weights --build-kev-mlx' or enable prebuilt download."
             )
 
         host_mem_bytes = 0
@@ -1396,27 +1803,27 @@ class KevMlxBackend:
             rec_max_bytes=max_rec or None,
             mx_mod=mx,
         ).enter()
-        self._memory_governor = self._memory_lifecycle.governor
-        self._wave_reclaimer = self._memory_lifecycle.reclaimer
-        self._prev_wired_limit = self._memory_lifecycle.prev_wired_limit_bytes
-        self._prev_cache_limit = self._memory_lifecycle.prev_cache_limit_bytes
-
-        default_max_br = 16 if (0 < host_mem_bytes <= (24 << 30)) else 32
-        self.max_branch_batch = max(1, int(max_branch_batch or default_max_br))
-        self.prefix_snapshot_stride = max(1, int(prefix_snapshot_stride))
-        self.prefix_tree: PrefixTree | None
-        self.prefix_tree, self._owns_prefix_tree = self._resolve_prefix_tree(
-            prefix_tree=prefix_tree,
-            prefix_cache_mb=prefix_cache_mb,
-            prefix_chunk_tokens=prefix_chunk_tokens,
-            host_mem_bytes=host_mem_bytes,
-            profile=self.profile,
-            prefix_admission_min_hits=prefix_admission_min_hits,
-        )
-        if self._owns_prefix_tree and self.prefix_tree is not None:
-            self._memory_lifecycle.register_shed_callback(self.shed_prefix_cache)
-
         try:
+            self._memory_governor = self._memory_lifecycle.governor
+            self._wave_reclaimer = self._memory_lifecycle.reclaimer
+            self._prev_wired_limit = self._memory_lifecycle.prev_wired_limit_bytes
+            self._prev_cache_limit = self._memory_lifecycle.prev_cache_limit_bytes
+
+            default_max_br = 16 if (0 < host_mem_bytes <= (24 << 30)) else 32
+            self.max_branch_batch = max(1, int(max_branch_batch or default_max_br))
+            self.prefix_snapshot_stride: int | None = eff_snapshot_stride
+            self.prefix_tree: PrefixTree | None
+            self.prefix_tree, self._owns_prefix_tree = self._resolve_prefix_tree(
+                prefix_tree=prefix_tree,
+                prefix_cache_mb=prefix_cache_mb,
+                prefix_chunk_tokens=prefix_chunk_tokens,
+                host_mem_bytes=host_mem_bytes,
+                profile=self.profile,
+                prefix_admission_min_hits=prefix_admission_min_hits,
+            )
+            if self._owns_prefix_tree and self.prefix_tree is not None:
+                self._memory_lifecycle.register_shed_callback(self.shed_prefix_cache)
+
             if is_local_staged:
                 use_w8 = (quant_mode in ("w8", "w4")) or (
                     quant_mode == "auto" and w8_sf.is_file() and w8_meta.is_file()
@@ -1521,6 +1928,7 @@ class KevMlxBackend:
             self.k_b_mx = mx.array(self.k_b, dtype=mx.float32)
             mx.eval(self.q_w_mx, self.q_b_mx, self.k_w_mx, self.k_b_mx)
 
+            self._text_cfg: dict[str, Any] = dict(text_cfg)
             self.backbone = _build_qwen35_backbone(text_cfg, weights, quant_cfg=self.quantization)
             self._full_layer_indices = [i for i, blk in enumerate(self.backbone.layers) if not blk.is_linear]
             self._linear_layer_indices = [i for i, blk in enumerate(self.backbone.layers) if blk.is_linear]
@@ -1530,7 +1938,7 @@ class KevMlxBackend:
                 self.compress_gdn_prefix_int8 = bool(compress_gdn_prefix_int8)
             del weights
             mx.clear_cache()
-        except Exception:
+        except BaseException:
             self._restore_mlx_limits()
             raise
 
@@ -1619,13 +2027,21 @@ class KevMlxBackend:
         self,
         h_row_f32: Any,
         decide_idx: int,
-        opt_indices: list[int],
+        opt_indices: Sequence[int],
         *,
         temperature: float | None = None,
         branch_type: str | None = None,
     ) -> tuple[list[float], list[float]]:
-        h_dec = h_row_f32[decide_idx]
-        h_opt = h_row_f32[opt_indices]
+        seq_len = int(h_row_f32.shape[0])
+        dec = _validate_pointer_gather_index(decide_idx, seq_len, name="decide_idx")
+        opts = [
+            _validate_pointer_gather_index(opt_raw, seq_len, name=f"opt_indices[{oi}]")
+            for oi, opt_raw in enumerate(opt_indices)
+        ]
+        if not opts:
+            return [], []
+        h_dec = h_row_f32[dec]
+        h_opt = h_row_f32[opts]
         q_vec = h_dec @ self.q_w.T + self.q_b
         k_mat = h_opt @ self.k_w.T + self.k_b
         raw_z = [float(x) for x in ((k_mat @ q_vec) * self.ptr_scale).tolist()]
@@ -1637,7 +2053,7 @@ class KevMlxBackend:
         self,
         h_mx: Any,
         decide_indices: Sequence[int],
-        opts_list: Sequence[list[int]],
+        opts_list: Sequence[Sequence[int]],
         *,
         temperature: float | None = None,
         branch_types: Sequence[str | None] | None = None,
@@ -1645,30 +2061,56 @@ class KevMlxBackend:
         """Score `[decide, *opts]` on GPU in FP32, copying only `B * K_max` scalars to CPU."""
         mx = self._mx
         np = self._np
+        h_shape = getattr(h_mx, "shape", None)
+        seq_len: int | None = None
+        if h_shape is not None:
+            if len(h_shape) < 2:
+                raise ValueError(f"Expected h_mx with at least 2 dims (B, L, ...), got shape {tuple(h_shape)}")
+            if len(decide_indices) > int(h_shape[0]):
+                raise ValueError(
+                    f"decide_indices batch size ({len(decide_indices)}) exceeds h_mx batch dim ({int(h_shape[0])})"
+                )
+            seq_len = int(h_shape[1])
+
+        valid_decs, valid_opts = _validate_pointer_gather_indices(decide_indices, opts_list, seq_len)
+
         q_w_mx = getattr(self, "q_w_mx", None)
         if q_w_mx is None:
             mx.eval(h_mx)
             h_np = np.asarray(h_mx.astype(mx.float32))
+            if h_np.ndim < 2:
+                raise ValueError(f"Expected h_mx with at least 2 dims (B, L, ...), got shape {tuple(h_np.shape)}")
+            if len(valid_decs) > int(h_np.shape[0]):
+                raise ValueError(
+                    f"decide_indices batch size ({len(valid_decs)}) exceeds h_mx batch dim ({int(h_np.shape[0])})"
+                )
+            if seq_len is None:
+                valid_decs, valid_opts = _validate_pointer_gather_indices(
+                    valid_decs, valid_opts, int(h_np.shape[1])
+                )
             return [
                 self._pointer_logits_and_probs(
                     h_np[ri],
-                    int(decide_indices[ri]),
-                    list(opts_list[ri]),
+                    valid_decs[ri],
+                    valid_opts[ri],
                     temperature=temperature,
                     branch_type=(branch_types[ri] if branch_types is not None else None),
                 )
-                for ri in range(len(decide_indices))
+                for ri in range(len(valid_decs))
             ]
 
-        B = len(decide_indices)
-        k_max = max((len(opts) for opts in opts_list), default=0)
+        if seq_len is None:
+            raise ValueError(f"Expected h_mx with shape attribute (B, L, D), got {type(h_mx).__name__}")
+
+        B = len(valid_decs)
+        k_max = max((len(opts) for opts in valid_opts), default=0)
         if B == 0 or k_max == 0:
             return [([], []) for _ in range(B)]
 
         gather_np = np.zeros((B, 1 + k_max), dtype=np.int32)
         for ri in range(B):
-            gather_np[ri, 0] = int(decide_indices[ri])
-            opts = opts_list[ri]
+            gather_np[ri, 0] = valid_decs[ri]
+            opts = valid_opts[ri]
             if opts:
                 gather_np[ri, 1 : 1 + len(opts)] = opts
 
@@ -1685,7 +2127,7 @@ class KevMlxBackend:
 
         outs: list[tuple[list[float], list[float]]] = []
         for ri in range(B):
-            k_i = len(opts_list[ri])
+            k_i = len(valid_opts[ri])
             raw_z = [float(x) for x in raw_np[ri, :k_i].tolist()]
             b_type = branch_types[ri] if branch_types is not None else None
             temp = self.resolve_branch_temperature(b_type, temperature=temperature)
@@ -1738,25 +2180,17 @@ class KevMlxBackend:
         cache = self.backbone.make_cache()
         pos = int(match.reused_tokens)
         n_chunks = len(match.chunks)
-        for fa_i, l_idx in enumerate(self._full_layer_indices):
-            if n_chunks == 1:
-                cache[l_idx].keys = match.chunks[0][0][fa_i]
-                cache[l_idx].values = match.chunks[0][1][fa_i]
-            else:
-                cache[l_idx].keys = mx.concatenate([c[0][fa_i] for c in match.chunks], axis=2)
-                cache[l_idx].values = mx.concatenate([c[1][fa_i] for c in match.chunks], axis=2)
-            cache[l_idx].offset = pos
-        conv_snaps, rec_snaps = match.snapshot
-        for gdn_i, l_idx in enumerate(self._linear_layer_indices):
-            cache[l_idx].conv_state = conv_snaps[gdn_i]
-            rs_entry = rec_snaps[gdn_i]
-            if isinstance(rs_entry, tuple) and len(rs_entry) == 3:
-                from fast_shared.prefix_tree import dequantize_gdn_state_block32
-
-                codes, scales, orig_dt = rs_entry
-                cache[l_idx].rec_state = dequantize_gdn_state_block32(codes, scales, out_dtype=orig_dt)
-            else:
-                cache[l_idx].rec_state = rs_entry
+        if n_chunks > 0:
+            for fa_i, l_idx in enumerate(self._full_layer_indices):
+                if n_chunks == 1:
+                    cache[l_idx].keys = match.chunks[0][0][fa_i]
+                    cache[l_idx].values = match.chunks[0][1][fa_i]
+                else:
+                    cache[l_idx].keys = mx.concatenate([c[0][fa_i] for c in match.chunks], axis=2)
+                    cache[l_idx].values = mx.concatenate([c[1][fa_i] for c in match.chunks], axis=2)
+                cache[l_idx].offset = pos
+        if match.snapshot is not None:
+            _restore_kev_gdn_layers(mx, cache, self._linear_layer_indices, match.snapshot)
         return cache
 
     def _prefill_state_with_prefix_tree(
@@ -1766,6 +2200,7 @@ class KevMlxBackend:
         eval_restored_concat: bool = False,
     ) -> list[Any]:
         """Unpadded `256`-token chunked prefill restoring/publishing KV + hybrid GDN states in `PrefixTree`."""
+        eff_explicit_stride = _validate_kev_snapshot_stride(getattr(self, "prefix_snapshot_stride", None))
         mx = self._mx
         tree = self.prefix_tree
         assert tree is not None
@@ -1790,84 +2225,139 @@ class KevMlxBackend:
             tree.record(match, restored=False)
 
         eff_prof = getattr(self, "profile", "auto")
-        if pos == 0 and not tree.should_write_snapshots(eff_prof):
+        eff_prof_norm = str(eff_prof).strip().lower()
+        can_write = (
+            eff_prof_norm not in ("off", "never", "disabled", "none")
+            and bool(tree.should_write_snapshots(eff_prof))
+        )
+        if pos == 0 and not can_write:
             h_full = self.backbone(mx.array([state_ids], dtype=mx.int32), cache, write_state=True)
             mx.eval(h_full)
             return cache
 
         full_end = (s_len // chunk_sz) * chunk_sz
-        if pos < full_end:
-            from fast_shared.prefix_tree import snapshot_boundaries
+        if can_write and pos < full_end:
+            from fast_shared.prefix_tree import (
+                ROOT_KEY,
+                chain_key,
+                choose_ram_snapshot_depths,
+                snapshot_boundaries,
+            )
 
-            snap_positions = set(
-                snapshot_boundaries(
-                    pos,
-                    s_len,
+            if eff_explicit_stride is not None:
+                snap_positions = set(
+                    snapshot_boundaries(
+                        pos,
+                        s_len,
+                        chunk_tokens=chunk_sz,
+                        snapshot_stride=eff_explicit_stride,
+                        include_deepest=True,
+                    )
+                )
+            else:
+                cfg = getattr(self, "_text_cfg", None)
+                if cfg is None:
+                    cfg = getattr(self.backbone, "text_cfg", None)
+                if cfg is None:
+                    cfg = getattr(self.backbone, "cfg", None)
+                est_gdn_bytes = _estimate_kev_gdn_snapshot_bytes(
+                    self._linear_layer_indices,
+                    cfg,
+                    compress_int8=bool(getattr(self, "compress_gdn_prefix_int8", False)),
+                    cache=cache,
+                )
+                snap_depths = choose_ram_snapshot_depths(
+                    est_state_bytes_per_snapshot=est_gdn_bytes,
+                    prefix_budget_bytes=max(0, int(getattr(tree, "byte_budget", 0) or 0)),
+                    total_chunks=full_end // chunk_sz,
                     chunk_tokens=chunk_sz,
-                    snapshot_stride=self.prefix_snapshot_stride,
+                    base_stride=1,
+                    start_chunks=depth,
                     include_deepest=True,
                 )
-            )
-            for c_start in range(pos, full_end, chunk_sz):
-                c_end = c_start + chunk_sz
-                chunk_toks = state_ids[c_start:c_end]
-                h_c = self.backbone(mx.array([chunk_toks], dtype=mx.int32), cache, write_state=True)
-                k_chunk = tuple(
-                    self._detach_kv_chunk(cache[l_idx].keys, c_start, c_end) for l_idx in self._full_layer_indices
-                )
-                v_chunk = tuple(
-                    self._detach_kv_chunk(cache[l_idx].values, c_start, c_end) for l_idx in self._full_layer_indices
-                )
-                want_snap = c_end in snap_positions
-                if want_snap:
-                    conv_snap = tuple(mx.contiguous(cache[l_idx].conv_state) for l_idx in self._linear_layer_indices)
-                    use_i8_gdn = bool(getattr(self, "compress_gdn_prefix_int8", False))
-                    rec_list: list[Any] = []
-                    eval_tensors: list[Any] = [h_c, *k_chunk, *v_chunk, *conv_snap]
-                    for l_idx in self._linear_layer_indices:
-                        rs = cache[l_idx].rec_state
-                        if (
-                            use_i8_gdn
-                            and isinstance(getattr(mx, "array", None), type)
-                            and isinstance(rs, mx.array)
-                            and rs.ndim >= 1
-                            and int(rs.shape[-1]) >= 32
-                            and int(rs.shape[-1]) % 32 == 0
-                        ):
-                            from fast_shared.prefix_tree import (
-                                dequantize_gdn_state_block32,
-                                quantize_gdn_state_block32,
-                            )
+                snap_positions = {d * chunk_sz for d in snap_depths}
+            uncommitted_keys: list[str] = []
+            tree_lock = getattr(tree, "_lock", None)
+            lock_ctx = tree_lock if tree_lock is not None else contextlib.nullcontext()
+            rollback_fn = getattr(tree, "rollback_keys", None)
+            try:
+                for c_start in range(pos, full_end, chunk_sz):
+                    c_end = c_start + chunk_sz
+                    chunk_toks = state_ids[c_start:c_end]
+                    h_c = self.backbone(mx.array([chunk_toks], dtype=mx.int32), cache, write_state=True)
+                    k_chunk = tuple(
+                        self._detach_kv_chunk(cache[l_idx].keys, c_start, c_end) for l_idx in self._full_layer_indices
+                    )
+                    v_chunk = tuple(
+                        self._detach_kv_chunk(cache[l_idx].values, c_start, c_end) for l_idx in self._full_layer_indices
+                    )
+                    want_snap = c_end in snap_positions
+                    if want_snap:
+                        use_i8_gdn = bool(getattr(self, "compress_gdn_prefix_int8", False))
+                        conv_snap, rec_snap, gdn_eval = _snapshot_kev_gdn_layers(
+                            mx,
+                            cache,
+                            self._linear_layer_indices,
+                            compress_int8=use_i8_gdn,
+                        )
+                        mx.eval(h_c, *k_chunk, *v_chunk, *gdn_eval)
+                    else:
+                        conv_snap = ()
+                        rec_snap = ()
+                        mx.eval(h_c, *k_chunk, *v_chunk)
 
-                            q_c, s_c = quantize_gdn_state_block32(rs)
-                            dq_rs = dequantize_gdn_state_block32(q_c, s_c, out_dtype=rs.dtype)
-                            cache[l_idx].rec_state = dq_rs
-                            rec_list.append((q_c, s_c, rs.dtype))
-                            eval_tensors.extend((q_c, s_c, dq_rs))
+                    pub_failed = False
+                    with lock_ctx:
+                        ram_nodes = getattr(tree, "_nodes", None)
+                        expected_key = chain_key(parent_key if parent_key is not None else ROOT_KEY, chunk_toks)
+                        existed_before = isinstance(ram_nodes, dict) and expected_key in ram_nodes
+                        new_key = tree.insert(
+                            parent=parent_key,
+                            tokens=chunk_toks,
+                            depth=depth + 1,
+                            chunk=(k_chunk, v_chunk),
+                        )
+                        if new_key is None:
+                            if uncommitted_keys and callable(rollback_fn):
+                                rollback_fn(uncommitted_keys)
+                            uncommitted_keys.clear()
+                            pub_failed = True
                         else:
-                            rc = mx.contiguous(rs)
-                            rec_list.append(rc)
-                            eval_tensors.append(rc)
-                    rec_snap = tuple(rec_list)
-                    mx.eval(*eval_tensors)
-                else:
-                    conv_snap = ()
-                    rec_snap = ()
-                    mx.eval(h_c, *k_chunk, *v_chunk)
-
-                new_key = tree.insert(
-                    parent=parent_key,
-                    tokens=chunk_toks,
-                    depth=depth + 1,
-                    chunk=(k_chunk, v_chunk),
-                )
-                pos = c_end
-                if new_key is None:
-                    break
-                parent_key = new_key
-                depth += 1
-                if want_snap and not tree.has_snapshot(new_key):
-                    tree.attach_snapshot(new_key, (conv_snap, rec_snap), keeping_chain_to=new_key)
+                            if not existed_before:
+                                uncommitted_keys.append(new_key)
+                            if want_snap:
+                                if tree.has_snapshot(new_key):
+                                    uncommitted_keys.clear()
+                                else:
+                                    attached = tree.attach_snapshot(
+                                        new_key, (conv_snap, rec_snap), keeping_chain_to=new_key
+                                    )
+                                    if not attached:
+                                        if uncommitted_keys and callable(rollback_fn):
+                                            rollback_fn(uncommitted_keys)
+                                        uncommitted_keys.clear()
+                                        pub_failed = True
+                                    else:
+                                        uncommitted_keys.clear()
+                            if not pub_failed:
+                                parent_key = new_key
+                                depth += 1
+                    pos = c_end
+                    if pub_failed:
+                        break
+                if uncommitted_keys:
+                    if callable(rollback_fn):
+                        rollback_fn(uncommitted_keys)
+                    uncommitted_keys.clear()
+            except BaseException:
+                if uncommitted_keys:
+                    try:
+                        if callable(rollback_fn):
+                            rollback_fn(uncommitted_keys)
+                    except Exception:
+                        pass
+                    uncommitted_keys.clear()
+                raise
 
         if pos < s_len:
             h_tail = self.backbone(mx.array([state_ids[pos:]], dtype=mx.int32), cache, write_state=True)
@@ -1891,6 +2381,7 @@ class KevMlxBackend:
         doc_outs: list[tuple[list[float], list[float]]] = []
         for c0 in range(0, len(rows), br_chunk_lim):
             sub_rows = rows[c0 : c0 + br_chunk_lim]
+            sub_decs, sub_opts = _validate_branch_rows_gather_indices(sub_rows)
             n_sub = len(sub_rows)
             max_l = max(len(r["ids"]) for r in sub_rows)
             ids_mx = mx.array(
@@ -1908,8 +2399,8 @@ class KevMlxBackend:
             doc_outs.extend(
                 self._score_pointer_fp32(
                     h_mx,
-                    [int(r["decide"]) for r in sub_rows],
-                    [list(r["opts"]) for r in sub_rows],
+                    sub_decs,
+                    sub_opts,
                     temperature=temperature,
                     branch_types=[r.get("type") for r in sub_rows],
                 )
@@ -1936,9 +2427,13 @@ class KevMlxBackend:
             state_ids, rows = encoded_all[orig_i]
             r0 = rows[0]
             q_off = len(state_ids)
+            br_len = len(r0["ids"])
             full_ids = state_ids + r0["ids"]
-            dec_pos = q_off + int(r0["decide"])
-            opt_pos = [q_off + int(p) for p in r0["opts"]]
+            dec_pos = q_off + _validate_pointer_gather_index(r0["decide"], br_len, name="row['decide']")
+            opt_pos = [
+                q_off + _validate_pointer_gather_index(p, br_len, name=f"row['opts'][{oi}]")
+                for oi, p in enumerate(r0["opts"])
+            ]
             entries.append((orig_i, full_ids, dec_pos, opt_pos))
 
         waves = _pack_tight_length_waves(entries, eff_b)
@@ -2019,6 +2514,12 @@ class KevMlxBackend:
 
             for c0 in range(0, len(cand_items), br_chunk_lim):
                 sub = cand_items[c0 : c0 + br_chunk_lim]
+                flat_q: list[tuple[int, int, dict[str, Any]]] = []
+                for r_i, (orig_i, _gi, _tl, rows) in enumerate(sub):
+                    for q_i, r in enumerate(rows):
+                        flat_q.append((r_i, q_i, r))
+                flat_decs, flat_opts = _validate_branch_rows_gather_indices([x[2] for x in flat_q])
+
                 n_sub = len(sub)
                 owners = [x[1] for x in sub]
                 cand_cache = self.backbone.make_cache()
@@ -2047,11 +2548,8 @@ class KevMlxBackend:
                     )[:, :, None]
                     _ = self.backbone(mx.array(t_np, dtype=mx.int32), cand_cache, valid_token_scale=vscale, write_state=True)
 
-                flat_q: list[tuple[int, int, dict[str, Any]]] = []
-                for r_i, (orig_i, _gi, _tl, rows) in enumerate(sub):
+                for orig_i, _gi, _tl, rows in sub:
                     out_by_orig[orig_i] = [([], []) for _ in rows]
-                    for q_i, r in enumerate(rows):
-                        flat_q.append((r_i, q_i, r))
                 if flat_q:
                     max_b = max(len(x[2]["ids"]) for x in flat_q)
                     b_np = np.full((len(flat_q), max_b), self.pad_id, dtype=np.int32)
@@ -2061,8 +2559,8 @@ class KevMlxBackend:
                     h_br = self.backbone(mx.array(b_np, dtype=mx.int32), cand_cache, owner_idx=q_owners, write_state=False)
                     scored = self._score_pointer_fp32(
                         h_br,
-                        [int(x[2]["decide"]) for x in flat_q],
-                        [list(x[2]["opts"]) for x in flat_q],
+                        flat_decs,
+                        flat_opts,
                         temperature=temperature,
                         branch_types=[x[2].get("type") for x in flat_q],
                     )
@@ -2080,9 +2578,13 @@ class KevMlxBackend:
                 tail_ids = st_ids[p_len:]
                 t_off = len(tail_ids)
                 for q_i, r in enumerate(rows):
+                    br_len = len(r["ids"])
                     seq_ids = tail_ids + r["ids"]
-                    dec_pos = t_off + int(r["decide"])
-                    opt_pos = [t_off + int(p) for p in r["opts"]]
+                    dec_pos = t_off + _validate_pointer_gather_index(r["decide"], br_len, name="row['decide']")
+                    opt_pos = [
+                        t_off + _validate_pointer_gather_index(p, br_len, name=f"row['opts'][{oi}]")
+                        for oi, p in enumerate(r["opts"])
+                    ]
                     flat_cands.append((orig_i, q_i, g_i, seq_ids, dec_pos, opt_pos))
 
         if not flat_cands:
@@ -2262,6 +2764,11 @@ class KevMlxBackend:
                 mx.eval(h_pref)
 
                 assert tree is not None
+                from fast_shared.prefix_tree import ROOT_KEY, chain_key
+
+                tree_lock = getattr(tree, "_lock", None)
+                lock_ctx = tree_lock if tree_lock is not None else contextlib.nullcontext()
+                rollback_fn = getattr(tree, "rollback_keys", None)
                 for b_i, members in enumerate(c_members):
                     rep_ids = encoded_all[members[0]][0][:p_len]
                     m_cold = tree.match(rep_ids, limit=p_len, needs_snapshot=True)
@@ -2269,44 +2776,87 @@ class KevMlxBackend:
                     parent_k = m_cold.keys[-1] if m_cold.keys else None
                     start_d = len(m_cold.keys)
                     n_chunks = p_len // chunk_sz
-                    for d_idx in range(start_d, n_chunks):
-                        c_lo = d_idx * chunk_sz
-                        c_hi = c_lo + chunk_sz
-                        k_ch = tuple(
-                            self._detach_kv_chunk(p_cache[l_idx].keys[b_i : b_i + 1], c_lo, c_hi)
-                            for l_idx in self._full_layer_indices
-                        )
-                        v_ch = tuple(
-                            self._detach_kv_chunk(p_cache[l_idx].values[b_i : b_i + 1], c_lo, c_hi)
-                            for l_idx in self._full_layer_indices
-                        )
-                        is_last = d_idx == (n_chunks - 1)
-                        if is_last:
-                            c_snap = tuple(
-                                mx.contiguous(p_cache[l_idx].conv_state[b_i : b_i + 1])
-                                for l_idx in self._linear_layer_indices
+                    uncommitted_keys: list[str] = []
+                    try:
+                        for d_idx in range(start_d, n_chunks):
+                            c_lo = d_idx * chunk_sz
+                            c_hi = c_lo + chunk_sz
+                            chunk_toks = rep_ids[c_lo:c_hi]
+                            k_ch = tuple(
+                                self._detach_kv_chunk(p_cache[l_idx].keys[b_i : b_i + 1], c_lo, c_hi)
+                                for l_idx in self._full_layer_indices
                             )
-                            r_snap = tuple(
-                                mx.contiguous(p_cache[l_idx].rec_state[b_i : b_i + 1])
-                                for l_idx in self._linear_layer_indices
+                            v_ch = tuple(
+                                self._detach_kv_chunk(p_cache[l_idx].values[b_i : b_i + 1], c_lo, c_hi)
+                                for l_idx in self._full_layer_indices
                             )
-                            mx.eval(*k_ch, *v_ch, *c_snap, *r_snap)
-                        else:
-                            c_snap = ()
-                            r_snap = ()
-                            mx.eval(*k_ch, *v_ch)
-                        new_k = tree.insert(
-                            parent=parent_k,
-                            tokens=rep_ids[d_idx * chunk_sz : (d_idx + 1) * chunk_sz],
-                            depth=d_idx + 1,
-                            chunk=(k_ch, v_ch),
-                        )
-                        if new_k is None:
-                            parent_k = None
-                            break
-                        parent_k = new_k
-                        if is_last and not tree.has_snapshot(new_k):
-                            tree.attach_snapshot(new_k, (c_snap, r_snap), keeping_chain_to=new_k)
+                            is_last = d_idx == (n_chunks - 1)
+                            if is_last:
+                                use_i8_gdn = bool(getattr(self, "compress_gdn_prefix_int8", False))
+                                c_snap, r_snap, gdn_eval = _snapshot_kev_gdn_layers(
+                                    mx,
+                                    p_cache,
+                                    self._linear_layer_indices,
+                                    compress_int8=use_i8_gdn,
+                                    row_slice=slice(b_i, b_i + 1),
+                                )
+                                mx.eval(*k_ch, *v_ch, *gdn_eval)
+                            else:
+                                c_snap = ()
+                                r_snap = ()
+                                mx.eval(*k_ch, *v_ch)
+                            pub_failed = False
+                            with lock_ctx:
+                                ram_nodes = getattr(tree, "_nodes", None)
+                                expected_k = chain_key(parent_k if parent_k is not None else ROOT_KEY, chunk_toks)
+                                existed_before = isinstance(ram_nodes, dict) and expected_k in ram_nodes
+                                new_k = tree.insert(
+                                    parent=parent_k,
+                                    tokens=chunk_toks,
+                                    depth=d_idx + 1,
+                                    chunk=(k_ch, v_ch),
+                                )
+                                if new_k is None:
+                                    if uncommitted_keys and callable(rollback_fn):
+                                        rollback_fn(uncommitted_keys)
+                                    uncommitted_keys.clear()
+                                    parent_k = None
+                                    pub_failed = True
+                                else:
+                                    if not existed_before:
+                                        uncommitted_keys.append(new_k)
+                                    if is_last:
+                                        if tree.has_snapshot(new_k):
+                                            uncommitted_keys.clear()
+                                        else:
+                                            attached = tree.attach_snapshot(
+                                                new_k, (c_snap, r_snap), keeping_chain_to=new_k
+                                            )
+                                            if not attached:
+                                                if uncommitted_keys and callable(rollback_fn):
+                                                    rollback_fn(uncommitted_keys)
+                                                uncommitted_keys.clear()
+                                                parent_k = None
+                                                pub_failed = True
+                                            else:
+                                                uncommitted_keys.clear()
+                                    if not pub_failed:
+                                        parent_k = new_k
+                            if pub_failed:
+                                break
+                        if uncommitted_keys:
+                            if callable(rollback_fn):
+                                rollback_fn(uncommitted_keys)
+                            uncommitted_keys.clear()
+                    except BaseException:
+                        if uncommitted_keys:
+                            try:
+                                if callable(rollback_fn):
+                                    rollback_fn(uncommitted_keys)
+                            except Exception:
+                                pass
+                            uncommitted_keys.clear()
+                        raise
                     if parent_k is not None and len(members) > 1:
                         m_hit = tree.match(rep_ids, limit=p_len, needs_snapshot=True)
                         if m_hit.reused_tokens >= chunk_sz:
@@ -2571,6 +3121,7 @@ class KevMlxBackend:
                 if not rows:
                     out_by_orig[orig_0] = []
                     continue
+                _validate_branch_rows_gather_indices(rows)
                 cache = self.backbone.make_cache()
                 h_st = self.backbone(mx.array([state_ids], dtype=mx.int32), cache, write_state=True)
                 mx.eval(h_st)
@@ -2607,6 +3158,18 @@ class KevMlxBackend:
                 pos_st_mx = mx.maximum(seq_pos - pl_mx, 0)
                 mask_st_mx = _build_state_attn_mask(mx, pad_lens, s_max, mx.bfloat16)
 
+            flat_rows: list[dict[str, Any]] = []
+            owner_b: list[int] = []
+            doc_slices: list[tuple[int, int]] = []
+            for b_i, orig_i in enumerate(wave_orig):
+                _, rows = encoded_all[orig_i]
+                st_idx = len(flat_rows)
+                flat_rows.extend(rows)
+                owner_b.extend([b_i] * len(rows))
+                doc_slices.append((st_idx, len(flat_rows)))
+
+            flat_decs, flat_opts = _validate_branch_rows_gather_indices(flat_rows)
+
             cache = self.backbone.make_cache()
             h_st = self.backbone(
                 mx.array(st_np, dtype=mx.int32),
@@ -2618,16 +3181,6 @@ class KevMlxBackend:
             )
             mx.eval(h_st)
 
-            flat_rows: list[dict[str, Any]] = []
-            owner_b: list[int] = []
-            doc_slices: list[tuple[int, int]] = []
-            for b_i, orig_i in enumerate(wave_orig):
-                _, rows = encoded_all[orig_i]
-                st_idx = len(flat_rows)
-                flat_rows.extend(rows)
-                owner_b.extend([b_i] * len(rows))
-                doc_slices.append((st_idx, len(flat_rows)))
-
             if not flat_rows:
                 del cache, h_st
                 self._maybe_clear_wave_cache()
@@ -2638,6 +3191,8 @@ class KevMlxBackend:
             for c0 in range(0, N_br, br_chunk_lim):
                 c1 = min(N_br, c0 + br_chunk_lim)
                 sub_rows = flat_rows[c0:c1]
+                sub_decs = flat_decs[c0:c1]
+                sub_opts = flat_opts[c0:c1]
                 sub_owner = owner_b[c0:c1]
                 n_sub = len(sub_rows)
                 max_br = max(len(r["ids"]) for r in sub_rows)
@@ -2674,8 +3229,8 @@ class KevMlxBackend:
                 flat_outs.extend(
                     self._score_pointer_fp32(
                         h_br,
-                        [int(r["decide"]) for r in sub_rows],
-                        [list(r["opts"]) for r in sub_rows],
+                        sub_decs,
+                        sub_opts,
                         temperature=temperature,
                         branch_types=[r.get("type") for r in sub_rows],
                     )

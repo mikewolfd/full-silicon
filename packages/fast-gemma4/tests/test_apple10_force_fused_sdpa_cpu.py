@@ -1,4 +1,4 @@
-"""CPU unit tests for: Apple10 (M5 NAX) SWA D=256 `force_fused=True` SDPA gating in `FastGemma4Model`."""
+"""CPU unit tests for `fs-doqd`: Apple10 (M5 NAX) SWA D=256 `force_fused=True` SDPA gating in `FastGemma4Model`."""
 
 from __future__ import annotations
 

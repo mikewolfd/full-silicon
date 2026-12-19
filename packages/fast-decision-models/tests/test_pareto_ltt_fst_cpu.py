@@ -747,3 +747,4 @@ def test_blind_review_regressions_p1_and_p2() -> None:
     assert gen_res.certified is True
     with pytest.raises(ValueError, match="exceed"):
         pareto_ltt_fst(dp, du, cp, cu, alpha=0.05, cal_n_ans=[10, 10, 10], cal_n_err=[11, 0, 0])
+
